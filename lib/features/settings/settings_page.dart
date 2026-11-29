@@ -366,11 +366,13 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     children: [
       _PhoneRow(
         icon: NavItem.history.icon,
+        color: const Color(0xFFFF8A3D),
         label: NavItem.history.label,
         onSelect: () => context.go(NavItem.history.path),
       ),
       _PhoneRow(
         icon: NavItem.downloads.icon,
+        color: const Color(0xFF2FB5A0),
         label: NavItem.downloads.label,
         onSelect: () => context.go(NavItem.downloads.path),
       ),
@@ -394,7 +396,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         if (query.isEmpty)
           _PhoneGroup(
             children: [
-              for (final c in _Category.values) _PhoneRow(icon: c.icon, label: c.label, onSelect: () => _openPhone(c)),
+              for (final c in _Category.values)
+                _PhoneRow(icon: c.icon, color: c.color, label: c.label, onSelect: () => _openPhone(c)),
             ],
           )
         else
@@ -1204,19 +1207,22 @@ class _SearchHit extends StatelessWidget {
 }
 
 enum _Category {
-  playback('播放', Icons.play_circle_outline_rounded),
-  segments('片头片尾', Icons.fast_forward_outlined),
-  danmaku('弹幕', Icons.chat_outlined),
-  servers('媒体服务器', Icons.dns_outlined),
-  network('接口与网络', Icons.hub_outlined),
-  sync('同步与备份', Icons.qr_code_2_rounded),
-  display('界面与窗口', Icons.tune_rounded),
-  parental('家长控制', Icons.shield_outlined),
-  about('关于与更新', Icons.info_outline_rounded);
+  playback('播放', Icons.play_circle_outline_rounded, Color(0xFF4C8DFF)),
+  segments('片头片尾', Icons.fast_forward_outlined, Color(0xFFFF9F43)),
+  danmaku('弹幕', Icons.chat_outlined, Color(0xFFFF6B9A)),
+  servers('媒体服务器', Icons.dns_outlined, Color(0xFF34C77B)),
+  network('接口与网络', Icons.hub_outlined, Color(0xFF1EB6C9)),
+  sync('同步与备份', Icons.qr_code_2_rounded, Color(0xFF6C7CFF)),
+  display('界面与窗口', Icons.tune_rounded, Color(0xFFA06BFF)),
+  parental('家长控制', Icons.shield_outlined, Color(0xFFFF5D5D)),
+  about('关于与更新', Icons.info_outline_rounded, Color(0xFF8A93A6));
 
-  const _Category(this.label, this.icon);
+  const _Category(this.label, this.icon, this.color);
   final String label;
   final IconData icon;
+
+  /// 手机列表里图标底色
+  final Color color;
 }
 
 /// 手机「我的」页的一组行（圆角卡片，行间细分隔线）
@@ -1232,7 +1238,7 @@ class _PhoneGroup extends StatelessWidget {
       child: Column(
         children: [
           for (final (i, c) in children.indexed) ...[
-            if (i > 0) const Divider(height: 1, thickness: 1, indent: 84, color: VColors.glassBorder),
+            if (i > 0) const Divider(height: 1, thickness: 1, indent: 94, color: VColors.glassBorder),
             c,
           ],
         ],
@@ -1243,9 +1249,12 @@ class _PhoneGroup extends StatelessWidget {
 
 /// 手机「我的」页的一行：图标、名字、右箭头
 class _PhoneRow extends StatelessWidget {
-  const _PhoneRow({required this.icon, required this.label, required this.onSelect});
+  const _PhoneRow({required this.icon, required this.color, required this.label, required this.onSelect});
 
   final IconData icon;
+
+  /// 图标的圆角底色
+  final Color color;
   final String label;
   final VoidCallback onSelect;
 
@@ -1256,16 +1265,22 @@ class _PhoneRow extends StatelessWidget {
       radius: VRadius.md,
       scale: 1,
       onActivate: onSelect,
-      builder: (context, focused) => SizedBox(
-        height: 104,
+      builder: (context, focused) => Container(
+        height: 92,
+        color: focused ? const Color(0x14FFFFFF) : null,
         child: Row(
           children: [
-            const SizedBox(width: 28),
-            Icon(icon, size: 36, color: VColors.accent),
-            const SizedBox(width: 20),
-            Expanded(child: Text(label, style: VText.label.copyWith(fontSize: 26))),
-            const Icon(Icons.chevron_right_rounded, size: 36, color: VColors.textTertiary),
-            const SizedBox(width: 20),
+            const SizedBox(width: 24),
+            Container(
+              width: 48,
+              height: 48,
+              decoration: BoxDecoration(color: color, borderRadius: BorderRadius.circular(13)),
+              child: Icon(icon, size: 30, color: Colors.white),
+            ),
+            const SizedBox(width: 22),
+            Expanded(child: Text(label, style: VText.label.copyWith(fontSize: 25))),
+            const Icon(Icons.chevron_right_rounded, size: 34, color: VColors.textMuted),
+            const SizedBox(width: 18),
           ],
         ),
       ),

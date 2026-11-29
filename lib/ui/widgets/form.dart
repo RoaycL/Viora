@@ -330,11 +330,13 @@ class VChoice<T> extends StatelessWidget {
       final box = fieldContext?.findRenderObject() as RenderBox?;
       final overlay = Navigator.of(context).overlay?.context.findRenderObject() as RenderBox?;
       if (box == null || overlay == null) return;
-      final topLeft = box.localToGlobal(Offset(0, box.size.height + 8), ancestor: overlay);
+      // 菜单贴着这一行的右边弹出，宽度约为行宽的六成
+      final width = (box.size.width * 0.62).clamp(360.0, box.size.width);
+      final topRight = box.localToGlobal(Offset(box.size.width, box.size.height + 8), ancestor: overlay);
       final picked = await showMenu<T>(
         context: context,
-        position: RelativeRect.fromLTRB(topLeft.dx, topLeft.dy, overlay.size.width - topLeft.dx - box.size.width, 0),
-        constraints: BoxConstraints(minWidth: box.size.width, maxWidth: box.size.width),
+        position: RelativeRect.fromLTRB(topRight.dx - width, topRight.dy, overlay.size.width - topRight.dx, 0),
+        constraints: BoxConstraints(minWidth: width, maxWidth: width),
         color: const Color(0xFF1C1F28),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(VRadius.md),
@@ -344,7 +346,7 @@ class VChoice<T> extends StatelessWidget {
           for (final (v, text) in options)
             PopupMenuItem<T>(
               value: v,
-              height: 84,
+              height: 76,
               child: Row(
                 children: [
                   if (leading?.call(v) case final icon?) ...[
@@ -369,51 +371,67 @@ class VChoice<T> extends StatelessWidget {
       if (picked != null && picked != value) onChanged(picked);
     }
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(label, style: VText.caption.copyWith(color: VColors.textTertiary)),
-        const SizedBox(height: 10),
-        VFocusable(
-          semanticLabel: label,
-          semanticValue: selected?.$2,
-          radius: VRadius.md,
-          scale: 1,
-          onActivate: open,
-          builder: (context, focused) => Builder(
-            builder: (context) {
-              fieldContext = context;
-              return Container(
-                height: 84,
-                padding: const EdgeInsets.symmetric(horizontal: 28),
-                decoration: BoxDecoration(
-                  color: const Color(0x14FFFFFF),
-                  borderRadius: BorderRadius.circular(VRadius.md),
-                  border: Border.all(color: VColors.glassBorder),
+    String short(String text) {
+      final i = text.indexOf('（');
+      return i > 0 ? text.substring(0, i).trim() : text;
+    }
+
+    // 标签里括号中的说明放到标题下面一行（「起播预热量（按下播放前…）」→ 标题 + 小字）
+    final paren = label.indexOf('（');
+    final title = paren > 0 && label.endsWith('）') ? label.substring(0, paren) : label;
+    final note = paren > 0 && label.endsWith('）') ? label.substring(paren + 1, label.length - 1) : null;
+    return VFocusable(
+      semanticLabel: label,
+      semanticValue: selected?.$2,
+      radius: VRadius.md,
+      scale: 1,
+      onActivate: open,
+      builder: (context, focused) => Builder(
+        builder: (context) {
+          fieldContext = context;
+          return Container(
+            constraints: const BoxConstraints(minHeight: 72),
+            padding: const EdgeInsets.fromLTRB(24, 12, 16, 12),
+            decoration: BoxDecoration(
+              color: focused ? const Color(0x29FFFFFF) : const Color(0x0DFFFFFF),
+              borderRadius: BorderRadius.circular(VRadius.md),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(title, style: VText.label),
+                      if (note != null) Text(note, style: VText.small.copyWith(color: VColors.textTertiary)),
+                    ],
+                  ),
                 ),
-                child: Row(
-                  children: [
-                    if (selected != null)
-                      if (leading?.call(selected.$1) case final icon?) ...[
-                        SizedBox.square(dimension: 30, child: icon),
-                        const SizedBox(width: 14),
-                      ],
-                    Expanded(
-                      child: Text(
-                        selected?.$2 ?? '',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: VText.label.copyWith(color: Colors.white),
-                      ),
-                    ),
-                    const Icon(Icons.expand_more_rounded, size: 40, color: VColors.textSecondary),
+                const SizedBox(width: 16),
+                if (selected != null)
+                  if (leading?.call(selected.$1) case final icon?) ...[
+                    SizedBox.square(dimension: 28, child: icon),
+                    const SizedBox(width: 10),
                   ],
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 260),
+                  child: Text(
+                    // 当前值只显示括号前的部分（「自动（ExoPlayer，失败换 mpv）」→「自动」），完整说明在菜单里
+                    short(selected?.$2 ?? ''),
+                    maxLines: 2,
+                    textAlign: TextAlign.right,
+                    overflow: TextOverflow.ellipsis,
+                    style: VText.label.copyWith(fontSize: 21, color: VColors.textSecondary),
+                  ),
                 ),
-              );
-            },
-          ),
-        ),
-      ],
+                const SizedBox(width: 4),
+                const Icon(Icons.unfold_more_rounded, size: 32, color: VColors.textTertiary),
+              ],
+            ),
+          );
+        },
+      ),
     );
   }
 
