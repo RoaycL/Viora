@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// 运行平台的操作方式（docs/07-input-control.md §0）。
@@ -10,17 +11,72 @@ enum PlatformProfile {
   /// Android TV：遥控器（D-pad）为主，界面上不放返回按钮，用屏幕键盘输入
   tv,
 
+  /// 安卓手机 / 平板：触屏为主，底部导航栏，竖屏横屏都能用；播放时自动横屏，手势调进度、亮度、音量
+  phone,
+
   /// Windows：键盘 + 鼠标，界面上有返回按钮、窗口按钮，支持悬停、滚轮、拖动、物理键盘输入
   desktop;
 
+  /// 安卓启动时先当电视，[detect] 再按设备和「界面模式」设置改成手机
   static PlatformProfile current = !kIsWeb && Platform.isAndroid ? tv : desktop;
 
-  /// 测试用：模拟电视 / 电脑的操作逻辑
+  /// 测试用：模拟电视 / 手机 / 电脑的操作逻辑
   @visibleForTesting
   static set debugOverride(PlatformProfile p) => current = p;
 
   static bool get isTv => current == tv;
+  static bool get isPhone => current == phone;
   static bool get isDesktop => current == desktop;
+
+  /// 安卓（电视或手机）：系统返回键 / 返回手势、退到后台暂停、系统音量这些安卓共有的行为
+  static bool get isAndroid => current != desktop;
+
+  static const _modeKey = 'viora.android.uiMode';
+
+  /// 「界面模式」设置（只在安卓上有，只存在本机；改了重启应用后生效）
+  static final uiMode = ValueNotifier(AndroidUiMode.auto);
+
+  /// 自动识别出的设备类型（不看设置）：设置页显示「自动（当前：手机）」
+  static PlatformProfile detected = tv;
+
+  /// 安卓：读「界面模式」设置；自动时问系统是不是电视（电视模式、Leanback、没有触摸屏）
+  static Future<void> detect() async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      final saved = (await SharedPreferences.getInstance()).getString(_modeKey);
+      uiMode.value = AndroidUiMode.values.firstWhere((m) => m.name == saved, orElse: () => AndroidUiMode.auto);
+    } catch (_) {}
+    try {
+      final tvDevice = await const MethodChannel('viora/device').invokeMethod<bool>('isTv');
+      detected = tvDevice == false ? phone : tv;
+    } catch (_) {
+      // 旧版原生代码 / 读取失败：仍按电视
+      detected = tv;
+    }
+    current = switch (uiMode.value) {
+      AndroidUiMode.auto => detected,
+      AndroidUiMode.tv => tv,
+      AndroidUiMode.phone => phone,
+    };
+  }
+
+  static Future<void> setUiMode(AndroidUiMode mode) async {
+    uiMode.value = mode;
+    try {
+      await (await SharedPreferences.getInstance()).setString(_modeKey, mode.name);
+    } catch (_) {}
+  }
+}
+
+/// 安卓「界面模式」：自动识别，或者手动指定电视 / 手机（识别错了时用）
+enum AndroidUiMode {
+  auto('自动'),
+  tv('电视'),
+  phone('手机 / 平板');
+
+  const AndroidUiMode(this.label);
+
+  final String label;
 }
 
 /// 电视「流畅优先」（设置 → 通用与关于，默认开，只存在本机）。

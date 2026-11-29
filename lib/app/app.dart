@@ -22,6 +22,7 @@ import '../data/index/index_sync.dart';
 import '../features/update/update_controller.dart';
 import '../features/update/update_dialog.dart';
 
+import '../ui/nav/phone_nav_bar.dart';
 import '../ui/scale/design_scale.dart';
 import '../ui/widgets/toast.dart';
 import 'input/back_handler.dart';
@@ -69,7 +70,7 @@ class _VioraAppState extends ConsumerState<VioraApp> with WidgetsBindingObserver
   /// Android 系统的返回（没被按键处理的返回键、返回手势）：电视上一律按应用内返回处理，永远不直接关闭应用
   @override
   Future<bool> didPopRoute() async {
-    if (!PlatformProfile.isTv) return false;
+    if (!PlatformProfile.isAndroid) return false;
     // 刚由按键处理过的那次返回，松开按键时系统又转来一次：丢掉，避免一次按键退两步
     if (!BackDedup.isEchoOfKey()) _handleBack();
     return true;
@@ -199,7 +200,8 @@ class _VioraAppState extends ConsumerState<VioraApp> with WidgetsBindingObserver
 
     final shell = ShellController.instance;
     final path = _router.routerDelegate.currentConfiguration.uri.path;
-    if (shell.railHasFocus) {
+    // 手机：点过底部导航栏后焦点留在那里，返回键不用先「回到内容」
+    if (shell.railHasFocus && !PlatformProfile.isPhone) {
       if (!shell.topBar) {
         shell.focusContent();
         return;
@@ -227,15 +229,15 @@ class _VioraAppState extends ConsumerState<VioraApp> with WidgetsBindingObserver
       return;
     }
 
-    // 首页：电视上第一次按返回提示，2 秒内再按一次退出；Windows 由窗口关闭按钮退出。
-    if (!PlatformProfile.isTv) return;
+    // 首页：电视 / 手机上第一次按返回提示，2 秒内再按一次退出；Windows 由窗口关闭按钮退出。
+    if (!PlatformProfile.isAndroid) return;
     if (_exitArmed?.isActive ?? false) {
       _exitArmed!.cancel();
       SystemNavigator.pop();
       return;
     }
     _exitArmed = Timer(exitConfirmWindow, () {});
-    showToast('再按一次返回键退出 Viora');
+    showToast(PlatformProfile.isPhone ? '再返回一次退出 Viora' : '再按一次返回键退出 Viora');
   }
 
   Future<void> _flushPendingReports(ProviderContainer container) async {
@@ -306,11 +308,14 @@ class _VioraAppState extends ConsumerState<VioraApp> with WidgetsBindingObserver
             builder: (context, mini, content) => DesignScale(
               designWidth: PlatformProfile.isDesktop ? 2240 : 1920,
               minScale: PlatformProfile.isDesktop && !mini ? 0.6 : 0,
+              scaleFor: PlatformProfile.isPhone ? DesignScale.phoneScale : null,
               child: content!,
             ),
             child: Stack(
               children: [
                 ?child,
+                // 手机：左上角的返回按钮（子页面、详情页；播放页有自己的）。系统返回手势也一样
+                if (PlatformProfile.isPhone) PhoneBackButton(visible: _canGoBack, onBack: _handleBack),
                 const Positioned.fill(child: ToastOverlay()),
               ],
             ),

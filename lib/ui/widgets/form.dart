@@ -342,61 +342,65 @@ class VChoice<T> extends StatelessWidget {
           ],
         ),
         SizedBox(height: compact ? 8 : 10),
-        Row(
-          children: [
-            for (final (v, text) in options) ...[
-              VFocusable(
-                semanticLabel: text,
-                selected: v == value,
-                radius: 999,
-                scale: 1.05,
-                showRing: false,
-                onActivate: () => onChanged(v),
-                builder: (context, focused) {
-                  final selected = v == value;
-                  return AnimatedContainer(
-                    duration: VMotion.duration(context, VMotion.focus),
-                    height: compact ? 44 : 60,
-                    padding: EdgeInsets.symmetric(horizontal: compact ? 22 : 30),
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: focused
-                          ? Colors.white
-                          : (selected
-                                ? Color(compact ? 0x29FFFFFF : 0x33FFFFFF)
-                                : Color(compact ? 0x0AFFFFFF : 0x0DFFFFFF)),
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(
-                        color: selected && !focused
-                            ? Color(compact ? 0xB3FFFFFF : 0xFFFFFFFF)
-                            : const Color(0x00000000),
-                        width: compact ? 1.5 : 2,
-                      ),
+        _chips(compact, [
+          for (final (v, text) in options)
+            VFocusable(
+              semanticLabel: text,
+              selected: v == value,
+              radius: 999,
+              scale: 1.05,
+              showRing: false,
+              onActivate: () => onChanged(v),
+              builder: (context, focused) {
+                final selected = v == value;
+                return AnimatedContainer(
+                  duration: VMotion.duration(context, VMotion.focus),
+                  height: compact ? 44 : 60,
+                  padding: EdgeInsets.symmetric(horizontal: compact ? 22 : 30),
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: focused
+                        ? Colors.white
+                        : (selected
+                              ? Color(compact ? 0x29FFFFFF : 0x33FFFFFF)
+                              : Color(compact ? 0x0AFFFFFF : 0x0DFFFFFF)),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(
+                      color: selected && !focused ? Color(compact ? 0xB3FFFFFF : 0xFFFFFFFF) : const Color(0x00000000),
+                      width: compact ? 1.5 : 2,
                     ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (leading?.call(v) case final icon?) ...[
-                          SizedBox.square(dimension: compact ? 22 : 30, child: icon),
-                          SizedBox(width: compact ? 8 : 12),
-                        ],
-                        Text(
-                          text,
-                          style: VText.label.copyWith(
-                            fontSize: compact ? 18 : null,
-                            color: focused ? const Color(0xFF0B0C10) : Colors.white,
-                            fontWeight: selected ? (compact ? FontWeight.w600 : FontWeight.w700) : FontWeight.w400,
-                          ),
-                        ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (leading?.call(v) case final icon?) ...[
+                        SizedBox.square(dimension: compact ? 22 : 30, child: icon),
+                        SizedBox(width: compact ? 8 : 12),
                       ],
-                    ),
-                  );
-                },
-              ),
-              SizedBox(width: compact ? 10 : 14),
-            ],
-          ],
-        ),
+                      Text(
+                        text,
+                        style: VText.label.copyWith(
+                          fontSize: compact ? 18 : null,
+                          color: focused ? const Color(0xFF0B0C10) : Colors.white,
+                          fontWeight: selected ? (compact ? FontWeight.w600 : FontWeight.w700) : FontWeight.w400,
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+        ]),
+      ],
+    );
+  }
+
+  /// 选项一行排开；手机放不下时换行
+  static Widget _chips(bool compact, List<Widget> chips) {
+    if (PlatformProfile.isPhone) return Wrap(spacing: 14, runSpacing: 12, children: chips);
+    return Row(
+      children: [
+        for (final c in chips) ...[c, SizedBox(width: compact ? 10 : 14)],
       ],
     );
   }

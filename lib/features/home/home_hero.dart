@@ -91,7 +91,13 @@ class HomeHero extends StatefulWidget {
 
   /// 有续播时为整行留空间；大字/较矮窗口优先保证 Hero 可读，允许内容继续向下滚动。
   static double heightOf(BuildContext context, {double reserveBelow = 0}) {
-    final viewport = MediaQuery.sizeOf(context).height;
+    final size = MediaQuery.sizeOf(context);
+    final viewport = size.height;
+    // 手机竖屏：大图占屏幕六成，下面露出第一行
+    if (PlatformProfile.isPhone && size.height > size.width) {
+      final h = math.max(760.0, viewport * 0.6);
+      return reserveBelow > 0 ? math.min(h, math.max(760.0, viewport - reserveBelow)) : h;
+    }
     final minimum = 600.0 + MediaQuery.textScalerOf(context).scale(280) - 280;
     final preferred = (viewport * 0.68).clamp(minimum, math.max(minimum, 1100.0)).toDouble();
     return reserveBelow > 0 ? math.min(preferred, math.max(minimum, viewport - reserveBelow)) : preferred;
@@ -130,14 +136,14 @@ class HomeHeroState extends State<HomeHero> with WidgetsBindingObserver implemen
 
   bool get hasFocus => _nodes.any((n) => n.hasFocus);
 
-  int get _actions => !PlatformProfile.isDesktop && _entry.onPlay != null ? 2 : 1;
+  int get _actions => PlatformProfile.isTv && _entry.onPlay != null ? 2 : 1;
   bool get _carousel => widget.showCarousel && widget.items.length > 1;
   HeroEntry get _entry => widget.items[widget.index.clamp(0, widget.items.length - 1)];
   int get _navigationIndex => widget.pendingIndex ?? widget.index;
 
   @override
   /// Windows 没有左右 / 暂停按钮（右下角是小圆点，鼠标点），焦点行里只有主按钮或封面本身
-  int get length => _actions + (_carousel && !PlatformProfile.isDesktop ? 3 : 0);
+  int get length => _actions + (_carousel && PlatformProfile.isTv ? 3 : 0);
 
   @override
   FocusNode nodeAt(int index) => _nodes[index < _actions ? index : index - _actions + _prev];
@@ -244,7 +250,8 @@ class HomeHeroState extends State<HomeHero> with WidgetsBindingObserver implemen
   @override
   Widget build(BuildContext context) {
     final t = _entry;
-    final desktop = PlatformProfile.isDesktop;
+    // 手机和 Windows 一样按指针操作：点大图进详情，左右滑切换，右下角小圆点
+    final desktop = PlatformProfile.isDesktop || PlatformProfile.isPhone;
     final compact = (widget.height ?? HomeHero.heightOf(context)) < 740;
     final infoWidth = math.min(900.0, MediaQuery.sizeOf(context).width - VSpace.contentLeft - VSpace.safeH);
     final reduced = VMotion.reduced(context);

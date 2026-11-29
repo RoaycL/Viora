@@ -138,9 +138,13 @@ class PlayerOsd extends StatelessWidget {
             onExit: (_) => onHoverControls(false),
             child: Row(
               children: [
-                // Windows 用鼠标点关闭；电视用遥控器返回键
-                if (desktop) ...[
-                  OsdIconButton(icon: Icons.close_rounded, label: '关闭', onPressed: onBack),
+                // Windows 用鼠标点关闭；手机点左上角返回；电视用遥控器返回键
+                if (desktop || PlatformProfile.isPhone) ...[
+                  OsdIconButton(
+                    icon: desktop ? Icons.close_rounded : Icons.arrow_back_rounded,
+                    label: desktop ? '关闭' : '返回',
+                    onPressed: onBack,
+                  ),
                   const SizedBox(width: 16),
                 ],
                 Expanded(

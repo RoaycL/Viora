@@ -12,6 +12,7 @@ import '../../app/desktop_tray.dart';
 import '../../app/input/back_handler.dart';
 import '../../app/input/intents.dart';
 import '../../app/platform_profile.dart';
+import '../../core/platform/device_controls.dart';
 import '../../app/theme.dart';
 import '../../app/window_frame.dart';
 import '../../core/log/app_log.dart';
@@ -59,6 +60,7 @@ import '../danmaku/danmaku_service.dart';
 import '../segments/segment_service.dart';
 import 'mini_player.dart';
 import 'player_osd.dart';
+import 'touch_gestures.dart';
 import 'slider_adjuster.dart';
 
 /// 连续自动播放（片尾倒计时结束、播完自动下一集，中间没有任何按键 / 点击）了几集：到 3 集时问「还在观看吗？」
@@ -147,7 +149,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
   /// 进度也在继续走。回到应用后保持暂停，由用户按 OK 继续。Windows 最小化后照常播放（后台听声音）
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (!PlatformProfile.isTv) return;
+    if (!PlatformProfile.isAndroid) return;
     if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
       if (_state.playing) _engine?.pause();
     }
@@ -300,6 +302,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
       return _stopReport ?? Future<void>.value();
     });
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    // 手机：播放时横屏
+    unawaited(DeviceControls.enterPlayer());
     // 视频画面要实时更新：播放时调整窗口大小不用界面快照
     DesignScale.snapshotAllowed.value = false;
     _progressTimer = Timer.periodic(const Duration(seconds: 10), (_) {
@@ -308,8 +312,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
     _start();
     _armSleepTimer();
     _focus.addListener(_keepFocus);
-    // 电视：播放时暂停后台索引同步，不和播放抢带宽和 CPU
-    if (PlatformProfile.isTv) {
+    // 电视 / 手机：播放时暂停后台索引同步，不和播放抢带宽和 CPU
+    if (PlatformProfile.isAndroid) {
       _holdsIndexSync = true;
       IndexSyncGate.hold();
     }
@@ -1521,6 +1525,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
     // 退出播放时窗口恢复成进来前的样子：先退小窗，再恢复全屏和最大化
     // （连播 / 换服务器时已在 _handoffTo 交给下一个播放页）
     if (!handoff) {
+      // 手机：恢复页面的屏幕方向，亮度回到跟随系统
+      unawaited(DeviceControls.exitPlayer());
       final full = _entryFullScreen, max = _entryMaximized;
       unawaited(() async {
         await MiniPlayerWindow.exit();
@@ -1980,6 +1986,84 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
     _engine?.seek(to);
     _showOsd();
     _report();
+  }
+
+  // ───────────────────────── 手机手势 ─────────────────────────
+
+  /// 单击：关面板 / 显示或隐藏控制栏
+  void _touchTap() {
+    if (_panel != OsdPanel.none) {
+      _closePanel();
+    } else if (_osd) {
+      _osdTimer?.cancel();
+      setState(() => _osd = false);
+    } else {
+      _showOsd();
+    }
+  }
+
+  /// 双击：两侧快退 / 快进一个步长，中间暂停 / 播放
+  void _touchDoubleTap(int side) {
+    if (side == 0) {
+      _togglePlay();
+      return;
+    }
+    final step = Duration(seconds: ref.read(configProvider).playback.seekStepSeconds);
+    _seekBy(side < 0 ? -step : step);
+    showToast(
+      side < 0 ? '快退 ${step.inSeconds} 秒' : '快进 ${step.inSeconds} 秒',
+      duration: const Duration(milliseconds: 800),
+    );
+  }
+
+  Duration? _touchSeekBase;
+
+  void _touchSeekStart() {
+    _seekTimer?.cancel();
+    _touchSeekBase = _pendingSeek ?? _state.position;
+    _showOsd(sticky: true);
+  }
+
+  /// 划过整个画面宽度 = 片长的四分之一（至少 1.5 分钟、最多 10 分钟）
+  void _touchSeekUpdate(double fraction) {
+    final base = _touchSeekBase;
+    final duration = _state.duration;
+    if (base == null || duration <= Duration.zero) return;
+    final spanMs = (duration.inMilliseconds / 4).clamp(90000, 600000);
+    var target = base + Duration(milliseconds: (fraction * spanMs).round());
+    if (target < Duration.zero) target = Duration.zero;
+    if (target > duration) target = duration - const Duration(seconds: 1);
+    setState(() => _pendingSeek = target);
+  }
+
+  void _touchSeekEnd(bool commit) {
+    _touchSeekBase = null;
+    final target = _pendingSeek;
+    if (!mounted) return;
+    if (commit && target != null) {
+      _seekTo(target);
+    } else {
+      setState(() => _pendingSeek = null);
+      _armOsdTimer();
+    }
+  }
+
+  /// 长按 2 倍速，松开恢复原来的速度
+  double? _rateBeforeHold;
+
+  void _touchFastStart() {
+    if (!_state.playing || _rateBeforeHold != null) return;
+    _rateBeforeHold = _state.rate;
+    _engine?.setRate(2);
+    showToast('2 倍速播放中', duration: const Duration(seconds: 30));
+  }
+
+  void _touchFastEnd() {
+    final rate = _rateBeforeHold;
+    if (rate == null) return;
+    _rateBeforeHold = null;
+    _engine?.setRate(rate);
+    showToast('恢复 ${rate}x', duration: const Duration(milliseconds: 600));
   }
 
   void _togglePlay() {
@@ -2911,18 +2995,28 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
                           _setVolume(_volume + (e.scrollDelta.dy < 0 ? 0.05 : -0.05));
                         }
                       },
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: () {
-                          if (_panel != OsdPanel.none) {
-                            _closePanel();
-                          } else {
-                            _togglePlay();
-                          }
-                        },
-                        onDoubleTap: PlatformProfile.isDesktop && !mini ? toggleFullScreen : null,
-                        onSecondaryTap: mini ? null : _openMenu,
-                      ),
+                      child: PlatformProfile.isPhone
+                          ? PlayerTouchLayer(
+                              onTap: _touchTap,
+                              onDoubleTap: _touchDoubleTap,
+                              onSeekStart: _touchSeekStart,
+                              onSeekUpdate: _touchSeekUpdate,
+                              onSeekEnd: _touchSeekEnd,
+                              onLongPressStart: _touchFastStart,
+                              onLongPressEnd: _touchFastEnd,
+                            )
+                          : GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () {
+                                if (_panel != OsdPanel.none) {
+                                  _closePanel();
+                                } else {
+                                  _togglePlay();
+                                }
+                              },
+                              onDoubleTap: PlatformProfile.isDesktop && !mini ? toggleFullScreen : null,
+                              onSecondaryTap: mini ? null : _openMenu,
+                            ),
                     ),
                   ),
                   if (_error != null)

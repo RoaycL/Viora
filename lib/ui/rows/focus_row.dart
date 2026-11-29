@@ -71,6 +71,19 @@ class FocusRow extends StatefulWidget {
 }
 
 class _FocusRowState extends State<FocusRow> implements RevealableFocusRow {
+  /// 手机：卡片整体缩小到 0.76（竖屏一行露出三张多海报），间距也收窄
+  static double get _k => PlatformProfile.isPhone ? 0.76 : 1.0;
+  double get _extent => widget.itemExtent * _k;
+  double get _gap => PlatformProfile.isPhone ? widget.gap * 0.67 : widget.gap;
+
+  Widget _scaled(Widget child) => _k == 1
+      ? child
+      : FittedBox(
+          fit: BoxFit.fitWidth,
+          alignment: Alignment.topLeft,
+          child: SizedBox(width: widget.itemExtent, height: widget.height, child: child),
+        );
+
   late final ScrollController _scroll;
   final _nodes = <Object, FocusNode>{};
   RowFocusController? _controller;
@@ -101,7 +114,7 @@ class _FocusRowState extends State<FocusRow> implements RevealableFocusRow {
     var node = nodeAt(index);
     if (node.context != null) return node;
     if (!_scroll.hasClients) return null;
-    _scroll.jumpTo((index * (widget.itemExtent + widget.gap)).clamp(0.0, _scroll.position.maxScrollExtent));
+    _scroll.jumpTo((index * (_extent + _gap)).clamp(0.0, _scroll.position.maxScrollExtent));
     await WidgetsBinding.instance.endOfFrame;
     if (!mounted || index >= length) return null;
     node = nodeAt(index);
@@ -123,7 +136,7 @@ class _FocusRowState extends State<FocusRow> implements RevealableFocusRow {
     super.initState();
     _remembered = widget.itemCount == 0 ? 0 : widget.initialIndex.clamp(0, widget.itemCount - 1);
     _scroll = ScrollController(
-      initialScrollOffset: _remembered * (widget.itemExtent + widget.gap),
+      initialScrollOffset: _remembered * (_extent + _gap),
       keepScrollOffset: widget.itemKeys == null,
     );
     if (_reveal) {
@@ -140,7 +153,7 @@ class _FocusRowState extends State<FocusRow> implements RevealableFocusRow {
   /// 第一次布局前先按屏幕宽度估计哪些卡片在画面里（它们直接显示，不闪一下），布局后再按实际宽度校正
   void _estimateRevealed() {
     if (!_reveal || _revealed.value >= 0 || widget.itemCount == 0) return;
-    final stride = widget.itemExtent + widget.gap;
+    final stride = _extent + _gap;
     final offset = _remembered * stride;
     _revealed.value = ((offset + MediaQuery.sizeOf(context).width - widget.leading) / stride).floor().clamp(
       0,
@@ -163,7 +176,7 @@ class _FocusRowState extends State<FocusRow> implements RevealableFocusRow {
   void _revealVisible({bool initial = false}) {
     if (!mounted || !_scroll.hasClients || !_scroll.position.hasViewportDimension) return;
     final p = _scroll.position;
-    final last = ((p.pixels + p.viewportDimension - widget.leading) / (widget.itemExtent + widget.gap)).floor().clamp(
+    final last = ((p.pixels + p.viewportDimension - widget.leading) / (_extent + _gap)).floor().clamp(
       -1,
       widget.itemCount - 1,
     );
@@ -221,7 +234,7 @@ class _FocusRowState extends State<FocusRow> implements RevealableFocusRow {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         if (focusedMoved && _scroll.hasClients) {
-          _scroll.jumpTo((moved * (widget.itemExtent + widget.gap)).clamp(0.0, _scroll.position.maxScrollExtent));
+          _scroll.jumpTo((moved * (_extent + _gap)).clamp(0.0, _scroll.position.maxScrollExtent));
         }
         final retired = _nodes.keys.where((k) => !widget.itemKeys!.contains(k) && _nodes[k]!.context == null).toList();
         for (final key in retired) {
@@ -251,7 +264,7 @@ class _FocusRowState extends State<FocusRow> implements RevealableFocusRow {
 
     if (_scroll.hasClients) {
       final position = _scroll.position;
-      final target = (index * (widget.itemExtent + widget.gap)).clamp(0.0, position.maxScrollExtent);
+      final target = (index * (_extent + _gap)).clamp(0.0, position.maxScrollExtent);
       if (VMotion.reduced(context)) {
         _scroll.jumpTo(target);
       } else {
@@ -309,7 +322,7 @@ class _FocusRowState extends State<FocusRow> implements RevealableFocusRow {
         ClipRect(
           clipper: _LeftEdgeClipper(widget.leading - FocusRow.focusBleed),
           child: SizedBox(
-            height: widget.height + FocusRow.focusBleed * 2,
+            height: widget.height * _k + FocusRow.focusBleed * 2,
             child: NotificationListener<ScrollMetricsNotification>(
               // 窗口变宽（最大化、拖大窗口）时画面里多出来的卡片直接显示，不等滚动
               // （只看画面宽度：滚动时列表估算的总长度也会变，那时要照常播放浮现动画）
@@ -339,19 +352,21 @@ class _FocusRowState extends State<FocusRow> implements RevealableFocusRow {
                           final i = widget.itemKeys!.indexOf((key as ValueKey<Object>).value);
                           return i < 0 ? null : i;
                         },
-                  separatorBuilder: (_, _) => SizedBox(width: widget.gap),
+                  separatorBuilder: (_, _) => SizedBox(width: _gap),
                   itemBuilder: (context, index) => SizedBox(
                     key: widget.itemKeys == null ? null : ValueKey(widget.itemKeys![index]),
-                    width: widget.itemExtent,
-                    child: _reveal
-                        ? _RiseIn(
-                            index: index,
-                            revealed: _revealed,
-                            startAt: () => _revealAt[index],
-                            clock: _revealClock,
-                            child: widget.itemBuilder(context, index, nodeAt(index)),
-                          )
-                        : widget.itemBuilder(context, index, nodeAt(index)),
+                    width: _extent,
+                    child: _scaled(
+                      _reveal
+                          ? _RiseIn(
+                              index: index,
+                              revealed: _revealed,
+                              startAt: () => _revealAt[index],
+                              clock: _revealClock,
+                              child: widget.itemBuilder(context, index, nodeAt(index)),
+                            )
+                          : widget.itemBuilder(context, index, nodeAt(index)),
+                    ),
                   ),
                 ),
               ),

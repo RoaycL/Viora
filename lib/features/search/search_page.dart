@@ -271,7 +271,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
       textInputAction: TextInputAction.search,
       onSubmitted: (_) => _search(),
     );
-    if (PlatformProfile.isDesktop) return _desktop(context, typed, hasQuery);
+    if (!PlatformProfile.isTv) return _desktop(context, typed, hasQuery);
     return FocusAutoScroll(
       child: Padding(
         padding: EdgeInsets.fromLTRB(VSpace.contentLeft, VSpace.pageTop, 0, 0),
@@ -330,7 +330,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
                 scrollCacheExtent: ScrollCacheExtent.pixels(PlatformProfile.isTv ? 800 : 400),
                 slivers: [
                   SliverPadding(
-                    padding: const EdgeInsets.only(right: VSpace.safeH, top: 110, bottom: 200),
+                    padding: EdgeInsets.only(right: VSpace.safeH, top: 110, bottom: 200),
                     sliver: hasQuery && _results.isEmpty && !_searchingRemote
                         ? SliverToBoxAdapter(
                             child: Text('没有找到相关内容', style: VText.label.copyWith(color: VColors.textTertiary)),

@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/desktop_prefs.dart';
 import '../../app/desktop_tray.dart';
+import '../../app/input/back_handler.dart';
 import '../../app/platform_profile.dart';
 import '../../app/theme.dart';
 import '../../app/window_frame.dart' show isDesktopWindow;
@@ -58,6 +59,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   late final _tmdbKey = TextEditingController();
   late final _tmdbBase = TextEditingController();
   _Category _category = _Category.playback;
+
+  /// 手机竖屏：先列出分类，点进去整屏显示这一类的设置（返回回到分类列表）
+  bool _phoneOpen = false;
+
+  void _openPhone(_Category c) => setState(() {
+    _category = c;
+    _phoneOpen = true;
+  });
 
   /// Windows：左上角的设置搜索
   late final _search = TextEditingController()..addListener(() => setState(() {}));
@@ -350,6 +359,80 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     ],
   ];
 
+  /// 手机：分类列表（上面一个搜索框）
+  Widget _phoneList() {
+    final query = _search.text.trim();
+    return ListView(
+      padding: EdgeInsets.fromLTRB(VSpace.contentLeft, VSpace.pageTop, VSpace.safeH, 60),
+      children: [
+        const Text('设置', style: VText.h1),
+        const SizedBox(height: 28),
+        _SearchBox(controller: _search),
+        const SizedBox(height: 24),
+        if (query.isEmpty)
+          Glass(
+            radius: VRadius.panel,
+            child: Column(
+              children: [
+                for (final (i, c) in _Category.values.indexed) ...[
+                  if (i > 0) const Divider(height: 1, thickness: 1, indent: 84, color: VColors.glassBorder),
+                  _PhoneCategoryRow(category: c, onSelect: () => _openPhone(c)),
+                ],
+              ],
+            ),
+          )
+        else
+          ..._searchResults(query),
+      ],
+    );
+  }
+
+  /// 手机：一类设置整屏显示，左上角返回分类列表（系统返回手势也一样）
+  Widget _phoneSection(Widget section) {
+    void close() => setState(() => _phoneOpen = false);
+    return BackHandler(
+      onBack: () {
+        close();
+        return true;
+      },
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: EdgeInsets.fromLTRB(VSpace.safeH - 12, VSpace.phoneTopInset + 12, VSpace.safeH, 8),
+            child: Row(
+              children: [
+                Semantics(
+                  button: true,
+                  label: '返回',
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: close,
+                    child: const SizedBox(
+                      width: 76,
+                      height: 76,
+                      child: Icon(Icons.arrow_back_rounded, size: 40, color: Colors.white),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(_category.label, style: VText.h2),
+              ],
+            ),
+          ),
+          Expanded(
+            child: FocusAutoScroll(
+              child: SingleChildScrollView(
+                padding: EdgeInsets.fromLTRB(VSpace.contentLeft, 8, VSpace.safeH, 80),
+                child: section,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   List<Widget> _searchResults(String query) {
     final hits = _searchSettings(query);
     if (hits.isEmpty) {
@@ -366,7 +449,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           entry: h,
           onSelect: () {
             _search.clear();
-            setState(() => _category = h.category);
+            if (PlatformProfile.isPhone) {
+              _openPhone(h.category);
+            } else {
+              setState(() => _category = h.category);
+            }
           },
         ),
         const SizedBox(height: 6),
@@ -486,7 +573,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   );
             },
           ),
-          if (PlatformProfile.isTv) ...[
+          if (PlatformProfile.isAndroid) ...[
             const SizedBox(height: 24),
             VChoice<EnginePreference>(
               label: '播放内核（Android）',
@@ -701,6 +788,23 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       _Section(
         title: _Category.display.label,
         children: [
+          // 仅安卓：电视 / 手机界面（识别错了时手动改，重启后生效）
+          if (PlatformProfile.isAndroid) ...[
+            ValueListenableBuilder<AndroidUiMode>(
+              valueListenable: PlatformProfile.uiMode,
+              builder: (context, mode, _) => VChoice<AndroidUiMode>(
+                label:
+                    '界面模式（自动识别为「${PlatformProfile.detected == PlatformProfile.tv ? '电视' : '手机 / 平板'}」；改了之后重新打开 Viora 生效）',
+                options: [for (final m in AndroidUiMode.values) (m, m.label)],
+                value: mode,
+                onChanged: (m) async {
+                  await PlatformProfile.setUiMode(m);
+                  showToast('重新打开 Viora 后生效');
+                },
+              ),
+            ),
+            const SizedBox(height: 24),
+          ],
           // 仅电视：低配模式（默认开，只存在本机）
           if (PlatformProfile.isTv) ...[
             ValueListenableBuilder<bool>(
@@ -844,6 +948,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     ];
     final current = _category.index.clamp(0, sections.length - 1);
 
+    if (PlatformProfile.isPhone && MediaQuery.sizeOf(context).width < 1100) {
+      return InfoTipScope(child: _phoneOpen ? _phoneSection(sections[current]) : _phoneList());
+    }
+
     return InfoTipScope(
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -957,6 +1065,7 @@ const _settingIndex = <_SettingIndexEntry>[
   _SettingIndexEntry('配置备份', _Category.sync, '导入 导出 备份 文件'),
   _SettingIndexEntry('WebDAV 同步', _Category.sync, 'WebDAV 坚果云 同步 云'),
   // 界面与窗口
+  _SettingIndexEntry('界面模式', _Category.display, '电视 手机 平板 竖屏 触屏 布局'),
   _SettingIndexEntry('流畅优先', _Category.display, '低配 动画 毛玻璃 性能 电视'),
   _SettingIndexEntry('打开软件时全屏', _Category.display, '全屏 启动'),
   _SettingIndexEntry('开始播放时全屏', _Category.display, '全屏 播放'),
@@ -983,11 +1092,13 @@ List<_SettingIndexEntry> _searchSettings(String query) {
   final words = query.toLowerCase().split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
   if (words.isEmpty) return const [];
   final tv = PlatformProfile.isTv;
+  final android = PlatformProfile.isAndroid;
   return [
     for (final e in _settingIndex)
-      // 电视上没有的 Windows 专属设置不列出来
-      if (!(tv && e.category == _Category.display && e.title != '流畅优先') &&
-          !(!tv && const {'流畅优先', '播放内核', '自动帧率切换', '隧道播放'}.contains(e.title)))
+      // 安卓上没有的 Windows 专属设置、Windows 上没有的安卓专属设置不列出来
+      if (!(android && e.category == _Category.display && !const {'流畅优先', '界面模式'}.contains(e.title)) &&
+          !(!tv && e.title == '流畅优先') &&
+          !(!android && const {'界面模式', '播放内核', '自动帧率切换', '隧道播放'}.contains(e.title)))
         if (words.every('${e.title} ${e.category.label} ${e.keywords}'.toLowerCase().contains)) e,
   ];
 }
@@ -1085,6 +1196,37 @@ enum _Category {
   const _Category(this.label, this.icon);
   final String label;
   final IconData icon;
+}
+
+/// 手机设置首页的一行分类：图标、名字、右箭头
+class _PhoneCategoryRow extends StatelessWidget {
+  const _PhoneCategoryRow({required this.category, required this.onSelect});
+
+  final _Category category;
+  final VoidCallback onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    return VFocusable(
+      semanticLabel: category.label,
+      radius: VRadius.md,
+      scale: 1,
+      onActivate: onSelect,
+      builder: (context, focused) => SizedBox(
+        height: 104,
+        child: Row(
+          children: [
+            const SizedBox(width: 28),
+            Icon(category.icon, size: 36, color: VColors.accent),
+            const SizedBox(width: 20),
+            Expanded(child: Text(category.label, style: VText.label.copyWith(fontSize: 26))),
+            const Icon(Icons.chevron_right_rounded, size: 36, color: VColors.textTertiary),
+            const SizedBox(width: 20),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 /// 左侧分类：OK / 点击选中；遥控器移动焦点时直接切换内容

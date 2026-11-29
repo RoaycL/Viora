@@ -348,7 +348,7 @@ class _TmdbDetailState extends ConsumerState<_TmdbDetail> {
         ),
         const SizedBox(height: 24),
         ...tmdbExtraRows(t, firstRow: 3 + SourcesSection.rows),
-        const EndOfPage(leading: VSpace.safeH),
+        EndOfPage(leading: VSpace.safeH),
       ],
     );
   }
@@ -389,7 +389,7 @@ class _EpisodeRow extends ConsumerWidget {
     );
     if (eps.isEmpty) {
       return Padding(
-        padding: const EdgeInsets.fromLTRB(VSpace.safeH, 8, VSpace.safeH, 8),
+        padding: EdgeInsets.fromLTRB(VSpace.safeH, 8, VSpace.safeH, 8),
         child: Text(
           async.isLoading ? '正在加载剧集…' : '没有找到这一季的剧集信息',
           style: VText.label.copyWith(color: VColors.textTertiary),
@@ -410,11 +410,11 @@ class _EpisodeRow extends ConsumerWidget {
 }
 
 /// 演职员 + 相似推荐（TMDB 详情页和媒体库详情页共用）
-List<Widget> tmdbExtraRows(TmdbTitle t, {required int firstRow, double leading = VSpace.safeH}) => [
+List<Widget> tmdbExtraRows(TmdbTitle t, {required int firstRow, double? leading}) => [
   if (t.cast.isNotEmpty)
     FocusRow(
       rowIndex: firstRow,
-      leading: leading,
+      leading: leading ?? VSpace.safeH,
       title: '演职员',
       itemCount: t.cast.length,
       itemExtent: PersonCard.size,
@@ -425,7 +425,7 @@ List<Widget> tmdbExtraRows(TmdbTitle t, {required int firstRow, double leading =
   if (t.recommendations.isNotEmpty)
     FocusRow(
       rowIndex: firstRow + 1,
-      leading: leading,
+      leading: leading ?? VSpace.safeH,
       title: '相似推荐',
       itemCount: t.recommendations.length,
       itemExtent: PosterCard.width,
