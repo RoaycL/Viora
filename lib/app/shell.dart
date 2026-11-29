@@ -217,6 +217,8 @@ class _AppShellState extends State<AppShell> {
       ),
     );
     final showSearch = _onTabRoot && _phoneSearchOn.contains(_active);
+    // 输入法弹出时：内容区缩到键盘上面（输入框能滚到看得见的地方），底部导航栏先收起来
+    final keyboard = mq.viewInsets.bottom;
     return ShellFocus(
       focusRail: focusRail,
       focusContent: focusContent,
@@ -228,7 +230,9 @@ class _AppShellState extends State<AppShell> {
             Expanded(
               child: Stack(
                 children: [
-                  Positioned.fill(child: content),
+                  Positioned.fill(
+                    child: MediaQuery.removeViewInsets(context: context, removeBottom: true, child: content),
+                  ),
                   if (showSearch)
                     Positioned(
                       right: VSpace.safeH + mq.padding.right,
@@ -242,18 +246,26 @@ class _AppShellState extends State<AppShell> {
                 ],
               ),
             ),
-            Actions(
-              actions: <Type, Action<Intent>>{
-                DirectionalFocusIntent: EdgeAwareDirectionalAction((direction) {
-                  if (direction == TraversalDirection.up) focusContent();
-                  return true;
-                }),
-              },
-              child: FocusScope(
-                node: _railScope,
-                child: PhoneNavBar(active: _active, nodes: _railNodes, onSelect: _select, bottomInset: mq.padding.bottom),
+            if (keyboard > 0)
+              SizedBox(height: keyboard)
+            else
+              Actions(
+                actions: <Type, Action<Intent>>{
+                  DirectionalFocusIntent: EdgeAwareDirectionalAction((direction) {
+                    if (direction == TraversalDirection.up) focusContent();
+                    return true;
+                  }),
+                },
+                child: FocusScope(
+                  node: _railScope,
+                  child: PhoneNavBar(
+                    active: _active,
+                    nodes: _railNodes,
+                    onSelect: _select,
+                    bottomInset: mq.padding.bottom,
+                  ),
+                ),
               ),
-            ),
           ],
         ),
       ),

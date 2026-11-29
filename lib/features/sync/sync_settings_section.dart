@@ -44,6 +44,8 @@ class SyncSettingsSection extends ConsumerWidget {
         Text(
           tv
               ? '在电视上输入服务器地址、密码、Key 很麻烦：打开「接收配置」，用手机扫码填写，或在 Windows 版 Viora 里「发送到电视」，一次把所有配置推过来。'
+              : PlatformProfile.isPhone
+              ? '把这台手机上的服务器、反向代理、TMDB、弹幕、片头片尾设置一键发送到电视；也可以接收其他设备发来的配置。'
               : '把这台电脑上的服务器、反向代理、TMDB、弹幕、片头片尾设置一键发送到电视；也可以接收手机或其他电脑发来的配置。',
           style: VText.caption.copyWith(color: VColors.textSecondary),
         ),
@@ -58,10 +60,15 @@ class SyncSettingsSection extends ConsumerWidget {
         ],
         SettingsEntry(
           title: '接收配置',
-          subtitle: tv ? '显示二维码：手机扫码填写，或 Windows 发送过来' : '从手机或其他电脑导入（Windows 可能会询问防火墙权限）',
+          subtitle: tv
+              ? '显示二维码：手机扫码填写，或 Windows 发送过来'
+              : PlatformProfile.isPhone
+              ? '从 Windows 版 Viora 或其他设备导入'
+              : '从手机或其他电脑导入（Windows 可能会询问防火墙权限）',
           onConfigure: () => showReceiveDialog(context, ref),
         ),
-        if (!tv) ...[
+        // 导出用系统的「另存为」，安卓上没有（file_selector 不支持），只在 Windows 上提供
+        if (PlatformProfile.isDesktop) ...[
           const SizedBox(height: 12),
           SettingsEntry(
             title: '配置备份',

@@ -1098,6 +1098,7 @@ List<_SettingIndexEntry> _searchSettings(String query) {
       // 安卓上没有的 Windows 专属设置、Windows 上没有的安卓专属设置不列出来
       if (!(android && e.category == _Category.display && !const {'流畅优先', '界面模式'}.contains(e.title)) &&
           !(!tv && e.title == '流畅优先') &&
+          !(android && e.title == '配置备份') &&
           !(!android && const {'界面模式', '播放内核', '自动帧率切换', '隧道播放'}.contains(e.title)))
         if (words.every('${e.title} ${e.category.label} ${e.keywords}'.toLowerCase().contains)) e,
   ];

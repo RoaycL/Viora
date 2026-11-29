@@ -78,12 +78,17 @@ class _PlayerTouchLayerState extends State<PlayerTouchLayer> {
     super.dispose();
   }
 
+  /// 竖向手势的起始亮度 / 音量还没读到：这期间只累计移动，不写入（不然会先按旧的起点跳一下）
+  bool _levelReady = false;
+
   Future<void> _beginVertical(_Drag kind) async {
     _drag = kind;
     _shownKind = kind;
+    _levelReady = false;
     final current = kind == _Drag.brightness ? await DeviceControls.brightness() : await DeviceControls.volume();
     if (!mounted || _drag != kind) return;
     _from = current ?? 0.5;
+    _levelReady = true;
     _applyVertical();
   }
 
@@ -123,7 +128,7 @@ class _PlayerTouchLayerState extends State<PlayerTouchLayer> {
       case _Drag.seek:
         widget.onSeekUpdate(_total.dx / size.width);
       case _Drag.brightness || _Drag.volume:
-        _applyVertical();
+        if (_levelReady) _applyVertical();
     }
   }
 

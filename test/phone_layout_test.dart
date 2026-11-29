@@ -97,6 +97,18 @@ void main() {
     await unmount(tester);
   });
 
+  testWidgets('输入法弹出时底部导航栏收起，内容区缩到键盘上面', (tester) async {
+    await pumpPhone(tester);
+    expect(find.byType(PhoneNavBar), findsOneWidget);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 800);
+    await tester.pumpAndSettle();
+    expect(find.byType(PhoneNavBar), findsNothing);
+    tester.view.resetViewInsets();
+    await tester.pumpAndSettle();
+    expect(find.byType(PhoneNavBar), findsOneWidget);
+    await unmount(tester);
+  });
+
   testWidgets('手机横屏也能用，底部导航栏变矮', (tester) async {
     await pumpPhone(tester, physical: const Size(2400, 1080));
     expect(tester.getSize(find.byType(PhoneNavBar)).height, 80);
