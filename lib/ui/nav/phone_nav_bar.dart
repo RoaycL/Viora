@@ -5,7 +5,8 @@ import '../../app/theme.dart';
 import '../focus/focusable.dart';
 import 'side_nav_rail.dart' show NavItem;
 
-/// 手机底部导航栏：六个一级页面，图标 + 文字，当前页面高亮。搜索在右上角（[PhoneSearchButton]）。
+/// 手机底部导航栏：四个一级页面（首页、资源库、收藏、我的），图标 + 文字，当前页面高亮。
+/// 观看记录、下载、设置都在「我的」里；搜索在首页右上角（[PhoneSearchButton]）。
 ///
 /// 底部留出系统导航栏 / 手势条的高度（[bottomInset]），背景是不透明的深色，内容不会透到下面。
 /// 接上键盘时也能用方向键：在内容最下面按 ↓ 进来，←→ 切换，↑ 回到内容。
@@ -25,17 +26,22 @@ class PhoneNavBar extends StatelessWidget {
   /// 系统导航栏的高度（画布像素）
   final double bottomInset;
 
-  static const items = [
-    NavItem.home,
-    NavItem.library,
-    NavItem.favorites,
-    NavItem.history,
-    NavItem.downloads,
-    NavItem.settings,
-  ];
+  static const items = [NavItem.home, NavItem.library, NavItem.favorites, NavItem.settings];
 
-  /// 底部导航栏上的短名字（「观看记录」放不下）
-  static String shortLabel(NavItem item) => item == NavItem.history ? '记录' : item.label;
+  /// 手机上从「我的」进去的页面（有返回按钮，返回回到「我的」）
+  static const minePaths = {'/history', '/downloads'};
+
+  /// 底部导航栏上的名字：设置页在手机上是「我的」
+  static String shortLabel(NavItem item) => item == NavItem.settings ? '我的' : item.label;
+
+  static IconData iconOf(NavItem item) => item == NavItem.settings ? Icons.person_outline_rounded : item.icon;
+
+  /// 当前页面高亮哪一项：观看记录、下载、搜索算在「我的」/ 首页下面
+  static NavItem tabFor(NavItem active) => switch (active) {
+    NavItem.history || NavItem.downloads => NavItem.settings,
+    NavItem.search => NavItem.home,
+    _ => active,
+  };
 
   /// 横屏时更矮（图标和文字左右排）
   static double heightOf(BuildContext context) {
@@ -60,12 +66,7 @@ class PhoneNavBar extends StatelessWidget {
               Expanded(
                 child: FocusTraversalOrder(
                   order: NumericFocusOrder(i.toDouble()),
-                  child: _Tab(
-                    item: item,
-                    node: nodes[item.path]!,
-                    active: item == active,
-                    onSelect: onSelect,
-                  ),
+                  child: _Tab(item: item, node: nodes[item.path]!, active: item == tabFor(active), onSelect: onSelect),
                 ),
               ),
           ],
@@ -109,7 +110,7 @@ class _Tab extends StatelessWidget {
                   color: active ? const Color(0x29A9B6FF) : const Color(0x00A9B6FF),
                   borderRadius: BorderRadius.circular(VRadius.pill),
                 ),
-                child: Icon(item.icon, size: 36, color: active ? Colors.white : color),
+                child: Icon(PhoneNavBar.iconOf(item), size: 36, color: active ? Colors.white : color),
               ),
               SizedBox(width: wide ? 8 : 0, height: wide ? 0 : 6),
               Text(

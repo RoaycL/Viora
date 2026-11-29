@@ -322,8 +322,104 @@ class VChoice<T> extends StatelessWidget {
   final ValueChanged<T> onChanged;
   final String label;
 
+  /// 手机：一个下拉框（标题在上，点开从框下面弹出选项），不再一排胶囊按钮
+  Widget _phoneDropdown(BuildContext context) {
+    final selected = options.where((o) => o.$1 == value).firstOrNull;
+    BuildContext? fieldContext;
+    Future<void> open() async {
+      final box = fieldContext?.findRenderObject() as RenderBox?;
+      final overlay = Navigator.of(context).overlay?.context.findRenderObject() as RenderBox?;
+      if (box == null || overlay == null) return;
+      final topLeft = box.localToGlobal(Offset(0, box.size.height + 8), ancestor: overlay);
+      final picked = await showMenu<T>(
+        context: context,
+        position: RelativeRect.fromLTRB(topLeft.dx, topLeft.dy, overlay.size.width - topLeft.dx - box.size.width, 0),
+        constraints: BoxConstraints(minWidth: box.size.width, maxWidth: box.size.width),
+        color: const Color(0xFF1C1F28),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(VRadius.md),
+          side: const BorderSide(color: VColors.glassBorder),
+        ),
+        items: [
+          for (final (v, text) in options)
+            PopupMenuItem<T>(
+              value: v,
+              height: 84,
+              child: Row(
+                children: [
+                  if (leading?.call(v) case final icon?) ...[
+                    SizedBox.square(dimension: 30, child: icon),
+                    const SizedBox(width: 14),
+                  ],
+                  Expanded(
+                    child: Text(
+                      text,
+                      style: VText.label.copyWith(
+                        color: v == value ? VColors.accent : Colors.white,
+                        fontWeight: v == value ? FontWeight.w700 : FontWeight.w400,
+                      ),
+                    ),
+                  ),
+                  if (v == value) const Icon(Icons.check_rounded, size: 32, color: VColors.accent),
+                ],
+              ),
+            ),
+        ],
+      );
+      if (picked != null && picked != value) onChanged(picked);
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(label, style: VText.caption.copyWith(color: VColors.textTertiary)),
+        const SizedBox(height: 10),
+        VFocusable(
+          semanticLabel: label,
+          semanticValue: selected?.$2,
+          radius: VRadius.md,
+          scale: 1,
+          onActivate: open,
+          builder: (context, focused) => Builder(
+            builder: (context) {
+              fieldContext = context;
+              return Container(
+                height: 84,
+                padding: const EdgeInsets.symmetric(horizontal: 28),
+                decoration: BoxDecoration(
+                  color: const Color(0x14FFFFFF),
+                  borderRadius: BorderRadius.circular(VRadius.md),
+                  border: Border.all(color: VColors.glassBorder),
+                ),
+                child: Row(
+                  children: [
+                    if (selected != null)
+                      if (leading?.call(selected.$1) case final icon?) ...[
+                        SizedBox.square(dimension: 30, child: icon),
+                        const SizedBox(width: 14),
+                      ],
+                    Expanded(
+                      child: Text(
+                        selected?.$2 ?? '',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: VText.label.copyWith(color: Colors.white),
+                      ),
+                    ),
+                    const Icon(Icons.expand_more_rounded, size: 40, color: VColors.textSecondary),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (PlatformProfile.isPhone) return _phoneDropdown(context);
     final (title, hint) = PlatformProfile.isDesktop && InfoTipScope.enabled(context) ? splitHint(label) : (label, null);
     final compact = InfoTipScope.compact(context);
     return Column(
@@ -395,9 +491,8 @@ class VChoice<T> extends StatelessWidget {
     );
   }
 
-  /// 选项一行排开；手机放不下时换行
+  /// 选项一行排开（手机用下拉框，见 [_phoneDropdown]）
   static Widget _chips(bool compact, List<Widget> chips) {
-    if (PlatformProfile.isPhone) return Wrap(spacing: 14, runSpacing: 12, children: chips);
     return Row(
       children: [
         for (final c in chips) ...[c, SizedBox(width: compact ? 10 : 14)],

@@ -106,7 +106,10 @@ class _AppShellState extends State<AppShell> {
     });
   }
 
-  bool get _onTabRoot => NavItem.values.any((i) => i.path == widget.location);
+  bool get _onTabRoot =>
+      NavItem.values.any((i) => i.path == widget.location) &&
+      // 手机：观看记录、下载是从「我的」进去的子页面
+      !(_phone && PhoneNavBar.minePaths.contains(widget.location));
 
   void _onBarFocus() {
     if (_topBar && _barFocused != _railScope.hasFocus) setState(() => _barFocused = _railScope.hasFocus);

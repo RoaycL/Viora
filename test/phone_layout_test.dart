@@ -78,9 +78,45 @@ void main() {
     await unmount(tester);
   });
 
+  testWidgets('底部导航栏只有四项；观看记录从「我的」进去，返回回到「我的」', (tester) async {
+    await pumpPhone(tester);
+    final nav = find.byType(PhoneNavBar);
+    for (final label in ['首页', '资源库', '收藏', '我的']) {
+      expect(find.descendant(of: nav, matching: find.text(label)), findsOneWidget);
+    }
+    expect(find.descendant(of: nav, matching: find.text('下载')), findsNothing);
+    await tester.tap(find.descendant(of: nav, matching: find.text('我的')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('观看记录'));
+    await tester.pumpAndSettle();
+    expect(find.byType(PhoneBackButton), findsOneWidget);
+    expect(find.byIcon(Icons.arrow_back_rounded), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+    await tester.pumpAndSettle();
+    expect(find.text('关于与更新'), findsOneWidget);
+    await unmount(tester);
+  });
+
+  testWidgets('手机设置的单选项是下拉框：点开选一项', (tester) async {
+    await pumpPhone(tester);
+    await tester.tap(find.descendant(of: find.byType(PhoneNavBar), matching: find.text('我的')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('播放'));
+    await tester.pumpAndSettle();
+    expect(find.text('256 MB'), findsOneWidget);
+    expect(find.text('512 MB'), findsNothing);
+    await tester.tap(find.text('256 MB'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('512 MB').last);
+    await tester.pumpAndSettle();
+    expect(find.text('512 MB'), findsOneWidget);
+    expect(find.text('256 MB'), findsNothing);
+    await unmount(tester);
+  });
+
   testWidgets('手机设置：先列分类，点进去整屏显示，返回回到分类列表', (tester) async {
     await pumpPhone(tester);
-    await tester.tap(find.descendant(of: find.byType(PhoneNavBar), matching: find.text('设置')));
+    await tester.tap(find.descendant(of: find.byType(PhoneNavBar), matching: find.text('我的')));
     await tester.pumpAndSettle();
     expect(find.text('关于与更新'), findsOneWidget);
     expect(find.text('播放预加载'), findsNothing);

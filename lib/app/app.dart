@@ -88,7 +88,10 @@ class _VioraAppState extends ConsumerState<VioraApp> with WidgetsBindingObserver
       return;
     }
     // 详情页、播放页是压栈打开的（路径不变），所以还要看能不能 pop
-    _canGoBack.value = _router.canPop() || !_tabRoots.contains(_router.routerDelegate.currentConfiguration.uri.path);
+    final path = _router.routerDelegate.currentConfiguration.uri.path;
+    // 手机：观看记录、下载从「我的」进去，有返回按钮
+    final root = _tabRoots.contains(path) && !(PlatformProfile.isPhone && PhoneNavBar.minePaths.contains(path));
+    _canGoBack.value = _router.canPop() || !root;
   }
 
   /// 搜索快捷键（Ctrl+F、/、Find、手柄 Y）：播放中（包括小窗）和弹窗里不响应——跳到搜索页会直接关掉播放器
@@ -328,6 +331,8 @@ class _VioraAppState extends ConsumerState<VioraApp> with WidgetsBindingObserver
 
 /// 应用壳内页面的上一级：媒体库网格 → 服务器 → 资源库；其他顶层页面 → 首页。
 String parentLocation(String path) {
+  // 手机：观看记录、下载回到「我的」
+  if (PlatformProfile.isPhone && PhoneNavBar.minePaths.contains(path)) return '/settings';
   final server = RegExp(r'^(/library/server/[^/]+)/lib/').firstMatch(path);
   if (server != null) return server[1]!;
   if (path.startsWith('/library/')) return '/library';
@@ -372,11 +377,16 @@ class _BackObserver extends NavigatorObserver {
 
   final VoidCallback onChange;
 
+  // 弹出菜单、对话框不算换页面（不然手机上打开下拉框时左上角会冒出返回按钮）
   @override
-  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) => onChange();
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    if (route is! PopupRoute) onChange();
+  }
 
   @override
-  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) => onChange();
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    if (route is! PopupRoute) onChange();
+  }
 
   @override
   void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) => onChange();

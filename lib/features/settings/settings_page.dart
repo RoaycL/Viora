@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../app/desktop_prefs.dart';
 import '../../app/desktop_tray.dart';
@@ -23,6 +24,7 @@ import '../../ui/focus/focusable.dart';
 import '../../ui/focus/input_mode.dart';
 import '../../ui/glass/glass.dart';
 import '../../ui/panels/context_menu.dart';
+import '../../ui/nav/side_nav_rail.dart' show NavItem;
 import '../../ui/panels/form_dialog.dart';
 import '../../ui/widgets/buttons.dart';
 import '../../ui/widgets/form.dart';
@@ -365,21 +367,33 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     return ListView(
       padding: EdgeInsets.fromLTRB(VSpace.contentLeft, VSpace.pageTop, VSpace.safeH, 60),
       children: [
-        const Text('设置', style: VText.h1),
+        const Text('我的', style: VText.h1),
         const SizedBox(height: 28),
-        _SearchBox(controller: _search),
-        const SizedBox(height: 24),
-        if (query.isEmpty)
-          Glass(
-            radius: VRadius.panel,
-            child: Column(
-              children: [
-                for (final (i, c) in _Category.values.indexed) ...[
-                  if (i > 0) const Divider(height: 1, thickness: 1, indent: 84, color: VColors.glassBorder),
-                  _PhoneCategoryRow(category: c, onSelect: () => _openPhone(c)),
-                ],
-              ],
+        // 底部导航栏只放四项：观看记录、下载从这里进
+        _PhoneGroup(
+          children: [
+            _PhoneRow(
+              icon: NavItem.history.icon,
+              label: NavItem.history.label,
+              onSelect: () => context.go(NavItem.history.path),
             ),
+            _PhoneRow(
+              icon: NavItem.downloads.icon,
+              label: NavItem.downloads.label,
+              onSelect: () => context.go(NavItem.downloads.path),
+            ),
+          ],
+        ),
+        const SizedBox(height: 40),
+        const Text('设置', style: VText.rowTitle),
+        const SizedBox(height: 20),
+        _SearchBox(controller: _search),
+        const SizedBox(height: 20),
+        if (query.isEmpty)
+          _PhoneGroup(
+            children: [
+              for (final c in _Category.values) _PhoneRow(icon: c.icon, label: c.label, onSelect: () => _openPhone(c)),
+            ],
           )
         else
           ..._searchResults(query),
@@ -1199,17 +1213,40 @@ enum _Category {
   final IconData icon;
 }
 
-/// 手机设置首页的一行分类：图标、名字、右箭头
-class _PhoneCategoryRow extends StatelessWidget {
-  const _PhoneCategoryRow({required this.category, required this.onSelect});
+/// 手机「我的」页的一组行（圆角卡片，行间细分隔线）
+class _PhoneGroup extends StatelessWidget {
+  const _PhoneGroup({required this.children});
 
-  final _Category category;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    return Glass(
+      radius: VRadius.panel,
+      child: Column(
+        children: [
+          for (final (i, c) in children.indexed) ...[
+            if (i > 0) const Divider(height: 1, thickness: 1, indent: 84, color: VColors.glassBorder),
+            c,
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// 手机「我的」页的一行：图标、名字、右箭头
+class _PhoneRow extends StatelessWidget {
+  const _PhoneRow({required this.icon, required this.label, required this.onSelect});
+
+  final IconData icon;
+  final String label;
   final VoidCallback onSelect;
 
   @override
   Widget build(BuildContext context) {
     return VFocusable(
-      semanticLabel: category.label,
+      semanticLabel: label,
       radius: VRadius.md,
       scale: 1,
       onActivate: onSelect,
@@ -1218,9 +1255,9 @@ class _PhoneCategoryRow extends StatelessWidget {
         child: Row(
           children: [
             const SizedBox(width: 28),
-            Icon(category.icon, size: 36, color: VColors.accent),
+            Icon(icon, size: 36, color: VColors.accent),
             const SizedBox(width: 20),
-            Expanded(child: Text(category.label, style: VText.label.copyWith(fontSize: 26))),
+            Expanded(child: Text(label, style: VText.label.copyWith(fontSize: 26))),
             const Icon(Icons.chevron_right_rounded, size: 36, color: VColors.textTertiary),
             const SizedBox(width: 20),
           ],
@@ -1304,7 +1341,11 @@ class _Section extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [SectionTitle(title), ...children]);
+    // 手机：分类名已经在顶部返回按钮旁边，不再重复
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [if (!PlatformProfile.isPhone) SectionTitle(title), ...children],
+    );
   }
 }
 
