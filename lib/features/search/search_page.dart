@@ -147,7 +147,8 @@ class _SearchPageState extends ConsumerState<SearchPage> {
       setState(() => _results = const []);
       return;
     }
-    if (PlatformProfile.isDesktop) unawaited(_remember(q));
+    // Windows、手机共用最近搜索；电视没有这个界面
+    if (!PlatformProfile.isTv) unawaited(_remember(q));
     // 1. 本地索引（一个字母能匹配上万条，只取前 100 条）
     final index = await ref.read(mediaIndexProvider.future);
     if (gen != _generation || !mounted) return;

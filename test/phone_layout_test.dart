@@ -100,6 +100,13 @@ void main() {
     await tester.tap(find.byIcon(Icons.arrow_back_rounded));
     await tester.pumpAndSettle();
     expect(find.byType(PhoneMineButton), findsOneWidget);
+    // 在「我的」点底栏的首页回到首页
+    await tester.tap(find.byType(PhoneMineButton));
+    await tester.pumpAndSettle();
+    expect(find.text('下载'), findsOneWidget);
+    await tester.tap(find.descendant(of: find.byType(PhoneNavBar), matching: find.text('首页')));
+    await tester.pumpAndSettle();
+    expect(find.byType(PhoneMineButton), findsOneWidget);
     await unmount(tester);
   });
 

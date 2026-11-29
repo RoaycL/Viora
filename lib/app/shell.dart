@@ -77,7 +77,8 @@ class _AppShellState extends State<AppShell> {
     _tabTimer = Timer(tabSwitchDelay, () {
       if (!mounted || !_railNodes[item.path]!.hasPrimaryFocus) return;
       _browsing = item;
-      if (item != _active) context.go(item.path);
+      // 手机：在「我的」等子页面点底栏的首页也要回到首页（这些页面算在首页下面，_active 也是首页）
+    if (item != _active || (_phone && widget.location != item.path)) context.go(item.path);
     });
   }
 
@@ -181,7 +182,8 @@ class _AppShellState extends State<AppShell> {
   void _select(NavItem item) {
     _browsing = null;
     _tabTimer?.cancel();
-    if (item != _active) context.go(item.path);
+    // 手机：在「我的」等子页面点底栏的首页也要回到首页（这些页面算在首页下面，_active 也是首页）
+    if (item != _active || (_phone && widget.location != item.path)) context.go(item.path);
     // 选中后进入内容区；新页面的 autofocus 会接管焦点。
     // 新页面还没有可聚焦的内容（收藏、观看记录加载中）：焦点回到刚选的导航项，可以继续切换，
     // 页面在后台加载，加载完按 ↓ / → 进入（新页面打开时路由会把焦点拿到它的空容器上）
