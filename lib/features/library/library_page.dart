@@ -79,6 +79,10 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     final servers = ref.watch(configProvider.select((c) => c.servers));
     final movies = servers.fold<int>(0, (a, s) => a + (s.movieCount ?? 0));
     final series = servers.fold<int>(0, (a, s) => a + (s.seriesCount ?? 0));
+    final stats = Text(
+      '${servers.length} 台服务器 · 电影 ${formatCount(movies)} · 剧集 ${formatCount(series)}',
+      style: const TextStyle(fontSize: 20, color: VColors.textTertiary),
+    );
     return Stack(
       children: [
         const Positioned.fill(child: _Ambient()),
@@ -92,11 +96,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                   children: [
                     const Text('资源库', style: VText.h1),
                     const SizedBox(width: 24),
-                    if (servers.isNotEmpty)
-                      Text(
-                        '${servers.length} 台服务器 · 电影 ${formatCount(movies)} · 剧集 ${formatCount(series)}',
-                        style: const TextStyle(fontSize: 20, color: VColors.textTertiary),
-                      ),
+                    if (servers.isNotEmpty && !PlatformProfile.isPhone) stats,
                     const Spacer(),
                     PillButton(
                       autofocus: servers.isEmpty,
@@ -110,14 +110,19 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                     ],
                   ],
                 ),
+                // 手机：一行放不下，统计放到标题下面
+                if (servers.isNotEmpty && PlatformProfile.isPhone) ...[const SizedBox(height: 12), stats],
                 const SizedBox(height: 40),
                 if (servers.isEmpty)
                   const _EmptyState()
                 else
                   LayoutBuilder(
                     builder: (context, constraints) {
-                      const columns = 4;
                       const gap = 28.0;
+                      // 手机：每张卡片至少 380 宽（竖屏一列、横屏三列），电视 / Windows 固定四列
+                      final columns = PlatformProfile.isPhone
+                          ? ((constraints.maxWidth + gap) ~/ (380 + gap)).clamp(1, 4)
+                          : 4;
                       final width = (constraints.maxWidth - gap * (columns - 1)) / columns;
                       return Wrap(
                         spacing: gap,
@@ -139,7 +144,9 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                 if (servers.isNotEmpty) ...[
                   const SizedBox(height: 28),
                   Text(
-                    PlatformProfile.isDesktop
+                    PlatformProfile.isPhone
+                        ? '点按进入 · 长按：测速、切换线路、移动位置、编辑、删除'
+                        : PlatformProfile.isDesktop
                         ? '单击进入 · 右键：测速、切换线路、编辑、删除 · 按住卡片拖动可以调整顺序'
                         : 'OK 进入 · 菜单键 / 长按 OK：测速、切换线路、移动位置、编辑、删除',
                     style: const TextStyle(fontSize: 18, color: VColors.textMuted),
