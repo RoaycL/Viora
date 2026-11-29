@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
 
 import '../../app/desktop_prefs.dart';
 import '../../app/desktop_tray.dart';
@@ -24,10 +23,10 @@ import '../../ui/focus/focusable.dart';
 import '../../ui/focus/input_mode.dart';
 import '../../ui/glass/glass.dart';
 import '../../ui/panels/context_menu.dart';
-import '../../ui/nav/side_nav_rail.dart' show NavItem;
 import '../../ui/panels/form_dialog.dart';
 import '../../ui/widgets/buttons.dart';
 import '../../ui/widgets/form.dart';
+import '../../ui/widgets/phone_list.dart';
 import '../../ui/widgets/toast.dart';
 import '../danmaku/danmaku_settings_section.dart';
 import '../metadata/ratings_service.dart';
@@ -361,43 +360,21 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     ],
   ];
 
-  /// 手机「我的」：观看记录、下载（底部导航栏只放四项，这两个从这里进；横屏的左右两栏布局也有）
-  Widget _mineGroup() => _PhoneGroup(
-    children: [
-      _PhoneRow(
-        icon: NavItem.history.icon,
-        color: const Color(0xFFFF8A3D),
-        label: NavItem.history.label,
-        onSelect: () => context.go(NavItem.history.path),
-      ),
-      _PhoneRow(
-        icon: NavItem.downloads.icon,
-        color: const Color(0xFF2FB5A0),
-        label: NavItem.downloads.label,
-        onSelect: () => context.go(NavItem.downloads.path),
-      ),
-    ],
-  );
-
   /// 手机：分类列表（上面一个搜索框）
   Widget _phoneList() {
     final query = _search.text.trim();
     return ListView(
       padding: EdgeInsets.fromLTRB(VSpace.contentLeft, VSpace.pageTop, VSpace.safeH, 60),
       children: [
-        const Text('我的', style: VText.h1),
+        const Text('设置', style: VText.h1),
         const SizedBox(height: 28),
-        _mineGroup(),
-        const SizedBox(height: 40),
-        const Text('设置', style: VText.rowTitle),
-        const SizedBox(height: 20),
         _SearchBox(controller: _search),
         const SizedBox(height: 20),
         if (query.isEmpty)
-          _PhoneGroup(
+          PhoneGroup(
             children: [
               for (final c in _Category.values)
-                _PhoneRow(icon: c.icon, color: c.color, label: c.label, onSelect: () => _openPhone(c)),
+                PhoneRow(icon: c.icon, color: c.color, label: c.label, onSelect: () => _openPhone(c)),
             ],
           )
         else
@@ -984,7 +961,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    PlatformProfile.isPhone ? '我的' : '设置',
+                    '设置',
                     // Windows：标题和右边的设置项一样轻一点
                     style: PlatformProfile.isDesktop
                         ? VText.h1.copyWith(fontSize: 40, fontWeight: FontWeight.w700)
@@ -996,11 +973,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                     child: SingleChildScrollView(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          // 手机横屏：观看记录、下载的入口也放在左栏最上面
-                          if (PlatformProfile.isPhone) ...[_mineGroup(), const SizedBox(height: 28)],
-                          ...(_search.text.trim().isEmpty ? _categoryItems() : _searchResults(_search.text)),
-                        ],
+                        children: [...(_search.text.trim().isEmpty ? _categoryItems() : _searchResults(_search.text))],
                       ),
                     ),
                   ),
@@ -1223,69 +1196,6 @@ enum _Category {
 
   /// 手机列表里图标底色
   final Color color;
-}
-
-/// 手机「我的」页的一组行（圆角卡片，行间细分隔线）
-class _PhoneGroup extends StatelessWidget {
-  const _PhoneGroup({required this.children});
-
-  final List<Widget> children;
-
-  @override
-  Widget build(BuildContext context) {
-    return Glass(
-      radius: VRadius.panel,
-      child: Column(
-        children: [
-          for (final (i, c) in children.indexed) ...[
-            if (i > 0) const Divider(height: 1, thickness: 1, indent: 94, color: VColors.glassBorder),
-            c,
-          ],
-        ],
-      ),
-    );
-  }
-}
-
-/// 手机「我的」页的一行：图标、名字、右箭头
-class _PhoneRow extends StatelessWidget {
-  const _PhoneRow({required this.icon, required this.color, required this.label, required this.onSelect});
-
-  final IconData icon;
-
-  /// 图标的圆角底色
-  final Color color;
-  final String label;
-  final VoidCallback onSelect;
-
-  @override
-  Widget build(BuildContext context) {
-    return VFocusable(
-      semanticLabel: label,
-      radius: VRadius.md,
-      scale: 1,
-      onActivate: onSelect,
-      builder: (context, focused) => Container(
-        height: 92,
-        color: focused ? const Color(0x14FFFFFF) : null,
-        child: Row(
-          children: [
-            const SizedBox(width: 24),
-            Container(
-              width: 48,
-              height: 48,
-              decoration: BoxDecoration(color: color, borderRadius: BorderRadius.circular(13)),
-              child: Icon(icon, size: 30, color: Colors.white),
-            ),
-            const SizedBox(width: 22),
-            Expanded(child: Text(label, style: VText.label.copyWith(fontSize: 25))),
-            const Icon(Icons.chevron_right_rounded, size: 34, color: VColors.textMuted),
-            const SizedBox(width: 18),
-          ],
-        ),
-      ),
-    );
-  }
 }
 
 /// 左侧分类：OK / 点击选中；遥控器移动焦点时直接切换内容

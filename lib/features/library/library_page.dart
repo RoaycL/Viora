@@ -474,7 +474,7 @@ class _ServerCard extends ConsumerWidget {
                                 BoxShadow(color: Color(0x59000000), blurRadius: 16, offset: Offset(0, 6)),
                               ],
                             ),
-                            child: _UserAvatar(
+                            child: ServerUserAvatar(
                               serverId: s.id,
                               fallback: Padding(padding: const EdgeInsets.all(9), child: ServerTypeLogo(s.type)),
                             ),
@@ -590,7 +590,7 @@ class _ServerCard extends ConsumerWidget {
                 width: 48,
                 height: 48,
                 child: ClipOval(
-                  child: _UserAvatar(
+                  child: ServerUserAvatar(
                     serverId: s.id,
                     fallback: Padding(padding: const EdgeInsets.all(6), child: ServerTypeLogo(s.type)),
                   ),
@@ -760,9 +760,9 @@ String formatCount(int n) {
   return buf.toString();
 }
 
-/// 服务器上当前用户的头像
-class _UserAvatar extends ConsumerWidget {
-  const _UserAvatar({required this.serverId, required this.fallback});
+/// 这台服务器上当前登录用户的头像；取不到时显示 [fallback]
+class ServerUserAvatar extends ConsumerWidget {
+  const ServerUserAvatar({super.key, required this.serverId, required this.fallback});
 
   final String serverId;
   final Widget fallback;

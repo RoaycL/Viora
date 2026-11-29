@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
 import '../ui/focus/shell_focus.dart';
+import '../features/mine/mine_page.dart';
 import '../ui/nav/phone_nav_bar.dart';
 import '../ui/nav/side_nav_rail.dart';
 import '../ui/nav/top_right_bar.dart';
@@ -28,6 +29,9 @@ class AppShell extends StatefulWidget {
 class _AppShellState extends State<AppShell> {
   final _railScope = FocusScopeNode(debugLabel: 'rail');
   final _contentScope = FocusScopeNode(debugLabel: 'content');
+
+  /// 手机首页左上角头像按钮
+  final _mineNode = FocusNode(debugLabel: 'mine');
   final _railNodes = <String, FocusNode>{
     for (final item in NavItem.values) item.path: FocusNode(debugLabel: 'nav:${item.path}'),
   };
@@ -108,7 +112,7 @@ class _AppShellState extends State<AppShell> {
 
   bool get _onTabRoot =>
       NavItem.values.any((i) => i.path == widget.location) &&
-      // 手机：观看记录、下载是从「我的」进去的子页面
+      // 手机：收藏、下载是从「我的」进去的子页面
       !(_phone && PhoneNavBar.minePaths.contains(widget.location));
 
   void _onBarFocus() {
@@ -137,6 +141,7 @@ class _AppShellState extends State<AppShell> {
     FocusManager.instance.removeListener(_onFocusChange);
     _railScope.dispose();
     _contentScope.dispose();
+    _mineNode.dispose();
     for (final node in _railNodes.values) {
       node.dispose();
     }
@@ -236,6 +241,13 @@ class _AppShellState extends State<AppShell> {
                   Positioned.fill(
                     child: MediaQuery.removeViewInsets(context: context, removeBottom: true, child: content),
                   ),
+                  // 首页左上角：头像，点进「我的」
+                  if (showSearch)
+                    Positioned(
+                      left: VSpace.safeH + mq.padding.left,
+                      top: VSpace.pageTop - 10,
+                      child: PhoneMineButton(node: _mineNode),
+                    ),
                   if (showSearch)
                     Positioned(
                       right: VSpace.safeH + mq.padding.right,

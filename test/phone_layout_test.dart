@@ -8,6 +8,7 @@ import 'package:viora/app/platform_profile.dart';
 import 'package:viora/app/theme.dart';
 import 'package:viora/features/player/touch_gestures.dart';
 import 'package:viora/ui/focus/input_mode.dart';
+import 'package:viora/features/mine/mine_page.dart';
 import 'package:viora/ui/nav/phone_nav_bar.dart';
 import 'package:viora/ui/nav/side_nav_rail.dart';
 import 'package:viora/ui/nav/top_tab_bar.dart';
@@ -64,42 +65,47 @@ void main() {
     expect(VSpace.contentLeft, 176);
   });
 
-  testWidgets('手机用底部导航栏：点「收藏」切换页面，没有侧边栏和电视标签栏', (tester) async {
+  testWidgets('手机用底部导航栏：点「观看记录」切换页面，没有侧边栏和电视标签栏', (tester) async {
     await pumpPhone(tester);
     expect(find.byType(PhoneNavBar), findsOneWidget);
     expect(find.byType(SideNavRail), findsNothing);
     expect(find.byType(TopTabBar), findsNothing);
     // 首页右上角有搜索
     expect(find.byType(PhoneSearchButton), findsOneWidget);
-    await tester.tap(find.descendant(of: find.byType(PhoneNavBar), matching: find.text('收藏')));
+    await tester.tap(find.descendant(of: find.byType(PhoneNavBar), matching: find.text('观看记录')));
     await tester.pumpAndSettle();
     expect(find.byType(PhoneSearchButton), findsNothing);
-    expect(find.text('收藏'), findsWidgets);
+    expect(find.byType(PhoneMineButton), findsNothing);
+    expect(find.text('观看记录'), findsWidgets);
     await unmount(tester);
   });
 
-  testWidgets('底部导航栏只有四项；观看记录从「我的」进去，返回回到「我的」', (tester) async {
+  testWidgets('底部导航栏四项；首页左上角头像进「我的」，收藏从那里进去，返回回到「我的」', (tester) async {
     await pumpPhone(tester);
     final nav = find.byType(PhoneNavBar);
-    for (final label in ['首页', '资源库', '收藏', '我的']) {
+    for (final label in ['首页', '资源库', '观看记录', '设置']) {
       expect(find.descendant(of: nav, matching: find.text(label)), findsOneWidget);
     }
-    expect(find.descendant(of: nav, matching: find.text('下载')), findsNothing);
-    await tester.tap(find.descendant(of: nav, matching: find.text('我的')));
+    expect(find.descendant(of: nav, matching: find.text('收藏')), findsNothing);
+    await tester.tap(find.byType(PhoneMineButton));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('观看记录'));
-    await tester.pumpAndSettle();
+    expect(find.text('收藏'), findsOneWidget);
+    expect(find.text('下载'), findsOneWidget);
     expect(find.byType(PhoneBackButton), findsOneWidget);
-    expect(find.byIcon(Icons.arrow_back_rounded), findsOneWidget);
+    await tester.tap(find.text('收藏'));
+    await tester.pumpAndSettle();
     await tester.tap(find.byIcon(Icons.arrow_back_rounded));
     await tester.pumpAndSettle();
-    expect(find.text('关于与更新'), findsOneWidget);
+    expect(find.text('下载'), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+    await tester.pumpAndSettle();
+    expect(find.byType(PhoneMineButton), findsOneWidget);
     await unmount(tester);
   });
 
   testWidgets('手机设置的单选项是下拉框：点开选一项', (tester) async {
     await pumpPhone(tester);
-    await tester.tap(find.descendant(of: find.byType(PhoneNavBar), matching: find.text('我的')));
+    await tester.tap(find.descendant(of: find.byType(PhoneNavBar), matching: find.text('设置')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('播放'));
     await tester.pumpAndSettle();
@@ -116,7 +122,7 @@ void main() {
 
   testWidgets('下拉菜单打开时按返回键只关掉菜单，不离开设置', (tester) async {
     await pumpPhone(tester);
-    await tester.tap(find.descendant(of: find.byType(PhoneNavBar), matching: find.text('我的')));
+    await tester.tap(find.descendant(of: find.byType(PhoneNavBar), matching: find.text('设置')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('播放'));
     await tester.pumpAndSettle();
@@ -132,7 +138,7 @@ void main() {
 
   testWidgets('手机设置：先列分类，点进去整屏显示，返回回到分类列表', (tester) async {
     await pumpPhone(tester);
-    await tester.tap(find.descendant(of: find.byType(PhoneNavBar), matching: find.text('我的')));
+    await tester.tap(find.descendant(of: find.byType(PhoneNavBar), matching: find.text('设置')));
     await tester.pumpAndSettle();
     expect(find.text('关于与更新'), findsOneWidget);
     expect(find.text('播放预加载'), findsNothing);
@@ -164,18 +170,6 @@ void main() {
   testWidgets('手机横屏也能用，底部导航栏变矮', (tester) async {
     await pumpPhone(tester, physical: const Size(2400, 1080));
     expect(tester.getSize(find.byType(PhoneNavBar)).height, 80);
-    await unmount(tester);
-  });
-
-  testWidgets('手机横屏的「我的」（左右两栏）也有观看记录、下载入口', (tester) async {
-    await pumpPhone(tester, physical: const Size(2400, 1080));
-    await tester.tap(find.descendant(of: find.byType(PhoneNavBar), matching: find.text('我的')));
-    await tester.pumpAndSettle();
-    expect(find.text('观看记录'), findsOneWidget);
-    expect(find.text('下载'), findsOneWidget);
-    await tester.tap(find.text('观看记录'));
-    await tester.pumpAndSettle();
-    expect(find.byType(PhoneBackButton), findsOneWidget);
     await unmount(tester);
   });
 
