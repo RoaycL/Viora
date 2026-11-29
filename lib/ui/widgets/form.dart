@@ -324,8 +324,9 @@ class VChoice<T> extends StatelessWidget {
   final ValueChanged<T> onChanged;
   final String label;
 
-  /// 手机：一个下拉框（标题在上，点开从框下面弹出选项），不再一排胶囊按钮
+  /// 手机、Windows 设置页：一行「标题 + 说明 | 当前值」，点开从行下面弹出毛玻璃菜单
   Widget _phoneDropdown(BuildContext context) {
+    final compact = InfoTipScope.compact(context);
     final selected = options.where((o) => o.$1 == value).firstOrNull;
     BuildContext? fieldContext;
     Future<void> open() async {
@@ -337,7 +338,7 @@ class VChoice<T> extends StatelessWidget {
       final picked = await Navigator.of(
         context,
         rootNavigator: true,
-      ).push<T>(_PhoneMenuRoute<T>(anchor: rect, options: options, value: value, leading: leading));
+      ).push<T>(_PhoneMenuRoute<T>(anchor: rect, options: options, value: value, leading: leading, compact: compact));
       if (picked != null && picked != value) onChanged(picked);
     }
 
@@ -350,6 +351,9 @@ class VChoice<T> extends StatelessWidget {
     final paren = label.indexOf('（');
     final title = paren > 0 && label.endsWith('）') ? label.substring(0, paren) : label;
     final note = paren > 0 && label.endsWith('）') ? label.substring(paren + 1, label.length - 1) : null;
+    // Windows：和开关行一样的紧凑尺寸，长说明收进标题旁的「i」
+    final text = compact ? VText.label.copyWith(fontSize: 19) : VText.label;
+    final tipOnly = compact && note != null && note.characters.length > 16;
     return VFocusable(
       semanticLabel: label,
       semanticValue: selected?.$2,
@@ -360,10 +364,10 @@ class VChoice<T> extends StatelessWidget {
         builder: (context) {
           fieldContext = context;
           return Container(
-            constraints: const BoxConstraints(minHeight: 72),
-            padding: const EdgeInsets.fromLTRB(24, 12, 16, 12),
+            constraints: BoxConstraints(minHeight: compact ? 56 : 72),
+            padding: compact ? const EdgeInsets.fromLTRB(20, 8, 12, 8) : const EdgeInsets.fromLTRB(24, 12, 16, 12),
             decoration: BoxDecoration(
-              color: focused ? const Color(0x29FFFFFF) : const Color(0x0DFFFFFF),
+              color: focused ? Color(compact ? 0x1AFFFFFF : 0x29FFFFFF) : Color(compact ? 0x08FFFFFF : 0x0DFFFFFF),
               borderRadius: BorderRadius.circular(VRadius.md),
             ),
             child: Row(
@@ -373,30 +377,44 @@ class VChoice<T> extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text(title, style: VText.label),
-                      if (note != null) Text(note, style: VText.small.copyWith(color: VColors.textTertiary)),
+                      if (tipOnly)
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Flexible(child: Text(title, style: text)),
+                            InfoTip(note),
+                          ],
+                        )
+                      else ...[
+                        Text(title, style: text),
+                        if (note != null)
+                          Text(
+                            note,
+                            style: VText.small.copyWith(color: VColors.textTertiary, fontSize: compact ? 16 : null),
+                          ),
+                      ],
                     ],
                   ),
                 ),
                 const SizedBox(width: 16),
                 if (selected != null)
                   if (leading?.call(selected.$1) case final icon?) ...[
-                    SizedBox.square(dimension: 28, child: icon),
+                    SizedBox.square(dimension: compact ? 22 : 28, child: icon),
                     const SizedBox(width: 10),
                   ],
                 ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 260),
+                  constraints: BoxConstraints(maxWidth: compact ? 320 : 260),
                   child: Text(
                     // 当前值只显示括号前的部分（「自动（ExoPlayer，失败换 mpv）」→「自动」），完整说明在菜单里
                     short(selected?.$2 ?? ''),
                     maxLines: 2,
                     textAlign: TextAlign.right,
                     overflow: TextOverflow.ellipsis,
-                    style: VText.label.copyWith(fontSize: 21, color: VColors.textSecondary),
+                    style: VText.label.copyWith(fontSize: compact ? 17 : 21, color: VColors.textSecondary),
                   ),
                 ),
                 const SizedBox(width: 4),
-                const Icon(Icons.unfold_more_rounded, size: 32, color: VColors.textTertiary),
+                Icon(Icons.unfold_more_rounded, size: compact ? 24 : 32, color: VColors.textTertiary),
               ],
             ),
           );
@@ -407,7 +425,8 @@ class VChoice<T> extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (PlatformProfile.isPhone) return _phoneDropdown(context);
+    // 手机、Windows 设置页：下拉菜单；电视保持一排选项（遥控器左右切换更顺手）
+    if (PlatformProfile.isPhone || InfoTipScope.compact(context)) return _phoneDropdown(context);
     final (title, hint) = PlatformProfile.isDesktop && InfoTipScope.enabled(context) ? splitHint(label) : (label, null);
     final compact = InfoTipScope.compact(context);
     return Column(
@@ -558,7 +577,16 @@ class InfoTip extends StatelessWidget {
 /// 手机下拉菜单：毛玻璃圆角面板，贴在这一行右边、从行的下沿弹出；当前项左边打勾。
 /// 是 [PopupRoute]：返回键先关菜单，手机左上角的返回按钮也不会因为它出现。
 class _PhoneMenuRoute<T> extends PopupRoute<T> {
-  _PhoneMenuRoute({required this.anchor, required this.options, required this.value, this.leading});
+  _PhoneMenuRoute({
+    required this.anchor,
+    required this.options,
+    required this.value,
+    this.leading,
+    this.compact = false,
+  });
+
+  /// Windows：行更矮、字更小、菜单更窄
+  final bool compact;
 
   /// 这一行在屏幕上的位置
   final Rect anchor;
@@ -583,16 +611,18 @@ class _PhoneMenuRoute<T> extends PopupRoute<T> {
     return LayoutBuilder(
       builder: (context, c) {
         final pad = MediaQuery.paddingOf(context);
-        const itemH = 76.0, vPad = 14.0;
-        final width = (anchor.width * 0.64).clamp(380.0, anchor.width);
+        final itemH = compact ? 50.0 : 76.0, vPad = compact ? 8.0 : 14.0;
+        final width = compact
+            ? (anchor.width * 0.4).clamp(280.0, 440.0)
+            : (anchor.width * 0.64).clamp(380.0, anchor.width);
         final full = options.length * itemH + vPad * 2;
         // 下面放得下就从行的下沿往下，否则贴着屏幕底部往上，再不够就滚动
-        final top0 = anchor.bottom - 12;
+        final top0 = anchor.bottom - (compact ? 4 : 12);
         final bottomLimit = c.maxHeight - pad.bottom - 24;
         final topLimit = pad.top + 24;
         final height = full.clamp(0.0, bottomLimit - topLimit);
         final top = (top0 + height > bottomLimit ? bottomLimit - height : top0).clamp(topLimit, bottomLimit);
-        final left = anchor.right - width - 12;
+        final left = anchor.right - width - (compact ? 4 : 12);
         return Stack(
           children: [
             Positioned(
@@ -619,11 +649,12 @@ class _PhoneMenuRoute<T> extends PopupRoute<T> {
   }
 
   Widget _panel(BuildContext context) {
-    const radius = BorderRadius.all(Radius.circular(36));
+    final radius = BorderRadius.all(Radius.circular(compact ? 18 : 36));
+    final itemH = compact ? 50.0 : 76.0;
     return DecoratedBox(
-      decoration: const BoxDecoration(
+      decoration: BoxDecoration(
         borderRadius: radius,
-        boxShadow: [BoxShadow(color: Color(0x66000000), blurRadius: 40, offset: Offset(0, 16))],
+        boxShadow: const [BoxShadow(color: Color(0x66000000), blurRadius: 40, offset: Offset(0, 16))],
       ),
       child: ClipRRect(
         borderRadius: radius,
@@ -638,33 +669,35 @@ class _PhoneMenuRoute<T> extends PopupRoute<T> {
             child: Material(
               type: MaterialType.transparency,
               child: ListView(
-                padding: const EdgeInsets.symmetric(vertical: 14),
+                padding: EdgeInsets.symmetric(vertical: compact ? 8 : 14),
                 shrinkWrap: true,
                 children: [
                   for (final (v, text) in options)
                     InkWell(
                       onTap: () => Navigator.of(context).pop(v),
                       child: SizedBox(
-                        height: 76,
+                        height: itemH,
                         child: Row(
                           children: [
                             SizedBox(
-                              width: 76,
-                              child: v == value ? const Icon(Icons.check_rounded, size: 34, color: Colors.white) : null,
+                              width: compact ? 48 : 76,
+                              child: v == value
+                                  ? Icon(Icons.check_rounded, size: compact ? 22 : 34, color: Colors.white)
+                                  : null,
                             ),
                             if (leading?.call(v) case final icon?) ...[
-                              SizedBox.square(dimension: 30, child: icon),
-                              const SizedBox(width: 14),
+                              SizedBox.square(dimension: compact ? 22 : 30, child: icon),
+                              SizedBox(width: compact ? 10 : 14),
                             ],
                             Expanded(
                               child: Text(
                                 text,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: VText.label.copyWith(fontSize: 26, color: Colors.white),
+                                style: VText.label.copyWith(fontSize: compact ? 18 : 26, color: Colors.white),
                               ),
                             ),
-                            const SizedBox(width: 24),
+                            SizedBox(width: compact ? 16 : 24),
                           ],
                         ),
                       ),
