@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -331,45 +333,11 @@ class VChoice<T> extends StatelessWidget {
       // 菜单放在根导航器上：安卓返回键（应用里统一处理）先关掉菜单，而不是离开设置页
       final overlay = Navigator.of(context, rootNavigator: true).overlay?.context.findRenderObject() as RenderBox?;
       if (box == null || overlay == null) return;
-      // 菜单贴着这一行的右边弹出，宽度约为行宽的六成
-      final width = (box.size.width * 0.62).clamp(360.0, box.size.width);
-      final topRight = box.localToGlobal(Offset(box.size.width, box.size.height + 8), ancestor: overlay);
-      final picked = await showMenu<T>(
-        context: context,
-        useRootNavigator: true,
-        position: RelativeRect.fromLTRB(topRight.dx - width, topRight.dy, overlay.size.width - topRight.dx, 0),
-        constraints: BoxConstraints(minWidth: width, maxWidth: width),
-        color: const Color(0xFF1C1F28),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(VRadius.md),
-          side: const BorderSide(color: VColors.glassBorder),
-        ),
-        items: [
-          for (final (v, text) in options)
-            PopupMenuItem<T>(
-              value: v,
-              height: 76,
-              child: Row(
-                children: [
-                  if (leading?.call(v) case final icon?) ...[
-                    SizedBox.square(dimension: 30, child: icon),
-                    const SizedBox(width: 14),
-                  ],
-                  Expanded(
-                    child: Text(
-                      text,
-                      style: VText.label.copyWith(
-                        color: v == value ? VColors.accent : Colors.white,
-                        fontWeight: v == value ? FontWeight.w700 : FontWeight.w400,
-                      ),
-                    ),
-                  ),
-                  if (v == value) const Icon(Icons.check_rounded, size: 32, color: VColors.accent),
-                ],
-              ),
-            ),
-        ],
-      );
+      final rect = box.localToGlobal(Offset.zero, ancestor: overlay) & box.size;
+      final picked = await Navigator.of(
+        context,
+        rootNavigator: true,
+      ).push<T>(_PhoneMenuRoute<T>(anchor: rect, options: options, value: value, leading: leading));
       if (picked != null && picked != value) onChanged(picked);
     }
 
@@ -581,6 +549,130 @@ class InfoTip extends StatelessWidget {
         child: MouseRegion(
           cursor: SystemMouseCursors.help,
           child: Icon(Icons.info_outline_rounded, size: 20, color: VColors.textTertiary),
+        ),
+      ),
+    );
+  }
+}
+
+/// 手机下拉菜单：毛玻璃圆角面板，贴在这一行右边、从行的下沿弹出；当前项左边打勾。
+/// 是 [PopupRoute]：返回键先关菜单，手机左上角的返回按钮也不会因为它出现。
+class _PhoneMenuRoute<T> extends PopupRoute<T> {
+  _PhoneMenuRoute({required this.anchor, required this.options, required this.value, this.leading});
+
+  /// 这一行在屏幕上的位置
+  final Rect anchor;
+  final List<(T, String)> options;
+  final T value;
+  final Widget? Function(T)? leading;
+
+  @override
+  Color? get barrierColor => const Color(0x33000000);
+
+  @override
+  bool get barrierDismissible => true;
+
+  @override
+  String? get barrierLabel => '关闭';
+
+  @override
+  Duration get transitionDuration => const Duration(milliseconds: 180);
+
+  @override
+  Widget buildPage(BuildContext context, Animation<double> animation, Animation<double> secondaryAnimation) {
+    return LayoutBuilder(
+      builder: (context, c) {
+        final pad = MediaQuery.paddingOf(context);
+        const itemH = 76.0, vPad = 14.0;
+        final width = (anchor.width * 0.64).clamp(380.0, anchor.width);
+        final full = options.length * itemH + vPad * 2;
+        // 下面放得下就从行的下沿往下，否则贴着屏幕底部往上，再不够就滚动
+        final top0 = anchor.bottom - 12;
+        final bottomLimit = c.maxHeight - pad.bottom - 24;
+        final topLimit = pad.top + 24;
+        final height = full.clamp(0.0, bottomLimit - topLimit);
+        final top = (top0 + height > bottomLimit ? bottomLimit - height : top0).clamp(topLimit, bottomLimit);
+        final left = anchor.right - width - 12;
+        return Stack(
+          children: [
+            Positioned(
+              left: left,
+              top: top,
+              width: width,
+              height: height,
+              child: FadeTransition(
+                opacity: animation,
+                child: ScaleTransition(
+                  alignment: Alignment.topRight,
+                  scale: Tween(
+                    begin: 0.85,
+                    end: 1.0,
+                  ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
+                  child: _panel(context),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _panel(BuildContext context) {
+    const radius = BorderRadius.all(Radius.circular(36));
+    return DecoratedBox(
+      decoration: const BoxDecoration(
+        borderRadius: radius,
+        boxShadow: [BoxShadow(color: Color(0x66000000), blurRadius: 40, offset: Offset(0, 16))],
+      ),
+      child: ClipRRect(
+        borderRadius: radius,
+        child: BackdropFilter(
+          filter: ui.ImageFilter.blur(sigmaX: 30, sigmaY: 30),
+          child: Container(
+            decoration: BoxDecoration(
+              color: const Color(0xB3363A4A),
+              borderRadius: radius,
+              border: Border.all(color: const Color(0x2EFFFFFF)),
+            ),
+            child: Material(
+              type: MaterialType.transparency,
+              child: ListView(
+                padding: const EdgeInsets.symmetric(vertical: 14),
+                shrinkWrap: true,
+                children: [
+                  for (final (v, text) in options)
+                    InkWell(
+                      onTap: () => Navigator.of(context).pop(v),
+                      child: SizedBox(
+                        height: 76,
+                        child: Row(
+                          children: [
+                            SizedBox(
+                              width: 76,
+                              child: v == value ? const Icon(Icons.check_rounded, size: 34, color: Colors.white) : null,
+                            ),
+                            if (leading?.call(v) case final icon?) ...[
+                              SizedBox.square(dimension: 30, child: icon),
+                              const SizedBox(width: 14),
+                            ],
+                            Expanded(
+                              child: Text(
+                                text,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: VText.label.copyWith(fontSize: 26, color: Colors.white),
+                              ),
+                            ),
+                            const SizedBox(width: 24),
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
         ),
       ),
     );
