@@ -34,17 +34,31 @@ abstract final class VColors {
 }
 
 abstract final class VSpace {
-  /// 安全区（约 5% 过扫描）
-  static const safeH = 96.0;
-  static const safeV = 54.0;
+  /// 安全区：电视 / Windows 约 5% 过扫描；手机没有过扫描，只留窄边（状态栏、导航栏另算，见 [phoneTopInset]）
+  static double get safeH => PlatformProfile.isPhone ? 32.0 : 96.0;
+  static double get safeV => PlatformProfile.isPhone ? 24.0 : 54.0;
 
   /// 内容左边距。Windows：收起态侧边栏占位（24 外边距 + 88 宽 + 64 间距）；
-  /// 电视：导航在顶部标签栏，左边只留安全区，每行多放约半张海报
-  static double get contentLeft => PlatformProfile.isTv ? safeH : 176.0;
+  /// 电视：导航在顶部标签栏，左边只留安全区，每行多放约半张海报；手机：导航在底部，同样只留安全区
+  static double get contentLeft => PlatformProfile.isDesktop ? 176.0 : safeH;
 
   /// 页面标题的上边距。电视顶部有标签栏（[topBarBottom] 以上），页面从它下面开始
-  /// 页面内容的顶端：电视在顶部标签栏下面；Windows 留出右上角搜索、服务器状态那一条
-  static double get pageTop => PlatformProfile.isTv ? topBarBottom + 36 : safeV + desktopTopBar;
+  /// 页面内容的顶端：电视在顶部标签栏下面；Windows 留出右上角搜索、服务器状态那一条；
+  /// 手机在状态栏下面（右上角的搜索按钮和标题在同一行）
+  static double get pageTop => switch (PlatformProfile.current) {
+    PlatformProfile.tv => topBarBottom + 36,
+    PlatformProfile.phone => phoneTopInset + 28,
+    PlatformProfile.desktop => safeV + desktopTopBar,
+  };
+
+  /// 手机：状态栏高度（画布像素），由 [AppShell] 按系统安全区更新
+  static double phoneTopInset = 0;
+
+  /// 手机子页面（服务器、媒体库……）顶部给左上角返回按钮让出的一行
+  static const phoneBackRow = 88.0;
+
+  /// 手机底部导航栏的高度（不含系统导航栏）
+  static const phoneNavBar = 112.0;
 
   /// Windows 页面顶部给右上角（服务器状态、时间、搜索）留的高度
   static const desktopTopBar = 76.0;

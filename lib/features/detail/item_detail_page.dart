@@ -540,7 +540,7 @@ class _ItemDetailPageState extends ConsumerState<ItemDetailPage> {
             )
           else
             Padding(
-              padding: const EdgeInsets.only(left: VSpace.safeH, top: 12),
+              padding: EdgeInsets.only(left: VSpace.safeH, top: 12),
               child: Text(
                 catalogAsync?.isLoading == true || libraryAsync?.isLoading == true ? '正在加载剧集…' : '没有找到这一季的剧集信息',
                 style: VText.label,
@@ -580,7 +580,7 @@ class _ItemDetailPageState extends ConsumerState<ItemDetailPage> {
           ),
         ],
         if (tmdb != null) ...[const SizedBox(height: 24), ...tmdbExtraRows(tmdb, firstRow: 3 + SourcesSection.rows)],
-        const EndOfPage(leading: VSpace.safeH),
+        EndOfPage(leading: VSpace.safeH),
       ],
     );
   }

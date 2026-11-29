@@ -24,7 +24,7 @@ class SeasonSelector extends StatelessWidget {
   Widget build(BuildContext context) {
     final current = seasons.where((s) => s.id == selected).firstOrNull ?? seasons.first;
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: VSpace.safeH),
+      padding: EdgeInsets.symmetric(horizontal: VSpace.safeH),
       child: FocusButtonRow(
         rowIndex: 1,
         spacing: 12,

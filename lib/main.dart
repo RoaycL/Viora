@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -13,6 +15,7 @@ import 'app/platform_profile.dart';
 import 'app/window_frame.dart';
 import 'core/log/app_log.dart';
 import 'core/log/memory_watch.dart';
+import 'core/platform/device_controls.dart';
 import 'data/config/config_store.dart';
 import 'data/history/play_history.dart';
 import 'data/media/server_registry.dart';
@@ -20,6 +23,7 @@ import 'data/segments/segment_http.dart';
 import 'data/subtitles/online_subtitles.dart';
 import 'data/tmdb/tmdb_client.dart';
 import 'features/update/app_version.dart';
+import 'ui/focus/input_mode.dart';
 import 'ui/widgets/cached_image.dart';
 
 Future<void> main() async {
@@ -28,6 +32,23 @@ Future<void> main() async {
   AppLog.install();
   // 电视低配模式：界面开始构建前读好
   await PerfMode.load();
+  // 安卓：电视还是手机（界面、导航、操作方式不同），界面开始构建前定下来
+  await PlatformProfile.detect();
+  await DeviceControls.applyAppOrientation();
+  if (PlatformProfile.isPhone) {
+    // 手机：内容画到状态栏、导航栏下面（页面按安全区留边），系统栏图标用浅色（界面是深色的）
+    unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
+    SystemChrome.setSystemUIOverlayStyle(
+      const SystemUiOverlayStyle(
+        statusBarColor: Color(0x00000000),
+        statusBarIconBrightness: Brightness.light,
+        systemNavigationBarColor: Color(0x00000000),
+        systemNavigationBarIconBrightness: Brightness.light,
+      ),
+    );
+    // 触屏：不显示焦点框（接上键盘按方向键后才显示）
+    InputMode.markPointer();
+  }
   // 日志实时写文件、记录内存：闪退后重新打开导出日志，能看到闪退前的情况
   if (!kIsWeb) {
     try {
@@ -43,6 +64,12 @@ Future<void> main() async {
       ..maximumSizeBytes = 80 << 20;
     CachedNetImage.maxDownloads = 4;
     TmdbClient.maxRequests = 4;
+  } else if (PlatformProfile.isPhone) {
+    // 手机内存比电视盒子充裕，但比电脑紧：解码图片缓存 160MB / 600 张，同时最多下载 6 张图
+    PaintingBinding.instance.imageCache
+      ..maximumSize = 600
+      ..maximumSizeBytes = 160 << 20;
+    CachedNetImage.maxDownloads = 6;
   } else if (PlatformProfile.isDesktop) {
     // 电脑内存充足：已解码图片缓存加大到 320MB / 2000 张（默认 100MB）。背景图解码到 1920 宽每张约 8MB，
     // 默认缓存只够十来张，鼠标在卡片间来回移动时背景图被挤出缓存、要重新解码，切换时会顿一下

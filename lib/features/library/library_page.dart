@@ -79,6 +79,10 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     final servers = ref.watch(configProvider.select((c) => c.servers));
     final movies = servers.fold<int>(0, (a, s) => a + (s.movieCount ?? 0));
     final series = servers.fold<int>(0, (a, s) => a + (s.seriesCount ?? 0));
+    final stats = Text(
+      '${servers.length} 台服务器 · 电影 ${formatCount(movies)} · 剧集 ${formatCount(series)}',
+      style: const TextStyle(fontSize: 20, color: VColors.textTertiary),
+    );
     return Stack(
       children: [
         const Positioned.fill(child: _Ambient()),
@@ -92,11 +96,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                   children: [
                     const Text('资源库', style: VText.h1),
                     const SizedBox(width: 24),
-                    if (servers.isNotEmpty)
-                      Text(
-                        '${servers.length} 台服务器 · 电影 ${formatCount(movies)} · 剧集 ${formatCount(series)}',
-                        style: const TextStyle(fontSize: 20, color: VColors.textTertiary),
-                      ),
+                    if (servers.isNotEmpty && !PlatformProfile.isPhone) stats,
                     const Spacer(),
                     PillButton(
                       autofocus: servers.isEmpty,
@@ -110,14 +110,19 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                     ],
                   ],
                 ),
+                // 手机：一行放不下，统计放到标题下面
+                if (servers.isNotEmpty && PlatformProfile.isPhone) ...[const SizedBox(height: 12), stats],
                 const SizedBox(height: 40),
                 if (servers.isEmpty)
                   const _EmptyState()
                 else
                   LayoutBuilder(
                     builder: (context, constraints) {
-                      const columns = 4;
-                      const gap = 28.0;
+                      final gap = PlatformProfile.isPhone ? 20.0 : 28.0;
+                      // 手机：紧凑卡片每张至少 300 宽（竖屏两列、横屏四列），电视 / Windows 固定四列
+                      final columns = PlatformProfile.isPhone
+                          ? ((constraints.maxWidth + gap) ~/ (300 + gap)).clamp(1, 6)
+                          : 4;
                       final width = (constraints.maxWidth - gap * (columns - 1)) / columns;
                       return Wrap(
                         spacing: gap,
@@ -139,7 +144,9 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                 if (servers.isNotEmpty) ...[
                   const SizedBox(height: 28),
                   Text(
-                    PlatformProfile.isDesktop
+                    PlatformProfile.isPhone
+                        ? '点按进入 · 长按：测速、切换线路、移动位置、编辑、删除'
+                        : PlatformProfile.isDesktop
                         ? '单击进入 · 右键：测速、切换线路、编辑、删除 · 按住卡片拖动可以调整顺序'
                         : 'OK 进入 · 菜单键 / 长按 OK：测速、切换线路、移动位置、编辑、删除',
                     style: const TextStyle(fontSize: 18, color: VColors.textMuted),
@@ -182,6 +189,8 @@ class _DraggableCardState extends ConsumerState<_DraggableCard> {
   @override
   Widget build(BuildContext context) {
     final card = _ServerCard(server: widget.server, autofocus: widget.autofocus);
+    // 手机：长按要打开菜单（编辑、删除、切换线路、前后移动），不再长按拖动排序
+    if (PlatformProfile.isPhone) return SizedBox(width: widget.width, child: card);
     return DragTarget<String>(
       onWillAcceptWithDetails: (d) {
         final ok = d.data != widget.server.id;
@@ -399,152 +408,236 @@ class _ServerCard extends ConsumerWidget {
         context.go('/library/server/${s.id}');
       },
       onMenu: () => _menu(context, ref),
-      builder: (context, focused) => AnimatedContainer(
-        duration: VMotion.focus,
-        height: 236,
-        clipBehavior: Clip.antiAlias,
-        padding: const EdgeInsets.fromLTRB(26, 24, 26, 24),
-        decoration: BoxDecoration(
-          color: focused ? const Color(0x26FFFFFF) : const Color(0x0FFFFFFF),
-          borderRadius: BorderRadius.circular(VRadius.panel),
-          border: Border.all(color: const Color(0x1AFFFFFF)),
-        ),
-        child: Stack(
-          clipBehavior: Clip.none,
-          children: [
-            // 图标颜色的微光
-            Positioned(
-              right: -66,
-              top: -64,
-              // 电视：实时模糊是弱 GPU 上最贵的操作，用径向渐变画出差不多的光晕
-              child: PerfMode.lite
-                  ? Transform.translate(
-                      offset: const Offset(60, -60),
-                      child: Container(
-                        width: 300,
-                        height: 300,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          gradient: RadialGradient(
-                            colors: [icon.colors.last.withValues(alpha: 0.3), icon.colors.last.withValues(alpha: 0)],
+      builder: (context, focused) => PlatformProfile.isPhone
+          ? _phoneCard(focused: focused, dot: dot, sync: sync)
+          : AnimatedContainer(
+              duration: VMotion.focus,
+              height: 236,
+              clipBehavior: Clip.antiAlias,
+              padding: const EdgeInsets.fromLTRB(26, 24, 26, 24),
+              decoration: BoxDecoration(
+                color: focused ? const Color(0x26FFFFFF) : const Color(0x0FFFFFFF),
+                borderRadius: BorderRadius.circular(VRadius.panel),
+                border: Border.all(color: const Color(0x1AFFFFFF)),
+              ),
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  // 图标颜色的微光
+                  Positioned(
+                    right: -66,
+                    top: -64,
+                    // 电视：实时模糊是弱 GPU 上最贵的操作，用径向渐变画出差不多的光晕
+                    child: PerfMode.lite
+                        ? Transform.translate(
+                            offset: const Offset(60, -60),
+                            child: Container(
+                              width: 300,
+                              height: 300,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                gradient: RadialGradient(
+                                  colors: [
+                                    icon.colors.last.withValues(alpha: 0.3),
+                                    icon.colors.last.withValues(alpha: 0),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          )
+                        : Opacity(
+                            opacity: 0.35,
+                            child: ImageFiltered(
+                              imageFilter: ui.ImageFilter.blur(sigmaX: 50, sigmaY: 50),
+                              child: Container(
+                                width: 180,
+                                height: 180,
+                                decoration: BoxDecoration(shape: BoxShape.circle, gradient: icon),
+                              ),
+                            ),
                           ),
-                        ),
+                  ),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          // 用户头像；取不到时显示服务器类型（Emby / Jellyfin）的图标
+                          Container(
+                            width: 52,
+                            height: 52,
+                            clipBehavior: Clip.antiAlias,
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(VRadius.md),
+                              color: const Color(0xFF1C1F27),
+                              boxShadow: const [
+                                BoxShadow(color: Color(0x59000000), blurRadius: 16, offset: Offset(0, 6)),
+                              ],
+                            ),
+                            child: ServerUserAvatar(
+                              serverId: s.id,
+                              fallback: Padding(padding: const EdgeInsets.all(9), child: ServerTypeLogo(s.type)),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: const Color(0x1AFFFFFF),
+                              borderRadius: BorderRadius.circular(VRadius.xs),
+                            ),
+                            child: Text(
+                              s.type.label.toUpperCase(),
+                              style: const TextStyle(fontSize: 14, letterSpacing: 1, color: Color(0xB3FFFFFF)),
+                            ),
+                          ),
+                          const Spacer(),
+                          Text(_ago(s.lastAccessAt), style: const TextStyle(fontSize: 17, color: VColors.textTertiary)),
+                          const SizedBox(width: 10),
+                          Container(
+                            width: 10,
+                            height: 10,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: dot,
+                              boxShadow: [BoxShadow(color: dot, blurRadius: 10)],
+                            ),
+                          ),
+                        ],
                       ),
-                    )
-                  : Opacity(
-                      opacity: 0.35,
-                      child: ImageFiltered(
-                        imageFilter: ui.ImageFilter.blur(sigmaX: 50, sigmaY: 50),
-                        child: Container(
-                          width: 180,
-                          height: 180,
-                          decoration: BoxDecoration(shape: BoxShape.circle, gradient: icon),
-                        ),
+                      const SizedBox(height: 16),
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              s.displayName,
+                              style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w700),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          if (s.adult) ...[
+                            const SizedBox(width: 10),
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                              decoration: BoxDecoration(
+                                border: Border.all(color: const Color(0x99FF788C)),
+                                borderRadius: BorderRadius.circular(VRadius.xs),
+                              ),
+                              child: const Text('R18', style: TextStyle(fontSize: 14, color: VColors.adult)),
+                            ),
+                          ],
+                        ],
                       ),
-                    ),
-            ),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    // 用户头像；取不到时显示服务器类型（Emby / Jellyfin）的图标
-                    Container(
-                      width: 52,
-                      height: 52,
-                      clipBehavior: Clip.antiAlias,
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(VRadius.md),
-                        color: const Color(0xFF1C1F27),
-                        boxShadow: const [BoxShadow(color: Color(0x59000000), blurRadius: 16, offset: Offset(0, 6))],
-                      ),
-                      child: _UserAvatar(
-                        serverId: s.id,
-                        fallback: Padding(padding: const EdgeInsets.all(9), child: ServerTypeLogo(s.type)),
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                      decoration: BoxDecoration(
-                        color: const Color(0x1AFFFFFF),
-                        borderRadius: BorderRadius.circular(VRadius.xs),
-                      ),
-                      child: Text(
-                        s.type.label.toUpperCase(),
-                        style: const TextStyle(fontSize: 14, letterSpacing: 1, color: Color(0xB3FFFFFF)),
-                      ),
-                    ),
-                    const Spacer(),
-                    Text(_ago(s.lastAccessAt), style: const TextStyle(fontSize: 17, color: VColors.textTertiary)),
-                    const SizedBox(width: 10),
-                    Container(
-                      width: 10,
-                      height: 10,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: dot,
-                        boxShadow: [BoxShadow(color: dot, blurRadius: 10)],
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-                Row(
-                  children: [
-                    Flexible(
-                      child: Text(
-                        s.displayName,
-                        style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w700),
+                      const SizedBox(height: 8),
+                      Text(
+                        _note,
+                        style: const TextStyle(fontSize: 18, color: VColors.textTertiary),
+                        maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                       ),
-                    ),
-                    if (s.adult) ...[
-                      const SizedBox(width: 10),
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                        decoration: BoxDecoration(
-                          border: Border.all(color: const Color(0x99FF788C)),
-                          borderRadius: BorderRadius.circular(VRadius.xs),
+                      const Spacer(),
+                      if (sync?.running == true)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 6),
+                          child: Text(
+                            sync!.total == null ? '正在同步索引…' : '正在同步索引 ${sync.done} / ${sync.total}',
+                            style: const TextStyle(fontSize: 16, color: VColors.accent),
+                          ),
                         ),
-                        child: const Text('R18', style: TextStyle(fontSize: 14, color: VColors.adult)),
+                      Text.rich(
+                        TextSpan(
+                          style: const TextStyle(fontSize: 18, color: Color(0xBFFFFFFF)),
+                          children: [
+                            const TextSpan(text: '电影 '),
+                            TextSpan(text: s.movieCount == null ? '—' : formatCount(s.movieCount!), style: _countStyle),
+                            const TextSpan(text: '    剧集 '),
+                            TextSpan(
+                              text: s.seriesCount == null ? '—' : formatCount(s.seriesCount!),
+                              style: _countStyle,
+                            ),
+                          ],
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                       ),
                     ],
-                  ],
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  _note,
-                  style: const TextStyle(fontSize: 18, color: VColors.textTertiary),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                const Spacer(),
-                if (sync?.running == true)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 6),
-                    child: Text(
-                      sync!.total == null ? '正在同步索引…' : '正在同步索引 ${sync.done} / ${sync.total}',
-                      style: const TextStyle(fontSize: 16, color: VColors.accent),
-                    ),
                   ),
-                Text.rich(
-                  TextSpan(
-                    style: const TextStyle(fontSize: 18, color: Color(0xBFFFFFFF)),
-                    children: [
-                      const TextSpan(text: '电影 '),
-                      TextSpan(text: s.movieCount == null ? '—' : formatCount(s.movieCount!), style: _countStyle),
-                      const TextSpan(text: '    剧集 '),
-                      TextSpan(text: s.seriesCount == null ? '—' : formatCount(s.seriesCount!), style: _countStyle),
-                    ],
-                  ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ],
+                ],
+              ),
             ),
-          ],
-        ),
+    );
+  }
+
+  /// 手机：两列的紧凑卡片（头像、最近访问 + 状态点；名字、线路；片量）
+  Widget _phoneCard({required bool focused, required Color dot, required SyncStatus? sync}) {
+    final s = server;
+    const muted = TextStyle(fontSize: 18, color: VColors.textTertiary);
+    return AnimatedContainer(
+      duration: VMotion.focus,
+      height: 200,
+      padding: const EdgeInsets.fromLTRB(22, 20, 22, 18),
+      decoration: BoxDecoration(
+        color: focused ? const Color(0x29FFFFFF) : const Color(0x14FFFFFF),
+        borderRadius: BorderRadius.circular(VRadius.panel),
+        border: Border.all(color: const Color(0x26FFFFFF)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              SizedBox(
+                width: 48,
+                height: 48,
+                child: ClipOval(
+                  child: ServerUserAvatar(
+                    serverId: s.id,
+                    fallback: Padding(padding: const EdgeInsets.all(6), child: ServerTypeLogo(s.type)),
+                  ),
+                ),
+              ),
+              const Spacer(),
+              Text(_ago(s.lastAccessAt), style: const TextStyle(fontSize: 17, color: VColors.textTertiary)),
+              const SizedBox(width: 10),
+              Container(
+                width: 9,
+                height: 9,
+                decoration: BoxDecoration(shape: BoxShape.circle, color: dot),
+              ),
+            ],
+          ),
+          const Spacer(),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  s.displayName,
+                  style: const TextStyle(fontSize: 23, fontWeight: FontWeight.w600),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              if (s.adult) ...[
+                const SizedBox(width: 8),
+                const Text('R18', style: TextStyle(fontSize: 15, color: VColors.textMuted)),
+              ],
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            sync?.running == true ? (sync!.total == null ? '正在同步索引…' : '同步索引 ${sync.done} / ${sync.total}') : _note,
+            style: sync?.running == true ? muted.copyWith(color: VColors.accent) : muted,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '电影:${s.movieCount ?? '—'}   剧集:${s.seriesCount ?? '—'}',
+            style: const TextStyle(fontSize: 16, color: VColors.textMuted),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ],
       ),
     );
   }
@@ -667,9 +760,9 @@ String formatCount(int n) {
   return buf.toString();
 }
 
-/// 服务器上当前用户的头像
-class _UserAvatar extends ConsumerWidget {
-  const _UserAvatar({required this.serverId, required this.fallback});
+/// 这台服务器上当前登录用户的头像；取不到时显示 [fallback]
+class ServerUserAvatar extends ConsumerWidget {
+  const ServerUserAvatar({super.key, required this.serverId, required this.fallback});
 
   final String serverId;
   final Widget fallback;

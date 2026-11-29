@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
 import '../ui/focus/shell_focus.dart';
+import '../features/mine/mine_page.dart';
+import '../ui/nav/phone_nav_bar.dart';
 import '../ui/nav/side_nav_rail.dart';
 import '../ui/nav/top_right_bar.dart';
 import '../ui/nav/top_tab_bar.dart';
@@ -13,6 +15,7 @@ import 'theme.dart';
 /// 应用壳：导航 + 内容区，两者是独立的焦点区域。
 /// - Windows：左侧导航栏，内容最左侧按 ← 进入，按 → 回到内容。
 /// - 电视：顶部标签栏（[TopTabBar]），内容第一行按 ↑ 进入，按 ↓ 回到内容；页面往下翻时标签栏滑出屏幕。
+/// - 手机：底部导航栏（[PhoneNavBar]），点按切换；右上角搜索按钮。内容避开状态栏、导航栏和横屏时的刘海
 class AppShell extends StatefulWidget {
   const AppShell({super.key, required this.location, required this.child});
 
@@ -26,12 +29,18 @@ class AppShell extends StatefulWidget {
 class _AppShellState extends State<AppShell> {
   final _railScope = FocusScopeNode(debugLabel: 'rail');
   final _contentScope = FocusScopeNode(debugLabel: 'content');
+
+  /// 手机首页左上角头像按钮
+  final _mineNode = FocusNode(debugLabel: 'mine');
   final _railNodes = <String, FocusNode>{
     for (final item in NavItem.values) item.path: FocusNode(debugLabel: 'nav:${item.path}'),
   };
 
   /// 电视用顶部标签栏
   final bool _topBar = PlatformProfile.isTv;
+
+  /// 手机用底部导航栏
+  final bool _phone = PlatformProfile.isPhone;
 
   /// 内容区滚动在顶部附近（电视标签栏据此显示 / 隐藏）
   bool _atTop = true;
@@ -68,7 +77,8 @@ class _AppShellState extends State<AppShell> {
     _tabTimer = Timer(tabSwitchDelay, () {
       if (!mounted || !_railNodes[item.path]!.hasPrimaryFocus) return;
       _browsing = item;
-      if (item != _active) context.go(item.path);
+      // 手机：在「我的」等子页面点底栏的首页也要回到首页（这些页面算在首页下面，_active 也是首页）
+    if (item != _active || (_phone && widget.location != item.path)) context.go(item.path);
     });
   }
 
@@ -101,7 +111,10 @@ class _AppShellState extends State<AppShell> {
     });
   }
 
-  bool get _onTabRoot => NavItem.values.any((i) => i.path == widget.location);
+  bool get _onTabRoot =>
+      NavItem.values.any((i) => i.path == widget.location) &&
+      // 手机：收藏、下载是从「我的」进去的子页面
+      !(_phone && PhoneNavBar.minePaths.contains(widget.location));
 
   void _onBarFocus() {
     if (_topBar && _barFocused != _railScope.hasFocus) setState(() => _barFocused = _railScope.hasFocus);
@@ -129,6 +142,7 @@ class _AppShellState extends State<AppShell> {
     FocusManager.instance.removeListener(_onFocusChange);
     _railScope.dispose();
     _contentScope.dispose();
+    _mineNode.dispose();
     for (final node in _railNodes.values) {
       node.dispose();
     }
@@ -168,7 +182,8 @@ class _AppShellState extends State<AppShell> {
   void _select(NavItem item) {
     _browsing = null;
     _tabTimer?.cancel();
-    if (item != _active) context.go(item.path);
+    // 手机：在「我的」等子页面点底栏的首页也要回到首页（这些页面算在首页下面，_active 也是首页）
+    if (item != _active || (_phone && widget.location != item.path)) context.go(item.path);
     // 选中后进入内容区；新页面的 autofocus 会接管焦点。
     // 新页面还没有可聚焦的内容（收藏、观看记录加载中）：焦点回到刚选的导航项，可以继续切换，
     // 页面在后台加载，加载完按 ↓ / → 进入（新页面打开时路由会把焦点拿到它的空容器上）
@@ -182,8 +197,101 @@ class _AppShellState extends State<AppShell> {
     });
   }
 
+  /// 手机：右上角搜索按钮只在首页显示（其他页面右上角有自己的按钮；底部导航栏放不下第七项）
+  static const _phoneSearchOn = {NavItem.home};
+
+  Widget _buildPhone(BuildContext context) {
+    final mq = MediaQuery.of(context);
+    // 子页面：标题下移一行，给左上角的返回按钮让位
+    VSpace.phoneTopInset = mq.padding.top + (_onTabRoot ? 0 : VSpace.phoneBackRow);
+    final content = Actions(
+      actions: <Type, Action<Intent>>{
+        DirectionalFocusIntent: EdgeAwareDirectionalAction((direction) {
+          if (direction == TraversalDirection.down) focusRail();
+          return true;
+        }),
+      },
+      child: FocusScope(
+        node: _contentScope,
+        // 底部由导航栏占着：页面看到的底部安全区为 0；横屏时左右避开刘海
+        child: MediaQuery.removePadding(
+          context: context,
+          removeBottom: true,
+          removeLeft: true,
+          removeRight: true,
+          child: Padding(
+            padding: EdgeInsets.only(left: mq.padding.left, right: mq.padding.right),
+            child: widget.child,
+          ),
+        ),
+      ),
+    );
+    final showSearch = _onTabRoot && _phoneSearchOn.contains(_active);
+    // 输入法弹出时：内容区缩到键盘上面（输入框能滚到看得见的地方），底部导航栏先收起来
+    final keyboard = mq.viewInsets.bottom;
+    return ShellFocus(
+      focusRail: focusRail,
+      focusContent: focusContent,
+      bottomBar: true,
+      child: ColoredBox(
+        color: VColors.background,
+        child: Column(
+          children: [
+            Expanded(
+              child: Stack(
+                children: [
+                  Positioned.fill(
+                    child: MediaQuery.removeViewInsets(context: context, removeBottom: true, child: content),
+                  ),
+                  // 首页左上角：头像，点进「我的」
+                  if (showSearch)
+                    Positioned(
+                      left: VSpace.safeH + mq.padding.left,
+                      top: VSpace.pageTop - 10,
+                      child: PhoneMineButton(node: _mineNode),
+                    ),
+                  if (showSearch)
+                    Positioned(
+                      right: VSpace.safeH + mq.padding.right,
+                      top: VSpace.pageTop - 10,
+                      child: PhoneSearchButton(
+                        node: _railNodes[NavItem.search.path]!,
+                        active: false,
+                        onSelect: _select,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            if (keyboard > 0)
+              SizedBox(height: keyboard)
+            else
+              Actions(
+                actions: <Type, Action<Intent>>{
+                  DirectionalFocusIntent: EdgeAwareDirectionalAction((direction) {
+                    if (direction == TraversalDirection.up) focusContent();
+                    return true;
+                  }),
+                },
+                child: FocusScope(
+                  node: _railScope,
+                  child: PhoneNavBar(
+                    active: _active,
+                    nodes: _railNodes,
+                    onSelect: _select,
+                    bottomInset: mq.padding.bottom,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (_phone) return _buildPhone(context);
     // 电视：内容第一行按 ↑ 进入标签栏、标签栏按 ↓ 回到内容；Windows：← 进入侧边栏、→ 回到内容
     final toBar = _topBar ? TraversalDirection.up : TraversalDirection.left;
     final toContent = _topBar ? TraversalDirection.down : TraversalDirection.right;

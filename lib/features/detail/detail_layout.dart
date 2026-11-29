@@ -76,7 +76,7 @@ class _DetailLayoutState extends State<DetailLayout> {
                 children: [
                   Container(
                     constraints: BoxConstraints(minHeight: HomeHero.heightOf(context)),
-                    padding: const EdgeInsets.fromLTRB(VSpace.safeH, 72, VSpace.safeH, 56),
+                    padding: EdgeInsets.fromLTRB(VSpace.safeH, 72, VSpace.safeH, 56),
                     alignment: Alignment.bottomLeft,
                     child: Column(
                       mainAxisSize: MainAxisSize.min,

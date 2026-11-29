@@ -141,7 +141,7 @@ class _RowFocusScopeState extends State<RowFocusScope> {
               if (_controller.move(focus, intent.direction)) return null;
               if (intent.direction == TraversalDirection.left) {
                 // Windows：最左侧按 ← 进入侧边栏；电视的导航在顶部，← 到头就停住
-                if (shell != null && !shell.topBar) shell.focusRail();
+                if (shell != null && !shell.topBar && !shell.bottomBar) shell.focusRail();
               } else {
                 focus?.focusInDirection(intent.direction);
               }

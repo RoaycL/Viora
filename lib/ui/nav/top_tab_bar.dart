@@ -51,7 +51,7 @@ class TopTabBar extends StatelessWidget {
           child: Container(
             width: double.infinity,
             height: VSpace.topBarBottom,
-            padding: const EdgeInsets.only(left: VSpace.safeH, right: VSpace.safeH, top: 36),
+            padding: EdgeInsets.only(left: VSpace.safeH, right: VSpace.safeH, top: 36),
             // 只是一层渐变，让标签在海报 / 大图上看得清
             decoration: const BoxDecoration(
               gradient: LinearGradient(

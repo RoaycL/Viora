@@ -25,6 +25,7 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         exo = ExoPlugin(this, flutterEngine)
+        DeviceChannel(this, flutterEngine.dartExecutor.binaryMessenger)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "viora/diag").setMethodCallHandler { call, result ->
             if (call.method == "lastExits") {
                 try {

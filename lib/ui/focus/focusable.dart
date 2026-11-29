@@ -142,11 +142,13 @@ class _VFocusableState extends State<VFocusable> {
 
   @override
   Widget build(BuildContext context) {
-    final child = widget.builder(context, _focused && _enabled);
+    // 手机触屏：点按后不显示焦点框、不放大、不按聚焦样式画（接上键盘按方向键后才显示）
+    final touch = PlatformProfile.isPhone && InputMode.pointer;
+    final child = widget.builder(context, _focused && _enabled && !touch);
     final radius = BorderRadius.circular(widget.radius);
     final reduced = VMotion.reduced(context);
     final duration = VMotion.duration(context, VMotion.focus);
-    final showRing = _focused && (widget.showRing || !_enabled);
+    final showRing = _focused && !touch && (widget.showRing || !_enabled);
     // Windows 离屏幕近：放大幅度减半、光晕更淡、描边更细；电视保持远距离也能看清的焦点效果
     final desktop = PlatformProfile.isDesktop;
     final scale = desktop ? 1 + (widget.scale - 1) * 0.5 : widget.scale;
@@ -177,7 +179,7 @@ class _VFocusableState extends State<VFocusable> {
 
     if (!reduced) {
       decorated = AnimatedScale(
-        scale: _enabled ? (_focused ? scale : 1.0) * (_pressed ? 0.98 : 1.0) : 1.0,
+        scale: _enabled ? (_focused && !touch ? scale : 1.0) * (_pressed ? 0.98 : 1.0) : 1.0,
         duration: duration,
         curve: Curves.easeOut,
         alignment: widget.alignment,
@@ -235,6 +237,8 @@ class _VFocusableState extends State<VFocusable> {
                 onTap: _activate,
                 onTapUp: (_) => _cancelPress(),
                 onTapCancel: _cancelPress,
+                // 手机：长按打开菜单（电视长按确认键、Windows 右键）
+                onLongPress: PlatformProfile.isPhone && _enabled && widget.onMenu != null ? _menu : null,
                 child: decorated,
               ),
             ),

@@ -116,7 +116,7 @@ class _TmdbGrid extends StatelessWidget {
           Positioned.fill(
             child: FocusAutoScroll(
               child: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(VSpace.safeH, 110, VSpace.safeH, 200),
+                padding: EdgeInsets.fromLTRB(VSpace.safeH, 110, VSpace.safeH, 200),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [

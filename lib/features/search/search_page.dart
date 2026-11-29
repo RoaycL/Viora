@@ -147,7 +147,8 @@ class _SearchPageState extends ConsumerState<SearchPage> {
       setState(() => _results = const []);
       return;
     }
-    if (PlatformProfile.isDesktop) unawaited(_remember(q));
+    // Windows、手机共用最近搜索；电视没有这个界面
+    if (!PlatformProfile.isTv) unawaited(_remember(q));
     // 1. 本地索引（一个字母能匹配上万条，只取前 100 条）
     final index = await ref.read(mediaIndexProvider.future);
     if (gen != _generation || !mounted) return;
@@ -271,7 +272,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
       textInputAction: TextInputAction.search,
       onSubmitted: (_) => _search(),
     );
-    if (PlatformProfile.isDesktop) return _desktop(context, typed, hasQuery);
+    if (!PlatformProfile.isTv) return _desktop(context, typed, hasQuery);
     return FocusAutoScroll(
       child: Padding(
         padding: EdgeInsets.fromLTRB(VSpace.contentLeft, VSpace.pageTop, 0, 0),
@@ -330,7 +331,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
                 scrollCacheExtent: ScrollCacheExtent.pixels(PlatformProfile.isTv ? 800 : 400),
                 slivers: [
                   SliverPadding(
-                    padding: const EdgeInsets.only(right: VSpace.safeH, top: 110, bottom: 200),
+                    padding: EdgeInsets.only(right: VSpace.safeH, top: 110, bottom: 200),
                     sliver: hasQuery && _results.isEmpty && !_searchingRemote
                         ? SliverToBoxAdapter(
                             child: Text('没有找到相关内容', style: VText.label.copyWith(color: VColors.textTertiary)),
@@ -404,31 +405,74 @@ extension on _SearchPageState {
                   ),
                   if (hasQuery && _results.isNotEmpty) ...[
                     const SizedBox(height: 40),
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        Text('「$_searched」', style: VText.rowTitle),
-                        const SizedBox(width: 12),
-                        Text('${_results.length} 部作品', style: VText.label.copyWith(color: VColors.textTertiary)),
-                        if (_searchingRemote) ...[
-                          const SizedBox(width: 14),
-                          const SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(strokeWidth: 2, color: VColors.textTertiary),
+                    if (PlatformProfile.isPhone)
+                      // 手机放不下一行：片名和数量一行（片名太长省略），筛选另起一行
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  '「$_searched」',
+                                  style: VText.rowTitle,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Text('${_results.length} 部作品', style: VText.label.copyWith(color: VColors.textTertiary)),
+                              if (_searchingRemote) ...[
+                                const SizedBox(width: 14),
+                                const SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(strokeWidth: 2, color: VColors.textTertiary),
+                                ),
+                              ],
+                            ],
+                          ),
+                          const SizedBox(height: 16),
+                          Wrap(
+                            spacing: 10,
+                            runSpacing: 10,
+                            children: [
+                              for (final k in _Kind.values)
+                                _FilterChip(
+                                  label: '${k.label} ${_results.where((g) => k.matches(g.primary)).length}',
+                                  selected: _kind == k,
+                                  onTap: () => _setKind(k),
+                                ),
+                            ],
                           ),
                         ],
-                        const Spacer(),
-                        for (final k in _Kind.values) ...[
-                          const SizedBox(width: 10),
-                          _FilterChip(
-                            label: '${k.label} ${_results.where((g) => k.matches(g.primary)).length}',
-                            selected: _kind == k,
-                            onTap: () => _setKind(k),
-                          ),
+                      )
+                    else
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          Text('「$_searched」', style: VText.rowTitle),
+                          const SizedBox(width: 12),
+                          Text('${_results.length} 部作品', style: VText.label.copyWith(color: VColors.textTertiary)),
+                          if (_searchingRemote) ...[
+                            const SizedBox(width: 14),
+                            const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2, color: VColors.textTertiary),
+                            ),
+                          ],
+                          const Spacer(),
+                          for (final k in _Kind.values) ...[
+                            const SizedBox(width: 10),
+                            _FilterChip(
+                              label: '${k.label} ${_results.where((g) => k.matches(g.primary)).length}',
+                              selected: _kind == k,
+                              onTap: () => _setKind(k),
+                            ),
+                          ],
                         ],
-                      ],
-                    ),
+                      ),
                     const SizedBox(height: 24),
                   ],
                 ],

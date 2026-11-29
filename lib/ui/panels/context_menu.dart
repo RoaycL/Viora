@@ -133,7 +133,13 @@ class _ContextMenuPanelState extends State<_ContextMenuPanel> {
     return Align(
       alignment: Alignment.centerRight,
       child: Padding(
-        padding: EdgeInsets.fromLTRB(32, 32, 32 + widget.depth * (_ContextMenuPanel.width + _ContextMenuPanel.gap), 32),
+        // 手机屏幕放不下并排的子菜单：子菜单叠在上一级上面
+        padding: EdgeInsets.fromLTRB(
+          32,
+          32,
+          32 + (PlatformProfile.isPhone ? 0 : widget.depth * (_ContextMenuPanel.width + _ContextMenuPanel.gap)),
+          32,
+        ),
         child: Glass(
           width: _ContextMenuPanel.width,
           radius: VRadius.panel,

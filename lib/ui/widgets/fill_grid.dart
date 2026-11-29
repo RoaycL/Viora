@@ -1,5 +1,21 @@
 import 'package:flutter/widgets.dart';
 
+import '../../app/platform_profile.dart';
+
+/// 列数、卡片缩放和列间距。手机按缩小到 0.76 的卡片估算列数（竖屏三列海报），间距也收窄
+(int, double, double) fillGridLayout(double w, double itemWidth, double spacing, double maxScale) {
+  final phone = PlatformProfile.isPhone;
+  final base = phone ? itemWidth * 0.76 : itemWidth;
+  final gap = phone ? spacing * 0.67 : spacing;
+  var columns = ((w + gap) / (base + gap)).floor().clamp(1, 99);
+  double cell() => (w - gap * (columns - 1)) / columns;
+  while (cell() > base * maxScale) {
+    columns++;
+  }
+  final scale = (cell() / itemWidth).clamp(phone ? 0.4 : 0.5, maxScale);
+  return (columns, scale, gap);
+}
+
 /// 铺满宽度的网格：按可用宽度算出列数，卡片按 [itemWidth] 的设计尺寸等比缩放到刚好填满一行，
 /// 窗口变宽时不会在右侧留下大片空白。
 class FillGrid extends StatelessWidget {
@@ -26,12 +42,7 @@ class FillGrid extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, constraints) {
         final w = constraints.maxWidth;
-        var columns = ((w + spacing) / (itemWidth + spacing)).floor().clamp(1, 99);
-        double cell() => (w - spacing * (columns - 1)) / columns;
-        while (cell() > itemWidth * maxScale) {
-          columns++;
-        }
-        final scale = (cell() / itemWidth).clamp(0.5, maxScale);
+        final (columns, scale, spacing) = fillGridLayout(w, itemWidth, this.spacing, maxScale);
         return Wrap(
           spacing: spacing,
           runSpacing: runSpacing,
@@ -77,12 +88,7 @@ class SliverFillGrid extends StatelessWidget {
     return SliverLayoutBuilder(
       builder: (context, constraints) {
         final w = constraints.crossAxisExtent;
-        var columns = ((w + spacing) / (itemWidth + spacing)).floor().clamp(1, 99);
-        double cell() => (w - spacing * (columns - 1)) / columns;
-        while (cell() > itemWidth * maxScale) {
-          columns++;
-        }
-        final scale = (cell() / itemWidth).clamp(0.5, maxScale);
+        final (columns, scale, spacing) = fillGridLayout(w, itemWidth, this.spacing, maxScale);
         final rows = (itemCount / columns).ceil();
         return SliverList.builder(
           itemCount: rows,

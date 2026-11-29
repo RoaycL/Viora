@@ -112,7 +112,7 @@ class SourcesSectionState extends State<SourcesSection> {
   Widget build(BuildContext context) {
     final options = widget.options;
     final header = Padding(
-      padding: const EdgeInsets.fromLTRB(VSpace.safeH, 0, VSpace.safeH, 18),
+      padding: EdgeInsets.fromLTRB(VSpace.safeH, 0, VSpace.safeH, 18),
       child: Row(
         children: [
           Text('播放资源', style: VText.rowTitle.copyWith(color: const Color(0xEBFFFFFF))),
@@ -139,7 +139,7 @@ class SourcesSectionState extends State<SourcesSection> {
           children: [
             header,
             Padding(
-              padding: const EdgeInsets.only(left: VSpace.safeH),
+              padding: EdgeInsets.only(left: VSpace.safeH),
               child: FocusButtonRow(
                 rowIndex: widget.firstRow,
                 scrollable: true,
@@ -148,7 +148,7 @@ class SourcesSectionState extends State<SourcesSection> {
             ),
             const SizedBox(height: 8),
             const SourceSkeletonRow(),
-            const Padding(
+            Padding(
               padding: EdgeInsets.symmetric(horizontal: VSpace.safeH),
               child: IgnorePointer(
                 child: Opacity(
@@ -183,7 +183,7 @@ class SourcesSectionState extends State<SourcesSection> {
       children: [
         header,
         Padding(
-          padding: const EdgeInsets.only(left: VSpace.safeH),
+          padding: EdgeInsets.only(left: VSpace.safeH),
           child: FocusButtonRow(
             rowIndex: widget.firstRow,
             spacing: 12,
@@ -219,7 +219,7 @@ class SourcesSectionState extends State<SourcesSection> {
           },
         ),
         Padding(
-          padding: const EdgeInsets.fromLTRB(VSpace.safeH, 0, VSpace.safeH, 0),
+          padding: EdgeInsets.fromLTRB(VSpace.safeH, 0, VSpace.safeH, 0),
           child: FocusButtonRow(
             rowIndex: widget.firstRow + 2,
             children: [
@@ -235,7 +235,7 @@ class SourcesSectionState extends State<SourcesSection> {
         if (_expanded)
           Padding(
             key: _infoKey,
-            padding: const EdgeInsets.fromLTRB(VSpace.safeH, 28, VSpace.safeH, 12),
+            padding: EdgeInsets.fromLTRB(VSpace.safeH, 28, VSpace.safeH, 12),
             child: MediaInfoPanel(option: selected),
           ),
         const SizedBox(height: 24),
@@ -244,7 +244,7 @@ class SourcesSectionState extends State<SourcesSection> {
   }
 
   Widget _status(String text) => Padding(
-    padding: const EdgeInsets.symmetric(horizontal: VSpace.safeH),
+    padding: EdgeInsets.symmetric(horizontal: VSpace.safeH),
     child: FocusButtonRow(
       rowIndex: widget.firstRow,
       scrollable: true,
@@ -449,7 +449,7 @@ class SourceSkeletonRow extends StatelessWidget {
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         physics: const NeverScrollableScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(VSpace.safeH, FocusRow.focusBleed, VSpace.safeH, FocusRow.focusBleed),
+        padding: EdgeInsets.fromLTRB(VSpace.safeH, FocusRow.focusBleed, VSpace.safeH, FocusRow.focusBleed),
         child: Row(
           children: [
             card,

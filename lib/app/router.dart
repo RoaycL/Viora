@@ -8,6 +8,7 @@ import '../features/detail/item_detail_page.dart';
 import '../features/home/home_page.dart';
 import '../features/library/library_page.dart';
 import '../features/library/server_edit_page.dart';
+import '../features/mine/mine_page.dart';
 import '../features/player/player_page.dart';
 import '../features/search/search_page.dart';
 import '../features/settings/settings_page.dart';
@@ -70,6 +71,8 @@ GoRouter buildRouter({List<NavigatorObserver>? observers}) {
           _tab('/history', const HistoryPage()),
           _tab('/downloads', const DownloadsPage()),
           _tab('/settings', const SettingsPage()),
+          // 手机：首页左上角头像进来的「我的」
+          _tab('/mine', const MinePage()),
         ],
       ),
       GoRoute(

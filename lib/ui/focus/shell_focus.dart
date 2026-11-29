@@ -11,6 +11,7 @@ class ShellFocus extends InheritedWidget {
     required this.focusRail,
     required this.focusContent,
     this.topBar = false,
+    this.bottomBar = false,
     required super.child,
   });
 
@@ -19,6 +20,9 @@ class ShellFocus extends InheritedWidget {
 
   /// 导航在顶部（电视）：↑ 进入导航，最左侧按 ← 不再进入导航
   final bool topBar;
+
+  /// 导航在底部（手机）：内容最下面按 ↓ 进入导航，最左侧按 ← 不进入导航
+  final bool bottomBar;
 
   static ShellFocus? maybeOf(BuildContext context) => context.getInheritedWidgetOfExactType<ShellFocus>();
 

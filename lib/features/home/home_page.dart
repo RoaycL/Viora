@@ -735,6 +735,20 @@ class _HomeBodyState extends ConsumerState<_HomeBody> {
             );
           }),
         ),
+      // 继续观看之后是正在热映，最近入库放在它后面
+      for (final (index, title, row) in [(3, '正在热映', TmdbRow.nowPlaying)])
+        (
+          row: index,
+          height: extent(posterHeight),
+          build: _cachedRow(
+            index,
+            (tmdbOn, posterHeight),
+            (context) => Consumer(
+              builder: (context, rowRef, _) =>
+                  _recommendation(context, rowRef, index, title, row, tmdbOn, posterHeight),
+            ),
+          ),
+        ),
       if (recent.isNotEmpty)
         (
           row: 2,
@@ -762,7 +776,6 @@ class _HomeBodyState extends ConsumerState<_HomeBody> {
           }),
         ),
       for (final (index, title, row) in [
-        (3, '正在热映', TmdbRow.nowPlaying),
         (4, '正在播出', TmdbRow.onTheAir),
         (5, '本周趋势', TmdbRow.trendingWeek),
         (6, '今日动漫', TmdbRow.animeToday),

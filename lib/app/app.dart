@@ -22,6 +22,7 @@ import '../data/index/index_sync.dart';
 import '../features/update/update_controller.dart';
 import '../features/update/update_dialog.dart';
 
+import '../ui/nav/phone_nav_bar.dart';
 import '../ui/scale/design_scale.dart';
 import '../ui/widgets/toast.dart';
 import 'input/back_handler.dart';
@@ -69,7 +70,7 @@ class _VioraAppState extends ConsumerState<VioraApp> with WidgetsBindingObserver
   /// Android 系统的返回（没被按键处理的返回键、返回手势）：电视上一律按应用内返回处理，永远不直接关闭应用
   @override
   Future<bool> didPopRoute() async {
-    if (!PlatformProfile.isTv) return false;
+    if (!PlatformProfile.isAndroid) return false;
     // 刚由按键处理过的那次返回，松开按键时系统又转来一次：丢掉，避免一次按键退两步
     if (!BackDedup.isEchoOfKey()) _handleBack();
     return true;
@@ -87,7 +88,10 @@ class _VioraAppState extends ConsumerState<VioraApp> with WidgetsBindingObserver
       return;
     }
     // 详情页、播放页是压栈打开的（路径不变），所以还要看能不能 pop
-    _canGoBack.value = _router.canPop() || !_tabRoots.contains(_router.routerDelegate.currentConfiguration.uri.path);
+    final path = _router.routerDelegate.currentConfiguration.uri.path;
+    // 手机：收藏、下载从「我的」进去，有返回按钮
+    final root = _tabRoots.contains(path) && !(PlatformProfile.isPhone && PhoneNavBar.minePaths.contains(path));
+    _canGoBack.value = _router.canPop() || !root;
   }
 
   /// 搜索快捷键（Ctrl+F、/、Find、手柄 Y）：播放中（包括小窗）和弹窗里不响应——跳到搜索页会直接关掉播放器
@@ -199,7 +203,8 @@ class _VioraAppState extends ConsumerState<VioraApp> with WidgetsBindingObserver
 
     final shell = ShellController.instance;
     final path = _router.routerDelegate.currentConfiguration.uri.path;
-    if (shell.railHasFocus) {
+    // 手机：点过底部导航栏后焦点留在那里，返回键不用先「回到内容」
+    if (shell.railHasFocus && !PlatformProfile.isPhone) {
       if (!shell.topBar) {
         shell.focusContent();
         return;
@@ -227,15 +232,15 @@ class _VioraAppState extends ConsumerState<VioraApp> with WidgetsBindingObserver
       return;
     }
 
-    // 首页：电视上第一次按返回提示，2 秒内再按一次退出；Windows 由窗口关闭按钮退出。
-    if (!PlatformProfile.isTv) return;
+    // 首页：电视 / 手机上第一次按返回提示，2 秒内再按一次退出；Windows 由窗口关闭按钮退出。
+    if (!PlatformProfile.isAndroid) return;
     if (_exitArmed?.isActive ?? false) {
       _exitArmed!.cancel();
       SystemNavigator.pop();
       return;
     }
     _exitArmed = Timer(exitConfirmWindow, () {});
-    showToast('再按一次返回键退出 Viora');
+    showToast(PlatformProfile.isPhone ? '再返回一次退出 Viora' : '再按一次返回键退出 Viora');
   }
 
   Future<void> _flushPendingReports(ProviderContainer container) async {
@@ -306,11 +311,14 @@ class _VioraAppState extends ConsumerState<VioraApp> with WidgetsBindingObserver
             builder: (context, mini, content) => DesignScale(
               designWidth: PlatformProfile.isDesktop ? 2240 : 1920,
               minScale: PlatformProfile.isDesktop && !mini ? 0.6 : 0,
+              scaleFor: PlatformProfile.isPhone ? DesignScale.phoneScale : null,
               child: content!,
             ),
             child: Stack(
               children: [
                 ?child,
+                // 手机：左上角的返回按钮（子页面、详情页；播放页有自己的）。系统返回手势也一样
+                if (PlatformProfile.isPhone) PhoneBackButton(visible: _canGoBack, onBack: _handleBack),
                 const Positioned.fill(child: ToastOverlay()),
               ],
             ),
@@ -323,6 +331,8 @@ class _VioraAppState extends ConsumerState<VioraApp> with WidgetsBindingObserver
 
 /// 应用壳内页面的上一级：媒体库网格 → 服务器 → 资源库；其他顶层页面 → 首页。
 String parentLocation(String path) {
+  // 手机：收藏、下载回到「我的」
+  if (PlatformProfile.isPhone && PhoneNavBar.minePaths.contains(path)) return PhoneNavBar.minePath;
   final server = RegExp(r'^(/library/server/[^/]+)/lib/').firstMatch(path);
   if (server != null) return server[1]!;
   if (path.startsWith('/library/')) return '/library';
@@ -367,11 +377,16 @@ class _BackObserver extends NavigatorObserver {
 
   final VoidCallback onChange;
 
+  // 弹出菜单、对话框不算换页面（不然手机上打开下拉框时左上角会冒出返回按钮）
   @override
-  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) => onChange();
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    if (route is! PopupRoute) onChange();
+  }
 
   @override
-  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) => onChange();
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    if (route is! PopupRoute) onChange();
+  }
 
   @override
   void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) => onChange();
