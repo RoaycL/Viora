@@ -151,6 +151,18 @@ void main() {
     await unmount(tester);
   });
 
+  testWidgets('手机横屏的「我的」（左右两栏）也有观看记录、下载入口', (tester) async {
+    await pumpPhone(tester, physical: const Size(2400, 1080));
+    await tester.tap(find.descendant(of: find.byType(PhoneNavBar), matching: find.text('我的')));
+    await tester.pumpAndSettle();
+    expect(find.text('观看记录'), findsOneWidget);
+    expect(find.text('下载'), findsOneWidget);
+    await tester.tap(find.text('观看记录'));
+    await tester.pumpAndSettle();
+    expect(find.byType(PhoneBackButton), findsOneWidget);
+    await unmount(tester);
+  });
+
   group('播放手势', () {
     late List<String> log;
     Future<void> pumpLayer(WidgetTester tester) async {

@@ -361,6 +361,22 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     ],
   ];
 
+  /// 手机「我的」：观看记录、下载（底部导航栏只放四项，这两个从这里进；横屏的左右两栏布局也有）
+  Widget _mineGroup() => _PhoneGroup(
+    children: [
+      _PhoneRow(
+        icon: NavItem.history.icon,
+        label: NavItem.history.label,
+        onSelect: () => context.go(NavItem.history.path),
+      ),
+      _PhoneRow(
+        icon: NavItem.downloads.icon,
+        label: NavItem.downloads.label,
+        onSelect: () => context.go(NavItem.downloads.path),
+      ),
+    ],
+  );
+
   /// 手机：分类列表（上面一个搜索框）
   Widget _phoneList() {
     final query = _search.text.trim();
@@ -369,21 +385,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       children: [
         const Text('我的', style: VText.h1),
         const SizedBox(height: 28),
-        // 底部导航栏只放四项：观看记录、下载从这里进
-        _PhoneGroup(
-          children: [
-            _PhoneRow(
-              icon: NavItem.history.icon,
-              label: NavItem.history.label,
-              onSelect: () => context.go(NavItem.history.path),
-            ),
-            _PhoneRow(
-              icon: NavItem.downloads.icon,
-              label: NavItem.downloads.label,
-              onSelect: () => context.go(NavItem.downloads.path),
-            ),
-          ],
-        ),
+        _mineGroup(),
         const SizedBox(height: 40),
         const Text('设置', style: VText.rowTitle),
         const SizedBox(height: 20),
@@ -979,7 +981,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    '设置',
+                    PlatformProfile.isPhone ? '我的' : '设置',
                     // Windows：标题和右边的设置项一样轻一点
                     style: PlatformProfile.isDesktop
                         ? VText.h1.copyWith(fontSize: 40, fontWeight: FontWeight.w700)
@@ -991,7 +993,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                     child: SingleChildScrollView(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: _search.text.trim().isEmpty ? _categoryItems() : _searchResults(_search.text),
+                        children: [
+                          // 手机横屏：观看记录、下载的入口也放在左栏最上面
+                          if (PlatformProfile.isPhone) ...[_mineGroup(), const SizedBox(height: 28)],
+                          ...(_search.text.trim().isEmpty ? _categoryItems() : _searchResults(_search.text)),
+                        ],
                       ),
                     ),
                   ),

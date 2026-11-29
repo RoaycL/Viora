@@ -182,6 +182,8 @@ class _DraggableCardState extends ConsumerState<_DraggableCard> {
   @override
   Widget build(BuildContext context) {
     final card = _ServerCard(server: widget.server, autofocus: widget.autofocus);
+    // 手机：长按要打开菜单（编辑、删除、切换线路、前后移动），不再长按拖动排序
+    if (PlatformProfile.isPhone) return SizedBox(width: widget.width, child: card);
     return DragTarget<String>(
       onWillAcceptWithDetails: (d) {
         final ok = d.data != widget.server.id;
