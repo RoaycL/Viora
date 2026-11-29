@@ -404,31 +404,74 @@ extension on _SearchPageState {
                   ),
                   if (hasQuery && _results.isNotEmpty) ...[
                     const SizedBox(height: 40),
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        Text('「$_searched」', style: VText.rowTitle),
-                        const SizedBox(width: 12),
-                        Text('${_results.length} 部作品', style: VText.label.copyWith(color: VColors.textTertiary)),
-                        if (_searchingRemote) ...[
-                          const SizedBox(width: 14),
-                          const SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(strokeWidth: 2, color: VColors.textTertiary),
+                    if (PlatformProfile.isPhone)
+                      // 手机放不下一行：片名和数量一行（片名太长省略），筛选另起一行
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  '「$_searched」',
+                                  style: VText.rowTitle,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Text('${_results.length} 部作品', style: VText.label.copyWith(color: VColors.textTertiary)),
+                              if (_searchingRemote) ...[
+                                const SizedBox(width: 14),
+                                const SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(strokeWidth: 2, color: VColors.textTertiary),
+                                ),
+                              ],
+                            ],
+                          ),
+                          const SizedBox(height: 16),
+                          Wrap(
+                            spacing: 10,
+                            runSpacing: 10,
+                            children: [
+                              for (final k in _Kind.values)
+                                _FilterChip(
+                                  label: '${k.label} ${_results.where((g) => k.matches(g.primary)).length}',
+                                  selected: _kind == k,
+                                  onTap: () => _setKind(k),
+                                ),
+                            ],
                           ),
                         ],
-                        const Spacer(),
-                        for (final k in _Kind.values) ...[
-                          const SizedBox(width: 10),
-                          _FilterChip(
-                            label: '${k.label} ${_results.where((g) => k.matches(g.primary)).length}',
-                            selected: _kind == k,
-                            onTap: () => _setKind(k),
-                          ),
+                      )
+                    else
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          Text('「$_searched」', style: VText.rowTitle),
+                          const SizedBox(width: 12),
+                          Text('${_results.length} 部作品', style: VText.label.copyWith(color: VColors.textTertiary)),
+                          if (_searchingRemote) ...[
+                            const SizedBox(width: 14),
+                            const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2, color: VColors.textTertiary),
+                            ),
+                          ],
+                          const Spacer(),
+                          for (final k in _Kind.values) ...[
+                            const SizedBox(width: 10),
+                            _FilterChip(
+                              label: '${k.label} ${_results.where((g) => k.matches(g.primary)).length}',
+                              selected: _kind == k,
+                              onTap: () => _setKind(k),
+                            ),
+                          ],
                         ],
-                      ],
-                    ),
+                      ),
                     const SizedBox(height: 24),
                   ],
                 ],
