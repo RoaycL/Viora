@@ -328,13 +328,15 @@ class VChoice<T> extends StatelessWidget {
     BuildContext? fieldContext;
     Future<void> open() async {
       final box = fieldContext?.findRenderObject() as RenderBox?;
-      final overlay = Navigator.of(context).overlay?.context.findRenderObject() as RenderBox?;
+      // 菜单放在根导航器上：安卓返回键（应用里统一处理）先关掉菜单，而不是离开设置页
+      final overlay = Navigator.of(context, rootNavigator: true).overlay?.context.findRenderObject() as RenderBox?;
       if (box == null || overlay == null) return;
       // 菜单贴着这一行的右边弹出，宽度约为行宽的六成
       final width = (box.size.width * 0.62).clamp(360.0, box.size.width);
       final topRight = box.localToGlobal(Offset(box.size.width, box.size.height + 8), ancestor: overlay);
       final picked = await showMenu<T>(
         context: context,
+        useRootNavigator: true,
         position: RelativeRect.fromLTRB(topRight.dx - width, topRight.dy, overlay.size.width - topRight.dx, 0),
         constraints: BoxConstraints(minWidth: width, maxWidth: width),
         color: const Color(0xFF1C1F28),

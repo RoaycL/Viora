@@ -114,6 +114,22 @@ void main() {
     await unmount(tester);
   });
 
+  testWidgets('下拉菜单打开时按返回键只关掉菜单，不离开设置', (tester) async {
+    await pumpPhone(tester);
+    await tester.tap(find.descendant(of: find.byType(PhoneNavBar), matching: find.text('我的')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('播放'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('256 MB'));
+    await tester.pumpAndSettle();
+    expect(find.text('512 MB'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('512 MB'), findsNothing);
+    expect(find.text('256 MB'), findsOneWidget);
+    await unmount(tester);
+  });
+
   testWidgets('手机设置：先列分类，点进去整屏显示，返回回到分类列表', (tester) async {
     await pumpPhone(tester);
     await tester.tap(find.descendant(of: find.byType(PhoneNavBar), matching: find.text('我的')));
