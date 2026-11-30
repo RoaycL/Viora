@@ -13,19 +13,22 @@ import '../focus/input_mode.dart';
 import '../glass/glass.dart';
 
 enum NavItem {
-  search('/search', '搜索', Icons.search_rounded),
-  home('/', '首页', Icons.home_rounded),
-  library('/library', '资源库', Icons.dns_rounded),
-  favorites('/favorites', '收藏', Icons.favorite_border_rounded),
-  history('/history', '观看记录', Icons.history_rounded),
-  downloads('/downloads', '下载', Icons.download_rounded),
-  settings('/settings', '设置', Icons.settings_outlined);
+  search('/search', '搜索', Icons.search_rounded, Icons.search_rounded),
+  home('/', '首页', Icons.home_outlined, Icons.home_rounded),
+  library('/library', '资源库', Icons.dns_outlined, Icons.dns_rounded),
+  favorites('/favorites', '收藏', Icons.favorite_border_rounded, Icons.favorite_rounded),
+  history('/history', '观看记录', Icons.history_rounded, Icons.history_rounded),
+  downloads('/downloads', '下载', Icons.download_outlined, Icons.download_rounded),
+  settings('/settings', '设置', Icons.settings_outlined, Icons.settings_rounded);
 
-  const NavItem(this.path, this.label, this.icon);
+  const NavItem(this.path, this.label, this.icon, this.activeIcon);
 
   final String path;
   final String label;
+
+  /// 线框图标（未选中）；选中时换成实心的 [activeIcon]，一组导航里风格统一
   final IconData icon;
+  final IconData activeIcon;
 
   static NavItem forLocation(String location) {
     for (final item in values) {
@@ -268,7 +271,7 @@ class _RailItem extends StatelessWidget {
                       alignment: Alignment.center,
                       clipBehavior: Clip.none,
                       children: [
-                        Icon(item.icon, size: 28, color: fg),
+                        Icon(active ? item.activeIcon : item.icon, size: 28, color: fg),
                         // 服务器在线状态：全部在线绿、部分橙、都不在线红
                         if (st != null)
                           Positioned(

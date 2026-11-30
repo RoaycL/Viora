@@ -399,7 +399,12 @@ extension on _SearchPageState {
                   const SizedBox(height: 16),
                   Center(
                     child: Text(
-                      status ?? '片名、拼音首字母（如 sgdlr）或全拼都可以 · 同时搜索所有服务器，同一部作品合并显示',
+                      status ??
+                          // 手机：后半句和下面「想看什么？」的说明重复，只留一行
+                          (PlatformProfile.isPhone
+                              ? '片名、拼音首字母（如 sgdlr）或全拼都可以'
+                              : '片名、拼音首字母（如 sgdlr）或全拼都可以 · 同时搜索所有服务器，同一部作品合并显示'),
+                      textAlign: TextAlign.center,
                       style: VText.small.copyWith(color: VColors.textTertiary),
                     ),
                   ),

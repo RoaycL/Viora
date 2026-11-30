@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:viora/ui/nav/side_nav_rail.dart' show NavItem;
 import 'package:viora/features/tmdb/tmdb_detail_page.dart';
 import 'package:viora/app/app.dart';
 import 'package:viora/app/input/intents.dart';
@@ -188,7 +189,7 @@ void main() {
     await tester.pump(const Duration(seconds: 4));
     await tester.pumpAndSettle();
     // 收起时只有图标
-    expect(find.byIcon(Icons.dns_rounded), findsOneWidget);
+    expect(find.byIcon(NavItem.library.icon), findsOneWidget);
     expect(find.text('资源库'), findsNothing);
 
     await press(tester, LogicalKeyboardKey.arrowLeft);
@@ -222,7 +223,7 @@ void main() {
     await mouse.addPointer(location: const Offset(1000, 900));
     addTearDown(mouse.removePointer);
 
-    await mouse.moveTo(tester.getCenter(find.byIcon(Icons.dns_rounded)));
+    await mouse.moveTo(tester.getCenter(find.byIcon(NavItem.library.icon)));
     await tester.pumpAndSettle();
     expect(find.text('资源库'), findsOneWidget);
 
