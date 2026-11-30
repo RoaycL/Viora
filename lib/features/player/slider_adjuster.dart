@@ -227,6 +227,7 @@ class _SliderAdjusterState extends State<SliderAdjuster> {
                 alignment: const Alignment(0, -0.62),
                 child: Glass(
                   radius: VRadius.panel,
+                  frost: true,
                   padding: const EdgeInsets.fromLTRB(32, 24, 32, 20),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,

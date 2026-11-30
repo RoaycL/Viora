@@ -47,6 +47,7 @@ class Glass extends ConsumerWidget {
     this.width,
     this.height,
     this.shadow,
+    this.frost = false,
   });
 
   final Widget child;
@@ -61,9 +62,36 @@ class Glass extends ConsumerWidget {
   /// 浮层（弹窗）用的投影；面板不需要
   final List<BoxShadow>? shadow;
 
+  /// 浮在视频上的弹窗（播放页菜单、调节面板）：Windows 上换成更通透的磨砂玻璃——
+  /// 底色只压 ~32%、加一层从上到下变淡的白色雾面、模糊更重，视频的颜色能透出来。
+  /// 安卓的 ExoPlayer 画面是原生 SurfaceView，Flutter 模糊不到；电视低配模式不做模糊：都保持原来的 [fill]
+  final bool frost;
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final quality = ref.watch(glassQualityProvider);
+    if (frost && PlatformProfile.isDesktop && quality != GlassQuality.low) {
+      return Glass(
+        radius: radius,
+        blur: 48,
+        fill: const Color(0x5214161C),
+        border: const Color(0x24FFFFFF),
+        width: width,
+        height: height,
+        // 不加投影：半透明的玻璃会把底下的投影透出来，看起来像错位的一层
+        child: DecoratedBox(
+          // 雾面：上亮下暗的一层白，玻璃有厚度感，深色视频上也看得出是一块玻璃
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [Color(0x14FFFFFF), Color(0x05FFFFFF)],
+            ),
+          ),
+          child: padding == null ? child : Padding(padding: padding!, child: child),
+        ),
+      );
+    }
     final borderRadius = BorderRadius.circular(radius);
     final lowFill = Color.alphaBlend(fill, const Color(0xD914161E));
 

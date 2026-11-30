@@ -145,6 +145,7 @@ class _ContextMenuPanelState extends State<_ContextMenuPanel> {
           radius: VRadius.panel,
           blur: 40,
           fill: const Color(0x8C12141C),
+          frost: true,
           padding: const EdgeInsets.fromLTRB(32, 36, 32, 28),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -392,6 +393,7 @@ class _PopupMenuState extends State<_PopupMenu> {
         blur: 40,
         fill: const Color(0x8C16181F),
         border: const Color(0x1FFFFFFF),
+        frost: true,
         padding: EdgeInsets.all(tv ? 10 : 6),
         child: Column(
           mainAxisSize: MainAxisSize.min,
