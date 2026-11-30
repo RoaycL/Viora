@@ -5,6 +5,7 @@ import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../ui/widgets/empty_hint.dart';
 import '../../ui/widgets/fill_grid.dart';
 
 import '../../app/platform_profile.dart';
@@ -493,7 +494,7 @@ extension on _SearchPageState {
             SliverPadding(
               padding: EdgeInsets.fromLTRB(VSpace.contentLeft, 96, VSpace.safeH, 120),
               sliver: SliverToBoxAdapter(
-                child: _Hint(
+                child: EmptyHint(
                   icon: _searchingRemote ? Icons.travel_explore_rounded : Icons.search_off_rounded,
                   title: _searchingRemote ? '正在各服务器上查找「$_searched」…' : '没有找到「$_searched」',
                   subtitle: _searchingRemote ? '本地索引里没有，稍等服务器返回' : '换个关键词试试，或者用拼音首字母（如 sgdlr）',
@@ -575,7 +576,7 @@ extension on _SearchPageState {
   /// 还没搜索：最近搜索（点一下直接搜），没有记录时一句提示
   Widget _idle() {
     if (_recent.isEmpty) {
-      return const _Hint(
+      return const EmptyHint(
         icon: Icons.manage_search_rounded,
         title: '想看什么？',
         subtitle: '输入片名，在所有服务器里一起找；同一部作品在几台服务器上都有，会合并成一张卡片',
@@ -664,41 +665,6 @@ class _FilterChipState extends State<_FilterChip> {
 }
 
 /// 空状态：一个大图标、一行标题、一行说明
-class _Hint extends StatelessWidget {
-  const _Hint({required this.icon, required this.title, required this.subtitle});
-
-  final IconData icon;
-  final String title;
-  final String subtitle;
-
-  @override
-  Widget build(BuildContext context) {
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 720),
-        child: Column(
-          children: [
-            Container(
-              width: 120,
-              height: 120,
-              decoration: const BoxDecoration(shape: BoxShape.circle, color: Color(0x0FFFFFFF)),
-              child: Icon(icon, size: 56, color: VColors.textTertiary),
-            ),
-            const SizedBox(height: 28),
-            Text(title, style: VText.h2.copyWith(fontSize: 30), textAlign: TextAlign.center),
-            const SizedBox(height: 12),
-            Text(
-              subtitle,
-              style: VText.label.copyWith(color: VColors.textTertiary, height: 1.6),
-              textAlign: TextAlign.center,
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
 class _ResultCard extends ConsumerStatefulWidget {
   const _ResultCard({super.key, required this.title});
 

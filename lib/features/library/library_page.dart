@@ -120,7 +120,12 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                       ),
                       if (servers.isNotEmpty) ...[
                         const SizedBox(width: 16),
-                        PillButton(label: _probing ? '测速中…' : '测速全部', onPressed: _probing ? null : _probeAll),
+                        PillButton(
+                          icon: Icons.speed_rounded,
+                          busy: _probing,
+                          label: _probing ? '测速中…' : '测速全部',
+                          onPressed: _probing ? null : _probeAll,
+                        ),
                       ],
                     ],
                   ],

@@ -10,6 +10,7 @@ import '../../data/media/server_registry.dart';
 import '../../ui/focus/focus_auto_scroll.dart';
 import '../../ui/focus/row_focus.dart';
 import '../../ui/panels/context_menu.dart';
+import '../../ui/widgets/empty_hint.dart';
 import '../../ui/widgets/buttons.dart';
 import '../../ui/widgets/toast.dart';
 
@@ -109,6 +110,13 @@ class _DownloadsPageState extends ConsumerState<DownloadsPage> {
                     Text('正在播放，下载已暂停，关掉播放页后自动继续', style: VText.small.copyWith(color: VColors.warn)),
                   ],
                   const SizedBox(height: 32),
+                  if (list.isEmpty)
+                    const EmptyHint(
+                      icon: Icons.download_for_offline_outlined,
+                      title: '还没有下载',
+                      subtitle: '下载好的电影和剧集会列在这里，播放不走网络',
+                      top: 48,
+                    ),
                   for (var i = 0; i < list.length; i++) ...[
                     _Row(
                       key: ValueKey(list[i].id),
