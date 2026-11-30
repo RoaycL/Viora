@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../app/theme.dart';
+import '../glass/glass.dart';
 import '../widgets/status_bar.dart';
 
 /// Windows 右上角：服务器在线状态 + 时间、搜索按钮（和电视顶部标签栏右侧一样）。
@@ -56,29 +57,39 @@ class _SearchButtonState extends State<_SearchButton> {
           onExit: (_) => setState(() => _hover = false),
           child: GestureDetector(
             onTap: widget.onTap,
-            child: AnimatedContainer(
-              duration: VMotion.duration(context, VMotion.focus),
-              width: 50,
-              height: 50,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: lit
-                    ? Colors.white
-                    : widget.active
-                    ? const Color(0x33FFFFFF)
-                    : const Color(0x1FFFFFFF),
-                border: Border.all(color: const Color(0x1AFFFFFF)),
-              ),
-              child: Icon(
-                Icons.search_rounded,
-                size: 28,
-                color: lit
-                    ? VColors.background
-                    : widget.active
-                    ? Colors.white
-                    : const Color(0xD9FFFFFF),
-              ),
-            ),
+            // 和左边的时钟一样是磨砂玻璃圆钮（原来是一块不模糊的半透明色）；鼠标移上去变白
+            child: lit
+                ? AnimatedContainer(
+                    duration: VMotion.duration(context, VMotion.focus),
+                    width: 50,
+                    height: 50,
+                    decoration: const BoxDecoration(shape: BoxShape.circle, color: Colors.white),
+                    child: Icon(
+                      Icons.search_rounded,
+                      size: 28,
+                      color: lit
+                          ? VColors.background
+                          : widget.active
+                          ? Colors.white
+                          : const Color(0xD9FFFFFF),
+                    ),
+                  )
+                : Glass(
+                    radius: 25,
+                    blur: 20,
+                    width: 50,
+                    height: 50,
+                    fill: widget.active ? const Color(0x33FFFFFF) : VColors.glassFill,
+                    child: Icon(
+                      Icons.search_rounded,
+                      size: 28,
+                      color: lit
+                          ? VColors.background
+                          : widget.active
+                          ? Colors.white
+                          : const Color(0xD9FFFFFF),
+                    ),
+                  ),
           ),
         ),
       ),

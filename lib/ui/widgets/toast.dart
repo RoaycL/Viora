@@ -33,6 +33,8 @@ class ToastOverlay extends StatelessWidget {
                 : Glass(
                     radius: 999,
                     fill: const Color(0x8C14161E),
+                    // Windows 上和播放页菜单一样的通透磨砂（提示常常浮在视频上）
+                    frost: true,
                     padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 16),
                     child: Text(message, style: VText.caption),
                   ),
