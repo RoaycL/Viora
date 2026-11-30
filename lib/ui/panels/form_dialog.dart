@@ -118,9 +118,15 @@ class SettingsEntry extends StatelessWidget {
     this.subtitle,
     this.status,
     this.trailing = const [],
+    this.actionIcon = Icons.tune_rounded,
+    this.actionLabel = '设置',
   });
 
   final String title;
+
+  /// 右侧按钮（默认「设置」；也可以是「立即清除」这类直接执行的操作）
+  final IconData actionIcon;
+  final String actionLabel;
   final String? subtitle;
 
   /// 右侧状态（如"已填写 Key"）
@@ -132,9 +138,15 @@ class SettingsEntry extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Windows 设置页：和开关行、下拉行一样的紧凑字号和底色，排在一起不会忽大忽小
+    final compact = InfoTipScope.compact(context);
     return Container(
-      padding: const EdgeInsets.fromLTRB(24, 14, 14, 14),
-      decoration: BoxDecoration(color: const Color(0x0DFFFFFF), borderRadius: BorderRadius.circular(VRadius.md)),
+      constraints: BoxConstraints(minHeight: compact ? 56 : 0),
+      padding: compact ? const EdgeInsets.fromLTRB(20, 8, 12, 8) : const EdgeInsets.fromLTRB(24, 14, 14, 14),
+      decoration: BoxDecoration(
+        color: Color(compact ? 0x08FFFFFF : 0x0DFFFFFF),
+        borderRadius: BorderRadius.circular(VRadius.md),
+      ),
       child: Row(
         children: [
           Expanded(
@@ -142,8 +154,12 @@ class SettingsEntry extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(title, style: VText.label),
-                if (subtitle != null) Text(subtitle!, style: VText.small.copyWith(color: VColors.textTertiary)),
+                Text(title, style: compact ? VText.label.copyWith(fontSize: 19) : VText.label),
+                if (subtitle != null)
+                  Text(
+                    subtitle!,
+                    style: VText.small.copyWith(color: VColors.textTertiary, fontSize: compact ? 16 : null),
+                  ),
               ],
             ),
           ),
@@ -152,7 +168,12 @@ class SettingsEntry extends StatelessWidget {
             const SizedBox(width: 16),
           ],
           for (final w in trailing) ...[w, const SizedBox(width: 12)],
-          SmallIconButton(icon: Icons.tune_rounded, label: '设置', semanticLabel: '设置$title', onPressed: onConfigure),
+          SmallIconButton(
+            icon: actionIcon,
+            label: actionLabel,
+            semanticLabel: '$actionLabel$title',
+            onPressed: onConfigure,
+          ),
         ],
       ),
     );

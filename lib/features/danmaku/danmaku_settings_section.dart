@@ -127,10 +127,21 @@ class DanmakuSettingsSection extends ConsumerWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          '播放时按「剧名 + 季 + 集」自动匹配；匹配不对时在播放菜单 → 弹幕里手动选择，同一季后面的集会记住。'
-          '${configured == 0 ? '还没有配置弹幕服务器：在「设置 → 接口与网络」里添加，或打开内置的弹弹play。' : '已启用 $configured 个弹幕源（在「设置 → 接口与网络」里管理）。'}',
-          style: VText.caption.copyWith(color: configured == 0 ? VColors.rating : VColors.textSecondary),
+        // 说明用正文灰色；只有「还没有配置」这半句用提醒色，整段标黄太吵
+        Text.rich(
+          TextSpan(
+            children: [
+              const TextSpan(text: '播放时按「剧名 + 季 + 集」自动匹配；匹配不对时在播放菜单 → 弹幕里手动选择，同一季后面的集会记住。'),
+              if (configured == 0)
+                const TextSpan(
+                  text: '还没有配置弹幕服务器：在「设置 → 接口与网络」里添加，或打开内置的弹弹play。',
+                  style: TextStyle(color: VColors.rating),
+                )
+              else
+                TextSpan(text: '已启用 $configured 个弹幕源（在「设置 → 接口与网络」里管理）。'),
+            ],
+          ),
+          style: VText.caption.copyWith(color: VColors.textSecondary),
         ),
         const SizedBox(height: 20),
         VToggle(
