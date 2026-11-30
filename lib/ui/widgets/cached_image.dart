@@ -216,7 +216,8 @@ class CachedNetImage extends ImageProvider<CachedNetImage> {
   bool operator ==(Object other) => other is CachedNetImage && other.url == url && mapEquals(other.headers, headers);
 
   @override
-  int get hashCode => Object.hash(url, Object.hashAllUnordered(headers.entries.map((e) => Object.hash(e.key, e.value))));
+  int get hashCode =>
+      Object.hash(url, Object.hashAllUnordered(headers.entries.map((e) => Object.hash(e.key, e.value))));
 
   @override
   String toString() => 'CachedNetImage($url)';

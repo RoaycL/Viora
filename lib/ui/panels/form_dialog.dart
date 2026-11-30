@@ -72,8 +72,11 @@ class _FormDialogState extends State<_FormDialog> {
         child: Glass(
           width: 920,
           radius: VRadius.panel,
-          blur: 40,
-          fill: const Color(0xCC14161E),
+          // 不做背景模糊：弹窗下面是压暗的页面，模糊加饱和会在边上晕出一圈亮边；用接近不透明的深色 + 柔和投影托起来
+          blur: 0,
+          fill: const Color(0xF2171920),
+          border: const Color(0x14FFFFFF),
+          shadow: const [BoxShadow(color: Color(0x8C000000), blurRadius: 48, offset: Offset(0, 24))],
           padding: const EdgeInsets.fromLTRB(40, 36, 40, 32),
           child: FocusTraversalGroup(
             child: Column(
@@ -292,8 +295,11 @@ Future<bool?> showConfirmDialog(
         child: Glass(
           width: 640,
           radius: VRadius.panel,
-          blur: 40,
-          fill: const Color(0xCC14161E),
+          // 不做背景模糊：弹窗下面是压暗的页面，模糊加饱和会在边上晕出一圈亮边；用接近不透明的深色 + 柔和投影托起来
+          blur: 0,
+          fill: const Color(0xF2171920),
+          border: const Color(0x14FFFFFF),
+          shadow: const [BoxShadow(color: Color(0x8C000000), blurRadius: 48, offset: Offset(0, 24))],
           padding: const EdgeInsets.fromLTRB(40, 36, 40, 32),
           child: FocusTraversalGroup(
             child: Column(

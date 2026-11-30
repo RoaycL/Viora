@@ -46,6 +46,7 @@ class Glass extends ConsumerWidget {
     this.padding,
     this.width,
     this.height,
+    this.shadow,
   });
 
   final Widget child;
@@ -56,6 +57,9 @@ class Glass extends ConsumerWidget {
   final EdgeInsetsGeometry? padding;
   final double? width;
   final double? height;
+
+  /// 浮层（弹窗）用的投影；面板不需要
+  final List<BoxShadow>? shadow;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -71,20 +75,15 @@ class Glass extends ConsumerWidget {
         color: quality == GlassQuality.low ? lowFill : fill,
         borderRadius: borderRadius,
         border: Border.all(color: border),
+        boxShadow: shadow,
       ),
-      foregroundDecoration: BoxDecoration(
-        borderRadius: borderRadius,
-        gradient: const LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.center,
-          colors: [VColors.glassHighlight, Color(0x00FFFFFF)],
-          stops: [0, 0.04],
-        ),
-      ),
+      // 顶部只留一根发丝高光（两端淡出），代替原来一整条渐变光带：边缘轻薄，不显得厚重
+      foregroundDecoration: _TopHairline(radius: radius),
       child: child,
     );
 
-    if (quality == GlassQuality.low) {
+    // blur 为 0：不做实时模糊（背景本来就是纯色的设置面板、弹窗，模糊只会在边缘糊出一圈光晕）
+    if (quality == GlassQuality.low || blur == 0) {
       return decorated;
     }
     return ClipRRect(
@@ -96,6 +95,36 @@ class Glass extends ConsumerWidget {
         ),
         child: decorated,
       ),
+    );
+  }
+}
+
+/// 玻璃顶边的一根 1px 高光：中间最亮、两端淡出，避开圆角
+class _TopHairline extends Decoration {
+  const _TopHairline({required this.radius});
+
+  final double radius;
+
+  @override
+  BoxPainter createBoxPainter([VoidCallback? onChanged]) => _TopHairlinePainter(radius);
+}
+
+class _TopHairlinePainter extends BoxPainter {
+  _TopHairlinePainter(this.radius);
+
+  final double radius;
+
+  @override
+  void paint(Canvas canvas, Offset offset, ImageConfiguration configuration) {
+    final size = configuration.size;
+    if (size == null || size.width <= radius * 2) return;
+    final inset = radius.clamp(0.0, size.width / 4);
+    final rect = Rect.fromLTWH(offset.dx + inset, offset.dy + 0.5, size.width - inset * 2, 1);
+    canvas.drawRect(
+      rect,
+      Paint()
+        ..shader = const LinearGradient(colors: [Color(0x00FFFFFF), VColors.glassHighlight, Color(0x00FFFFFF)])
+            .createShader(rect),
     );
   }
 }

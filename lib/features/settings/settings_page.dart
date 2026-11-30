@@ -982,9 +982,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             child: Padding(
               padding: EdgeInsets.fromLTRB(0, VSpace.pageTop, VSpace.safeH, VSpace.safeV),
               child: Glass(
-                // Windows：面板更通透（填充 5%，原 8%）、描边更淡、内边距更小
+                // Windows：面板更通透（填充 5%，原 8%）、描边更淡、内边距更小。
+                // 面板背后只是纯色背景，模糊没有可见效果，反而在边缘晕出一圈光：不做模糊
+                blur: 0,
                 fill: PlatformProfile.isDesktop ? const Color(0x0DFFFFFF) : VColors.glassFill,
-                border: PlatformProfile.isDesktop ? const Color(0x14FFFFFF) : VColors.glassBorder,
+                border: PlatformProfile.isDesktop ? const Color(0x12FFFFFF) : VColors.glassBorder,
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(VRadius.panel),
                   child: FocusAutoScroll(

@@ -664,7 +664,8 @@ class _PhoneMenuRoute<T> extends PopupRoute<T> {
             decoration: BoxDecoration(
               color: const Color(0xB3363A4A),
               borderRadius: radius,
-              border: Border.all(color: const Color(0x2EFFFFFF)),
+              // 描边淡一些（原 18%），菜单边缘不再是一圈亮线
+              border: Border.all(color: const Color(0x1AFFFFFF)),
             ),
             child: Material(
               type: MaterialType.transparency,

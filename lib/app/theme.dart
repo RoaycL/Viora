@@ -25,7 +25,7 @@ abstract final class VColors {
   /// 磨砂玻璃
   static const glassFill = Color(0x14FFFFFF); // 8%
   static const glassFillStrong = Color(0x26FFFFFF); // 15%
-  static const glassBorder = Color(0x1FFFFFFF); // 12%
+  static const glassBorder = Color(0x17FFFFFF); // 9%
   static const glassHighlight = Color(0x1FFFFFFF);
 
   /// 焦点
