@@ -67,6 +67,9 @@ class _VFocusableState extends State<VFocusable> {
   FocusNode get _node => widget.focusNode ?? (_ownNode ??= FocusNode(debugLabel: 'VFocusable'));
 
   bool _focused = false;
+
+  /// 鼠标正停在上面（Windows：用鼠标时只有悬停的控件显示焦点样式）
+  bool _hovered = false;
   Timer? _pressTimer;
   bool _pressed = false;
   bool _longPressFired = false;
@@ -142,8 +145,9 @@ class _VFocusableState extends State<VFocusable> {
 
   @override
   Widget build(BuildContext context) {
-    // 手机触屏：点按后不显示焦点框、不放大、不按聚焦样式画（接上键盘按方向键后才显示）
-    final touch = PlatformProfile.isPhone && InputMode.pointer;
+    // 手机触屏：点按后不显示焦点框、不放大、不按聚焦样式画（接上键盘按方向键后才显示）。
+    // Windows 用鼠标时同理：进页面自动落下的焦点不画白框，只有鼠标悬停的控件显示；按方向键 / Tab 后照常显示
+    final touch = InputMode.pointer && (PlatformProfile.isPhone || (PlatformProfile.isDesktop && !_hovered));
     final child = widget.builder(context, _focused && _enabled && !touch);
     final radius = BorderRadius.circular(widget.radius);
     final reduced = VMotion.reduced(context);
@@ -218,7 +222,11 @@ class _VFocusableState extends State<VFocusable> {
             // 键盘滚动页面时静止的指针会"进入"新元素，不能因此抢走焦点。
             onHover: (_) {
               InputMode.markPointer();
+              if (!_hovered) setState(() => _hovered = true);
               if (!_node.hasFocus) _node.requestFocus();
+            },
+            onExit: (_) {
+              if (_hovered) setState(() => _hovered = false);
             },
             child: Listener(
               onPointerDown: (event) {

@@ -48,7 +48,7 @@ class MinePage extends ConsumerWidget {
               (NavItem.favorites, Color(0xFFFF5D7A)),
               (NavItem.downloads, Color(0xFF2FB5A0)),
             ])
-              PhoneRow(icon: item.icon, color: color, label: item.label, onSelect: () => context.go(item.path)),
+              PhoneRow(icon: item.activeIcon, color: color, label: item.label, onSelect: () => context.go(item.path)),
           ],
         ),
       ],

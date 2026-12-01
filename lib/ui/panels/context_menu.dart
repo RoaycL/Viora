@@ -145,12 +145,13 @@ class _ContextMenuPanelState extends State<_ContextMenuPanel> {
           radius: VRadius.panel,
           blur: 40,
           fill: const Color(0x8C12141C),
+          frost: true,
           padding: const EdgeInsets.fromLTRB(32, 36, 32, 28),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Text(title, style: VText.h2.copyWith(fontSize: 30), maxLines: 1, overflow: TextOverflow.ellipsis),
+              Text(title, style: VText.dialogTitle, maxLines: 1, overflow: TextOverflow.ellipsis),
               const SizedBox(height: 20),
               // 项目多（如剧集列表）时可以滚动，焦点移到哪就滚到哪
               Flexible(
@@ -392,6 +393,7 @@ class _PopupMenuState extends State<_PopupMenu> {
         blur: 40,
         fill: const Color(0x8C16181F),
         border: const Color(0x1FFFFFFF),
+        frost: true,
         padding: EdgeInsets.all(tv ? 10 : 6),
         child: Column(
           mainAxisSize: MainAxisSize.min,

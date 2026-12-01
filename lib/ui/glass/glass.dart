@@ -46,6 +46,8 @@ class Glass extends ConsumerWidget {
     this.padding,
     this.width,
     this.height,
+    this.shadow,
+    this.frost = false,
   });
 
   final Widget child;
@@ -57,9 +59,39 @@ class Glass extends ConsumerWidget {
   final double? width;
   final double? height;
 
+  /// 浮层（弹窗）用的投影；面板不需要
+  final List<BoxShadow>? shadow;
+
+  /// 浮在视频上的弹窗（播放页菜单、调节面板）：Windows 上换成更通透的磨砂玻璃——
+  /// 底色只压 ~32%、加一层从上到下变淡的白色雾面、模糊更重，视频的颜色能透出来。
+  /// 安卓的 ExoPlayer 画面是原生 SurfaceView，Flutter 模糊不到；电视低配模式不做模糊：都保持原来的 [fill]
+  final bool frost;
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final quality = ref.watch(glassQualityProvider);
+    if (frost && PlatformProfile.isDesktop && quality != GlassQuality.low) {
+      return Glass(
+        radius: radius,
+        blur: 48,
+        fill: const Color(0x5214161C),
+        border: const Color(0x24FFFFFF),
+        width: width,
+        height: height,
+        // 不加投影：半透明的玻璃会把底下的投影透出来，看起来像错位的一层
+        child: DecoratedBox(
+          // 雾面：上亮下暗的一层白，玻璃有厚度感，深色视频上也看得出是一块玻璃
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [Color(0x14FFFFFF), Color(0x05FFFFFF)],
+            ),
+          ),
+          child: padding == null ? child : Padding(padding: padding!, child: child),
+        ),
+      );
+    }
     final borderRadius = BorderRadius.circular(radius);
     final lowFill = Color.alphaBlend(fill, const Color(0xD914161E));
 
@@ -71,20 +103,15 @@ class Glass extends ConsumerWidget {
         color: quality == GlassQuality.low ? lowFill : fill,
         borderRadius: borderRadius,
         border: Border.all(color: border),
+        boxShadow: shadow,
       ),
-      foregroundDecoration: BoxDecoration(
-        borderRadius: borderRadius,
-        gradient: const LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.center,
-          colors: [VColors.glassHighlight, Color(0x00FFFFFF)],
-          stops: [0, 0.04],
-        ),
-      ),
+      // 顶部只留一根发丝高光（两端淡出），代替原来一整条渐变光带：边缘轻薄，不显得厚重
+      foregroundDecoration: _TopHairline(radius: radius),
       child: child,
     );
 
-    if (quality == GlassQuality.low) {
+    // blur 为 0：不做实时模糊（背景本来就是纯色的设置面板、弹窗，模糊只会在边缘糊出一圈光晕）
+    if (quality == GlassQuality.low || blur == 0) {
       return decorated;
     }
     return ClipRRect(
@@ -96,6 +123,36 @@ class Glass extends ConsumerWidget {
         ),
         child: decorated,
       ),
+    );
+  }
+}
+
+/// 玻璃顶边的一根 1px 高光：中间最亮、两端淡出，避开圆角
+class _TopHairline extends Decoration {
+  const _TopHairline({required this.radius});
+
+  final double radius;
+
+  @override
+  BoxPainter createBoxPainter([VoidCallback? onChanged]) => _TopHairlinePainter(radius);
+}
+
+class _TopHairlinePainter extends BoxPainter {
+  _TopHairlinePainter(this.radius);
+
+  final double radius;
+
+  @override
+  void paint(Canvas canvas, Offset offset, ImageConfiguration configuration) {
+    final size = configuration.size;
+    if (size == null || size.width <= radius * 2) return;
+    final inset = radius.clamp(0.0, size.width / 4);
+    final rect = Rect.fromLTWH(offset.dx + inset, offset.dy + 0.5, size.width - inset * 2, 1);
+    canvas.drawRect(
+      rect,
+      Paint()
+        ..shader = const LinearGradient(colors: [Color(0x00FFFFFF), VColors.glassHighlight, Color(0x00FFFFFF)])
+            .createShader(rect),
     );
   }
 }

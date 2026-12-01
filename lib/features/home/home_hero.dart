@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import '../../app/input/intents.dart';
 import '../../app/platform_profile.dart';
 import '../../app/theme.dart';
+import '../../ui/glass/glass.dart';
 import '../../ui/focus/row_focus.dart';
 import '../../ui/widgets/buttons.dart';
 import '../../ui/widgets/art.dart';
@@ -504,12 +505,12 @@ class _HeroInfo extends StatelessWidget {
           runSpacing: 8,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            Container(
+            // 磨砂玻璃角标：压在海报背景上，透出底下的颜色
+            Glass(
+              radius: VRadius.xs,
+              blur: 16,
+              fill: const Color(0x24FFFFFF),
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-              decoration: BoxDecoration(
-                color: const Color(0x24FFFFFF),
-                borderRadius: BorderRadius.circular(VRadius.xs),
-              ),
               child: Text(t.badge, style: const TextStyle(fontSize: 20, letterSpacing: 1)),
             ),
             Text(

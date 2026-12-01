@@ -9,6 +9,7 @@ import 'package:viora/app/input/intents.dart';
 import 'package:viora/app/platform_profile.dart';
 import 'package:viora/features/player/player_osd.dart';
 import 'package:viora/ui/focus/focusable.dart';
+import 'package:viora/ui/focus/input_mode.dart';
 import 'package:viora/ui/panels/form_dialog.dart';
 import 'package:viora/ui/rows/cards.dart';
 import 'package:viora/ui/widgets/art.dart';
@@ -306,6 +307,7 @@ void main() {
     final focus = tester.widget<Focus>(
       find.descendant(of: find.byType(VFocusable), matching: find.byType(Focus)).first,
     );
+    InputMode.markKey();
     focus.focusNode!.requestFocus();
     await tester.pumpAndSettle();
     final ring = tester.widget<AnimatedContainer>(
@@ -331,5 +333,31 @@ void main() {
       Tristate.isFalse,
     );
     semantics.dispose();
+  });
+
+  testWidgets('Windows 用鼠标时：自动落下的焦点不画焦点样式，鼠标悬停或按键后才显示', (tester) async {
+    PlatformProfile.debugOverride = PlatformProfile.desktop;
+    addTearDown(InputMode.markKey);
+    InputMode.markPointer();
+    await tester.pumpWidget(host(control(activate: () {})));
+    await tester.pumpAndSettle();
+    expect(find.text('普通'), findsOneWidget);
+
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: const Offset(1, 1));
+    addTearDown(mouse.removePointer);
+    await tester.pump();
+    await mouse.moveTo(tester.getCenter(find.byType(VFocusable)));
+    await tester.pumpAndSettle();
+    expect(find.text('已聚焦'), findsOneWidget);
+
+    await mouse.moveTo(const Offset(1, 1));
+    await tester.pumpAndSettle();
+    expect(find.text('普通'), findsOneWidget);
+
+    InputMode.markKey();
+    await tester.pumpWidget(host(control(node: FocusNode(), activate: () {})));
+    await tester.pumpAndSettle();
+    expect(find.text('已聚焦'), findsOneWidget);
   });
 }

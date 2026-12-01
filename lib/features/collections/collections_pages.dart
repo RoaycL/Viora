@@ -15,6 +15,7 @@ import '../../data/media/media_models.dart';
 import '../../data/media/server_registry.dart';
 import '../../ui/focus/focus_auto_scroll.dart';
 import '../../ui/rows/cards.dart';
+import '../../ui/widgets/empty_hint.dart';
 import '../browse/media_cards.dart';
 
 /// 所有已登录服务器上收藏的电影 / 剧集，同一部作品合并
@@ -58,7 +59,9 @@ class FavoritesPage extends ConsumerWidget {
       subtitle: async.value == null ? '加载中…' : '${async.value!.length} 部作品${note.isEmpty ? '' : ' · $note'}',
       loading: async.value == null,
       empty: async.hasValue && async.value!.isEmpty
-          ? ((feed?.failures ?? 0) > 0 ? '暂时无法获取完整收藏，请稍后刷新' : '还没有收藏：在详情页按 ♡ 收藏')
+          ? ((feed?.failures ?? 0) > 0
+                ? (icon: Icons.cloud_off_rounded, title: '暂时无法获取完整收藏', subtitle: '有服务器没有响应，请稍后刷新')
+                : (icon: Icons.favorite_border_rounded, title: '还没有收藏', subtitle: '在作品详情页点「收藏」，就会出现在这里'))
           : null,
       itemCount: async.value?.length ?? 0,
       itemBuilder: (context, i) {
@@ -89,7 +92,9 @@ class HistoryPage extends ConsumerWidget {
           ? '同步中…'
           : '继续观看 ${resume.length} · 最近看过 ${played.length}${syncing ? ' · 同步中' : ''}',
       loading: all.isEmpty && loading,
-      empty: all.isEmpty && !loading ? '还没有观看记录' : null,
+      empty: all.isEmpty && !loading
+          ? (icon: Icons.history_rounded, title: '还没有观看记录', subtitle: '看过的电影和剧集会出现在这里，下次从上次停下的地方接着看')
+          : null,
       itemCount: all.length,
       itemBuilder: (context, i) {
         final it = all[i];
@@ -119,7 +124,9 @@ class _CollectionScaffold extends StatelessWidget {
   final String subtitle;
   final int itemCount;
   final IndexedWidgetBuilder itemBuilder;
-  final String? empty;
+
+  /// 没有内容时的空状态
+  final ({IconData icon, String title, String subtitle})? empty;
 
   @override
   Widget build(BuildContext context) {
@@ -151,7 +158,7 @@ class _CollectionScaffold extends StatelessWidget {
                 ? SliverSkeletonGrid(landscape: itemWidth == LandscapeCard.width)
                 : empty != null
                 ? SliverToBoxAdapter(
-                    child: Text(empty!, style: VText.label.copyWith(color: VColors.textTertiary)),
+                    child: EmptyHint(icon: empty!.icon, title: empty!.title, subtitle: empty!.subtitle, top: 80),
                   )
                 : SliverFillGrid(itemWidth: itemWidth, itemCount: itemCount, itemBuilder: itemBuilder),
           ),

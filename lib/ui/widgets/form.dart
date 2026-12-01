@@ -99,7 +99,7 @@ class _VTextFieldState extends State<VTextField> {
     final focused = _node.hasFocus;
     final compact = InfoTipScope.compact(context);
     final h = compact ? 52.0 : 68.0;
-    final text = compact ? VText.label.copyWith(fontSize: 19) : VText.label;
+    final text = compact ? VText.compact : VText.label;
     return SizedBox(
       width: widget.width,
       child: Column(
@@ -235,7 +235,7 @@ class VToggle extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final compact = InfoTipScope.compact(context);
-    final text = compact ? VText.label.copyWith(fontSize: 19) : VText.label;
+    final text = compact ? VText.compact : VText.label;
     // 开关：紧凑时 52×30（原 64×36）
     final trackW = compact ? 52.0 : 64.0, trackH = compact ? 30.0 : 36.0, knob = compact ? 22.0 : 28.0;
     return VFocusable(
@@ -352,7 +352,7 @@ class VChoice<T> extends StatelessWidget {
     final title = paren > 0 && label.endsWith('）') ? label.substring(0, paren) : label;
     final note = paren > 0 && label.endsWith('）') ? label.substring(paren + 1, label.length - 1) : null;
     // Windows：和开关行一样的紧凑尺寸，长说明收进标题旁的「i」
-    final text = compact ? VText.label.copyWith(fontSize: 19) : VText.label;
+    final text = compact ? VText.compact : VText.label;
     final tipOnly = compact && note != null && note.characters.length > 16;
     return VFocusable(
       semanticLabel: label,
@@ -519,10 +519,7 @@ class SectionTitle extends StatelessWidget {
     final compact = InfoTipScope.compact(context);
     return Padding(
       padding: EdgeInsets.only(bottom: compact ? 16 : 20),
-      child: Text(
-        text,
-        style: compact ? VText.rowTitle.copyWith(fontSize: 24, fontWeight: FontWeight.w600) : VText.rowTitle,
-      ),
+      child: Text(text, style: compact ? VText.groupTitle : VText.rowTitle),
     );
   }
 }
@@ -664,7 +661,8 @@ class _PhoneMenuRoute<T> extends PopupRoute<T> {
             decoration: BoxDecoration(
               color: const Color(0xB3363A4A),
               borderRadius: radius,
-              border: Border.all(color: const Color(0x2EFFFFFF)),
+              // 描边淡一些（原 18%），菜单边缘不再是一圈亮线
+              border: Border.all(color: const Color(0x1AFFFFFF)),
             ),
             child: Material(
               type: MaterialType.transparency,

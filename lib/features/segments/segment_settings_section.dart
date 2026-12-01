@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/theme.dart';
+import '../../ui/widgets/skeleton.dart';
 import '../../data/segments/segment_http.dart';
 import '../../domain/models/segment_settings.dart';
 import '../../player/manual_segments.dart';
@@ -144,7 +145,8 @@ class _SegmentSettingsSectionState extends ConsumerState<SegmentSettingsSection>
     final async = ref.watch(segmentSettingsProvider);
     final s = async.value;
     if (s == null) {
-      return Text(async.hasError ? '读取设置失败：${async.error}' : '加载中…', style: VText.label);
+      if (!async.hasError) return const SkeletonSettingsRows();
+      return Text('读取设置失败：${async.error}', style: VText.label);
     }
     if (widget.apiSources) return _apiSources(s);
     const modes = [(SegmentSkipMode.auto, '自动跳过'), (SegmentSkipMode.button, '显示按钮'), (SegmentSkipMode.off, '关闭')];
@@ -192,7 +194,7 @@ class _SegmentSettingsSectionState extends ConsumerState<SegmentSettingsSection>
           onChanged: (v) => _save(s.copyWith(firstEpisodeException: v)),
         ),
         const SizedBox(height: 36),
-        Text('数据来源（从上到下优先）', style: VText.rowTitle.copyWith(fontSize: 26)),
+        Text('数据来源（从上到下优先）', style: VText.cardTitle),
         const SizedBox(height: 16),
         FutureBuilder<int>(
           future: _manualCount,

@@ -15,6 +15,36 @@ Widget skeletonBlock(double w, double h, {double radius = 10}) => Container(
   decoration: BoxDecoration(color: const Color(0x1FFFFFFF), borderRadius: BorderRadius.circular(radius)),
 );
 
+/// 设置项读取中的占位：几行和设置行一样高的灰条（原来是一行「加载中…」文字，读完后整块跳出来）
+class SkeletonSettingsRows extends StatelessWidget {
+  const SkeletonSettingsRows({super.key, this.count = 3});
+
+  final int count;
+
+  @override
+  Widget build(BuildContext context) {
+    final h = PlatformProfile.isDesktop ? 56.0 : 84.0;
+    // 静止不呼吸：设置读取通常一闪而过，不值得每帧重绘
+    return ExcludeFocus(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (var i = 0; i < count; i++) ...[
+            if (i > 0) const SizedBox(height: 10),
+            Container(
+              height: h,
+              decoration: BoxDecoration(
+                color: const Color(0x0FFFFFFF),
+                borderRadius: BorderRadius.circular(VRadius.md),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
 /// 一张卡片的占位：图片 + 一行标题
 class SkeletonCard extends StatelessWidget {
   const SkeletonCard({super.key, this.landscape = false});

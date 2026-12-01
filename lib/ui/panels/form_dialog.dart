@@ -72,15 +72,18 @@ class _FormDialogState extends State<_FormDialog> {
         child: Glass(
           width: 920,
           radius: VRadius.panel,
-          blur: 40,
-          fill: const Color(0xCC14161E),
+          // 不做背景模糊：弹窗下面是压暗的页面，模糊加饱和会在边上晕出一圈亮边；用接近不透明的深色 + 柔和投影托起来
+          blur: 0,
+          fill: const Color(0xF2171920),
+          border: const Color(0x14FFFFFF),
+          shadow: const [BoxShadow(color: Color(0x8C000000), blurRadius: 48, offset: Offset(0, 24))],
           padding: const EdgeInsets.fromLTRB(40, 36, 40, 32),
           child: FocusTraversalGroup(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(widget.title, style: VText.h2.copyWith(fontSize: 32)),
+                Text(widget.title, style: VText.dialogTitle),
                 if (widget.description != null) ...[
                   const SizedBox(height: 10),
                   Text(widget.description!, style: VText.caption.copyWith(color: VColors.textSecondary)),
@@ -118,9 +121,15 @@ class SettingsEntry extends StatelessWidget {
     this.subtitle,
     this.status,
     this.trailing = const [],
+    this.actionIcon = Icons.tune_rounded,
+    this.actionLabel = '设置',
   });
 
   final String title;
+
+  /// 右侧按钮（默认「设置」；也可以是「立即清除」这类直接执行的操作）
+  final IconData actionIcon;
+  final String actionLabel;
   final String? subtitle;
 
   /// 右侧状态（如"已填写 Key"）
@@ -132,9 +141,15 @@ class SettingsEntry extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Windows 设置页：和开关行、下拉行一样的紧凑字号和底色，排在一起不会忽大忽小
+    final compact = InfoTipScope.compact(context);
     return Container(
-      padding: const EdgeInsets.fromLTRB(24, 14, 14, 14),
-      decoration: BoxDecoration(color: const Color(0x0DFFFFFF), borderRadius: BorderRadius.circular(VRadius.md)),
+      constraints: BoxConstraints(minHeight: compact ? 56 : 0),
+      padding: compact ? const EdgeInsets.fromLTRB(20, 8, 12, 8) : const EdgeInsets.fromLTRB(24, 14, 14, 14),
+      decoration: BoxDecoration(
+        color: Color(compact ? 0x08FFFFFF : 0x0DFFFFFF),
+        borderRadius: BorderRadius.circular(VRadius.md),
+      ),
       child: Row(
         children: [
           Expanded(
@@ -142,8 +157,12 @@ class SettingsEntry extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(title, style: VText.label),
-                if (subtitle != null) Text(subtitle!, style: VText.small.copyWith(color: VColors.textTertiary)),
+                Text(title, style: compact ? VText.compact : VText.label),
+                if (subtitle != null)
+                  Text(
+                    subtitle!,
+                    style: VText.small.copyWith(color: VColors.textTertiary, fontSize: compact ? 16 : null),
+                  ),
               ],
             ),
           ),
@@ -152,7 +171,12 @@ class SettingsEntry extends StatelessWidget {
             const SizedBox(width: 16),
           ],
           for (final w in trailing) ...[w, const SizedBox(width: 12)],
-          SmallIconButton(icon: Icons.tune_rounded, label: '设置', semanticLabel: '设置$title', onPressed: onConfigure),
+          SmallIconButton(
+            icon: actionIcon,
+            label: actionLabel,
+            semanticLabel: '$actionLabel$title',
+            onPressed: onConfigure,
+          ),
         ],
       ),
     );
@@ -271,15 +295,18 @@ Future<bool?> showConfirmDialog(
         child: Glass(
           width: 640,
           radius: VRadius.panel,
-          blur: 40,
-          fill: const Color(0xCC14161E),
+          // 不做背景模糊：弹窗下面是压暗的页面，模糊加饱和会在边上晕出一圈亮边；用接近不透明的深色 + 柔和投影托起来
+          blur: 0,
+          fill: const Color(0xF2171920),
+          border: const Color(0x14FFFFFF),
+          shadow: const [BoxShadow(color: Color(0x8C000000), blurRadius: 48, offset: Offset(0, 24))],
           padding: const EdgeInsets.fromLTRB(40, 36, 40, 32),
           child: FocusTraversalGroup(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(title, style: VText.h2.copyWith(fontSize: 30)),
+                Text(title, style: VText.dialogTitle),
                 if (message != null) ...[
                   const SizedBox(height: 12),
                   Text(message, style: VText.caption.copyWith(color: VColors.textSecondary)),

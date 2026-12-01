@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../data/net/request_composer.dart';
+import '../../app/platform_profile.dart';
 import '../../app/theme.dart';
 import '../../data/config/app_config.dart';
 import '../../data/config/config_store.dart';
@@ -265,6 +266,27 @@ class _ServerEditPageState extends ConsumerState<ServerEditPage> {
     }
   }
 
+  /// 两个控件并排（电视 / Windows）；手机一行放不下两个输入框（标签会折成两行），上下排
+  Widget _pair(Widget a, Widget b, {double gap = 24, bool fill = true}) {
+    if (PlatformProfile.isPhone) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          a,
+          SizedBox(height: fill ? 24 : 14),
+          b,
+        ],
+      );
+    }
+    return Row(
+      children: [
+        fill ? Expanded(child: a) : a,
+        SizedBox(width: gap),
+        fill ? Expanded(child: b) : Flexible(child: b),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final editing = _existing != null;
@@ -277,7 +299,7 @@ class _ServerEditPageState extends ConsumerState<ServerEditPage> {
             Text(editing ? '编辑服务器' : '添加服务器', style: VText.h1),
             const SizedBox(height: 32),
             Glass(
-              padding: const EdgeInsets.all(44),
+              padding: EdgeInsets.all(PlatformProfile.isPhone ? 28 : 44),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -316,18 +338,15 @@ class _ServerEditPageState extends ConsumerState<ServerEditPage> {
                     ),
                   ],
                   const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      PillButton(icon: Icons.add_rounded, label: '添加备用线路', onPressed: () => setState(() => _addLine())),
-                      const SizedBox(width: 20),
-                      Flexible(
-                        child: Text(switch (_type) {
-                          ServerType.plex => '填 Plex 服务器自己的地址（默认端口 32400）',
-                          ServerType.fnos => '填飞牛 NAS 的地址（默认 HTTP 5666 / HTTPS 5667），和网页端打开飞牛影视的地址一样，不用加 /v',
-                          _ => 'Emby 会自动补 /emby 路径；端口按地址里写的（Emby 默认 HTTP 8096 / HTTPS 8920）',
-                        }, style: VText.small.copyWith(color: VColors.textMuted)),
-                      ),
-                    ],
+                  _pair(
+                    gap: 20,
+                    fill: false,
+                    PillButton(icon: Icons.add_rounded, label: '添加备用线路', onPressed: () => setState(() => _addLine())),
+                    Text(switch (_type) {
+                      ServerType.plex => '填 Plex 服务器自己的地址（默认端口 32400）',
+                      ServerType.fnos => '填飞牛 NAS 的地址（默认 HTTP 5666 / HTTPS 5667），和网页端打开飞牛影视的地址一样，不用加 /v',
+                      _ => 'Emby 会自动补 /emby 路径；端口按地址里写的（Emby 默认 HTTP 8096 / HTTPS 8920）',
+                    }, style: VText.small.copyWith(color: VColors.textMuted)),
                   ),
                   const SizedBox(height: 16),
                   VToggle(
@@ -337,33 +356,26 @@ class _ServerEditPageState extends ConsumerState<ServerEditPage> {
                     onChanged: (v) => setState(() => _https = v),
                   ),
                   const SizedBox(height: 24),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: VTextField(
-                          label: switch (_type) {
-                            ServerType.plex => 'Plex 账号（邮箱或用户名）',
-                            ServerType.fnos => '飞牛账号',
-                            _ => '用户名',
-                          },
-                          controller: _user,
-                          credential: true,
-                        ),
-                      ),
-                      const SizedBox(width: 24),
-                      Expanded(
-                        child: VTextField(
-                          label: '密码',
-                          controller: _pass,
-                          obscure: true,
-                          helper: _type == ServerType.plex
-                              ? '开了两步验证：密码后面直接接上 6 位验证码。账号留空时这里填 X-Plex-Token'
-                              : (editing && (_existing?.password.isEmpty ?? false)
-                                    ? '这台服务器保存的密码是空的（添加时没填密码，服务器允许空密码登录）；有密码的话填上再保存'
-                                    : null),
-                        ),
-                      ),
-                    ],
+                  _pair(
+                    VTextField(
+                      label: switch (_type) {
+                        ServerType.plex => 'Plex 账号（邮箱或用户名）',
+                        ServerType.fnos => '飞牛账号',
+                        _ => '用户名',
+                      },
+                      controller: _user,
+                      credential: true,
+                    ),
+                    VTextField(
+                      label: '密码',
+                      controller: _pass,
+                      obscure: true,
+                      helper: _type == ServerType.plex
+                          ? '开了两步验证：密码后面直接接上 6 位验证码。账号留空时这里填 X-Plex-Token'
+                          : (editing && (_existing?.password.isEmpty ?? false)
+                                ? '这台服务器保存的密码是空的（添加时没填密码，服务器允许空密码登录）；有密码的话填上再保存'
+                                : null),
+                    ),
                   ),
                   if (_type == ServerType.plex) ...[
                     const SizedBox(height: 20),
@@ -395,16 +407,9 @@ class _ServerEditPageState extends ConsumerState<ServerEditPage> {
                     ),
                   ],
                   const SizedBox(height: 24),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: VTextField(label: '显示名称（可留空，自动读取服务器名）', controller: _name),
-                      ),
-                      const SizedBox(width: 24),
-                      Expanded(
-                        child: VTextField(label: 'UA（留空使用全局设置；填了登录、浏览、播放都用它）', controller: _ua, credential: true),
-                      ),
-                    ],
+                  _pair(
+                    VTextField(label: '显示名称（可留空，自动读取服务器名）', controller: _name),
+                    VTextField(label: 'UA（留空使用全局设置；填了登录、浏览、播放都用它）', controller: _ua, credential: true),
                   ),
                   const SizedBox(height: 28),
                   VToggle(
@@ -484,7 +489,8 @@ class _LineRow extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.end,
       children: [
         SizedBox(
-          width: 300,
+          // 手机：地址更重要，名称框窄一点
+          width: PlatformProfile.isPhone ? 200 : 300,
           child: VTextField(
             label: primary ? '主线路名称' : '备用线路名称',
             controller: draft.name,

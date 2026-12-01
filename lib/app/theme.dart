@@ -25,7 +25,7 @@ abstract final class VColors {
   /// 磨砂玻璃
   static const glassFill = Color(0x14FFFFFF); // 8%
   static const glassFillStrong = Color(0x26FFFFFF); // 15%
-  static const glassBorder = Color(0x1FFFFFFF); // 12%
+  static const glassBorder = Color(0x17FFFFFF); // 9%
   static const glassHighlight = Color(0x1FFFFFFF);
 
   /// 焦点
@@ -133,11 +133,29 @@ abstract final class VText {
   static TextStyle titleFor(String title) => display.copyWith(fontSize: title.length > 8 ? 72 : 100, letterSpacing: 2);
   static const h1 = TextStyle(fontSize: 48, fontWeight: FontWeight.w900, letterSpacing: 2);
   static const h2 = TextStyle(fontSize: 36, fontWeight: FontWeight.w700);
+
+  /// 弹窗、侧边菜单、空状态的标题
+  static const dialogTitle = TextStyle(fontSize: 32, fontWeight: FontWeight.w700);
   static const rowTitle = TextStyle(fontSize: 28, fontWeight: FontWeight.w700);
+
+  /// 小一级的分组标题（Windows 紧凑设置里的分组、「最近搜索」）
+  static const groupTitle = TextStyle(fontSize: 24, fontWeight: FontWeight.w600);
+
+  /// 卡片 / 小节里的标题（服务器卡片名、设置里的小节）
+  static const cardTitle = TextStyle(fontSize: 26, fontWeight: FontWeight.w700);
   static const body = TextStyle(fontSize: 24, height: 1.6);
   static const label = TextStyle(fontSize: 22);
   static const caption = TextStyle(fontSize: 20);
+
+  /// Windows 紧凑设置行、输入框、下拉菜单的文字
+  static const compact = TextStyle(fontSize: 19);
   static const small = TextStyle(fontSize: 18);
+
+  /// 卡片上的次要信息（时间、统计、角色、状态）
+  static const meta = TextStyle(fontSize: 16);
+
+  /// 最小的角标文字（服务器类型、R18、资源数）
+  static const tag = TextStyle(fontSize: 14);
 }
 
 ThemeData buildTheme() {

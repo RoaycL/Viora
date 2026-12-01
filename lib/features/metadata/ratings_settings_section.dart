@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/theme.dart';
+import '../../ui/widgets/skeleton.dart';
 import '../../data/metadata/ratings_http.dart';
 import '../../domain/models/external_rating.dart';
 import '../../domain/models/ratings_settings.dart';
@@ -114,6 +115,7 @@ class _RatingsSettingsSectionState extends ConsumerState<RatingsSettingsSection>
     final async = ref.watch(ratingsSettingsProvider);
     final settings = async.value;
     if (settings == null) {
+      if (!async.hasError) return const SkeletonSettingsRows();
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [

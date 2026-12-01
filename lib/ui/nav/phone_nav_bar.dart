@@ -107,7 +107,7 @@ class _Tab extends StatelessWidget {
                   color: active ? const Color(0x29A9B6FF) : const Color(0x00A9B6FF),
                   borderRadius: BorderRadius.circular(VRadius.pill),
                 ),
-                child: Icon(item.icon, size: 36, color: active ? Colors.white : color),
+                child: Icon(active ? item.activeIcon : item.icon, size: 36, color: active ? Colors.white : color),
               ),
               SizedBox(width: wide ? 8 : 0, height: wide ? 0 : 6),
               Text(

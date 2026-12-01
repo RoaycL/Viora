@@ -3068,6 +3068,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
                                     child: Center(
                                       child: Glass(
                                         radius: VRadius.panel,
+                                        frost: true,
                                         padding: const EdgeInsets.symmetric(horizontal: 36, vertical: 20),
                                         child: Column(
                                           mainAxisSize: MainAxisSize.min,
@@ -3294,6 +3295,7 @@ class _InfoPanel extends StatelessWidget {
       radius: VRadius.panel,
       fill: const Color(0x9914161E),
       padding: const EdgeInsets.all(28),
+      frost: true,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,

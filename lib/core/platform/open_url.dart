@@ -49,7 +49,7 @@ Future<void> openExternalUrl(BuildContext context, Uri url, {String title = '打
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(title, style: VText.h2.copyWith(fontSize: 34)),
+                    Text(title, style: VText.dialogTitle),
                     const SizedBox(height: 16),
                     Text('用手机扫码打开', style: VText.label.copyWith(color: VColors.textSecondary)),
                     const SizedBox(height: 8),

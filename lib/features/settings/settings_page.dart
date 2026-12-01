@@ -554,23 +554,15 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             value: config.playback.askStillWatching,
             onChanged: (v) => _updatePlayback((p) => p.copyWith(askStillWatching: v)),
           ),
-          const SizedBox(height: 12),
-          VToggle(
-            label: '快进 / 快退步长：${config.playback.seekStepSeconds} 秒',
-            subtitle: '按 OK 在 5 / 10 / 15 / 30 秒之间切换',
-            value: true,
-            onChanged: (_) {
-              const steps = [5, 10, 15, 30];
-              final i = steps.indexOf(config.playback.seekStepSeconds);
-              ref
-                  .read(configProvider.notifier)
-                  .update(
-                    (c) => c.copyWith(playback: c.playback.copyWith(seekStepSeconds: steps[(i + 1) % steps.length])),
-                  );
-            },
+          const SizedBox(height: 20),
+          VChoice<int>(
+            label: '快进 / 快退步长（播放时按左右键、双击屏幕两侧跳过的秒数）',
+            options: const [(5, '5 秒'), (10, '10 秒'), (15, '15 秒'), (30, '30 秒')],
+            value: config.playback.seekStepSeconds,
+            onChanged: (v) => _updatePlayback((p) => p.copyWith(seekStepSeconds: v)),
           ),
           if (PlatformProfile.isAndroid) ...[
-            const SizedBox(height: 24),
+            const SizedBox(height: 20),
             VChoice<EnginePreference>(
               label: '播放内核（Android）',
               options: const [
@@ -582,7 +574,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               onChanged: (v) =>
                   ref.read(configProvider.notifier).update((c) => c.copyWith(playback: c.playback.copyWith(engine: v))),
             ),
-            const SizedBox(height: 16),
+            const SizedBox(height: 20),
             VToggle(
               label: '自动帧率切换',
               subtitle: '按片源帧率切换电视刷新率（如 23.976 / 24 / 25Hz），避免画面卡顿',
@@ -591,7 +583,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   .read(configProvider.notifier)
                   .update((c) => c.copyWith(playback: c.playback.copyWith(autoFrameRate: v))),
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 20),
             VToggle(
               label: '隧道播放',
               subtitle: 'ExoPlayer 专用，部分电视盒子音画同步更好；出现黑屏或卡顿时请关闭',
@@ -602,18 +594,21 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ),
           ],
           // 缓存相关放在这一节最下面
-          const SizedBox(height: 24),
+          const SizedBox(height: 20),
           VToggle(
             label: '关闭播放器后清除播放缓存',
             subtitle: '退出播放时删除磁盘缓存文件和预加载的数据（连播下一集时保留）',
             value: config.playback.clearCacheOnExit,
             onChanged: (v) => _updatePlayback((p) => p.copyWith(clearCacheOnExit: v)),
           ),
-          const SizedBox(height: 16),
-          PillButton(
-            icon: Icons.cleaning_services_outlined,
-            label: _cacheSize == null ? '立即清除播放缓存' : '立即清除播放缓存（当前 ${_formatBytes(_cacheSize!)}）',
-            onPressed: _clearCache,
+          const SizedBox(height: 12),
+          // 和上面的开关一样是一行：左边说明、右边按钮（原来是单独一个胶囊按钮）
+          SettingsEntry(
+            title: '立即清除播放缓存',
+            subtitle: _cacheSize == null ? '删除磁盘缓存文件和预加载的数据' : '当前占用 ${_formatBytes(_cacheSize!)}',
+            actionIcon: Icons.cleaning_services_outlined,
+            actionLabel: '清除',
+            onConfigure: _clearCache,
           ),
         ],
       ),
@@ -987,9 +982,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             child: Padding(
               padding: EdgeInsets.fromLTRB(0, VSpace.pageTop, VSpace.safeH, VSpace.safeV),
               child: Glass(
-                // Windows：面板更通透（填充 5%，原 8%）、描边更淡、内边距更小
+                // Windows：面板更通透（填充 5%，原 8%）、描边更淡、内边距更小。
+                // 面板背后只是纯色背景，模糊没有可见效果，反而在边缘晕出一圈光：不做模糊
+                blur: 0,
                 fill: PlatformProfile.isDesktop ? const Color(0x0DFFFFFF) : VColors.glassFill,
-                border: PlatformProfile.isDesktop ? const Color(0x14FFFFFF) : VColors.glassBorder,
+                border: PlatformProfile.isDesktop ? const Color(0x12FFFFFF) : VColors.glassBorder,
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(VRadius.panel),
                   child: FocusAutoScroll(
@@ -1120,13 +1117,13 @@ class _SearchBox extends StatelessWidget {
             child: TextField(
               contextMenuBuilder: textContextMenu,
               controller: controller,
-              style: VText.label.copyWith(fontSize: 19),
+              style: VText.compact,
               cursorColor: Colors.white,
               decoration: InputDecoration(
                 isCollapsed: true,
                 border: InputBorder.none,
                 hintText: '搜索设置',
-                hintStyle: VText.label.copyWith(fontSize: 19, color: VColors.textTertiary),
+                hintStyle: VText.compact.copyWith(color: VColors.textTertiary),
               ),
             ),
           ),
@@ -1379,7 +1376,7 @@ class _TmdbAttribution extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('影视元数据、图片与推荐来自 TMDB（themoviedb.org）', style: VText.label.copyWith(fontSize: 20)),
+                Text('影视元数据、图片与推荐来自 TMDB（themoviedb.org）', style: VText.caption),
                 const SizedBox(height: 6),
                 Text(
                   'This product uses the TMDB API but is not endorsed or certified by TMDB.',
@@ -1387,7 +1384,7 @@ class _TmdbAttribution extends StatelessWidget {
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  'Emby、Jellyfin 图标归各自项目所有，仅用于标识服务器类型；Jellyfin 图标按 CC BY-SA 4.0 使用。',
+                  'Emby、Jellyfin、Plex、飞牛影视的图标与名称归各自所有者，仅用于标识服务器类型；Jellyfin 图标按 CC BY-SA 4.0 使用。',
                   style: VText.small.copyWith(color: VColors.textTertiary),
                 ),
               ],

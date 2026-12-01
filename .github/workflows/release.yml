@@ -191,7 +191,12 @@ jobs:
             if [ "$BETA" = true ]; then echo "测试版，可能不稳定。应用里打开「设置 → 检查测试版」才会提示更新到测试版。"; else echo "正式版。"; fi
             echo
             echo "### 更新内容"
-            git log $range --no-merges --pretty='- %s' -n 30
+            # 这次发布改过仓库根目录的 release-notes.md 就用里面写好的说明，否则列出提交标题
+            if [ -n "$(git diff --name-only $range -- release-notes.md 2>/dev/null)" ] && [ -s release-notes.md ]; then
+              cat release-notes.md
+            else
+              git log $range --no-merges --pretty='- %s' -n 30
+            fi
           } > notes.md
           asset() {
             f="dist/$1"

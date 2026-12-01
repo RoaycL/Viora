@@ -114,7 +114,7 @@ class _TextMenuButtonState extends State<_TextMenuButton> {
                 Icon(widget.icon, size: 18, color: const Color(0xD9FFFFFF)),
                 const SizedBox(width: 10),
               ],
-              Text(widget.label, style: const TextStyle(fontSize: 17, color: Colors.white)),
+              Text(widget.label, style: VText.small.copyWith(color: Colors.white)),
             ],
           ),
         ),

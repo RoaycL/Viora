@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:window_manager/window_manager.dart';
 
+import '../../app/theme.dart';
 import '../../app/window_frame.dart';
 import '../../player/engine.dart';
 
@@ -42,7 +43,7 @@ class _MiniPlayerOverlayState extends State<MiniPlayerOverlay> {
         onPanStart: (_) => windowManager.startDragging(),
         onDoubleTap: MiniPlayerWindow.exit,
         child: AnimatedOpacity(
-          duration: const Duration(milliseconds: 150),
+          duration: VMotion.duration(context, VMotion.focus),
           opacity: _hover || !s.playing ? 1 : 0,
           child: Stack(
             fit: StackFit.expand,

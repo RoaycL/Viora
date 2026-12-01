@@ -92,7 +92,7 @@ class PillButton extends StatelessWidget {
                       label,
                       style: TextStyle(fontSize: 22, fontWeight: FontWeight.w600, color: fg, height: 1.2),
                     ),
-                    Text(subtitle!, style: TextStyle(fontSize: 16, color: fg.withValues(alpha: 0.6), height: 1.2)),
+                    Text(subtitle!, style: VText.meta.copyWith(color: fg.withValues(alpha: 0.6), height: 1.2)),
                   ],
                 ),
             ],

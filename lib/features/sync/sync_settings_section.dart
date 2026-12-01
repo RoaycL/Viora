@@ -452,7 +452,7 @@ class _ReceiveDialogState extends ConsumerState<_ReceiveDialog> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('接收配置', style: VText.h2.copyWith(fontSize: 36)),
+                    Text('接收配置', style: VText.h2),
                     const SizedBox(height: 20),
                     _step('1', '手机和这台设备连同一个 Wi-Fi，用手机相机扫左边的二维码'),
                     _step('2', '在打开的网页里填写服务器、代理、Key，点「发送到电视」'),

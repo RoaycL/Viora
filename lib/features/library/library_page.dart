@@ -98,15 +98,35 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                     const SizedBox(width: 24),
                     if (servers.isNotEmpty && !PlatformProfile.isPhone) stats,
                     const Spacer(),
-                    PillButton(
-                      autofocus: servers.isEmpty,
-                      icon: Icons.add_rounded,
-                      label: '添加服务器',
-                      onPressed: () => context.go('/library/add'),
-                    ),
-                    if (servers.isNotEmpty) ...[
+                    // 手机：标题旁放不下两个长按钮，换成和首页搜索一样的圆形图标按钮
+                    if (PlatformProfile.isPhone && servers.isNotEmpty) ...[
+                      CircleIconButton(
+                        icon: Icons.speed_rounded,
+                        tooltip: _probing ? '测速中…' : '测速全部',
+                        onPressed: _probing ? null : _probeAll,
+                      ),
                       const SizedBox(width: 16),
-                      PillButton(label: _probing ? '测速中…' : '测速全部', onPressed: _probing ? null : _probeAll),
+                      CircleIconButton(
+                        icon: Icons.add_rounded,
+                        tooltip: '添加服务器',
+                        onPressed: () => context.go('/library/add'),
+                      ),
+                    ] else ...[
+                      PillButton(
+                        autofocus: servers.isEmpty,
+                        icon: Icons.add_rounded,
+                        label: '添加服务器',
+                        onPressed: () => context.go('/library/add'),
+                      ),
+                      if (servers.isNotEmpty) ...[
+                        const SizedBox(width: 16),
+                        PillButton(
+                          icon: Icons.speed_rounded,
+                          busy: _probing,
+                          label: _probing ? '测速中…' : '测速全部',
+                          onPressed: _probing ? null : _probeAll,
+                        ),
+                      ],
                     ],
                   ],
                 ),
@@ -251,10 +271,10 @@ class _EmptyState extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('还没有媒体服务器', style: VText.h2.copyWith(fontSize: 32)),
+          Text('还没有媒体服务器', style: VText.dialogTitle),
           const SizedBox(height: 16),
           Text(
-            '添加 Emby 或 Jellyfin 服务器后，就能在这里浏览媒体库并播放。'
+            '添加 Emby、Jellyfin、Plex 或飞牛影视服务器后，就能在这里浏览媒体库并播放。'
             '一台服务器可以填写多条线路，Viora 会自动测速选择最快的一条。',
             style: VText.body.copyWith(color: VColors.textSecondary),
           ),
@@ -488,11 +508,11 @@ class _ServerCard extends ConsumerWidget {
                             ),
                             child: Text(
                               s.type.label.toUpperCase(),
-                              style: const TextStyle(fontSize: 14, letterSpacing: 1, color: Color(0xB3FFFFFF)),
+                              style: VText.tag.copyWith(letterSpacing: 1, color: const Color(0xB3FFFFFF)),
                             ),
                           ),
                           const Spacer(),
-                          Text(_ago(s.lastAccessAt), style: const TextStyle(fontSize: 17, color: VColors.textTertiary)),
+                          Text(_ago(s.lastAccessAt), style: VText.meta.copyWith(color: VColors.textTertiary)),
                           const SizedBox(width: 10),
                           Container(
                             width: 10,
@@ -509,11 +529,7 @@ class _ServerCard extends ConsumerWidget {
                       Row(
                         children: [
                           Flexible(
-                            child: Text(
-                              s.displayName,
-                              style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w700),
-                              overflow: TextOverflow.ellipsis,
-                            ),
+                            child: Text(s.displayName, style: VText.cardTitle, overflow: TextOverflow.ellipsis),
                           ),
                           if (s.adult) ...[
                             const SizedBox(width: 10),
@@ -523,7 +539,7 @@ class _ServerCard extends ConsumerWidget {
                                 border: Border.all(color: const Color(0x99FF788C)),
                                 borderRadius: BorderRadius.circular(VRadius.xs),
                               ),
-                              child: const Text('R18', style: TextStyle(fontSize: 14, color: VColors.adult)),
+                              child: Text('R18', style: VText.tag.copyWith(color: VColors.adult)),
                             ),
                           ],
                         ],
@@ -541,7 +557,7 @@ class _ServerCard extends ConsumerWidget {
                           padding: const EdgeInsets.only(bottom: 6),
                           child: Text(
                             sync!.total == null ? '正在同步索引…' : '正在同步索引 ${sync.done} / ${sync.total}',
-                            style: const TextStyle(fontSize: 16, color: VColors.accent),
+                            style: VText.meta.copyWith(color: VColors.accent),
                           ),
                         ),
                       Text.rich(
@@ -586,23 +602,32 @@ class _ServerCard extends ConsumerWidget {
         children: [
           Row(
             children: [
-              SizedBox(
-                width: 48,
-                height: 48,
-                child: ClipOval(
-                  child: ServerUserAvatar(
-                    serverId: s.id,
-                    fallback: Padding(padding: const EdgeInsets.all(6), child: ServerTypeLogo(s.type)),
-                  ),
+              // 头像放在浅色圆底上：图标还没加载出来时也有个轮廓，不会空一块
+              Container(
+                width: 52,
+                height: 52,
+                clipBehavior: Clip.antiAlias,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: const Color(0x14FFFFFF),
+                  border: Border.all(color: VColors.glassBorder),
+                ),
+                child: ServerUserAvatar(
+                  serverId: s.id,
+                  fallback: Padding(padding: const EdgeInsets.all(10), child: ServerTypeLogo(s.type)),
                 ),
               ),
               const Spacer(),
-              Text(_ago(s.lastAccessAt), style: const TextStyle(fontSize: 17, color: VColors.textTertiary)),
+              Text(_ago(s.lastAccessAt), style: VText.meta.copyWith(color: VColors.textTertiary)),
               const SizedBox(width: 10),
               Container(
                 width: 9,
                 height: 9,
-                decoration: BoxDecoration(shape: BoxShape.circle, color: dot),
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: dot,
+                  boxShadow: [BoxShadow(color: dot.withValues(alpha: 0.6), blurRadius: 8)],
+                ),
               ),
             ],
           ),
@@ -619,7 +644,15 @@ class _ServerCard extends ConsumerWidget {
               ),
               if (s.adult) ...[
                 const SizedBox(width: 8),
-                const Text('R18', style: TextStyle(fontSize: 15, color: VColors.textMuted)),
+                // 和电视 / Windows 卡片同一个描边角标
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                  decoration: BoxDecoration(
+                    border: Border.all(color: const Color(0x99FF788C)),
+                    borderRadius: BorderRadius.circular(VRadius.xs),
+                  ),
+                  child: Text('R18', style: VText.tag.copyWith(color: VColors.adult)),
+                ),
               ],
             ],
           ),
@@ -631,9 +664,17 @@ class _ServerCard extends ConsumerWidget {
             overflow: TextOverflow.ellipsis,
           ),
           const SizedBox(height: 4),
-          Text(
-            '电影:${s.movieCount ?? '—'}   剧集:${s.seriesCount ?? '—'}',
-            style: const TextStyle(fontSize: 16, color: VColors.textMuted),
+          // 和页面顶部的统计同一种写法：千分位、数字加粗
+          Text.rich(
+            TextSpan(
+              style: VText.meta.copyWith(color: VColors.textTertiary),
+              children: [
+                const TextSpan(text: '电影 '),
+                TextSpan(text: s.movieCount == null ? '—' : formatCount(s.movieCount!), style: _phoneCountStyle),
+                const TextSpan(text: '   剧集 '),
+                TextSpan(text: s.seriesCount == null ? '—' : formatCount(s.seriesCount!), style: _phoneCountStyle),
+              ],
+            ),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
           ),
@@ -644,6 +685,7 @@ class _ServerCard extends ConsumerWidget {
 }
 
 const _countStyle = TextStyle(fontWeight: FontWeight.w600, color: Colors.white);
+const _phoneCountStyle = TextStyle(fontWeight: FontWeight.w600, color: VColors.textSecondary);
 
 /// 卡片光晕颜色：跟随服务器类型的品牌色
 LinearGradient _typeGradient(ServerType type) => LinearGradient(
