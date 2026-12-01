@@ -14,6 +14,9 @@ abstract final class InputMode {
 
   static void markPointer() => _pointer = true;
 
+  /// 按过键（遥控器 / 键盘）：焦点框重新显示。按键监听里也会这样设，测试里直接调用
+  static void markKey() => _pointer = false;
+
   /// 鼠标最近的位置（窗口坐标）：右键菜单在这里弹出
   static Offset? lastPointer;
 
