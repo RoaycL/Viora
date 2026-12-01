@@ -235,7 +235,11 @@ class _HomeBodyState extends ConsumerState<_HomeBody> {
         ? tmdbNetworks.take(count).map((n) => n.logoPath)
         : (_prefetchTitles[row] ?? const <TmdbTitle>[]).take(count).map((t) => t.posterPath);
     final kind = circle ? TmdbImageKind.profile : (brand ? TmdbImageKind.logo : TmdbImageKind.poster);
-    final px = ImageSizing.physicalWidth(context, brand ? 190 : (circle ? PersonCard.size : PosterCard.width));
+    // 和行里缩小显示的卡片同一档尺寸（见 FocusRow.cardScale / scaleImageDensity），预取的图才能被直接用上
+    final px = ImageSizing.physicalWidth(
+      context,
+      (brand ? 190 : (circle ? PersonCard.size : PosterCard.width)) * FocusRow.cardScale,
+    );
     for (final path in paths) {
       if (path != null && path.isNotEmpty) yield netImage(client.image(path, size: kind.sizeFor(px)), cacheWidth: px);
     }

@@ -18,6 +18,10 @@ typedef FocusRowItemBuilder = Widget Function(BuildContext context, int index, F
 /// - 行记忆：注册到 [RowFocusScope]，↑↓ 回到本行时恢复上次位置
 /// - 聚焦时整行纵向滚到视口 [verticalAlignment] 处
 class FocusRow extends StatefulWidget {
+  /// 卡片显示的缩放：手机整体缩小到 0.76（竖屏一行露出三张多海报）。
+  /// 预取海报时要按同样的比例算图片尺寸，否则预取的和卡片实际请求的不是同一档
+  static double get cardScale => PlatformProfile.isPhone ? 0.76 : 1.0;
+
   const FocusRow({
     super.key,
     required this.rowIndex,
@@ -73,7 +77,7 @@ class FocusRow extends StatefulWidget {
 
 class _FocusRowState extends State<FocusRow> implements RevealableFocusRow {
   /// 手机：卡片整体缩小到 0.76（竖屏一行露出三张多海报），间距也收窄
-  static double get _k => PlatformProfile.isPhone ? 0.76 : 1.0;
+  static double get _k => FocusRow.cardScale;
   double get _extent => widget.itemExtent * _k;
   double get _gap => PlatformProfile.isPhone ? widget.gap * 0.67 : widget.gap;
 
