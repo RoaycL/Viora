@@ -1405,7 +1405,7 @@ class _EpisodeCard extends StatelessWidget {
             ].join('  '),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 21, color: current ? Colors.white : const Color(0xCCFFFFFF)),
+            style: VText.label.copyWith(color: current ? Colors.white : const Color(0xCCFFFFFF)),
           ),
         ],
       ),

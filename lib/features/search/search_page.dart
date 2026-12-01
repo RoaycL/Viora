@@ -587,7 +587,7 @@ extension on _SearchPageState {
         Row(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Text('最近搜索', style: VText.rowTitle.copyWith(fontSize: 24)),
+            Text('最近搜索', style: VText.groupTitle),
             const SizedBox(width: 16),
             TextButton(
               onPressed: _clearRecent,

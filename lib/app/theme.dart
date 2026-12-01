@@ -138,6 +138,9 @@ abstract final class VText {
   static const dialogTitle = TextStyle(fontSize: 32, fontWeight: FontWeight.w700);
   static const rowTitle = TextStyle(fontSize: 28, fontWeight: FontWeight.w700);
 
+  /// 小一级的分组标题（Windows 紧凑设置里的分组、「最近搜索」）
+  static const groupTitle = TextStyle(fontSize: 24, fontWeight: FontWeight.w600);
+
   /// 卡片 / 小节里的标题（服务器卡片名、设置里的小节）
   static const cardTitle = TextStyle(fontSize: 26, fontWeight: FontWeight.w700);
   static const body = TextStyle(fontSize: 24, height: 1.6);

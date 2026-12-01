@@ -519,10 +519,7 @@ class SectionTitle extends StatelessWidget {
     final compact = InfoTipScope.compact(context);
     return Padding(
       padding: EdgeInsets.only(bottom: compact ? 16 : 20),
-      child: Text(
-        text,
-        style: compact ? VText.rowTitle.copyWith(fontSize: 24, fontWeight: FontWeight.w600) : VText.rowTitle,
-      ),
+      child: Text(text, style: compact ? VText.groupTitle : VText.rowTitle),
     );
   }
 }

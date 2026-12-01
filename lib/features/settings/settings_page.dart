@@ -1376,7 +1376,7 @@ class _TmdbAttribution extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('影视元数据、图片与推荐来自 TMDB（themoviedb.org）', style: VText.label.copyWith(fontSize: 20)),
+                Text('影视元数据、图片与推荐来自 TMDB（themoviedb.org）', style: VText.caption),
                 const SizedBox(height: 6),
                 Text(
                   'This product uses the TMDB API but is not endorsed or certified by TMDB.',
