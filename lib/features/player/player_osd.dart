@@ -19,6 +19,7 @@ import '../../player/trickplay.dart';
 import '../../ui/widgets/brand_badges.dart';
 import '../../ui/focus/focus_auto_scroll.dart';
 import '../../ui/focus/focusable.dart';
+import '../../ui/glass/glass.dart';
 import '../../ui/rows/cards.dart';
 import '../../ui/widgets/server_image.dart';
 import '../../ui/widgets/skeleton.dart';
@@ -31,7 +32,7 @@ enum OsdPanel { none, sources, episodes }
 /// 播放控制层（docs/08-player.md §4）：
 /// 顶部 = 关闭、标题、时间与网速、弹幕 / 小窗 / 全屏（仅 Windows）/ 音轨 / 字幕 / 更多；
 /// 底部 = 进度条，以及播放暂停、下一集、清晰度（切换资源）、选集、倍速。
-class PlayerOsd extends StatelessWidget {
+class PlayerOsd extends ConsumerWidget {
   const PlayerOsd({
     super.key,
     required this.state,
@@ -109,8 +110,10 @@ class PlayerOsd extends StatelessWidget {
   final ValueChanged<bool> onHoverControls;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final desktop = PlatformProfile.isDesktop;
+    // Windows 上底部控制栏垫一块磨砂玻璃（mpv 是纹理，能模糊到画面）；电视低配和安卓保持渐变
+    final frosted = desktop && ref.watch(glassQualityProvider) != GlassQuality.low;
     final pos = pendingSeek ?? state.position;
     final dur = state.duration;
     return Stack(
@@ -123,7 +126,13 @@ class PlayerOsd extends StatelessWidget {
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
                 stops: [0, 0.2, panel == OsdPanel.none ? 0.62 : 0.4, 1],
-                colors: const [Color(0xB3000000), Color(0x00000000), Color(0x00000000), Color(0xE6000000)],
+                colors: [
+                  const Color(0xB3000000),
+                  const Color(0x00000000),
+                  const Color(0x00000000),
+                  // 有磨砂玻璃托着时底部不用压那么黑，玻璃才透得出画面的颜色
+                  frosted ? const Color(0x80000000) : const Color(0xE6000000),
+                ],
               ),
             ),
           ),
@@ -223,83 +232,89 @@ class PlayerOsd extends StatelessWidget {
         ),
         // ───── 底部 ─────
         Positioned(
-          left: VSpace.safeH,
-          right: VSpace.safeH,
-          bottom: VSpace.safeV - 12,
+          // 玻璃往外扩出内边距，里面的进度条和按钮位置不变
+          left: VSpace.safeH - (frosted ? _barPad.left : 0),
+          right: VSpace.safeH - (frosted ? _barPad.right : 0),
+          bottom: VSpace.safeV - 12 - (frosted ? _barPad.bottom : 0),
           child: MouseRegion(
             onEnter: (_) => onHoverControls(true),
             onExit: (_) => onHoverControls(false),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Row(
-                  children: [
-                    SizedBox(width: 120, child: Text(formatClock(pos), style: _timeStyle)),
-                    Expanded(
-                      child: SeekBar(
-                        position: pos,
-                        duration: dur,
-                        buffered: state.buffered,
-                        segments: segments,
-                        trickplay: trickplay,
-                        onSeek: desktop ? onSeek : null,
-                      ),
-                    ),
-                    SizedBox(
-                      width: 120,
-                      child: Text(formatClock(dur), textAlign: TextAlign.right, style: _timeStyle),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                if (panel != OsdPanel.none && panelChild != null)
-                  panelChild!
-                else
-                  // ←→ 严格按顺序在按钮间移动：「下一集」和右边「分辨率」之间隔着大段空白，
-                  // 按几何位置猜下一个按钮时电视上会过不去
-                  OrderedButtonRow(
+            child: _BottomBar(
+              frosted: frosted,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
                     children: [
-                      OsdIconButton(
-                        focusNode: playNode,
-                        icon: state.playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                        label: state.playing ? '暂停' : '播放',
-                        size: 76,
-                        iconSize: 50,
-                        onPressed: onPlayPause,
+                      SizedBox(width: 120, child: Text(formatClock(pos), style: _timeStyle)),
+                      Expanded(
+                        child: SeekBar(
+                          position: pos,
+                          duration: dur,
+                          buffered: state.buffered,
+                          segments: segments,
+                          trickplay: trickplay,
+                          onSeek: desktop ? onSeek : null,
+                        ),
                       ),
-                      if (isEpisode)
-                        OsdIconButton(
-                          icon: Icons.skip_next_rounded,
-                          label: '下一集',
-                          iconSize: 40,
-                          onPressed: hasNext ? onNext : null,
-                        ),
-                      if (desktop && onMute != null) ...[
-                        OsdIconButton(
-                          icon: muted || volume == 0
-                              ? Icons.volume_off_rounded
-                              : volume < 0.5
-                              ? Icons.volume_down_rounded
-                              : Icons.volume_up_rounded,
-                          label: muted ? '取消静音' : '静音',
-                          iconSize: 34,
-                          onPressed: onMute,
-                        ),
-                        VolumeSlider(value: muted ? 0 : volume, onChanged: onVolume),
-                      ],
-                      const Spacer(),
-                      if (source != null) OsdTextButton(label: _qualityLabel(source!), onPressed: onSources),
-                      if (isEpisode) OsdTextButton(label: '选集', onPressed: onEpisodes),
-                      OsdTextButton(label: state.rate == 1 ? '倍速' : '${_rate(state.rate)}x', onPressed: onRate),
+                      SizedBox(
+                        width: 120,
+                        child: Text(formatClock(dur), textAlign: TextAlign.right, style: _timeStyle),
+                      ),
                     ],
                   ),
-              ],
+                  const SizedBox(height: 14),
+                  if (panel != OsdPanel.none && panelChild != null)
+                    panelChild!
+                  else
+                    // ←→ 严格按顺序在按钮间移动：「下一集」和右边「分辨率」之间隔着大段空白，
+                    // 按几何位置猜下一个按钮时电视上会过不去
+                    OrderedButtonRow(
+                      children: [
+                        OsdIconButton(
+                          focusNode: playNode,
+                          icon: state.playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                          label: state.playing ? '暂停' : '播放',
+                          size: 76,
+                          iconSize: 50,
+                          onPressed: onPlayPause,
+                        ),
+                        if (isEpisode)
+                          OsdIconButton(
+                            icon: Icons.skip_next_rounded,
+                            label: '下一集',
+                            iconSize: 40,
+                            onPressed: hasNext ? onNext : null,
+                          ),
+                        if (desktop && onMute != null) ...[
+                          OsdIconButton(
+                            icon: muted || volume == 0
+                                ? Icons.volume_off_rounded
+                                : volume < 0.5
+                                ? Icons.volume_down_rounded
+                                : Icons.volume_up_rounded,
+                            label: muted ? '取消静音' : '静音',
+                            iconSize: 34,
+                            onPressed: onMute,
+                          ),
+                          VolumeSlider(value: muted ? 0 : volume, onChanged: onVolume),
+                        ],
+                        const Spacer(),
+                        if (source != null) OsdTextButton(label: _qualityLabel(source!), onPressed: onSources),
+                        if (isEpisode) OsdTextButton(label: '选集', onPressed: onEpisodes),
+                        OsdTextButton(label: state.rate == 1 ? '倍速' : '${_rate(state.rate)}x', onPressed: onRate),
+                      ],
+                    ),
+                ],
+              ),
             ),
           ),
         ),
       ],
     );
   }
+
+  static const _barPad = EdgeInsets.fromLTRB(28, 18, 28, 12);
 
   static final _timeStyle = numericStyle(
     const TextStyle(fontSize: 24, fontWeight: FontWeight.w600, fontFeatures: [FontFeature.tabularFigures()]),
@@ -311,6 +326,19 @@ class PlayerOsd extends StatelessWidget {
   }
 
   static String _rate(double r) => r == r.roundToDouble() ? r.toStringAsFixed(0) : '$r';
+}
+
+class _BottomBar extends StatelessWidget {
+  const _BottomBar({required this.frosted, required this.child});
+
+  final bool frosted;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!frosted) return child;
+    return Glass(radius: 28, frost: true, padding: PlayerOsd._barPad, child: child);
+  }
 }
 
 /// 下载速度，如 6.1 MB/s / 850 KB/s
