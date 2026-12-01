@@ -233,6 +233,9 @@ class _VFocusableState extends State<VFocusable> {
                 InputMode.markPointer();
                 if (event.buttons == kSecondaryMouseButton) {
                   _menu();
+                } else if (event.kind == PointerDeviceKind.touch) {
+                  // 触屏：手指按下时多半是要划动列表，不立刻画按下效果（缩小 + 压暗），
+                  // 否则每次划动开头被按住的卡片都要缩一下再弹回，整张卡片跟着重绘。等确认是点按（onTapDown）再画
                 } else if (_enabled && widget.onActivate != null && event.buttons == kPrimaryMouseButton) {
                   setState(() => _pressed = true);
                 }
@@ -243,6 +246,12 @@ class _VFocusableState extends State<VFocusable> {
                 behavior: HitTestBehavior.opaque,
                 // 不可用控件仍消费点击，防止事件落到背后的 Hero 或播放画面。
                 onTap: _activate,
+                onTapDown: (details) {
+                  // 触屏按住不动一小会儿（没有开始划动）才算按下
+                  if (details.kind == PointerDeviceKind.touch && _enabled && widget.onActivate != null && !_pressed) {
+                    setState(() => _pressed = true);
+                  }
+                },
                 onTapUp: (_) => _cancelPress(),
                 onTapCancel: _cancelPress,
                 // 手机：长按打开菜单（电视长按确认键、Windows 右键）

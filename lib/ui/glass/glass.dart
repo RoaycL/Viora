@@ -111,21 +111,30 @@ class Glass extends ConsumerWidget {
     );
 
     // blur 为 0：不做实时模糊（背景本来就是纯色的设置面板、弹窗，模糊只会在边缘糊出一圈光晕）
-    if (quality == GlassQuality.low || blur == 0) {
+    if (quality == GlassQuality.low || blur == 0 || _skipBlurInScroll(context)) {
       return decorated;
     }
+    final filter = ui.ImageFilter.compose(
+      outer: ui.ImageFilter.blur(sigmaX: blur, sigmaY: blur, tileMode: TileMode.clamp),
+      inner: const ColorFilter.matrix(_saturate160),
+    );
     return ClipRRect(
       borderRadius: borderRadius,
-      child: BackdropFilter(
-        filter: ui.ImageFilter.compose(
-          outer: ui.ImageFilter.blur(sigmaX: blur, sigmaY: blur, tileMode: TileMode.clamp),
-          inner: const ColorFilter.matrix(_saturate160),
-        ),
-        child: decorated,
-      ),
+      // 在 [BackdropGroup] 里（如 Windows 右上角的状态 + 时间 + 搜索）：几块玻璃共用一次背景读取
+      child: BackdropGroup.of(context) == null
+          ? BackdropFilter(filter: filter, child: decorated)
+          : BackdropFilter.grouped(filter: filter, child: decorated),
     );
   }
 }
+
+/// 安卓（手机、关掉低配模式的电视）上，放在滚动内容里的玻璃不做实时模糊。
+///
+/// 安卓用 Impeller 渲染：每个 BackdropFilter 每帧都要把整屏已画好的内容拷一份出来再模糊，
+/// 列表里每张卡片的角标、每个按钮、设置分组各来一次，划动时一帧要拷好几遍整屏，掉帧明显。
+/// 滚动内容里的玻璃底下大多是纯色背景或压暗过的图，不模糊几乎看不出区别。
+/// 固定在屏幕上的浮层（弹窗、菜单、播放控制栏）不在滚动视图里，照常模糊；Windows GPU 够用，保持原样
+bool _skipBlurInScroll(BuildContext context) => !PlatformProfile.isDesktop && Scrollable.maybeOf(context) != null;
 
 /// 玻璃顶边的一根 1px 高光：中间最亮、两端淡出，避开圆角
 class _TopHairline extends Decoration {

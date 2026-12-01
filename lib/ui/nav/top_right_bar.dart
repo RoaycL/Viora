@@ -15,14 +15,18 @@ class TopRightBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 时间和搜索两块玻璃模糊参数相同、互不重叠：放进同一个 BackdropGroup，每帧只读一次背景。
+    // 它们浮在滚动的页面上，页面一动就要重新模糊
     return ExcludeFocus(
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const StatusBar(compact: true),
-          const SizedBox(width: 14),
-          _SearchButton(active: searchActive, onTap: onSearch),
-        ],
+      child: BackdropGroup(
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const StatusBar(compact: true),
+            const SizedBox(width: 14),
+            _SearchButton(active: searchActive, onTap: onSearch),
+          ],
+        ),
       ),
     );
   }

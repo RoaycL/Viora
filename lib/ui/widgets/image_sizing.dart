@@ -32,3 +32,16 @@ abstract final class ImageSizing {
     return w > 1920 ? 1920 : w;
   }
 }
+
+/// 子树被整体缩小显示时（手机上的海报行 / 网格把卡片按设计尺寸排好再缩到 0.76），
+/// 把图片选尺寸用的像素比也乘上这个比例：图片按屏幕上实际的大小解码，不多解码、不多占显存。
+/// 只缩不放：放大显示时仍按设计尺寸取图，免得电脑上网格放大后每张图跳到更大一档
+Widget scaleImageDensity(BuildContext context, double scale, Widget child) {
+  if (scale >= 1) return child;
+  final mq = MediaQuery.maybeOf(context);
+  if (mq == null) return child;
+  return MediaQuery(
+    data: mq.copyWith(devicePixelRatio: mq.devicePixelRatio * scale),
+    child: child,
+  );
+}

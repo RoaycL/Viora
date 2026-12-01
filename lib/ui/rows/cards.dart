@@ -91,10 +91,12 @@ class LandscapeCard extends StatelessWidget {
                       Positioned(
                         left: 16,
                         top: 14,
+                        // 不做实时模糊：一行里每张卡片一块模糊，横向划动时每帧都要重算；
+                        // 角标很小、压在海报暗角上，深一点的半透明底看起来一样
                         child: Glass(
                           radius: VRadius.xs,
-                          blur: 12,
-                          fill: const Color(0x59000000),
+                          blur: 0,
+                          fill: const Color(0x73000000),
                           border: const Color(0x00000000),
                           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                           child: Row(

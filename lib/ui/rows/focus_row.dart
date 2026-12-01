@@ -8,6 +8,7 @@ import '../../app/platform_profile.dart';
 import '../../app/theme.dart';
 import '../focus/row_focus.dart';
 import '../focus/input_mode.dart';
+import '../widgets/image_sizing.dart';
 
 typedef FocusRowItemBuilder = Widget Function(BuildContext context, int index, FocusNode node);
 
@@ -81,7 +82,11 @@ class _FocusRowState extends State<FocusRow> implements RevealableFocusRow {
       : FittedBox(
           fit: BoxFit.fitWidth,
           alignment: Alignment.topLeft,
-          child: SizedBox(width: widget.itemExtent, height: widget.height, child: child),
+          child: SizedBox(
+            width: widget.itemExtent,
+            height: widget.height,
+            child: Builder(builder: (context) => scaleImageDensity(context, _k, child)),
+          ),
         );
 
   late final ScrollController _scroll;
@@ -335,8 +340,10 @@ class _FocusRowState extends State<FocusRow> implements RevealableFocusRow {
                 }
                 return false;
               },
-                child: Listener(
-                onPointerSignal: widget.forwardShiftWheelAtEdge && PlatformProfile.isDesktop ? _forwardEdgeScroll : null,
+              child: Listener(
+                onPointerSignal: widget.forwardShiftWheelAtEdge && PlatformProfile.isDesktop
+                    ? _forwardEdgeScroll
+                    : null,
                 child: ListView.separated(
                   controller: _scroll,
                   scrollDirection: Axis.horizontal,
