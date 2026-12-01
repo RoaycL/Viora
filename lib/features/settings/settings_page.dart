@@ -70,7 +70,12 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   });
 
   /// Windows：左上角的设置搜索
-  late final _search = TextEditingController()..addListener(() => setState(() {}));
+  /// 只在文字变了时刷新：光标移动、选中文字也会通知，那时不用重建整个设置页
+  late final TextEditingController _search = TextEditingController()
+    ..addListener(() {
+      if (_search.text != _searchText) setState(() => _searchText = _search.text);
+    });
+  String _searchText = '';
   String _version = '';
   String _source = '';
 

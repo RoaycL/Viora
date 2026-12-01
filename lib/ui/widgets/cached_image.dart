@@ -99,6 +99,8 @@ class CachedNetImage extends ImageProvider<CachedNetImage> {
     } catch (_) {}
   }
 
+  static final _touched = <String>{};
+
   Future<Uint8List> _bytes() async {
     final dir = await _cacheDir();
     final file = dir == null ? null : File('${dir.path}${Platform.pathSeparator}${_name(url)}');
@@ -107,8 +109,9 @@ class CachedNetImage extends ImageProvider<CachedNetImage> {
       try {
         final data = await file.readAsBytes();
         if (data.isNotEmpty) {
-          // 更新访问时间，清理时保留常用的
-          unawaited(file.setLastModified(DateTime.now()).catchError((_) {}));
+          // 更新访问时间，清理时保留常用的。每次运行每张图只更新一次：
+          // 来回滚动时同一张图会反复从磁盘读，不用每次都多写一次文件时间
+          if (_touched.add(file.path)) unawaited(file.setLastModified(DateTime.now()).catchError((_) {}));
           return data;
         }
       } catch (_) {}

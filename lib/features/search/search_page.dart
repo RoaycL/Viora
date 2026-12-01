@@ -50,6 +50,9 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   /// 上一次点「搜索」时的关键字（结果对应的就是它）
   String _searched = '';
 
+  /// 输入框里上一次的文字（[_onChanged] 用来跳过只是光标变化的通知）
+  String _lastText = '';
+
   /// Windows：结果按类型筛选、最近搜索、输入框焦点（输入框高亮）
   _Kind _kind = _Kind.all;
   List<String> _recent = const [];
@@ -145,6 +148,9 @@ class _SearchPageState extends ConsumerState<SearchPage> {
 
   /// 输入时不搜索（电视上每输一个字就查一遍会很卡），点「搜索」/ 按回车才开始；清空时清掉结果
   void _onChanged() {
+    // 光标移动、选中文字也会通知：文字没变就不刷新
+    if (_query.text == _lastText) return;
+    _lastText = _query.text;
     if (_query.text.trim().isEmpty && _searched.isNotEmpty) {
       _generation++;
       _searched = '';
