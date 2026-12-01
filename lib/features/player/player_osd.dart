@@ -265,7 +265,7 @@ class PlayerOsd extends ConsumerWidget {
                   ),
                   const SizedBox(height: 14),
                   if (panel != OsdPanel.none && panelChild != null)
-                    panelChild!
+                    frosted ? _InsideGlass(child: panelChild!) : panelChild!
                   else
                     // ←→ 严格按顺序在按钮间移动：「下一集」和右边「分辨率」之间隔着大段空白，
                     // 按几何位置猜下一个按钮时电视上会过不去
@@ -339,6 +339,39 @@ class _BottomBar extends StatelessWidget {
     if (!frosted) return child;
     return Glass(radius: 28, frost: true, padding: PlayerOsd._barPad, child: child);
   }
+}
+
+/// 玻璃里的选集 / 片源列表：卡片原本一直排到屏幕边，现在在内容的左右边缘处截齐（不在玻璃圆角处被硬切），
+/// 右边淡出提示还能往后滚。上下和左边留出余量，焦点放大的卡片不被切边
+class _InsideGlass extends StatelessWidget {
+  const _InsideGlass({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return ClipRect(
+      clipper: const _HorizontalClip(),
+      child: ShaderMask(
+        blendMode: BlendMode.dstIn,
+        shaderCallback: (rect) => LinearGradient(
+          stops: [0, 1 - 48 / rect.width, 1],
+          colors: const [Colors.white, Colors.white, Colors.transparent],
+        ).createShader(rect),
+        child: child,
+      ),
+    );
+  }
+}
+
+class _HorizontalClip extends CustomClipper<Rect> {
+  const _HorizontalClip();
+
+  @override
+  Rect getClip(Size size) => Rect.fromLTRB(-20, -40, size.width, size.height + 40);
+
+  @override
+  bool shouldReclip(_HorizontalClip oldClipper) => false;
 }
 
 /// 下载速度，如 6.1 MB/s / 850 KB/s
