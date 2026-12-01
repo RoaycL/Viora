@@ -61,6 +61,7 @@ class _AppShellState extends State<AppShell> {
   void _syncHome() {
     if (_onHome) {
       _homeDrop?.cancel();
+      _homeDrop = null;
       _homeBuilt = true;
     } else if (_homeBuilt && PlatformProfile.isTv) {
       _homeDrop ??= Timer(_tvHomeKeep, () {

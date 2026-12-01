@@ -59,6 +59,11 @@ void main() {
   testWidgets('电视：首页隐藏两分钟后释放，再回来重新构建', (tester) async {
     await pumpHome(tester, profile: PlatformProfile.tv);
     final home = tester.element(find.byType(HomePage));
+    // 两分钟内回来过一次：之后再离开仍会按时释放
+    await go(tester, '/library');
+    await tester.pump(const Duration(minutes: 1));
+    await go(tester, '/');
+    expect(identical(tester.element(find.byType(HomePage)), home), isTrue);
     await go(tester, '/library');
     await tester.pump(const Duration(minutes: 3));
     await tester.pumpAndSettle();
