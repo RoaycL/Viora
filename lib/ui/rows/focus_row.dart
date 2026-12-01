@@ -352,9 +352,16 @@ class _FocusRowState extends State<FocusRow> implements RevealableFocusRow {
                   controller: _scroll,
                   scrollDirection: Axis.horizontal,
                   clipBehavior: Clip.none,
-                  // 屏幕外提前构建的范围：电视 800 像素（左右各多两三张卡），电脑 1600。
-                  // 电视上每行少建一半屏外卡片，首页十来行加起来少解码几十张海报
-                  scrollCacheExtent: ScrollCacheExtent.pixels(PlatformProfile.isTv ? 800 : 1600),
+                  // 屏幕外提前构建的范围：电视 800 像素（左右各多两三张卡），电脑 1600，手机 700。
+                  // 电视上每行少建一半屏外卡片，首页十来行加起来少解码几十张海报。
+                  // 手机竖屏画布只有 720 宽，1600 等于每行在屏外多建两屏多（约九张）卡片：进首页那一帧要多建上千个控件
+                  scrollCacheExtent: ScrollCacheExtent.pixels(
+                    PlatformProfile.isTv
+                        ? 800
+                        : PlatformProfile.isPhone
+                        ? 700
+                        : 1600,
+                  ),
                   padding: EdgeInsets.fromLTRB(widget.leading, FocusRow.focusBleed, VSpace.safeH, FocusRow.focusBleed),
                   itemCount: widget.itemCount,
                   findItemIndexCallback: widget.itemKeys == null

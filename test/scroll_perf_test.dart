@@ -45,6 +45,23 @@ void main() {
     expect(find.byType(BackdropFilter), findsOne);
   });
 
+  testWidgets('关掉模糊时保持结构：BackdropFilter 还在但不生效，子控件不重建', (tester) async {
+    PlatformProfile.debugOverride = PlatformProfile.desktop;
+    final key = GlobalKey();
+    Widget glass(bool on) => host(
+      Glass(
+        blurEnabled: on,
+        child: SizedBox(key: key, width: 100, height: 40),
+      ),
+    );
+    await tester.pumpWidget(glass(true));
+    final before = key.currentContext;
+    expect(tester.widget<BackdropFilter>(find.byType(BackdropFilter)).enabled, isTrue);
+    await tester.pumpWidget(glass(false));
+    expect(tester.widget<BackdropFilter>(find.byType(BackdropFilter)).enabled, isFalse);
+    expect(identical(key.currentContext, before), isTrue);
+  });
+
   testWidgets('触屏：手指按下就划走不画按下效果；按住不动才画', (tester) async {
     PlatformProfile.debugOverride = PlatformProfile.phone;
     var taps = 0;

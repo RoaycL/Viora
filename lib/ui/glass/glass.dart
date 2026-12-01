@@ -48,6 +48,7 @@ class Glass extends ConsumerWidget {
     this.height,
     this.shadow,
     this.frost = false,
+    this.blurEnabled = true,
   });
 
   final Widget child;
@@ -66,6 +67,10 @@ class Glass extends ConsumerWidget {
   /// 底色只压 ~32%、加一层从上到下变淡的白色雾面、模糊更重，视频的颜色能透出来。
   /// 安卓的 ExoPlayer 画面是原生 SurfaceView，Flutter 模糊不到；电视低配模式不做模糊：都保持原来的 [fill]
   final bool frost;
+
+  /// 暂时关掉模糊、但保持控件结构不变（子树不会重建、焦点不丢）：
+  /// 背后只是纯色背景时（如左侧导航栏在首页以外的页面）模糊看不出来，却每帧都要算
+  final bool blurEnabled;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -122,8 +127,8 @@ class Glass extends ConsumerWidget {
       borderRadius: borderRadius,
       // 在 [BackdropGroup] 里（如 Windows 右上角的状态 + 时间 + 搜索）：几块玻璃共用一次背景读取
       child: BackdropGroup.of(context) == null
-          ? BackdropFilter(filter: filter, child: decorated)
-          : BackdropFilter.grouped(filter: filter, child: decorated),
+          ? BackdropFilter(filter: filter, enabled: blurEnabled, child: decorated)
+          : BackdropFilter.grouped(filter: filter, enabled: blurEnabled, child: decorated),
     );
   }
 }

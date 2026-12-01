@@ -14,6 +14,7 @@ import '../../ui/rows/cards.dart';
 import '../../ui/widgets/skeleton.dart';
 import '../../ui/rows/focus_row.dart';
 import '../../ui/widgets/buttons.dart';
+import '../../ui/widgets/image_sizing.dart';
 import '../../ui/widgets/server_image.dart';
 import 'media_cards.dart';
 import '../../ui/focus/input_mode.dart';
@@ -283,6 +284,9 @@ class _LibraryGridPageState extends ConsumerState<LibraryGridPage> {
         ((MediaQuery.sizeOf(context).width - VSpace.contentLeft - VSpace.safeH + 24) / (PosterCard.width + 24))
             .floor()
             .clamp(3, 12);
+    // 每格实际宽度相对设计尺寸的比例：手机三列时卡片缩小显示，图片按缩小后的大小取（见 scaleImageDensity）
+    final cell = (MediaQuery.sizeOf(context).width - VSpace.contentLeft - VSpace.safeH - 24 * (columns - 1)) / columns;
+    final cellScale = cell / PosterCard.width;
     return CustomScrollView(
       scrollCacheExtent: const ScrollCacheExtent.pixels(1400),
       slivers: [
@@ -338,7 +342,7 @@ class _LibraryGridPageState extends ConsumerState<LibraryGridPage> {
               return FittedBox(
                 fit: BoxFit.fitWidth,
                 alignment: Alignment.topLeft,
-                child: _GridPoster(item: _items[i], autofocus: i == 0),
+                child: scaleImageDensity(context, cellScale, _GridPoster(item: _items[i], autofocus: i == 0)),
               );
             },
           ),

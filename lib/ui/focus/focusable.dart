@@ -165,6 +165,10 @@ class _VFocusableState extends State<VFocusable> {
         boxShadow: showRing && _enabled && !reduced
             ? desktop
                   ? const [BoxShadow(color: Color(0x40000000), blurRadius: 24, offset: Offset(0, 10))]
+                  : PerfMode.lite
+                  // 电视低配模式：不要 50 像素的模糊光晕（焦点每移动一次，放大动画的每一帧都要在弱 GPU 上重画这圈大模糊），
+                  // 只留一圈不模糊的外框
+                  ? const [BoxShadow(color: Color(0x1FFFFFFF), spreadRadius: 6)]
                   : const [
                       BoxShadow(color: Color(0x1FFFFFFF), spreadRadius: 6),
                       BoxShadow(color: VColors.focusGlow, blurRadius: 50, offset: Offset(0, 18)),

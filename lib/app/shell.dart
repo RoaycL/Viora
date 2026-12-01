@@ -78,7 +78,7 @@ class _AppShellState extends State<AppShell> {
       if (!mounted || !_railNodes[item.path]!.hasPrimaryFocus) return;
       _browsing = item;
       // 手机：在「我的」等子页面点底栏的首页也要回到首页（这些页面算在首页下面，_active 也是首页）
-    if (item != _active || (_phone && widget.location != item.path)) context.go(item.path);
+      if (item != _active || (_phone && widget.location != item.path)) context.go(item.path);
     });
   }
 
