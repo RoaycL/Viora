@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../app/platform_profile.dart';
 import '../../app/theme.dart';
 import '../../core/net/error_text.dart';
 import '../../data/aggregate/sources.dart';
@@ -86,6 +87,8 @@ class _TmdbDetail extends ConsumerStatefulWidget {
 }
 
 class _TmdbDetailState extends ConsumerState<_TmdbDetail> {
+  static const _genericEmpty = '暂未找到资源';
+
   final _sources = GlobalKey<SourcesSectionState>();
 
   /// 选中的版本（[sourceKeyOf]）；没选时用排在第一的
@@ -134,9 +137,7 @@ class _TmdbDetailState extends ConsumerState<_TmdbDetail> {
         ? null
         : ref.watch(
             partialSourcesProvider(
-              t.isTv
-                  ? tmdbEpisodeSourcesKey((title: key, season: season, episode: episode))
-                  : tmdbSourcesKey(key),
+              t.isTv ? tmdbEpisodeSourcesKey((title: key, season: season, episode: episode)) : tmdbSourcesKey(key),
             ),
           );
     final options = visibleSourceOptions(ref.read(configProvider), optionsAsync.value ?? partial ?? const []);
@@ -149,7 +150,7 @@ class _TmdbDetailState extends ConsumerState<_TmdbDetail> {
         ? '服务器没有响应，没拿到剧集列表，稍后再试'
         : t.isTv && copies.isNotEmpty
         ? '各服务器上都没有第 $season 季第 $episode 集'
-        : '暂未找到资源';
+        : _genericEmpty;
     final found = selected != null;
     _options = options;
     final resumeAt = selected == null ? Duration.zero : latestProgress(options)?.position ?? selected.item.position;
@@ -344,7 +345,9 @@ class _TmdbDetailState extends ConsumerState<_TmdbDetail> {
           onPlay: _play,
           firstRow: 3,
           caption: t.isTv ? epLabel : null,
-          emptyText: emptyText,
+          // 没找到资源时上面的播放按钮已经写着「暂无可播放资源」，这里不再重复一遍（有具体原因时才显示）。
+          // 电视保留这一行：查找结束时遥控器焦点要停在这里
+          emptyText: !PlatformProfile.isTv && emptyText == _genericEmpty ? null : emptyText,
         ),
         const SizedBox(height: 24),
         ...tmdbExtraRows(t, firstRow: 3 + SourcesSection.rows),
