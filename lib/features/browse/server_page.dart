@@ -232,6 +232,16 @@ class _LibraryGridPageState extends ConsumerState<LibraryGridPage> {
   int _total = -1;
   bool _loading = false;
   bool _loadScheduled = false;
+
+  /// 进页时自动聚焦第一张只做一次：网格按需构建，往下翻远了第一行会被回收，
+  /// 往回翻时它重新建起来，不能再抢走正在移动的焦点
+  bool _autofocused = false;
+
+  bool _takeAutofocus() {
+    if (_autofocused) return false;
+    return _autofocused = true;
+  }
+
   String? _error;
   String _sort = 'DateCreated,SortName';
 
@@ -366,7 +376,11 @@ class _LibraryGridPageState extends ConsumerState<LibraryGridPage> {
               return FittedBox(
                 fit: BoxFit.fitWidth,
                 alignment: Alignment.topLeft,
-                child: scaleImageDensity(context, cellScale, _GridPoster(item: _items[i], autofocus: i == 0)),
+                child: scaleImageDensity(
+                  context,
+                  cellScale,
+                  _GridPoster(item: _items[i], takeAutofocus: i == 0 ? _takeAutofocus : null),
+                ),
               );
             },
           ),
@@ -377,10 +391,12 @@ class _LibraryGridPageState extends ConsumerState<LibraryGridPage> {
 }
 
 class _GridPoster extends StatefulWidget {
-  const _GridPoster({required this.item, this.autofocus = false});
+  const _GridPoster({required this.item, this.takeAutofocus});
 
   final MediaItem item;
-  final bool autofocus;
+
+  /// 第一张海报：问页面要不要自动聚焦（每页只给一次）
+  final bool Function()? takeAutofocus;
 
   @override
   State<_GridPoster> createState() => _GridPosterState();
@@ -397,7 +413,9 @@ class _GridPosterState extends State<_GridPoster> {
         Scrollable.ensureVisible(context, alignment: 0.4, duration: VMotion.scroll, curve: Curves.easeOutCubic);
       }
     });
-    if (widget.autofocus) WidgetsBinding.instance.addPostFrameCallback((_) => _node.requestFocus());
+    if (widget.takeAutofocus?.call() ?? false) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _node.requestFocus());
+    }
   }
 
   @override
