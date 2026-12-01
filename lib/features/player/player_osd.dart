@@ -337,7 +337,14 @@ class _BottomBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (!frosted) return child;
-    return Glass(radius: 28, frost: true, padding: PlayerOsd._barPad, child: child);
+    // 玻璃只当背景画在后面，不包住控件：Glass 会裁掉子组件，进度条上方的时间和预览缩略图是画在进度条外面的
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        const Positioned.fill(child: Glass(radius: 28, frost: true, child: SizedBox.expand())),
+        Padding(padding: PlayerOsd._barPad, child: child),
+      ],
+    );
   }
 }
 
