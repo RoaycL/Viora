@@ -1383,6 +1383,9 @@ class _Shimmer extends StatefulWidget {
 
 class _ShimmerState extends State<_Shimmer> with SingleTickerProviderStateMixin {
   late final _c = AnimationController(vsync: this, duration: const Duration(milliseconds: 1100));
+  // 建一次：原来写在 build 里，每次重建都新建一个挂在控制器上的曲线动画，旧的不释放
+  late final _curve = CurvedAnimation(parent: _c, curve: Curves.easeInOut);
+  late final _opacity = Tween(begin: 0.45, end: 1.0).animate(_curve);
 
   @override
   void didChangeDependencies() {
@@ -1397,13 +1400,14 @@ class _ShimmerState extends State<_Shimmer> with SingleTickerProviderStateMixin 
 
   @override
   void dispose() {
+    _curve.dispose();
     _c.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) => FadeTransition(
-    opacity: Tween(begin: 0.45, end: 1.0).animate(CurvedAnimation(parent: _c, curve: Curves.easeInOut)),
+    opacity: _opacity,
     child: widget.child,
   );
 }

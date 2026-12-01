@@ -37,70 +37,85 @@ class ServerPage extends ConsumerWidget {
     final libraries = ref.watch(librariesProvider(serverId));
     final resume = ref.watch(_serverResumeProvider(serverId)).value ?? const <MediaItem>[];
 
+    final header = Padding(
+      padding: EdgeInsets.only(left: VSpace.contentLeft, bottom: 24),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.baseline,
+        textBaseline: TextBaseline.alphabetic,
+        children: [
+          Text(server.name, style: VText.h1),
+          const SizedBox(width: 20),
+          Text(server.type.label, style: VText.caption.copyWith(color: VColors.textTertiary)),
+        ],
+      ),
+    );
+    // 各媒体库的「最新」行按需挂载：库多（十几个）时原来进页就同时发十几个请求、解码上百张海报，
+    // 现在只建屏幕附近的几行，往下翻再建
     return RowFocusScope(
-      child: SingleChildScrollView(
-        padding: EdgeInsets.only(top: VSpace.pageTop, bottom: 400),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Padding(
-              padding: EdgeInsets.only(left: VSpace.contentLeft, bottom: 24),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.baseline,
-                textBaseline: TextBaseline.alphabetic,
-                children: [
-                  Text(server.name, style: VText.h1),
-                  const SizedBox(width: 20),
-                  Text(server.type.label, style: VText.caption.copyWith(color: VColors.textTertiary)),
-                ],
+      child: CustomScrollView(
+        scrollCacheExtent: const ScrollCacheExtent.pixels(1200),
+        slivers: [
+          SliverPadding(
+            padding: EdgeInsets.only(top: VSpace.pageTop),
+            sliver: SliverToBoxAdapter(child: header),
+          ),
+          ...switch (libraries) {
+            AsyncError(:final error) => [
+              SliverToBoxAdapter(
+                child: _ErrorBox(message: errorText(error), onRetry: () => ref.invalidate(librariesProvider(serverId))),
               ),
-            ),
-            switch (libraries) {
-              AsyncError(:final error) => _ErrorBox(
-                message: errorText(error),
-                onRetry: () => ref.invalidate(librariesProvider(serverId)),
-              ),
-              AsyncData(value: final libs) => Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const RowAutoFocus(),
-                  if (resume.isNotEmpty)
-                    FocusRow(
-                      rowIndex: 0,
-                      title: '继续观看',
-                      itemCount: resume.length,
-                      itemExtent: LandscapeCard.width,
-                      height: LandscapeCard.height,
-                      itemBuilder: (context, i, node) => mediaLandscapeCard(
-                        context,
-                        resume[i],
-                        node,
-                        onMenu: () => openWatchedItem(context, resume[i]),
+            ],
+            AsyncData(value: final libs) => [
+              SliverToBoxAdapter(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const RowAutoFocus(),
+                    if (resume.isNotEmpty)
+                      FocusRow(
+                        rowIndex: 0,
+                        title: '继续观看',
+                        itemCount: resume.length,
+                        itemExtent: LandscapeCard.width,
+                        height: LandscapeCard.height,
+                        itemBuilder: (context, i, node) => mediaLandscapeCard(
+                          context,
+                          resume[i],
+                          node,
+                          onMenu: () => openWatchedItem(context, resume[i]),
+                        ),
                       ),
+                    FocusRow(
+                      rowIndex: 1,
+                      title: '媒体库',
+                      itemCount: libs.length,
+                      itemExtent: 400,
+                      height: 225,
+                      itemBuilder: (context, i, node) => _LibraryCard(serverId: serverId, library: libs[i], node: node),
                     ),
-                  FocusRow(
-                    rowIndex: 1,
-                    title: '媒体库',
-                    itemCount: libs.length,
-                    itemExtent: 400,
-                    height: 225,
-                    itemBuilder: (context, i, node) => _LibraryCard(serverId: serverId, library: libs[i], node: node),
-                  ),
-                  for (var i = 0; i < libs.length; i++)
-                    _LatestRow(rowIndex: 2 + i, serverId: serverId, library: libs[i]),
-                ],
+                  ],
+                ),
               ),
-              // 加载中：和真实内容同样排布的占位（媒体库卡片一行 + 最近添加一行）
-              _ => const Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  SkeletonRow(title: '媒体库', itemWidth: 400, imageHeight: 225),
-                  SkeletonRow(title: '最近添加'),
-                ],
+              SliverList.builder(
+                itemCount: libs.length,
+                itemBuilder: (context, i) => _LatestRow(rowIndex: 2 + i, serverId: serverId, library: libs[i]),
               ),
-            },
-          ],
-        ),
+            ],
+            // 加载中：和真实内容同样排布的占位（媒体库卡片一行 + 最近添加一行）
+            _ => const [
+              SliverToBoxAdapter(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SkeletonRow(title: '媒体库', itemWidth: 400, imageHeight: 225),
+                    SkeletonRow(title: '最近添加'),
+                  ],
+                ),
+              ),
+            ],
+          },
+          const SliverToBoxAdapter(child: SizedBox(height: 400)),
+        ],
       ),
     );
   }
@@ -216,6 +231,7 @@ class _LibraryGridPageState extends ConsumerState<LibraryGridPage> {
   int _offset = 0;
   int _total = -1;
   bool _loading = false;
+  bool _loadScheduled = false;
   String? _error;
   String _sort = 'DateCreated,SortName';
 
@@ -227,7 +243,8 @@ class _LibraryGridPageState extends ConsumerState<LibraryGridPage> {
 
   Future<void> _loadMore() async {
     if (_loading || (_total >= 0 && _offset >= _total)) return;
-    setState(() => _loading = true);
+    // 只是防重入的锁，界面不看它：不为它刷新整个网格
+    _loading = true;
     final sort = _sort;
     try {
       final client = ref.read(serverClientProvider(widget.serverId));
@@ -258,8 +275,8 @@ class _LibraryGridPageState extends ConsumerState<LibraryGridPage> {
     } catch (e) {
       if (mounted && sort == _sort) setState(() => _error = e.toString());
     } finally {
+      _loading = false;
       if (mounted) {
-        setState(() => _loading = false);
         // 加载期间换了排序：_setSort 那次 _loadMore 因为正在加载直接返回了，这里按新排序重新取
         if (sort != _sort) _loadMore();
       }
@@ -338,7 +355,14 @@ class _LibraryGridPageState extends ConsumerState<LibraryGridPage> {
                   child: SkeletonShimmer(child: SkeletonCard()),
                 );
               }
-              if (i >= _items.length - columns * 2) WidgetsBinding.instance.addPostFrameCallback((_) => _loadMore());
+              // 快到底了取下一页：最后两行每张卡片都会走到这里，一帧只排一次
+              if (i >= _items.length - columns * 2 && !_loadScheduled) {
+                _loadScheduled = true;
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  _loadScheduled = false;
+                  if (mounted) _loadMore();
+                });
+              }
               return FittedBox(
                 fit: BoxFit.fitWidth,
                 alignment: Alignment.topLeft,
@@ -383,15 +407,9 @@ class _GridPosterState extends State<_GridPoster> {
   }
 
   @override
-  Widget build(BuildContext context) => FittedBox(
-    fit: BoxFit.contain,
-    alignment: Alignment.topCenter,
-    child: SizedBox(
-      width: PosterCard.width,
-      height: PosterCard.height,
-      child: mediaPosterCard(context, widget.item, _node),
-    ),
-  );
+  // 外层网格已经按格子缩放（FittedBox），这里不再套第二层
+  Widget build(BuildContext context) =>
+      SizedBox(width: PosterCard.width, height: PosterCard.height, child: mediaPosterCard(context, widget.item, _node));
 }
 
 class _SortChip extends StatelessWidget {

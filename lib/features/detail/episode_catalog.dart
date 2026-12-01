@@ -91,6 +91,13 @@ class EpisodeCatalogRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final initial = episodes.indexWhere((e) => e.number == selected);
     String two(int n) => n.toString().padLeft(2, '0');
+    // 本季已入库的集按集号建索引，每张卡片直接查，不再逐张扫整个列表
+    // 同一集有多份时和原来一样取第一份
+    final have = <int, MediaItem>{};
+    for (final item in library) {
+      final n = item.episodeNumber;
+      if (item.seasonNumber == season && n != null) have.putIfAbsent(n, () => item);
+    }
     return FocusRow(
       key: ValueKey('episode-catalog-$tvId-$season'),
       rowIndex: 2,
@@ -104,21 +111,19 @@ class EpisodeCatalogRow extends StatelessWidget {
       height: LandscapeCard.height,
       itemBuilder: (context, i, node) {
         final episode = episodes[i];
-        final have = library
-            .where((item) => item.seasonNumber == season && item.episodeNumber == episode.number)
-            .firstOrNull;
+        final owned = have[episode.number];
         final isSelected = episode.number == selected;
         final status = [
           if (episode.upcoming) '未播出',
-          if (have != null) '已入库' else if (libraryLoaded && !episode.upcoming) '无资源',
+          if (owned != null) '已入库' else if (libraryLoaded && !episode.upcoming) '无资源',
         ].join(' · ');
-        final image = have?.thumb ?? have?.primary;
+        final image = owned?.thumb ?? owned?.primary;
         return LandscapeCard(
           key: ValueKey('episode-$season-${episode.number}'),
           node: node,
           art: placeholderArt('$tvId/$season/${episode.number}'),
-          image: episode.stillPath == null && have != null && image != null
-              ? ServerImage(serverId: have.serverId, image: image, width: LandscapeCard.width, fallbackSeed: have.id)
+          image: episode.stillPath == null && owned != null && image != null
+              ? ServerImage(serverId: owned.serverId, image: image, width: LandscapeCard.width, fallbackSeed: owned.id)
               : TmdbImage(
                   path: episode.stillPath,
                   kind: TmdbImageKind.still,
@@ -139,7 +144,7 @@ class EpisodeCatalogRow extends StatelessWidget {
               ? '已选择'
               : null,
           tagIcon: isSelected ? Icons.check_circle_rounded : null,
-          progress: have?.played == true ? 1.0 : have?.progress,
+          progress: owned?.played == true ? 1.0 : owned?.progress,
           onActivate: () => onSelect(episode.number),
         );
       },

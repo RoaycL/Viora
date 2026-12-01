@@ -63,6 +63,23 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   /// 电视：系统有语音识别时屏幕键盘多一个「语音」键
   bool _voice = false;
 
+  /// 结果网格只在结果、筛选变了时才换新的：打字、输入框焦点变化、每台服务器返回时整页 setState，
+  /// 网格还是同一个 widget，Flutter 直接跳过，屏幕上几十张卡片不跟着重建
+  List<Object?> _gridDeps = const [];
+  Widget? _grid;
+
+  Widget _memoGrid(List<Object?> deps, Widget Function() build) {
+    final same =
+        _grid != null &&
+        deps.length == _gridDeps.length &&
+        Iterable<int>.generate(deps.length).every((i) => identical(deps[i], _gridDeps[i]));
+    if (!same) {
+      _gridDeps = deps;
+      _grid = build();
+    }
+    return _grid!;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -337,13 +354,16 @@ class _SearchPageState extends ConsumerState<SearchPage> {
                         ? SliverToBoxAdapter(
                             child: Text('没有找到相关内容', style: VText.label.copyWith(color: VColors.textTertiary)),
                           )
-                        : SliverFillGrid(
-                            itemWidth: PosterCard.width,
-                            itemCount: _results.length,
-                            itemBuilder: (context, i) {
-                              final g = _results[i];
-                              return _ResultCard(key: ValueKey('${g.primary.serverId}/${g.primary.id}'), title: g);
-                            },
+                        : _memoGrid(
+                            [_results],
+                            () => SliverFillGrid(
+                              itemWidth: PosterCard.width,
+                              itemCount: _results.length,
+                              itemBuilder: (context, i) {
+                                final g = _results[i];
+                                return _ResultCard(key: ValueKey('${g.primary.serverId}/${g.primary.id}'), title: g);
+                              },
+                            ),
                           ),
                   ),
                 ],
@@ -502,15 +522,18 @@ extension on _SearchPageState {
               ),
             )
           else
-            SliverPadding(
-              padding: EdgeInsets.fromLTRB(VSpace.contentLeft, 0, VSpace.safeH, 160),
-              sliver: SliverFillGrid(
-                itemWidth: PosterCard.width,
-                itemCount: shown.length,
-                itemBuilder: (context, i) {
-                  final g = shown[i];
-                  return _ResultCard(key: ValueKey('${g.primary.serverId}/${g.primary.id}'), title: g);
-                },
+            _memoGrid(
+              [_results, _kind],
+              () => SliverPadding(
+                padding: EdgeInsets.fromLTRB(VSpace.contentLeft, 0, VSpace.safeH, 160),
+                sliver: SliverFillGrid(
+                  itemWidth: PosterCard.width,
+                  itemCount: shown.length,
+                  itemBuilder: (context, i) {
+                    final g = shown[i];
+                    return _ResultCard(key: ValueKey('${g.primary.serverId}/${g.primary.id}'), title: g);
+                  },
+                ),
               ),
             ),
         ],

@@ -471,6 +471,7 @@ class _RiseInState extends State<_RiseIn> with SingleTickerProviderStateMixin {
   @override
   void dispose() {
     widget.revealed.removeListener(_onReveal);
+    _curve.dispose();
     _c.dispose();
     super.dispose();
   }

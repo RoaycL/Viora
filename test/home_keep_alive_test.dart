@@ -72,4 +72,23 @@ void main() {
     expect(find.byType(HomePage), findsOneWidget);
     expect(identical(tester.element(find.byType(HomePage)), home), isFalse);
   });
+
+  testWidgets('电视：首页被详情、播放等全屏页盖住太久也释放，返回时重建；其他平台不释放', (tester) async {
+    for (final profile in [PlatformProfile.tv, PlatformProfile.desktop]) {
+      await pumpHome(tester, profile: profile);
+      final home = tester.element(find.byType(HomePage));
+      final nav = Navigator.of(home, rootNavigator: true);
+      nav.push(MaterialPageRoute<void>(builder: (_) => const Scaffold()));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(minutes: 3));
+      await tester.pumpAndSettle();
+      final tv = profile == PlatformProfile.tv;
+      expect(find.byType(HomePage, skipOffstage: false), tv ? findsNothing : findsOneWidget, reason: '$profile');
+      nav.pop();
+      await tester.pumpAndSettle();
+      expect(find.byType(HomePage), findsOneWidget, reason: '$profile');
+      expect(identical(tester.element(find.byType(HomePage)), home), !tv, reason: '$profile');
+      await tester.pumpWidget(const SizedBox());
+    }
+  });
 }

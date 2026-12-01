@@ -25,6 +25,9 @@ abstract final class VColors {
   /// 磨砂玻璃
   static const glassFill = Color(0x14FFFFFF); // 8%
   static const glassFillStrong = Color(0x26FFFFFF); // 15%
+
+  /// 不做实时模糊的玻璃浮在图片上时，先垫这层 85% 的深色再叠原来的填充色，文字照样清楚
+  static const glassUnder = Color(0xD914161E);
   static const glassBorder = Color(0x17FFFFFF); // 9%
   static const glassHighlight = Color(0x1FFFFFFF);
 

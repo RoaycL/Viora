@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../ui/widgets/skeleton.dart';
 import '../../ui/widgets/fill_grid.dart';
 
+import '../../app/platform_profile.dart';
 import '../../app/theme.dart';
 import '../../data/tmdb/tmdb_client.dart';
 import '../../ui/focus/focus_auto_scroll.dart';
@@ -109,40 +111,35 @@ class _TmdbGrid extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 懒加载：只建屏幕附近的几行。高产演员 / 播出平台动辄一两百部，原来一次全建，
+    // 进页那一帧要同时建几百张卡片、去下载海报和补中文标题，转场淡入会卡一下
     return Material(
       color: VColors.background,
-      child: Stack(
-        children: [
-          Positioned.fill(
-            child: FocusAutoScroll(
-              child: SingleChildScrollView(
-                padding: EdgeInsets.fromLTRB(VSpace.safeH, 110, VSpace.safeH, 200),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    ?header,
-                    const SizedBox(height: 40),
-                    if (error != null)
-                      Text(error!, style: VText.label.copyWith(color: VColors.bad))
-                    else if (loading && items.isEmpty)
-                      FillGrid(
-                        itemWidth: PosterCard.width,
-                        children: [for (var i = 0; i < 12; i++) const SkeletonShimmer(child: SkeletonCard())],
-                      )
-                    else
-                      FillGrid(
-                        itemWidth: PosterCard.width,
-                        children: [
-                          for (var i = 0; i < items.length; i++)
-                            _GridTile(key: ValueKey(items[i].key), title: items[i], autofocus: i == 0),
-                        ],
-                      ),
-                  ],
-                ),
-              ),
+      child: FocusAutoScroll(
+        child: CustomScrollView(
+          scrollCacheExtent: ScrollCacheExtent.pixels(PlatformProfile.isTv ? 800 : 600),
+          slivers: [
+            SliverPadding(
+              padding: EdgeInsets.fromLTRB(VSpace.safeH, 110, VSpace.safeH, 40),
+              sliver: SliverToBoxAdapter(child: header ?? const SizedBox.shrink()),
             ),
-          ),
-        ],
+            SliverPadding(
+              padding: EdgeInsets.fromLTRB(VSpace.safeH, 0, VSpace.safeH, 200),
+              sliver: error != null
+                  ? SliverToBoxAdapter(
+                      child: Text(error!, style: VText.label.copyWith(color: VColors.bad)),
+                    )
+                  : loading && items.isEmpty
+                  ? const SliverSkeletonGrid(count: 12)
+                  : SliverFillGrid(
+                      itemWidth: PosterCard.width,
+                      itemCount: items.length,
+                      itemBuilder: (context, i) =>
+                          _GridTile(key: ValueKey(items[i].key), title: items[i], autofocus: i == 0),
+                    ),
+            ),
+          ],
+        ),
       ),
     );
   }

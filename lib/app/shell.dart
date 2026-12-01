@@ -58,15 +58,18 @@ class _AppShellState extends State<AppShell> {
 
   bool get _onHome => widget.location == '/';
 
+  /// 整个外壳被详情页、播放页等全屏页面盖住（首页虽然还是当前标签，但看不见）
+  bool _covered = false;
+
   void _syncHome() {
-    if (_onHome) {
+    if (_onHome && !_covered) {
       _homeDrop?.cancel();
       _homeDrop = null;
       _homeBuilt = true;
     } else if (_homeBuilt && PlatformProfile.isTv) {
       _homeDrop ??= Timer(_tvHomeKeep, () {
         _homeDrop = null;
-        if (mounted && !_onHome) setState(() => _homeBuilt = false);
+        if (mounted && (!_onHome || _covered)) setState(() => _homeBuilt = false);
       });
     }
   }
@@ -148,6 +151,16 @@ class _AppShellState extends State<AppShell> {
 
   void _onBarFocus() {
     if (_topBar && _barFocused != _railScope.hasFocus) setState(() => _barFocused = _railScope.hasFocus);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // 电视：从首页进详情、再去播放，首页一直在底下占着内存；盖住太久也和切到别的标签一样释放，回来时重建
+    final covered = ModalRoute.isCurrentOf(context) == false;
+    if (covered == _covered) return;
+    _covered = covered;
+    _syncHome();
   }
 
   @override
@@ -416,7 +429,11 @@ class _AppShellState extends State<AppShell> {
               Positioned(
                 right: VSpace.safeH,
                 top: VSpace.safeV,
-                child: TopRightBar(searchActive: _active == NavItem.search, onSearch: () => _select(NavItem.search)),
+                child: TopRightBar(
+                  searchActive: _active == NavItem.search,
+                  blurEnabled: widget.location == '/',
+                  onSearch: () => _select(NavItem.search),
+                ),
               ),
           ],
         ),
