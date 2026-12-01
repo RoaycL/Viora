@@ -5,7 +5,6 @@ import '../features/downloads/downloads_page.dart';
 import '../features/browse/server_page.dart';
 import '../features/collections/collections_pages.dart';
 import '../features/detail/item_detail_page.dart';
-import '../features/home/home_page.dart';
 import '../features/library/library_page.dart';
 import '../features/library/server_edit_page.dart';
 import '../features/mine/mine_page.dart';
@@ -26,7 +25,8 @@ GoRouter buildRouter({List<NavigatorObserver>? observers}) {
       ShellRoute(
         builder: (context, state, child) => AppShell(location: state.uri.path, child: child),
         routes: [
-          _tab('/', const HomePage()),
+          // 首页常驻在应用壳里（切走只是隐藏，切回不重建），路由这里只占个位
+          _tab('/', const HomeRouteSlot()),
           _tab('/library', const LibraryPage()),
           GoRoute(
             path: '/library/add',

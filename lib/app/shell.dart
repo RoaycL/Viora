@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
 import '../ui/focus/shell_focus.dart';
+import '../features/home/home_page.dart';
 import '../features/mine/mine_page.dart';
 import '../ui/nav/phone_nav_bar.dart';
 import '../ui/nav/side_nav_rail.dart';
@@ -42,6 +43,33 @@ class _AppShellState extends State<AppShell> {
   /// 手机用底部导航栏
   final bool _phone = PlatformProfile.isPhone;
 
+  /// 首页常驻：第一次打开后一直留在内容区底下，切到其他标签时只是隐藏（不画、不响应、动画暂停），
+  /// 切回来直接显示，不用整页重建（原来每次切回首页都要重新构建上千个控件、重新取各行数据和海报）。
+  /// 路由 `/` 本身只是一个空页面（[HomeRouteSlot]）
+  final _homeScope = FocusScopeNode(debugLabel: 'home-keep');
+  bool _homeBuilt = false;
+
+  /// 首页的滚动位置在顶部附近（切回首页时电视标签栏按它显示 / 隐藏）
+  bool _homeAtTop = true;
+
+  /// 电视：首页隐藏太久就释放（盒子内存小，常驻的首页连同几十张海报一直占着内存）
+  Timer? _homeDrop;
+  static const _tvHomeKeep = Duration(minutes: 2);
+
+  bool get _onHome => widget.location == '/';
+
+  void _syncHome() {
+    if (_onHome) {
+      _homeDrop?.cancel();
+      _homeBuilt = true;
+    } else if (_homeBuilt && PlatformProfile.isTv) {
+      _homeDrop ??= Timer(_tvHomeKeep, () {
+        _homeDrop = null;
+        if (mounted && !_onHome) setState(() => _homeBuilt = false);
+      });
+    }
+  }
+
   /// 内容区滚动在顶部附近（电视标签栏据此显示 / 隐藏）
   bool _atTop = true;
   bool _barFocused = false;
@@ -58,6 +86,7 @@ class _AppShellState extends State<AppShell> {
   void initState() {
     super.initState();
     ShellController.instance._attach(this);
+    _syncHome();
     _railScope.addListener(_onBarFocus);
     FocusManager.instance.addListener(_onFocusChange);
     if (_topBar) {
@@ -123,8 +152,10 @@ class _AppShellState extends State<AppShell> {
   @override
   void didUpdateWidget(AppShell oldWidget) {
     super.didUpdateWidget(oldWidget);
-    // 换页面后新页面从顶部开始
-    if (oldWidget.location != widget.location) _atTop = true;
+    if (oldWidget.location == widget.location) return;
+    _syncHome();
+    // 换页面后新页面从顶部开始；常驻的首页回到它离开时的位置
+    _atTop = _onHome ? _homeAtTop : true;
   }
 
   bool _onScroll(ScrollNotification n) {
@@ -134,10 +165,47 @@ class _AppShellState extends State<AppShell> {
     return false;
   }
 
+  bool _onHomeScroll(ScrollNotification n) {
+    if (n.depth == 0 && n.metrics.axis == Axis.vertical) _homeAtTop = n.metrics.pixels <= 40;
+    return _onHome ? _onScroll(n) : false;
+  }
+
+  /// 内容区：当前路由，常驻的首页盖在上面（在首页时路由只是个空页面，但导航器仍会接住点击；
+  /// 在其他页面时首页隐藏，不画、不接点击）
+  Widget _content() => Stack(
+    fit: StackFit.expand,
+    children: [
+      NotificationListener<ScrollNotification>(onNotification: _onScroll, child: widget.child),
+      if (_homeBuilt)
+        NotificationListener<ScrollNotification>(
+          onNotification: _onHomeScroll,
+          child: Offstage(
+            offstage: !_onHome,
+            child: TickerMode(
+              enabled: _onHome,
+              child: ExcludeFocus(
+                excluding: !_onHome,
+                child: FocusScope(node: _homeScope, child: const HomePage()),
+              ),
+            ),
+          ),
+        ),
+    ],
+  );
+
+  /// 首页路由的空页面拿到焦点（路由切换时导航器会聚焦新页面）：转给常驻的首页
+  void _forwardToHome() {
+    // 正在用标签栏浏览：焦点留在标签上（由 _onFocusChange 还回去）
+    if (!_onHome || !_homeBuilt || _browsing != null) return;
+    if (_hasFocusableContent) focusContent();
+  }
+
   @override
   void dispose() {
     ShellController.instance._detach(this);
     _tabTimer?.cancel();
+    _homeDrop?.cancel();
+    _homeScope.dispose();
     _railScope.removeListener(_onBarFocus);
     FocusManager.instance.removeListener(_onFocusChange);
     _railScope.dispose();
@@ -156,8 +224,9 @@ class _AppShellState extends State<AppShell> {
   /// 回到内容区上次的焦点；页面还没有可聚焦的内容（加载中、空列表）时不动，焦点留在导航上，
   /// 可以继续切换（不然焦点落在页面的空容器上，方向键回不到导航，要等加载完才能动）
   void focusContent() {
-    // 上次的焦点（通常是页面的 FocusScope，由它恢复具体控件；首页的卡片被回收时由首页按作品找回）
-    final last = _contentScope.focusedChild;
+    // 上次的焦点（通常是页面的 FocusScope，由它恢复具体控件；首页的卡片被回收时由首页按作品找回）。
+    // 在首页：首页常驻在路由外面，回到它自己的焦点范围
+    final last = _onHome && _homeBuilt ? _homeScope : _contentScope.focusedChild;
     if (!_hasFocusableContent) return;
     _browsing = null;
     _tabTimer?.cancel();
@@ -221,7 +290,7 @@ class _AppShellState extends State<AppShell> {
           removeRight: true,
           child: Padding(
             padding: EdgeInsets.only(left: mq.padding.left, right: mq.padding.right),
-            child: widget.child,
+            child: _content(),
           ),
         ),
       ),
@@ -329,10 +398,7 @@ class _AppShellState extends State<AppShell> {
                     return true;
                   }),
                 },
-                child: FocusScope(
-                  node: _contentScope,
-                  child: NotificationListener<ScrollNotification>(onNotification: _onScroll, child: widget.child),
-                ),
+                child: FocusScope(node: _contentScope, child: _content()),
               ),
             ),
             Actions(
@@ -380,4 +446,47 @@ class ShellController {
   void focusContent() => _state?.focusContent();
 
   void focusRail() => _state?.focusRail();
+}
+
+/// 路由 `/` 的页面：首页本身常驻在应用壳里（见 [_AppShellState._content]），这里只是个空页面。
+/// 导航器切到这个页面时会把焦点给它，转给首页
+class HomeRouteSlot extends StatefulWidget {
+  const HomeRouteSlot({super.key});
+
+  @override
+  State<HomeRouteSlot> createState() => _HomeRouteSlotState();
+}
+
+class _HomeRouteSlotState extends State<HomeRouteSlot> {
+  FocusScopeNode? _scope;
+
+  void _onScope() {
+    if (_scope?.hasPrimaryFocus ?? false) {
+      scheduleMicrotask(() {
+        if (mounted && (_scope?.hasPrimaryFocus ?? false)) ShellController.instance._state?._forwardToHome();
+      });
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final scope = FocusScope.of(context);
+    if (identical(scope, _scope)) return;
+    _scope?.removeListener(_onScope);
+    // 空页面不参与方向键 / Tab 遍历：不然在首页按方向键会「移到」这个铺满内容区的空页面上
+    _scope = scope
+      ..skipTraversal = true
+      ..addListener(_onScope);
+    _onScope();
+  }
+
+  @override
+  void dispose() {
+    _scope?.removeListener(_onScope);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => const SizedBox.shrink();
 }
