@@ -1388,7 +1388,7 @@ class _EpisodeCard extends StatelessWidget {
                             color: VColors.accent,
                             borderRadius: BorderRadius.circular(VRadius.xs),
                           ),
-                          child: const Text('正在播放', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+                          child: Text('正在播放', style: VText.meta.copyWith(fontWeight: FontWeight.w600)),
                         ),
                       ),
                   ],

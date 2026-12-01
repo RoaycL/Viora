@@ -83,7 +83,7 @@ class _FormDialogState extends State<_FormDialog> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(widget.title, style: VText.h2.copyWith(fontSize: 32)),
+                Text(widget.title, style: VText.dialogTitle),
                 if (widget.description != null) ...[
                   const SizedBox(height: 10),
                   Text(widget.description!, style: VText.caption.copyWith(color: VColors.textSecondary)),
@@ -157,7 +157,7 @@ class SettingsEntry extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(title, style: compact ? VText.label.copyWith(fontSize: 19) : VText.label),
+                Text(title, style: compact ? VText.compact : VText.label),
                 if (subtitle != null)
                   Text(
                     subtitle!,
@@ -306,7 +306,7 @@ Future<bool?> showConfirmDialog(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(title, style: VText.h2.copyWith(fontSize: 30)),
+                Text(title, style: VText.dialogTitle),
                 if (message != null) ...[
                   const SizedBox(height: 12),
                   Text(message, style: VText.caption.copyWith(color: VColors.textSecondary)),

@@ -252,7 +252,7 @@ class _SliderAdjusterState extends State<SliderAdjuster> {
                       const SizedBox(height: 14),
                       _Slider(spec: spec, value: _value, onChanged: _set),
                       const SizedBox(height: 8),
-                      Text(spec.hint, style: VText.small.copyWith(fontSize: 16, color: VColors.textTertiary)),
+                      Text(spec.hint, style: VText.meta.copyWith(color: VColors.textTertiary)),
                       const SizedBox(height: 14),
                       Row(
                         mainAxisSize: MainAxisSize.min,

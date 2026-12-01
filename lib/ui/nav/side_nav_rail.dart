@@ -301,10 +301,7 @@ class _RailItem extends StatelessWidget {
                     ),
                     if (st != null) ...[
                       const SizedBox(width: 10),
-                      Text(
-                        '${st.online}/${st.total} 在线',
-                        style: TextStyle(fontSize: 16, color: fg.withValues(alpha: 0.6)),
-                      ),
+                      Text('${st.online}/${st.total} 在线', style: VText.meta.copyWith(color: fg.withValues(alpha: 0.6))),
                     ],
                   ],
                 ],
@@ -466,8 +463,7 @@ class _PinnedServersState extends ConsumerState<_PinnedServers> with SingleTicke
                       ),
                       child: Text(
                         '完成',
-                        style: TextStyle(
-                          fontSize: 15,
+                        style: VText.tag.copyWith(
                           fontWeight: FontWeight.w600,
                           color: focused ? const Color(0xFF0B0C10) : Colors.white,
                         ),

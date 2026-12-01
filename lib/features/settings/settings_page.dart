@@ -1117,13 +1117,13 @@ class _SearchBox extends StatelessWidget {
             child: TextField(
               contextMenuBuilder: textContextMenu,
               controller: controller,
-              style: VText.label.copyWith(fontSize: 19),
+              style: VText.compact,
               cursorColor: Colors.white,
               decoration: InputDecoration(
                 isCollapsed: true,
                 border: InputBorder.none,
                 hintText: '搜索设置',
-                hintStyle: VText.label.copyWith(fontSize: 19, color: VColors.textTertiary),
+                hintStyle: VText.compact.copyWith(color: VColors.textTertiary),
               ),
             ),
           ),

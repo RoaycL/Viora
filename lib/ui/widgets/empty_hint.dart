@@ -34,7 +34,7 @@ class EmptyHint extends StatelessWidget {
                 child: Icon(icon, size: 56, color: VColors.textTertiary),
               ),
               const SizedBox(height: 28),
-              Text(title, style: VText.h2.copyWith(fontSize: 30), textAlign: TextAlign.center),
+              Text(title, style: VText.dialogTitle, textAlign: TextAlign.center),
               const SizedBox(height: 12),
               Text(
                 subtitle,

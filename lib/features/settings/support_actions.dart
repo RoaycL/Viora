@@ -123,7 +123,7 @@ class _LogShareDialogState extends State<_LogShareDialog> {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('导出日志', style: VText.h2.copyWith(fontSize: 34)),
+                    Text('导出日志', style: VText.dialogTitle),
                     const SizedBox(height: 16),
                     Text(
                       '手机连同一个 Wi-Fi 扫码，会在浏览器里打开日志，可以保存或复制后发给开发者。5 分钟后自动关闭。',

@@ -110,7 +110,7 @@ class LandscapeCard extends StatelessWidget {
                                   tag!,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(fontSize: 16, color: Color(0xE6FFFFFF)),
+                                  style: VText.meta.copyWith(color: const Color(0xE6FFFFFF)),
                                 ),
                               ),
                             ],
@@ -354,8 +354,7 @@ class _ResourceBadge extends StatelessWidget {
       ),
       child: Text(
         has ? '$count 个资源' : '无资源',
-        style: TextStyle(
-          fontSize: 15,
+        style: VText.tag.copyWith(
           fontWeight: FontWeight.w600,
           color: has ? const Color(0xFFB4F7CB) : const Color(0xBFFFFFFF),
         ),
@@ -419,7 +418,7 @@ class PersonCard extends StatelessWidget {
               width: size + 20,
               child: Text(
                 role!,
-                style: const TextStyle(fontSize: 16, color: VColors.textTertiary),
+                style: VText.meta.copyWith(color: VColors.textTertiary),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 textAlign: TextAlign.center,

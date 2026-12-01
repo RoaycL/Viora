@@ -192,7 +192,7 @@ class _SegmentSettingsSectionState extends ConsumerState<SegmentSettingsSection>
           onChanged: (v) => _save(s.copyWith(firstEpisodeException: v)),
         ),
         const SizedBox(height: 36),
-        Text('数据来源（从上到下优先）', style: VText.rowTitle.copyWith(fontSize: 26)),
+        Text('数据来源（从上到下优先）', style: VText.cardTitle),
         const SizedBox(height: 16),
         FutureBuilder<int>(
           future: _manualCount,

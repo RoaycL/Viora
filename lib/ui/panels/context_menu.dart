@@ -151,7 +151,7 @@ class _ContextMenuPanelState extends State<_ContextMenuPanel> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Text(title, style: VText.h2.copyWith(fontSize: 30), maxLines: 1, overflow: TextOverflow.ellipsis),
+              Text(title, style: VText.dialogTitle, maxLines: 1, overflow: TextOverflow.ellipsis),
               const SizedBox(height: 20),
               // 项目多（如剧集列表）时可以滚动，焦点移到哪就滚到哪
               Flexible(

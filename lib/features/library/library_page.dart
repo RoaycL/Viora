@@ -271,7 +271,7 @@ class _EmptyState extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('还没有媒体服务器', style: VText.h2.copyWith(fontSize: 32)),
+          Text('还没有媒体服务器', style: VText.dialogTitle),
           const SizedBox(height: 16),
           Text(
             '添加 Emby、Jellyfin、Plex 或飞牛影视服务器后，就能在这里浏览媒体库并播放。'
@@ -508,11 +508,11 @@ class _ServerCard extends ConsumerWidget {
                             ),
                             child: Text(
                               s.type.label.toUpperCase(),
-                              style: const TextStyle(fontSize: 14, letterSpacing: 1, color: Color(0xB3FFFFFF)),
+                              style: VText.tag.copyWith(letterSpacing: 1, color: const Color(0xB3FFFFFF)),
                             ),
                           ),
                           const Spacer(),
-                          Text(_ago(s.lastAccessAt), style: const TextStyle(fontSize: 17, color: VColors.textTertiary)),
+                          Text(_ago(s.lastAccessAt), style: VText.meta.copyWith(color: VColors.textTertiary)),
                           const SizedBox(width: 10),
                           Container(
                             width: 10,
@@ -529,11 +529,7 @@ class _ServerCard extends ConsumerWidget {
                       Row(
                         children: [
                           Flexible(
-                            child: Text(
-                              s.displayName,
-                              style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w700),
-                              overflow: TextOverflow.ellipsis,
-                            ),
+                            child: Text(s.displayName, style: VText.cardTitle, overflow: TextOverflow.ellipsis),
                           ),
                           if (s.adult) ...[
                             const SizedBox(width: 10),
@@ -543,7 +539,7 @@ class _ServerCard extends ConsumerWidget {
                                 border: Border.all(color: const Color(0x99FF788C)),
                                 borderRadius: BorderRadius.circular(VRadius.xs),
                               ),
-                              child: const Text('R18', style: TextStyle(fontSize: 14, color: VColors.adult)),
+                              child: Text('R18', style: VText.tag.copyWith(color: VColors.adult)),
                             ),
                           ],
                         ],
@@ -561,7 +557,7 @@ class _ServerCard extends ConsumerWidget {
                           padding: const EdgeInsets.only(bottom: 6),
                           child: Text(
                             sync!.total == null ? '正在同步索引…' : '正在同步索引 ${sync.done} / ${sync.total}',
-                            style: const TextStyle(fontSize: 16, color: VColors.accent),
+                            style: VText.meta.copyWith(color: VColors.accent),
                           ),
                         ),
                       Text.rich(
@@ -622,7 +618,7 @@ class _ServerCard extends ConsumerWidget {
                 ),
               ),
               const Spacer(),
-              Text(_ago(s.lastAccessAt), style: const TextStyle(fontSize: 17, color: VColors.textTertiary)),
+              Text(_ago(s.lastAccessAt), style: VText.meta.copyWith(color: VColors.textTertiary)),
               const SizedBox(width: 10),
               Container(
                 width: 9,
@@ -655,7 +651,7 @@ class _ServerCard extends ConsumerWidget {
                     border: Border.all(color: const Color(0x99FF788C)),
                     borderRadius: BorderRadius.circular(VRadius.xs),
                   ),
-                  child: const Text('R18', style: TextStyle(fontSize: 13, color: VColors.adult)),
+                  child: Text('R18', style: VText.tag.copyWith(color: VColors.adult)),
                 ),
               ],
             ],
@@ -671,7 +667,7 @@ class _ServerCard extends ConsumerWidget {
           // 和页面顶部的统计同一种写法：千分位、数字加粗
           Text.rich(
             TextSpan(
-              style: const TextStyle(fontSize: 16, color: VColors.textTertiary),
+              style: VText.meta.copyWith(color: VColors.textTertiary),
               children: [
                 const TextSpan(text: '电影 '),
                 TextSpan(text: s.movieCount == null ? '—' : formatCount(s.movieCount!), style: _phoneCountStyle),
