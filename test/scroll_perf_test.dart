@@ -37,9 +37,11 @@ void main() {
     );
   });
 
-  testWidgets('Windows：滚动内容里的玻璃保持模糊', (tester) async {
+  testWidgets('Windows：滚动内容里的玻璃也不做实时模糊', (tester) async {
     PlatformProfile.debugOverride = PlatformProfile.desktop;
     await tester.pumpWidget(host(ListView(children: const [Glass(child: SizedBox(width: 100, height: 40))])));
+    expect(find.byType(BackdropFilter), findsNothing);
+    await tester.pumpWidget(host(const Glass(child: SizedBox(width: 100, height: 40))));
     expect(find.byType(BackdropFilter), findsOne);
   });
 

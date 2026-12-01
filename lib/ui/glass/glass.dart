@@ -128,13 +128,13 @@ class Glass extends ConsumerWidget {
   }
 }
 
-/// 安卓（手机、关掉低配模式的电视）上，放在滚动内容里的玻璃不做实时模糊。
+/// 放在滚动内容里的玻璃不做实时模糊（所有平台）。
 ///
-/// 安卓用 Impeller 渲染：每个 BackdropFilter 每帧都要把整屏已画好的内容拷一份出来再模糊，
-/// 列表里每张卡片的角标、每个按钮、设置分组各来一次，划动时一帧要拷好几遍整屏，掉帧明显。
-/// 滚动内容里的玻璃底下大多是纯色背景或压暗过的图，不模糊几乎看不出区别。
-/// 固定在屏幕上的浮层（弹窗、菜单、播放控制栏）不在滚动视图里，照常模糊；Windows GPU 够用，保持原样
-bool _skipBlurInScroll(BuildContext context) => !PlatformProfile.isDesktop && Scrollable.maybeOf(context) != null;
+/// 实时模糊（BackdropFilter）没有缓存：页面一动，每块都要把底下已画好的内容读出来重新模糊。
+/// 安卓用 Impeller，每块每帧还要拷一份整屏；Windows 首页滚动时大图上的标签、按钮、卡片角标也一起每帧重算，
+/// 叠上左侧导航栏和右上角的玻璃，划动会掉帧。滚动内容里的玻璃底下大多是纯色背景或压暗过的图，不模糊几乎看不出区别。
+/// 固定在屏幕上的浮层（导航栏、右上角时间和搜索、弹窗、菜单、播放控制栏）不在滚动视图里，照常模糊
+bool _skipBlurInScroll(BuildContext context) => Scrollable.maybeOf(context) != null;
 
 /// 玻璃顶边的一根 1px 高光：中间最亮、两端淡出，避开圆角
 class _TopHairline extends Decoration {
