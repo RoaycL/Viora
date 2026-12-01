@@ -1256,7 +1256,7 @@ class _EpisodesPanelState extends State<EpisodesPanel> with _PanelEntry {
               ),
               const SizedBox(height: 16),
               AnimatedSwitcher(
-                duration: const Duration(milliseconds: 220),
+                duration: VMotion.duration(context, const Duration(milliseconds: 220)),
                 child: loading
                     ? const _EpisodeSkeletonRow(key: ValueKey('episodes-loading'))
                     : eps.isEmpty
