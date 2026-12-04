@@ -3,7 +3,7 @@ import 'dart:math' show max;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart' show ScrollCacheExtent;
+import 'package:flutter/rendering.dart' show RenderStack, ScrollCacheExtent;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/platform_profile.dart';
@@ -65,7 +65,11 @@ class PlayerOsd extends ConsumerWidget {
     this.onVolume,
     this.onMute,
     this.trickplay,
+    this.onBottomBarHeight,
   });
+
+  /// 底部控制栏（连同进度条上方一点空隙）从画面底部算起占多高（画面高度的比例）；字幕据此给它让位
+  final ValueChanged<double>? onBottomBarHeight;
 
   /// 进度条缩略图（服务器生成了才有）：Windows 鼠标悬停 / 拖动进度条时显示
   final Trickplay? trickplay;
@@ -236,76 +240,79 @@ class PlayerOsd extends ConsumerWidget {
           left: VSpace.safeH - (frosted ? _barPad.left : 0),
           right: VSpace.safeH - (frosted ? _barPad.right : 0),
           bottom: VSpace.safeV - 12 - (frosted ? _barPad.bottom : 0),
-          child: MouseRegion(
-            onEnter: (_) => onHoverControls(true),
-            onExit: (_) => onHoverControls(false),
-            child: _BottomBar(
-              frosted: frosted,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Row(
-                    children: [
-                      SizedBox(width: 120, child: Text(formatClock(pos), style: _timeStyle)),
-                      Expanded(
-                        child: SeekBar(
-                          position: pos,
-                          duration: dur,
-                          buffered: state.buffered,
-                          segments: segments,
-                          trickplay: trickplay,
-                          onSeek: desktop ? onSeek : null,
-                        ),
-                      ),
-                      SizedBox(
-                        width: 120,
-                        child: Text(formatClock(dur), textAlign: TextAlign.right, style: _timeStyle),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 14),
-                  if (panel != OsdPanel.none && panelChild != null)
-                    frosted ? _InsideGlass(child: panelChild!) : panelChild!
-                  else
-                    // ←→ 严格按顺序在按钮间移动：「下一集」和右边「分辨率」之间隔着大段空白，
-                    // 按几何位置猜下一个按钮时电视上会过不去
-                    OrderedButtonRow(
+          child: _ReportBarHeight(
+            onChanged: onBottomBarHeight,
+            child: MouseRegion(
+              onEnter: (_) => onHoverControls(true),
+              onExit: (_) => onHoverControls(false),
+              child: _BottomBar(
+                frosted: frosted,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Row(
                       children: [
-                        OsdIconButton(
-                          focusNode: playNode,
-                          icon: state.playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                          label: state.playing ? '暂停' : '播放',
-                          size: 76,
-                          iconSize: 50,
-                          onPressed: onPlayPause,
+                        SizedBox(width: 120, child: Text(formatClock(pos), style: _timeStyle)),
+                        Expanded(
+                          child: SeekBar(
+                            position: pos,
+                            duration: dur,
+                            buffered: state.buffered,
+                            segments: segments,
+                            trickplay: trickplay,
+                            onSeek: desktop ? onSeek : null,
+                          ),
                         ),
-                        if (isEpisode)
-                          OsdIconButton(
-                            icon: Icons.skip_next_rounded,
-                            label: '下一集',
-                            iconSize: 40,
-                            onPressed: hasNext ? onNext : null,
-                          ),
-                        if (desktop && onMute != null) ...[
-                          OsdIconButton(
-                            icon: muted || volume == 0
-                                ? Icons.volume_off_rounded
-                                : volume < 0.5
-                                ? Icons.volume_down_rounded
-                                : Icons.volume_up_rounded,
-                            label: muted ? '取消静音' : '静音',
-                            iconSize: 34,
-                            onPressed: onMute,
-                          ),
-                          VolumeSlider(value: muted ? 0 : volume, onChanged: onVolume),
-                        ],
-                        const Spacer(),
-                        if (source != null) OsdTextButton(label: _qualityLabel(source!), onPressed: onSources),
-                        if (isEpisode) OsdTextButton(label: '选集', onPressed: onEpisodes),
-                        OsdTextButton(label: state.rate == 1 ? '倍速' : '${_rate(state.rate)}x', onPressed: onRate),
+                        SizedBox(
+                          width: 120,
+                          child: Text(formatClock(dur), textAlign: TextAlign.right, style: _timeStyle),
+                        ),
                       ],
                     ),
-                ],
+                    const SizedBox(height: 14),
+                    if (panel != OsdPanel.none && panelChild != null)
+                      frosted ? _InsideGlass(child: panelChild!) : panelChild!
+                    else
+                      // ←→ 严格按顺序在按钮间移动：「下一集」和右边「分辨率」之间隔着大段空白，
+                      // 按几何位置猜下一个按钮时电视上会过不去
+                      OrderedButtonRow(
+                        children: [
+                          OsdIconButton(
+                            focusNode: playNode,
+                            icon: state.playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                            label: state.playing ? '暂停' : '播放',
+                            size: 76,
+                            iconSize: 50,
+                            onPressed: onPlayPause,
+                          ),
+                          if (isEpisode)
+                            OsdIconButton(
+                              icon: Icons.skip_next_rounded,
+                              label: '下一集',
+                              iconSize: 40,
+                              onPressed: hasNext ? onNext : null,
+                            ),
+                          if (desktop && onMute != null) ...[
+                            OsdIconButton(
+                              icon: muted || volume == 0
+                                  ? Icons.volume_off_rounded
+                                  : volume < 0.5
+                                  ? Icons.volume_down_rounded
+                                  : Icons.volume_up_rounded,
+                              label: muted ? '取消静音' : '静音',
+                              iconSize: 34,
+                              onPressed: onMute,
+                            ),
+                            VolumeSlider(value: muted ? 0 : volume, onChanged: onVolume),
+                          ],
+                          const Spacer(),
+                          if (source != null) OsdTextButton(label: _qualityLabel(source!), onPressed: onSources),
+                          if (isEpisode) OsdTextButton(label: '选集', onPressed: onEpisodes),
+                          OsdTextButton(label: state.rate == 1 ? '倍速' : '${_rate(state.rate)}x', onPressed: onRate),
+                        ],
+                      ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -326,6 +333,41 @@ class PlayerOsd extends ConsumerWidget {
   }
 
   static String _rate(double r) => r == r.roundToDouble() ? r.toStringAsFixed(0) : '$r';
+}
+
+/// 每次布局后量一下底部控制栏的顶边离控制层底部多高（占控制层高度的比例），有变化就告诉播放页
+class _ReportBarHeight extends StatefulWidget {
+  const _ReportBarHeight({required this.onChanged, required this.child});
+
+  final ValueChanged<double>? onChanged;
+  final Widget child;
+
+  @override
+  State<_ReportBarHeight> createState() => _ReportBarHeightState();
+}
+
+class _ReportBarHeightState extends State<_ReportBarHeight> {
+  double? _last;
+
+  void _measure(Duration _) {
+    if (!mounted || widget.onChanged == null) return;
+    final bar = context.findRenderObject();
+    // 控制层的根是铺满画面的 Stack：底部控制栏直接放在它里面
+    final osd = context.findAncestorRenderObjectOfType<RenderStack>();
+    if (bar is! RenderBox || osd == null || !bar.hasSize || !osd.hasSize || osd.size.height <= 0) return;
+    final top = bar.localToGlobal(Offset.zero, ancestor: osd).dy;
+    // 进度条上方的时间点 / 缩略图画在控制栏外面，字幕再多让出一点空隙
+    final fraction = ((osd.size.height - top) / osd.size.height + 0.015).clamp(0.0, 0.9);
+    if (_last != null && (fraction - _last!).abs() < 0.002) return;
+    _last = fraction;
+    widget.onChanged!(fraction);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.onChanged != null) WidgetsBinding.instance.addPostFrameCallback(_measure);
+    return widget.child;
+  }
 }
 
 class _BottomBar extends StatelessWidget {
