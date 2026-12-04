@@ -165,6 +165,10 @@ class _VFocusableState extends State<VFocusable> {
         boxShadow: showRing && _enabled && !reduced
             ? desktop
                   ? const [BoxShadow(color: Color(0x40000000), blurRadius: 24, offset: Offset(0, 10))]
+                  : PerfMode.lite
+                  // 电视低配模式：不要 50 像素的模糊光晕（焦点每移动一次，放大动画的每一帧都要在弱 GPU 上重画这圈大模糊），
+                  // 只留一圈不模糊的外框
+                  ? const [BoxShadow(color: Color(0x1FFFFFFF), spreadRadius: 6)]
                   : const [
                       BoxShadow(color: Color(0x1FFFFFFF), spreadRadius: 6),
                       BoxShadow(color: VColors.focusGlow, blurRadius: 50, offset: Offset(0, 18)),
@@ -233,6 +237,9 @@ class _VFocusableState extends State<VFocusable> {
                 InputMode.markPointer();
                 if (event.buttons == kSecondaryMouseButton) {
                   _menu();
+                } else if (event.kind == PointerDeviceKind.touch) {
+                  // 触屏：手指按下时多半是要划动列表，不立刻画按下效果（缩小 + 压暗），
+                  // 否则每次划动开头被按住的卡片都要缩一下再弹回，整张卡片跟着重绘。等确认是点按（onTapDown）再画
                 } else if (_enabled && widget.onActivate != null && event.buttons == kPrimaryMouseButton) {
                   setState(() => _pressed = true);
                 }
@@ -243,6 +250,12 @@ class _VFocusableState extends State<VFocusable> {
                 behavior: HitTestBehavior.opaque,
                 // 不可用控件仍消费点击，防止事件落到背后的 Hero 或播放画面。
                 onTap: _activate,
+                onTapDown: (details) {
+                  // 触屏按住不动一小会儿（没有开始划动）才算按下
+                  if (details.kind == PointerDeviceKind.touch && _enabled && widget.onActivate != null && !_pressed) {
+                    setState(() => _pressed = true);
+                  }
+                },
                 onTapUp: (_) => _cancelPress(),
                 onTapCancel: _cancelPress,
                 // 手机：长按打开菜单（电视长按确认键、Windows 右键）

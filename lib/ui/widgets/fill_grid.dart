@@ -1,6 +1,7 @@
 import 'package:flutter/widgets.dart';
 
 import '../../app/platform_profile.dart';
+import 'image_sizing.dart';
 
 /// 列数、卡片缩放和列间距。手机按缩小到 0.76 的卡片估算列数（竖屏三列海报），间距也收窄
 (int, double, double) fillGridLayout(double w, double itemWidth, double spacing, double maxScale) {
@@ -53,7 +54,7 @@ class FillGrid extends StatelessWidget {
                 child: FittedBox(
                   fit: BoxFit.fitWidth,
                   alignment: Alignment.topLeft,
-                  child: SizedBox(width: itemWidth, child: c),
+                  child: SizedBox(width: itemWidth, child: scaleImageDensity(context, scale, c)),
                 ),
               ),
           ],
@@ -104,7 +105,10 @@ class SliverFillGrid extends StatelessWidget {
                     child: FittedBox(
                       fit: BoxFit.fitWidth,
                       alignment: Alignment.topLeft,
-                      child: SizedBox(width: itemWidth, child: itemBuilder(context, i)),
+                      child: SizedBox(
+                        width: itemWidth,
+                        child: scaleImageDensity(context, scale, itemBuilder(context, i)),
+                      ),
                     ),
                   ),
                 ],

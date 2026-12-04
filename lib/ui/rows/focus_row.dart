@@ -8,6 +8,7 @@ import '../../app/platform_profile.dart';
 import '../../app/theme.dart';
 import '../focus/row_focus.dart';
 import '../focus/input_mode.dart';
+import '../widgets/image_sizing.dart';
 
 typedef FocusRowItemBuilder = Widget Function(BuildContext context, int index, FocusNode node);
 
@@ -17,6 +18,10 @@ typedef FocusRowItemBuilder = Widget Function(BuildContext context, int index, F
 /// - 行记忆：注册到 [RowFocusScope]，↑↓ 回到本行时恢复上次位置
 /// - 聚焦时整行纵向滚到视口 [verticalAlignment] 处
 class FocusRow extends StatefulWidget {
+  /// 卡片显示的缩放：手机整体缩小到 0.76（竖屏一行露出三张多海报）。
+  /// 预取海报时要按同样的比例算图片尺寸，否则预取的和卡片实际请求的不是同一档
+  static double get cardScale => PlatformProfile.isPhone ? 0.76 : 1.0;
+
   const FocusRow({
     super.key,
     required this.rowIndex,
@@ -72,7 +77,7 @@ class FocusRow extends StatefulWidget {
 
 class _FocusRowState extends State<FocusRow> implements RevealableFocusRow {
   /// 手机：卡片整体缩小到 0.76（竖屏一行露出三张多海报），间距也收窄
-  static double get _k => PlatformProfile.isPhone ? 0.76 : 1.0;
+  static double get _k => FocusRow.cardScale;
   double get _extent => widget.itemExtent * _k;
   double get _gap => PlatformProfile.isPhone ? widget.gap * 0.67 : widget.gap;
 
@@ -81,7 +86,11 @@ class _FocusRowState extends State<FocusRow> implements RevealableFocusRow {
       : FittedBox(
           fit: BoxFit.fitWidth,
           alignment: Alignment.topLeft,
-          child: SizedBox(width: widget.itemExtent, height: widget.height, child: child),
+          child: SizedBox(
+            width: widget.itemExtent,
+            height: widget.height,
+            child: Builder(builder: (context) => scaleImageDensity(context, _k, child)),
+          ),
         );
 
   late final ScrollController _scroll;
@@ -335,15 +344,24 @@ class _FocusRowState extends State<FocusRow> implements RevealableFocusRow {
                 }
                 return false;
               },
-                child: Listener(
-                onPointerSignal: widget.forwardShiftWheelAtEdge && PlatformProfile.isDesktop ? _forwardEdgeScroll : null,
+              child: Listener(
+                onPointerSignal: widget.forwardShiftWheelAtEdge && PlatformProfile.isDesktop
+                    ? _forwardEdgeScroll
+                    : null,
                 child: ListView.separated(
                   controller: _scroll,
                   scrollDirection: Axis.horizontal,
                   clipBehavior: Clip.none,
-                  // 屏幕外提前构建的范围：电视 800 像素（左右各多两三张卡），电脑 1600。
-                  // 电视上每行少建一半屏外卡片，首页十来行加起来少解码几十张海报
-                  scrollCacheExtent: ScrollCacheExtent.pixels(PlatformProfile.isTv ? 800 : 1600),
+                  // 屏幕外提前构建的范围：电视 800 像素（左右各多两三张卡），电脑 1600，手机 700。
+                  // 电视上每行少建一半屏外卡片，首页十来行加起来少解码几十张海报。
+                  // 手机竖屏画布只有 720 宽，1600 等于每行在屏外多建两屏多（约九张）卡片：进首页那一帧要多建上千个控件
+                  scrollCacheExtent: ScrollCacheExtent.pixels(
+                    PlatformProfile.isTv
+                        ? 800
+                        : PlatformProfile.isPhone
+                        ? 700
+                        : 1600,
+                  ),
                   padding: EdgeInsets.fromLTRB(widget.leading, FocusRow.focusBleed, VSpace.safeH, FocusRow.focusBleed),
                   itemCount: widget.itemCount,
                   findItemIndexCallback: widget.itemKeys == null
@@ -453,6 +471,7 @@ class _RiseInState extends State<_RiseIn> with SingleTickerProviderStateMixin {
   @override
   void dispose() {
     widget.revealed.removeListener(_onReveal);
+    _curve.dispose();
     _c.dispose();
     super.dispose();
   }

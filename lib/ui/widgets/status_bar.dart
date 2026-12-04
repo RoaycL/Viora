@@ -22,10 +22,13 @@ import '../glass/glass.dart';
 /// 右上角：服务器在线状态（最近一次测速有线路可达即算在线）+ 时钟。
 /// 紧凑样式（状态点 + 时间）：电视放在顶部标签栏右侧，Windows 放在页面右上角（[TopRightBar]）
 class StatusBar extends ConsumerStatefulWidget {
-  const StatusBar({super.key, this.compact = false});
+  const StatusBar({super.key, this.compact = false, this.blurEnabled = true});
 
   /// 紧凑：只有一个小胶囊「状态点 + 时间」（电视顶部标签栏里用，不挤到居中的标签）
   final bool compact;
+
+  /// 关掉实时模糊时换成深色底，浮在海报上也看得清（见 [Glass.blurEnabled]）
+  final bool blurEnabled;
 
   @override
   ConsumerState<StatusBar> createState() => _StatusBarState();
@@ -67,6 +70,8 @@ class _StatusBarState extends ConsumerState<StatusBar> {
         child: Glass(
           radius: 999,
           blur: 20,
+          blurEnabled: widget.blurEnabled,
+          fill: widget.blurEnabled ? VColors.glassFill : Color.alphaBlend(VColors.glassFill, VColors.glassUnder),
           padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
           child: Row(
             mainAxisSize: MainAxisSize.min,

@@ -12,8 +12,10 @@ class PhoneGroup extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 背后是纯色页面背景：模糊看不出效果，划动时却要每帧重算，不做实时模糊
     return Glass(
       radius: VRadius.panel,
+      blur: 0,
       child: Column(
         children: [
           for (final (i, c) in children.indexed) ...[

@@ -235,7 +235,11 @@ class _HomeBodyState extends ConsumerState<_HomeBody> {
         ? tmdbNetworks.take(count).map((n) => n.logoPath)
         : (_prefetchTitles[row] ?? const <TmdbTitle>[]).take(count).map((t) => t.posterPath);
     final kind = circle ? TmdbImageKind.profile : (brand ? TmdbImageKind.logo : TmdbImageKind.poster);
-    final px = ImageSizing.physicalWidth(context, brand ? 190 : (circle ? PersonCard.size : PosterCard.width));
+    // 和行里缩小显示的卡片同一档尺寸（见 FocusRow.cardScale / scaleImageDensity），预取的图才能被直接用上
+    final px = ImageSizing.physicalWidth(
+      context,
+      (brand ? 190 : (circle ? PersonCard.size : PosterCard.width)) * FocusRow.cardScale,
+    );
     for (final path in paths) {
       if (path != null && path.isNotEmpty) yield netImage(client.image(path, size: kind.sizeFor(px)), cacheWidth: px);
     }
@@ -1379,6 +1383,9 @@ class _Shimmer extends StatefulWidget {
 
 class _ShimmerState extends State<_Shimmer> with SingleTickerProviderStateMixin {
   late final _c = AnimationController(vsync: this, duration: const Duration(milliseconds: 1100));
+  // 建一次：原来写在 build 里，每次重建都新建一个挂在控制器上的曲线动画，旧的不释放
+  late final _curve = CurvedAnimation(parent: _c, curve: Curves.easeInOut);
+  late final _opacity = Tween(begin: 0.45, end: 1.0).animate(_curve);
 
   @override
   void didChangeDependencies() {
@@ -1393,13 +1400,14 @@ class _ShimmerState extends State<_Shimmer> with SingleTickerProviderStateMixin 
 
   @override
   void dispose() {
+    _curve.dispose();
     _c.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) => FadeTransition(
-    opacity: Tween(begin: 0.45, end: 1.0).animate(CurvedAnimation(parent: _c, curve: Curves.easeInOut)),
+    opacity: _opacity,
     child: widget.child,
   );
 }

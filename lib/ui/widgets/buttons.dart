@@ -164,6 +164,9 @@ class _ButtonSurface extends StatelessWidget {
           // Windows 用柔和阴影；电视用外发光，远处也能看清焦点
           shadows: PlatformProfile.isDesktop
               ? const [BoxShadow(color: Color(0x40000000), blurRadius: 20, offset: Offset(0, 8))]
+              : PerfMode.lite
+              // 电视低配模式：不画 50 像素的模糊光晕，只留外框
+              ? const [BoxShadow(color: Color(0x47FFFFFF), spreadRadius: 4)]
               : const [
                   BoxShadow(color: Color(0x47FFFFFF), spreadRadius: 4),
                   BoxShadow(color: Color(0x73A0B4FF), blurRadius: 50, offset: Offset(0, 18)),

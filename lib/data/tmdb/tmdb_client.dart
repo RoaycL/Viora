@@ -128,7 +128,8 @@ class TmdbClient {
 
   static void _release() {
     if (_waiting.isNotEmpty) {
-      _waiting.removeAt(0).complete();
+      // 后来的先发：快速划过长列表时，排在前面的多半是已经划走的卡片，先给当前屏幕上的补标题
+      _waiting.removeLast().complete();
     } else {
       _active--;
     }
@@ -334,7 +335,10 @@ class TmdbClient {
         'sort_by': 'popularity.desc',
         'page': '$page',
         // 儿童模式：平台专区只列少儿、动画、家庭类
-        if (kidsMaxAge != null) ...{'with_genres': kidsMaxAge! <= 7 ? '10762' : '10762|16|10751', 'include_adult': 'false'},
+        if (kidsMaxAge != null) ...{
+          'with_genres': kidsMaxAge! <= 7 ? '10762' : '10762|16|10751',
+          'include_adult': 'false',
+        },
       },
       ttl: listTtl,
     ),

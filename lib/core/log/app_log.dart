@@ -25,6 +25,9 @@ abstract final class AppLog {
   static const _maxFileBytes = 4 * 1024 * 1024;
   static int _written = 0;
 
+  /// 上次落盘后有没有新写入：没有就不去碰文件（每秒的定时落盘大多数时候没东西可写）
+  static bool _dirty = false;
+
   static void add(String message) {
     message = redact(message);
     final t = DateTime.now();
@@ -37,6 +40,7 @@ abstract final class AppLog {
       if (sink != null && _written < _maxFileBytes) {
         sink.writeln(entry);
         _written += entry.length + 1;
+        _dirty = true;
       }
     }
     while (_lines.length > maxLines) {
@@ -83,7 +87,9 @@ abstract final class AppLog {
         sink.writeln(line);
       }
       // 每秒落盘一次：闪退时最多丢最后一秒
-      _flushTimer = Timer.periodic(const Duration(seconds: 1), (_) => flush());
+      _flushTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (_dirty) flush();
+      });
     } catch (e) {
       debugPrint('log file unavailable: $e');
     }
@@ -93,6 +99,7 @@ abstract final class AppLog {
   static void flush() {
     final sink = _sink;
     if (sink == null) return;
+    _dirty = false;
     unawaited(sink.flush().catchError((Object _) {}));
   }
 

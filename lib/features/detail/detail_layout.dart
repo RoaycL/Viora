@@ -41,6 +41,18 @@ class DetailLayout extends StatefulWidget {
 class _DetailLayoutState extends State<DetailLayout> {
   final _scroll = ScrollController();
 
+  /// 首屏下面的剧集、资源、演职员等行晚一帧再建：它们一开始都在首屏之外，
+  /// 推入详情页那一帧只建信息区和按钮，转场第一帧不再被整页的行拖慢
+  bool _belowReady = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) setState(() => _belowReady = true);
+    });
+  }
+
   @override
   void dispose() {
     _scroll.dispose();
@@ -55,14 +67,17 @@ class _DetailLayoutState extends State<DetailLayout> {
           child: PageBackdrop(art: placeholderArt(widget.seed), image: widget.backdrop, imageKey: widget.seed),
         ),
         // 往下看剧集、资源时整体压暗背景
+        // 单独成层：滚动时只重绘这层压暗，不连带重绘背景大图
         Positioned.fill(
           child: IgnorePointer(
-            child: ListenableBuilder(
-              listenable: _scroll,
-              builder: (context, _) {
-                final offset = _scroll.hasClients ? _scroll.offset : 0.0;
-                return ColoredBox(color: VColors.background.withValues(alpha: (offset / 500).clamp(0.0, 1.0) * 0.5));
-              },
+            child: RepaintBoundary(
+              child: ListenableBuilder(
+                listenable: _scroll,
+                builder: (context, _) {
+                  final offset = _scroll.hasClients ? _scroll.offset : 0.0;
+                  return ColoredBox(color: VColors.background.withValues(alpha: (offset / 500).clamp(0.0, 1.0) * 0.5));
+                },
+              ),
             ),
           ),
         ),
@@ -88,7 +103,7 @@ class _DetailLayoutState extends State<DetailLayout> {
                       ],
                     ),
                   ),
-                  ...widget.below,
+                  if (_belowReady) ...widget.below,
                 ],
               ),
             ),

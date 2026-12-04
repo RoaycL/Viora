@@ -58,6 +58,8 @@ class _BackHandlerState extends State<BackHandler> {
   /// 只有所在路由在每一层 Navigator 中都位于顶部时才处理，
   /// 避免被详情页盖住的首页抢走返回键。
   static bool _isOnTop(BuildContext context) {
+    // 被隐藏的页面（常驻在后台的首页、被盖住的路由）动画是停的：不处理返回键
+    if (!TickerMode.getValuesNotifier(context).value.enabled) return false;
     BuildContext? ctx = context;
     while (ctx != null) {
       final route = ModalRoute.of(ctx);

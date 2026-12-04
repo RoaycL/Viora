@@ -150,6 +150,9 @@ class _SideNavRailState extends State<SideNavRail> {
                 width: width,
                 child: Glass(
                   radius: VRadius.panel,
+                  // 只有首页的导航栏背后是背景大图；其他页面背后是纯色，模糊看不出效果，
+                  // 页面滚动时却每帧都要重算这一整条。展开时会盖住内容，照常模糊
+                  blurEnabled: _expanded || widget.location == '/',
                   fill: _expanded ? const Color(0x2914161E) : VColors.glassFill,
                   padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 16),
                   child: Column(

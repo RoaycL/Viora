@@ -91,10 +91,12 @@ class LandscapeCard extends StatelessWidget {
                       Positioned(
                         left: 16,
                         top: 14,
+                        // 不做实时模糊：一行里每张卡片一块模糊，横向划动时每帧都要重算；
+                        // 角标很小、压在海报暗角上，深一点的半透明底看起来一样
                         child: Glass(
                           radius: VRadius.xs,
-                          blur: 12,
-                          fill: const Color(0x59000000),
+                          blur: 0,
+                          fill: const Color(0x73000000),
                           border: const Color(0x00000000),
                           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                           child: Row(
@@ -206,7 +208,9 @@ class PosterCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     // 无资源时压暗（用遮罩而不是透明度，避免背景图透过海报）；聚焦时恢复。
-    final dimmed = resources == 0 ? 0.55 : 1.0;
+    // 文字直接调颜色透明度，不包 Opacity：发现页一行几十张无资源卡片，每张都要单独开一层合成
+    final dim = resources == 0;
+    TextStyle dimmed(TextStyle s) => dim ? s.copyWith(color: s.color!.withValues(alpha: s.color!.a * 0.55)) : s;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -245,10 +249,9 @@ class PosterCard extends StatelessWidget {
                         ),
                       ),
                     IgnorePointer(
-                      child: AnimatedOpacity(
-                        opacity: focused || resources != 0 ? 0 : 0.5,
+                      child: AnimatedContainer(
                         duration: VMotion.duration(context, VMotion.focus),
-                        child: const ColoredBox(color: VColors.background),
+                        color: VColors.background.withValues(alpha: focused || resources != 0 ? 0 : 0.5),
                       ),
                     ),
                     if (resources != null) Positioned(left: 12, top: 12, child: _ResourceBadge(resources!)),
@@ -261,16 +264,16 @@ class PosterCard extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 12),
-        Opacity(
-          opacity: dimmed,
-          child: ExcludeSemantics(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title, style: _titleStyle, maxLines: 1, overflow: TextOverflow.ellipsis),
-                if (subtitle != null) ...[const SizedBox(height: 4), Text(subtitle!, style: _subStyle, maxLines: 1)],
+        ExcludeSemantics(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(title, style: dimmed(_titleStyle), maxLines: 1, overflow: TextOverflow.ellipsis),
+              if (subtitle != null) ...[
+                const SizedBox(height: 4),
+                Text(subtitle!, style: dimmed(_subStyle), maxLines: 1),
               ],
-            ),
+            ],
           ),
         ),
       ],
