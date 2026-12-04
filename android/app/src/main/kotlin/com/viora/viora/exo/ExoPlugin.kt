@@ -13,6 +13,9 @@ import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.Player
+import androidx.media3.common.text.Cue
+import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -43,6 +46,41 @@ class ExoPlugin(private val activity: Activity, engine: FlutterEngine) {
 
     /** 控制栏显示时字幕底边至少要在的高度（占画面高度的比例，0 = 不避让） */
     private val subtitleAvoid = mutableMapOf<Int, Float>()
+
+    /** 让位时盯着字幕内容：自带位置、显示在画面上方的字幕（ASS 特效、WebVTT 定位）不跟着上移 */
+    private val cueWatchers = mutableMapOf<Int, Player.Listener>()
+
+    /** 上次算过的「当前字幕都在底部」：变了才重新摆字幕视图 */
+    private val bottomCues = mutableMapOf<Int, Boolean>()
+
+    private fun isBottomCue(cue: Cue): Boolean = when {
+        cue.line == Cue.DIMEN_UNSET -> true
+        cue.lineType == Cue.LINE_TYPE_FRACTION -> cue.line >= 0.5f
+        // 行号：负数从底部数，正数从顶部数
+        else -> cue.line < 0
+    }
+
+    private fun allBottom(id: Int): Boolean =
+        players[id]?.player?.currentCues?.cues?.all(::isBottomCue) ?: true
+
+    private fun watchCues(id: Int) {
+        if (cueWatchers.containsKey(id)) return
+        val player = players[id]?.player ?: return
+        val listener = object : Player.Listener {
+            override fun onCues(cueGroup: CueGroup) {
+                val bottom = cueGroup.cues.all(::isBottomCue)
+                if (bottomCues[id] != bottom && (subtitleAvoid[id] ?: 0f) > 0f) applyAvoid(id, animate = false)
+            }
+        }
+        player.addListener(listener)
+        cueWatchers[id] = listener
+    }
+
+    private fun unwatchCues(id: Int) {
+        val listener = cueWatchers.remove(id) ?: return
+        players[id]?.player?.removeListener(listener)
+        bottomCues.remove(id)
+    }
 
     /** 调了描边粗细时叠在原字幕视图上的那个（见 [SubtitleOverlay]） */
     private val overlays = mutableMapOf<Int, SubtitleOverlay>()
@@ -85,7 +123,9 @@ class ExoPlugin(private val activity: Activity, engine: FlutterEngine) {
         val fraction = subtitleAvoid[id] ?: 0f
         view.post {
             var lift = 0f
-            if (fraction > 0f && view.height > 0 && subtitles.height > 0) {
+            val bottom = allBottom(id)
+            bottomCues[id] = bottom
+            if (fraction > 0f && bottom && view.height > 0 && subtitles.height > 0) {
                 val sub = IntArray(2)
                 val player = IntArray(2)
                 subtitles.getLocationInWindow(sub)
@@ -195,6 +235,7 @@ class ExoPlugin(private val activity: Activity, engine: FlutterEngine) {
                     "setSubtitleAvoid" -> {
                         if (id != null) {
                             subtitleAvoid[id] = (call.argument<Number>("fraction") ?: 0.0).toFloat()
+                            watchCues(id)
                             applyAvoid(id)
                         }
                         result.success(null)
@@ -204,6 +245,7 @@ class ExoPlugin(private val activity: Activity, engine: FlutterEngine) {
                         result.success(null)
                     }
                     "dispose" -> {
+                        if (id != null) unwatchCues(id)
                         p?.release()
                         players.remove(id)
                         resizeModes.remove(id)
