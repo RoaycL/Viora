@@ -185,6 +185,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
   bool get _skipVisible => _skipPrompt != null && (PlatformProfile.isTv || !_skipFaded || _osd);
   bool _info = false;
   Timer? _osdTimer;
+
+  /// 底部控制栏占画面多高（比例，控制层量出来的）；控制栏显示时字幕移到它上面
+  double _barHeight = 0;
+
+  /// 上次交给内核的字幕让位高度（换内核后要重新给）
+  double? _sentAvoid;
+  PlayerEngine? _avoidEngine;
   Timer? _progressTimer;
   bool _started = false;
   bool _stopped = false;
@@ -296,6 +303,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
   @override
   void initState() {
     super.initState();
+    MiniPlayerWindow.active.addListener(_syncSubtitleAvoid);
     // 应用直接退出（托盘退出、关窗口、更新重启）时页面不会销毁：先在这里上报停止
     ActivePlayback.register(this, () {
       _reportStopped();
@@ -1477,6 +1485,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
 
   @override
   void dispose() {
+    MiniPlayerWindow.active.removeListener(_syncSubtitleAvoid);
     DesktopTray.instance.hiddenToTray.removeListener(_onHiddenToTray);
     WidgetsBinding.instance.removeObserver(this);
     _countdownTimer?.cancel();
@@ -2912,6 +2921,23 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
 
   // ───────────────────────── 界面 ─────────────────────────
 
+  /// 控制栏显示时让字幕移到它上面，隐藏后回到原位（小窗、出错、调字幕位置时不让）
+  void _syncSubtitleAvoid() {
+    final engine = _engine;
+    if (!mounted || engine == null) return;
+    final show = _osd && _adjusting == null && _error == null && !MiniPlayerWindow.active.value;
+    final fraction = show ? _barHeight : 0.0;
+    if (identical(engine, _avoidEngine) && fraction == _sentAvoid) return;
+    _avoidEngine = engine;
+    _sentAvoid = fraction;
+    unawaited(engine.setSubtitleAvoid(fraction));
+  }
+
+  void _onBarHeight(double fraction) {
+    _barHeight = fraction;
+    _syncSubtitleAvoid();
+  }
+
   String get _title {
     final item = _item;
     if (item == null) return '';
@@ -2938,6 +2964,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
         if (mounted) windowImmersive.value = immersive;
       });
     }
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncSubtitleAvoid());
     // 面板在这里建好（页面状态变化时才重建），下面随进度每秒重建 4 次的控制层只是把同一个对象传下去：
     // 不然面板里几十张集卡片每秒跟着重建 4 次，电视上选集 / 选资源时卡得动不了
     final Widget? panelChild = switch (_panel) {
@@ -3126,6 +3153,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
                                           onVolume: (v) => _setVolume(v, muted: false),
                                           onMute: _toggleMute,
                                           trickplay: _trickplay,
+                                          onBottomBarHeight: _onBarHeight,
                                         ),
                                       ),
                                     ),

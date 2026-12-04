@@ -246,6 +246,10 @@ abstract class PlayerEngine {
   /// 这个内核能不能调字幕位置
   bool get supportsSubtitlePosition => false;
 
+  /// 控制栏显示时字幕给它让位：字幕底边至少离画面底部 [fraction]（占画面高度的比例；0 = 不让，回到原位）。
+  /// 字幕本来就在这个高度以上时不动；移动带平滑动画
+  Future<void> setSubtitleAvoid(double fraction) async {}
+
   /// 画面比例：适应 / 填满（裁切）/ 拉伸
   Future<void> setVideoFit(VideoFit fit) async {}
 

@@ -10,6 +10,7 @@ import android.view.Display
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
@@ -40,6 +41,9 @@ class ExoPlugin(private val activity: Activity, engine: FlutterEngine) {
     private val subtitleBrightness = mutableMapOf<Int, Float>()
     private val subtitleLooks = mutableMapOf<Int, SubtitleLook>()
 
+    /** 控制栏显示时字幕底边至少要在的高度（占画面高度的比例，0 = 不避让） */
+    private val subtitleAvoid = mutableMapOf<Int, Float>()
+
     /** 调了描边粗细时叠在原字幕视图上的那个（见 [SubtitleOverlay]） */
     private val overlays = mutableMapOf<Int, SubtitleOverlay>()
 
@@ -68,6 +72,37 @@ class ExoPlugin(private val activity: Activity, engine: FlutterEngine) {
         )
         look.applyTo(subtitles)
         subtitles.applyBrightness(subtitleBrightness[id] ?: 1f)
+        applyAvoid(id, animate = false)
+    }
+
+    /**
+     * 给控制栏让位：字幕视图整体上移到底边高于 [subtitleAvoid]，带平滑动画；本来就够高时不动。
+     * 字幕视图在画面框（按片源比例缩放、可能有黑边）里，所以按它在 PlayerView 里的实际位置算
+     */
+    private fun applyAvoid(id: Int, animate: Boolean = true) {
+        val view = views[id] ?: return
+        val subtitles = overlays[id]?.view ?: view.subtitleView ?: return
+        val fraction = subtitleAvoid[id] ?: 0f
+        view.post {
+            var lift = 0f
+            if (fraction > 0f && view.height > 0 && subtitles.height > 0) {
+                val sub = IntArray(2)
+                val player = IntArray(2)
+                subtitles.getLocationInWindow(sub)
+                view.getLocationInWindow(player)
+                // 位置里带着当前的上移量，先去掉；字幕默认在字幕视图底边往上 8% 处
+                val subBottom = sub[1] - subtitles.translationY + subtitles.height
+                val current = player[1] + view.height - subBottom +
+                    subtitles.height * androidx.media3.ui.SubtitleView.DEFAULT_BOTTOM_PADDING_FRACTION
+                lift = (fraction * view.height - current).coerceAtLeast(0f)
+            }
+            subtitles.animate().cancel()
+            if (animate) {
+                subtitles.animate().translationY(-lift).setDuration(240).setInterpolator(DecelerateInterpolator()).start()
+            } else {
+                subtitles.translationY = -lift
+            }
+        }
     }
     private var nextId = 1
     private var sink: EventChannel.EventSink? = null
@@ -157,6 +192,13 @@ class ExoPlugin(private val activity: Activity, engine: FlutterEngine) {
                         }
                         result.success(null)
                     }
+                    "setSubtitleAvoid" -> {
+                        if (id != null) {
+                            subtitleAvoid[id] = (call.argument<Number>("fraction") ?: 0.0).toFloat()
+                            applyAvoid(id)
+                        }
+                        result.success(null)
+                    }
                     "addSubtitle" -> {
                         p?.addSubtitle(call.argument<String>("url")!!, call.argument("title"), call.argument("language"))
                         result.success(null)
@@ -168,6 +210,7 @@ class ExoPlugin(private val activity: Activity, engine: FlutterEngine) {
                         subtitleScales.remove(id)
                         subtitleBrightness.remove(id)
                         subtitleLooks.remove(id)
+                        subtitleAvoid.remove(id)
                         if (id != null) removeOverlay(id)
                         updateKeepScreenOn()
                         if (players.isEmpty()) restoreDisplayMode()

@@ -173,6 +173,9 @@ class ExoEngine extends PlayerEngine {
   Future<void> setSubtitleLook(SubtitleLook look) => _call('setSubtitleLook', look.toJson());
 
   @override
+  Future<void> setSubtitleAvoid(double fraction) => _call('setSubtitleAvoid', {'fraction': fraction.clamp(0.0, 0.9)});
+
+  @override
   bool get supportsAudioDelay => true;
 
   @override

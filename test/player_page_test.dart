@@ -84,6 +84,11 @@ class FakeEngine extends PlayerEngine {
   Future<void> setVideoFit(VideoFit fit) async => this.fit = fit;
   @override
   Future<void> setVolume(double volume) async => this.volume = volume;
+
+  /// 每次交给内核的字幕让位高度（控制栏显示 / 隐藏）
+  final avoids = <double>[];
+  @override
+  Future<void> setSubtitleAvoid(double fraction) async => avoids.add(fraction);
   @override
   Future<void> selectAudio(EngineTrack track) async {}
   @override
@@ -810,6 +815,22 @@ void main() {
     await unmountPlayer(tester);
     await tester.pump();
     expect(windowImmersive.value, isFalse);
+  });
+
+  testWidgets('控制栏显示时字幕移到它上面，隐藏后回到原位，再出来又让开', (tester) async {
+    final h = await pumpPlayer(tester);
+    final engine = h.engines.last;
+    // 起播时控制层显示：让出的高度就是底部控制栏的高度（1080p 上大约 15%）
+    expect(engine.avoids, isNotEmpty);
+    final shown = engine.avoids.last;
+    expect(shown, inInclusiveRange(0.08, 0.3));
+    await tester.pump(const Duration(seconds: 6)); // 播放中 5 秒后控制层隐藏
+    await tester.pump();
+    expect(engine.avoids.last, 0);
+    await press(tester, LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    expect(engine.avoids.last, closeTo(shown, 0.01));
+    await unmountPlayer(tester);
   });
 
   testWidgets('Windows 沉浸：控制层隐藏时直接退出播放，标题栏的窗口按钮也恢复', (tester) async {
