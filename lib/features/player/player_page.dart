@@ -591,7 +591,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
       } else if (_started) {
         _report(event: s.playing ? 'Unpause' : 'Pause');
       }
-      _showOsd();
+      // 暂停 / 继续不唤出控制层（免得进度条挡住画面和字幕）；控制层本来就在时重新计时
+      if (_osd) _showOsd();
     }
   }
 
@@ -1568,7 +1569,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
       if (!mounted) return;
       // 打开面板、电视焦点在按钮上、鼠标停在控制栏上时不隐藏
       final busy = _panel != OsdPanel.none || (PlatformProfile.isTv && _onControls) || _hoverControls;
-      if (busy || !_state.playing) {
+      // 暂停时也照常隐藏（只在唤醒时显示）
+      if (busy) {
         _armOsdTimer();
         return;
       }
@@ -1605,7 +1607,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
     if (target < Duration.zero) target = Duration.zero;
     if (duration > Duration.zero && target > duration) target = duration - const Duration(seconds: 1);
     setState(() => _pendingSeek = target);
-    _showOsd();
+    // 快进快退只在画面中间显示目标时间（和缩略图），不唤出控制层；控制层本来就在时重新计时
+    if (_osd) _showOsd();
     _seekTimer?.cancel();
     _seekTimer = Timer(const Duration(milliseconds: 800), () {
       final t = _pendingSeek;
@@ -1993,7 +1996,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
     _lastPosition = to;
     setState(() => _pendingSeek = null);
     _engine?.seek(to);
-    _showOsd();
+    if (_osd) _showOsd();
     _report();
   }
 
@@ -2077,7 +2080,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
 
   void _togglePlay() {
     _engine?.playOrPause();
-    _showOsd();
+    if (_osd) _showOsd();
   }
 
   void _closePanel() {

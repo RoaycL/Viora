@@ -304,6 +304,16 @@ Future<void> press(WidgetTester tester, LogicalKeyboardKey key) async {
   await tester.pumpAndSettle();
 }
 
+/// 鼠标在画面上动一下（唤醒控制层）
+Future<void> hover(WidgetTester tester) async {
+  final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+  await mouse.addPointer(location: const Offset(900, 500));
+  await mouse.moveTo(const Offset(910, 505));
+  await tester.pump(const Duration(milliseconds: 50));
+  await mouse.removePointer();
+  await tester.pumpAndSettle();
+}
+
 Future<void> unmountPlayer(WidgetTester tester) async {
   await tester.pumpWidget(const SizedBox());
   await tester.pump(const Duration(seconds: 1));
@@ -809,7 +819,7 @@ void main() {
     await tester.pump(const Duration(seconds: 6)); // 播放中 5 秒后控制层隐藏
     await tester.pump();
     expect(windowImmersive.value, isTrue);
-    await press(tester, LogicalKeyboardKey.arrowRight); // 有操作：控制层出来
+    await hover(tester); // 鼠标一动：控制层出来
     await tester.pump();
     expect(windowImmersive.value, isFalse);
     await unmountPlayer(tester);
@@ -827,9 +837,29 @@ void main() {
     await tester.pump(const Duration(seconds: 6)); // 播放中 5 秒后控制层隐藏
     await tester.pump();
     expect(engine.avoids.last, 0);
-    await press(tester, LogicalKeyboardKey.arrowRight);
+    await hover(tester);
     await tester.pump();
     expect(engine.avoids.last, closeTo(shown, 0.01));
+    await unmountPlayer(tester);
+  });
+
+  testWidgets('快进快退、暂停不唤出控制层（只在画面中间显示目标时间）；唤醒后暂停也会自动隐藏', (tester) async {
+    final h = await pumpPlayer(tester);
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pump();
+    expect(h.engine.avoids.last, 0); // 控制层已隐藏
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(h.engine.avoids.last, 0);
+    await tester.pump(const Duration(seconds: 1));
+    await press(tester, LogicalKeyboardKey.space);
+    expect(h.engine.state.value.playing, isFalse);
+    expect(h.engine.avoids.last, 0);
+    await hover(tester);
+    expect(h.engine.avoids.last, greaterThan(0));
+    await tester.pump(const Duration(seconds: 6)); // 暂停中 5 秒后也隐藏
+    await tester.pump();
+    expect(h.engine.avoids.last, 0);
     await unmountPlayer(tester);
   });
 
