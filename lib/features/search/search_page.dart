@@ -5,6 +5,7 @@ import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../ui/widgets/backdrop.dart';
 import '../../ui/widgets/empty_hint.dart';
 import '../../ui/widgets/fill_grid.dart';
 
@@ -273,83 +274,86 @@ class _SearchPageState extends ConsumerState<SearchPage> {
       textInputAction: TextInputAction.search,
       onSubmitted: (_) => _search(),
     );
-    if (!PlatformProfile.isTv) return _desktop(context, typed, hasQuery);
-    return FocusAutoScroll(
-      child: Padding(
-        padding: EdgeInsets.fromLTRB(VSpace.contentLeft, VSpace.pageTop, 0, 0),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // 左：输入
-            SizedBox(
-              width: 560,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text('搜索', style: VText.h1),
-                  const SizedBox(height: 32),
-                  if (PlatformProfile.isTv) ...[
-                    // 电视：屏幕键盘最后一行有「搜索」键
-                    field,
-                    const SizedBox(height: 24),
-                    _Keyboard(
-                      onKey: _type,
-                      onBackspace: _backspace,
-                      onClear: () => _query.clear(),
-                      onSearch: _search,
-                      onVoice: _voice ? _voiceSearch : null,
+    // 背后垫一张首页同款的模糊背景，不再是纯黑
+    if (!PlatformProfile.isTv) return BlurredBackdrop(child: _desktop(context, typed, hasQuery));
+    return BlurredBackdrop(
+      child: FocusAutoScroll(
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(VSpace.contentLeft, VSpace.pageTop, 0, 0),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // 左：输入
+              SizedBox(
+                width: 560,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text('搜索', style: VText.h1),
+                    const SizedBox(height: 32),
+                    if (PlatformProfile.isTv) ...[
+                      // 电视：屏幕键盘最后一行有「搜索」键
+                      field,
+                      const SizedBox(height: 24),
+                      _Keyboard(
+                        onKey: _type,
+                        onBackspace: _backspace,
+                        onClear: () => _query.clear(),
+                        onSearch: _search,
+                        onVoice: _voice ? _voiceSearch : null,
+                      ),
+                    ] else
+                      // Windows：输入框右边一个「搜索」按钮，也可以直接按回车
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Expanded(child: field),
+                          const SizedBox(width: 16),
+                          PillButton(label: '搜索', icon: Icons.search_rounded, onPressed: _search),
+                        ],
+                      ),
+                    const SizedBox(height: 20),
+                    Text(
+                      _searchingRemote && _pendingServers > 0
+                          ? '本地索引已返回，正在查询 $_pendingServers 台服务器…'
+                          : typed.isNotEmpty && typed != _searched
+                          ? (PlatformProfile.isTv ? '输入完成后按「搜索」' : '输入完成后按回车或点「搜索」')
+                          : hasQuery
+                          ? '共 ${_results.length} 部作品'
+                          : '同时搜索所有服务器，同一部作品会合并显示',
+                      style: VText.small.copyWith(color: VColors.textTertiary),
                     ),
-                  ] else
-                    // Windows：输入框右边一个「搜索」按钮，也可以直接按回车
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        Expanded(child: field),
-                        const SizedBox(width: 16),
-                        PillButton(label: '搜索', icon: Icons.search_rounded, onPressed: _search),
-                      ],
+                  ],
+                ),
+              ),
+              const SizedBox(width: 56),
+              // 右：结果
+              // 懒加载：只建屏幕附近的几行。结果最多上百部，一次全建的话每张卡片都同时去下载海报、
+              // 向 TMDB 补中文标题，电视上内存和 CPU 一下子顶满（搜索后闪退）
+              Expanded(
+                child: CustomScrollView(
+                  scrollCacheExtent: ScrollCacheExtent.pixels(PlatformProfile.isTv ? 800 : 400),
+                  slivers: [
+                    SliverPadding(
+                      padding: EdgeInsets.only(right: VSpace.safeH, top: 110, bottom: 200),
+                      sliver: hasQuery && _results.isEmpty && !_searchingRemote
+                          ? SliverToBoxAdapter(
+                              child: Text('没有找到相关内容', style: VText.label.copyWith(color: VColors.textTertiary)),
+                            )
+                          : SliverFillGrid(
+                              itemWidth: PosterCard.width,
+                              itemCount: _results.length,
+                              itemBuilder: (context, i) {
+                                final g = _results[i];
+                                return _ResultCard(key: ValueKey('${g.primary.serverId}/${g.primary.id}'), title: g);
+                              },
+                            ),
                     ),
-                  const SizedBox(height: 20),
-                  Text(
-                    _searchingRemote && _pendingServers > 0
-                        ? '本地索引已返回，正在查询 $_pendingServers 台服务器…'
-                        : typed.isNotEmpty && typed != _searched
-                        ? (PlatformProfile.isTv ? '输入完成后按「搜索」' : '输入完成后按回车或点「搜索」')
-                        : hasQuery
-                        ? '共 ${_results.length} 部作品'
-                        : '同时搜索所有服务器，同一部作品会合并显示',
-                    style: VText.small.copyWith(color: VColors.textTertiary),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
-            const SizedBox(width: 56),
-            // 右：结果
-            // 懒加载：只建屏幕附近的几行。结果最多上百部，一次全建的话每张卡片都同时去下载海报、
-            // 向 TMDB 补中文标题，电视上内存和 CPU 一下子顶满（搜索后闪退）
-            Expanded(
-              child: CustomScrollView(
-                scrollCacheExtent: ScrollCacheExtent.pixels(PlatformProfile.isTv ? 800 : 400),
-                slivers: [
-                  SliverPadding(
-                    padding: EdgeInsets.only(right: VSpace.safeH, top: 110, bottom: 200),
-                    sliver: hasQuery && _results.isEmpty && !_searchingRemote
-                        ? SliverToBoxAdapter(
-                            child: Text('没有找到相关内容', style: VText.label.copyWith(color: VColors.textTertiary)),
-                          )
-                        : SliverFillGrid(
-                            itemWidth: PosterCard.width,
-                            itemCount: _results.length,
-                            itemBuilder: (context, i) {
-                              final g = _results[i];
-                              return _ResultCard(key: ValueKey('${g.primary.serverId}/${g.primary.id}'), title: g);
-                            },
-                          ),
-                  ),
-                ],
-              ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

@@ -185,13 +185,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
   bool get _skipVisible => _skipPrompt != null && (PlatformProfile.isTv || !_skipFaded || _osd);
   bool _info = false;
   Timer? _osdTimer;
-
-  /// 底部控制栏占画面多高（比例，控制层量出来的）；控制栏显示时字幕移到它上面
-  double _barHeight = 0;
-
-  /// 上次交给内核的字幕让位高度（换内核后要重新给）
-  double? _sentAvoid;
-  PlayerEngine? _avoidEngine;
   Timer? _progressTimer;
   bool _started = false;
   bool _stopped = false;
@@ -303,7 +296,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
   @override
   void initState() {
     super.initState();
-    MiniPlayerWindow.active.addListener(_syncSubtitleAvoid);
     // 应用直接退出（托盘退出、关窗口、更新重启）时页面不会销毁：先在这里上报停止
     ActivePlayback.register(this, () {
       _reportStopped();
@@ -591,7 +583,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
       } else if (_started) {
         _report(event: s.playing ? 'Unpause' : 'Pause');
       }
-      _showOsd();
+      // 暂停 / 继续不唤出控制层（免得进度条挡住画面和字幕）；控制层本来就在时重新计时
+      if (_osd) _showOsd();
     }
   }
 
@@ -1485,7 +1478,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
 
   @override
   void dispose() {
-    MiniPlayerWindow.active.removeListener(_syncSubtitleAvoid);
     DesktopTray.instance.hiddenToTray.removeListener(_onHiddenToTray);
     WidgetsBinding.instance.removeObserver(this);
     _countdownTimer?.cancel();
@@ -1568,7 +1560,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
       if (!mounted) return;
       // 打开面板、电视焦点在按钮上、鼠标停在控制栏上时不隐藏
       final busy = _panel != OsdPanel.none || (PlatformProfile.isTv && _onControls) || _hoverControls;
-      if (busy || !_state.playing) {
+      // 暂停时也照常隐藏（只在唤醒时显示）
+      if (busy) {
         _armOsdTimer();
         return;
       }
@@ -1605,7 +1598,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
     if (target < Duration.zero) target = Duration.zero;
     if (duration > Duration.zero && target > duration) target = duration - const Duration(seconds: 1);
     setState(() => _pendingSeek = target);
-    _showOsd();
+    // 快进快退只在画面中间显示目标时间（和缩略图），不唤出控制层；控制层本来就在时重新计时
+    if (_osd) _showOsd();
     _seekTimer?.cancel();
     _seekTimer = Timer(const Duration(milliseconds: 800), () {
       final t = _pendingSeek;
@@ -1993,7 +1987,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
     _lastPosition = to;
     setState(() => _pendingSeek = null);
     _engine?.seek(to);
-    _showOsd();
+    if (_osd) _showOsd();
     _report();
   }
 
@@ -2077,7 +2071,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
 
   void _togglePlay() {
     _engine?.playOrPause();
-    _showOsd();
+    if (_osd) _showOsd();
   }
 
   void _closePanel() {
@@ -2921,23 +2915,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
 
   // ───────────────────────── 界面 ─────────────────────────
 
-  /// 控制栏显示时让字幕移到它上面，隐藏后回到原位（小窗、出错、调字幕位置时不让）
-  void _syncSubtitleAvoid() {
-    final engine = _engine;
-    if (!mounted || engine == null) return;
-    final show = _osd && _adjusting == null && _error == null && !MiniPlayerWindow.active.value;
-    final fraction = show ? _barHeight : 0.0;
-    if (identical(engine, _avoidEngine) && fraction == _sentAvoid) return;
-    _avoidEngine = engine;
-    _sentAvoid = fraction;
-    unawaited(engine.setSubtitleAvoid(fraction));
-  }
-
-  void _onBarHeight(double fraction) {
-    _barHeight = fraction;
-    _syncSubtitleAvoid();
-  }
-
   String get _title {
     final item = _item;
     if (item == null) return '';
@@ -2964,7 +2941,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
         if (mounted) windowImmersive.value = immersive;
       });
     }
-    WidgetsBinding.instance.addPostFrameCallback((_) => _syncSubtitleAvoid());
     // 面板在这里建好（页面状态变化时才重建），下面随进度每秒重建 4 次的控制层只是把同一个对象传下去：
     // 不然面板里几十张集卡片每秒跟着重建 4 次，电视上选集 / 选资源时卡得动不了
     final Widget? panelChild = switch (_panel) {
@@ -3153,7 +3129,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with WidgetsBindingObse
                                           onVolume: (v) => _setVolume(v, muted: false),
                                           onMute: _toggleMute,
                                           trickplay: _trickplay,
-                                          onBottomBarHeight: _onBarHeight,
                                         ),
                                       ),
                                     ),

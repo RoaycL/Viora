@@ -306,10 +306,6 @@ class MpvEngine extends PlayerEngine {
   final _subPos = ValueNotifier(100);
   final _subBrightness = ValueNotifier(1.0);
   final _subLook = ValueNotifier(const SubtitleLook());
-  final _subAvoid = ValueNotifier(0.0);
-
-  @override
-  Future<void> setSubtitleAvoid(double fraction) async => _subAvoid.value = fraction.clamp(0.0, 0.9);
 
   @override
   Future<void> setSubtitleLook(SubtitleLook look) async => _subLook.value = look;
@@ -387,14 +383,7 @@ class MpvEngine extends PlayerEngine {
           },
         ),
       ),
-      MpvSubtitleView(
-        player: _player,
-        scale: _subScale,
-        position: _subPos,
-        brightness: _subBrightness,
-        look: _subLook,
-        avoid: _subAvoid,
-      ),
+      MpvSubtitleView(player: _player, scale: _subScale, position: _subPos, brightness: _subBrightness, look: _subLook),
     ],
   );
 
@@ -413,7 +402,6 @@ class MpvEngine extends PlayerEngine {
     _subScale.dispose();
     _subPos.dispose();
     _subBrightness.dispose();
-    _subAvoid.dispose();
   }
 }
 
@@ -426,14 +414,7 @@ class MpvSubtitleView extends StatefulWidget {
     required this.position,
     this.brightness,
     this.look,
-    this.avoid,
   });
-
-  /// 控制栏显示时字幕底边至少要在的高度（占画面高度的比例，0 = 不避让），见 [PlayerEngine.setSubtitleAvoid]
-  final ValueListenable<double>? avoid;
-
-  /// 给控制栏让位 / 回到原位的动画
-  static const avoidDuration = Duration(milliseconds: 240);
 
   final Player player;
 
@@ -496,51 +477,38 @@ class _MpvSubtitleViewState extends State<MpvSubtitleView> {
     return IgnorePointer(
       child: LayoutBuilder(
         builder: (context, c) => ListenableBuilder(
-          listenable: Listenable.merge([
-            widget.scale,
-            widget.position,
-            ?widget.brightness,
-            ?widget.look,
-            ?widget.avoid,
-          ]),
-          builder: (context, _) => TweenAnimationBuilder<double>(
-            // 只有「让位高度」带动画：调字幕位置时预览要跟手，不能有延迟
-            tween: Tween<double>(end: widget.avoid?.value ?? 0),
-            duration: MpvSubtitleView.avoidDuration,
-            curve: Curves.easeOutCubic,
-            builder: (context, avoid, _) {
-              // 跟 media_kit 原来的字幕一样按画面面积缩放（以 1080p 为准），再乘上字幕大小设置
-              final size = c.biggest;
-              // 控制栏显示时字幕移到它上面；用户设的位置本来就更高时不动
-              final bottom = math.max(MpvSubtitleView.bottomOffset(size, widget.position.value), avoid * size.height);
-              return Padding(
-                padding: EdgeInsets.fromLTRB(16, 0, 16, bottom),
-                child: Align(
-                  alignment: Alignment.bottomCenter,
-                  // 不要黑底色块：白字 + 细黑描边 + 柔和阴影，直接叠在画面上（和主流播放器一样）
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (text.isNotEmpty)
-                        _OutlinedSubtitle(
-                          text: text,
-                          fontSize: MpvSubtitleView.fontSize(size, widget.scale.value),
-                          brightness: widget.brightness?.value ?? 1,
-                          look: widget.look?.value ?? const SubtitleLook(),
-                        ),
-                      if (secondary.isNotEmpty)
-                        _OutlinedSubtitle(
-                          text: secondary,
-                          fontSize: MpvSubtitleView.fontSize(size, widget.scale.value) * 0.8,
-                          brightness: widget.brightness?.value ?? 1,
-                          look: widget.look?.value ?? const SubtitleLook(),
-                        ),
-                    ],
-                  ),
+          listenable: Listenable.merge([widget.scale, widget.position, ?widget.brightness, ?widget.look]),
+          builder: (context, _) {
+            // 跟 media_kit 原来的字幕一样按画面面积缩放（以 1080p 为准），再乘上字幕大小设置
+            final size = c.biggest;
+            final bottom = MpvSubtitleView.bottomOffset(size, widget.position.value);
+            return Padding(
+              padding: EdgeInsets.fromLTRB(16, 0, 16, bottom),
+              child: Align(
+                alignment: Alignment.bottomCenter,
+                // 不要黑底色块：白字 + 细黑描边 + 柔和阴影，直接叠在画面上（和主流播放器一样）
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (text.isNotEmpty)
+                      _OutlinedSubtitle(
+                        text: text,
+                        fontSize: MpvSubtitleView.fontSize(size, widget.scale.value),
+                        brightness: widget.brightness?.value ?? 1,
+                        look: widget.look?.value ?? const SubtitleLook(),
+                      ),
+                    if (secondary.isNotEmpty)
+                      _OutlinedSubtitle(
+                        text: secondary,
+                        fontSize: MpvSubtitleView.fontSize(size, widget.scale.value) * 0.8,
+                        brightness: widget.brightness?.value ?? 1,
+                        look: widget.look?.value ?? const SubtitleLook(),
+                      ),
+                  ],
                 ),
-              );
-            },
-          ),
+              ),
+            );
+          },
         ),
       ),
     );
