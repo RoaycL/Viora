@@ -590,6 +590,11 @@ class _HomeBodyState extends ConsumerState<_HomeBody> {
     _baseBackdrop = heroes.isEmpty ? null : heroes[heroIndex].$2;
     final preview = _preview;
     final backdrop = _backdrop ?? (heroes.isEmpty ? null : heroes[heroIndex].$2);
+    if (backdrop != null &&
+        (lastHomeBackdrop.value?.$1 != backdrop.provider || lastHomeBackdrop.value?.$2 != backdrop.art)) {
+      final next = (backdrop.provider, backdrop.art);
+      WidgetsBinding.instance.addPostFrameCallback((_) => lastHomeBackdrop.value = next);
+    }
     final textScale = MediaQuery.textScalerOf(context);
     final posterHeight = math.max(
       PosterCard.height,

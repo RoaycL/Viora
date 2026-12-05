@@ -3,7 +3,7 @@ import 'dart:math' show max;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart' show RenderStack, ScrollCacheExtent;
+import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/platform_profile.dart';
@@ -19,7 +19,6 @@ import '../../player/trickplay.dart';
 import '../../ui/widgets/brand_badges.dart';
 import '../../ui/focus/focus_auto_scroll.dart';
 import '../../ui/focus/focusable.dart';
-import '../../ui/glass/glass.dart';
 import '../../ui/rows/cards.dart';
 import '../../ui/widgets/server_image.dart';
 import '../../ui/widgets/skeleton.dart';
@@ -65,11 +64,7 @@ class PlayerOsd extends ConsumerWidget {
     this.onVolume,
     this.onMute,
     this.trickplay,
-    this.onBottomBarHeight,
   });
-
-  /// 底部控制栏（连同进度条上方一点空隙）从画面底部算起占多高（画面高度的比例）；字幕据此给它让位
-  final ValueChanged<double>? onBottomBarHeight;
 
   /// 进度条缩略图（服务器生成了才有）：Windows 鼠标悬停 / 拖动进度条时显示
   final Trickplay? trickplay;
@@ -116,8 +111,6 @@ class PlayerOsd extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final desktop = PlatformProfile.isDesktop;
-    // Windows 上底部控制栏垫一块磨砂玻璃（mpv 是纹理，能模糊到画面）；电视低配和安卓保持渐变
-    final frosted = desktop && ref.watch(glassQualityProvider) != GlassQuality.low;
     final pos = pendingSeek ?? state.position;
     final dur = state.duration;
     return Stack(
@@ -129,13 +122,14 @@ class PlayerOsd extends ConsumerWidget {
               gradient: LinearGradient(
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
-                stops: [0, 0.2, panel == OsdPanel.none ? 0.62 : 0.4, 1],
+                // 底部控制栏是轻量的（没有底板）：只在最下面压一层淡淡的渐变，字幕叠在进度条上也看得清；
+                // 打开选集 / 资源面板时内容多，才压深一些
+                stops: [0, 0.2, panel == OsdPanel.none ? 0.7 : 0.4, 1],
                 colors: [
                   const Color(0xB3000000),
                   const Color(0x00000000),
                   const Color(0x00000000),
-                  // 有磨砂玻璃托着时底部不用压那么黑，玻璃才透得出画面的颜色
-                  frosted ? const Color(0x80000000) : const Color(0xE6000000),
+                  panel == OsdPanel.none ? const Color(0x99000000) : const Color(0xE6000000),
                 ],
               ),
             ),
@@ -235,85 +229,75 @@ class PlayerOsd extends ConsumerWidget {
           ),
         ),
         // ───── 底部 ─────
+        // 轻量控制栏：细进度条铺满整行，时间在进度条下方两端，下面一行按钮；没有底板
         Positioned(
-          // 玻璃往外扩出内边距，里面的进度条和按钮位置不变
-          left: VSpace.safeH - (frosted ? _barPad.left : 0),
-          right: VSpace.safeH - (frosted ? _barPad.right : 0),
-          bottom: VSpace.safeV - 12 - (frosted ? _barPad.bottom : 0),
-          child: _ReportBarHeight(
-            onChanged: onBottomBarHeight,
-            child: MouseRegion(
-              onEnter: (_) => onHoverControls(true),
-              onExit: (_) => onHoverControls(false),
-              child: _BottomBar(
-                frosted: frosted,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
+          left: VSpace.safeH,
+          right: VSpace.safeH,
+          bottom: VSpace.safeV - 12,
+          child: MouseRegion(
+            onEnter: (_) => onHoverControls(true),
+            onExit: (_) => onHoverControls(false),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SeekBar(
+                  position: pos,
+                  duration: dur,
+                  buffered: state.buffered,
+                  segments: segments,
+                  trickplay: trickplay,
+                  onSeek: desktop ? onSeek : null,
+                ),
+                Row(
                   children: [
-                    Row(
-                      children: [
-                        SizedBox(width: 120, child: Text(formatClock(pos), style: _timeStyle)),
-                        Expanded(
-                          child: SeekBar(
-                            position: pos,
-                            duration: dur,
-                            buffered: state.buffered,
-                            segments: segments,
-                            trickplay: trickplay,
-                            onSeek: desktop ? onSeek : null,
-                          ),
-                        ),
-                        SizedBox(
-                          width: 120,
-                          child: Text(formatClock(dur), textAlign: TextAlign.right, style: _timeStyle),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 14),
-                    if (panel != OsdPanel.none && panelChild != null)
-                      frosted ? _InsideGlass(child: panelChild!) : panelChild!
-                    else
-                      // ←→ 严格按顺序在按钮间移动：「下一集」和右边「分辨率」之间隔着大段空白，
-                      // 按几何位置猜下一个按钮时电视上会过不去
-                      OrderedButtonRow(
-                        children: [
-                          OsdIconButton(
-                            focusNode: playNode,
-                            icon: state.playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                            label: state.playing ? '暂停' : '播放',
-                            size: 76,
-                            iconSize: 50,
-                            onPressed: onPlayPause,
-                          ),
-                          if (isEpisode)
-                            OsdIconButton(
-                              icon: Icons.skip_next_rounded,
-                              label: '下一集',
-                              iconSize: 40,
-                              onPressed: hasNext ? onNext : null,
-                            ),
-                          if (desktop && onMute != null) ...[
-                            OsdIconButton(
-                              icon: muted || volume == 0
-                                  ? Icons.volume_off_rounded
-                                  : volume < 0.5
-                                  ? Icons.volume_down_rounded
-                                  : Icons.volume_up_rounded,
-                              label: muted ? '取消静音' : '静音',
-                              iconSize: 34,
-                              onPressed: onMute,
-                            ),
-                            VolumeSlider(value: muted ? 0 : volume, onChanged: onVolume),
-                          ],
-                          const Spacer(),
-                          if (source != null) OsdTextButton(label: _qualityLabel(source!), onPressed: onSources),
-                          if (isEpisode) OsdTextButton(label: '选集', onPressed: onEpisodes),
-                          OsdTextButton(label: state.rate == 1 ? '倍速' : '${_rate(state.rate)}x', onPressed: onRate),
-                        ],
-                      ),
+                    Text(formatClock(pos), style: _timeStyle),
+                    const Spacer(),
+                    Text(formatClock(dur), style: _timeStyle),
                   ],
                 ),
-              ),
+                const SizedBox(height: 10),
+                if (panel != OsdPanel.none && panelChild != null)
+                  panelChild!
+                else
+                  // ←→ 严格按顺序在按钮间移动：「下一集」和右边「分辨率」之间隔着大段空白，
+                  // 按几何位置猜下一个按钮时电视上会过不去
+                  OrderedButtonRow(
+                    children: [
+                      OsdIconButton(
+                        focusNode: playNode,
+                        icon: state.playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                        label: state.playing ? '暂停' : '播放',
+                        size: 76,
+                        iconSize: 50,
+                        onPressed: onPlayPause,
+                      ),
+                      if (isEpisode)
+                        OsdIconButton(
+                          icon: Icons.skip_next_rounded,
+                          label: '下一集',
+                          iconSize: 40,
+                          onPressed: hasNext ? onNext : null,
+                        ),
+                      if (desktop && onMute != null) ...[
+                        OsdIconButton(
+                          icon: muted || volume == 0
+                              ? Icons.volume_off_rounded
+                              : volume < 0.5
+                              ? Icons.volume_down_rounded
+                              : Icons.volume_up_rounded,
+                          label: muted ? '取消静音' : '静音',
+                          iconSize: 34,
+                          onPressed: onMute,
+                        ),
+                        VolumeSlider(value: muted ? 0 : volume, onChanged: onVolume),
+                      ],
+                      const Spacer(),
+                      if (source != null) OsdTextButton(label: _qualityLabel(source!), onPressed: onSources),
+                      if (isEpisode) OsdTextButton(label: '选集', onPressed: onEpisodes),
+                      OsdTextButton(label: state.rate == 1 ? '倍速' : '${_rate(state.rate)}x', onPressed: onRate),
+                    ],
+                  ),
+              ],
             ),
           ),
         ),
@@ -321,10 +305,8 @@ class PlayerOsd extends ConsumerWidget {
     );
   }
 
-  static const _barPad = EdgeInsets.fromLTRB(28, 18, 28, 12);
-
   static final _timeStyle = numericStyle(
-    const TextStyle(fontSize: 24, fontWeight: FontWeight.w600, fontFeatures: [FontFeature.tabularFigures()]),
+    const TextStyle(fontSize: 18, fontWeight: FontWeight.w600, fontFeatures: [FontFeature.tabularFigures()]),
   );
 
   static String _qualityLabel(MediaSourceInfo s) {
@@ -333,94 +315,6 @@ class PlayerOsd extends ConsumerWidget {
   }
 
   static String _rate(double r) => r == r.roundToDouble() ? r.toStringAsFixed(0) : '$r';
-}
-
-/// 每次布局后量一下底部控制栏的顶边离控制层底部多高（占控制层高度的比例），有变化就告诉播放页
-class _ReportBarHeight extends StatefulWidget {
-  const _ReportBarHeight({required this.onChanged, required this.child});
-
-  final ValueChanged<double>? onChanged;
-  final Widget child;
-
-  @override
-  State<_ReportBarHeight> createState() => _ReportBarHeightState();
-}
-
-class _ReportBarHeightState extends State<_ReportBarHeight> {
-  double? _last;
-
-  void _measure(Duration _) {
-    if (!mounted || widget.onChanged == null) return;
-    final bar = context.findRenderObject();
-    // 控制层的根是铺满画面的 Stack：底部控制栏直接放在它里面
-    final osd = context.findAncestorRenderObjectOfType<RenderStack>();
-    if (bar is! RenderBox || osd == null || !bar.hasSize || !osd.hasSize || osd.size.height <= 0) return;
-    final top = bar.localToGlobal(Offset.zero, ancestor: osd).dy;
-    // 进度条上方的时间点 / 缩略图画在控制栏外面，字幕再多让出一点空隙
-    final fraction = ((osd.size.height - top) / osd.size.height + 0.015).clamp(0.0, 0.9);
-    if (_last != null && (fraction - _last!).abs() < 0.002) return;
-    _last = fraction;
-    widget.onChanged!(fraction);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    if (widget.onChanged != null) WidgetsBinding.instance.addPostFrameCallback(_measure);
-    return widget.child;
-  }
-}
-
-class _BottomBar extends StatelessWidget {
-  const _BottomBar({required this.frosted, required this.child});
-
-  final bool frosted;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    if (!frosted) return child;
-    // 玻璃只当背景画在后面，不包住控件：Glass 会裁掉子组件，进度条上方的时间和预览缩略图是画在进度条外面的
-    return Stack(
-      clipBehavior: Clip.none,
-      children: [
-        const Positioned.fill(child: Glass(radius: 28, frost: true, child: SizedBox.expand())),
-        Padding(padding: PlayerOsd._barPad, child: child),
-      ],
-    );
-  }
-}
-
-/// 玻璃里的选集 / 片源列表：卡片原本一直排到屏幕边，现在在内容的左右边缘处截齐（不在玻璃圆角处被硬切），
-/// 右边淡出提示还能往后滚。上下和左边留出余量，焦点放大的卡片不被切边
-class _InsideGlass extends StatelessWidget {
-  const _InsideGlass({required this.child});
-
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    return ClipRect(
-      clipper: const _HorizontalClip(),
-      child: ShaderMask(
-        blendMode: BlendMode.dstIn,
-        shaderCallback: (rect) => LinearGradient(
-          stops: [0, 1 - 48 / rect.width, 1],
-          colors: const [Colors.white, Colors.white, Colors.transparent],
-        ).createShader(rect),
-        child: child,
-      ),
-    );
-  }
-}
-
-class _HorizontalClip extends CustomClipper<Rect> {
-  const _HorizontalClip();
-
-  @override
-  Rect getClip(Size size) => Rect.fromLTRB(-20, -40, size.width, size.height + 40);
-
-  @override
-  bool shouldReclip(_HorizontalClip oldClipper) => false;
 }
 
 /// 下载速度，如 6.1 MB/s / 850 KB/s

@@ -20,6 +20,7 @@ import 'package:viora/data/emby/emby_client.dart';
 import 'package:viora/data/history/pending_reports.dart';
 import 'package:viora/data/media/media_models.dart';
 import 'package:viora/data/media/server_registry.dart';
+import 'package:viora/features/player/player_osd.dart';
 import 'package:viora/features/player/player_page.dart';
 import 'package:viora/player/engine.dart';
 import 'package:viora/ui/widgets/server_image.dart';
@@ -84,11 +85,6 @@ class FakeEngine extends PlayerEngine {
   Future<void> setVideoFit(VideoFit fit) async => this.fit = fit;
   @override
   Future<void> setVolume(double volume) async => this.volume = volume;
-
-  /// 每次交给内核的字幕让位高度（控制栏显示 / 隐藏）
-  final avoids = <double>[];
-  @override
-  Future<void> setSubtitleAvoid(double fraction) async => avoids.add(fraction);
   @override
   Future<void> selectAudio(EngineTrack track) async {}
   @override
@@ -303,6 +299,15 @@ Future<void> press(WidgetTester tester, LogicalKeyboardKey key) async {
   await tester.pump(const Duration(milliseconds: 50));
   await tester.pumpAndSettle();
 }
+
+/// 控制层是不是显示着
+bool osdShown(WidgetTester tester) =>
+    tester
+        .widget<AnimatedOpacity>(
+          find.ancestor(of: find.byType(PlayerOsd), matching: find.byType(AnimatedOpacity)).first,
+        )
+        .opacity ==
+    1;
 
 /// 鼠标在画面上动一下（唤醒控制层）
 Future<void> hover(WidgetTester tester) async {
@@ -827,39 +832,23 @@ void main() {
     expect(windowImmersive.value, isFalse);
   });
 
-  testWidgets('控制栏显示时字幕移到它上面，隐藏后回到原位，再出来又让开', (tester) async {
-    final h = await pumpPlayer(tester);
-    final engine = h.engines.last;
-    // 起播时控制层显示：让出的高度就是底部控制栏的高度（1080p 上大约 15%）
-    expect(engine.avoids, isNotEmpty);
-    final shown = engine.avoids.last;
-    expect(shown, inInclusiveRange(0.08, 0.3));
-    await tester.pump(const Duration(seconds: 6)); // 播放中 5 秒后控制层隐藏
-    await tester.pump();
-    expect(engine.avoids.last, 0);
-    await hover(tester);
-    await tester.pump();
-    expect(engine.avoids.last, closeTo(shown, 0.01));
-    await unmountPlayer(tester);
-  });
-
   testWidgets('快进快退、暂停不唤出控制层（只在画面中间显示目标时间）；唤醒后暂停也会自动隐藏', (tester) async {
     final h = await pumpPlayer(tester);
     await tester.pump(const Duration(seconds: 6));
     await tester.pump();
-    expect(h.engine.avoids.last, 0); // 控制层已隐藏
+    expect(osdShown(tester), isFalse); // 控制层已隐藏
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     await tester.pump(const Duration(milliseconds: 50));
-    expect(h.engine.avoids.last, 0);
+    expect(osdShown(tester), isFalse);
     await tester.pump(const Duration(seconds: 1));
     await press(tester, LogicalKeyboardKey.space);
     expect(h.engine.state.value.playing, isFalse);
-    expect(h.engine.avoids.last, 0);
+    expect(osdShown(tester), isFalse);
     await hover(tester);
-    expect(h.engine.avoids.last, greaterThan(0));
+    expect(osdShown(tester), isTrue);
     await tester.pump(const Duration(seconds: 6)); // 暂停中 5 秒后也隐藏
     await tester.pump();
-    expect(h.engine.avoids.last, 0);
+    expect(osdShown(tester), isFalse);
     await unmountPlayer(tester);
   });
 

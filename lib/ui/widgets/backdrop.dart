@@ -79,3 +79,55 @@ class PageBackdrop extends StatelessWidget {
     );
   }
 }
+
+/// 首页最近显示的背景（图片 + 占位渐变）：搜索页垫一张模糊的同款背景，不再是纯黑
+final lastHomeBackdrop = ValueNotifier<(ImageProvider?, ArtSpec)?>(null);
+
+/// 模糊背景：取 [lastHomeBackdrop] 缩到很小再放大铺满（等于重度模糊，比实时模糊滤镜省得多，电视也不卡），
+/// 再压一层深色保证文字可读。首页还没出过背景时只用占位渐变
+class BlurredBackdrop extends StatelessWidget {
+  const BlurredBackdrop({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        RepaintBoundary(
+          child: ValueListenableBuilder<(ImageProvider?, ArtSpec)?>(
+            valueListenable: lastHomeBackdrop,
+            builder: (context, b, _) => Stack(
+              fit: StackFit.expand,
+              children: [
+                ArtView(
+                  b?.$2 ?? const ArtSpec(Color(0xFF1A2233), Color(0xFF07080B), Color(0xFF3A4766)),
+                  lightCenter: const Alignment(0.5, -0.4),
+                ),
+                if (b?.$1 case final image?)
+                  Image(
+                    image: ResizeImage(image, width: 48, policy: ResizeImagePolicy.fit),
+                    fit: BoxFit.cover,
+                    filterQuality: FilterQuality.medium,
+                    gaplessPlayback: true,
+                    errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                  ),
+                const DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [Color(0x9907080B), Color(0xD907080B)],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        child,
+      ],
+    );
+  }
+}
