@@ -107,7 +107,12 @@ class BlurredBackdrop extends StatelessWidget {
                 ),
                 if (b?.$1 case final image?)
                   Image(
-                    image: ResizeImage(image, width: 48, policy: ResizeImagePolicy.fit),
+                    // 首页的图片已经按屏幕宽度缩放过（ResizeImage）：取里面的原图再缩，两层 ResizeImage 套在一起会解码失败
+                    image: ResizeImage(
+                      image is ResizeImage ? image.imageProvider : image,
+                      width: 48,
+                      policy: ResizeImagePolicy.fit,
+                    ),
                     fit: BoxFit.cover,
                     filterQuality: FilterQuality.medium,
                     gaplessPlayback: true,
