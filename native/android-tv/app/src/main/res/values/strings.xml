@@ -1,0 +1,23 @@
+<resources>
+    <string name="app_name">Viora TV · Native</string>
+    <string name="title">本地播放</string>
+    <string name="brand">VIORA    /    ANDROID TV</string>
+    <string name="open_video">选择本地视频</string>
+    <string name="play_sample">播放测试片</string>
+    <string name="instructions">按确定键暂停或继续，左右键跳转 10 秒，上下键显示控制栏。</string>
+    <string name="no_picker">系统没有可用的文件选择器。请用下方的「播放测试片」。</string>
+    <string name="invalid_file">无法读取所选视频。请选择本机或 U 盘里的视频文件。</string>
+    <string name="no_sample">请先将视频复制到应用专用目录：\n%1$s</string>
+    <string name="no_storage">存储设备不可用，请连接存储设备后重试。</string>
+    <string name="initialization_error">播放器启动失败。请按返回键重选文件或重启应用。</string>
+    <string name="playback_error">视频无法播放（%1$s）。请检查文件权限和格式。\n按返回键重新选择。</string>
+    <string name="unsupported_video">当前设备无法解码这条视频轨。请按返回键重新选择。</string>
+    <string name="unsupported_audio">当前设备不支持此片源的音频编码。</string>
+    <string name="cannot_seek">当前片源不支持跳转。</string>
+    <string name="resume_title">继续播放？</string>
+    <string name="resume_message">上次看到 %1$s。要从这里继续吗？</string>
+    <string name="resume_continue">继续播放</string>
+    <string name="resume_restart">从头播放</string>
+    <string name="resume_unavailable">暂时无法读取本机进度，本次播放不会保存进度。</string>
+    <string name="resume_not_seekable">片源暂不支持跳转，已保留原有进度。</string>
+</resources>

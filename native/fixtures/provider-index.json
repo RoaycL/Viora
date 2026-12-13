@@ -1,0 +1,65 @@
+[
+  {
+    "name": "fnos-first-page-without-total-is-not-eof", "provider": "fnos",
+    "pages": [{"code":0,"data":{"list":[{"guid":"1"}]}}],
+    "expect": "incomplete"
+  },
+  {
+    "name": "fnos-explicit-empty-end", "provider": "fnos",
+    "pages": [{"code":0,"data":{"list":[{"guid":"1"}]}},{"code":0,"data":{"list":[]}}],
+    "expect": "complete", "ids": ["1"]
+  },
+  {
+    "name": "fnos-missing-list-is-not-empty", "provider": "fnos",
+    "pages": [{"code":0,"data":{"total":0}}],
+    "expect": "invalidResponse"
+  },
+  {
+    "name": "fnos-confirmed-empty", "provider": "fnos",
+    "pages": [{"code":0,"data":{"list":[],"total":0}}],
+    "expect": "complete", "ids": []
+  },
+  {
+    "name": "fnos-error-on-http-200", "provider": "fnos",
+    "pages": [{"code":5,"data":null}],
+    "expect": "providerError"
+  },
+  {
+    "name": "plex-missing-section-size", "provider": "plex",
+    "counts": [{"MediaContainer":{"totalSize":1}},{"MediaContainer":{"size":0}}],
+    "pages": [{"MediaContainer":{"Metadata":[{"ratingKey":"1"}]}}],
+    "expect": "incomplete"
+  },
+  {
+    "name": "plex-two-sections", "provider": "plex",
+    "counts": [{"MediaContainer":{"totalSize":1}},{"MediaContainer":{"totalSize":1}}],
+    "pages": [{"MediaContainer":{"Metadata":[{"ratingKey":"1"}]}},{"MediaContainer":{"Metadata":[{"ratingKey":"2"}]}}],
+    "expect": "complete", "ids": ["1","2"]
+  },
+  {
+    "name": "plex-short-first-section", "provider": "plex",
+    "counts": [{"MediaContainer":{"totalSize":2}},{"MediaContainer":{"totalSize":1}}],
+    "pages": [{"MediaContainer":{"Metadata":[{"ratingKey":"1"}]}},{"MediaContainer":{"Metadata":[{"ratingKey":"2"},{"ratingKey":"3"}]}}],
+    "expect": "incomplete"
+  },
+  {
+    "name": "emby-early-empty", "provider": "emby",
+    "pages": [{"Items":[{"Id":"1"}],"TotalRecordCount":2},{"Items":[],"TotalRecordCount":2}],
+    "expect": "incomplete"
+  },
+  {
+    "name": "emby-superseded-even-for-same-account", "provider": "emby",
+    "generation": 1, "activeGeneration": 2, "pages": [{"Items":[],"TotalRecordCount":0}],
+    "expect": "cancelled"
+  },
+  {
+    "name": "jellyfin-duplicate", "provider": "jellyfin",
+    "pages": [{"Items":[{"Id":"1"}],"TotalRecordCount":2},{"Items":[{"Id":"1"}],"TotalRecordCount":2}],
+    "expect": "incomplete"
+  },
+  {
+    "name": "jellyfin-deadline-after-first-page", "provider": "jellyfin",
+    "pages": [{"Items":[{"Id":"1"}],"TotalRecordCount":2},{"failure":"timeout"}],
+    "expect": "timeout"
+  }
+]

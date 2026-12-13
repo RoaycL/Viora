@@ -1,0 +1,26 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:orientation="vertical" android:gravity="center_vertical"
+    android:background="@drawable/backdrop" android:paddingStart="64dp" android:paddingEnd="64dp">
+    <TextView
+        android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:text="@string/brand" android:textColor="#AFC7FF" android:textSize="15sp" />
+    <TextView
+        android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:layout_marginBottom="24dp"
+        android:text="@string/title" android:textColor="#FFFFFF" android:textSize="36sp" />
+    <Button
+        android:id="@+id/open" android:layout_width="250dp" android:layout_height="56dp"
+        android:background="@drawable/action" android:nextFocusDown="@id/sample"
+        android:text="@string/open_video" android:textColor="#FFFFFF" android:textSize="18sp" />
+    <Button
+        android:id="@+id/sample" android:layout_width="250dp" android:layout_height="56dp"
+        android:layout_marginTop="12dp" android:background="@drawable/action"
+        android:nextFocusUp="@id/open" android:text="@string/play_sample"
+        android:textColor="#FFFFFF" android:textSize="18sp" />
+    <TextView
+        android:id="@+id/status" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginTop="24dp" android:minLines="2"
+        android:accessibilityLiveRegion="polite" android:text="@string/instructions"
+        android:textColor="#D1DCFA" android:textSize="16sp" />
+</LinearLayout>

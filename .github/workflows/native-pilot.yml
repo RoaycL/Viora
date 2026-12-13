@@ -1,0 +1,76 @@
+name: Native pilot checks
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'native/**'
+      - 'scripts/native/**'
+      - 'tools/native-perf/**'
+      - '.github/workflows/native-pilot.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-pilot-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Validate fixtures and artifact checks
+        run: |
+          python3 -B native/fixtures/verify_playback.py
+          python3 -B native/fixtures/provider-index.py
+          python3 -B tools/native-perf/test_check.py
+          python3 -B -m unittest discover -s scripts/native
+          g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror native/fixtures/aggregation-bench.cpp -o "$RUNNER_TEMP/viora-aggregation"
+          "$RUNNER_TEMP/viora-aggregation"
+  android-tv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+      - name: Test and build native TV debug APK
+        working-directory: native/android-tv
+        run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
+      - name: Verify Android package contents
+        run: python3 -B scripts/native/verify_artifact.py android-tv native/android-tv/app/build/outputs/apk/debug/app-debug.apk
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Select tested .NET SDK
+        run: dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+      - name: Check seek rules
+        run: dotnet run --file native/windows/tests/VerifySeek.cs -- native/fixtures/playback-contract-v1.json
+      - name: Check Windows bookmark handling
+        run: dotnet run --file native/windows/tests/VerifyResume.cs
+      - name: Compile XAML and stage independent native app
+        shell: pwsh
+        run: |
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o "$env:RUNNER_TEMP/viora-native"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows "$env:RUNNER_TEMP/viora-native"

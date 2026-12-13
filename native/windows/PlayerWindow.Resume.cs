@@ -1,0 +1,113 @@
+using System;
+using System.IO;
+using System.Threading.Tasks;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Windows.Storage;
+
+namespace Viora.WinUI;
+
+public sealed partial class PlayerWindow
+{
+    private PlaybackProgress? _progress;
+    private LocalBookmark? _bookmark;
+    private Task _writes = Task.CompletedTask;
+    private bool _asking;
+
+    private async Task ChooseStart(StorageFile file, int request)
+    {
+        LocalBookmark? bookmark = null;
+        long stored = 0;
+        string? warning = null;
+        try
+        {
+            var info = await file.GetBasicPropertiesAsync();
+            if (request != _request) return;
+            string key = LocalBookmark.Identity(file.Path, info.Size, info.DateModified.UtcTicks);
+            if (_bookmark?.Key == key && _progress is { } current)
+            {
+                Sample();
+                bookmark = _bookmark;
+                stored = current.PositionMs;
+            }
+            else
+            {
+                await _writes;
+                string root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                bookmark = await Task.Run(() => new LocalBookmark(
+                    Path.Combine(root, "Viora.Native.Windows", "Resume", "v1"), key));
+                stored = bookmark.StoredMs;
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            warning = $"无法读取本地进度，本次播放不覆盖记录。 (0x{ex.HResult:X8})";
+        }
+        if (request != _request) return;
+        if (stored > 0)
+        {
+            var dialog = new ContentDialog
+            {
+                XamlRoot = OpenButton.XamlRoot,
+                Title = "继续观看？",
+                Content = $"上次播放到 {TimeSpan.FromMilliseconds(stored):g}",
+                PrimaryButtonText = "继续播放",
+                SecondaryButtonText = "从头播放",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Primary
+            };
+            ContentDialogResult result;
+            _asking = true;
+            try { result = await dialog.ShowAsync(); }
+            finally { _asking = false; }
+            if (request != _request || result == ContentDialogResult.None) return;
+            if (result == ContentDialogResult.Secondary) stored = 0;
+        }
+        ResumeNotice.Visibility = Visibility.Collapsed;
+        if (warning != null) Notice(warning);
+        Start(file, bookmark, stored);
+    }
+
+    private void Notice(string text)
+    {
+        ResumeNotice.Text = text;
+        ResumeNotice.Visibility = Visibility.Visible;
+    }
+
+    private void Sample()
+    {
+        if (_seeking || _progress is not { Started: true } state || _player is not { } player) return;
+        try { state.Sample(player.PlaybackSession.Position.Ticks / TimeSpan.TicksPerMillisecond); }
+        catch (Exception ex) { Log("position", "failed", $"0x{ex.HResult:X8}"); }
+    }
+
+    private void Checkpoint()
+    {
+        if (_progress is not { Started: true } state) return;
+        Sample();
+        Save(state, state.PositionMs);
+    }
+
+    private void Save(PlaybackProgress state, long ms)
+    {
+        if (_bookmark is not { } bookmark) return;
+        var queue = DispatcherQueue;
+        var previous = _writes;
+        // Freeze both identity and value before releasing the old player. Never read UI state
+        // on the worker, or wait on a UI callback from a task drained during window close.
+        _writes = Task.Run(async () =>
+        {
+            await previous.ConfigureAwait(false);
+            try { bookmark.Save(ms); }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Viora bookmark session={state.Id:D} code=0x{ex.HResult:X8}");
+                queue.TryEnqueue(() =>
+                {
+                    if (!_closed && _session == state.Id)
+                        Notice($"本地进度未保存，请检查磁盘空间、权限或其他播放窗口。 (0x{ex.HResult:X8})");
+                });
+            }
+        });
+    }
+}

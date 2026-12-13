@@ -1,0 +1,37 @@
+<Window
+    x:Class="Viora.WinUI.PlayerWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="Viora · 本地播放预览" Closed="OnClosed">
+    <Grid Background="{ThemeResource ApplicationPageBackgroundThemeBrush}"
+          PreviewKeyDown="OnPreviewKeyDown">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+        <StackPanel Orientation="Horizontal" Margin="16,12" Spacing="12">
+            <Button x:Name="OpenButton" Content="打开视频" Click="OpenFile"
+                    Style="{ThemeResource AccentButtonStyle}">
+                <Button.KeyboardAccelerators>
+                    <KeyboardAccelerator Modifiers="Control" Key="O" />
+                </Button.KeyboardAccelerators>
+            </Button>
+            <Button x:Name="CloseButton" Content="关闭视频" Click="CloseFile" IsEnabled="False" />
+        </StackPanel>
+        <Grid Grid.Row="1" Background="Black">
+            <MediaPlayerElement x:Name="Video" AreTransportControlsEnabled="True"
+                                AutomationProperties.Name="本地视频" Visibility="Collapsed" />
+            <StackPanel x:Name="Hint" VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="10">
+                <TextBlock Text="Viora" FontSize="36" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                <TextBlock Text="按 Ctrl + O 选择本地视频" Opacity="0.8" />
+            </StackPanel>
+        </Grid>
+        <StackPanel Grid.Row="2" Margin="16,12" Spacing="4">
+            <TextBlock x:Name="Status" TextWrapping="Wrap"
+                       AutomationProperties.LiveSetting="Polite" Text="选择文件后将使用 Windows 系统解码器播放。" />
+            <TextBlock x:Name="ResumeNotice" TextWrapping="Wrap" Visibility="Collapsed"
+                       AutomationProperties.LiveSetting="Polite" />
+        </StackPanel>
+    </Grid>
+</Window>
