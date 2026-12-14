@@ -20,3 +20,15 @@ ffmpeg -f lavfi -i testsrc2=size=64x36:rate=12 -t 0.5 -c:v libx264 -threads 1 \
   -preset veryfast -pix_fmt yuv420p -movflags +faststart -an -map_metadata -1 loopback.mp4
 ```
 Encoder versions may produce different bytes. If replacing the clip, update the test SHA after inspecting it.
+
+## Android TV surface gate
+
+The native PR workflow boots a disposable Android TV emulator and runs the
+test APK against the debug application. The test launches the actual
+`PlaybackActivity`, waits for Media3's first rendered frame, then samples the
+`SurfaceView` with `PixelCopy` and rejects a blank image. The synthetic clip is
+served inside the test on loopback; the release manifest does not add the debug
+network permission. The runner accepts only an emulator and a positive result
+from the instrumentation, never an empty test result. This does not establish
+physical TV performance, WinUI rendering, remote-server account handling or
+overall UI parity.

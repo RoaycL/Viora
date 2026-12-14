@@ -13,9 +13,14 @@ android {
         targetSdk = 36
         versionCode = 2
         versionName = "0.2.0"
+        testInstrumentationRunner = "com.viora.nativeplayer.tv.NativePlaybackSmoke"
     }
 
     sourceSets.getByName("main").jniLibs.directories.add(layout.buildDirectory.dir("viora-rust/jniLibs").get().asFile.absolutePath)
+
+    sourceSets.getByName("androidTest").assets.directories.add(
+        layout.projectDirectory.dir("../../fixtures/media").asFile.absolutePath
+    )
 
     // JVM tests call the same JNI bridge using the host (not Android) shared library.
     testOptions.unitTests.all {

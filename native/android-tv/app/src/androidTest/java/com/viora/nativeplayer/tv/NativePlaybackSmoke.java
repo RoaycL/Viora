@@ -1,0 +1,195 @@
+package com.viora.nativeplayer.tv;
+
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.PixelCopy;
+import android.view.SurfaceView;
+
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.Player;
+import androidx.media3.ui.PlayerView;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+/** Isolated emulator test; no account data or framebuffer images leave the process. */
+@androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
+public final class NativePlaybackSmoke extends Instrumentation {
+    @Override public void onCreate(Bundle arguments) {
+        super.onCreate(arguments);
+        start();
+    }
+
+    @Override public void onStart() {
+        var result = new Bundle();
+        try {
+            runSmoke();
+            result.putString("stream", "\nViora: Media3 rendered a nonblank frame from loopback HTTP.\n");
+            result.putString("viora_native_smoke", "passed");
+            finish(Activity.RESULT_OK, result);
+        } catch (Exception failure) {
+            result.putString("stream", "\nViora first-frame smoke failed: " + failure.getMessage() + "\n");
+            result.putString("viora_native_smoke", "failed");
+            finish(Activity.RESULT_CANCELED, result);
+        }
+    }
+
+    private void runSmoke() throws Exception {
+        byte[] clip;
+        try (var input = getContext().getAssets().open("loopback.mp4")) {
+            clip = input.readAllBytes();
+        }
+        try (var fixture = new LoopbackClip(clip)) {
+            var intent = new Intent(getTargetContext(), PlaybackActivity.class);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            intent.putExtra("com.viora.nativeplayer.tv.VIDEO_URI", fixture.url());
+            var activity = startActivitySync(intent);
+            try {
+                var view = (PlayerView) activity.findViewById(R.id.video);
+                var gotFrame = new CountDownLatch(1);
+                var copyDone = new CountDownLatch(1);
+                var outcome = new AtomicReference<String>();
+                var copyResult = new AtomicInteger(PixelCopy.ERROR_UNKNOWN);
+                var bitmap = Bitmap.createBitmap(64, 36, Bitmap.Config.ARGB_8888);
+                runOnMainSync(() -> {
+                    var player = view.getPlayer();
+                    if (player == null || !(view.getVideoSurfaceView() instanceof SurfaceView surface)) {
+                        outcome.set("player or SurfaceView did not initialize");
+                        gotFrame.countDown();
+                        return;
+                    }
+                    player.addListener(new Player.Listener() {
+                        @Override public void onRenderedFirstFrame() {
+                            if (gotFrame.getCount() == 0) return;
+                            gotFrame.countDown();
+                            PixelCopy.request(surface, bitmap, code -> {
+                                copyResult.set(code);
+                                copyDone.countDown();
+                            }, new Handler(Looper.getMainLooper()));
+                        }
+
+                        @Override public void onPlayerError(PlaybackException error) {
+                            outcome.compareAndSet(null, error.getErrorCodeName());
+                            gotFrame.countDown();
+                            copyDone.countDown();
+                        }
+                    });
+                });
+                // Do not let the HTTP server respond before the listener is subscribed.
+                fixture.release();
+                require(gotFrame.await(20, TimeUnit.SECONDS), "no first rendered frame");
+                require(outcome.get() == null, "player: " + outcome.get());
+                require(copyDone.await(5, TimeUnit.SECONDS), "no SurfaceView copy");
+                require(copyResult.get() == PixelCopy.SUCCESS, "PixelCopy result " + copyResult.get());
+                require(fixture.requests.get() > 0, "fixture stream was not requested");
+                // Do not count a blank/black video surface as a rendered picture.
+                int colored = 0;
+                for (int y = 4; y < 32; y++) {
+                    for (int x = 4; x < 60; x++) {
+                        int p = bitmap.getPixel(x, y);
+                        int red = (p >>> 16) & 255, green = (p >>> 8) & 255, blue = p & 255;
+                        if (Math.max(red, Math.max(green, blue)) - Math.min(red, Math.min(green, blue)) > 30)
+                            colored++;
+                    }
+                }
+                require(colored >= 30, "rendered frame was blank or grayscale");
+                bitmap.recycle();
+            } finally {
+                runOnMainSync(activity::finish);
+            }
+        }
+    }
+
+    private static void require(boolean success, String reason) {
+        if (!success) throw new IllegalStateException(reason);
+    }
+
+    private static final class LoopbackClip implements AutoCloseable {
+        private final ServerSocket server;
+        private final byte[] clip;
+        private final CountDownLatch listenerReady = new CountDownLatch(1);
+        private final Thread worker;
+        final AtomicInteger requests = new AtomicInteger();
+
+        LoopbackClip(byte[] clip) throws Exception {
+            this.clip = clip;
+            server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
+            worker = new Thread(this::accept, "viora-test-loopback");
+            worker.setDaemon(true);
+            worker.start();
+        }
+
+        String url() { return "http://127.0.0.1:" + server.getLocalPort() + "/stream.mp4"; }
+        void release() { listenerReady.countDown(); }
+
+        private void accept() {
+            while (!server.isClosed()) {
+                try (Socket socket = server.accept()) {
+                    socket.setSoTimeout(5000);
+                    serve(socket);
+                } catch (Exception failure) {
+                    if (server.isClosed()) return;
+                }
+            }
+        }
+
+        private void serve(Socket socket) throws Exception {
+            var buffered = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
+            String request = buffered.readLine();
+            if (request == null || !request.startsWith("GET /stream.mp4 HTTP/")) return;
+            String range = null;
+            for (String header; (header = buffered.readLine()) != null && !header.isEmpty();) {
+                if (header.toLowerCase(Locale.ROOT).startsWith("range:")) range = header.substring(6).trim();
+            }
+            if (!listenerReady.await(10, TimeUnit.SECONDS)) return;
+            var out = socket.getOutputStream();
+            int start = 0, end = clip.length - 1;
+            if (range != null) {
+                var match = java.util.regex.Pattern.compile("bytes=([0-9]+)-([0-9]*)").matcher(range);
+                if (!match.matches()) {
+                    headers(out, "416 Range Not Satisfiable", 0, "Content-Range: bytes */" + clip.length + "\r\n");
+                    return;
+                }
+                start = Integer.parseInt(match.group(1));
+                if (!match.group(2).isEmpty()) end = Math.min(end, Integer.parseInt(match.group(2)));
+                if (start >= clip.length || end < start) {
+                    headers(out, "416 Range Not Satisfiable", 0, "Content-Range: bytes */" + clip.length + "\r\n");
+                    return;
+                }
+            }
+            int count = end - start + 1;
+            headers(out, range == null ? "200 OK" : "206 Partial Content", count,
+                    range == null ? "" : "Content-Range: bytes " + start + "-" + end + "/" + clip.length + "\r\n");
+            requests.incrementAndGet();
+            out.write(clip, start, count);
+            out.flush();
+        }
+
+        private static void headers(OutputStream out, String status, int length, String extra) throws Exception {
+            out.write(("HTTP/1.1 " + status + "\r\nContent-Type: video/mp4\r\nContent-Length: " + length +
+                    "\r\nAccept-Ranges: bytes\r\nConnection: close\r\n" + extra + "\r\n")
+                    .getBytes(StandardCharsets.US_ASCII));
+        }
+
+        @Override public void close() throws Exception {
+            release();
+            server.close();
+            worker.join(6000);
+        }
+    }
+}

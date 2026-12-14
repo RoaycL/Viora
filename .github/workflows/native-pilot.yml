@@ -96,9 +96,11 @@ jobs:
           scripts/native/build-tv-rust.sh "$ndk/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64"
       - name: Test and build native TV debug APK
         working-directory: native/android-tv
-        run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
+        run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Verify Android package contents
         run: python3 -B scripts/native/verify_artifact.py android-tv native/android-tv/app/build/outputs/apk/debug/app-debug.apk --require-rust
+      - name: Verify first nonblank frame in Android emulator
+        run: scripts/native/run-tv-frame-ci.sh
   windows:
     runs-on: windows-2025
     timeout-minutes: 20
