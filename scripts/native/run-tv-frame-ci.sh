@@ -104,33 +104,18 @@ adb -s "$serial" shell input keyevent KEYCODE_WAKEUP
 adb -s "$serial" shell svc power stayon true
 # Match Android CTS: dismiss the non-secure keyguard on this fresh CI emulator explicitly.
 adb -s "$serial" shell wm dismiss-keyguard
-if ! timeout 30 adb -s "$serial" shell am start -W -n com.viora.nativeplayer.tv/.MainActivity; then
-  report_display_state
-  fail "TV activity launch failed"
-fi
-# A resumed/focused app record alone is insufficient: D-pad events need its actual window.
-focused=false
-for ((i=0; i<30; i++)); do
-  if state=$(display_state) &&
-     grep -Eq '^[[:space:]]*mCurrentFocus=Window[{][^}]* com[.]viora[.]nativeplayer[.]tv/([.]|com[.]viora[.]nativeplayer[.]tv[.])MainActivity[}]' <<< "$state"; then
-    focused=true
-    break
-  fi
-  sleep 1
-done
-if [[ $focused != true ]]; then
-  report_display_state
-  fail "TV app did not get window focus before instrumentation"
-fi
+# The test must own activity creation. Attaching to a pre-launched app kept
+# window focus on Android TV 36 but produced no runner output before timeout.
 out="$RUNNER_TEMP/viora-instrumentation.txt"
-# Preserve the foreground app process checked above. The default instrumentation
-# launch restarts the target and can put the TV launcher back in front.
-echo "TV app PID before instrumentation: $(adb -s "$serial" shell pidof com.viora.nativeplayer.tv | tr -d '\r')"
-if ! timeout 90 adb -s "$serial" shell am instrument --no-restart -w -r \
-  com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke | tr -d '\r' | tee "$out" ||
+instrument_rc=0
+timeout 90 adb -s "$serial" shell am instrument -w -r \
+  com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke 2>&1 |
+  tr -d '\r' | tee "$out" || instrument_rc=$?
+if [[ $instrument_rc != 0 ]] ||
    ! grep -Fxq 'INSTRUMENTATION_RESULT: viora_native_smoke=passed' "$out" ||
    ! grep -Fxq 'INSTRUMENTATION_CODE: -1' "$out"; then
+  echo "TV instrumentation did not pass (command exit $instrument_rc)" >&2
   report_display_state
-  adb -s "$serial" logcat -d -s VioraTV MediaCodec ExoPlayerImpl >&2 || true
+  timeout 8 adb -s "$serial" logcat -d -t 300 -s ActivityManager ActivityTaskManager AndroidRuntime TestRunner VioraTV MediaCodec ExoPlayerImpl >&2 || true
   exit 1
 fi
