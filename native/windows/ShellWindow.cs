@@ -435,7 +435,7 @@ internal sealed class ShellWindow : Window
             if (path is not null) existing.DispatcherQueue.TryEnqueue(async () => await existing.ChooseFileAsync(path));
             return;
         }
-        var window = new PlayerWindow(_seekStepMs);
+        var window = new PlayerWindow(() => _seekStepMs);
         _playerWindow = window;
         window.Closed += (_, _) =>
         {

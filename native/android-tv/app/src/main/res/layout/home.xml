@@ -44,9 +44,15 @@
         <ScrollView android:id="@+id/local_library_scroll"
             android:layout_width="match_parent" android:layout_height="0dp"
             android:layout_weight="1" android:visibility="gone">
-            <LinearLayout android:id="@+id/local_library_items"
-                android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:orientation="vertical" />
+            <FrameLayout
+                android:layout_width="match_parent" android:layout_height="wrap_content">
+                <LinearLayout android:id="@+id/local_library_items"
+                    android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:orientation="vertical" />
+                <LinearLayout android:id="@+id/preview_catalog_items"
+                    android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:orientation="vertical" android:visibility="gone" />
+            </FrameLayout>
         </ScrollView>
         <TextView android:id="@+id/status"
             android:layout_width="match_parent" android:layout_height="wrap_content"

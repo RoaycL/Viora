@@ -26,14 +26,15 @@ public sealed partial class PlayerWindow : Window
     private Action? _unhook;
     private readonly Stopwatch _elapsed = new();
 
-    private readonly KeyboardSeek _preview;
+    private readonly KeyboardSeek _preview = new();
+    private readonly Func<long> _getSeekStepMs;
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _seekTimer;
 
-    public PlayerWindow() : this(10_000) { }
+    public PlayerWindow() : this(static () => SeekPreference.Default * 1000L) { }
 
-    internal PlayerWindow(long stepMs)
+    internal PlayerWindow(Func<long> getSeekStepMs)
     {
-        _preview = new KeyboardSeek(stepMs);
+        _getSeekStepMs = getSeekStepMs;
         InitializeComponent();
         try { SeekPosition.CheckAbi(); }
         catch (Exception failure) when (failure is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
@@ -95,6 +96,9 @@ public sealed partial class PlayerWindow : Window
     private void Start(StorageFile file, LocalBookmark? bookmark, long startMs)
     {
         Stop();
+        // Read the latest saved value only for an accepted source, not on
+        // window creation, picker cancellation, or a resume dialog dismissal.
+        _preview.BeginSource(_getSeekStepMs());
         _progress = new PlaybackProgress(startMs);
         _session = _progress.Id;
         _seeking = false;

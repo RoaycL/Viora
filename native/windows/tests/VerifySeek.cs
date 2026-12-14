@@ -95,11 +95,22 @@ try
     var prefPath = Path.Combine(dir.FullName, "seek-step-v1");
     var preference = new SeekPreference(prefPath);
     if (preference.Read() != (10, true)) throw new InvalidDataException("missing setting default");
+    var configured = new KeyboardSeek(); // The same playback window throughout.
+    configured.BeginSource(SeekPosition.PreferredStepMs(preference.Read().Seconds));
     preference.Write(30);
     if (new SeekPreference(prefPath).Read() != (30, true)) throw new InvalidDataException("setting did not survive reopen");
-    var configured = new KeyboardSeek(SeekPosition.PreferredStepMs(30));
-    if (configured.Step(40_000, 200_000, 1, false, false, 0) != 70_000)
-        throw new InvalidDataException("configured step not used by the first key press");
+    if (configured.Step(40_000, film, 1, false, false, 100) != 50_000)
+        throw new InvalidDataException("saving while the old title is playing changed its step");
+    configured.Cancel(); // Opening the picker cancels pending input even if the selection is dismissed.
+    if (configured.TakeDue(900, out _) is not null ||
+        configured.Step(40_000, film, 1, false, false, 901) != 50_000)
+        throw new InvalidDataException("cancelled open changed the old title or committed its preview");
+    configured.BeginSource(SeekPosition.PreferredStepMs(preference.Read().Seconds));
+    if (configured.TakeDue(1_701, out _) is not null ||
+        configured.Step(40_000, film, 1, false, true, 0) != 70_000 ||
+        configured.Step(40_000, film, 1, true, false, 200) != 130_000 ||
+        configured.TakeDue(1_000, out _) != 130_000)
+        throw new InvalidDataException("new title inherited old preview/hold or ignored saved step");
     try { preference.Write(60); throw new InvalidDataException("unsupported step saved"); }
     catch (ArgumentOutOfRangeException) { }
     if (preference.Read() != (30, true)) throw new InvalidDataException("bad input overwrote the good setting");
@@ -110,4 +121,4 @@ try
     catch (IOException) { }
 }
 finally { dir.Delete(recursive: true); }
-Console.WriteLine("Seek setting: native limits, reopen, configured key delta, and invalid/write failure checks passed.");
+Console.WriteLine("Seek setting: native limits, reopen, per-source step, picker cancellation, and invalid/write failure checks passed.");

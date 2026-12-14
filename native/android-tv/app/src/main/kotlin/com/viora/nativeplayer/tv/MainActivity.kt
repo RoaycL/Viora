@@ -50,7 +50,10 @@ class MainActivity : ComponentActivity() {
     private val library = LocalVideoLibrary<Uri>()
     private var libraryPickerBusy = false
     private var libraryMessage = R.string.local_library_scope
-    private var libraryFocus: Button? = null
+    private var libraryFocus: View? = null
+    private var previewFocus: View? = null
+    private val libraryItems: LinearLayout get() = findViewById(R.id.local_library_items)
+    private val previewItems: LinearLayout get() = findViewById(R.id.preview_catalog_items)
     private val selectLibraryVideo = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
@@ -63,6 +66,8 @@ class MainActivity : ComponentActivity() {
             finishLibraryPick(R.string.invalid_file)
             return@registerForActivityResult
         }
+        // A restored ActivityResult callback may arrive in a newly created activity.
+        libraryPickerBusy = true
         val context = applicationContext
         Thread({
             val name = try {
@@ -76,7 +81,10 @@ class MainActivity : ComponentActivity() {
                     val fallback = getString(R.string.local_library_untitled)
                     val title = name?.trim()?.take(256)?.ifEmpty { fallback } ?: fallback
                     finishLibraryPick(when (library.add(video, title)) {
-                        LibraryResult.ADDED -> R.string.local_library_scope
+                        LibraryResult.ADDED -> {
+                            appendLibraryVideo(video, title)
+                            R.string.local_library_scope
+                        }
                         LibraryResult.DUPLICATE -> R.string.local_library_duplicate
                         LibraryResult.FULL -> R.string.local_library_full
                     })
@@ -106,6 +114,7 @@ class MainActivity : ComponentActivity() {
         val choose = findViewById<Button>(R.id.open)
         val sample = findViewById<Button>(R.id.sample)
         bindNavigation(choose, sample)
+        bindLibrary()
         PlaybackSetting.load(filesDir) { choices ->
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) bindSettings(choices)
@@ -231,10 +240,7 @@ class MainActivity : ComponentActivity() {
             exitHint?.cancel()
             exitHint = null
         }
-        if (page != TvShellPage.LIBRARY) {
-            previewCatalogEpoch++
-            previewCatalogOpen = false
-        }
+        if (page != TvShellPage.LIBRARY && previewCatalogOpen) clearPreviewCatalog()
         selection = page
         tabs.forEach { (key, view) ->
             view.isSelected = key == page
@@ -248,7 +254,7 @@ class MainActivity : ComponentActivity() {
         shelf.visibility = if (page == TvShellPage.LIBRARY) View.VISIBLE else View.GONE
         when (page) {
             TvShellPage.SETTINGS -> status.setText(settingsStatus)
-            TvShellPage.LIBRARY -> showLibrary()
+            TvShellPage.LIBRARY -> status.setText(libraryMessage)
             TvShellPage.HOME -> status.setText(R.string.instructions)
             else -> status.setText(R.string.native_unavailable)
         }
@@ -265,7 +271,7 @@ class MainActivity : ComponentActivity() {
         when (page) {
             TvShellPage.HOME -> findViewById<View>(rememberedContent).requestFocus()
             TvShellPage.SETTINGS -> settingsFocus?.requestFocus()
-            TvShellPage.LIBRARY -> libraryFocus?.requestFocus()
+            TvShellPage.LIBRARY -> (if (previewCatalogOpen) previewFocus else libraryFocus)?.requestFocus()
             else -> {}
         }
     }
@@ -284,28 +290,17 @@ class MainActivity : ComponentActivity() {
     private fun finishLibraryPick(message: Int? = null) {
         libraryPickerBusy = false
         if (message != null) libraryMessage = message
-        if (selection == TvShellPage.LIBRARY && !isFinishing && !isDestroyed) {
-            showLibrary()
-            libraryFocus?.requestFocus()
+        // The result belongs to the library model, not to the user's current focus or subpage.
+        if (selection == TvShellPage.LIBRARY && !previewCatalogOpen && !isFinishing && !isDestroyed) {
+            status.setText(libraryMessage)
         }
     }
 
-    private fun showLibrary() {
-        previewCatalogOpen = false
-        previewCatalogEpoch++
-        status.setText(libraryMessage)
-        val panel = findViewById<LinearLayout>(R.id.local_library_items)
-        panel.removeAllViews()
-        val add = Button(this).apply {
-            id = R.id.local_library_add
-            setText(R.string.local_library_add)
-            isAllCaps = false
-            setTextColor(-1)
-            setBackgroundResource(R.drawable.home_tab)
-            isEnabled = !libraryPickerBusy
+    private fun bindLibrary() {
+        val add = catalogButton(R.id.local_library_add, getString(R.string.local_library_add)).apply {
             setOnClickListener {
+                // Keep the button focusable while the system picker/result is pending.
                 if (libraryPickerBusy) return@setOnClickListener
-                isEnabled = false
                 libraryPickerBusy = true
                 try {
                     selectLibraryVideo.launch(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -321,34 +316,33 @@ class MainActivity : ComponentActivity() {
             }
         }
         libraryFocus = add
-        panel.addView(add)
-        panel.addView(Button(this).apply {
-            id = R.id.local_library_sample
-            setText(R.string.play_sample)
-            isAllCaps = false
-            setTextColor(-1)
-            setBackgroundResource(R.drawable.home_tab)
+        addLibraryRow(add)
+        addLibraryRow(catalogButton(R.id.local_library_sample, getString(R.string.play_sample)).apply {
             setOnClickListener { openSample() }
         })
         if (previewCatalogEnabled) {
-            panel.addView(catalogButton(R.id.preview_catalog_card, getString(R.string.preview_catalog_card)).apply {
+            addLibraryRow(catalogButton(R.id.preview_catalog_card, getString(R.string.preview_catalog_card)).apply {
                 minHeight = (96 * resources.displayMetrics.density).toInt()
                 setOnClickListener { openPreviewCatalog() }
             })
         }
-        library.items.forEach { (uri, title) ->
-            panel.addView(Button(this).apply {
-                id = View.generateViewId()
-                text = title
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-                isAllCaps = false
-                setTextColor(-1)
-                setBackgroundResource(R.drawable.home_tab)
-                setOnClickListener { open(uri) }
-            })
-        }
-        linkLibraryFocus(panel)
+        linkLibraryFocus(libraryItems)
+    }
+
+    private fun addLibraryRow(row: View) {
+        row.setOnFocusChangeListener { _, focused -> if (focused) libraryFocus = row }
+        libraryItems.addView(row)
+    }
+
+    private fun appendLibraryVideo(uri: Uri, title: String) {
+        // This row stays attached to its URI for the session. A new document or tab switch does
+        // not recreate existing views and lose the user's previous content focus.
+        addLibraryRow(catalogButton(View.generateViewId(), title).apply {
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setOnClickListener { open(uri) }
+        })
+        linkLibraryFocus(libraryItems)
     }
 
     private fun catalogButton(viewId: Int, caption: String) = Button(this).apply {
@@ -363,7 +357,21 @@ class MainActivity : ComponentActivity() {
         if (!previewCatalogEnabled || previewCatalogOpen || selection != TvShellPage.LIBRARY) return
         previewCatalogOpen = true
         val epoch = ++previewCatalogEpoch
+        findViewById<TextView>(R.id.home_title).setText(R.string.preview_catalog_card)
         status.setText(R.string.preview_catalog_loading)
+        val close = catalogButton(R.id.preview_catalog_close, getString(R.string.preview_catalog_close))
+        close.setOnClickListener { closePreviewCatalog(restoreEntryFocus = true) }
+        var followFirstRow = true
+        close.setOnFocusChangeListener { _, focused ->
+            if (focused) previewFocus = close else followFirstRow = false
+        }
+        previewFocus = close
+        previewItems.addView(close)
+        linkLibraryFocus(previewItems)
+        previewItems.visibility = View.VISIBLE
+        libraryItems.visibility = View.GONE
+        close.requestFocus()
+
         val root = File(filesDir, PREVIEW_CATALOG_DIRECTORY)
         Thread({
             val result = CatalogSnapshotStore(root).read(PREVIEW_CATALOG_SCOPE)
@@ -371,19 +379,16 @@ class MainActivity : ComponentActivity() {
                 if (isFinishing || isDestroyed || !previewCatalogOpen ||
                     epoch != previewCatalogEpoch || selection != TvShellPage.LIBRARY) return@runOnUiThread
                 renderPreviewCatalog(result)
+                // Auto-enter the first row only if still on the original loading control.
+                // The user may have navigated up to the tabs, or away and back, during the read.
+                if (followFirstRow && close.isFocused) {
+                    previewItems.findViewById<View>(R.id.preview_catalog_first)?.requestFocus()
+                }
             }
         }, "viora-preview-catalog").start()
     }
 
     private fun renderPreviewCatalog(result: CatalogSnapshotStore.Read) {
-        val panel = findViewById<LinearLayout>(R.id.local_library_items)
-        panel.removeAllViews()
-        val title = findViewById<TextView>(R.id.home_title)
-        title.setText(R.string.preview_catalog_card)
-        val close = catalogButton(R.id.preview_catalog_close, getString(R.string.preview_catalog_close))
-        close.setOnClickListener { closePreviewCatalog() }
-        panel.addView(close)
-        libraryFocus = close
         when (result) {
             CatalogSnapshotStore.Read.Missing -> status.setText(R.string.preview_catalog_missing)
             CatalogSnapshotStore.Read.Unreadable -> status.setText(R.string.preview_catalog_unreadable)
@@ -401,18 +406,29 @@ class MainActivity : ComponentActivity() {
                         maxLines = 1
                         ellipsize = android.text.TextUtils.TruncateAt.END
                         isFocusable = true
+                        setOnFocusChangeListener { _, focused -> if (focused) previewFocus = this }
                     }
-                    panel.addView(entry)
+                    previewItems.addView(entry)
                 }
             }
         }
-        linkLibraryFocus(panel)
-        (panel.findViewById<View>(R.id.preview_catalog_first) ?: close).requestFocus()
+        linkLibraryFocus(previewItems)
     }
 
-    private fun closePreviewCatalog() {
-        showPage(TvShellPage.LIBRARY)
-        findViewById<View>(R.id.preview_catalog_card)?.requestFocus()
+    private fun clearPreviewCatalog() {
+        previewCatalogOpen = false
+        previewCatalogEpoch++
+        previewFocus = null
+        previewItems.visibility = View.GONE
+        previewItems.removeAllViews()
+        libraryItems.visibility = View.VISIBLE
+    }
+
+    private fun closePreviewCatalog(restoreEntryFocus: Boolean) {
+        clearPreviewCatalog()
+        findViewById<TextView>(R.id.home_title).setText(R.string.nav_library)
+        status.setText(libraryMessage)
+        if (restoreEntryFocus) libraryItems.findViewById<View>(R.id.preview_catalog_card)?.requestFocus()
     }
 
     private fun linkLibraryFocus(panel: LinearLayout) {
@@ -529,7 +545,7 @@ class MainActivity : ComponentActivity() {
         val focus = currentFocus
         val inContent = focus != null && tabs.values.none { it === focus }
         when (TvShellLayout.back(selection, inContent, previewCatalogOpen)) {
-            TvShellBack.CLOSE_CATALOG -> closePreviewCatalog()
+            TvShellBack.CLOSE_CATALOG -> closePreviewCatalog(restoreEntryFocus = inContent)
             TvShellBack.FOCUS_TAB -> tabs[selection]?.requestFocus()
             TvShellBack.HOME_CONTENT -> {
                 showPage(TvShellPage.HOME)

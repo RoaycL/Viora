@@ -4,6 +4,7 @@ pub mod catalog;
 pub mod emby_playback;
 pub mod grouping;
 pub mod progress;
+pub mod provider_config;
 pub mod sources;
 
 /// Media3 target from stable Android ExoController. The choice is in MiB;

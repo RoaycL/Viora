@@ -3,7 +3,9 @@ package com.viora.nativeplayer.tv;
 import android.app.Activity;
 import android.app.Instrumentation;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.Bitmap;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -45,15 +47,18 @@ public final class NativePlaybackSmoke extends Instrumentation {
 
     @Override public void onStart() {
         var result = new Bundle();
+        String phase = "library navigation and playback settings";
         try {
             verifyShell();
+            phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
+            phase = "provider fixture and playback frame";
             runSmoke();
             result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, and Media3 nonblank frame verified.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
-            result.putString("stream", "\nViora native smoke failed: " + failure.getMessage() + "\n");
+            result.putString("stream", "\nViora native smoke failed (" + phase + "): " + failure.getMessage() + "\n");
             result.putString("viora_native_smoke", "failed");
             finish(Activity.RESULT_CANCELED, result);
         }
@@ -73,8 +78,9 @@ public final class NativePlaybackSmoke extends Instrumentation {
             activity = startActivitySync(intent);
             awaitShell(activity, R.string.title, R.id.open);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+            awaitTab(activity, R.string.title, R.string.nav_home);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
-            awaitShell(activity, R.string.nav_library, 0);
+            awaitTab(activity, R.string.nav_library);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
             awaitShell(activity, R.string.nav_library, R.id.local_library_add);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
@@ -90,6 +96,31 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 visible.set(row != null && row.isShown() && row.getText().toString().equals("Fixture Movie"));
             });
             require(visible.get(), "saved provider row did not become visible");
+            sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+            awaitShell(activity, R.string.nav_library, R.id.preview_catalog_card);
+
+            // Move away during the same UI turn that starts the read. The completion cannot have run yet.
+            runOnMainSync(() -> {
+                var tabs = (android.widget.LinearLayout) owner.findViewById(R.id.home_tabs);
+                owner.findViewById(R.id.preview_catalog_card).performClick();
+                tabs.getChildAt(1).requestFocus();
+            });
+            awaitView(activity, R.id.preview_catalog_first);
+            awaitTab(activity, R.string.preview_catalog_card, R.string.nav_library);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+            awaitTab(activity, R.string.nav_library);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(activity, R.string.nav_library, R.id.preview_catalog_card);
+
+            // Cancel while the result is still queued, then reopen to verify the replacement read.
+            runOnMainSync(() -> {
+                owner.findViewById(R.id.preview_catalog_card).performClick();
+                owner.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK));
+                owner.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK));
+            });
+            awaitShell(activity, R.string.nav_library, R.id.preview_catalog_card);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            awaitShell(activity, R.string.preview_catalog_card, R.id.preview_catalog_first);
             sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
             awaitShell(activity, R.string.nav_library, R.id.preview_catalog_card);
         } finally {
@@ -109,11 +140,12 @@ public final class NativePlaybackSmoke extends Instrumentation {
         try {
             awaitShell(activity, R.string.title, R.id.open);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+            awaitTab(activity, R.string.title, R.string.nav_home);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
-            awaitShell(activity, R.string.nav_library, 0);
+            awaitTab(activity, R.string.nav_library);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
             awaitShell(activity, R.string.nav_library, R.id.local_library_add);
-            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            verifyLibraryPickerFocus(activity);
             awaitShell(activity, R.string.nav_library, R.id.local_library_sample);
             verifyLibraryLaunch();
             sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
@@ -165,6 +197,48 @@ public final class NativePlaybackSmoke extends Instrumentation {
         throw new IllegalStateException("TV playback setting selection/focus mismatch: " + rowId + "/" + option);
     }
 
+    private void verifyLibraryPickerFocus(Activity activity) throws Exception {
+        var syntheticDocument = new Intent().setData(Uri.parse("content://viora-missing-test-provider/document/sample"));
+        var filter = new IntentFilter(Intent.ACTION_OPEN_DOCUMENT);
+        filter.addDataType("video/*");
+        filter.addCategory(Intent.CATEGORY_OPENABLE);
+        var monitor = addMonitor(filter, new ActivityResult(Activity.RESULT_OK, syntheticDocument), true);
+        try {
+            runOnMainSync(() -> {
+                activity.findViewById(R.id.local_library_add).performClick();
+                activity.findViewById(R.id.local_library_sample).requestFocus();
+            });
+            long end = SystemClock.uptimeMillis() + 4000;
+            var picked = new AtomicInteger();
+            while (SystemClock.uptimeMillis() < end) {
+                runOnMainSync(() -> {
+                    var rows = (android.widget.LinearLayout) activity.findViewById(R.id.local_library_items);
+                    if (rows.getChildCount() == 3) picked.set(rows.getChildAt(2).getId());
+                });
+                if (picked.get() != 0) break;
+                SystemClock.sleep(40);
+            }
+            require(picked.get() != 0, "synthetic picker result did not append a library row");
+            require(monitor.getHits() == 1, "picker fixture did not intercept exactly one request");
+            awaitShell(activity, R.string.nav_library, R.id.local_library_sample);
+
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(activity, R.string.nav_library, picked.get());
+            sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+            awaitTab(activity, R.string.nav_library);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+            awaitTab(activity, R.string.nav_favorites);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);
+            awaitTab(activity, R.string.nav_library);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(activity, R.string.nav_library, picked.get());
+
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+        } finally {
+            removeMonitor(monitor);
+        }
+    }
+
     private void verifyLibraryLaunch() throws Exception {
         var directory = getTargetContext().getExternalFilesDir(android.os.Environment.DIRECTORY_MOVIES);
         require(directory != null, "emulator sample directory unavailable");
@@ -187,32 +261,56 @@ public final class NativePlaybackSmoke extends Instrumentation {
         }
     }
 
+    private void awaitView(Activity activity, int viewId) {
+        long end = SystemClock.uptimeMillis() + 4000;
+        var found = new java.util.concurrent.atomic.AtomicBoolean();
+        while (SystemClock.uptimeMillis() < end) {
+            runOnMainSync(() -> {
+                var view = activity.findViewById(viewId);
+                found.set(view != null && view.isShown());
+            });
+            if (found.get()) return;
+            SystemClock.sleep(40);
+        }
+        throw new IllegalStateException("TV view never appeared: " + viewId);
+    }
+
     private void awaitTab(Activity activity, int labelId) throws Exception {
-        awaitShell(activity, labelId, 0);
-        var focused = new java.util.concurrent.atomic.AtomicBoolean();
-        runOnMainSync(() -> {
-            var focus = activity.getCurrentFocus();
-            focused.set(focus instanceof android.widget.Button tab
-                    && tab.getParent() == activity.findViewById(R.id.home_tabs)
-                    && tab.getText().toString().contentEquals(activity.getText(labelId)));
-        });
-        require(focused.get(), "Back did not restore focus to the active TV tab");
+        awaitTab(activity, labelId, labelId);
+    }
+
+    private void awaitTab(Activity activity, int titleId, int labelId) throws Exception {
+        awaitFocus(activity, titleId, 0, labelId);
     }
 
     private void awaitShell(Activity activity, int titleId, int focusId) throws Exception {
+        awaitFocus(activity, titleId, focusId, 0);
+    }
+
+    private void awaitFocus(Activity activity, int titleId, int focusId, int labelId) {
         long end = SystemClock.uptimeMillis() + 4000;
+        var focusResult = new AtomicReference<String>();
         while (SystemClock.uptimeMillis() < end) {
             var ok = new java.util.concurrent.atomic.AtomicBoolean();
             runOnMainSync(() -> {
                 var title = (TextView) activity.findViewById(R.id.home_title);
                 var focus = activity.getCurrentFocus();
-                ok.set(title != null && title.getText().toString().contentEquals(activity.getText(titleId))
-                        && focus != null && (focusId == 0 || focus.getId() == focusId));
+                var tabMatches = labelId == 0 || (focus instanceof android.widget.Button tab
+                        && tab.getParent() == activity.findViewById(R.id.home_tabs)
+                        && tab.getText().toString().contentEquals(activity.getText(labelId)));
+                boolean windowFocused = activity.hasWindowFocus();
+                focusResult.set("title=" + (title == null ? "missing" : title.getText()) +
+                        ", focus=" + (focus instanceof TextView text ? text.getText() : "(no caption)") +
+                        ", id=" + (focus == null ? -1 : focus.getId()) + ", windowFocused=" + windowFocused);
+                ok.set(windowFocused && title != null &&
+                        title.getText().toString().contentEquals(activity.getText(titleId)) &&
+                        focus != null && (focusId == 0 || focus.getId() == focusId) && tabMatches);
             });
             if (ok.get()) return;
             SystemClock.sleep(40);
         }
-        throw new IllegalStateException("TV shell title/focus did not settle: " + activity.getText(titleId));
+        throw new IllegalStateException("TV expected title=" + activity.getText(titleId) + ", id=" + focusId +
+                ", tab=" + (labelId == 0 ? "(any)" : activity.getText(labelId)) + "; found " + focusResult.get());
     }
 
     private void runSmoke() throws Exception {
