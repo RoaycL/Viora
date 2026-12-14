@@ -94,6 +94,20 @@ internal sealed class ProviderDraftStore(string path)
         }
         else records[index] = draft;
 
+        Write(records);
+        return draft;
+    }
+
+    public void Remove(ProviderDraft prior)
+    {
+        using var writeLock = File.Open(path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        var records = Read();
+        if (!records.Remove(prior)) throw new IOException("Draft list changed before removal.");
+        Write(records);
+    }
+
+    private void Write(List<ProviderDraft> records)
+    {
         string pending = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
@@ -116,6 +130,5 @@ internal sealed class ProviderDraftStore(string path)
             File.Move(pending, path, overwrite: true);
         }
         finally { if (File.Exists(pending)) File.Delete(pending); }
-        return draft;
     }
 }

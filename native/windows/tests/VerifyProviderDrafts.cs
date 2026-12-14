@@ -38,6 +38,17 @@ try
         Reject<IOException>(() => store.Save(null, DraftProvider.FnOs, "禁止覆盖"));
     Check(File.ReadAllBytes(file).SequenceEqual(before), "competing writer leaves file intact");
 
+    Reject<IOException>(() => store.Remove(film));
+    using (File.Open(file + ".lock", FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        Reject<IOException>(() => store.Remove(renamed));
+    Check(File.ReadAllBytes(file).SequenceEqual(before), "stale or competing removal leaves file intact");
+    store.Remove(renamed);
+    Check(new ProviderDraftStore(file).Read().SequenceEqual([series]), "removal preserves the other row after reopening");
+    Reject<IOException>(() => store.Remove(renamed));
+    store.Remove(series);
+    Check(new ProviderDraftStore(file).Read().Count == 0, "removal of last row persists an empty list");
+    File.WriteAllBytes(file, before);
+
     byte[] unknown = (byte[])before.Clone();
     unknown[21] = 99;
     byte[] duplicate = (byte[])before.Clone();
@@ -49,6 +60,7 @@ try
         Reject<Exception>(() => store.Read(), e => e is InvalidDataException or EndOfStreamException);
         Reject<Exception>(() => store.Save(null, DraftProvider.Plex, "不可覆盖损坏库"),
             e => e is InvalidDataException or EndOfStreamException);
+        Reject<Exception>(() => store.Remove(renamed), e => e is InvalidDataException or EndOfStreamException);
         Check(File.ReadAllBytes(file).SequenceEqual(damaged), "corrupt data must not be silently replaced");
     }
     File.WriteAllBytes(file, before);
@@ -58,7 +70,7 @@ try
     Check(store.Read().Count == ProviderDraftStore.Capacity, "cap cannot truncate existing drafts");
 }
 finally { root.Delete(recursive: true); }
-Console.WriteLine("Native server drafts: Rust validation, same-ID edit, reopen, UTF-8, stale writer, corrupt storage and capacity passed.");
+Console.WriteLine("Native server drafts: Rust validation, same-ID edit, remove, reopen, UTF-8, stale writer, corrupt storage and capacity passed.");
 
 static void Check(bool ok, string message)
 {

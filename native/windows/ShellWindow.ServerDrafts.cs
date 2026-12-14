@@ -40,7 +40,7 @@ internal sealed partial class ShellWindow
 
         bool IsCurrent() => !_exiting && IsDescendant(section, _view);
 
-        async Task Load(Guid? select = null, bool saved = false)
+        async Task Load(Guid? select = null, string? feedback = null)
         {
             add.IsEnabled = false;
             try
@@ -50,7 +50,7 @@ internal sealed partial class ShellWindow
                 items.Children.Clear();
                 status.Text = drafts.Count >= ProviderDraftStore.Capacity
                     ? "服务器草稿已达上限。仍可编辑已保存的草稿。"
-                    : saved ? "草稿已保存。尚未连接服务器。" : "仅保存服务器类型与显示名称，不连接服务器。";
+                    : feedback ?? "仅保存服务器类型与显示名称，不连接服务器。";
                 add.IsEnabled = drafts.Count < ProviderDraftStore.Capacity;
                 Button? selected = null;
                 foreach (var draft in drafts)
@@ -122,6 +122,7 @@ internal sealed partial class ShellWindow
                     XamlRoot = root, FontFamily = BodyFont, Content = body,
                     Title = prior is null ? "添加服务器" : "编辑服务器",
                     PrimaryButtonText = "保存草稿", CloseButtonText = "取消",
+                    SecondaryButtonText = prior is null ? "" : "删除草稿…",
                     DefaultButton = ContentDialogButton.Primary,
                 };
                 bool saving = false;
@@ -133,6 +134,7 @@ internal sealed partial class ShellWindow
                     var deferral = args.GetDeferral();
                     saving = true;
                     dialog.IsPrimaryButtonEnabled = false;
+                    dialog.IsSecondaryButtonEnabled = false;
                     try
                     {
                         var provider = (DraftProvider)(kind.SelectedIndex + 1);
@@ -154,13 +156,16 @@ internal sealed partial class ShellWindow
                     {
                         saving = false;
                         dialog.IsPrimaryButtonEnabled = true;
+                        dialog.IsSecondaryButtonEnabled = prior is not null;
                         deferral.Complete();
                     }
                 };
-                await dialog.ShowAsync();
+                var result = await dialog.ShowAsync();
                 if (IsCurrent())
                 {
-                    if (saved is not null) await Load(saved.Id, saved: true);
+                    if (saved is not null) await Load(saved.Id, "草稿已保存。尚未连接服务器。");
+                    else if (result == ContentDialogResult.Secondary && prior is not null)
+                        await ConfirmRemoval(prior, origin, root);
                     else origin.Focus(FocusState.Programmatic);
                 }
             }
@@ -169,6 +174,37 @@ internal sealed partial class ShellWindow
                 if (IsCurrent()) status.Text = "无法打开服务器草稿编辑窗口，请关闭其他弹窗后重试。";
             }
             finally { _draftDialogOpen = false; }
+        }
+
+        async Task ConfirmRemoval(ProviderDraft draft, Button origin, XamlRoot root)
+        {
+            var confirm = new ContentDialog
+            {
+                XamlRoot = root, FontFamily = BodyFont, Title = "删除服务器草稿？",
+                Content = "仅删除这条本机草稿，不会改动服务器或其他设备。",
+                PrimaryButtonText = "删除", CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Close,
+            };
+            if (await confirm.ShowAsync() != ContentDialogResult.Primary || !IsCurrent())
+            {
+                if (IsCurrent()) origin.Focus(FocusState.Programmatic);
+                return;
+            }
+            try
+            {
+                await Task.Run(() => _providerDrafts.Remove(draft));
+                if (!IsCurrent()) return;
+                await Load(feedback: "草稿已删除。");
+                if (IsCurrent()) add.Focus(FocusState.Programmatic);
+            }
+            catch (Exception error) when (DraftFailure(error))
+            {
+                if (!IsCurrent()) return;
+                await Load();
+                if (!IsCurrent()) return;
+                status.Text = "未删除草稿。记录可能已更改，或应用无法写入。";
+                add.Focus(FocusState.Programmatic);
+            }
         }
 
         add.Click += async (_, _) => await Edit(null, add);
