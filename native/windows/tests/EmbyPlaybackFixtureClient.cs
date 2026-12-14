@@ -15,8 +15,9 @@ namespace Viora.WinUI;
 // trust/proxy settings, and user-facing configuration. No real tokens in tests.
 internal sealed class EmbyPlaybackFixtureClient(Uri baseUri, string token, TimeSpan deadline) : IDisposable
 {
+    internal readonly record struct CatalogItem(string Id, string Title, string Type);
     internal readonly record struct Playback(string Item, string Version, string? Session, long? DurationMs);
-    internal sealed class Rejected(int code) : Exception($"Emby playback rejected (core code {code}).")
+    internal sealed class Rejected(int code) : Exception($"Emby request rejected (core code {code}).")
     {
         public int Code { get; } = code;
     }
@@ -33,6 +34,68 @@ internal sealed class EmbyPlaybackFixtureClient(Uri baseUri, string token, TimeS
     [DllImport(Core, EntryPoint = "viora_report_ticks_v1", ExactSpelling = true, CallingConvention = CallingConvention.Cdecl)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
     private static extern long ReportTicks(long positionMs);
+
+    [DllImport(Core, EntryPoint = "viora_catalog_page_v1", ExactSpelling = true, CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    private static extern int CatalogPage(int status, int offset, int expected, int total, int count);
+
+    public async Task<IReadOnlyList<CatalogItem>> ReadCatalogAsync(string user, string folder, CancellationToken cancel)
+    {
+        CheckId(user); CheckId(folder);
+        const int pageLimit = 100;
+        var staged = new List<CatalogItem>();
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        int offset = 0, expected = -1;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        budget.CancelAfter(deadline);
+        static Rejected Fail(int code) => new(CatalogPage(code, 0, -1, -1, -1));
+        try
+        {
+            for (int page = 0; page < 1000; page++)
+            {
+                budget.Token.ThrowIfCancellationRequested();
+                string query = FormattableString.Invariant($"Users/{Uri.EscapeDataString(user)}/Items?ParentId={Uri.EscapeDataString(folder)}&Recursive=true&IncludeItemTypes=Movie,Series&SortBy=SortName&SortOrder=Ascending&StartIndex={offset}&Limit={pageLimit}&EnableTotalRecordCount=true");
+                using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(_baseUri, query));
+                request.Headers.Add("X-Emby-Token", token);
+                using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, budget.Token);
+                int status = (int)response.StatusCode;
+                if (status != 200) throw Fail(status);
+                using var json = await ReadAsync(response, budget.Token);
+                var body = json.RootElement;
+                if (body.ValueKind != JsonValueKind.Object) throw Fail(200);
+                if (body.TryGetProperty("ErrorCode", out var error) &&
+                    error.ValueKind != JsonValueKind.Null &&
+                    (error.ValueKind != JsonValueKind.String || !string.IsNullOrEmpty(error.GetString())))
+                    throw Fail(500);
+                if (!body.TryGetProperty("Items", out var items) || items.ValueKind != JsonValueKind.Array ||
+                    !body.TryGetProperty("TotalRecordCount", out var length) ||
+                    length.ValueKind != JsonValueKind.Number || !length.TryGetInt32(out int total))
+                    throw Fail(200);
+                int next = CatalogPage(200, offset, expected, total, items.GetArrayLength());
+                if (next < 0) throw new Rejected(next);
+                foreach (var row in items.EnumerateArray())
+                {
+                    string? id = Field(row, "Id"), title = Field(row, "Name"), type = Field(row, "Type");
+                    if (string.IsNullOrWhiteSpace(id) || id.Length > 256 || !ids.Add(id) ||
+                        string.IsNullOrWhiteSpace(title) || title.Length > 4096 || type is not ("Movie" or "Series"))
+                        throw Fail(200);
+                    staged.Add(new(id, title, type));
+                }
+                budget.Token.ThrowIfCancellationRequested();
+                if (next == 0) return staged.AsReadOnly();
+                (offset, expected) = (next, total);
+            }
+            throw Fail(200);
+        }
+        catch (OperationCanceledException) { throw Fail(cancel.IsCancellationRequested ? -2 : -1); }
+        catch (HttpRequestException) { throw Fail(-3); }
+        catch (JsonException) { throw Fail(200); }
+        catch (IOException) { throw Fail(-3); }
+
+        static string? Field(JsonElement body, string key) =>
+            body.ValueKind == JsonValueKind.Object && body.TryGetProperty(key, out var field) &&
+            field.ValueKind == JsonValueKind.String ? field.GetString() : null;
+    }
 
     public async Task<Playback> ResolveAsync(string item, string user, string? requested, CancellationToken cancel)
     {

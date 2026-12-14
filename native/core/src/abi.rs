@@ -123,3 +123,29 @@ mod preference_test {
         }
     }
 }
+
+#[no_mangle]
+pub extern "C" fn viora_catalog_page_v1(
+    status: i32,
+    offset: i32,
+    expected_total: i32,
+    reported_total: i32,
+    count: i32,
+) -> i32 {
+    crate::catalog::next_page(status, offset, expected_total, reported_total, count)
+        .map(|next| next.unwrap_or(0))
+        .unwrap_or_else(|e| e as i32)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_catalogPage(
+    _: *mut c_void,
+    _: *mut c_void,
+    status: i32,
+    offset: i32,
+    expected_total: i32,
+    reported_total: i32,
+    count: i32,
+) -> i32 {
+    viora_catalog_page_v1(status, offset, expected_total, reported_total, count)
+}

@@ -16,6 +16,10 @@ int64_t viora_local_resume_ms_v1(int64_t stored_ms, int64_t duration_ms, int32_t
  * means invalid body, 0 empty array. Requested index -2 defaults, -1 missing.
  * Returns zero-based index or negative ResolveError (emby_playback.rs). */
 int32_t viora_emby_select_v1(int32_t status, int32_t provider_failure, int32_t count, int32_t requested_index);
+/* -1 totals/count mean missing. Initial page uses expected_total -1. Returns
+ * 0 for complete, a strictly advancing offset, or a negative ResolveError. */
+int32_t viora_catalog_page_v1(int32_t status, int32_t offset, int32_t expected_total,
+                              int32_t reported_total, int32_t count);
 /* Returns -1 for negative/overflowing input. */
 int64_t viora_report_ticks_v1(int64_t position_ms);
 /* Supported seconds: 5, 10, 15, 30. Returns milliseconds, or -1. */

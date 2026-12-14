@@ -63,6 +63,38 @@ Check(server.Stops.TryDequeue(out recorded) && recorded == 4_560_000, "server di
 try { await client.StopAsync(play, long.MaxValue, default); throw new Exception("Accepted overflowing progress"); }
 catch (ArgumentOutOfRangeException) { }
 Check(server.Stops.IsEmpty, "auto-retried or dispatched unrepresentable progress");
+var shelf = await client.ReadCatalogAsync("viewer", "ok", default);
+Check(shelf.Select(x => x.Id).SequenceEqual(new[] { "m1", "s2", "m3" }), "wrong offset or order");
+Check(shelf[1].Type == "Series", "wrong row type");
+foreach (var (scenario, code) in new (string, int)[] {
+    ("duplicate", -9), ("changed", -9), ("short", -9), ("missing-total", -9),
+    ("missing-items", -9), ("overshoot", -9), ("auth", -5), ("server-error", -8),
+    ("slow", -2), ("cancel", -3)
+})
+{
+    var previous = shelf;
+    using var catalogCancel = new CancellationTokenSource();
+    try
+    {
+        var pending = (scenario == "slow" ? shortDeadline : client)
+            .ReadCatalogAsync("viewer", scenario, catalogCancel.Token);
+        if (scenario == "cancel")
+        {
+            await server.CatalogPauseEntered.Task.WaitAsync(TimeSpan.FromSeconds(4));
+            catalogCancel.Cancel();
+        }
+        shelf = await pending;
+    }
+    catch (Client.Rejected ex) when (ex.Code == code)
+    {
+        Check(ReferenceEquals(previous, shelf), "partial rows replaced prior catalog");
+        continue;
+    }
+    throw new InvalidOperationException($"Catalog failure not rejected: {scenario}");
+}
+Check((await client.ReadCatalogAsync("viewer", "empty", default)).Count == 0, "explicit empty rejected");
+Console.WriteLine("Catalog loopback: correct short-page offsets and 10 failures rejected without replacing earlier rows.");
+
 Console.WriteLine("Emby/Jellyfin loopback passed: selected version, MP4 bytes/range, 13 negative paths, tick conversion and lost stop acknowledgement.");
 
 static void Check(bool ok, string name)
@@ -89,6 +121,7 @@ sealed class Fixture : IDisposable
     public Uri BaseUri { get; }
     public ConcurrentQueue<long> Stops { get; } = new();
     public int Redirects => Volatile.Read(ref _redirects);
+    public TaskCompletionSource CatalogPauseEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource HeaderEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource BodyEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -164,6 +197,49 @@ sealed class Fixture : IDisposable
                         reply.ContentLength64 = 0;
                         return;
                 }
+            }
+            if (context.Request.HttpMethod == "GET" && path == "/fixture/Users/viewer/Items")
+            {
+                var query = context.Request.QueryString;
+                if (context.Request.Headers["X-Emby-Token"] != "synthetic")
+                { reply.StatusCode = 401; return; }
+                if (query["Limit"] != "100" || query["EnableTotalRecordCount"] != "true" ||
+                    query["IncludeItemTypes"] != "Movie,Series")
+                { reply.StatusCode = 400; return; }
+                const string first = """{"TotalRecordCount":3,"Items":[{"Id":"m1","Name":"One","Type":"Movie"},{"Id":"s2","Name":"Two","Type":"Series"}]}""";
+                const string last = """{"TotalRecordCount":3,"Items":[{"Id":"m3","Name":"Three","Type":"Movie"}]}""";
+                var scenario = query["ParentId"];
+                switch (query["StartIndex"])
+                {
+                    case "0":
+                        json = scenario == "empty" ? """{"TotalRecordCount":0,"Items":[]}""" : first;
+                        break;
+                    case "2":
+                        if (scenario == "auth") { reply.StatusCode = 401; return; }
+                        if (scenario is "slow" or "cancel")
+                        {
+                            if (scenario == "cancel") CatalogPauseEntered.TrySetResult();
+                            await Task.Delay(900);
+                        }
+                        json = scenario switch
+                        {
+                            "duplicate" => last.Replace("m3", "m1", StringComparison.Ordinal),
+                            "changed" => last.Replace("Count\":3", "Count\":4", StringComparison.Ordinal),
+                            "short" => """{"TotalRecordCount":3,"Items":[]}""",
+                            "missing-total" => """{"Items":[]}""",
+                            "missing-items" => """{"TotalRecordCount":3}""",
+                            "overshoot" => first,
+                            "server-error" => """{"ErrorCode":"BackendError"}""",
+                            _ => last
+                        };
+                        break;
+                    default: reply.StatusCode = 400; return;
+                }
+                var page = Encoding.UTF8.GetBytes(json);
+                reply.ContentType = "application/json";
+                reply.ContentLength64 = page.Length;
+                await reply.OutputStream.WriteAsync(page);
+                return;
             }
             if (context.Request.HttpMethod != "POST" || context.Request.Headers["X-Emby-Token"] != "synthetic")
             {

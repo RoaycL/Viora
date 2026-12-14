@@ -1,5 +1,6 @@
-//! Playback policy only. No media bytes, network, UI, persistent store or account secrets.
+//! Native media policy only. No media bytes, network, UI, persistent store or account secrets.
 mod abi;
+pub mod catalog;
 pub mod emby_playback;
 pub mod grouping;
 pub mod progress;
