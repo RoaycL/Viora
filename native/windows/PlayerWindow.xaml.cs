@@ -50,7 +50,9 @@ public sealed partial class PlayerWindow : Window
         PreviewScale.ScaleX = PreviewScale.ScaleY = Math.Max(.6, args.NewSize.Width / 2240);
     }
 
-    private async void OpenFile(object sender, RoutedEventArgs args)
+    private async void OpenFile(object sender, RoutedEventArgs args) => await ChooseFileAsync();
+
+    internal async System.Threading.Tasks.Task ChooseFileAsync()
     {
         if (!OpenButton.IsEnabled || _closed) return;
         CancelPreview();

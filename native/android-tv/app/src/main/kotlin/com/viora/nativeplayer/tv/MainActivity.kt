@@ -5,20 +5,39 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.View
+import android.util.TypedValue
 import android.widget.Button
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.addCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import java.io.File
+import java.text.DateFormat
+import java.util.Date
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     private val back = TvBack()
     private var exitHint: Toast? = null
     private lateinit var status: TextView
+    private val tabs = linkedMapOf<TvShellPage, Button>()
+    private val main = Handler(Looper.getMainLooper())
+    private var selection = TvShellPage.HOME
+    private var focusPreview: Runnable? = null
+    private val clockTick = object : Runnable {
+        override fun run() {
+            findViewById<TextView>(R.id.home_clock).text = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date())
+            main.postDelayed(this, 10_000)
+        }
+    }
+    private var rememberedContent = R.id.open
     private val selectVideo = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
@@ -35,11 +54,16 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.home)
         onBackPressedDispatcher.addCallback(this) {
-            if (back.system(SystemClock.uptimeMillis())) confirmExit()
+            if (back.system(SystemClock.uptimeMillis())) navigateBack()
         }
         status = findViewById(R.id.status)
         val choose = findViewById<Button>(R.id.open)
         val sample = findViewById<Button>(R.id.sample)
+        bindNavigation(choose, sample)
+        savedInstanceState?.getString("shellPage")?.let { name ->
+            TvShellPage.entries.firstOrNull { it.name == name }?.let(::showPage)
+        }
+        rememberedContent = savedInstanceState?.getInt("contentFocus") ?: R.id.open
         choose.setOnClickListener {
             status.setText(R.string.instructions)
             try {
@@ -65,11 +89,137 @@ class MainActivity : ComponentActivity() {
             if (file.isFile && file.canRead()) open(Uri.fromFile(file))
             else status.text = getString(R.string.no_sample, file.absolutePath)
         }
-        if (savedInstanceState == null) choose.requestFocus()
+        if (selection == TvShellPage.HOME) {
+            (if (rememberedContent == R.id.sample) sample else choose).requestFocus()
+        } else tabs[selection]?.requestFocus()
     }
 
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
-        back.dispatch(event, ::confirmExit) || super.dispatchKeyEvent(event)
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (back.dispatch(event, ::navigateBack)) return true
+        val page = tabs.entries.firstOrNull { it.value === currentFocus }?.key
+        if (page != null && event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && page == TvShellPage.HOME) {
+                showPage(page)
+                findViewById<View>(rememberedContent).requestFocus()
+            }
+            return true // no empty page steals focus from the tabs
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun bindNavigation(choose: Button, sample: Button) {
+        val strip = findViewById<LinearLayout>(R.id.home_tabs)
+        val right = findViewById<LinearLayout>(R.id.home_right)
+        (TvShellLayout.tabs + TvShellPage.SEARCH).forEach { page ->
+            val button = Button(this).apply {
+                id = View.generateViewId()
+                setText(label(page))
+                isAllCaps = false
+                isFocusable = true
+                setBackgroundResource(R.drawable.home_tab)
+                setMinWidth(0)
+                minimumWidth = 0
+                setOnClickListener {
+                    cancelTabPreview()
+                    showPage(page)
+                    if (page == TvShellPage.HOME) findViewById<View>(rememberedContent).requestFocus()
+                }
+                setOnFocusChangeListener { _, focused ->
+                    if (!focused) return@setOnFocusChangeListener
+                    cancelTabPreview()
+                    if (TvShellLayout.preview(page)) {
+                        val action = Runnable { if (hasFocus()) showPage(page) }
+                        focusPreview = action
+                        main.postDelayed(action, TvShellLayout.focusDelayMs)
+                    }
+                }
+            }
+            tabs[page] = button
+            (if (page == TvShellPage.SEARCH) right else strip).addView(button)
+        }
+        val sequence = tabs.values.toList()
+        sequence.forEachIndexed { i, button ->
+            button.nextFocusLeftId = sequence.getOrNull(i - 1)?.id ?: button.id
+            button.nextFocusRightId = sequence.getOrNull(i + 1)?.id ?: button.id
+            button.nextFocusUpId = button.id
+            button.nextFocusDownId = button.id
+        }
+        choose.nextFocusUpId = tabs.getValue(TvShellPage.HOME).id
+        listOf(choose, sample).forEach { button ->
+            button.setOnFocusChangeListener { _, focus ->
+                if (focus) { rememberedContent = button.id; cancelTabPreview() }
+            }
+        }
+        val shell = findViewById<View>(R.id.home_shell)
+        shell.addOnLayoutChangeListener { _, left, _, rightEdge, _, oldLeft, _, oldRight, _ ->
+            if (rightEdge - left != oldRight - oldLeft) layoutShell(rightEdge - left)
+        }
+        showPage(TvShellPage.HOME)
+    }
+
+    private fun layoutShell(width: Int) {
+        if (width <= 0) return
+        fun px(value: Int) = (width * (value / TvShellLayout.width.toFloat())).roundToInt()
+        val bar = findViewById<View>(R.id.top_bar)
+        bar.layoutParams = bar.layoutParams.apply { height = px(TvShellLayout.topBar) }
+        bar.setPadding(px(TvShellLayout.safeH), 0, px(TvShellLayout.safeH), 0)
+        val content = findViewById<View>(R.id.home_content)
+        content.setPadding(px(TvShellLayout.safeH), px(TvShellLayout.pageGap), px(TvShellLayout.safeH), 0)
+        findViewById<View>(R.id.home_logo).layoutParams =
+            findViewById<View>(R.id.home_logo).layoutParams.apply { this.width = px(44); height = px(44) }
+        findViewById<TextView>(R.id.home_clock).setTextSize(TypedValue.COMPLEX_UNIT_PX, px(24).toFloat())
+        tabs.values.forEach { button ->
+            button.setPadding(px(18), 0, px(18), 0)
+            button.setTextSize(TypedValue.COMPLEX_UNIT_PX, px(30).toFloat())
+            button.layoutParams = button.layoutParams.apply { height = px(56) }
+        }
+    }
+
+    private fun label(page: TvShellPage): Int = when (page) {
+        TvShellPage.HOME -> R.string.nav_home
+        TvShellPage.LIBRARY -> R.string.nav_library
+        TvShellPage.FAVORITES -> R.string.nav_favorites
+        TvShellPage.HISTORY -> R.string.nav_history
+        TvShellPage.DOWNLOADS -> R.string.nav_downloads
+        TvShellPage.SETTINGS -> R.string.nav_settings
+        TvShellPage.SEARCH -> R.string.nav_search
+    }
+
+    private fun showPage(page: TvShellPage) {
+        selection = page
+        tabs.forEach { (key, view) ->
+            view.isSelected = key == page
+            view.setTextColor(if (key == page) -1 else 0xC7FFFFFF.toInt())
+        }
+        findViewById<TextView>(R.id.home_title).setText(if (page == TvShellPage.HOME) R.string.title else label(page))
+        findViewById<View>(R.id.home_actions).visibility = if (page == TvShellPage.HOME) View.VISIBLE else View.GONE
+        status.setText(if (page == TvShellPage.HOME) R.string.instructions else R.string.native_unavailable)
+    }
+
+    private fun cancelTabPreview() {
+        focusPreview?.let(main::removeCallbacks)
+        focusPreview = null
+    }
+
+    private fun navigateBack() {
+        if (selection != TvShellPage.HOME) {
+            cancelTabPreview()
+            showPage(TvShellPage.HOME)
+            tabs[TvShellPage.HOME]?.requestFocus()
+        } else confirmExit()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        main.removeCallbacks(clockTick)
+        clockTick.run()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("shellPage", selection.name)
+        outState.putInt("contentFocus", rememberedContent)
+        super.onSaveInstanceState(outState)
+    }
 
     private fun confirmExit() {
         if (back.confirmExit(SystemClock.uptimeMillis())) {
@@ -82,6 +232,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         back.reset()
+        cancelTabPreview()
+        main.removeCallbacks(clockTick)
         exitHint?.cancel()
         exitHint = null
         super.onPause()

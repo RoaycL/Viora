@@ -10,7 +10,7 @@ public partial class App : Application
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
-        _window = new PlayerWindow();
+        _window = new ShellWindow();
         _window.Activate();
     }
 }

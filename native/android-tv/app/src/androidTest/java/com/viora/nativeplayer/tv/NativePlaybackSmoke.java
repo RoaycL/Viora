@@ -7,6 +7,9 @@ import android.graphics.Bitmap;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.view.KeyEvent;
+import android.widget.TextView;
 import android.view.PixelCopy;
 import android.view.SurfaceView;
 
@@ -41,8 +44,9 @@ public final class NativePlaybackSmoke extends Instrumentation {
     @Override public void onStart() {
         var result = new Bundle();
         try {
+            verifyShell();
             runSmoke();
-            result.putString("stream", "\nViora: Media3 rendered a nonblank frame from loopback HTTP.\n");
+            result.putString("stream", "\nViora: TV navigation and Media3 nonblank frame verified.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
@@ -50,6 +54,42 @@ public final class NativePlaybackSmoke extends Instrumentation {
             result.putString("viora_native_smoke", "failed");
             finish(Activity.RESULT_CANCELED, result);
         }
+    }
+
+    private void verifyShell() throws Exception {
+        var intent = new Intent(getTargetContext(), MainActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        var activity = startActivitySync(intent);
+        try {
+            awaitShell(activity, R.string.title, R.id.open);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+            awaitShell(activity, R.string.nav_library, 0);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(activity, R.string.nav_library, 0);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+            awaitShell(activity, R.string.title, 0);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(activity, R.string.title, R.id.open);
+        } finally {
+            runOnMainSync(activity::finish);
+        }
+    }
+
+    private void awaitShell(Activity activity, int titleId, int focusId) throws Exception {
+        long end = SystemClock.uptimeMillis() + 4000;
+        while (SystemClock.uptimeMillis() < end) {
+            var ok = new java.util.concurrent.atomic.AtomicBoolean();
+            runOnMainSync(() -> {
+                var title = (TextView) activity.findViewById(R.id.home_title);
+                var focus = activity.getCurrentFocus();
+                ok.set(title != null && title.getText().toString().contentEquals(activity.getText(titleId))
+                        && focus != null && (focusId == 0 || focus.getId() == focusId));
+            });
+            if (ok.get()) return;
+            SystemClock.sleep(40);
+        }
+        throw new IllegalStateException("TV shell title/focus did not settle: " + activity.getText(titleId));
     }
 
     private void runSmoke() throws Exception {

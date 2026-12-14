@@ -19,9 +19,11 @@
   <ItemGroup>
     <Content Include="$(VioraRustDll)" Link="viora_core.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Compile Remove="tests/**/*.cs" />
-    <Content Include="../../assets/fonts/MiSans-700.ttf;../../assets/fonts/MiSans-LICENSE.txt"
+    <Content Include="../../assets/fonts/MiSans-400.ttf;../../assets/fonts/MiSans-700.ttf;../../assets/fonts/MiSans-LICENSE.txt"
              Link="Assets/Fonts/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest"
              CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="../../assets/images/app_icon.png" Link="Assets/Images/app_icon.png"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.2" />
   </ItemGroup>
   <Target Name="RequireVioraRustCore" BeforeTargets="PrepareForBuild">

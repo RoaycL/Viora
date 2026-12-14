@@ -96,7 +96,19 @@ jobs:
           scripts/native/build-tv-rust.sh "$ndk/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64"
       - name: Test and build native TV debug APK
         working-directory: native/android-tv
-        run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/viora-gradle.log"
+          for attempt in 1 2 3; do
+            if gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest 2>&1 | tee "$log"; then
+              exit 0
+            fi
+            # Maven Central occasionally rate-limits CI; never retry a test assertion.
+            if [[ "$attempt" == 3 ]] || ! grep -Eq "repo\.maven\.apache\.org.*Received status code (429|50[0234])" "$log"; then
+              exit 1
+            fi
+            sleep "$((15 * attempt))"
+          done
       - name: Verify Android package contents
         run: python3 -B scripts/native/verify_artifact.py android-tv native/android-tv/app/build/outputs/apk/debug/app-debug.apk --require-rust
       - name: Verify first nonblank frame in Android emulator
@@ -121,6 +133,8 @@ jobs:
         run: dotnet run --file native/windows/tests/VerifySeek.cs -- native/fixtures/playback-contract-v1.json native/core/target/release/viora_core.dll
       - name: Check Windows bookmark handling
         run: dotnet run --file native/windows/tests/VerifyResume.cs
+      - name: Check Windows shell layout tokens
+        run: dotnet run --file native/windows/tests/VerifyShellLayout.cs
       - name: Compile XAML and stage independent native app
         shell: pwsh
         run: |

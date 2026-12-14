@@ -1,0 +1,230 @@
+using System;
+using System.Collections.Generic;
+using Microsoft.UI;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Windows.System;
+using Windows.UI;
+
+namespace Viora.WinUI;
+
+/// <summary>Native preview shell. Only the local player is connected at this stage.</summary>
+internal sealed class ShellWindow : Window
+{
+    private readonly Grid _root = new();
+    private readonly Border _rail = new();
+    private readonly StackPanel _pages = new() { Spacing = 14 };
+    private readonly StackPanel _view = new() { Spacing = 18 };
+    private readonly StackPanel _top = new() { Orientation = Orientation.Horizontal, Spacing = 16 };
+    private readonly TextBlock _clock = new() { VerticalAlignment = VerticalAlignment.Center };
+    private readonly Button _search = new();
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _timer;
+    private readonly List<(ShellPage Page, Button Button, TextBlock Label)> _nav = [];
+    private ShellPage _selected = ShellPage.Home;
+    private PlayerWindow? _playerWindow;
+    private Control? _pageFocus;
+    private bool _hover, _keyboard = true, _exiting;
+
+    private static readonly SolidColorBrush White = new(Colors.White);
+    private static readonly SolidColorBrush Secondary = new(Color.FromArgb(0xC7, 255, 255, 255));
+    private static readonly SolidColorBrush Accent = new(Color.FromArgb(255, 0xA9, 0xB6, 0xFF));
+    private static readonly SolidColorBrush Active = new(Color.FromArgb(0x26, 255, 255, 255));
+    private static readonly SolidColorBrush Neutral = new(Colors.Transparent);
+    private static readonly FontFamily BodyFont = new("ms-appx:///Assets/Fonts/MiSans-400.ttf#MiSans");
+
+    public ShellWindow()
+    {
+        Title = "Viora · 原生预览";
+        _root.Background = new SolidColorBrush(Color.FromArgb(255, 7, 8, 11));
+        _root.SizeChanged += (_, _) => Layout();
+        _root.PreviewKeyDown += NavigateKeys;
+        _root.PointerMoved += (_, _) => { if (_keyboard) { _keyboard = false; Layout(); } };
+        _view.VerticalAlignment = VerticalAlignment.Top;
+        _top.HorizontalAlignment = HorizontalAlignment.Right;
+        _top.VerticalAlignment = VerticalAlignment.Top;
+        _clock.Foreground = Secondary;
+        _clock.FontFamily = BodyFont;
+        _clock.FontSize = 19;
+        _search.Content = new SymbolIcon(Symbol.Find);
+        _search.Foreground = White;
+        AutomationProperties.SetName(_search, ShellLayout.Label(ShellPage.Search));
+        _search.Click += (_, _) => Show(ShellPage.Search);
+        AddAccelerator(_search, VirtualKey.F, VirtualKeyModifiers.Control, () => Show(ShellPage.Search));
+        _top.Children.Add(_clock);
+        _top.Children.Add(_search);
+
+        _rail.HorizontalAlignment = HorizontalAlignment.Left;
+        _rail.Background = new SolidColorBrush(Color.FromArgb(255, 0x14, 0x16, 0x1E));
+        _rail.BorderBrush = new SolidColorBrush(Color.FromArgb(0x17, 255, 255, 255));
+        _rail.BorderThickness = new Thickness(1);
+        _rail.PointerEntered += (_, _) => { _hover = true; Layout(); };
+        _rail.PointerExited += (_, _) => { _hover = false; Layout(); };
+        _rail.GotFocus += (_, _) => Layout();
+        _rail.LostFocus += (_, _) => DispatcherQueue.TryEnqueue(Layout);
+
+        var navGrid = new Grid();
+        navGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        navGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        _pages.Children.Add(new Image
+        {
+            Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri("ms-appx:///Assets/Images/app_icon.png")),
+            Width = 44, Height = 44, HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 0, 0, 18),
+        });
+        AddPage(_pages, ShellPage.Home, Symbol.Home);
+        AddPage(_pages, ShellPage.Library, Symbol.Library);
+        AddPage(_pages, ShellPage.Favorites, Symbol.Favorite);
+        AddPage(_pages, ShellPage.History, Symbol.Clock);
+        AddPage(_pages, ShellPage.Downloads, Symbol.Download);
+        navGrid.Children.Add(new ScrollViewer { Content = _pages, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden });
+        var bottom = new StackPanel();
+        AddPage(bottom, ShellPage.Settings, Symbol.Setting);
+        Grid.SetRow(bottom, 1);
+        navGrid.Children.Add(bottom);
+        _rail.Child = navGrid;
+
+        _root.Children.Add(_view);
+        _root.Children.Add(_rail);
+        _root.Children.Add(_top);
+        Content = _root;
+        _timer = DispatcherQueue.CreateTimer();
+        _timer.Interval = TimeSpan.FromSeconds(1);
+        _timer.Tick += (_, _) => UpdateTime();
+        _timer.Start();
+        UpdateTime();
+        Closed += (_, _) =>
+        {
+            _exiting = true;
+            _timer.Stop();
+            _playerWindow?.Close();
+        };
+        Show(ShellPage.Home);
+    }
+
+    private void AddPage(Panel parent, ShellPage page, Symbol glyph)
+    {
+        var label = new TextBlock { Text = ShellLayout.Label(page), FontFamily = BodyFont, FontSize = 20 };
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
+        row.Children.Add(new SymbolIcon(glyph));
+        row.Children.Add(label);
+        var button = new Button { Content = row, HorizontalAlignment = HorizontalAlignment.Stretch, BorderThickness = new Thickness(0) };
+        AutomationProperties.SetName(button, label.Text);
+        button.Click += (_, _) => Show(page);
+        parent.Children.Add(button);
+        _nav.Add((page, button, label));
+    }
+
+    private void Show(ShellPage page)
+    {
+        _selected = page;
+        foreach (var item in _nav)
+        {
+            item.Button.Background = item.Page == page ? Active : Neutral;
+            item.Button.Foreground = item.Page == page ? White : Secondary;
+        }
+        _search.Background = page == ShellPage.Search ? Active : Neutral;
+        _view.Children.Clear();
+        _view.Children.Add(new TextBlock { Text = ShellLayout.Label(page), FontFamily = BodyFont, Foreground = White, FontSize = 40 });
+        _pageFocus = null;
+        if (page == ShellPage.Home)
+        {
+            _view.Children.Add(new TextBlock { Text = "本地播放", FontFamily = BodyFont, Foreground = Secondary, FontSize = 24 });
+            var play = new Button { Content = "打开视频", FontFamily = BodyFont };
+            play.Click += (_, _) => OpenPlayer();
+            AddAccelerator(play, VirtualKey.O, VirtualKeyModifiers.Control, OpenPlayer);
+            _view.Children.Add(play);
+            _pageFocus = play;
+        }
+        else
+        {
+            _view.Children.Add(new TextBlock
+            {
+                Text = "此页尚未接入原生预览；稳定版功能没有变更。",
+                FontFamily = BodyFont, Foreground = Secondary, FontSize = 19, TextWrapping = TextWrapping.Wrap,
+            });
+        }
+        Layout();
+    }
+
+    private void OpenPlayer()
+    {
+        if (_playerWindow is not null) { _playerWindow.Activate(); return; }
+        var window = new PlayerWindow();
+        _playerWindow = window;
+        window.Closed += (_, _) =>
+        {
+            _playerWindow = null;
+            if (_exiting) return;
+            Activate();
+            _pageFocus?.Focus(FocusState.Programmatic);
+        };
+        window.Activate();
+        window.DispatcherQueue.TryEnqueue(async () => await window.ChooseFileAsync());
+    }
+
+    private bool OnRail() =>
+        FocusManager.GetFocusedElement(_root.XamlRoot) is DependencyObject node &&
+        IsDescendant(node, _rail);
+
+    private static bool IsDescendant(DependencyObject? node, DependencyObject root)
+    {
+        while (node is not null)
+        {
+            if (node == root) return true;
+            node = VisualTreeHelper.GetParent(node);
+        }
+        return false;
+    }
+
+    private void NavigateKeys(object sender, KeyRoutedEventArgs args)
+    {
+        if (args.Key is not (VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down)) return;
+        _keyboard = true;
+        if (OnRail())
+        {
+            if (args.Key == VirtualKey.Right && _pageFocus is not null)
+                args.Handled = _pageFocus.Focus(FocusState.Keyboard);
+            else if (args.Key is VirtualKey.Up or VirtualKey.Down)
+            {
+                var focused = FocusManager.GetFocusedElement(_root.XamlRoot);
+                int i = _nav.FindIndex(x => ReferenceEquals(x.Button, focused));
+                if (i >= 0)
+                {
+                    int j = Math.Clamp(i + (args.Key == VirtualKey.Up ? -1 : 1), 0, _nav.Count - 1);
+                    args.Handled = _nav[j].Button.Focus(FocusState.Keyboard);
+                }
+            }
+        }
+        else if (args.Key == VirtualKey.Left)
+        {
+            var item = _nav.Find(x => x.Page == _selected);
+            args.Handled = (item.Button ?? _nav[0].Button).Focus(FocusState.Keyboard);
+        }
+        Layout();
+    }
+
+    private void Layout()
+    {
+        double s = ShellLayout.Scale(_root.ActualWidth), left = ShellLayout.ContentLeft * s;
+        var expanded = _hover || (_keyboard && _root.XamlRoot is not null && OnRail());
+        _rail.Width = (expanded ? ShellLayout.RailExpanded : ShellLayout.RailCollapsed) * s;
+        _rail.Margin = new Thickness(ShellLayout.RailLeft * s, ShellLayout.SafeTop * s, 0, ShellLayout.SafeTop * s);
+        _rail.Padding = new Thickness(16 * s, 28 * s, 16 * s, 28 * s);
+        _rail.CornerRadius = new CornerRadius(24 * s);
+        foreach (var item in _nav) item.Label.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+        _view.Margin = new Thickness(left, ShellLayout.PageTop * s, ShellLayout.SafeRight * s, 0);
+        _top.Margin = new Thickness(0, ShellLayout.SafeTop * s, ShellLayout.SafeRight * s, 0);
+    }
+
+    private void UpdateTime() => _clock.Text = DateTime.Now.ToString("HH:mm");
+
+    private static void AddAccelerator(UIElement control, VirtualKey key, VirtualKeyModifiers modifiers, Action action)
+    {
+        var accelerator = new KeyboardAccelerator { Key = key, Modifiers = modifiers };
+        accelerator.Invoked += (_, args) => { action(); args.Handled = true; };
+        control.KeyboardAccelerators.Add(accelerator);
+    }
+}

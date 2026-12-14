@@ -23,4 +23,12 @@
     <string name="confirm_exit">再按一次返回键退出 Viora</string>
     <string name="duration_unknown">片源时长未知，暂时无法按百分比跳转。</string>
     <string name="core_unavailable">无法加载 Viora Rust 播放核心，请重新安装完整安装包。</string>
+    <string name="nav_home">首页</string>
+    <string name="nav_library">资源库</string>
+    <string name="nav_favorites">收藏</string>
+    <string name="nav_history">观看记录</string>
+    <string name="nav_downloads">下载</string>
+    <string name="nav_settings">设置</string>
+    <string name="nav_search">搜索</string>
+    <string name="native_unavailable">此页尚未接入原生预览；稳定版功能没有变更。</string>
 </resources>
