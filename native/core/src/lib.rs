@@ -1,5 +1,6 @@
 //! Playback policy only. No media bytes, network, UI, persistent store or account secrets.
 mod abi;
+pub mod emby_playback;
 pub mod grouping;
 pub mod progress;
 pub mod sources;
@@ -67,11 +68,18 @@ pub struct ReportTimes {
 pub fn report_times(position_ms: u64) -> Result<ReportTimes, &'static str> {
     let ticks = i64::try_from(position_ms)
         .ok()
-        .and_then(|v| v.checked_mul(10_000))
+        .and_then(emby_report_ticks)
         .ok_or("position_ms exceeds the Emby/Jellyfin signed tick range")?;
     Ok(ReportTimes {
         emby_jellyfin_ticks: ticks,
         plex_ms: position_ms.to_string(),
         fnos_seconds: position_ms / 1_000,
     })
+}
+
+pub(crate) fn emby_report_ticks(position_ms: i64) -> Option<i64> {
+    if position_ms < 0 {
+        return None;
+    }
+    position_ms.checked_mul(10_000)
 }

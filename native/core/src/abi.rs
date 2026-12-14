@@ -22,6 +22,22 @@ pub extern "C" fn viora_local_resume_ms_v1(stored: i64, duration: i64, seekable:
 }
 
 #[no_mangle]
+pub extern "C" fn viora_emby_select_v1(
+    status: i32,
+    provider_failure: i32,
+    count: i32,
+    requested_index: i32,
+) -> i32 {
+    crate::emby_playback::select_index(status, provider_failure, count, requested_index)
+        .unwrap_or_else(|e| e as i32)
+}
+
+#[no_mangle]
+pub extern "C" fn viora_report_ticks_v1(position_ms: i64) -> i64 {
+    crate::emby_report_ticks(position_ms).unwrap_or(-1)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_abiVersion(
     _: *mut c_void,
     _: *mut c_void,

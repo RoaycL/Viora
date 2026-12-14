@@ -12,6 +12,13 @@ int64_t viora_seek_ms_v1(int64_t base_ms, int64_t delta_ms, int64_t duration_ms)
 /* seekable must be 0/1; returns -1 otherwise. Never seek to a negative result. */
 int64_t viora_local_resume_ms_v1(int64_t stored_ms, int64_t duration_ms, int32_t seekable);
 
+/* Status: HTTP code, -1 timeout, -2 cancelled or -3 transport. Count -1
+ * means invalid body, 0 empty array. Requested index -2 defaults, -1 missing.
+ * Returns zero-based index or negative ResolveError (emby_playback.rs). */
+int32_t viora_emby_select_v1(int32_t status, int32_t provider_failure, int32_t count, int32_t requested_index);
+/* Returns -1 for negative/overflowing input. */
+int64_t viora_report_ticks_v1(int64_t position_ms);
+
 #ifdef __cplusplus
 }
 #endif
