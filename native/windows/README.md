@@ -26,7 +26,12 @@ if ($LASTEXITCODE) { throw 'WinUI publish failed' }
 dotnet run --file native/windows/tests/VerifySeek.cs -- native/fixtures/playback-contract-v1.json native/core/target/release/viora_core.dll
 dotnet run --file native/windows/tests/VerifyResume.cs
 dotnet run --file native/windows/tests/VerifyShellLayout.cs
+dotnet run --file native/windows/tests/VerifyProviderDrafts.cs -- native/core/target/release/viora_core.dll
 ```
+
+## 服务器草稿
+
+Windows 原生资源库已有「添加服务器」和草稿编辑。新建选择 Emby、Jellyfin、Plex 或飞牛影视，填写显示名称后选择「保存草稿」。编辑和原版一样不更改服务类型。只在原生应用目录持久化类型和名称，重启后可编辑；当前不接入地址、线路、账号、认证、播放、同步或旧版迁移。合成测试使用临时文件；WinUI 窗口仍需实测新建、Esc 取消、从列表进入编辑、同一草稿重启保存。
 
 ## 对照原版：Windows 导航和返回
 

@@ -141,6 +141,8 @@ jobs:
         run: dotnet run --file native/windows/tests/VerifyLocalLibrary.cs
       - name: Check Windows catalog snapshot compatibility
         run: dotnet run --file native/windows/tests/VerifyCatalogPreview.cs
+      - name: Check WinUI server drafts through the Rust bridge
+        run: dotnet run --file native/windows/tests/VerifyProviderDrafts.cs -- native/core/target/release/viora_core.dll
       - name: Compile XAML and stage independent native app
         shell: pwsh
         run: |

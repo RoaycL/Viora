@@ -189,3 +189,11 @@ pub extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_playbackBufferByt
         i32::from(leanback),
     )
 }
+
+#[no_mangle]
+pub extern "C" fn viora_provider_draft_v1(provider_code: i32, label_utf8_bytes: i32) -> i32 {
+    match crate::provider_config::validate_provider_draft_v1(provider_code, label_utf8_bytes) {
+        Ok(_) => 0,
+        Err(error) => error as i32,
+    }
+}

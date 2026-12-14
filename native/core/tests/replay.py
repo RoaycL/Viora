@@ -30,6 +30,14 @@ def check_abi(binary, vectors):
     for low_ram, leanback in [(0, -1), (2, 1)]:
         if target(256, 512 << 20, 0, low_ram, leanback) != -1:
             raise ValueError("C ABI playback buffer accepted non-boolean flags")
+    draft = dll.viora_provider_draft_v1
+    draft.argtypes, draft.restype = [c.c_int32, c.c_int32], c.c_int32
+    for provider, size, status in [
+        (1, 1, 0), (2, len("家庭影院🎬".encode("utf-8")), 0), (3, 256, 0), (4, 2, 0),
+        (0, 3, -1), (5, 3, -1), (1, 0, -2), (4, -1, -2), (2, 257, -2),
+    ]:
+        if draft(provider, size) != status:
+            raise ValueError("C ABI provider draft mismatch")
     for stored, duration, flag, expected in [
         (100, 100, 1, 0), (100, 101, 1, 100), (top, -1, 1, top),
         (top, -1, 0, 0), (500, 999, 2, -1), (-9, 0, 1, 0),

@@ -1,4 +1,4 @@
-//! Validate the non-secret routing fields of a new native provider record.
+//! Validate non-secret drafts and routing fields for new native provider records.
 //! Not a legacy config importer, HTTP router, or credential parser.
 
 use std::collections::HashSet;
@@ -9,6 +9,35 @@ pub enum Provider {
     Jellyfin,
     Plex,
     Fnos,
+}
+
+/// Fixed error values used by the scalar C draft boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum ProviderDraftError {
+    UnknownProvider = -1,
+    InvalidLabelLength = -2,
+}
+
+/// Accept only the explicit V1 provider codes and a trimmed label of 1–256
+/// UTF-8 bytes. The host must validate encoding, trimming and controls first;
+/// it sends only the length, never the label itself. Success is metadata-only,
+/// not a ready-to-connect provider; registered lines require ProviderRouteV1.
+pub fn validate_provider_draft_v1(
+    provider_code: i32,
+    label_utf8_bytes: i32,
+) -> Result<Provider, ProviderDraftError> {
+    let provider = match provider_code {
+        1 => Provider::Emby,
+        2 => Provider::Jellyfin,
+        3 => Provider::Plex,
+        4 => Provider::Fnos,
+        _ => return Err(ProviderDraftError::UnknownProvider),
+    };
+    if !(1..=256).contains(&label_utf8_bytes) {
+        return Err(ProviderDraftError::InvalidLabelLength);
+    }
+    Ok(provider)
 }
 
 /// Diagnostics carry only a reason and, where applicable, a zero-based field
@@ -102,6 +131,49 @@ fn valid_line_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_codes_are_exact_and_do_not_imply_a_route() {
+        for (code, stable_name, provider) in [
+            (1, "emby", Provider::Emby),
+            (2, "jellyfin", Provider::Jellyfin),
+            (3, "plex", Provider::Plex),
+            (4, "fnos", Provider::Fnos),
+        ] {
+            assert_eq!(validate_provider_draft_v1(code, 1), Ok(provider));
+            assert_eq!(
+                ProviderRouteV1::validate(stable_name, &[], None).err(),
+                Some(ProviderConfigError::NoLines)
+            );
+            assert_eq!(
+                ProviderRouteV1::validate(stable_name, &["primary"], None)
+                    .unwrap()
+                    .provider(),
+                provider
+            );
+        }
+        for code in [i32::MIN, -1, 0, 5, i32::MAX] {
+            assert_eq!(
+                validate_provider_draft_v1(code, 1),
+                Err(ProviderDraftError::UnknownProvider)
+            );
+        }
+    }
+
+    #[test]
+    fn draft_label_boundary_is_utf8_bytes_and_never_wraps() {
+        let label = "放".repeat(85);
+        assert_eq!(label.len(), 255);
+        for size in [1, label.len() as i32, 256] {
+            assert_eq!(validate_provider_draft_v1(1, size), Ok(Provider::Emby));
+        }
+        for size in [i32::MIN, -1, 0, 257, i32::MAX] {
+            assert_eq!(
+                validate_provider_draft_v1(1, size),
+                Err(ProviderDraftError::InvalidLabelLength)
+            );
+        }
+    }
 
     #[test]
     fn provider_identifiers_match_the_stable_enum_without_silent_default() {

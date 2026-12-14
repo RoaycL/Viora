@@ -30,6 +30,11 @@ int64_t viora_preferred_seek_ms_v1(int32_t seconds);
 int32_t viora_playback_buffer_bytes_v1(int32_t requested_mib, int64_t heap_bytes,
                                        int64_t total_ram_bytes, int32_t low_ram_device,
                                        int32_t leanback);
+/* Metadata draft only, not a connection or route. Provider codes: Emby 1,
+ * Jellyfin 2, Plex 3, fnOS 4. Host checks normal UTF-8, trimming and control
+ * characters; only the trimmed UTF-8 byte length crosses this boundary.
+ * 0 valid, -1 unknown provider, -2 label length outside 1–256 bytes. */
+int32_t viora_provider_draft_v1(int32_t provider_code, int32_t label_utf8_bytes);
 
 #ifdef __cplusplus
 }

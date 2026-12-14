@@ -1,0 +1,190 @@
+using System;
+using System.IO;
+using System.Threading.Tasks;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
+using Microsoft.UI.Xaml.Controls;
+
+namespace Viora.WinUI;
+
+internal sealed partial class ShellWindow
+{
+    private readonly ProviderDraftStore _providerDrafts = ProviderDraftStore.ForNative();
+    private bool _draftDialogOpen;
+
+    private Button AddServerDrafts()
+    {
+        var section = new StackPanel { Spacing = 8 };
+        var add = new Button
+        {
+            Content = "添加服务器", FontFamily = BodyFont,
+            IsEnabled = false, AllowFocusWhenDisabled = true,
+        };
+        var status = new TextBlock
+        {
+            Text = "正在读取服务器草稿…", Foreground = Secondary,
+            FontFamily = BodyFont, TextWrapping = TextWrapping.Wrap,
+        };
+        AutomationProperties.SetLiveSetting(status, AutomationLiveSetting.Polite);
+        var items = new StackPanel { Spacing = 4 };
+        section.Children.Add(add);
+        section.Children.Add(status);
+        var scroll = new ScrollViewer
+        {
+            Content = items, MaxHeight = 128,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+        };
+        section.Children.Add(scroll);
+        _view.Children.Add(section);
+
+        bool IsCurrent() => !_exiting && IsDescendant(section, _view);
+
+        async Task Load(Guid? select = null, bool saved = false)
+        {
+            add.IsEnabled = false;
+            try
+            {
+                var drafts = await Task.Run(_providerDrafts.Read);
+                if (!IsCurrent()) return;
+                items.Children.Clear();
+                status.Text = drafts.Count >= ProviderDraftStore.Capacity
+                    ? "服务器草稿已达上限。仍可编辑已保存的草稿。"
+                    : saved ? "草稿已保存。尚未连接服务器。" : "仅保存服务器类型与显示名称，不连接服务器。";
+                add.IsEnabled = drafts.Count < ProviderDraftStore.Capacity;
+                Button? selected = null;
+                foreach (var draft in drafts)
+                {
+                    string text = $"{draft.Label}  ·  {ProviderName(draft.Provider)}  ·  未连接";
+                    var button = new Button
+                    {
+                        Content = new TextBlock { Text = text, TextTrimming = TextTrimming.CharacterEllipsis },
+                        HorizontalAlignment = HorizontalAlignment.Stretch,
+                        FontFamily = BodyFont,
+                    };
+                    AutomationProperties.SetName(button, $"编辑服务器草稿：{text}");
+                    button.Click += async (_, _) => await Edit(draft, button);
+                    items.Children.Add(button);
+                    if (draft.Id == select) selected = button;
+                }
+                if (selected is not null && !selected.Focus(FocusState.Programmatic))
+                {
+                    var root = _root.XamlRoot;
+                    var before = root is null ? null : Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(root);
+                    void FocusWhenLoaded(object sender, RoutedEventArgs _)
+                    {
+                        selected.Loaded -= FocusWhenLoaded;
+                        if (IsCurrent() && root is not null &&
+                            ReferenceEquals(before, Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(root)))
+                            selected.Focus(FocusState.Programmatic);
+                    }
+                    selected.Loaded += FocusWhenLoaded;
+                }
+            }
+            catch (Exception error) when (DraftFailure(error))
+            {
+                if (!IsCurrent()) return;
+                items.Children.Clear();
+                status.Text = "无法读取服务器草稿，未修改原文件。请检查应用数据目录后重新进入资源库。";
+            }
+        }
+
+        async Task Edit(ProviderDraft? prior, Button origin)
+        {
+            if (_draftDialogOpen || !IsCurrent() || _root.XamlRoot is not { } root) return;
+            _draftDialogOpen = true;
+            try
+            {
+                var name = new TextBox
+                {
+                    Header = "显示名称", Text = prior?.Label ?? "", MaxLength = 256,
+                    PlaceholderText = "例如：客厅媒体库",
+                };
+                var kind = new ComboBox
+                {
+                    Header = "服务器类型", HorizontalAlignment = HorizontalAlignment.Stretch,
+                    IsEnabled = prior is null,
+                };
+                foreach (var provider in Enum.GetValues<DraftProvider>()) kind.Items.Add(ProviderName(provider));
+                kind.SelectedIndex = (int)(prior?.Provider ?? DraftProvider.Emby) - 1;
+                var hint = new TextBlock
+                {
+                    Text = "这是服务器草稿。请勿填写地址、账号、密码或令牌。",
+                    FontFamily = BodyFont, Foreground = Secondary, TextWrapping = TextWrapping.Wrap,
+                };
+                AutomationProperties.SetLiveSetting(hint, AutomationLiveSetting.Polite);
+                var body = new StackPanel { Spacing = 12 };
+                body.Children.Add(kind);
+                body.Children.Add(name);
+                body.Children.Add(hint);
+                var dialog = new ContentDialog
+                {
+                    XamlRoot = root, FontFamily = BodyFont, Content = body,
+                    Title = prior is null ? "添加服务器" : "编辑服务器",
+                    PrimaryButtonText = "保存草稿", CloseButtonText = "取消",
+                    DefaultButton = ContentDialogButton.Primary,
+                };
+                bool saving = false;
+                ProviderDraft? saved = null;
+                dialog.Opened += (_, _) => (prior is null ? (Control)kind : name).Focus(FocusState.Programmatic);
+                dialog.Closing += (_, args) => { if (saving) args.Cancel = true; };
+                dialog.PrimaryButtonClick += async (_, args) =>
+                {
+                    var deferral = args.GetDeferral();
+                    saving = true;
+                    dialog.IsPrimaryButtonEnabled = false;
+                    try
+                    {
+                        var provider = (DraftProvider)(kind.SelectedIndex + 1);
+                        string label = name.Text;
+                        saved = await Task.Run(() => _providerDrafts.Save(prior, provider, label));
+                    }
+                    catch (ArgumentException)
+                    {
+                        args.Cancel = true;
+                        hint.Text = "请输入有效的显示名称（最多 256 个 UTF-8 字节），并选择服务器类型。";
+                        name.Focus(FocusState.Programmatic);
+                    }
+                    catch (Exception error) when (DraftFailure(error))
+                    {
+                        args.Cancel = true;
+                        hint.Text = "草稿未保存。请检查保存空间和权限；若草稿已在另一窗口编辑，请取消后重新进入资源库。";
+                    }
+                    finally
+                    {
+                        saving = false;
+                        dialog.IsPrimaryButtonEnabled = true;
+                        deferral.Complete();
+                    }
+                };
+                await dialog.ShowAsync();
+                if (IsCurrent())
+                {
+                    if (saved is not null) await Load(saved.Id, saved: true);
+                    else origin.Focus(FocusState.Programmatic);
+                }
+            }
+            catch (Exception error) when (error is InvalidOperationException or System.Runtime.InteropServices.COMException)
+            {
+                if (IsCurrent()) status.Text = "无法打开服务器草稿编辑窗口，请关闭其他弹窗后重试。";
+            }
+            finally { _draftDialogOpen = false; }
+        }
+
+        add.Click += async (_, _) => await Edit(null, add);
+        _ = Load();
+        return add;
+    }
+
+    private static bool DraftFailure(Exception error) => error is IOException or InvalidDataException
+        or UnauthorizedAccessException or DllNotFoundException or EntryPointNotFoundException or BadImageFormatException;
+
+    private static string ProviderName(DraftProvider provider) => provider switch
+    {
+        DraftProvider.Emby => "Emby",
+        DraftProvider.Jellyfin => "Jellyfin",
+        DraftProvider.Plex => "Plex",
+        DraftProvider.FnOs => "飞牛影视",
+        _ => throw new ArgumentOutOfRangeException(nameof(provider)),
+    };
+}

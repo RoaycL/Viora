@@ -17,7 +17,7 @@ using Windows.UI;
 namespace Viora.WinUI;
 
 /// <summary>Native preview shell for local playback and settings.</summary>
-internal sealed class ShellWindow : Window
+internal sealed partial class ShellWindow : Window
 {
     private readonly Grid _root = new();
     private readonly Border _rail = new();
@@ -44,6 +44,7 @@ internal sealed class ShellWindow : Window
 #endif
     private bool _writingPreference;
     private bool _choosingLibraryFile;
+    private Button? _localLibraryAdd;
     private readonly LocalVideoLibrary _library = new();
     private string? _libraryFeedback;
     private TextBlock? _preferenceNotice;
@@ -195,6 +196,7 @@ internal sealed class ShellWindow : Window
         _search.Background = page == ShellPage.Search ? Active : Neutral;
         _view.Children.Clear();
         _lastContent = null;
+        _localLibraryAdd = null;
         _steps.Clear();
         _preferenceNotice = null;
         _view.Children.Add(new TextBlock { Text = ShellLayout.Label(page), FontFamily = BodyFont, Foreground = White, FontSize = 40 });
@@ -311,7 +313,8 @@ internal sealed class ShellWindow : Window
     private void ShowLocalLibrary()
     {
         var add = new Button { Content = "添加本地视频", FontFamily = BodyFont, IsEnabled = !_choosingLibraryFile };
-        _pageFocus = add;
+        _pageFocus = AddServerDrafts();
+        _localLibraryAdd = add;
         _view.Children.Add(add);
         _view.Children.Add(new TextBlock
         {
@@ -372,7 +375,7 @@ internal sealed class ShellWindow : Window
                 if (!_exiting && _selected == ShellPage.Library)
                 {
                     Show(ShellPage.Library);
-                    _pageFocus?.Focus(FocusState.Programmatic);
+                    _localLibraryAdd?.Focus(FocusState.Programmatic);
                 }
             }
         };
@@ -464,7 +467,8 @@ internal sealed class ShellWindow : Window
 
     private void OnPointerPressed(object sender, PointerRoutedEventArgs args)
     {
-        if (_exiting || args.GetCurrentPoint(_root).Properties.PointerUpdateKind != PointerUpdateKind.XButton1Pressed) return;
+        if (_exiting || _draftDialogOpen ||
+            args.GetCurrentPoint(_root).Properties.PointerUpdateKind != PointerUpdateKind.XButton1Pressed) return;
         _keyboard = false;
         args.Handled = true;
         NavigateBack(false);
@@ -493,7 +497,7 @@ internal sealed class ShellWindow : Window
         static bool ModifierDown(VirtualKey key) =>
             (InputKeyboardSource.GetKeyStateForCurrentThread(key) & Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;
 
-        if (args.Handled || _exiting) return;
+        if (args.Handled || _exiting || _draftDialogOpen) return;
         var key = args.Key;
         if (key is not (VirtualKey.Escape or VirtualKey.GoBack or
             VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down)) return;
