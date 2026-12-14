@@ -47,14 +47,33 @@ for ((i=0; i<90; i++)); do
 done
 [[ $(adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]] || fail "boot timed out"
 [[ $(adb -s "$serial" shell getprop ro.kernel.qemu | tr -d '\r') == 1 ]] || fail "target is not an emulator"
-adb -s "$serial" shell input keyevent 82
 adb -s "$serial" install native/android-tv/app/build/outputs/apk/debug/app-debug.apk
 adb -s "$serial" install native/android-tv/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+adb -s "$serial" shell input keyevent KEYCODE_WAKEUP
+adb -s "$serial" shell svc power stayon true
+adb -s "$serial" shell input keyevent KEYCODE_MENU
+# Wait for the actual app window, not just the boot-completed property. A newly
+# booted TV image can still have another window receiving remote-control events.
+adb -s "$serial" shell am start -W -n com.viora.nativeplayer.tv/.MainActivity
+focused=false
+for ((i=0; i<30; i++)); do
+  state=$(adb -s "$serial" shell dumpsys window windows)
+  if grep -Eq 'mCurrentFocus=.*com[.]viora[.]nativeplayer[.]tv/.*MainActivity' <<< "$state"; then
+    focused=true
+    break
+  fi
+  sleep 1
+done
+if [[ $focused != true ]]; then
+  grep -E 'mCurrentFocus|mFocusedApp' <<< "$state" >&2 || true
+  fail "TV app did not get window focus before instrumentation"
+fi
 out="$RUNNER_TEMP/viora-instrumentation.txt"
 timeout 90 adb -s "$serial" shell am instrument -w -r \
   com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke | tr -d '\r' | tee "$out"
 if ! grep -Fxq 'INSTRUMENTATION_RESULT: viora_native_smoke=passed' "$out" ||
    ! grep -Fxq 'INSTRUMENTATION_CODE: -1' "$out"; then
+  adb -s "$serial" shell dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp' >&2 || true
   adb -s "$serial" logcat -d -s VioraTV MediaCodec ExoPlayerImpl >&2 || true
   exit 1
 fi
