@@ -64,7 +64,7 @@ jobs:
           dotnet-version: '10.0.405'
       - name: Verify provider transport against loopback (Linux)
         if: runner.os == 'Linux'
-        run: dotnet run --file native/windows/tests/VerifyEmbyPlayback.cs -- native/core/target/release/libviora_core.so
+        run: dotnet run --file native/windows/tests/VerifyEmbyPlayback.cs -- native/core/target/release/libviora_core.so native/fixtures/media/loopback.mp4
   android-tv:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

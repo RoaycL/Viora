@@ -10,16 +10,25 @@ using System.Text.Json;
 using Viora.WinUI;
 using Client = Viora.WinUI.EmbyPlaybackFixtureClient;
 
-if (args.Length != 1) throw new ArgumentException("Pass the path to the platform Rust core.");
+if (args.Length != 2) throw new ArgumentException("Pass the paths to the platform Rust core and synthetic MP4.");
 string library = Path.GetFullPath(args[0]);
 NativeLibrary.SetDllImportResolver(typeof(Client).Assembly, (name, _, _) =>
     name == "viora_core" ? NativeLibrary.Load(library) : IntPtr.Zero);
 
-using var server = new Fixture();
+var clip = File.ReadAllBytes(args[1]);
+Check(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(clip)).Equals(
+    "16b7614123344644d1f37a71d4b3f3333ae9d950d508c99599e6459ecfaabf54",
+    StringComparison.OrdinalIgnoreCase), "Unexpected test clip");
+using var server = new Fixture(clip);
 using var client = new Client(server.BaseUri, "synthetic", TimeSpan.FromSeconds(5));
 using var shortDeadline = new Client(server.BaseUri, "synthetic", TimeSpan.FromMilliseconds(250));
 var play = await client.ResolveAsync("movie", "viewer", "second", default);
 Check(play.Version == "second" && play.Session == "visit" && play.DurationMs == 120_003, "exact version/ticks");
+Check((await client.FetchFixtureClipAsync(play, null)).SequenceEqual(clip), "selected clip bytes");
+Check((await client.FetchFixtureClipAsync(play, (1024, 1055))).SequenceEqual(clip[1024..1056]), "selected clip byte range");
+try { await client.FetchFixtureClipAsync(play with { Version = "first" }, null); throw new Exception("Accepted the wrong stream"); }
+catch (InvalidDataException) { }
+
 await Reject(-11, () => client.ResolveAsync("movie", "viewer", "missing", default));
 await Reject(-9, () => client.ResolveAsync("missing-list", "viewer", null, default));
 await Reject(-9, () => client.ResolveAsync("duplicate", "viewer", null, default));
@@ -54,7 +63,7 @@ Check(server.Stops.TryDequeue(out recorded) && recorded == 4_560_000, "server di
 try { await client.StopAsync(play, long.MaxValue, default); throw new Exception("Accepted overflowing progress"); }
 catch (ArgumentOutOfRangeException) { }
 Check(server.Stops.IsEmpty, "auto-retried or dispatched unrepresentable progress");
-Console.WriteLine("Emby/Jellyfin loopback passed: selected version, 12 negative paths, tick conversion and lost stop acknowledgement.");
+Console.WriteLine("Emby/Jellyfin loopback passed: selected version, MP4 bytes/range, 13 negative paths, tick conversion and lost stop acknowledgement.");
 
 static void Check(bool ok, string name)
 {
@@ -76,14 +85,17 @@ sealed class Fixture : IDisposable
     private readonly Task _listen;
     private readonly ConcurrentBag<Task> _active = new();
     private int _redirects;
+    private readonly byte[] _clip;
     public Uri BaseUri { get; }
     public ConcurrentQueue<long> Stops { get; } = new();
     public int Redirects => Volatile.Read(ref _redirects);
     public TaskCompletionSource HeaderEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource BodyEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    public Fixture()
+    public Fixture(byte[] clip)
     {
+        if (clip.Length <= 1055) throw new ArgumentException("Fixture clip is too short.", nameof(clip));
+        _clip = clip;
         var probe = new TcpListener(IPAddress.Loopback, 0);
         probe.Start();
         BaseUri = new($"http://127.0.0.1:{((IPEndPoint)probe.LocalEndpoint).Port}/fixture/");
@@ -103,6 +115,9 @@ sealed class Fixture : IDisposable
     private async Task ServeAsync(HttpListenerContext context)
     {
         using var reply = context.Response;
+        // Keep protocol cases independent: a deliberately unread oversized
+        // response must not influence which connection serves the next case.
+        reply.KeepAlive = false;
         string path = context.Request.Url!.AbsolutePath;
         string json = Valid;
         try
@@ -112,6 +127,43 @@ sealed class Fixture : IDisposable
                 Interlocked.Increment(ref _redirects);
                 reply.StatusCode = 400;
                 return;
+            }
+            if (context.Request.HttpMethod == "GET" && path == "/fixture/Videos/movie/stream.mp4")
+            {
+                if (context.Request.Headers["X-Emby-Token"] != "synthetic")
+                {
+                    reply.StatusCode = 401;
+                    reply.ContentLength64 = 0;
+                    return;
+                }
+                if (context.Request.QueryString["MediaSourceId"] != "second" ||
+                    context.Request.QueryString["PlaySessionId"] != "visit" ||
+                    context.Request.QueryString["Static"] != "true")
+                {
+                    reply.StatusCode = 404;
+                    reply.ContentLength64 = 0;
+                    return;
+                }
+                reply.ContentType = "video/mp4";
+                reply.AddHeader("Accept-Ranges", "bytes");
+                switch (context.Request.Headers["Range"])
+                {
+                    case null:
+                        reply.ContentLength64 = _clip.Length;
+                        await reply.OutputStream.WriteAsync(_clip);
+                        return;
+                    case "bytes=1024-1055":
+                        reply.StatusCode = 206;
+                        reply.AddHeader("Content-Range", $"bytes 1024-1055/{_clip.Length}");
+                        reply.ContentLength64 = 32;
+                        await reply.OutputStream.WriteAsync(_clip.AsMemory(1024, 32));
+                        return;
+                    default:
+                        reply.StatusCode = 416;
+                        reply.AddHeader("Content-Range", $"bytes */{_clip.Length}");
+                        reply.ContentLength64 = 0;
+                        return;
+                }
             }
             if (context.Request.HttpMethod != "POST" || context.Request.Headers["X-Emby-Token"] != "synthetic")
             {
@@ -149,7 +201,11 @@ sealed class Fixture : IDisposable
             }
             switch (path.Split('/')[3])
             {
-                case "auth": reply.StatusCode = 401; return;
+                case "auth":
+                    reply.StatusCode = 401;
+                    reply.AddHeader("WWW-Authenticate", "Bearer realm=fixture");
+                    reply.ContentLength64 = 0;
+                    return;
                 case "redirect":
                     reply.StatusCode = 307;
                     reply.RedirectLocation = new Uri(BaseUri, "redirect-target").AbsoluteUri;

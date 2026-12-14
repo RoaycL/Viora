@@ -2,13 +2,21 @@
 
 This is a **test-only** .NET transport connected to the real Rust status/selection and progress-unit ABI. It only accepts loopback HTTP, uses synthetic request credentials, never follows redirects or retries a write, and is excluded from the Windows app build. Rust receives scalars, not URLs, tokens, JSON or video. The transport is **not** an app feature: no real server authentication, stream playback, Android integration or persistent reconciliation is claimed.
 
-It covers exact selected version, missing versus confirmed-empty versions, duplicate and oversized responses, provider-level errors in HTTP 200, authorization, redirects, timeout, cancellation before and during I/O, and position conversion. The stop-write fixture records the new position but delays its acknowledgement until after the request deadline. The expected result is `Unknown`, with no automatic retry. It also rejects overflowing ticks before making a request.
+It covers a synthetic MP4 stream with verified full bytes and partial range (206), rejection of the wrong version, and missing versus confirmed-empty versions, duplicate and oversized responses, provider-level errors in HTTP 200, authorization, redirects, timeout, cancellation before and during I/O, and position conversion. The stop-write fixture records the new position but delays its acknowledgement until after the request deadline. The expected result is `Unknown`, with no automatic retry. It also rejects overflowing ticks before making a request.
 
 From Linux at the repository root:
 
 ```sh
 cargo build --release --locked --offline --manifest-path native/core/Cargo.toml
-dotnet run --file native/windows/tests/VerifyEmbyPlayback.cs -- native/core/target/release/libviora_core.so
+dotnet run --file native/windows/tests/VerifyEmbyPlayback.cs -- native/core/target/release/libviora_core.so native/fixtures/media/loopback.mp4
 ```
 
 Before connecting the transport to production, reflect the stable client's server prefixes, headers, HTTPS/proxy policy, session binding and media identity, and add a playback path that renders an actual frame using each host's player. Use cancellable operation generations, then reconcile an unknown stop write before any resend. Check Android with the same cases. Next, use a persistently revisioned queue and re-read the server's progress; in-memory revision comparison alone cannot survive shutdown.
+
+
+The committed 0.5 s clip is generated, not user media. Only HTTP delivery is covered, not rendering. Regenerate the reference with:
+```sh
+ffmpeg -f lavfi -i testsrc2=size=64x36:rate=12 -t 0.5 -c:v libx264 -threads 1 \
+  -preset veryfast -pix_fmt yuv420p -movflags +faststart -an -map_metadata -1 loopback.mp4
+```
+Encoder versions may produce different bytes. If replacing the clip, update the test SHA after inspecting it.

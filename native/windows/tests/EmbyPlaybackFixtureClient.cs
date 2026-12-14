@@ -64,6 +64,33 @@ internal sealed class EmbyPlaybackFixtureClient(Uri baseUri, string token, TimeS
             cancel.IsCancellationRequested ? -2 : budget.IsCancellationRequested ? -1 : -3, 0, -1, -2));
     }
 
+    public async Task<byte[]> FetchFixtureClipAsync(Playback playback, (long From, long To)? range)
+    {
+        CheckId(playback.Item);
+        CheckId(playback.Version);
+        if (playback.Session is null) throw new ArgumentException("Fixture stream requires a session.");
+        CheckId(playback.Session);
+        var url = new Uri(_baseUri, $"Videos/{Uri.EscapeDataString(playback.Item)}/stream.mp4" +
+            $"?Static=true&MediaSourceId={Uri.EscapeDataString(playback.Version)}" +
+            $"&PlaySessionId={Uri.EscapeDataString(playback.Session)}");
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.Add("X-Emby-Token", token);
+        if (range is { } bytes)
+            request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(bytes.From, bytes.To);
+        using var budget = new CancellationTokenSource(deadline);
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, budget.Token);
+        if ((int)response.StatusCode != (range is null ? 200 : 206))
+            throw new InvalidDataException($"Unexpected fixture stream status: {(int)response.StatusCode}.");
+        if (response.Content.Headers.ContentType?.MediaType != "video/mp4" ||
+            response.Content.Headers.ContentLength is not (> 0 and <= MaxResponse))
+            throw new InvalidDataException("Invalid fixture video length or type.");
+        if (range is { } expected &&
+            (response.Content.Headers.ContentRange?.From != expected.From ||
+             response.Content.Headers.ContentRange?.To != expected.To))
+            throw new InvalidDataException("Server returned an incorrect media byte range.");
+        return await response.Content.ReadAsByteArrayAsync(budget.Token);
+    }
+
     // A timeout after POST dispatch is "unknown", not "was never saved".
     // The caller must reconcile the server position before retrying.
     public async Task<StopOutcome> StopAsync(Playback playback, long positionMs, CancellationToken cancel)
