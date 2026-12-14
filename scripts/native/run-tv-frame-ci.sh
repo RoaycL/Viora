@@ -48,13 +48,15 @@ done
 [[ $(adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]] || fail "boot timed out"
 [[ $(adb -s "$serial" shell getprop ro.kernel.qemu | tr -d '\r') == 1 ]] || fail "target is not an emulator"
 adb_tv() {
-  adb -s "$serial" "$@"
+  local seconds=$1
+  shift
+  timeout "$seconds" adb -s "$serial" "$@"
 }
 # Boot completion alone does not prove Package Manager can serve an install.
 wait_for_package_manager() {
   local attempt reply
   for ((attempt=0; attempt<20; attempt++)); do
-    if reply=$(timeout 5 adb_tv shell cmd package path android 2>&1) &&
+    if reply=$(adb_tv 5 shell cmd package path android 2>&1) &&
        grep -q '^package:/' <<< "$reply"; then
       return 0
     fi
@@ -66,15 +68,15 @@ wait_for_package_manager() {
 }
 install_apk() {
   local apk=$1 rc
-  if timeout 120 adb_tv install "$apk"; then
+  if adb_tv 120 install "$apk"; then
     return 0
   else
     rc=$?
   fi
   printf 'APK install failed: %s (exit %s)\n' "${apk##*/}" "$rc" >&2
-  timeout 8 adb_tv get-state >&2 || true
-  timeout 8 adb_tv shell df -h /data >&2 || true
-  timeout 8 adb_tv logcat -d -t 120 -s PackageManager PackageInstaller installd AndroidRuntime >&2 || true
+  adb_tv 8 get-state >&2 || true
+  adb_tv 8 shell df -h /data >&2 || true
+  adb_tv 8 logcat -d -t 120 -s PackageManager PackageInstaller installd AndroidRuntime >&2 || true
   fail "could not install ${apk##*/}"
 }
 wait_for_package_manager
