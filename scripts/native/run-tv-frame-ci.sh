@@ -90,7 +90,10 @@ if [[ $focused != true ]]; then
   fail "TV app did not get window focus before instrumentation"
 fi
 out="$RUNNER_TEMP/viora-instrumentation.txt"
-if ! timeout 90 adb -s "$serial" shell am instrument -w -r \
+# Preserve the foreground app process checked above. The default instrumentation
+# launch restarts the target and can put the TV launcher back in front.
+echo "TV app PID before instrumentation: $(adb -s "$serial" shell pidof com.viora.nativeplayer.tv | tr -d '\r')"
+if ! timeout 90 adb -s "$serial" shell am instrument --no-restart -w -r \
   com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke | tr -d '\r' | tee "$out" ||
    ! grep -Fxq 'INSTRUMENTATION_RESULT: viora_native_smoke=passed' "$out" ||
    ! grep -Fxq 'INSTRUMENTATION_CODE: -1' "$out"; then
