@@ -27,7 +27,7 @@ class CatalogRefreshTest {
         val next = shelf.accept(refresh, Page(200, 2, listOf(series))) as Result.More
         assertSame(old, shelf.snapshot)
         assertEquals(1, next.request.offset)
-        assertEquals(Result.Published(listOf(series, movie)), shelf.accept(next.request, Page(200, 2, listOf(movie))))
+        assertEquals(Result.Published("scope-one", listOf(series, movie)), shelf.accept(next.request, Page(200, 2, listOf(movie))))
     }
 
     @Test fun timeoutMissingAndRepeatedPagesLeaveSnapshotUntouched() {
@@ -52,7 +52,7 @@ class CatalogRefreshTest {
         val active = shelf.start("scope-two")
         assertEquals(emptyList<Row>(), shelf.snapshot)
         assertEquals(Result.Stale, shelf.accept(stale, Page(200, 1, listOf(movie))))
-        assertEquals(Result.Published(emptyList()), shelf.accept(active, Page(200, 0, emptyList())))
+        assertEquals(Result.Published("scope-two", emptyList()), shelf.accept(active, Page(200, 0, emptyList())))
         assertEquals(emptyList<Row>(), shelf.snapshot)
     }
 }

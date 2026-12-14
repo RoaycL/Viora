@@ -13,4 +13,24 @@ class TvShellLayoutTest {
         assertFalse(TvShellLayout.preview(TvShellPage.SEARCH))
         assertTrue(TvShellLayout.tabs.all(TvShellLayout::preview))
     }
+    @Test fun backMirrorsStableTabsAndClosesAChildBeforeLeavingItsPage() {
+        for (page in TvShellLayout.tabs - TvShellPage.HOME + TvShellPage.SEARCH) {
+            assertEquals(TvShellBack.FOCUS_TAB, TvShellLayout.back(page, true, false))
+            assertEquals(TvShellBack.HOME_CONTENT, TvShellLayout.back(page, false, false))
+        }
+        assertEquals(TvShellBack.CLOSE_CATALOG, TvShellLayout.back(TvShellPage.LIBRARY, true, true))
+        for (inContent in listOf(true, false)) {
+            assertEquals(TvShellBack.CONFIRM_EXIT, TvShellLayout.back(TvShellPage.HOME, inContent, false))
+        }
+    }
+
+    @Test fun tabNavigationDisarmsExitWithoutReenablingSystemBackEcho() {
+        val back = TvBack()
+        assertFalse(back.confirmExit(100))
+        assertTrue(back.key(200, true))
+        back.disarmExit()
+        assertFalse(back.system(201))
+        assertFalse(back.confirmExit(300))
+        assertTrue(back.confirmExit(301))
+    }
 }

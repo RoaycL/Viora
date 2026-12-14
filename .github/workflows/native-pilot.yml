@@ -139,6 +139,8 @@ jobs:
         run: dotnet run --file native/windows/tests/VerifyShellLayout.cs
       - name: Check Windows local video library
         run: dotnet run --file native/windows/tests/VerifyLocalLibrary.cs
+      - name: Check Windows catalog snapshot compatibility
+        run: dotnet run --file native/windows/tests/VerifyCatalogPreview.cs
       - name: Compile XAML and stage independent native app
         shell: pwsh
         run: |

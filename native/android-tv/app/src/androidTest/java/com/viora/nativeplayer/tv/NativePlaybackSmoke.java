@@ -18,6 +18,7 @@ import androidx.media3.common.Player;
 import androidx.media3.ui.PlayerView;
 
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -26,6 +27,7 @@ import java.net.Proxy;
 import java.net.URL;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
@@ -45,14 +47,58 @@ public final class NativePlaybackSmoke extends Instrumentation {
         var result = new Bundle();
         try {
             verifyShell();
+            verifySnapshotLibraryUi();
             runSmoke();
-            result.putString("stream", "\nViora: TV navigation, seek setting and Media3 nonblank frame verified.\n");
+            result.putString("stream", "\nViora: TV navigation, seek setting, catalog safety, and Media3 nonblank frame verified.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
-            result.putString("stream", "\nViora first-frame smoke failed: " + failure.getMessage() + "\n");
+            result.putString("stream", "\nViora native smoke failed: " + failure.getMessage() + "\n");
             result.putString("viora_native_smoke", "failed");
             finish(Activity.RESULT_CANCELED, result);
+        }
+    }
+
+    private void verifySnapshotLibraryUi() throws Exception {
+        var root = new java.io.File(getTargetContext().getFilesDir(), MainActivityKt.PREVIEW_CATALOG_DIRECTORY);
+        require(root.mkdir(), "preview test needs a clean isolated directory");
+        Activity activity = null;
+        try {
+            var rows = java.util.List.of(new CatalogRefresh.Row("sample-one", "Fixture Movie", "Movie"),
+                    new CatalogRefresh.Row("sample-two", "Fixture Series", "Series"));
+            new CatalogSnapshotStore(root).write(new CatalogRefresh.Result.Published(
+                    MainActivityKt.PREVIEW_CATALOG_SCOPE, rows));
+            var intent = new Intent(getTargetContext(), MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    .putExtra(MainActivityKt.PREVIEW_CATALOG_EXTRA, true);
+            activity = startActivitySync(intent);
+            awaitShell(activity, R.string.title, R.id.open);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+            awaitShell(activity, R.string.nav_library, 0);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(activity, R.string.nav_library, R.id.local_library_add);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(activity, R.string.nav_library, R.id.local_library_sample);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(activity, R.string.nav_library, R.id.preview_catalog_card);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            awaitShell(activity, R.string.preview_catalog_card, R.id.preview_catalog_first);
+            var owner = activity;
+            var visible = new java.util.concurrent.atomic.AtomicBoolean();
+            runOnMainSync(() -> {
+                var row = (TextView) owner.findViewById(R.id.preview_catalog_first);
+                visible.set(row != null && row.isShown() && row.getText().toString().equals("Fixture Movie"));
+            });
+            require(visible.get(), "saved provider row did not become visible");
+            sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+            awaitShell(activity, R.string.nav_library, R.id.preview_catalog_card);
+        } finally {
+            if (activity != null) runOnMainSync(activity::finish);
+            var files = root.listFiles();
+            if (files != null) for (var file : files) {
+                if (file.isFile()) java.nio.file.Files.deleteIfExists(file.toPath());
+            }
+            java.nio.file.Files.deleteIfExists(root.toPath());
         }
     }
 
@@ -71,8 +117,8 @@ public final class NativePlaybackSmoke extends Instrumentation {
             awaitShell(activity, R.string.nav_library, R.id.local_library_sample);
             verifyLibraryLaunch();
             sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
-            awaitShell(activity, R.string.title, 0);
-            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitTab(activity, R.string.nav_library);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
             awaitShell(activity, R.string.title, R.id.open);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
             for (int i = 0; i < 5; i++) sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
@@ -122,6 +168,18 @@ public final class NativePlaybackSmoke extends Instrumentation {
         }
     }
 
+    private void awaitTab(Activity activity, int labelId) throws Exception {
+        awaitShell(activity, labelId, 0);
+        var focused = new java.util.concurrent.atomic.AtomicBoolean();
+        runOnMainSync(() -> {
+            var focus = activity.getCurrentFocus();
+            focused.set(focus instanceof android.widget.Button tab
+                    && tab.getParent() == activity.findViewById(R.id.home_tabs)
+                    && tab.getText().toString().contentEquals(activity.getText(labelId)));
+        });
+        require(focused.get(), "Back did not restore focus to the active TV tab");
+    }
+
     private void awaitShell(Activity activity, int titleId, int focusId) throws Exception {
         long end = SystemClock.uptimeMillis() + 4000;
         while (SystemClock.uptimeMillis() < end) {
@@ -145,6 +203,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
         }
         try (var fixture = new LoopbackClip(clip)) {
             RustCore.INSTANCE.checkAbi();
+            verifyCatalog(fixture.base());
             var selected = resolveFixture(fixture.base());
             require(selected.getVersion().equals("second") && "visit".equals(selected.getSession()),
                     "Rust did not select the requested provider version");
@@ -207,6 +266,60 @@ public final class NativePlaybackSmoke extends Instrumentation {
             } finally {
                 runOnMainSync(activity::finish);
             }
+        }
+    }
+
+    private static void verifyCatalog(String base) throws Exception {
+        var shelf = new CatalogRefresh();
+        var first = shelf.start("isolated-catalog");
+        var step = shelf.accept(first, readPage(base, "valid", first.getOffset()));
+        require(step instanceof CatalogRefresh.Result.More, "TV catalog prematurely published first page");
+        var more = ((CatalogRefresh.Result.More) step).getRequest();
+        require(more.getOffset() == 2, "TV cursor ignored the short page");
+        require(shelf.accept(more, readPage(base, "valid", more.getOffset()))
+                instanceof CatalogRefresh.Result.Published, "complete HTTP catalog not published");
+        var settled = shelf.getSnapshot();
+        require(settled.size() == 3 && settled.get(1).getType().equals("Series") &&
+                settled.get(2).getId().equals("c"), "wrong TV catalog rows/order");
+        String[] bad = {"duplicate", "missing", "fractional", "trailing", "auth", "slow"};
+        int[] errors = {-9, -9, -9, -9, -5, -2};
+        for (int i = 0; i < bad.length; i++) {
+            first = shelf.start("isolated-catalog");
+            step = shelf.accept(first, readPage(base, "valid", first.getOffset()));
+            require(step instanceof CatalogRefresh.Result.More, "could not stage known prefix");
+            more = ((CatalogRefresh.Result.More) step).getRequest();
+            var failed = shelf.accept(more, readPage(base, bad[i], more.getOffset()));
+            require(failed instanceof CatalogRefresh.Result.Rejected rejected && rejected.getCode() == errors[i],
+                    "TV catalog failed to reject " + bad[i]);
+            require(shelf.getSnapshot() == settled, "failed HTTP refresh changed old snapshot");
+        }
+    }
+
+    private static CatalogRefresh.Page readPage(String base, String scenario, int offset) throws Exception {
+        var link = (HttpURLConnection) new URL(base + "/Users/viewer/Items?ParentId=" + scenario
+                + "&StartIndex=" + offset + "&Limit=100&EnableTotalRecordCount=true").openConnection(Proxy.NO_PROXY);
+        link.setInstanceFollowRedirects(false);
+        link.setConnectTimeout(3000);
+        link.setReadTimeout(scenario.equals("slow") ? 250 : 3000);
+        link.setRequestProperty("X-Emby-Token", "fixture-only");
+        try {
+            int status = link.getResponseCode();
+            if (status != 200) return EmbyCatalogDecoder.INSTANCE.decode(status, null);
+            try (var input = link.getInputStream()) {
+                // Read one past the limit so a truncated valid prefix cannot be mistaken for the body.
+                int max = 256 * 1024;
+                byte[] bytes = input.readNBytes(max + 1);
+                return EmbyCatalogDecoder.INSTANCE.decode(status, bytes.length > max ? null :
+                        StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString());
+            }
+        } catch (SocketTimeoutException failure) {
+            return EmbyCatalogDecoder.INSTANCE.decode(-1, null);
+        } catch (java.nio.charset.CharacterCodingException failure) {
+            return EmbyCatalogDecoder.INSTANCE.decode(200, null);
+        } catch (IOException failure) {
+            return EmbyCatalogDecoder.INSTANCE.decode(-3, null);
+        } finally {
+            link.disconnect();
         }
     }
 
@@ -276,6 +389,39 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 if (header.equalsIgnoreCase("X-Emby-Token: fixture-only")) authenticated = true;
             }
             var out = socket.getOutputStream();
+            var catalog = java.util.regex.Pattern.compile(
+                    "GET /Users/viewer/Items\\?ParentId=([a-z]+)&StartIndex=([02])&Limit=100&EnableTotalRecordCount=true HTTP/1\\.[01]")
+                    .matcher(request);
+            if (catalog.matches()) {
+                String scenario = catalog.group(1);
+                if (!authenticated || scenario.equals("auth")) {
+                    headers(out, "401 Unauthorized", 0, "", "application/json");
+                    return;
+                }
+                String content;
+                if (catalog.group(2).equals("0")) {
+                    content = """
+                            {"TotalRecordCount":3,"Items":[{"Id":"a","Name":"One","Type":"Movie"},{"Id":"b","Name":"Two","Type":"Series"}]}
+                            """;
+                } else {
+                    String last = """
+                            {"TotalRecordCount":3,"Items":[{"Id":"c","Name":"Three","Type":"Movie"}]}
+                            """;
+                    content = switch (scenario) {
+                        case "duplicate" -> last.replace("\"c\"", "\"a\"");
+                        case "missing" -> "{\"Items\":[]}";
+                        case "fractional" -> last.replace(":3,", ":3.5,");
+                        case "trailing" -> last + "{}";
+                        default -> last;
+                    };
+                }
+                if (scenario.equals("slow")) Thread.sleep(550);
+                byte[] page = content.getBytes(StandardCharsets.UTF_8);
+                headers(out, "200 OK", page.length, "", "application/json");
+                out.write(page);
+                out.flush();
+                return;
+            }
             if (info) {
                 if (!authenticated) {
                     headers(out, "401 Unauthorized", 0, "", "application/json");

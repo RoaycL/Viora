@@ -76,8 +76,10 @@ internal class TvBack {
         return exit
     }
 
+    fun disarmExit() { armed = null }
+
     fun reset() {
         lastKey = null
-        armed = null
+        disarmExit()
     }
 }

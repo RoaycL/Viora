@@ -10,7 +10,7 @@ internal class CatalogRefresh {
     data class Request(val generation: Long, val offset: Int)
     sealed interface Result {
         data class More(val request: Request) : Result
-        data class Published(val rows: List<Row>) : Result
+        data class Published(val scope: String, val rows: List<Row>) : Result
         data class Rejected(val code: Int) : Result
         data object Stale : Result
     }
@@ -57,7 +57,7 @@ internal class CatalogRefresh {
         }
         snapshot = java.util.Collections.unmodifiableList(ArrayList(staged))
         discard()
-        return Result.Published(snapshot)
+        return Result.Published(checkNotNull(sourceScope), snapshot)
     }
 
     private fun reject(code: Int): Result.Rejected = Result.Rejected(code).also { discard() }

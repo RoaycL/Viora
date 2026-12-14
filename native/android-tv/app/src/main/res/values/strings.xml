@@ -43,4 +43,14 @@
     <string name="local_library_duplicate">此视频已经在列表中。</string>
     <string name="local_library_full">本次会话最多添加 32 个视频。</string>
     <string name="local_library_untitled">未命名视频</string>
+    <item name="preview_catalog_card" type="id" />
+    <item name="preview_catalog_close" type="id" />
+    <item name="preview_catalog_first" type="id" />
+    <string name="preview_catalog_card">服务器片库 · 测试预览</string>
+    <string name="preview_catalog_close">返回资源库</string>
+    <string name="preview_catalog_loading">正在读取测试片库…</string>
+    <string name="preview_catalog_missing">未找到已保存的测试片库。</string>
+    <string name="preview_catalog_unreadable">测试片库无法读取，未将其视为空库。</string>
+    <string name="preview_catalog_empty">已确认测试片库为空。</string>
+    <string name="preview_catalog_rows">显示已保存的测试片库（最多 20 条），暂不支持播放。</string>
 </resources>

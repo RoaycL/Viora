@@ -32,6 +32,11 @@ internal sealed class ShellWindow : Window
     private Control? _pageFocus;
     private readonly SeekPreference _seekPreference = SeekPreference.ForPreview();
     private long _seekStepMs = 10_000;
+#if DEBUG
+    private int _catalogEpoch;
+    private bool _catalogOpen;
+    private Button? _catalogCard;
+#endif
     private bool _writingPreference;
     private bool _choosingLibraryFile;
     private readonly LocalVideoLibrary _library = new();
@@ -131,6 +136,10 @@ internal sealed class ShellWindow : Window
 
     private void Show(ShellPage page)
     {
+#if DEBUG
+        _catalogEpoch++;
+        _catalogOpen = false;
+#endif
         _selected = page;
         foreach (var item in _nav)
         {
@@ -246,6 +255,14 @@ internal sealed class ShellWindow : Window
             Text = _libraryFeedback ?? "本次预览会话有效。不会更改稳定版资源库；服务器资源库尚未接入。",
             FontFamily = BodyFont, Foreground = Secondary, TextWrapping = TextWrapping.Wrap,
         });
+#if DEBUG
+        if (Environment.GetEnvironmentVariable("VIORA_DEBUG_CATALOG") == "1")
+        {
+            _catalogCard = new Button { Content = "服务器片库 · 测试预览", FontFamily = BodyFont };
+            _catalogCard.Click += async (_, _) => await OpenPreviewCatalogAsync();
+            _view.Children.Add(_catalogCard);
+        }
+#endif
         if (_library.Paths.Count > 0)
         {
             var list = new ListView { MaxHeight = 360, FontFamily = BodyFont, IsItemClickEnabled = true, SelectionMode = ListViewSelectionMode.None };
@@ -298,6 +315,54 @@ internal sealed class ShellWindow : Window
         };
     }
 
+#if DEBUG
+    private async Task OpenPreviewCatalogAsync()
+    {
+        if (_catalogOpen || _selected != ShellPage.Library) return;
+        _catalogOpen = true;
+        int epoch = ++_catalogEpoch;
+        var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Viora.Native.Windows", "DebugCatalogFixture");
+        var result = await Task.Run(() => CatalogPreview.Read(folder, CatalogPreview.Scope));
+        if (_exiting || epoch != _catalogEpoch || !_catalogOpen || _selected != ShellPage.Library) return;
+
+        _view.Children.Clear();
+        _view.Children.Add(new TextBlock
+        {
+            Text = "服务器片库 · 测试预览", FontFamily = BodyFont, Foreground = White, FontSize = 40,
+        });
+        var close = new Button { Content = "返回资源库", FontFamily = BodyFont };
+        close.Click += (_, _) => ClosePreviewCatalog();
+        _pageFocus = close;
+        _view.Children.Add(close);
+        _view.Children.Add(new TextBlock
+        {
+            Text = result.Status switch
+            {
+                CatalogPreview.State.Missing => "未找到已保存的测试片库。",
+                CatalogPreview.State.Unreadable => "测试片库无法读取，未将其视为空库。",
+                _ when result.Total == 0 => "已确认测试片库为空。",
+                _ => $"已保存 {result.Total} 项测试内容 · 本页最多展示 20 项，暂不支持播放。",
+            },
+            FontFamily = BodyFont, Foreground = Secondary, TextWrapping = TextWrapping.Wrap,
+        });
+        if (result.Rows.Count > 0)
+        {
+            var rows = new ListView { MaxHeight = 380, FontFamily = BodyFont, SelectionMode = ListViewSelectionMode.None };
+            AutomationProperties.SetName(rows, "已保存的测试片库");
+            foreach (var row in result.Rows) rows.Items.Add(row.Title);
+            _view.Children.Add(rows);
+        }
+        close.Focus(FocusState.Programmatic);
+    }
+
+    private void ClosePreviewCatalog()
+    {
+        Show(ShellPage.Library);
+        _catalogCard?.Focus(FocusState.Programmatic);
+    }
+#endif
+
     private void OpenPlayer(string? path = null)
     {
         if (_playerWindow is { } existing)
@@ -335,6 +400,14 @@ internal sealed class ShellWindow : Window
 
     private void NavigateKeys(object sender, KeyRoutedEventArgs args)
     {
+#if DEBUG
+        if (_catalogOpen && args.Key == VirtualKey.Escape)
+        {
+            ClosePreviewCatalog();
+            args.Handled = true;
+            return;
+        }
+#endif
         if (args.Key is not (VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down)) return;
         _keyboard = true;
         if (OnRail())
