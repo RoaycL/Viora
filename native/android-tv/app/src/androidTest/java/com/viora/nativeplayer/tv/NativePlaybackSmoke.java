@@ -49,7 +49,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             verifyShell();
             verifySnapshotLibraryUi();
             runSmoke();
-            result.putString("stream", "\nViora: TV navigation, seek setting, catalog safety, and Media3 nonblank frame verified.\n");
+            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, and Media3 nonblank frame verified.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
@@ -123,27 +123,46 @@ public final class NativePlaybackSmoke extends Instrumentation {
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
             for (int i = 0; i < 5; i++) sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
             awaitShell(activity, R.string.nav_settings, 0);
-            var pressed = new java.util.concurrent.atomic.AtomicBoolean();
-            runOnMainSync(() -> {
-                var pane = activity.findViewById(R.id.home_settings);
-                if (pane instanceof android.widget.LinearLayout column &&
-                        column.getChildAt(1) instanceof android.widget.LinearLayout row &&
-                        row.getChildAt(2) instanceof android.widget.Button fifteen) {
-                    pressed.set(fifteen.performClick());
-                }
-            });
-            require(pressed.get(), "native seek setting could not be selected");
-            long deadline = SystemClock.uptimeMillis() + 4000;
-            var saved = new java.io.File(getTargetContext().getFilesDir(), "native_seek_step_v1");
-            while (!saved.isFile() && SystemClock.uptimeMillis() < deadline) SystemClock.sleep(40);
-            require(saved.isFile(), "native seek setting was not saved");
-            try (var input = new java.io.FileInputStream(saved)) {
-                require(new String(input.readNBytes(4), StandardCharsets.US_ASCII).trim().equals("15"),
-                        "native seek preference did not persist");
-            }
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitSetting(activity, R.id.buffer_options, 1, true);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+            awaitSetting(activity, R.id.buffer_options, 2, false);
+            awaitTab(activity, R.string.nav_settings);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitSetting(activity, R.id.buffer_options, 2, true);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitSetting(activity, R.id.seek_options, 1, true);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            awaitSetting(activity, R.id.seek_options, 2, true);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+            awaitSetting(activity, R.id.buffer_options, 2, true);
+            var directory = getTargetContext().getFilesDir();
+            require(PlaybackSetting.SEEK_SECONDS.read(directory).getValue() == 15,
+                    "native seek preference did not persist");
+            require(PlaybackSetting.BUFFER_MIB.read(directory).getValue() == 512,
+                    "native buffer preference did not persist");
         } finally {
             runOnMainSync(activity::finish);
         }
+    }
+
+    private void awaitSetting(Activity activity, int rowId, int option, boolean expectFocus) {
+        var found = new java.util.concurrent.atomic.AtomicBoolean();
+        long end = SystemClock.uptimeMillis() + 4_000;
+        while (SystemClock.uptimeMillis() < end) {
+            runOnMainSync(() -> {
+                var row = (android.widget.LinearLayout) activity.findViewById(rowId);
+                if (row == null) return;
+                var chip = row.getChildAt(option);
+                found.set(chip != null && chip.isShown() && chip.isSelected() && chip.hasFocus() == expectFocus);
+            });
+            if (found.get()) return;
+            SystemClock.sleep(40);
+        }
+        throw new IllegalStateException("TV playback setting selection/focus mismatch: " + rowId + "/" + option);
     }
 
     private void verifyLibraryLaunch() throws Exception {
@@ -215,6 +234,14 @@ public final class NativePlaybackSmoke extends Instrumentation {
             var activity = startActivitySync(intent);
             try {
                 var view = (PlayerView) activity.findViewById(R.id.video);
+                // Settings load is ordered behind writes; the fixture remains blocked until we attach.
+                var initialized = new java.util.concurrent.atomic.AtomicBoolean();
+                long end = SystemClock.uptimeMillis() + 4_000;
+                while (SystemClock.uptimeMillis() < end) {
+                    runOnMainSync(() -> initialized.set(view.getPlayer() != null));
+                    if (initialized.get()) break;
+                    SystemClock.sleep(40);
+                }
                 var gotFrame = new CountDownLatch(1);
                 var copyDone = new CountDownLatch(1);
                 var outcome = new AtomicReference<String>();

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading.Tasks;
 using Microsoft.UI;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
@@ -30,12 +31,16 @@ internal sealed class ShellWindow : Window
     private ShellPage _selected = ShellPage.Home;
     private PlayerWindow? _playerWindow;
     private Control? _pageFocus;
+    private Control? _lastContent;
+    private readonly List<(int Seconds, Button Button)> _steps = [];
     private readonly SeekPreference _seekPreference = SeekPreference.ForPreview();
     private long _seekStepMs = 10_000;
 #if DEBUG
     private int _catalogEpoch;
     private bool _catalogOpen;
     private Button? _catalogCard;
+#else
+    private const bool _catalogOpen = false;
 #endif
     private bool _writingPreference;
     private bool _choosingLibraryFile;
@@ -56,9 +61,15 @@ internal sealed class ShellWindow : Window
         Title = "Viora · 原生预览";
         _root.Background = new SolidColorBrush(Color.FromArgb(255, 7, 8, 11));
         _root.SizeChanged += (_, _) => Layout();
+        _root.Loaded += (_, _) => FocusContent(FocusState.Programmatic);
         _root.PreviewKeyDown += NavigateKeys;
+        _root.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(OnPointerPressed), true);
         _root.PointerMoved += (_, _) => { if (_keyboard) { _keyboard = false; Layout(); } };
         _view.VerticalAlignment = VerticalAlignment.Top;
+        _view.GotFocus += (_, args) =>
+        {
+            if (args.OriginalSource is Control control) _lastContent = control;
+        };
         _top.HorizontalAlignment = HorizontalAlignment.Right;
         _top.VerticalAlignment = VerticalAlignment.Top;
         _clock.Foreground = Secondary;
@@ -67,8 +78,8 @@ internal sealed class ShellWindow : Window
         _search.Content = new SymbolIcon(Symbol.Find);
         _search.Foreground = White;
         AutomationProperties.SetName(_search, ShellLayout.Label(ShellPage.Search));
-        _search.Click += (_, _) => Show(ShellPage.Search);
-        AddAccelerator(_search, VirtualKey.F, VirtualKeyModifiers.Control, () => Show(ShellPage.Search));
+        _search.Click += (_, _) => SelectPage(ShellPage.Search);
+        AddAccelerator(_search, VirtualKey.F, VirtualKeyModifiers.Control, () => SelectPage(ShellPage.Search));
         _top.Children.Add(_clock);
         _top.Children.Add(_search);
 
@@ -77,7 +88,12 @@ internal sealed class ShellWindow : Window
         _rail.BorderBrush = new SolidColorBrush(Color.FromArgb(0x17, 255, 255, 255));
         _rail.BorderThickness = new Thickness(1);
         _rail.PointerEntered += (_, _) => { _hover = true; Layout(); };
-        _rail.PointerExited += (_, _) => { _hover = false; Layout(); };
+        _rail.PointerExited += (_, _) =>
+        {
+            _hover = false;
+            if (!_exiting && !_keyboard && OnRail()) FocusContent(FocusState.Programmatic);
+            Layout();
+        };
         _rail.GotFocus += (_, _) => Layout();
         _rail.LostFocus += (_, _) => DispatcherQueue.TryEnqueue(Layout);
 
@@ -129,10 +145,40 @@ internal sealed class ShellWindow : Window
         row.Children.Add(label);
         var button = new Button { Content = row, HorizontalAlignment = HorizontalAlignment.Stretch, BorderThickness = new Thickness(0) };
         AutomationProperties.SetName(button, label.Text);
-        button.Click += (_, _) => Show(page);
+        button.Click += (_, _) => SelectPage(page);
         parent.Children.Add(button);
         _nav.Add((page, button, label));
     }
+
+    private void SelectPage(ShellPage page)
+    {
+        if (page != _selected || _catalogOpen) Show(page);
+        var state = _keyboard ? FocusState.Keyboard : FocusState.Programmatic;
+        // Empty pages must leave a usable target, not focus an empty container.
+        if (_pageFocus is null)
+        {
+            (page == ShellPage.Search ? _search : SelectedRailButton()).Focus(state);
+            return;
+        }
+        if (FocusContent(state)) return;
+        // A new page may not be loaded until the next layout. A late callback
+        // must not steal focus from a subsequent key press or another page.
+        var target = _pageFocus;
+        var prior = FocusManager.GetFocusedElement(_root.XamlRoot);
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_exiting && target == _pageFocus && ReferenceEquals(prior, FocusManager.GetFocusedElement(_root.XamlRoot)))
+                FocusContent(state);
+        });
+    }
+
+    private bool FocusContent(FocusState state)
+    {
+        if (_lastContent is { } last && IsDescendant(last, _view) && last.Focus(state)) return true;
+        return _pageFocus?.Focus(state) == true;
+    }
+
+    private Button SelectedRailButton() => _nav.Find(x => x.Page == _selected).Button ?? _nav[0].Button;
 
     private void Show(ShellPage page)
     {
@@ -148,6 +194,8 @@ internal sealed class ShellWindow : Window
         }
         _search.Background = page == ShellPage.Search ? Active : Neutral;
         _view.Children.Clear();
+        _lastContent = null;
+        _steps.Clear();
         _preferenceNotice = null;
         _view.Children.Add(new TextBlock { Text = ShellLayout.Label(page), FontFamily = BodyFont, Foreground = White, FontSize = 40 });
         _pageFocus = null;
@@ -202,18 +250,24 @@ internal sealed class ShellWindow : Window
         var note = new TextBlock { Foreground = Secondary, FontFamily = BodyFont, TextWrapping = TextWrapping.Wrap };
         _preferenceNotice = note;
         AutomationProperties.SetLiveSetting(note, AutomationLiveSetting.Polite);
-        note.Text = readable ? "仅用于原生预览，不改动稳定版设置。" : "无法读取预览设置，当前使用默认步长。";
+        note.Text = _writingPreference ? "正在保存步长…" :
+            readable ? "仅用于原生预览，不改动稳定版设置。" : "无法读取预览设置，当前使用默认步长。";
         var choices = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
         foreach (int seconds in new[] { 5, 10, 15, 30 })
         {
-            var button = new Button { Content = $"{seconds} 秒", FontFamily = BodyFont, IsEnabled = !_writingPreference };
+            var button = new Button
+            {
+                Content = $"{seconds} 秒", FontFamily = BodyFont,
+                AllowFocusWhenDisabled = true, IsEnabled = !_writingPreference,
+            };
+            _steps.Add((seconds, button));
             if (_seekStepMs == seconds * 1000L) button.Background = Active;
             button.Click += async (_, _) =>
             {
                 if (_writingPreference) return;
                 _writingPreference = true;
-                foreach (var child in choices.Children)
-                    if (child is Button option) option.IsEnabled = false;
+                foreach (var option in _steps) option.Button.IsEnabled = false;
+                note.Text = "正在保存步长…";
                 bool saved = false;
                 try
                 {
@@ -229,12 +283,21 @@ internal sealed class ShellWindow : Window
                 finally
                 {
                     _writingPreference = false;
-                    if (_selected == ShellPage.Settings && !_exiting)
+                    if (_selected == ShellPage.Settings && !_exiting && _preferenceNotice is not null)
                     {
-                        Show(ShellPage.Settings);
-                        if (!saved && _preferenceNotice is not null)
-                            _preferenceNotice.Text = "保存失败，播放仍使用此前的步长。";
-                        _pageFocus?.Focus(FocusState.Programmatic);
+                        // Keep the actual buttons, not a fresh tree that moves the
+                        // user back to the chosen step after they have left the row.
+                        foreach (var option in _steps)
+                        {
+                            option.Button.IsEnabled = true;
+                            if (_seekStepMs == option.Seconds * 1000L)
+                            {
+                                option.Button.Background = Active;
+                                _pageFocus = option.Button;
+                            }
+                            else option.Button.ClearValue(Control.BackgroundProperty);
+                        }
+                        _preferenceNotice.Text = saved ? "仅用于原生预览，不改动稳定版设置。" : "保存失败，播放仍使用此前的步长。";
                     }
                 }
             };
@@ -327,6 +390,7 @@ internal sealed class ShellWindow : Window
         if (_exiting || epoch != _catalogEpoch || !_catalogOpen || _selected != ShellPage.Library) return;
 
         _view.Children.Clear();
+        _lastContent = null;
         _view.Children.Add(new TextBlock
         {
             Text = "服务器片库 · 测试预览", FontFamily = BodyFont, Foreground = White, FontSize = 40,
@@ -378,14 +442,14 @@ internal sealed class ShellWindow : Window
             _playerWindow = null;
             if (_exiting) return;
             Activate();
-            _pageFocus?.Focus(FocusState.Programmatic);
+            FocusContent(FocusState.Programmatic);
         };
         window.Activate();
         window.DispatcherQueue.TryEnqueue(async () => await window.ChooseFileAsync(path));
     }
 
     private bool OnRail() =>
-        FocusManager.GetFocusedElement(_root.XamlRoot) is DependencyObject node &&
+        _root.XamlRoot is { } root && FocusManager.GetFocusedElement(root) is DependencyObject node &&
         IsDescendant(node, _rail);
 
     private static bool IsDescendant(DependencyObject? node, DependencyObject root)
@@ -398,37 +462,79 @@ internal sealed class ShellWindow : Window
         return false;
     }
 
+    private void OnPointerPressed(object sender, PointerRoutedEventArgs args)
+    {
+        if (_exiting || args.GetCurrentPoint(_root).Properties.PointerUpdateKind != PointerUpdateKind.XButton1Pressed) return;
+        _keyboard = false;
+        args.Handled = true;
+        NavigateBack(false);
+    }
+
+    private void NavigateBack(bool repeated)
+    {
+        switch (ShellNavigation.Back(_selected, OnRail(), _catalogOpen, repeated))
+        {
+            case ShellDestination.Content:
+                FocusContent(_keyboard ? FocusState.Keyboard : FocusState.Programmatic);
+                break;
+#if DEBUG
+            case ShellDestination.Parent:
+                ClosePreviewCatalog();
+                break;
+#endif
+            case ShellDestination.Home:
+                SelectPage(ShellPage.Home);
+                break;
+        }
+    }
+
     private void NavigateKeys(object sender, KeyRoutedEventArgs args)
     {
-#if DEBUG
-        if (_catalogOpen && args.Key == VirtualKey.Escape)
+        static bool ModifierDown(VirtualKey key) =>
+            (InputKeyboardSource.GetKeyStateForCurrentThread(key) & Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;
+
+        if (args.Handled || _exiting) return;
+        var key = args.Key;
+        if (key is not (VirtualKey.Escape or VirtualKey.GoBack or
+            VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down)) return;
+        if (ModifierDown(VirtualKey.Control) || ModifierDown(VirtualKey.Shift)) return;
+        bool alt = args.KeyStatus.IsMenuKeyDown;
+        if (alt ? key == VirtualKey.Left : key is VirtualKey.Escape or VirtualKey.GoBack)
         {
-            ClosePreviewCatalog();
             args.Handled = true;
+            _keyboard = true;
+            NavigateBack(args.KeyStatus.WasKeyDown);
             return;
         }
-#endif
-        if (args.Key is not (VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down)) return;
+        if (alt) return;
         _keyboard = true;
+        var focused = FocusManager.GetFocusedElement(_root.XamlRoot);
         if (OnRail())
         {
-            if (args.Key == VirtualKey.Right && _pageFocus is not null)
-                args.Handled = _pageFocus.Focus(FocusState.Keyboard);
-            else if (args.Key is VirtualKey.Up or VirtualKey.Down)
+            args.Handled = true;
+            if (key == VirtualKey.Right) FocusContent(FocusState.Keyboard);
+            else if (key is VirtualKey.Up or VirtualKey.Down)
             {
-                var focused = FocusManager.GetFocusedElement(_root.XamlRoot);
                 int i = _nav.FindIndex(x => ReferenceEquals(x.Button, focused));
                 if (i >= 0)
                 {
-                    int j = Math.Clamp(i + (args.Key == VirtualKey.Up ? -1 : 1), 0, _nav.Count - 1);
-                    args.Handled = _nav[j].Button.Focus(FocusState.Keyboard);
+                    int j = Math.Clamp(i + (key == VirtualKey.Up ? -1 : 1), 0, _nav.Count - 1);
+                    _nav[j].Button.Focus(FocusState.Keyboard);
                 }
             }
         }
-        else if (args.Key == VirtualKey.Left)
+        else if ((key is VirtualKey.Left or VirtualKey.Right) && (focused is Button or ListViewItem))
         {
-            var item = _nav.Find(x => x.Page == _selected);
-            args.Handled = (item.Button ?? _nav[0].Button).Focus(FocusState.Keyboard);
+            // The current horizontal row is the seek-step selector. A single
+            // action or a vertical list item is already at its left edge.
+            int index = _steps.FindIndex(x => ReferenceEquals(x.Button, focused));
+            var target = index < 0
+                ? ShellNavigation.Horizontal(0, 1, key == VirtualKey.Left)
+                : ShellNavigation.Horizontal(index, _steps.Count, key == VirtualKey.Left);
+            args.Handled = true;
+            if (target == ShellDestination.Rail) SelectedRailButton().Focus(FocusState.Keyboard);
+            else if (target == ShellDestination.Previous) _steps[index - 1].Button.Focus(FocusState.Keyboard);
+            else if (target == ShellDestination.Next) _steps[index + 1].Button.Focus(FocusState.Keyboard);
         }
         Layout();
     }

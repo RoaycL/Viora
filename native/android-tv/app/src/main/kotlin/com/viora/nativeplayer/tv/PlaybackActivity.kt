@@ -1,6 +1,8 @@
 package com.viora.nativeplayer.tv
 
+import android.app.ActivityManager
 import android.app.AlertDialog
+import android.content.pm.PackageManager
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
@@ -22,6 +24,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import kotlin.math.roundToInt
@@ -37,6 +40,7 @@ class PlaybackActivity : ComponentActivity() {
     private var currentKey: String? = null
     private var positionMs = 0L
     private var autoPlay = true
+    private var playbackGeneration = 0L
     private val back = TvBack()
     private lateinit var seekPreview: TvSeekPreview
     private lateinit var preview: TextView
@@ -72,22 +76,51 @@ class PlaybackActivity : ComponentActivity() {
             fail(getString(R.string.core_unavailable))
             return
         }
-        try {
-            startPlayback(source)
-        } catch (failure: RuntimeException) {
-            // Builder and prepare can fail synchronously, before onPlayerError is registered.
-            Log.e("VioraTV", "initialization_failed code=${failure.javaClass.simpleName}")
-            fail(getString(R.string.initialization_error))
+        val generation = ++playbackGeneration
+        PlaybackSetting.load(filesDir) { choices ->
+            runOnUiThread {
+                if (generation != playbackGeneration || isFinishing || isDestroyed) return@runOnUiThread
+                try {
+                    startPlayback(source, choices)
+                } catch (failure: RuntimeException) {
+                    // Builder and prepare can fail before the listener is registered.
+                    Log.e("VioraTV", "operation=playback stage=initialize outcome=failed code=${failure.javaClass.simpleName}")
+                    fail(getString(R.string.initialization_error))
+                }
+            }
         }
     }
 
-    private fun startPlayback(source: String) {
+    private fun startPlayback(source: String, choices: Map<PlaybackSetting, PlaybackSetting.Choice>) {
         val started = SystemClock.elapsedRealtime()
         error.visibility = View.GONE
         video.visibility = View.VISIBLE
-        val step = NativeSeekPreference.milliseconds(this)
+        if (choices.values.any { !it.readable }) {
+            Toast.makeText(this, R.string.playback_setting_read_failed, Toast.LENGTH_LONG).show()
+        }
+        val step = RustCore.preferredSeekMs(choices.getValue(PlaybackSetting.SEEK_SECONDS).value)
+        val requested = choices.getValue(PlaybackSetting.BUFFER_MIB).value
+        val manager = getSystemService(ActivityManager::class.java)
+        val memory = ActivityManager.MemoryInfo().also { manager?.getMemoryInfo(it) }
+        val tv = packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+        val target = RustCore.playbackBufferBytes(
+            requested, Runtime.getRuntime().maxMemory(), memory.totalMem, manager?.isLowRamDevice == true, tv,
+        )
+        // Media3 treats -1 as automatic sizing. A rejected Rust policy must not silently opt out.
+        if (step <= 0 || target <= 0) {
+            Log.e("VioraTV", "operation=playback stage=buffer_policy outcome=rejected")
+            fail(getString(R.string.initialization_error))
+            return
+        }
+        // Stable ExoController: a time ceiling plus the heap-aware byte target, not a preallocation.
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(15_000, (if (tv) 10 else 60) * 60_000, 1_000, 2_500)
+            .setTargetBufferBytes(target)
+            .setPrioritizeTimeOverSizeThresholds(false)
+            .build()
         seekPreview = TvSeekPreview(step, RustCore::seekMs)
         val player = ExoPlayer.Builder(this)
+            .setLoadControl(loadControl)
             .setAudioAttributes(AudioAttributes.DEFAULT, true)
             .setHandleAudioBecomingNoisy(true)
             .setSeekBackIncrementMs(step)
@@ -237,6 +270,7 @@ class PlaybackActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        ++playbackGeneration
         releasePlayer()
         super.onStop()
     }

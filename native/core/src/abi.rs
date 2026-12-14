@@ -149,3 +149,43 @@ pub extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_catalogPage(
 ) -> i32 {
     viora_catalog_page_v1(status, offset, expected_total, reported_total, count)
 }
+
+#[no_mangle]
+pub extern "C" fn viora_playback_buffer_bytes_v1(
+    requested_mib: i32,
+    heap_bytes: i64,
+    total_ram_bytes: i64,
+    low_ram_device: i32,
+    leanback: i32,
+) -> i32 {
+    if !matches!(low_ram_device, 0 | 1) || !matches!(leanback, 0 | 1) {
+        return -1;
+    }
+    crate::playback_buffer_bytes(
+        requested_mib,
+        heap_bytes,
+        total_ram_bytes,
+        low_ram_device == 1,
+        leanback == 1,
+    )
+    .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_playbackBufferBytes(
+    _: *mut c_void,
+    _: *mut c_void,
+    requested_mib: i32,
+    heap_bytes: i64,
+    total_ram_bytes: i64,
+    low_ram_device: u8,
+    leanback: u8,
+) -> i32 {
+    viora_playback_buffer_bytes_v1(
+        requested_mib,
+        heap_bytes,
+        total_ram_bytes,
+        i32::from(low_ram_device),
+        i32::from(leanback),
+    )
+}

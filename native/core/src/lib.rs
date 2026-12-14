@@ -6,6 +6,34 @@ pub mod grouping;
 pub mod progress;
 pub mod sources;
 
+/// Media3 target from stable Android ExoController. The choice is in MiB;
+/// heap and total device RAM are bytes. Zero total RAM means unavailable.
+/// This is an allocation target, not a request to eagerly allocate a buffer.
+pub fn playback_buffer_bytes(
+    requested_mib: i32,
+    heap_bytes: i64,
+    total_ram_bytes: i64,
+    low_ram_device: bool,
+    leanback: bool,
+) -> Option<i32> {
+    const MIB: i64 = 1 << 20;
+    if !matches!(requested_mib, 64 | 256 | 512 | 1024 | 2048)
+        || heap_bytes <= 0
+        || total_ram_bytes < 0
+    {
+        return None;
+    }
+    // Match the platform's (maxMemory * fraction).toLong(). Keep 2 GiB wide
+    // until the last clamp: converting to the player's signed Int first wraps.
+    let heap_limit = (heap_bytes as f64 * if leanback { 0.25 } else { 0.4 }) as i64;
+    let mut target = (i64::from(requested_mib) * MIB).min(heap_limit);
+    if low_ram_device || (1..=2560 * MIB).contains(&total_ram_bytes) {
+        target = target.min(96 * MIB);
+    }
+    // Stable playback applies this floor *after* heap/low-RAM limits.
+    Some(target.clamp(32 * MIB, i64::from(i32::MAX)) as i32)
+}
+
 /// Native engines can report negative position while preparing and negative
 /// duration for unknown length. Only *overshooting* seeks move back one second.
 pub fn seek_ms(base_ms: i64, delta_ms: i64, duration_ms: i64) -> i64 {

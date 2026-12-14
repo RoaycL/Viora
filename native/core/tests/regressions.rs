@@ -1,6 +1,7 @@
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use viora_core::{
+    playback_buffer_bytes,
     progress::{Event, PendingStops, Sessions},
     report_times, resume_ms, seek_ms,
     sources::{rank, Order, Source},
@@ -135,4 +136,35 @@ fn old_concurrent_acks_cannot_drop_even_an_identical_replacement_or_another_acco
     let latest = queue.begin("s/user", "07").unwrap();
     assert!(queue.acknowledge(latest));
     assert_eq!(queue.pending().collect::<Vec<_>>(), [("s", "user/07", 24)]);
+}
+
+#[test]
+fn playback_preload_distinguishes_unknown_ram_from_a_low_memory_tv() {
+    const MIB: i64 = 1 << 20;
+    let target = |ram, low, tv| playback_buffer_bytes(256, 512 * MIB, ram, low, tv);
+    assert_eq!(target(0, false, true), Some(128 << 20));
+    assert_eq!(target(2560 * MIB, false, true), Some(96 << 20));
+    assert_eq!(target(2560 * MIB + 1, false, true), Some(128 << 20));
+    assert_eq!(target(4096 * MIB, true, false), Some(96 << 20));
+    assert_eq!(target(4096 * MIB, false, false), Some(214_748_364));
+    // Preserve the configured value when it is lower than both device caps.
+    assert_eq!(
+        playback_buffer_bytes(64, 512 * MIB, 0, true, true),
+        Some(64 << 20)
+    );
+}
+
+#[test]
+fn playback_target_clamps_after_wide_arithmetic_and_rejects_invalid_config() {
+    assert_eq!(
+        playback_buffer_bytes(2048, i64::MAX, 0, false, true),
+        Some(i32::MAX)
+    );
+    assert_eq!(
+        playback_buffer_bytes(512, 96 << 20, 0, false, true),
+        Some(32 << 20)
+    );
+    for (mib, heap, ram) in [(128, 1, 0), (i32::MAX, 1, 0), (64, 0, 0), (64, 1, -1)] {
+        assert_eq!(playback_buffer_bytes(mib, heap, ram, false, true), None);
+    }
 }

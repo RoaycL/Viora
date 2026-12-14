@@ -45,7 +45,7 @@ class MainActivity : ComponentActivity() {
         }
     }
     private var rememberedContent = R.id.open
-    private var savingPreference = false
+    private var settingsStatus = R.string.playback_setting_loading
     private var settingsFocus: Button? = null
     private val library = LocalVideoLibrary<Uri>()
     private var libraryPickerBusy = false
@@ -106,6 +106,11 @@ class MainActivity : ComponentActivity() {
         val choose = findViewById<Button>(R.id.open)
         val sample = findViewById<Button>(R.id.sample)
         bindNavigation(choose, sample)
+        PlaybackSetting.load(filesDir) { choices ->
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) bindSettings(choices)
+            }
+        }
         savedInstanceState?.getString("shellPage")?.let { name ->
             TvShellPage.entries.firstOrNull { it.name == name }?.let(::showPage)
         }
@@ -242,7 +247,7 @@ class MainActivity : ComponentActivity() {
         val shelf = findViewById<View>(R.id.local_library_scroll)
         shelf.visibility = if (page == TvShellPage.LIBRARY) View.VISIBLE else View.GONE
         when (page) {
-            TvShellPage.SETTINGS -> showSettings(panel)
+            TvShellPage.SETTINGS -> status.setText(settingsStatus)
             TvShellPage.LIBRARY -> showLibrary()
             TvShellPage.HOME -> status.setText(R.string.instructions)
             else -> status.setText(R.string.native_unavailable)
@@ -421,53 +426,97 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun showSettings(panel: LinearLayout) {
-        panel.removeAllViews()
-        val (selected, readable) = NativeSeekPreference.read(this)
-        status.setText(if (readable) R.string.seek_step_scope else R.string.seek_step_read_failed)
-        val title = TextView(this).apply {
-            setText(R.string.seek_step_title)
-            setTextColor(-1)
-            textSize = 24f
+    private fun bindSettings(choices: Map<PlaybackSetting, PlaybackSetting.Choice>) {
+        val panel = findViewById<LinearLayout>(R.id.home_settings)
+        val unreadable = choices.filterValues { !it.readable }.keys.toMutableSet()
+        fun updateStatus(failed: Boolean = false) {
+            settingsStatus = when {
+                failed -> R.string.playback_setting_save_failed
+                unreadable.isNotEmpty() -> R.string.playback_setting_read_failed
+                else -> R.string.playback_setting_scope
+            }
+            if (selection == TvShellPage.SETTINGS) status.setText(settingsStatus)
         }
-        panel.addView(title)
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        settingsFocus = null
-        val choices = NativeSeekPreference.options.map { seconds ->
-            Button(this).apply {
-                id = View.generateViewId()
-                text = getString(R.string.seek_step_seconds, seconds)
-                isAllCaps = false
-                isSelected = seconds == selected
-                isEnabled = !savingPreference
-                setTextColor(-1)
-                setBackgroundResource(R.drawable.home_tab)
-                nextFocusUpId = tabs.getValue(TvShellPage.SETTINGS).id
-                nextFocusDownId = id
-                if (seconds == selected) settingsFocus = this
-                setOnClickListener {
-                    if (savingPreference) return@setOnClickListener
-                    savingPreference = true
-                    for (i in 0 until row.childCount) row.getChildAt(i).isEnabled = false
-                    NativeSeekPreference.write(applicationContext, seconds) { ok ->
-                        runOnUiThread {
-                            savingPreference = false
-                            if (selection == TvShellPage.SETTINGS && !isDestroyed && !isFinishing) {
-                                showSettings(panel)
-                                if (!ok) status.setText(R.string.seek_step_save_failed)
-                                settingsFocus?.requestFocus()
+        updateStatus()
+        // Stable VChoice TV chips use the 1920-wide canvas, not a desktop dropdown.
+        val scale = resources.displayMetrics.widthPixels / TvShellLayout.width.toFloat()
+        fun px(size: Int) = (size * scale).roundToInt()
+        val rows = PlaybackSetting.entries.map { setting ->
+            val buffer = setting == PlaybackSetting.BUFFER_MIB
+            panel.addView(TextView(this).apply {
+                setText(if (buffer) R.string.buffer_title else R.string.seek_step_title)
+                setTextColor(0xC7FFFFFF.toInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_PX, 20 * scale)
+                setPadding(0, if (buffer) 0 else px(20), 0, px(10))
+            })
+            val row = LinearLayout(this).apply {
+                id = if (buffer) R.id.buffer_options else R.id.seek_options
+                orientation = LinearLayout.HORIZONTAL
+                clipChildren = false
+            }
+            panel.addView(row)
+            val buttons = mutableListOf<Button>()
+            var lastRequested = choices.getValue(setting).takeIf { it.readable }?.value
+            for (value in setting.options) {
+                val chip = Button(this).apply {
+                    id = View.generateViewId()
+                    text = when {
+                        !buffer -> getString(R.string.seek_step_seconds, value)
+                        value >= 1024 -> getString(R.string.buffer_gb, value / 1024)
+                        else -> getString(R.string.buffer_mb, value)
+                    }
+                    isAllCaps = false
+                    isSelected = value == choices.getValue(setting).value
+                    setTextColor(getColorStateList(R.color.setting_choice))
+                    setBackgroundResource(R.drawable.setting_choice)
+                    setTextSize(TypedValue.COMPLEX_UNIT_PX, 22 * scale)
+                    setPadding(px(30), 0, px(30), 0)
+                    minWidth = 0
+                    minimumWidth = 0
+                    setOnClickListener {
+                        if (value == lastRequested) return@setOnClickListener
+                        lastRequested = value
+                        setting.save(filesDir, value) { ok ->
+                            runOnUiThread {
+                                if (isDestroyed || isFinishing) return@runOnUiThread
+                                // Keep current focus even if Back or another arrow won the race with fsync.
+                                if (ok) {
+                                    unreadable.remove(setting)
+                                    buttons.forEach { it.isSelected = it === this }
+                                } else if (lastRequested == value) lastRequested = null
+                                updateStatus(failed = !ok)
                             }
                         }
                     }
                 }
-                row.addView(this)
+                buttons.add(chip)
+                row.addView(chip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, px(60)).apply {
+                    marginEnd = px(14)
+                })
+            }
+            buttons
+        }
+        // Enter the selected chip. Remember the actual focus separately from the saved choice.
+        settingsFocus = rows.first().first { it.isSelected }
+        rows.forEachIndexed { i, row ->
+            val above = rows.getOrNull(i - 1)
+            val below = rows.getOrNull(i + 1)
+            row.forEachIndexed { j, chip ->
+                chip.nextFocusLeftId = row.getOrNull(j - 1)?.id ?: chip.id
+                chip.nextFocusRightId = row.getOrNull(j + 1)?.id ?: chip.id
+                chip.nextFocusUpId = above?.first { it.isSelected }?.id ?: tabs.getValue(TvShellPage.SETTINGS).id
+                chip.nextFocusDownId = below?.first { it.isSelected }?.id ?: chip.id
+                chip.setOnFocusChangeListener { _, focus ->
+                    val zoom = if (focus) 1.05f else 1f
+                    chip.animate().scaleX(zoom).scaleY(zoom).setDuration(120).start()
+                    if (focus) {
+                        settingsFocus = chip
+                        above?.forEach { it.nextFocusDownId = chip.id }
+                        below?.forEach { it.nextFocusUpId = chip.id }
+                    }
+                }
             }
         }
-        choices.forEachIndexed { i, button ->
-            button.nextFocusLeftId = choices.getOrNull(i - 1)?.id ?: button.id
-            button.nextFocusRightId = choices.getOrNull(i + 1)?.id ?: button.id
-        }
-        panel.addView(row)
     }
 
     private fun cancelTabPreview() {

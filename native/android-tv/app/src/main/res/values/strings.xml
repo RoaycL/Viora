@@ -4,7 +4,7 @@
     <string name="brand">VIORA    /    ANDROID TV</string>
     <string name="open_video">选择本地视频</string>
     <string name="play_sample">播放测试片</string>
-    <string name="instructions">按确定键暂停或继续，左右键跳转 10 秒，长按加速，数字 1–9 定位，上下键显示控制栏。</string>
+    <string name="instructions">按确定键暂停或继续，左右键按所选步长跳转，长按加速，数字 1–9 定位，上下键显示控制栏。</string>
     <string name="no_picker">系统没有可用的文件选择器。请用下方的「播放测试片」。</string>
     <string name="invalid_file">无法读取所选视频。请选择本机或 U 盘里的视频文件。</string>
     <string name="no_sample">请先将视频复制到应用专用目录：\n%1$s</string>
@@ -33,9 +33,15 @@
     <string name="native_unavailable">此页尚未接入原生预览；稳定版功能没有变更。</string>
     <string name="seek_step_title">快进 / 快退步长</string>
     <string name="seek_step_seconds">%1$d 秒</string>
-    <string name="seek_step_scope">仅用于原生预览，不改动稳定版设置。</string>
-    <string name="seek_step_save_failed">保存失败，播放仍使用此前的步长。</string>
-    <string name="seek_step_read_failed">无法读取预览设置，暂时使用默认步长。</string>
+    <item name="buffer_options" type="id" />
+    <item name="seek_options" type="id" />
+    <string name="buffer_title">播放缓冲上限</string>
+    <string name="buffer_mb">%1$d MB</string>
+    <string name="buffer_gb">%1$d GB</string>
+    <string name="playback_setting_scope">电视按可用内存限制缓冲，最多预读 10 分钟。仅影响原生预览，不改动稳定版设置。</string>
+    <string name="playback_setting_loading">正在读取播放设置…</string>
+    <string name="playback_setting_save_failed">保存失败，仍使用此前的播放设置。</string>
+    <string name="playback_setting_read_failed">部分播放设置无法读取，已对这些选项使用默认值。</string>
     <item name="local_library_add" type="id" />
     <item name="local_library_sample" type="id" />
     <string name="local_library_add">添加本地视频</string>

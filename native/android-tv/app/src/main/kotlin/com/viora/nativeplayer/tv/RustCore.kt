@@ -6,7 +6,9 @@ internal object RustCore {
     fun checkAbi() {
         System.loadLibrary("viora_core")
         val actual = abiVersion()
-        if (actual != EXPECTED_ABI || seekMs(0, 0, -1) != 0L || localResumeMs(0, -1, true) != 0L) {
+        if (actual != EXPECTED_ABI || seekMs(0, 0, -1) != 0L || localResumeMs(0, -1, true) != 0L ||
+            preferredSeekMs(15) != 15_000L ||
+            playbackBufferBytes(256, 512L shl 20, 2048L shl 20, false, true) != (96 shl 20)) {
             throw LinkageError("Viora Core ABI $actual; expected compatible ABI $EXPECTED_ABI")
         }
     }
@@ -20,4 +22,7 @@ internal object RustCore {
     external fun embyReportTicks(positionMs: Long): Long
     external fun catalogPage(status: Int, offset: Int, expectedTotal: Int, total: Int, count: Int): Int
     external fun preferredSeekMs(seconds: Int): Long
+    external fun playbackBufferBytes(
+        requestedMiB: Int, heapBytes: Long, totalRamBytes: Long, lowRamDevice: Boolean, leanback: Boolean,
+    ): Int
 }

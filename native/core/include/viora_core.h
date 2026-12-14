@@ -24,6 +24,12 @@ int32_t viora_catalog_page_v1(int32_t status, int32_t offset, int32_t expected_t
 int64_t viora_report_ticks_v1(int64_t position_ms);
 /* Supported seconds: 5, 10, 15, 30. Returns milliseconds, or -1. */
 int64_t viora_preferred_seek_ms_v1(int32_t seconds);
+/* Android Media3 target in bytes, -1 for invalid input (never pass -1 on
+ * to the player). Choices: 64/256/512/1024/2048 MiB, default 256 on absence.
+ * Positive heap, total RAM >= 0 (unknown = 0), boolean flags must be 0/1. */
+int32_t viora_playback_buffer_bytes_v1(int32_t requested_mib, int64_t heap_bytes,
+                                       int64_t total_ram_bytes, int32_t low_ram_device,
+                                       int32_t leanback);
 
 #ifdef __cplusplus
 }

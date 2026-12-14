@@ -22,6 +22,14 @@ def check_abi(binary, vectors):
     resume = dll.viora_local_resume_ms_v1
     resume.argtypes, resume.restype = [I64, I64, c.c_int32], I64
     top = (1 << 63) - 1
+    target = dll.viora_playback_buffer_bytes_v1
+    target.argtypes, target.restype = [c.c_int32, I64, I64, c.c_int32, c.c_int32], c.c_int32
+    for choice in (64, 256, 512, 1024, 2048):
+        if target(choice, 8 << 30, 16 << 30, 0, 1) != min(choice << 20, (1 << 31) - 1):
+            raise ValueError("C ABI playback buffer setting or byte width mismatch")
+    for low_ram, leanback in [(0, -1), (2, 1)]:
+        if target(256, 512 << 20, 0, low_ram, leanback) != -1:
+            raise ValueError("C ABI playback buffer accepted non-boolean flags")
     for stored, duration, flag, expected in [
         (100, 100, 1, 0), (100, 101, 1, 100), (top, -1, 1, top),
         (top, -1, 0, 0), (500, 999, 2, -1), (-9, 0, 1, 0),

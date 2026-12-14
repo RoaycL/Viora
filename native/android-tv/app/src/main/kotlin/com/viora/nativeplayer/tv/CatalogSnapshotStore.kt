@@ -10,7 +10,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
 
-/** App-private TV snapshot IO. Call on the catalog worker after checking the current generation. */
+/** App-private TV snapshot IO; one catalog worker owns writes per directory. */
 internal class CatalogSnapshotStore(private val directory: File) {
     sealed interface Read {
         data object Missing : Read
@@ -51,7 +51,7 @@ internal class CatalogSnapshotStore(private val directory: File) {
             output.writeUTF(key)
             output.writeInt(rows.size)
             for (row in rows) {
-                require(valid(row) && seen.add(row.id)) { "Invalid catalog snapshot row" }
+                require(encodedRowBytes(row) >= 0 && seen.add(row.id)) { "Invalid catalog snapshot row" }
                 output.writeUTF(row.id)
                 output.writeUTF(row.title)
                 output.writeUTF(row.type)
@@ -88,7 +88,7 @@ internal class CatalogSnapshotStore(private val directory: File) {
             val seen = HashSet<String>()
             repeat(count) {
                 val row = CatalogRefresh.Row(input.readUTF(), input.readUTF(), input.readUTF())
-                if (!valid(row) || !seen.add(row.id)) return Read.Unreadable
+                if (encodedRowBytes(row) < 0 || !seen.add(row.id)) return Read.Unreadable
                 rows.add(row)
             }
             if (input.read() != -1) return Read.Unreadable
@@ -98,18 +98,43 @@ internal class CatalogSnapshotStore(private val directory: File) {
 
     private fun target(key: String) = File(directory, "$key.v1")
     private fun key(scope: String): String {
-        require(scope.isNotBlank() && scope.length <= 256) { "Invalid catalog scope" }
+        require(validScope(scope)) { "Invalid catalog scope" }
         return digest(scope.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it.toInt() and 255) }
     }
 
     private fun digest(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes)
-    private fun valid(row: CatalogRefresh.Row) =
-        row.id.isNotBlank() && row.id.length <= 256 && row.title.isNotBlank() && row.title.length <= 4096 &&
-            (row.type == "Movie" || row.type == "Series")
-
-    private companion object {
-        const val MAGIC = 0x56435331
-        const val MAX_ROWS = 100_000
+    companion object {
+        private const val MAGIC = 0x56435331
+        private const val MAX_ROWS = 100_000
         const val MAX_BYTES = 4 * 1024 * 1024
+        const val KEY_AND_COUNT_BYTES = 2 + 64 + 4
+
+        fun validScope(scope: String): Boolean = scope.isNotBlank() && scope.length <= 256 && utfBytes(scope) >= 0
+
+        fun encodedRowBytes(row: CatalogRefresh.Row): Int {
+            if (row.id.isBlank() || row.id.length > 256 ||
+                row.title.isBlank() || row.title.length > 4096 ||
+                (row.type != "Movie" && row.type != "Series")) return -1
+            val id = utfBytes(row.id)
+            val title = utfBytes(row.title)
+            if (id < 0 || title < 0) return -1
+            return 6 + id + title + row.type.length
+        }
+
+        // DataOutputStream.writeUTF counts bytes per UTF-16 unit, not code point.
+        // Reject unpaired surrogates so VCS1 files also open in the WinUI reader.
+        private fun utfBytes(value: String): Int {
+            var bytes = 0
+            for ((index, char) in value.withIndex()) {
+                if (char.isHighSurrogate() && value.getOrNull(index + 1)?.isLowSurrogate() != true ||
+                    char.isLowSurrogate() && value.getOrNull(index - 1)?.isHighSurrogate() != true) return -1
+                bytes += when (char.code) {
+                    in 1..127 -> 1
+                    in 0..2047 -> 2
+                    else -> 3
+                }
+            }
+            return bytes
+        }
     }
 }

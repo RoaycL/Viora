@@ -25,7 +25,16 @@ if ($LASTEXITCODE) { throw 'WinUI publish failed' }
 ```sh
 dotnet run --file native/windows/tests/VerifySeek.cs -- native/fixtures/playback-contract-v1.json native/core/target/release/viora_core.dll
 dotnet run --file native/windows/tests/VerifyResume.cs
+dotnet run --file native/windows/tests/VerifyShellLayout.cs
 ```
+
+## 对照原版：Windows 导航和返回
+
+对照 `lib/app/shell.dart`、`lib/app/app.dart`、`lib/app/input/intents.dart`、`test/focus_navigation_test.dart`。第三条命令只核对布局常量和导航决策，不能证明真实 WinUI 焦点已移动。请在 Windows 上分别用键盘和鼠标验收：
+
+1. 在「设置」的快进步长行，依次按 ← →，只移动焦点，不改变已保存值。5 秒处再按 ← 进入「设置」导航项，→ 返回刚才的 5 秒按钮；30 秒处按 → 不绕回第一项。
+2. 在导航栏按 Esc、Alt+← 或鼠标后退侧键，回到原内容；从内容再按一次回首页。长按 Esc 不应连退，首页返回不关闭窗口。移动到空页面后应能继续用导航键切页。播放器是单独窗口，按键规则见下。
+3. 选中步长后立即移到另一选项或导航栏，保存回调不应把焦点拉回。用鼠标悬停、移开导航栏，确认它覆盖而不推挤内容，收起时恢复原焦点。
 
 ## 对照原版：键盘跳转
 

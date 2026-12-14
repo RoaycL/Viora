@@ -4,6 +4,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.BeforeClass
 import org.junit.Test
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
 import com.viora.nativeplayer.tv.CatalogRefresh.Page
 import com.viora.nativeplayer.tv.CatalogRefresh.Result
 import com.viora.nativeplayer.tv.CatalogRefresh.Row
@@ -12,6 +14,8 @@ class CatalogRefreshTest {
     companion object {
         @JvmStatic @BeforeClass fun load() = RustCore.checkAbi()
     }
+
+    @get:Rule val directory = TemporaryFolder()
 
     private val movie = Row("movie", "Movie title", "Movie")
     private val series = Row("series", "Series title", "Series")
@@ -54,5 +58,58 @@ class CatalogRefreshTest {
         assertEquals(Result.Stale, shelf.accept(stale, Page(200, 1, listOf(movie))))
         assertEquals(Result.Published("scope-two", emptyList()), shelf.accept(active, Page(200, 0, emptyList())))
         assertEquals(emptyList<Row>(), shelf.snapshot)
+    }
+
+    @Test fun requestsBelongToOneRefreshAndOnlyTheCurrentOneReachesDisk() {
+        val store = CatalogSnapshotStore(directory.newFolder())
+        val shelf = CatalogRefresh(store)
+        val before = shelf.start("same")
+        val anotherWorker = CatalogRefresh().start("same")
+        assertEquals(Result.Stale, shelf.accept(anotherWorker, Page(200, 1, listOf(movie))))
+        val newer = shelf.start("same")
+        assertEquals(Result.Published("same", listOf(series)), shelf.accept(newer, Page(200, 1, listOf(series))))
+        assertEquals(Result.Stale, shelf.accept(before, Page(200, 1, listOf(movie))))
+        assertEquals(CatalogSnapshotStore.Read.Ready(listOf(series)), store.read("same"))
+    }
+
+    @Test fun finalSizeLimitUsesModifiedUtfAcrossPagesAndKeepsOldRows() {
+        val store = CatalogSnapshotStore(directory.newFolder())
+        val shelf = CatalogRefresh(store)
+        val old = settled(shelf)
+        var request = shelf.start("scope-one")
+        val title = "界".repeat(1600) + "🎬"
+        val total = 1100
+        var rejected = false
+        while (request.offset < total) {
+            val lower = request.offset
+            val rows = (lower until minOf(lower + 40, total)).map { Row("item-$it", title, "Movie") }
+            when (val result = shelf.accept(request, Page(200, total, rows))) {
+                is Result.More -> request = result.request
+                else -> {
+                    assertEquals(Result.Rejected(CatalogRefresh.SNAPSHOT_TOO_LARGE), result)
+                    rejected = true
+                    break
+                }
+            }
+        }
+        org.junit.Assert.assertTrue(rejected)
+        assertSame(old, shelf.snapshot)
+        assertEquals(CatalogSnapshotStore.Read.Ready(old), store.read("scope-one"))
+    }
+
+    @Test fun storeFailureAndUnpairedUnicodeDoNotPublish() {
+        val file = directory.newFile()
+        val store = CatalogSnapshotStore(file)
+        val shelf = CatalogRefresh(store)
+        val old = shelf.snapshot
+        assertEquals(Result.Rejected(CatalogRefresh.SNAPSHOT_WRITE_FAILED),
+            shelf.accept(shelf.start("scope-one"), Page(200, 1, listOf(movie))))
+        assertSame(old, shelf.snapshot)
+        for (bad in listOf(0xd800.toChar(), 0xdc00.toChar())) {
+            assertEquals(Result.Rejected(-9), shelf.accept(shelf.start("scope-one"),
+                Page(200, 1, listOf(movie.copy(title = "Title $bad")))))
+            org.junit.Assert.assertThrows(IllegalArgumentException::class.java) { shelf.start("scope-$bad") }
+        }
+        assertSame(old, shelf.snapshot)
     }
 }
