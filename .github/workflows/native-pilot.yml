@@ -112,8 +112,14 @@ jobs:
             sleep "$((15 * attempt))"
           done
       - name: Verify Android package contents
+        id: tv_artifact
         run: python3 -B scripts/native/verify_artifact.py android-tv native/android-tv/app/build/outputs/apk/debug/app-debug.apk --require-rust
-      - name: Verify first nonblank frame in Android emulator
+      - name: Verify first nonblank frame in Android TV emulator
+        run: scripts/native/run-tv-frame-ci.sh
+      - name: Compare identical playback checks on Google TV emulator
+        if: ${{ !cancelled() && steps.tv_artifact.outcome == 'success' }}
+        env:
+          VIORA_TV_IMAGE: google-tv
         run: scripts/native/run-tv-frame-ci.sh
   windows:
     runs-on: windows-2025

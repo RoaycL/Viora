@@ -6,7 +6,13 @@ if [[ ${GITHUB_ACTIONS:-} != true || -z ${RUNNER_TEMP:-} || ! -c /dev/kvm ]]; th
   exit 1
 fi
 export ANDROID_SDK_ROOT="${ANDROID_HOME:?ANDROID_HOME missing}"
-export ANDROID_AVD_HOME="$RUNNER_TEMP/viora-avd"
+variant=${VIORA_TV_IMAGE:-android-tv}
+case "$variant" in
+  android-tv) port=5580 ;;
+  google-tv) port=5582 ;;
+  *) echo "first_frame setup failed: unsupported TV image" >&2; exit 1 ;;
+esac
+export ANDROID_AVD_HOME="$RUNNER_TEMP/viora-avd-$variant"
 mkdir -p "$ANDROID_AVD_HOME"
 sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
 if [[ ! -x "$sdk" ]]; then
@@ -18,25 +24,26 @@ if [[ ! -x "$sdk" ]]; then
   unzip -q "$tools/tools.zip" -d "$tools"
   sdk="$tools/cmdline-tools/bin/sdkmanager"
 fi
-image='system-images;android-36;android-tv;x86_64'
+image="system-images;android-36;$variant;x86_64"
 { yes || :; } | "$sdk" --sdk_root="$ANDROID_HOME" --licenses >/dev/null
 "$sdk" --sdk_root="$ANDROID_HOME" "platform-tools" "emulator" "$image"
 export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
 sudo chmod a+rw /dev/kvm
 printf 'no\n' | "$(dirname "$sdk")/avdmanager" create avd --force --name viora-test --package "$image"
-serial=emulator-5580
+serial="emulator-$port"
 adb start-server
-emulator -avd viora-test -port 5580 -no-window -no-audio -no-boot-anim \
-  -no-snapshot -gpu swiftshader_indirect -accel on > "$RUNNER_TEMP/viora-emulator.log" 2>&1 &
+emulator -avd viora-test -port "$port" -no-window -no-audio -no-boot-anim \
+  -no-snapshot -gpu swiftshader_indirect -accel on > "$RUNNER_TEMP/viora-emulator-$variant.log" 2>&1 &
 pid=$!
 cleanup() {
   adb -s "$serial" emu kill >/dev/null 2>&1 || true
   kill "$pid" >/dev/null 2>&1 || true
+  wait "$pid" 2>/dev/null || true
 }
 trap cleanup EXIT
 fail() {
   echo "first_frame setup failed: $1" >&2
-  tail -60 "$RUNNER_TEMP/viora-emulator.log" >&2 || true
+  tail -60 "$RUNNER_TEMP/viora-emulator-$variant.log" >&2 || true
   exit 1
 }
 timeout 180 adb -s "$serial" wait-for-device || fail "ADB did not find emulator"
@@ -106,7 +113,7 @@ adb -s "$serial" shell svc power stayon true
 adb -s "$serial" shell wm dismiss-keyguard
 # The test must own activity creation. Attaching to a pre-launched app kept
 # window focus on Android TV 36 but produced no runner output before timeout.
-out="$RUNNER_TEMP/viora-instrumentation.txt"
+out="$RUNNER_TEMP/viora-instrumentation-$variant.txt"
 instrument_rc=0
 timeout 90 adb -s "$serial" shell am instrument -w -r \
   com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke 2>&1 |
