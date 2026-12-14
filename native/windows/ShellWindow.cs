@@ -402,23 +402,49 @@ internal sealed partial class ShellWindow : Window
         close.Click += (_, _) => ClosePreviewCatalog();
         _pageFocus = close;
         _view.Children.Add(close);
-        _view.Children.Add(new TextBlock
+        var notice = new TextBlock
         {
             Text = result.Status switch
             {
                 CatalogPreview.State.Missing => "未找到已保存的测试片库。",
                 CatalogPreview.State.Unreadable => "测试片库无法读取，未将其视为空库。",
                 _ when result.Total == 0 => "已确认测试片库为空。",
-                _ => $"已保存 {result.Total} 项测试内容 · 本页最多展示 20 项，暂不支持播放。",
+                _ => $"已保存 {result.Total} 项测试内容 · 最多展示 20 项。仅指定样片可播放，不记录进度。",
             },
             FontFamily = BodyFont, Foreground = Secondary, TextWrapping = TextWrapping.Wrap,
-        });
+        };
+        _view.Children.Add(notice);
         if (result.Rows.Count > 0)
         {
-            var rows = new ListView { MaxHeight = 380, FontFamily = BodyFont, SelectionMode = ListViewSelectionMode.None };
-            AutomationProperties.SetName(rows, "已保存的测试片库");
-            foreach (var row in result.Rows) rows.Items.Add(row.Title);
-            _view.Children.Add(rows);
+            var rows = new StackPanel { Spacing = 12 };
+            foreach (var row in result.Rows)
+            {
+                if (!CatalogPreview.IsSample(row))
+                {
+                    rows.Children.Add(new TextBlock { Text = row.Title, FontFamily = BodyFont, Foreground = Secondary,
+                        TextTrimming = TextTrimming.CharacterEllipsis });
+                    continue;
+                }
+                var play = new Button { Content = $"{row.Title} · 播放内置样片", FontFamily = BodyFont };
+                play.Click += (_, _) =>
+                {
+                    if (_exiting || !_catalogOpen || epoch != _catalogEpoch) return;
+                    try
+                    {
+                        var window = _playerWindow ?? CreatePlayerWindow();
+                        window.Activate();
+                        window.PlayCatalogSample(row);
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    {
+                        notice.Text = $"无法打开测试播放器，请重试。 (0x{ex.HResult:X8})";
+                    }
+                };
+                rows.Children.Add(play);
+            }
+            var list = new ScrollViewer { Content = rows, MaxHeight = 380 };
+            AutomationProperties.SetName(list, "已保存的测试片库");
+            _view.Children.Add(list);
         }
         close.Focus(FocusState.Programmatic);
     }
@@ -438,6 +464,13 @@ internal sealed partial class ShellWindow : Window
             if (path is not null) existing.DispatcherQueue.TryEnqueue(async () => await existing.ChooseFileAsync(path));
             return;
         }
+        var window = CreatePlayerWindow();
+        window.Activate();
+        window.DispatcherQueue.TryEnqueue(async () => await window.ChooseFileAsync(path));
+    }
+
+    private PlayerWindow CreatePlayerWindow()
+    {
         var window = new PlayerWindow(() => _seekStepMs);
         _playerWindow = window;
         window.Closed += (_, _) =>
@@ -447,8 +480,7 @@ internal sealed partial class ShellWindow : Window
             Activate();
             FocusContent(FocusState.Programmatic);
         };
-        window.Activate();
-        window.DispatcherQueue.TryEnqueue(async () => await window.ChooseFileAsync(path));
+        return window;
     }
 
     private bool OnRail() =>

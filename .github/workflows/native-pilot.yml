@@ -149,6 +149,8 @@ jobs:
         run: dotnet run --file native/windows/tests/VerifyCatalogPreview.cs
       - name: Check WinUI server drafts through the Rust bridge
         run: dotnet run --file native/windows/tests/VerifyProviderDrafts.cs -- native/core/target/release/viora_core.dll
+      - name: Compile WinUI XAML with the debug catalog sample
+        run: dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
       - name: Compile XAML and stage independent native app
         shell: pwsh
         run: |

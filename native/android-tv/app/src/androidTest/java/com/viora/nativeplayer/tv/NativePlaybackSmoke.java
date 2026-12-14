@@ -45,16 +45,15 @@ public final class NativePlaybackSmoke extends Instrumentation {
         start();
     }
 
+    private String phase = "library navigation and playback settings";
+
     @Override public void onStart() {
         var result = new Bundle();
-        String phase = "library navigation and playback settings";
         try {
             verifyShell();
             phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
-            phase = "provider fixture and playback frame";
-            runSmoke();
-            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, and Media3 nonblank frame verified.\n");
+            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, and Media3 nonblank frame verified. D-pad movie selection and return focus verified.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
@@ -70,7 +69,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
         require(root.mkdir(), "preview test needs a clean isolated directory");
         Activity activity = null;
         try {
-            var rows = java.util.List.of(new CatalogRefresh.Row("sample-one", "Fixture Movie", "Movie"),
+            var rows = java.util.List.of(new CatalogRefresh.Row("movie", "Fixture Movie", "Movie"),
                     new CatalogRefresh.Row("sample-two", "Fixture Series", "Series"));
             new CatalogSnapshotStore(root).write(new CatalogRefresh.Result.Published(
                     MainActivityKt.PREVIEW_CATALOG_SCOPE, rows));
@@ -122,6 +121,10 @@ public final class NativePlaybackSmoke extends Instrumentation {
             awaitShell(activity, R.string.nav_library, R.id.preview_catalog_card);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
             awaitShell(activity, R.string.preview_catalog_card, R.id.preview_catalog_first);
+
+            phase = "provider fixture and playback frame";
+            runSmoke((MainActivity) owner);
+            phase = "catalog exit after playback";
             sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
             awaitShell(activity, R.string.nav_library, R.id.preview_catalog_card);
         } finally {
@@ -314,7 +317,44 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 ", tab=" + (labelId == 0 ? "(any)" : activity.getText(labelId)) + "; found " + focusResult.get());
     }
 
-    private void runSmoke() throws Exception {
+    private Activity playFromCatalog(MainActivity owner, PreviewMovie movie) throws Exception {
+        var seriesId = new AtomicInteger(android.view.View.NO_ID);
+        runOnMainSync(() -> {
+            owner.previewMovie = movie;
+            var first = owner.findViewById(R.id.preview_catalog_first);
+            if (first != null && owner.findViewById(first.getNextFocusDownId()) instanceof TextView series
+                    && "Fixture Series".contentEquals(series.getText())) {
+                seriesId.set(series.getId());
+            }
+        });
+        require(seriesId.get() != android.view.View.NO_ID, "movie did not link to the saved series row");
+        var monitor = addMonitor(PlaybackActivity.class.getName(), null, false);
+        try {
+            phase = "non-playable catalog row";
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(owner, R.string.preview_catalog_card, seriesId.get());
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            waitForIdleSync();
+            var rejected = new java.util.concurrent.atomic.AtomicBoolean();
+            runOnMainSync(() -> rejected.set(((TextView) owner.findViewById(R.id.status))
+                    .getText().toString().contentEquals(owner.getText(R.string.preview_catalog_unavailable))));
+            require(monitor.getHits() == 0 && rejected.get(), "series did not report unavailable or launched player");
+            awaitShell(owner, R.string.preview_catalog_card, seriesId.get());
+
+            phase = "D-pad catalog movie selection";
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+            awaitShell(owner, R.string.preview_catalog_card, R.id.preview_catalog_first);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            var player = waitForMonitorWithTimeout(monitor, 5000);
+            require(player != null && monitor.getHits() == 1, "movie did not launch exactly one player");
+            waitForIdleSync();
+            return player;
+        } finally {
+            removeMonitor(monitor);
+        }
+    }
+
+    private void runSmoke(MainActivity owner) throws Exception {
         byte[] clip;
         try (var input = getContext().getAssets().open("loopback.mp4")) {
             clip = input.readAllBytes();
@@ -325,13 +365,13 @@ public final class NativePlaybackSmoke extends Instrumentation {
             var selected = resolveFixture(fixture.base());
             require(selected.getVersion().equals("second") && "visit".equals(selected.getSession()),
                     "Rust did not select the requested provider version");
-            var intent = new Intent(getTargetContext(), PlaybackActivity.class);
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            intent.putExtra("com.viora.nativeplayer.tv.VIDEO_URI",
-                    fixture.base() + "/stream.mp4?MediaSourceId=" + selected.getVersion()
-                            + "&PlaySessionId=" + selected.getSession());
-            var activity = startActivitySync(intent);
+            var activity = playFromCatalog(owner, new PreviewMovie("movie", fixture.server.getLocalPort(), selected));
             try {
+                phase = "provider playback frame";
+                String expected = fixture.base() + "/stream.mp4?MediaSourceId=" + selected.getVersion()
+                        + "&PlaySessionId=" + selected.getSession();
+                require(expected.equals(activity.getIntent().getStringExtra(MainActivityKt.VIDEO_URI)),
+                        "catalog launch used a different version or session");
                 var view = (PlayerView) activity.findViewById(R.id.video);
                 // Settings load is ordered behind writes; the fixture remains blocked until we attach.
                 var initialized = new java.util.concurrent.atomic.AtomicBoolean();
@@ -389,8 +429,15 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 }
                 require(colored >= 30, "rendered frame was blank or grayscale");
                 bitmap.recycle();
+
+                phase = "return from playback to selected movie";
+                sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+                awaitShell(owner, R.string.preview_catalog_card, R.id.preview_catalog_first);
             } finally {
-                runOnMainSync(activity::finish);
+                runOnMainSync(() -> {
+                    if (!activity.isFinishing() && !activity.isDestroyed()) activity.finish();
+                    owner.previewMovie = null;
+                });
             }
         }
     }

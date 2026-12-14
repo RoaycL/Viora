@@ -2,7 +2,7 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use viora_core::{
     playback_buffer_bytes,
-    progress::{Event, PendingStops, Sessions},
+    progress::{Event, PendingStops, Sessions, StopReadback},
     report_times, resume_ms, seek_ms,
     sources::{rank, Order, Source},
     ServerProgress,
@@ -118,9 +118,19 @@ fn old_concurrent_acks_cannot_drop_even_an_identical_replacement_or_another_acco
             let queue = &pending;
             threads.spawn(move || {
                 let ticket = queue.lock().unwrap().begin("s/user", "07").unwrap();
+                let ambiguous = queue.lock().unwrap().begin("s/user", "07").unwrap();
                 barrier.wait();
                 barrier.wait(); // wait for replacement without holding lock
                 assert_eq!(ticket.position_ms(), 420);
+                assert_eq!(
+                    queue.lock().unwrap().observe_emby_stop(
+                        ambiguous,
+                        "s/user",
+                        "07",
+                        Some(4_200_000)
+                    ),
+                    StopReadback::NotCurrent
+                );
                 assert!(!queue.lock().unwrap().acknowledge(ticket));
             });
         }
@@ -136,6 +146,55 @@ fn old_concurrent_acks_cannot_drop_even_an_identical_replacement_or_another_acco
     let latest = queue.begin("s/user", "07").unwrap();
     assert!(queue.acknowledge(latest));
     assert_eq!(queue.pending().collect::<Vec<_>>(), [("s", "user/07", 24)]);
+}
+
+#[test]
+fn unknown_stop_readback_is_exact_evidence_not_an_ack() {
+    use StopReadback as R;
+    let mut queue = PendingStops::default();
+    let max_ms = i64::MAX as u64 / 10_000;
+    for (ms, ticks, expected) in [
+        (0, None, R::Unavailable),
+        (0, Some(-1), R::InvalidObservedTicks),
+        (0, Some(0), R::SamePosition),
+        (42, Some(420_001), R::DifferentPosition),
+        (42, Some(0), R::DifferentPosition),
+        (max_ms, Some(max_ms as i64 * 10_000), R::SamePosition),
+        (max_ms + 1, Some(0), R::UnencodablePosition),
+        (u64::MAX, Some(0), R::UnencodablePosition),
+    ] {
+        queue.put("a", "07", ms).unwrap();
+        let ticket = queue.begin("a", "07").unwrap();
+        assert_eq!(queue.observe_emby_stop(ticket, "a", "07", ticks), expected);
+        assert_eq!(queue.pending().collect::<Vec<_>>(), [("a", "07", ms)]);
+    }
+}
+
+#[test]
+fn readback_cannot_cross_accounts_items_queues_or_a_confirmed_write() {
+    let mut queue = PendingStops::default();
+    queue.put("s/user", "07", 1).unwrap();
+    let snapshot = |queue: &PendingStops| queue.begin("s/user", "07").unwrap();
+    for (scope, item) in [("s", "user/07"), ("s/User", "07"), ("s/user", "7")] {
+        assert_eq!(
+            queue.observe_emby_stop(snapshot(&queue), scope, item, Some(10_000)),
+            StopReadback::WrongOwner
+        );
+    }
+    let mut other = PendingStops::default();
+    other.put("s/user", "07", 1).unwrap();
+    assert_eq!(
+        queue.observe_emby_stop(snapshot(&other), "s/user", "07", Some(10_000)),
+        StopReadback::NotCurrent
+    );
+    let delayed = snapshot(&queue);
+    assert!(queue.acknowledge(snapshot(&queue)));
+    assert_eq!(
+        queue.observe_emby_stop(delayed, "s/user", "07", Some(10_000)),
+        StopReadback::NotCurrent
+    );
+    assert_eq!(queue.pending().count(), 0);
+    assert_eq!(other.pending().count(), 1);
 }
 
 #[test]

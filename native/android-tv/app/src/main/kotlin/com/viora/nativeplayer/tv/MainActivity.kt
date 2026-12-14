@@ -25,6 +25,10 @@ import java.util.Date
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
+    // In-process test binding only. Never take an endpoint from the exported launcher or snapshot.
+    @JvmField @androidx.annotation.VisibleForTesting
+    internal var previewMovie: PreviewMovie? = null
+
     private var previewCatalogEpoch = 0
     private var previewCatalogOpen = false
     private val previewCatalogEnabled: Boolean
@@ -394,7 +398,7 @@ class MainActivity : ComponentActivity() {
             CatalogSnapshotStore.Read.Unreadable -> status.setText(R.string.preview_catalog_unreadable)
             is CatalogSnapshotStore.Read.Ready -> {
                 status.setText(if (result.rows.isEmpty()) R.string.preview_catalog_empty else R.string.preview_catalog_rows)
-                // The debug fixture is a browse-only window, not the final paged catalog.
+                // Only a movie bound to this synthetic preview can launch a player.
                 result.rows.take(20).forEachIndexed { index, row ->
                     val entry = TextView(this).apply {
                         id = if (index == 0) R.id.preview_catalog_first else View.generateViewId()
@@ -406,7 +410,23 @@ class MainActivity : ComponentActivity() {
                         maxLines = 1
                         ellipsize = android.text.TextUtils.TruncateAt.END
                         isFocusable = true
-                        setOnFocusChangeListener { _, focused -> if (focused) previewFocus = this }
+                        setOnFocusChangeListener { _, focused ->
+                            if (focused) {
+                                previewFocus = this
+                                status.setText(R.string.preview_catalog_rows)
+                            }
+                        }
+                        setOnClickListener {
+                            if (!previewCatalogEnabled || !previewCatalogOpen || parent !== previewItems) {
+                                return@setOnClickListener
+                            }
+                            val url = previewMovie?.urlFor(row)
+                            if (url == null) {
+                                status.setText(R.string.preview_catalog_unavailable)
+                            } else {
+                                open(Uri.parse(url))
+                            }
+                        }
                     }
                     previewItems.addView(entry)
                 }
@@ -417,6 +437,7 @@ class MainActivity : ComponentActivity() {
 
     private fun clearPreviewCatalog() {
         previewCatalogOpen = false
+        previewMovie = null
         previewCatalogEpoch++
         previewFocus = null
         previewItems.visibility = View.GONE

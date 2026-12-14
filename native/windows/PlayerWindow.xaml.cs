@@ -93,7 +93,37 @@ public sealed partial class PlayerWindow : Window
         }
     }
 
-    private void Start(StorageFile file, LocalBookmark? bookmark, long startMs)
+#if DEBUG
+    private Windows.Storage.Streams.IRandomAccessStream? _sampleStream;
+
+    internal void PlayCatalogSample(CatalogPreview.Row row)
+    {
+        if (_closed || !OpenButton.IsEnabled) return;
+        if (_player is not null)
+        {
+            Status.Text = "请先关闭当前视频，再播放内置样片。";
+            return;
+        }
+        try
+        {
+            using var clip = typeof(CatalogPreview).Assembly.GetManifestResourceStream("Viora.Debug.Loopback.mp4");
+            var bytes = CatalogPreview.ReadSample(row, Environment.GetEnvironmentVariable("VIORA_DEBUG_CATALOG"), clip);
+            ResumeNotice.Visibility = Visibility.Collapsed;
+            Start(() =>
+            {
+                _sampleStream = new MemoryStream(bytes, writable: false).AsRandomAccessStream();
+                return MediaSource.CreateFromStream(_sampleStream, "video/mp4");
+            }, bookmark: null, startMs: 0);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Log("openSample", "failed", $"0x{ex.HResult:X8}");
+            Status.Text = $"无法打开内置样片，请检查调试构建及测试开关。 (0x{ex.HResult:X8})";
+        }
+    }
+#endif
+
+    private void Start(Func<MediaSource> createSource, LocalBookmark? bookmark, long startMs)
     {
         Stop();
         // Read the latest saved value only for an accepted source, not on
@@ -106,7 +136,7 @@ public sealed partial class PlayerWindow : Window
         _elapsed.Restart();
         try
         {
-            _source = MediaSource.CreateFromStorageFile(file);
+            _source = createSource();
             _player = new MediaPlayer();
             Bind(_player, _progress);
             Video.SetMediaPlayer(_player);
@@ -403,6 +433,11 @@ public sealed partial class PlayerWindow : Window
             Release("disposePlayer", player.Dispose);
         }
         if (source is not null) Release("disposeSource", source.Dispose);
+#if DEBUG
+        var sample = _sampleStream;
+        _sampleStream = null;
+        if (sample is not null) Release("disposeSample", sample.Dispose);
+#endif
         if (!_closed)
         {
             Release("resetView", () =>

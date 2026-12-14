@@ -94,6 +94,20 @@ pub struct Ticket {
     revision: Arc<u64>,
 }
 
+/// Evidence after an ambiguous Emby/Jellyfin stop POST, never permission to
+/// acknowledge or resend. Another session can write the same position.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReadback {
+    SamePosition,
+    DifferentPosition,
+    Unavailable,
+    InvalidObservedTicks,
+    UnencodablePosition,
+    WrongOwner,
+    NotCurrent,
+}
+
 impl Ticket {
     pub fn position_ms(&self) -> u64 {
         *self.revision
@@ -110,8 +124,8 @@ impl PendingStops {
         Ok(())
     }
 
-    /// Drop on timeout; a retry takes a fresh ticket. This is the in-process
-    /// compare-and-remove policy only, not a substitute for durable storage.
+    /// Capture before I/O. This snapshot neither authorizes a retry nor
+    /// replaces durable storage. Keep it across an ambiguous write and GET.
     pub fn begin(&self, scope: &str, item: &str) -> Option<Ticket> {
         let key = (scope.into(), item.into());
         Some(Ticket {
@@ -120,13 +134,47 @@ impl PendingStops {
         })
     }
 
-    /// False means superseded or already confirmed, never delete a newer stop.
-    pub fn acknowledge(&mut self, ticket: Ticket) -> bool {
-        if self
-            .0
+    fn is_current(&self, ticket: &Ticket) -> bool {
+        self.0
             .get(&ticket.key)
             .is_some_and(|r| Arc::ptr_eq(r, &ticket.revision))
-        {
+    }
+
+    /// After an unknown write, consume its original ticket without changing
+    /// the queue. Supply the fresh GET's server-bound account scope and item,
+    /// not the current UI selection. The host must reject stale operations.
+    /// None means no usable observation; zero is an explicit server value.
+    pub fn observe_emby_stop(
+        &self,
+        ticket: Ticket,
+        scope: &str,
+        item: &str,
+        observed_ticks: Option<i64>,
+    ) -> StopReadback {
+        use StopReadback as R;
+        if ticket.key.0 != scope || ticket.key.1 != item {
+            return R::WrongOwner;
+        }
+        if !self.is_current(&ticket) {
+            return R::NotCurrent;
+        }
+        let Some(sent_ticks) = i64::try_from(ticket.position_ms())
+            .ok()
+            .and_then(crate::emby_report_ticks)
+        else {
+            return R::UnencodablePosition;
+        };
+        match observed_ticks {
+            None => R::Unavailable,
+            Some(ticks) if ticks < 0 => R::InvalidObservedTicks,
+            Some(ticks) if ticks == sent_ticks => R::SamePosition,
+            Some(_) => R::DifferentPosition,
+        }
+    }
+
+    /// Only for a confirmed write. False if superseded or already confirmed.
+    pub fn acknowledge(&mut self, ticket: Ticket) -> bool {
+        if self.is_current(&ticket) {
             self.0.remove(&ticket.key);
             true
         } else {

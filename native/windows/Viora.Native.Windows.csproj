@@ -19,6 +19,9 @@
   <ItemGroup>
     <Content Include="$(VioraRustDll)" Link="viora_core.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Compile Remove="tests/**/*.cs" />
+    <Compile Remove="CatalogPreview.cs" Condition="'$(Configuration)' != 'Debug'" />
+    <EmbeddedResource Condition="'$(Configuration)' == 'Debug'" Include="../fixtures/media/loopback.mp4"
+                      LogicalName="Viora.Debug.Loopback.mp4" />
     <Content Include="../../assets/fonts/MiSans-400.ttf;../../assets/fonts/MiSans-700.ttf;../../assets/fonts/MiSans-LICENSE.txt"
              Link="Assets/Fonts/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest"
              CopyToPublishDirectory="PreserveNewest" />

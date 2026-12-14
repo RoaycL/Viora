@@ -3,6 +3,7 @@ using System.IO;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Windows.Media.Core;
 using Windows.Storage;
 
 namespace Viora.WinUI;
@@ -65,7 +66,7 @@ public sealed partial class PlayerWindow
         }
         ResumeNotice.Visibility = Visibility.Collapsed;
         if (warning != null) Notice(warning);
-        Start(file, bookmark, stored);
+        Start(() => MediaSource.CreateFromStorageFile(file), bookmark, stored);
     }
 
     private void Notice(string text)

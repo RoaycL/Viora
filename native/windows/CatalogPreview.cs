@@ -19,6 +19,21 @@ internal static class CatalogPreview
     internal readonly record struct Row(string Id, string Title, string Kind);
     internal readonly record struct Snapshot(State Status, IReadOnlyList<Row> Rows, int Total);
 
+    // Only the known Java fixture row can select the built-in clip. Never treat catalog text as a location.
+    internal static bool IsSample(Row row) => row is { Id: "one", Kind: "Movie", Title: "电影 🎬" };
+
+    internal static byte[] ReadSample(Row row, string? enabled, Stream? clip)
+    {
+        if (enabled != "1" || !IsSample(row) || clip is not { CanSeek: true, Length: 2507 })
+            throw new InvalidDataException("Expected the debug catalog sample.");
+        var bytes = new byte[2507];
+        clip.ReadExactly(bytes);
+        if (!Convert.ToHexString(SHA256.HashData(bytes)).Equals(
+            "16b7614123344644d1f37a71d4b3f3333ae9d950d508c99599e6459ecfaabf54", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Invalid debug clip digest.");
+        return bytes;
+    }
+
     internal static string ScopeKey(string scope) =>
         Convert.ToHexString(SHA256.HashData(Unicode.GetBytes(scope))).ToLowerInvariant();
 
