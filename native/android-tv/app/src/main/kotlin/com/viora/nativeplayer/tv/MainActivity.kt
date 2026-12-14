@@ -38,6 +38,8 @@ class MainActivity : ComponentActivity() {
         }
     }
     private var rememberedContent = R.id.open
+    private var savingPreference = false
+    private var settingsFocus: Button? = null
     private val selectVideo = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
@@ -98,9 +100,10 @@ class MainActivity : ComponentActivity() {
         if (back.dispatch(event, ::navigateBack)) return true
         val page = tabs.entries.firstOrNull { it.value === currentFocus }?.key
         if (page != null && event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
-            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && page == TvShellPage.HOME) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
+                (page == TvShellPage.HOME || page == TvShellPage.SETTINGS)) {
                 showPage(page)
-                findViewById<View>(rememberedContent).requestFocus()
+                focusPage(page)
             }
             return true // no empty page steals focus from the tabs
         }
@@ -122,7 +125,7 @@ class MainActivity : ComponentActivity() {
                 setOnClickListener {
                     cancelTabPreview()
                     showPage(page)
-                    if (page == TvShellPage.HOME) findViewById<View>(rememberedContent).requestFocus()
+                    focusPage(page)
                 }
                 setOnFocusChangeListener { _, focused ->
                     if (!focused) return@setOnFocusChangeListener
@@ -193,7 +196,67 @@ class MainActivity : ComponentActivity() {
         }
         findViewById<TextView>(R.id.home_title).setText(if (page == TvShellPage.HOME) R.string.title else label(page))
         findViewById<View>(R.id.home_actions).visibility = if (page == TvShellPage.HOME) View.VISIBLE else View.GONE
-        status.setText(if (page == TvShellPage.HOME) R.string.instructions else R.string.native_unavailable)
+        val panel = findViewById<LinearLayout>(R.id.home_settings)
+        panel.visibility = if (page == TvShellPage.SETTINGS) View.VISIBLE else View.GONE
+        if (page == TvShellPage.SETTINGS) showSettings(panel)
+        else status.setText(if (page == TvShellPage.HOME) R.string.instructions else R.string.native_unavailable)
+    }
+
+    private fun focusPage(page: TvShellPage) {
+        when (page) {
+            TvShellPage.HOME -> findViewById<View>(rememberedContent).requestFocus()
+            TvShellPage.SETTINGS -> settingsFocus?.requestFocus()
+            else -> {}
+        }
+    }
+
+    private fun showSettings(panel: LinearLayout) {
+        panel.removeAllViews()
+        val (selected, readable) = NativeSeekPreference.read(this)
+        status.setText(if (readable) R.string.seek_step_scope else R.string.seek_step_read_failed)
+        val title = TextView(this).apply {
+            setText(R.string.seek_step_title)
+            setTextColor(-1)
+            textSize = 24f
+        }
+        panel.addView(title)
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        settingsFocus = null
+        val choices = NativeSeekPreference.options.map { seconds ->
+            Button(this).apply {
+                id = View.generateViewId()
+                text = getString(R.string.seek_step_seconds, seconds)
+                isAllCaps = false
+                isSelected = seconds == selected
+                isEnabled = !savingPreference
+                setTextColor(-1)
+                setBackgroundResource(R.drawable.home_tab)
+                nextFocusUpId = tabs.getValue(TvShellPage.SETTINGS).id
+                nextFocusDownId = id
+                if (seconds == selected) settingsFocus = this
+                setOnClickListener {
+                    if (savingPreference) return@setOnClickListener
+                    savingPreference = true
+                    for (i in 0 until row.childCount) row.getChildAt(i).isEnabled = false
+                    NativeSeekPreference.write(applicationContext, seconds) { ok ->
+                        runOnUiThread {
+                            savingPreference = false
+                            if (selection == TvShellPage.SETTINGS && !isDestroyed && !isFinishing) {
+                                showSettings(panel)
+                                if (!ok) status.setText(R.string.seek_step_save_failed)
+                                settingsFocus?.requestFocus()
+                            }
+                        }
+                    }
+                }
+                row.addView(this)
+            }
+        }
+        choices.forEachIndexed { i, button ->
+            button.nextFocusLeftId = choices.getOrNull(i - 1)?.id ?: button.id
+            button.nextFocusRightId = choices.getOrNull(i + 1)?.id ?: button.id
+        }
+        panel.addView(row)
     }
 
     private fun cancelTabPreview() {

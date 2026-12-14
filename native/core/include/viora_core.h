@@ -18,6 +18,8 @@ int64_t viora_local_resume_ms_v1(int64_t stored_ms, int64_t duration_ms, int32_t
 int32_t viora_emby_select_v1(int32_t status, int32_t provider_failure, int32_t count, int32_t requested_index);
 /* Returns -1 for negative/overflowing input. */
 int64_t viora_report_ticks_v1(int64_t position_ms);
+/* Supported seconds: 5, 10, 15, 30. Returns milliseconds, or -1. */
+int64_t viora_preferred_seek_ms_v1(int32_t seconds);
 
 #ifdef __cplusplus
 }

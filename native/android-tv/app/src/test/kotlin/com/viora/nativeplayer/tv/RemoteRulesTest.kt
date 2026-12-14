@@ -10,7 +10,7 @@ import org.junit.Test
 class RemoteRulesTest {
     @Before fun loadCore() = RustCore.checkAbi()
 
-    private val preview = TvSeekPreview(RustCore::seekMs)
+    private val preview = TvSeekPreview(target = RustCore::seekMs)
 
     @Test fun rapidTapsUsePreviewNotStalePlayerPositionAndCommitOnce() {
         assertEquals(800L, TvSeekPreview.DEBOUNCE_MS)
@@ -72,5 +72,16 @@ class RemoteRulesTest {
         assertTrue(back.confirmExit(4_809))
         assertTrue(back.key(5_000, true))
         assertTrue(back.system(5_350))
+    }
+
+    @Test fun stableStepsAreValidatedAndChangeTheFirstRemotePress() {
+        for (seconds in listOf(5, 10, 15, 30)) {
+            val step = RustCore.preferredSeekMs(seconds)
+            assertEquals(seconds * 1000L, step)
+            val configured = TvSeekPreview(step, RustCore::seekMs)
+            assertEquals(40_000L + step, configured.step(40_000, 200_000, 1, false, 100L))
+        }
+        assertEquals(-1L, RustCore.preferredSeekMs(60))
+        assertEquals(-1L, RustCore.preferredSeekMs(Int.MIN_VALUE))
     }
 }

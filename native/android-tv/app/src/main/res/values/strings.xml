@@ -31,4 +31,9 @@
     <string name="nav_settings">设置</string>
     <string name="nav_search">搜索</string>
     <string name="native_unavailable">此页尚未接入原生预览；稳定版功能没有变更。</string>
+    <string name="seek_step_title">快进 / 快退步长</string>
+    <string name="seek_step_seconds">%1$d 秒</string>
+    <string name="seek_step_scope">仅用于原生预览，不改动稳定版设置。</string>
+    <string name="seek_step_save_failed">保存失败，播放仍使用此前的步长。</string>
+    <string name="seek_step_read_failed">无法读取预览设置，暂时使用默认步长。</string>
 </resources>

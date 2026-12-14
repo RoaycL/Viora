@@ -3,7 +3,7 @@ using System;
 namespace Viora.WinUI;
 
 // Per-player input state. No decoder or bookmark write until the preview is committed.
-internal sealed class KeyboardSeek
+internal sealed class KeyboardSeek(long stepMs = 10_000)
 {
     public const int QuietMs = 800;
     private long? _target;
@@ -15,7 +15,7 @@ internal sealed class KeyboardSeek
         if (durationMs <= 0) throw new ArgumentOutOfRangeException(nameof(durationMs));
         if (direction is not (-1 or 1)) throw new ArgumentOutOfRangeException(nameof(direction));
 
-        long delta = minute ? 60_000 : 10_000; // Default playback setting.
+        long delta = minute ? 60_000 : stepMs;
         if (!minute && repeat && direction == _direction)
         {
             // Flutter _holdDelta: elapsed time, not the OS's key-repeat frequency.

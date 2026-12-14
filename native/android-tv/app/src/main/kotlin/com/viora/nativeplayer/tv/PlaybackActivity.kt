@@ -38,7 +38,7 @@ class PlaybackActivity : ComponentActivity() {
     private var positionMs = 0L
     private var autoPlay = true
     private val back = TvBack()
-    private val seekPreview = TvSeekPreview(RustCore::seekMs)
+    private lateinit var seekPreview: TvSeekPreview
     private lateinit var preview: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -85,11 +85,13 @@ class PlaybackActivity : ComponentActivity() {
         val started = SystemClock.elapsedRealtime()
         error.visibility = View.GONE
         video.visibility = View.VISIBLE
+        val step = NativeSeekPreference.milliseconds(this)
+        seekPreview = TvSeekPreview(step, RustCore::seekMs)
         val player = ExoPlayer.Builder(this)
             .setAudioAttributes(AudioAttributes.DEFAULT, true)
             .setHandleAudioBecomingNoisy(true)
-            .setSeekBackIncrementMs(10_000)
-            .setSeekForwardIncrementMs(10_000)
+            .setSeekBackIncrementMs(step)
+            .setSeekForwardIncrementMs(step)
             .build()
         active = player
         video.useController = false
@@ -309,7 +311,7 @@ class PlaybackActivity : ComponentActivity() {
 
     private fun cancelPreview() {
         video.removeCallbacks(commitSeek)
-        seekPreview.take()
+        if (::seekPreview.isInitialized) seekPreview.take()
         preview.visibility = View.GONE
     }
 

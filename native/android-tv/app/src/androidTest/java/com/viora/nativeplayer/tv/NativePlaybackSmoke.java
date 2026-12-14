@@ -46,7 +46,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
         try {
             verifyShell();
             runSmoke();
-            result.putString("stream", "\nViora: TV navigation and Media3 nonblank frame verified.\n");
+            result.putString("stream", "\nViora: TV navigation, seek setting and Media3 nonblank frame verified.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
@@ -71,6 +71,27 @@ public final class NativePlaybackSmoke extends Instrumentation {
             awaitShell(activity, R.string.title, 0);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
             awaitShell(activity, R.string.title, R.id.open);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+            for (int i = 0; i < 5; i++) sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+            awaitShell(activity, R.string.nav_settings, 0);
+            var pressed = new java.util.concurrent.atomic.AtomicBoolean();
+            runOnMainSync(() -> {
+                var pane = activity.findViewById(R.id.home_settings);
+                if (pane instanceof android.widget.LinearLayout column &&
+                        column.getChildAt(1) instanceof android.widget.LinearLayout row &&
+                        row.getChildAt(2) instanceof android.widget.Button fifteen) {
+                    pressed.set(fifteen.performClick());
+                }
+            });
+            require(pressed.get(), "native seek setting could not be selected");
+            long deadline = SystemClock.uptimeMillis() + 4000;
+            var saved = new java.io.File(getTargetContext().getFilesDir(), "native_seek_step_v1");
+            while (!saved.isFile() && SystemClock.uptimeMillis() < deadline) SystemClock.sleep(40);
+            require(saved.isFile(), "native seek setting was not saved");
+            try (var input = new java.io.FileInputStream(saved)) {
+                require(new String(input.readNBytes(4), StandardCharsets.US_ASCII).trim().equals("15"),
+                        "native seek preference did not persist");
+            }
         } finally {
             runOnMainSync(activity::finish);
         }

@@ -26,11 +26,14 @@ public sealed partial class PlayerWindow : Window
     private Action? _unhook;
     private readonly Stopwatch _elapsed = new();
 
-    private readonly KeyboardSeek _preview = new();
+    private readonly KeyboardSeek _preview;
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _seekTimer;
 
-    public PlayerWindow()
+    public PlayerWindow() : this(10_000) { }
+
+    internal PlayerWindow(long stepMs)
     {
+        _preview = new KeyboardSeek(stepMs);
         InitializeComponent();
         try { SeekPosition.CheckAbi(); }
         catch (Exception failure) when (failure is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)

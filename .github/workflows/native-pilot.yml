@@ -96,6 +96,8 @@ jobs:
           scripts/native/build-tv-rust.sh "$ndk/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64"
       - name: Test and build native TV debug APK
         working-directory: native/android-tv
+        env:
+          VIORA_MAVEN_CENTRAL_MIRROR: google-cloud
         run: |
           set -o pipefail
           log="$RUNNER_TEMP/viora-gradle.log"
@@ -104,7 +106,7 @@ jobs:
               exit 0
             fi
             # Maven Central occasionally rate-limits CI; never retry a test assertion.
-            if [[ "$attempt" == 3 ]] || ! grep -Eq "repo\.maven\.apache\.org.*Received status code (429|50[0234])" "$log"; then
+            if [[ "$attempt" == 3 ]] || ! grep -Eq "(repo\.maven\.apache\.org|maven-central\.storage-download\.googleapis\.com).*Received status code (429|50[0234])" "$log"; then
               exit 1
             fi
             sleep "$((15 * attempt))"

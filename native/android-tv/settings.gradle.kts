@@ -7,7 +7,10 @@ pluginManagement {
                 includeGroupByRegex("com[.]google[.](android|testing)[.].*")
             }
         }
-        mavenCentral()
+        if (System.getenv("VIORA_MAVEN_CENTRAL_MIRROR") == "google-cloud") {
+            // Official Google Cloud Storage mirror of Maven Central, CI only.
+            maven("https://maven-central.storage-download.googleapis.com/maven2/")
+        } else mavenCentral()
         gradlePluginPortal()
     }
 }
@@ -22,7 +25,10 @@ dependencyResolutionManagement {
                 includeGroupByRegex("com[.]google[.](android|testing)[.].*")
             }
         }
-        mavenCentral()
+        if (System.getenv("VIORA_MAVEN_CENTRAL_MIRROR") == "google-cloud") {
+            // Official Google Cloud Storage mirror of Maven Central, CI only.
+            maven("https://maven-central.storage-download.googleapis.com/maven2/")
+        } else mavenCentral()
     }
 }
 

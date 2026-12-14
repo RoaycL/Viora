@@ -18,4 +18,5 @@ internal object RustCore {
     // rejects by status, validated source count and exact matched index.
     external fun embySelect(status: Int, providerFailure: Int, count: Int, requestedIndex: Int): Int
     external fun embyReportTicks(positionMs: Long): Long
+    external fun preferredSeekMs(seconds: Int): Long
 }

@@ -20,6 +20,10 @@ internal static class SeekPosition
     [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
     private static extern long ResumeMs(long storedMs, long durationMs, int seekable);
 
+    [DllImport(Core, EntryPoint = "viora_preferred_seek_ms_v1", ExactSpelling = true, CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    public static extern long PreferredStepMs(int seconds);
+
     public static long LocalResumeMs(long storedMs, long durationMs, bool seekable) =>
         ResumeMs(storedMs, durationMs, seekable ? 1 : 0);
 

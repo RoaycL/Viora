@@ -1,6 +1,7 @@
 #!/usr/bin/env dotnet
 #:include ../SeekPosition.cs
 #:include ../KeyboardSeek.cs
+#:include ../SeekPreference.cs
 #:property PublishAot=false
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -86,3 +87,27 @@ foreach (var bad in new Action[] { () => seek.Jump(0, 1, 40), () => seek.Jump(fi
 if (seek.TakeDue(830, out _) != 0)
     throw new InvalidDataException("Rejected input mutated a pending seek.");
 Console.WriteLine("Keyboard seek passed: burst coalescing, stale timer, long hold, cancellation, zero, duration extremes and clock.");
+
+
+var dir = Directory.CreateTempSubdirectory("viora-seek-pref-");
+try
+{
+    var prefPath = Path.Combine(dir.FullName, "seek-step-v1");
+    var preference = new SeekPreference(prefPath);
+    if (preference.Read() != (10, true)) throw new InvalidDataException("missing setting default");
+    preference.Write(30);
+    if (new SeekPreference(prefPath).Read() != (30, true)) throw new InvalidDataException("setting did not survive reopen");
+    var configured = new KeyboardSeek(SeekPosition.PreferredStepMs(30));
+    if (configured.Step(40_000, 200_000, 1, false, false, 0) != 70_000)
+        throw new InvalidDataException("configured step not used by the first key press");
+    try { preference.Write(60); throw new InvalidDataException("unsupported step saved"); }
+    catch (ArgumentOutOfRangeException) { }
+    if (preference.Read() != (30, true)) throw new InvalidDataException("bad input overwrote the good setting");
+    File.WriteAllText(prefPath, "broken");
+    if (preference.Read() != (10, false)) throw new InvalidDataException("malformed setting not reported");
+    var blocked = new SeekPreference(Path.Combine(prefPath, "not-a-directory"));
+    try { blocked.Write(5); throw new InvalidDataException("blocked path reported success"); }
+    catch (IOException) { }
+}
+finally { dir.Delete(recursive: true); }
+Console.WriteLine("Seek setting: native limits, reopen, configured key delta, and invalid/write failure checks passed.");

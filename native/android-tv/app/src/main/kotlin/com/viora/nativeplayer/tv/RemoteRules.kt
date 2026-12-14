@@ -4,7 +4,7 @@ package com.viora.nativeplayer.tv
  * Flutter PlayerPage._seekBy / _holdDelta. Key times use Android uptime, not wall time.
  * Pending time is a preview, never a bookmark. Only the player can confirm a seek.
  */
-internal class TvSeekPreview(private val target: (Long, Long, Long) -> Long) {
+internal class TvSeekPreview(private val incrementMs: Long = 10_000L, private val target: (Long, Long, Long) -> Long) {
     companion object { const val DEBOUNCE_MS = 800L }
 
     private var pending: Long? = null
@@ -17,7 +17,7 @@ internal class TvSeekPreview(private val target: (Long, Long, Long) -> Long) {
         val increment = if (!repeat) {
             direction = sign
             pressedAt = nowMs
-            10_000L
+            incrementMs
         } else {
             // Ignore a delayed repeat from the previous button after reversal or release.
             if (direction != sign || nowMs < lastAt) return null

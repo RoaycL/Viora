@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Threading.Tasks;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
@@ -26,6 +29,10 @@ internal sealed class ShellWindow : Window
     private ShellPage _selected = ShellPage.Home;
     private PlayerWindow? _playerWindow;
     private Control? _pageFocus;
+    private readonly SeekPreference _seekPreference = SeekPreference.ForPreview();
+    private long _seekStepMs = 10_000;
+    private bool _writingPreference;
+    private TextBlock? _preferenceNotice;
     private bool _hover, _keyboard = true, _exiting;
 
     private static readonly SolidColorBrush White = new(Colors.White);
@@ -90,6 +97,7 @@ internal sealed class ShellWindow : Window
         _root.Children.Add(_rail);
         _root.Children.Add(_top);
         Content = _root;
+        ReadSeekStep();
         _timer = DispatcherQueue.CreateTimer();
         _timer.Interval = TimeSpan.FromSeconds(1);
         _timer.Tick += (_, _) => UpdateTime();
@@ -127,6 +135,7 @@ internal sealed class ShellWindow : Window
         }
         _search.Background = page == ShellPage.Search ? Active : Neutral;
         _view.Children.Clear();
+        _preferenceNotice = null;
         _view.Children.Add(new TextBlock { Text = ShellLayout.Label(page), FontFamily = BodyFont, Foreground = White, FontSize = 40 });
         _pageFocus = null;
         if (page == ShellPage.Home)
@@ -137,6 +146,10 @@ internal sealed class ShellWindow : Window
             AddAccelerator(play, VirtualKey.O, VirtualKeyModifiers.Control, OpenPlayer);
             _view.Children.Add(play);
             _pageFocus = play;
+        }
+        else if (page == ShellPage.Settings)
+        {
+            ShowSeekPreference();
         }
         else
         {
@@ -149,10 +162,76 @@ internal sealed class ShellWindow : Window
         Layout();
     }
 
+    private bool ReadSeekStep()
+    {
+        try
+        {
+            var value = _seekPreference.Read();
+            long step = SeekPosition.PreferredStepMs(value.Seconds);
+            if (step <= 0) return false;
+            _seekStepMs = step;
+            return value.Readable;
+        }
+        catch (Exception e) when (e is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+        {
+            return false;
+        }
+    }
+
+    private void ShowSeekPreference()
+    {
+        _view.Children.Add(new TextBlock { Text = "快进 / 快退步长", FontFamily = BodyFont, Foreground = Secondary, FontSize = 24 });
+        bool readable = ReadSeekStep();
+        var note = new TextBlock { Foreground = Secondary, FontFamily = BodyFont, TextWrapping = TextWrapping.Wrap };
+        _preferenceNotice = note;
+        AutomationProperties.SetLiveSetting(note, AutomationLiveSetting.Polite);
+        note.Text = readable ? "仅用于原生预览，不改动稳定版设置。" : "无法读取预览设置，当前使用默认步长。";
+        var choices = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
+        foreach (int seconds in new[] { 5, 10, 15, 30 })
+        {
+            var button = new Button { Content = $"{seconds} 秒", FontFamily = BodyFont, IsEnabled = !_writingPreference };
+            if (_seekStepMs == seconds * 1000L) button.Background = Active;
+            button.Click += async (_, _) =>
+            {
+                if (_writingPreference) return;
+                _writingPreference = true;
+                foreach (var child in choices.Children)
+                    if (child is Button option) option.IsEnabled = false;
+                bool saved = false;
+                try
+                {
+                    await Task.Run(() => _seekPreference.Write(seconds));
+                    _seekStepMs = seconds * 1000L; // the completed write validated this via Rust
+                    saved = true;
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or
+                    DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+                {
+                    // The previous value remains selected on an unsuccessful write.
+                }
+                finally
+                {
+                    _writingPreference = false;
+                    if (_selected == ShellPage.Settings && !_exiting)
+                    {
+                        Show(ShellPage.Settings);
+                        if (!saved && _preferenceNotice is not null)
+                            _preferenceNotice.Text = "保存失败，播放仍使用此前的步长。";
+                        _pageFocus?.Focus(FocusState.Programmatic);
+                    }
+                }
+            };
+            if (_pageFocus is null || _seekStepMs == seconds * 1000L) _pageFocus = button;
+            choices.Children.Add(button);
+        }
+        _view.Children.Add(choices);
+        _view.Children.Add(note);
+    }
+
     private void OpenPlayer()
     {
         if (_playerWindow is not null) { _playerWindow.Activate(); return; }
-        var window = new PlayerWindow();
+        var window = new PlayerWindow(_seekStepMs);
         _playerWindow = window;
         window.Closed += (_, _) =>
         {

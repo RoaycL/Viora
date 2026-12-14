@@ -87,3 +87,39 @@ pub extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_embyReportTicks(
 ) -> i64 {
     viora_report_ticks_v1(position_ms)
 }
+
+// Stable Flutter PlaybackSettings choice set. Invalid callers must not save it.
+#[no_mangle]
+pub extern "C" fn viora_preferred_seek_ms_v1(seconds: i32) -> i64 {
+    match seconds {
+        5 | 10 | 15 | 30 => i64::from(seconds) * 1000,
+        _ => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_preferredSeekMs(
+    _: *mut c_void,
+    _: *mut c_void,
+    seconds: i32,
+) -> i64 {
+    viora_preferred_seek_ms_v1(seconds)
+}
+
+#[cfg(test)]
+mod preference_test {
+    use super::*;
+
+    #[test]
+    fn keeps_the_original_four_values_and_rejects_invalid_input() {
+        for seconds in [5, 10, 15, 30] {
+            assert_eq!(
+                viora_preferred_seek_ms_v1(seconds),
+                i64::from(seconds) * 1000
+            );
+        }
+        for seconds in [i32::MIN, -5, 0, 1, 11, 60, i32::MAX] {
+            assert_eq!(viora_preferred_seek_ms_v1(seconds), -1);
+        }
+    }
+}
