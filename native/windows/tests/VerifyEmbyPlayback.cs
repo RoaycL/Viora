@@ -60,6 +60,15 @@ Check(await client.StopAsync(play, 321, default) == Client.StopOutcome.Confirmed
 Check(server.Stops.TryDequeue(out long recorded) && recorded == 3_210_000, "wrong Emby tick unit");
 Check(await shortDeadline.StopAsync(play, 456, default) == Client.StopOutcome.Unknown, "incorrectly confirmed lost reply");
 Check(server.Stops.TryDequeue(out recorded) && recorded == 4_560_000, "server did not record lost reply");
+Check(await client.ObservePositionTicksAsync(play.Item, "viewer", default) == recorded,
+    "read-back did not find the position despite the lost stop acknowledgement");
+Check(await client.ObservePositionTicksAsync(play.Item, "other", default) is null, "read from wrong user");
+Check(await client.ObservePositionTicksAsync("wrong-id", "viewer", default) is null, "accepted progress for a different item");
+Check(await client.ObservePositionTicksAsync("malformed", "viewer", default) is null, "accepted malformed progress");
+Check(await client.ObservePositionTicksAsync("zero", "viewer", default) == 0, "explicit zero became indistinguishable from unavailable");
+Check(server.Stops.IsEmpty, "reading progress sent another stop write");
+Console.WriteLine("Resume observation: recovered after lost stop acknowledgment without retry.");
+
 try { await client.StopAsync(play, long.MaxValue, default); throw new Exception("Accepted overflowing progress"); }
 catch (ArgumentOutOfRangeException) { }
 Check(server.Stops.IsEmpty, "auto-retried or dispatched unrepresentable progress");
@@ -116,7 +125,9 @@ sealed class Fixture : IDisposable
     private readonly HttpListener _http = new();
     private readonly Task _listen;
     private readonly ConcurrentBag<Task> _active = new();
+    private long _positionTicks;
     private int _redirects;
+    private int _stopping;
     private readonly byte[] _clip;
     public Uri BaseUri { get; }
     public ConcurrentQueue<long> Stops { get; } = new();
@@ -141,8 +152,8 @@ sealed class Fixture : IDisposable
     private async Task ListenAsync()
     {
         try { while (_http.IsListening) _active.Add(ServeAsync(await _http.GetContextAsync())); }
-        catch (HttpListenerException) when (!_http.IsListening) { }
-        catch (ObjectDisposedException) when (!_http.IsListening) { }
+        catch (HttpListenerException) when (Volatile.Read(ref _stopping) != 0) { }
+        catch (ObjectDisposedException) when (Volatile.Read(ref _stopping) != 0) { }
     }
 
     private async Task ServeAsync(HttpListenerContext context)
@@ -161,6 +172,32 @@ sealed class Fixture : IDisposable
                 reply.StatusCode = 400;
                 return;
             }
+            if (context.Request.HttpMethod == "GET" && path.StartsWith("/fixture/Users/", StringComparison.Ordinal) &&
+                path.Contains("/Items/", StringComparison.Ordinal))
+            {
+                const string prefix = "/fixture/Users/viewer/Items/";
+                if (!path.StartsWith(prefix, StringComparison.Ordinal) ||
+                    context.Request.Headers["X-Emby-Token"] != "synthetic")
+                {
+                    reply.StatusCode = 401;
+                    return;
+                }
+                string response = path[prefix.Length..] switch
+                {
+                    "movie" => JsonSerializer.Serialize(new { Id = "movie", UserData = new { PlaybackPositionTicks = Interlocked.Read(ref _positionTicks) } }),
+                    "zero" => """{"Id":"zero","UserData":{"PlaybackPositionTicks":0}}""",
+                    "wrong-id" => """{"Id":"another-item","UserData":{"PlaybackPositionTicks":42}}""",
+                    "malformed" => """{"Id":"malformed","UserData":{"PlaybackPositionTicks":"NaN"}}""",
+                    _ => "",
+                };
+                if (response.Length == 0) { reply.StatusCode = 404; return; }
+                var payload = Encoding.UTF8.GetBytes(response);
+                reply.ContentType = "application/json";
+                reply.ContentLength64 = payload.Length;
+                await reply.OutputStream.WriteAsync(payload);
+                return;
+            }
+
             if (context.Request.HttpMethod == "GET" && path == "/fixture/Videos/movie/stream.mp4")
             {
                 if (context.Request.Headers["X-Emby-Token"] != "synthetic")
@@ -258,6 +295,7 @@ sealed class Fixture : IDisposable
                     return;
                 }
                 long ticks = body.GetProperty("PositionTicks").GetInt64();
+                Interlocked.Exchange(ref _positionTicks, ticks);
                 Stops.Enqueue(ticks);
                 if (ticks == 4_560_000) await Task.Delay(900);
                 reply.StatusCode = 204;
@@ -316,6 +354,7 @@ sealed class Fixture : IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _stopping, 1) != 0) return;
         _http.Stop();
         _listen.GetAwaiter().GetResult();
         Task.WhenAll(_active).GetAwaiter().GetResult();

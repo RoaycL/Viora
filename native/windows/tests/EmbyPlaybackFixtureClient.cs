@@ -179,6 +179,36 @@ internal sealed class EmbyPlaybackFixtureClient(Uri baseUri, string token, TimeS
         catch (HttpRequestException) { return StopOutcome.Unknown; }
     }
 
+    // Read-only observation. A match does not prove which session wrote it.
+    public async Task<long?> ObservePositionTicksAsync(string item, string user, CancellationToken cancel)
+    {
+        CheckId(item); CheckId(user);
+        cancel.ThrowIfCancellationRequested();
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        budget.CancelAfter(deadline);
+        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(_baseUri,
+            $"Users/{Uri.EscapeDataString(user)}/Items/{Uri.EscapeDataString(item)}"));
+        request.Headers.Add("X-Emby-Token", token);
+        try
+        {
+            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, budget.Token);
+            if (response.StatusCode != System.Net.HttpStatusCode.OK) return null;
+            using var json = await ReadAsync(response, budget.Token);
+            budget.Token.ThrowIfCancellationRequested();
+            var row = json.RootElement;
+            if (row.ValueKind != JsonValueKind.Object ||
+                !row.TryGetProperty("Id", out var identity) || identity.ValueKind != JsonValueKind.String ||
+                !string.Equals(identity.GetString(), item, StringComparison.Ordinal) ||
+                !row.TryGetProperty("UserData", out var data) || data.ValueKind != JsonValueKind.Object ||
+                !data.TryGetProperty("PlaybackPositionTicks", out var position) || position.ValueKind != JsonValueKind.Number ||
+                !position.TryGetInt64(out long result) || result < 0) return null;
+            return result;
+        }
+        catch (OperationCanceledException) when (!cancel.IsCancellationRequested) { return null; }
+        catch (Exception error) when (error is HttpRequestException or JsonException or IOException) { return null; }
+    }
+
+
     private static Playback Decode(string item, string? requested, JsonElement body)
     {
         Rejected Invalid() => new(SelectIndex(200, 0, -1, -2));
