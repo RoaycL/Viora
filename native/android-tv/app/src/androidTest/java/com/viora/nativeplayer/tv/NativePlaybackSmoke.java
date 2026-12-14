@@ -58,6 +58,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
+            android.util.Log.e("VioraTvSmoke", "Test failed: " + phase, failure);
             result.putString("stream", "\nViora native smoke failed (" + phase + "): " + failure.getMessage() + "\n");
             result.putString("viora_native_smoke", "failed");
             finish(Activity.RESULT_CANCELED, result);

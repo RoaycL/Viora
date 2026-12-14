@@ -116,6 +116,8 @@ if [[ $instrument_rc != 0 ]] ||
    ! grep -Fxq 'INSTRUMENTATION_CODE: -1' "$out"; then
   echo "TV instrumentation did not pass (command exit $instrument_rc)" >&2
   report_display_state
-  timeout 8 adb -s "$serial" logcat -d -t 300 -s ActivityManager ActivityTaskManager AndroidRuntime TestRunner VioraTV MediaCodec ExoPlayerImpl >&2 || true
+  # Capture focus changes before teardown, not only the window shown afterward.
+  adb_tv 8 logcat -b events -d -t 2000 -s input_focus wm_set_resumed_activity wm_on_paused_called wm_on_resume_called am_crash >&2 || true
+  adb_tv 8 logcat -d -t 2000 -s VioraTvSmoke ActivityManager ActivityTaskManager AndroidRuntime TestRunner VioraTV MediaCodec ExoPlayerImpl >&2 || true
   exit 1
 fi
