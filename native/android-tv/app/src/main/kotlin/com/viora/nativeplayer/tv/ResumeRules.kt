@@ -10,9 +10,6 @@ internal fun resumeKey(source: String, size: Long?, modifiedMs: Long?): String {
         .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
 }
 
-internal fun resumePosition(storedMs: Long, durationMs: Long, seekable: Boolean): Long =
-    if (seekable && storedMs > 0 && (durationMs < 0 || storedMs < durationMs)) storedMs else 0L
-
 /** One instance per open, called only on the player's application thread. */
 internal class ResumeSession(initialMs: Long, private val save: (Long) -> Unit) {
     var positionMs = initialMs.coerceAtLeast(0)

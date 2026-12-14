@@ -3,9 +3,12 @@ package com.viora.nativeplayer.tv
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 
 class ResumeRulesTest {
+    @Before fun loadCore() = RustCore.checkAbi()
+
     @Test fun keyDistinguishesProviderAndFileReplacementWithoutRecordingPath() {
         val source = "content://disk-a/video/demo.mp4"
         val key = resumeKey(source, 321, 123)
@@ -18,12 +21,12 @@ class ResumeRulesTest {
     }
 
     @Test fun rejectNonSeekableAndInvalidBookmarksWithoutRoundingMilliseconds() {
-        assertEquals(0L, resumePosition(-1, 100, true))
-        assertEquals(0L, resumePosition(99, 100, false))
-        assertEquals(0L, resumePosition(100, 100, true))
-        assertEquals(0L, resumePosition(101, 100, true))
-        assertEquals(99L, resumePosition(99, 100, true))
-        assertEquals(99L, resumePosition(99, -1, true))
+        assertEquals(0L, RustCore.localResumeMs(-1, 100, true))
+        assertEquals(0L, RustCore.localResumeMs(99, 100, false))
+        assertEquals(0L, RustCore.localResumeMs(100, 100, true))
+        assertEquals(0L, RustCore.localResumeMs(101, 100, true))
+        assertEquals(99L, RustCore.localResumeMs(99, 100, true))
+        assertEquals(99L, RustCore.localResumeMs(99, -1, true))
     }
 
     @Test fun nonSeekableFallbackCannotOverwriteOrClearPriorProgress() {

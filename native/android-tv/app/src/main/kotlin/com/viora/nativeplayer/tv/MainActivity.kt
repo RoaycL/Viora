@@ -5,13 +5,19 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
+import android.os.SystemClock
+import android.view.KeyEvent
 import android.widget.Button
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.addCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import java.io.File
 
 class MainActivity : ComponentActivity() {
+    private val back = TvBack()
+    private var exitHint: Toast? = null
     private lateinit var status: TextView
     private val selectVideo = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -28,6 +34,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.home)
+        onBackPressedDispatcher.addCallback(this) {
+            if (back.system(SystemClock.uptimeMillis())) confirmExit()
+        }
         status = findViewById(R.id.status)
         val choose = findViewById<Button>(R.id.open)
         val sample = findViewById<Button>(R.id.sample)
@@ -57,6 +66,25 @@ class MainActivity : ComponentActivity() {
             else status.text = getString(R.string.no_sample, file.absolutePath)
         }
         if (savedInstanceState == null) choose.requestFocus()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        back.dispatch(event, ::confirmExit) || super.dispatchKeyEvent(event)
+
+    private fun confirmExit() {
+        if (back.confirmExit(SystemClock.uptimeMillis())) {
+            finish()
+        } else {
+            exitHint?.cancel()
+            exitHint = Toast.makeText(this, R.string.confirm_exit, Toast.LENGTH_SHORT).also { it.show() }
+        }
+    }
+
+    override fun onPause() {
+        back.reset()
+        exitHint?.cancel()
+        exitHint = null
+        super.onPause()
     }
 
     // Never pass a file:// URI outside the app. Only this screen chooses the source.

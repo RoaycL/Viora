@@ -4,7 +4,7 @@
     <string name="brand">VIORA    /    ANDROID TV</string>
     <string name="open_video">选择本地视频</string>
     <string name="play_sample">播放测试片</string>
-    <string name="instructions">按确定键暂停或继续，左右键跳转 10 秒，上下键显示控制栏。</string>
+    <string name="instructions">按确定键暂停或继续，左右键跳转 10 秒，长按加速，数字 1–9 定位，上下键显示控制栏。</string>
     <string name="no_picker">系统没有可用的文件选择器。请用下方的「播放测试片」。</string>
     <string name="invalid_file">无法读取所选视频。请选择本机或 U 盘里的视频文件。</string>
     <string name="no_sample">请先将视频复制到应用专用目录：\n%1$s</string>
@@ -20,4 +20,7 @@
     <string name="resume_restart">从头播放</string>
     <string name="resume_unavailable">暂时无法读取本机进度，本次播放不会保存进度。</string>
     <string name="resume_not_seekable">片源暂不支持跳转，已保留原有进度。</string>
+    <string name="confirm_exit">再按一次返回键退出 Viora</string>
+    <string name="duration_unknown">片源时长未知，暂时无法按百分比跳转。</string>
+    <string name="core_unavailable">无法加载 Viora Rust 播放核心，请重新安装完整安装包。</string>
 </resources>

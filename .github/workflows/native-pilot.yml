@@ -33,6 +33,31 @@ jobs:
           python3 -B -m unittest discover -s scripts/native
           g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror native/fixtures/aggregation-bench.cpp -o "$RUNNER_TEMP/viora-aggregation"
           "$RUNNER_TEMP/viora-aggregation"
+  rust-core:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+      - name: Check Rust formatting
+        working-directory: native/core
+        run: cargo +1.100.1 fmt --all -- --check
+      - name: Test offline standard-library-only core
+        working-directory: native/core
+        run: cargo +1.100.1 test --locked --offline
+      - name: Build Rust shared library
+        working-directory: native/core
+        run: cargo +1.100.1 build --release --locked --offline
+      - name: Replay native ABI contract (Linux)
+        if: runner.os == 'Linux'
+        run: python3 -B native/core/tests/replay.py native/core/target/release/libviora_core.so
   android-tv:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -47,11 +72,19 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.3.1'
+      - name: Cross-build Rust for ARM64, ARMv7 and x64 Android
+        run: |
+          set -e
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          rustup target add --toolchain 1.100.1 aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          sdkmanager "ndk;27.2.12479018"
+          scripts/native/build-tv-rust.sh "$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64"
       - name: Test and build native TV debug APK
         working-directory: native/android-tv
         run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
       - name: Verify Android package contents
-        run: python3 -B scripts/native/verify_artifact.py android-tv native/android-tv/app/build/outputs/apk/debug/app-debug.apk
+        run: python3 -B scripts/native/verify_artifact.py android-tv native/android-tv/app/build/outputs/apk/debug/app-debug.apk --require-rust
   windows:
     runs-on: windows-2025
     timeout-minutes: 20
@@ -64,8 +97,12 @@ jobs:
           dotnet-version: '10.0.405'
       - name: Select tested .NET SDK
         run: dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
-      - name: Check seek rules
-        run: dotnet run --file native/windows/tests/VerifySeek.cs -- native/fixtures/playback-contract-v1.json
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Build native Rust library
+        run: cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+      - name: Check seek rules through the Rust bridge
+        run: dotnet run --file native/windows/tests/VerifySeek.cs -- native/fixtures/playback-contract-v1.json native/core/target/release/viora_core.dll
       - name: Check Windows bookmark handling
         run: dotnet run --file native/windows/tests/VerifyResume.cs
       - name: Compile XAML and stage independent native app
@@ -73,4 +110,4 @@ jobs:
         run: |
           dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o "$env:RUNNER_TEMP/viora-native"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -B scripts/native/verify_artifact.py windows "$env:RUNNER_TEMP/viora-native"
+          python -B scripts/native/verify_artifact.py windows "$env:RUNNER_TEMP/viora-native" --require-rust

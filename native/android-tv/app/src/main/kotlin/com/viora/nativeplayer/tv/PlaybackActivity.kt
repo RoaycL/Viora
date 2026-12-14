@@ -1,12 +1,14 @@
 package com.viora.nativeplayer.tv
 
 import android.app.AlertDialog
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.SystemClock
 import android.text.format.DateUtils
 import android.util.Log
+import android.util.TypedValue
 import android.view.KeyEvent
 import android.view.View
 import android.widget.TextView
@@ -22,6 +24,7 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import kotlin.math.roundToInt
 
 @androidx.annotation.OptIn(UnstableApi::class)
 class PlaybackActivity : ComponentActivity() {
@@ -34,19 +37,24 @@ class PlaybackActivity : ComponentActivity() {
     private var currentKey: String? = null
     private var positionMs = 0L
     private var autoPlay = true
-    private var handledKey = KeyEvent.KEYCODE_UNKNOWN
+    private val back = TvBack()
+    private val seekPreview = TvSeekPreview(RustCore::seekMs)
+    private lateinit var preview: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.playback)
         video = findViewById(R.id.video)
         error = findViewById(R.id.error)
+        preview = findViewById(R.id.seek_preview)
+        video.addOnLayoutChangeListener { _, l, _, r, _, oldL, _, oldR, _ ->
+            if (r - l != oldR - oldL && r > l) sizePreview((r - l) / 1920f)
+        }
         currentKey = savedInstanceState?.getString("resumeKey")
         positionMs = savedInstanceState?.getLong("positionMs") ?: 0L
         autoPlay = savedInstanceState?.getBoolean("autoPlay", true) ?: true
         onBackPressedDispatcher.addCallback(this) {
-            if (video.isControllerFullyVisible && error.visibility != View.VISIBLE) video.hideController()
-            else finish()
+            if (back.system(SystemClock.uptimeMillis())) handleBack()
         }
     }
 
@@ -55,6 +63,13 @@ class PlaybackActivity : ComponentActivity() {
         val source = intent.getStringExtra(VIDEO_URI)
         if (source.isNullOrBlank()) {
             fail(getString(R.string.invalid_file))
+            return
+        }
+        try {
+            RustCore.checkAbi()
+        } catch (failure: LinkageError) {
+            Log.e("VioraTV", "operation=playback stage=initialize_core outcome=failed code=${failure.javaClass.simpleName}")
+            fail(getString(R.string.core_unavailable))
             return
         }
         try {
@@ -120,6 +135,8 @@ class PlaybackActivity : ComponentActivity() {
                 reason: Int,
             ) {
                 if (active === player && reason == Player.DISCONTINUITY_REASON_SEEK) {
+                    // An explicit controller seek must supersede a pending remote preview.
+                    cancelPreview()
                     resume?.seek(newPosition.positionMs)
                 }
             }
@@ -160,7 +177,7 @@ class PlaybackActivity : ComponentActivity() {
         val returning = key != null && key == currentKey
         val saved = if (returning) positionMs else session.positionMs
         val seekable = player.isCurrentMediaItemSeekable
-        val start = resumePosition(saved, player.duration, seekable)
+        val start = RustCore.localResumeMs(saved, player.duration, seekable)
         fun begin(fromMs: Long, restart: Boolean = false) {
             if (active !== player || isFinishing) return
             currentKey = key
@@ -171,7 +188,7 @@ class PlaybackActivity : ComponentActivity() {
             video.useController = true
             video.requestFocus()
             player.playWhenReady = !returning || autoPlay
-            if (!player.playWhenReady) video.showController()
+            showOnPicture()
         }
 
         if (key == null) {
@@ -231,7 +248,8 @@ class PlaybackActivity : ComponentActivity() {
         prompt?.dismiss()
         prompt = null
         video.removeCallbacks(checkpoint)
-        handledKey = KeyEvent.KEYCODE_UNKNOWN
+        cancelPreview()
+        back.reset()
         video.keepScreenOn = false
         if (player != null) {
             resume?.stop(positionMs)
@@ -241,42 +259,108 @@ class PlaybackActivity : ComponentActivity() {
         }
     }
 
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        val player = active
-        if (player == null || resume == null) return super.dispatchKeyEvent(event)
-        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-            handledKey = KeyEvent.KEYCODE_UNKNOWN
+    private fun handleBack() {
+        if (error.visibility != View.VISIBLE &&
+            (video.isControllerFullyVisible || video.focusedChild != null || preview.isShown)) {
+            preview.visibility = View.GONE
+            video.hideController()
+            video.requestFocus()
+        } else {
+            cancelPreview()
+            finish()
         }
-        if (handledKey != KeyEvent.KEYCODE_UNKNOWN && event.keyCode == handledKey) {
-            if (event.action == KeyEvent.ACTION_UP) handledKey = KeyEvent.KEYCODE_UNKNOWN
-            return true
-        }
-        if (event.action == KeyEvent.ACTION_DOWN && !video.isControllerFullyVisible) {
-            when (event.keyCode) {
-                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
-                    if (player.playbackState == Player.STATE_ENDED) {
-                        player.seekTo(0L)
-                        player.play()
-                    } else if (player.playWhenReady) player.pause() else player.play()
-                    video.showController()
-                }
-                KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                    val delta = if (event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT) -10_000L else 10_000L
-                    if (player.isCurrentMediaItemSeekable) {
-                        player.seekTo(seekTarget(player.currentPosition, delta, player.duration))
-                    } else {
-                        Toast.makeText(this, R.string.cannot_seek, Toast.LENGTH_SHORT).show()
-                    }
-                }
-                else -> return routeKey(event)
-            }
-            handledKey = event.keyCode
-            return true
-        }
-        return routeKey(event)
     }
 
-    // Deliver only once. Back and unrelated keys belong to ComponentActivity.
+    // Flutter's TV canvas is 1920 wide. Use its low-power panel without sampling video.
+    private fun sizePreview(scale: Float) {
+        fun px(value: Int) = (value * scale).roundToInt()
+        preview.setTextSize(TypedValue.COMPLEX_UNIT_PX, 44 * scale)
+        preview.background = GradientDrawable().apply {
+            cornerRadius = 24 * scale
+            setColor(0xDC292B32.toInt())
+            setStroke(px(1).coerceAtLeast(1), 0x17FFFFFF)
+        }
+        preview.setPadding(px(37), px(21), px(37), px(21))
+    }
+
+    private fun showOnPicture() {
+        // An OSD can be visible without moving focus into its buttons.
+        if (video.controllerShowTimeoutMs != 5_000) video.controllerShowTimeoutMs = 5_000
+        video.showController()
+        video.requestFocus()
+    }
+
+    private fun showPreview(ms: Long) {
+        showOnPicture()
+        preview.text = previewClock(ms)
+        preview.visibility = View.VISIBLE
+        video.removeCallbacks(commitSeek)
+        video.postDelayed(commitSeek, TvSeekPreview.DEBOUNCE_MS)
+    }
+
+    private val commitSeek = Runnable {
+        val target = seekPreview.take() ?: return@Runnable
+        preview.visibility = View.GONE
+        val player = active ?: return@Runnable
+        if (isFinishing || resume == null) return@Runnable
+        if (player.isCurrentMediaItemSeekable) player.seekTo(target)
+        else Toast.makeText(this, R.string.cannot_seek, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun cancelPreview() {
+        video.removeCallbacks(commitSeek)
+        seekPreview.take()
+        preview.visibility = View.GONE
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (back.dispatch(event, ::handleBack)) return true
+        val player = active
+        if (player == null || resume == null) return super.dispatchKeyEvent(event)
+        val key = event.keyCode
+        val firstDown = event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0
+        val sign = when (key) {
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MEDIA_REWIND, KeyEvent.KEYCODE_J -> -1
+            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, KeyEvent.KEYCODE_L -> 1
+            else -> 0
+        }
+        if (sign != 0 && event.action == KeyEvent.ACTION_UP) seekPreview.release(sign)
+        // Focused Media3 buttons own their arrows and OK. Do not seek while navigating.
+        if (video.focusedChild != null) return routeKey(event)
+        if (sign != 0 || key in KeyEvent.KEYCODE_1..KeyEvent.KEYCODE_9) {
+            if (event.action != KeyEvent.ACTION_DOWN) return true
+            if (!player.isCurrentMediaItemSeekable) {
+                if (firstDown) Toast.makeText(this, R.string.cannot_seek, Toast.LENGTH_SHORT).show()
+            } else if (sign != 0) {
+                seekPreview.step(player.currentPosition, player.duration, sign, !firstDown, event.eventTime)
+                    ?.let(::showPreview)
+            } else if (firstDown) {
+                seekPreview.tenth(key - KeyEvent.KEYCODE_0, player.duration)?.let(::showPreview)
+                    ?: Toast.makeText(this, R.string.duration_unknown, Toast.LENGTH_SHORT).show()
+            }
+            return true
+        }
+        when (key) {
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER,
+            KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_K,
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> if (firstDown) {
+                if (player.playbackState == Player.STATE_ENDED) {
+                    player.seekTo(0L)
+                    player.play()
+                } else if (player.playWhenReady) player.pause() else player.play()
+                showOnPicture()
+            }
+            KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_UP -> if (firstDown) {
+                video.controllerShowTimeoutMs = 0
+                video.showController()
+                video.findViewById<View>(androidx.media3.ui.R.id.exo_play_pause)?.requestFocus()
+            }
+            else -> return routeKey(event)
+        }
+        return true
+    }
+
+    // Deliver only once. Unrelated keys belong to ComponentActivity.
     private fun routeKey(event: KeyEvent): Boolean = when (event.keyCode) {
         KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_LEFT,
         KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,

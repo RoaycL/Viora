@@ -1,8 +1,21 @@
 #!/usr/bin/env dotnet
 #:include ../SeekPosition.cs
+#:include ../KeyboardSeek.cs
 #:property PublishAot=false
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Viora.WinUI;
+
+if (args.Length != 2)
+    throw new ArgumentException("Usage: VerifySeek <playback-contract.json> <native Viora Rust library>");
+var corePath = Path.GetFullPath(args[1]);
+NativeLibrary.SetDllImportResolver(typeof(SeekPosition).Assembly, (name, _, _) =>
+    name == "viora_core" ? NativeLibrary.Load(corePath) : IntPtr.Zero);
+SeekPosition.CheckAbi();
+if (SeekPosition.LocalResumeMs(999, 1_000, true) != 999 ||
+    SeekPosition.LocalResumeMs(1_000, 1_000, true) != 0 ||
+    SeekPosition.LocalResumeMs(999, 1_000, false) != 0)
+    throw new InvalidDataException("Rust local resume failed duration/seekability boundaries.");
 
 using var data = JsonDocument.Parse(File.ReadAllBytes(args[0]));
 var cases = data.RootElement.GetProperty("cases").GetProperty("seekAndReport");
@@ -27,3 +40,49 @@ if (SeekPosition.TargetMs(long.MaxValue, 10_000, -1) != long.MaxValue ||
     SeekPosition.TargetMs(100, long.MinValue, 15_000) != 0)
     throw new InvalidDataException("Extreme or unknown target did not remain in range.");
 Console.WriteLine($"Seek passed: {input.GetArrayLength()} shared vectors + exact end + 4 extreme targets.");
+
+// Same duration and shortcuts as test/player_page_test.dart, but use a monotonic test clock.
+const long film = 1_200_000;
+var seek = new KeyboardSeek();
+if (seek.Jump(film, 5, 0) != 600_000 ||
+    seek.Step(0, film, 1, minute: true, repeat: false, nowMs: 200) != 660_000 ||
+    seek.TakeDue(800, out int remaining) != null || remaining != 200 ||
+    seek.TakeDue(999, out remaining) != null || remaining != 1 ||
+    seek.TakeDue(1_000, out remaining) != 660_000 ||
+    seek.TakeDue(1_001, out remaining) != null || remaining != 0)
+    throw new InvalidDataException("A stale timer committed early, twice or against the wrong base.");
+
+seek.Step(0, film, 1, false, false, 0);
+for (int i = 1; i <= 50; ++i)
+{
+    long target = seek.Step(0, film, 1, false, true, 100 * i);
+    if (i == 14 && target != 94_000 || i == 15 && target != 118_000 ||
+        i == 39 && target != 694_000 || i == 40 && target != 754_000)
+        throw new InvalidDataException($"Wrong acceleration at {i * 100}ms: {target}.");
+    if (seek.TakeDue(i * 100, out _) != null)
+        throw new InvalidDataException("Repeat burst reached the decoder.");
+}
+if (seek.TakeDue(5_800, out _) != film - 1_000)
+    throw new InvalidDataException("Long hold did not approach the end safely.");
+
+seek.Step(1_000, film, 1, false, false, 10);
+seek.Cancel(); // immediate drag, switch A → B, or close
+if (seek.TakeDue(810, out _) != null ||
+    seek.Step(15_000, film, -1, false, false, 900) != 5_000 ||
+    seek.Jump(film, 0, 950) != 0 || seek.TakeDue(1_750, out _) != 0)
+    throw new InvalidDataException("Cancelled source leaked or explicit zero was dropped.");
+
+if (seek.Jump(long.MaxValue, 9, 10) != 8_301_034_833_169_298_226L ||
+    seek.Jump(19, 9, 20) != 17 || seek.Step(0, 850, 1, false, false, 30) != 0 ||
+    KeyboardSeek.Clock(59_999) != "00:59" || KeyboardSeek.Clock(3_600_000) != "1:00:00" ||
+    KeyboardSeek.Clock(90_064_000) != "25:01:04")
+    throw new InvalidDataException("Lost precision, negative seek, or 24-hour clock rollover.");
+foreach (var bad in new Action[] { () => seek.Jump(0, 1, 40), () => seek.Jump(film, 10, 50),
+                                   () => seek.Step(0, film, 0, false, false, 60) })
+{
+    try { bad(); throw new InvalidDataException("Accepted invalid seek input."); }
+    catch (ArgumentOutOfRangeException) { }
+}
+if (seek.TakeDue(830, out _) != 0)
+    throw new InvalidDataException("Rejected input mutated a pending seek.");
+Console.WriteLine("Keyboard seek passed: burst coalescing, stale timer, long hold, cancellation, zero, duration extremes and clock.");

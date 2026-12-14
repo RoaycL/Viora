@@ -1,0 +1,105 @@
+"""Verify the compiled ABI and feed input-only v1 playback vectors to actual Rust."""
+import ctypes as c
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+CORE = Path(__file__).resolve().parents[1]
+VERIFY = CORE.parent / "fixtures/verify_playback.py"
+I64 = c.c_int64
+
+
+def check_abi(binary, vectors):
+    dll = c.CDLL(str(binary.resolve(strict=True)))
+    dll.viora_abi_version.argtypes = []
+    dll.viora_abi_version.restype = c.c_uint32
+    if dll.viora_abi_version() != 1:
+        raise ValueError("ABI mismatch, expected v1")
+    seek = dll.viora_seek_ms_v1
+    seek.argtypes, seek.restype = [I64, I64, I64], I64
+    resume = dll.viora_local_resume_ms_v1
+    resume.argtypes, resume.restype = [I64, I64, c.c_int32], I64
+    top = (1 << 63) - 1
+    for stored, duration, flag, expected in [
+        (100, 100, 1, 0), (100, 101, 1, 100), (top, -1, 1, top),
+        (top, -1, 0, 0), (500, 999, 2, -1), (-9, 0, 1, 0),
+    ]:
+        if resume(stored, duration, flag) != expected:
+            raise ValueError("C ABI local resume mismatch")
+    for start, delta, duration, expected in [
+        (top - 1, 20, -1, top), (100, 10000, 850, 0),
+        (-1, 10000, -1, 10000), (100, -top - 1, -1, 0),
+    ]:
+        if seek(start, delta, duration) != expected:
+            raise ValueError("C ABI seek mismatch")
+    return [seek(r["baseMs"], r["deltaMs"], duration_ms(r)) for r in vectors]
+
+
+def duration_ms(row):
+    return -1 if row["durationMs"] is None else row["durationMs"]
+
+
+def commands(data):
+    for batch in data["sourceOrder"]:
+        rows = [row[k] for row in batch["options"] for k in ("server", "latencyMs", "quality", "bitrate")]
+        for p in batch["policies"]:
+            yield ["rank", p["order"], p.get("pinned", "-"), p.get("preferred", "-"), *rows]
+    for r in data["resumeMs"]:
+        fresh = r["fresh"] or {}
+        yield ["resume", int(r["resume"]), r["startMs"], r.get("carriedAtMs", "-"),
+               fresh.get("ms", "-"), int(fresh.get("played", False)), fresh.get("atMs", "-")]
+    for r in data["seekAndReport"]:
+        yield ["seekwire", r["baseMs"], r["deltaMs"], duration_ms(r)]
+    yield from data["sessionEvents"]
+    yield from data["pendingStop"]
+
+
+def main():
+    verify = [sys.executable, "-B", str(VERIFY)]
+    data = json.loads(subprocess.check_output([*verify, "--inputs"]))
+    abi = check_abi(Path(sys.argv[1]), data["seekAndReport"])
+    trace = "".join(" ".join(map(str, op)) + "\n" for op in commands(data))
+    results = subprocess.check_output(
+        ["cargo", "run", "--quiet", "--offline", "--locked", "--example", "replay"],
+        cwd=CORE, text=True, input=trace, timeout=120,
+    )
+    sessions = {"stops": [], "advance": []}
+    out = {k: [] for k in data}
+    out["sessionEvents"] = sessions
+    ranks = []
+    for line in results.splitlines():
+        op, *args = line.split()
+        if op == "rank":
+            ranks.append(args)
+        elif op == "wire":
+            ms, ticks, plex, seconds = args
+            out["seekAndReport"].append(dict(positionMs=int(ms), embyTicks=int(ticks),
+                jellyfinTicks=int(ticks), plexTime=plex, fnosTs=int(seconds)))
+        elif op == "resume":
+            out["resumeMs"].append(int(args[0]))
+        elif op == "stop":
+            generation, item, version, ms, ended = args
+            sessions["stops"].append([int(generation), item, version, int(ms)])
+            if ended == "true":
+                sessions["advance"].append(int(generation))
+        elif op == "pending":
+            scope, item, revision, ms = args
+            out["pendingStop"].append([scope, item, revision, int(ms)])
+        else:
+            raise ValueError("unexpected output: " + op)
+    for batch in data["sourceOrder"]:
+        n = len(batch["policies"])
+        out["sourceOrder"].append(ranks[:n])
+        del ranks[:n]
+    if ranks or abi != [r["positionMs"] for r in out["seekAndReport"]]:
+        raise ValueError("extra rank rows or C ABI differs from Rust")
+    with tempfile.TemporaryDirectory() as folder:
+        actual = Path(folder) / "actual.json"
+        actual.write_text(json.dumps(out), encoding="utf-8")
+        subprocess.run([*verify, "--actual", str(actual)], check=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -4,9 +4,11 @@
 
 ## 构建与运行
 
-在 Windows x64 上安装 .NET 10 SDK（下方单文件测试要求 10.0.300+）和 Visual Studio 2026 的 WinUI 开发工具及 Windows 11 SDK 10.0.26100。使用支持期内的 Windows，项目最低目标为 10.0.19041。在仓库根目录执行 PowerShell：
+在 Windows x64 上安装 .NET 10 SDK（下方单文件测试要求 10.0.300+）和 Visual Studio 2026 的 WinUI 开发工具及 Windows 11 SDK 10.0.26100。使用支持期内的 Windows，项目最低目标为 10.0.19041。还需 Rust 1.100.1 MSVC x64 工具链，跳转时间计算由 Rust 提供。在仓库根目录执行 PowerShell：
 
 ```powershell
+cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+if ($LASTEXITCODE -ne 0) { throw 'Viora Rust build failed' }
 $project = '.\native\windows\Viora.Native.Windows.csproj'
 dotnet build $project -c Release -p:Platform=x64
 if ($LASTEXITCODE) { throw 'WinUI build failed' }
@@ -18,12 +20,19 @@ if ($LASTEXITCODE) { throw 'WinUI publish failed' }
 
 这里的 publish 只输出到全新本地目录。项目使用 [Windows App SDK WinUI 2.7.2](https://www.nuget.org/packages/Microsoft.WindowsAppSDK.WinUI/2.7.2)、[非打包部署](https://learn.microsoft.com/windows/apps/package-and-deploy/unpackage-winui-app) 和 [自包含运行时](https://learn.microsoft.com/windows/apps/package-and-deploy/self-contained-deploy/deploy-self-contained-apps)；移动时保留整个文件夹，不只复制 exe。系统媒体功能、所需解码器及 Visual C++ 运行库不由该命令安装。Windows N 版本需检查「媒体功能包」。
 
-纯 C# 测试可在 Linux / macOS / Windows 执行，无需 WinUI。第一条验证实际跳转算法和边界，不验证服务端上报；第二条使用临时目录验证会话代次、写盘、重新读取、并发冲突和错误处理，不访问用户的播放记录。
+无界面测试无需 WinUI。第一条加载当前操作系统构建的 Rust 核心并验证跳转边界，不验证服务端上报；第二条使用临时目录验证会话代次、写盘、重新读取、并发冲突和错误处理，不访问用户的播放记录。下例是 PowerShell；Linux/macOS 将库路径分别改为 `native/core/target/release/libviora_core.so` 或 `native/core/target/release/libviora_core.dylib`。
 
 ```sh
-dotnet run --file native/windows/tests/VerifySeek.cs -- native/fixtures/playback-contract-v1.json
+dotnet run --file native/windows/tests/VerifySeek.cs -- native/fixtures/playback-contract-v1.json native/core/target/release/viora_core.dll
 dotnet run --file native/windows/tests/VerifyResume.cs
 ```
+
+## 对照原版：键盘跳转
+
+- 对照 `lib/features/player/player_page.dart` 的 `_onKey`、`_holdDelta`、`_seekBy`，以及 `test/player_page_test.dart`。播放画面聚焦时，空格 / K / Enter 切换播放状态；← → 或 J / L 默认每次 10 秒，按住按时间加速；Shift + 方向左右键跳 60 秒；主键盘和小键盘 0–9 定位到总时长的 0%–90%。Ctrl + 方向左右键不跳转，字幕偏移尚未接入。
+- 以最后一次键盘输入为准，800 ms 内只更新中央时间提示，到期才提交一次跳转。直接点按播放器（包括拖动进度条）、打开选择器、关闭或换源取消待提交目标。进入续播对话框时不拦截按键；按钮保留 Enter / 空格，滑块保留左右键。
+- 时间提示参考原版 Windows 2240 设计宽度、0.6 最小缩放、44 号粗体等宽数字、36 × 20 内边距和 24 圆角，复用仓库 MiSans 700（小米，随包附带 `Assets/Fonts/MiSans-LICENSE.txt`）。使用低配深色底，不宣称与 Flutter 默认实时磨砂相同。当前仍用系统播放控件，未复刻原版完整控制层、小窗、首页等页面，也没有接入自定义步长。
+- 真机对照：使用同一 20 分钟测试片，窗口宽 960、1344、2240 逻辑像素各测一轮。按 5 后紧接 Shift + →，核对提示 11:00、最终只跳一次；再按 5 后立即拖动、关闭或换片，等待 1 秒不应跳回 10:00。另测全窗口和不同焦点下的按键路由、缩放、字体及遮挡；纯逻辑测试不能代替实机截图和操作录像。
 
 ## 续播边界
 

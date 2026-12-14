@@ -1,13 +1,17 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.Windows.Storage.Pickers;
 using Windows.Media.Core;
 using Windows.Media.Playback;
 using Windows.Storage;
 using Windows.System;
+using Windows.UI.Core;
 
 namespace Viora.WinUI;
 
@@ -22,11 +26,34 @@ public sealed partial class PlayerWindow : Window
     private Action? _unhook;
     private readonly Stopwatch _elapsed = new();
 
-    public PlayerWindow() => InitializeComponent();
+    private readonly KeyboardSeek _preview = new();
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _seekTimer;
+
+    public PlayerWindow()
+    {
+        InitializeComponent();
+        try { SeekPosition.CheckAbi(); }
+        catch (Exception failure) when (failure is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+        {
+            OpenButton.IsEnabled = false;
+            Status.Text = "无法加载 Viora Rust 播放核心。请重新解压完整安装包。";
+            Log("initialize_core", "failed", failure.GetType().Name);
+        }
+        // A direct transport-bar drag wins over an uncommitted keyboard preview.
+        Video.AddHandler(UIElement.PointerPressedEvent,
+            new PointerEventHandler((_, _) => CancelPreview()), true);
+    }
+
+    private void OnSurfaceSizeChanged(object sender, SizeChangedEventArgs args)
+    {
+        // app.dart: Windows uses a 2240-wide canvas, minimum scale 0.6.
+        PreviewScale.ScaleX = PreviewScale.ScaleY = Math.Max(.6, args.NewSize.Width / 2240);
+    }
 
     private async void OpenFile(object sender, RoutedEventArgs args)
     {
         if (!OpenButton.IsEnabled || _closed) return;
+        CancelPreview();
         OpenButton.IsEnabled = false;
         int request = ++_request;
         try
@@ -98,6 +125,8 @@ public sealed partial class PlayerWindow : Window
         bool opened = false;
         var timer = queue.CreateTimer();
         timer.Interval = TimeSpan.FromSeconds(15);
+        var seekTimer = _seekTimer = queue.CreateTimer();
+        seekTimer.IsRepeating = false;
         void Dispatch(Action action) => queue.TryEnqueue(() =>
         {
             if (_closed || state.Closed || state != _progress) return;
@@ -117,7 +146,7 @@ public sealed partial class PlayerWindow : Window
             Log("mediaOpened", "ok"); // Not proof of a rendered frame.
             if (state.PositionMs > 0)
             {
-                long target = PlaybackProgress.ResumePosition(state.PositionMs,
+                long target = SeekPosition.LocalResumeMs(state.PositionMs,
                     session.NaturalDuration.Ticks / TimeSpan.TicksPerMillisecond, session.CanSeek);
                 if (target > 0) session.Position = TimeSpan.FromMilliseconds(target);
                 else
@@ -127,7 +156,7 @@ public sealed partial class PlayerWindow : Window
                 }
             }
             player.Play();
-            Status.Text = "K 暂停 / 继续    J、L 快退 / 快进 10 秒    Esc 退出播放";
+            Status.Text = "空格 / K 暂停    ← → 或 J L 跳转    Shift + ← → 60 秒    0–9 定位    Esc 退出";
         });
 
         void Changed(MediaPlaybackSession sender, object args) => Dispatch(() =>
@@ -161,8 +190,36 @@ public sealed partial class PlayerWindow : Window
         void Tick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args) =>
             Dispatch(Checkpoint);
 
+        void CommitSeek(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args) =>
+            Dispatch(() =>
+            {
+                // Dispatch checks the session identity before accessing the new player's preview.
+                long? target = _preview.TakeDue(_elapsed.ElapsedMilliseconds, out int wait);
+                if (wait > 0) { ArmSeek(wait); return; }
+                if (target is not long ms) return;
+                SeekPreview.Visibility = Visibility.Collapsed;
+                try
+                {
+                    long duration = session.NaturalDuration.Ticks / TimeSpan.TicksPerMillisecond;
+                    if (!session.CanSeek || duration <= 0)
+                    {
+                        Status.Text = "当前片源暂不支持跳转。";
+                        return;
+                    }
+                    ms = SeekPosition.TargetMs(ms, 0, duration);
+                    session.Position = TimeSpan.FromTicks(ms * TimeSpan.TicksPerMillisecond);
+                    _seeking = true;
+                    state.Seek(ms);
+                    Save(state, ms);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException) { ControlFailed("seek", ex); }
+            });
+
+        seekTimer.Tick += CommitSeek;
         _unhook = () =>
         {
+            Release("seekTimer", seekTimer.Stop);
+            Release("unsubscribeCommit", () => seekTimer.Tick -= CommitSeek);
             Release("timer", timer.Stop);
             Release("unsubscribeTick", () => timer.Tick -= Tick);
             Release("unsubscribeOpened", () => player.MediaOpened -= Opened);
@@ -194,47 +251,100 @@ public sealed partial class PlayerWindow : Window
         Status.Text = $"{reason} ({detail})";
     }
 
+    private void ArmSeek(int ms)
+    {
+        if (_seekTimer is not { } timer) return;
+        timer.Stop();
+        timer.Interval = TimeSpan.FromMilliseconds(ms);
+        timer.Start();
+    }
+
+    private void CancelPreview()
+    {
+        _preview.Cancel();
+        _seekTimer?.Stop();
+        if (!_closed) SeekPreview.Visibility = Visibility.Collapsed;
+    }
+
+    private static bool Down(VirtualKey key) =>
+        (InputKeyboardSource.GetKeyStateForCurrentThread(key) & CoreVirtualKeyStates.Down) != 0;
+
     private void OnPreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (_asking) return;
-        if (e.Key == VirtualKey.Escape && (_player != null || !OpenButton.IsEnabled))
+        if (_asking || _closed || e.Handled) return;
+        bool repeat = e.KeyStatus.WasKeyDown;
+        var key = e.Key;
+        if ((key is VirtualKey.Escape or VirtualKey.Back) && (_player != null || !OpenButton.IsEnabled))
         {
             e.Handled = true;
+            if (repeat) return; // One physical press must not both leave full-window and close.
             if (Video.IsFullWindow) Video.IsFullWindow = false;
             else CloseFile(sender, e);
             return;
         }
-        if (_player is not { } player || e.Key is not (VirtualKey.K or VirtualKey.J or VirtualKey.L)) return;
+
+        if (_player is not { } player || !OpenButton.IsEnabled) return;
+        bool arrow = key is VirtualKey.Left or VirtualKey.Right;
+        if (Down(VirtualKey.Control))
+        {
+            if (arrow)
+            {
+                e.Handled = true; // Reserved for subtitle offset, never seek.
+                if (!repeat) Status.Text = "本地预览暂不支持调整字幕时间。";
+            }
+            return; // Ctrl+O still belongs to the file picker.
+        }
+        if (Down(VirtualKey.Menu)) return;
+        if (key is VirtualKey.Enter or VirtualKey.Space or VirtualKey.Left or VirtualKey.Right)
+        {
+            var focus = FocusManager.GetFocusedElement(Video.XamlRoot);
+            if (focus is Slider || (!arrow && focus is ButtonBase)) return;
+        }
+
+        int digit = key switch
+        {
+            >= VirtualKey.Number0 and <= VirtualKey.Number9 => key - VirtualKey.Number0,
+            >= VirtualKey.NumberPad0 and <= VirtualKey.NumberPad9 => key - VirtualKey.NumberPad0,
+            _ => -1
+        };
+        if (key is not (VirtualKey.Enter or VirtualKey.Space or VirtualKey.K or VirtualKey.J or VirtualKey.L)
+            && !arrow && digit < 0) return;
         e.Handled = true;
-        if (e.KeyStatus.WasKeyDown) return;
         try
         {
             var session = player.PlaybackSession;
-            if (e.Key == VirtualKey.K)
+            if (key is VirtualKey.Enter or VirtualKey.Space or VirtualKey.K)
             {
+                if (repeat) return;
                 if (session.PlaybackState == MediaPlaybackState.Playing) player.Pause();
                 else player.Play();
+                return;
             }
-            else if (session.CanSeek && session.NaturalDuration > TimeSpan.Zero)
+            if (repeat && digit >= 0) return;
+            long duration = session.NaturalDuration.Ticks / TimeSpan.TicksPerMillisecond;
+            if (_progress is not { Started: true } state || !session.CanSeek || duration <= 0)
             {
-                var nextMs = SeekPosition.TargetMs(session.Position.Ticks / TimeSpan.TicksPerMillisecond,
-                    e.Key == VirtualKey.J ? -10_000 : 10_000,
-                    session.NaturalDuration.Ticks / TimeSpan.TicksPerMillisecond);
-                session.Position = TimeSpan.FromMilliseconds(nextMs);
-                if (_progress is { Started: true } state)
-                {
-                    _seeking = true;
-                    state.Seek(nextMs);
-                    Save(state, nextMs);
-                }
+                CancelPreview();
+                Status.Text = "当前片源暂不支持跳转。";
+                return;
             }
-            else Status.Text = "当前片源暂不支持跳转。";
+            long now = _elapsed.ElapsedMilliseconds;
+            long target = digit >= 0 ? _preview.Jump(duration, digit, now) :
+                _preview.Step(_seeking ? state.PositionMs : session.Position.Ticks / TimeSpan.TicksPerMillisecond,
+                    duration, key is VirtualKey.Left or VirtualKey.J ? -1 : 1,
+                    arrow && Down(VirtualKey.Shift), repeat, now);
+            SeekClock.Text = KeyboardSeek.Clock(target);
+            SeekPreview.Visibility = Visibility.Visible;
+            if (_seekTimer is not { IsRunning: true }) ArmSeek(KeyboardSeek.QuietMs);
         }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            Log("control", "failed", $"0x{ex.HResult:X8}");
-            Status.Text = $"操作失败，请稍后重试或重新打开视频。 (0x{ex.HResult:X8})";
-        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { ControlFailed("control", ex); }
+    }
+
+    private void ControlFailed(string stage, Exception ex)
+    {
+        CancelPreview();
+        Log(stage, "failed", $"0x{ex.HResult:X8}");
+        Status.Text = $"操作失败，请稍后重试或重新打开视频。 (0x{ex.HResult:X8})";
     }
 
     private void CloseFile(object sender, RoutedEventArgs args)
@@ -255,6 +365,8 @@ public sealed partial class PlayerWindow : Window
 
     private void Stop(bool ended = false)
     {
+        CancelPreview();
+        _seekTimer = null;
         var player = _player;
         if (_progress is { } state)
         {

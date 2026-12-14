@@ -19,9 +19,21 @@
             </Button>
             <Button x:Name="CloseButton" Content="关闭视频" Click="CloseFile" IsEnabled="False" />
         </StackPanel>
-        <Grid Grid.Row="1" Background="Black">
+        <Grid Grid.Row="1" Background="Black" SizeChanged="OnSurfaceSizeChanged">
             <MediaPlayerElement x:Name="Video" AreTransportControlsEnabled="True"
                                 AutomationProperties.Name="本地视频" Visibility="Collapsed" />
+            <!-- Stable player_page.dart: pending target only; never intercept transport input. -->
+            <Border x:Name="SeekPreview" Visibility="Collapsed" IsHitTestVisible="False"
+                    VerticalAlignment="Center" HorizontalAlignment="Center"
+                    RenderTransformOrigin="0.5,0.5" CornerRadius="24" Padding="36,20"
+                    BorderBrush="#17FFFFFF" BorderThickness="1" Background="#DC292B32">
+                <Border.RenderTransform>
+                    <ScaleTransform x:Name="PreviewScale" />
+                </Border.RenderTransform>
+                <TextBlock x:Name="SeekClock" Foreground="White" FontSize="44"
+                           FontFamily="ms-appx:///Assets/Fonts/MiSans-700.ttf#MiSans"
+                           FontWeight="Bold" Typography.NumeralAlignment="Tabular" />
+            </Border>
             <StackPanel x:Name="Hint" VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="10">
                 <TextBlock Text="Viora" FontSize="36" FontWeight="SemiBold" HorizontalAlignment="Center" />
                 <TextBlock Text="按 Ctrl + O 选择本地视频" Opacity="0.8" />

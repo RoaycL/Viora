@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Pass the NDK's LLVM prebuilt directory, e.g. .../toolchains/llvm/prebuilt/linux-x86_64.
+set -euo pipefail
+if [[ $# != 1 || ! -d "$1/bin" ]]; then
+  echo "Usage: $0 <Android NDK LLVM prebuilt directory>" >&2
+  exit 2
+fi
+root=$(cd "$(dirname "$0")/../.." && pwd)
+llvm=$(cd "$1" && pwd)
+core="$root/native/core"
+out="$root/native/android-tv/app/build/viora-rust/jniLibs"
+stage=$(mktemp -d "${TMPDIR:-/tmp}/viora-tv-rust.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+
+build() {
+  local target="$1" prefix="$2" abi="$3"
+  local driver="$llvm/bin/${prefix}24-clang"
+  if [[ ! -x "$driver" ]]; then
+    echo "Missing NDK API 24 linker for $abi: $driver" >&2
+    return 2
+  fi
+  local key=${target^^}
+  key=${key//-/_}
+  env "CARGO_TARGET_${key}_LINKER=$driver" \
+    "CARGO_TARGET_${key}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384" CARGO_TARGET_DIR="$core/target" \
+    cargo +1.100.1 build --locked --offline --release --manifest-path "$core/Cargo.toml" --target "$target"
+  local lib="$core/target/$target/release/libviora_core.so"
+  local -a aligns
+  mapfile -t aligns < <("$llvm/bin/llvm-readelf" -lW "$lib" | awk '$1 == "LOAD" {print $NF}')
+  if (( ${#aligns[@]} == 0 )); then
+    echo "No ELF load segments in $abi Rust core." >&2
+    return 1
+  fi
+  local alignment
+  for alignment in "${aligns[@]}"; do
+    if [[ ! "$alignment" =~ ^0x[0-9a-fA-F]+$ ]] || (( alignment < 16384 )); then
+      echo "Viora Rust core for $abi is not 16 KiB page compatible." >&2
+      return 1
+    fi
+  done
+  install -D -m 644 "$lib" "$stage/$abi/libviora_core.so"
+}
+
+build aarch64-linux-android aarch64-linux-android arm64-v8a
+build armv7-linux-androideabi armv7a-linux-androideabi armeabi-v7a
+build x86_64-linux-android x86_64-linux-android x86_64
+
+# A failed build must not update an earlier complete set.
+for abi in arm64-v8a armeabi-v7a x86_64; do
+  install -D -m 644 "$stage/$abi/libviora_core.so" "$out/$abi/libviora_core.so"
+done

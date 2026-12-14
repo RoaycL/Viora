@@ -41,6 +41,21 @@ class PackagingTests(unittest.TestCase):
         incomplete = self.zip("legacy.zip", {"release/viora.exe": b"test"})
         self.assertIn(exe, check_artifact(incomplete, "windows", exe)[0])
 
+    def test_rust_abi_libraries_must_be_nonempty_and_colocated(self):
+        tv = {"AndroidManifest.xml": b"test", "classes.dex": b"test",
+              "lib/arm64-v8a/libviora_core.so": b"test", "lib/armeabi-v7a/libviora_core.so": b"test",
+              "lib/x86_64/libviora_core.so": b""}
+        missing = self.zip("missing.apk", tv)
+        self.assertEqual(check_artifact(missing, "android-tv", "", require_rust=True),
+                         ["APK missing nonempty Viora Rust core for x86_64."])
+        tv["lib/x86_64/libviora_core.so"] = b"test"
+        self.assertEqual(check_artifact(self.zip("complete.apk", tv), "android-tv", "", require_rust=True), [])
+        exe = "Viora.Native.Windows.exe"
+        separated = self.zip("separated.zip", {f"app/{exe}": b"test", "viora_core.dll": b"test"})
+        self.assertTrue(check_artifact(separated, "windows", exe, require_rust=True))
+        together = self.zip("together.zip", {f"app/{exe}": b"test", "app/viora_core.dll": b"test"})
+        self.assertEqual(check_artifact(together, "windows", exe, require_rust=True), [])
+
 
 if __name__ == "__main__":
     unittest.main()

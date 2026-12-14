@@ -1,16 +1,35 @@
 using System;
+using System.Runtime.InteropServices;
 
 namespace Viora.WinUI;
 
 internal static class SeekPosition
 {
-    // Only overshooting seeks move back a second; never send a negative target for a short clip.
-    public static long TargetMs(long baseMs, long deltaMs, long? durationMs)
+    private const string Core = "viora_core";
+    private const uint ExpectedAbi = 1;
+
+    [DllImport(Core, EntryPoint = "viora_abi_version", ExactSpelling = true, CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    private static extern uint AbiVersion();
+
+    [DllImport(Core, EntryPoint = "viora_seek_ms_v1", ExactSpelling = true, CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    private static extern long SeekMs(long baseMs, long deltaMs, long durationMs);
+
+    [DllImport(Core, EntryPoint = "viora_local_resume_ms_v1", ExactSpelling = true, CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    private static extern long ResumeMs(long storedMs, long durationMs, int seekable);
+
+    public static long LocalResumeMs(long storedMs, long durationMs, bool seekable) =>
+        ResumeMs(storedMs, durationMs, seekable ? 1 : 0);
+
+    public static void CheckAbi()
     {
-        long start = Math.Max(0, baseMs);
-        long target = deltaMs > long.MaxValue - start ? long.MaxValue : Math.Max(0, start + deltaMs);
-        return durationMs is >= 0 && target > durationMs.Value
-            ? Math.Max(0, durationMs.Value - 1_000)
-            : target;
+        var actual = AbiVersion();
+        if (actual != ExpectedAbi || SeekMs(0, 0, -1) != 0 || ResumeMs(0, -1, 1) != 0)
+            throw new BadImageFormatException($"Viora Core ABI {actual}; expected a compatible ABI {ExpectedAbi}.");
     }
+
+    public static long TargetMs(long baseMs, long deltaMs, long? durationMs) =>
+        SeekMs(baseMs, deltaMs, durationMs ?? -1);
 }

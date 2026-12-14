@@ -10,9 +10,6 @@ internal sealed class PlaybackProgress(long startMs)
     public bool Closed { get; private set; }
     public long PositionMs { get; private set; } = Math.Max(0, startMs);
 
-    public static long ResumePosition(long storedMs, long durationMs, bool seekable) =>
-        seekable && storedMs > 0 && (durationMs < 0 || storedMs < durationMs) ? storedMs : 0;
-
     public void Playing()
     {
         if (!Closed) Started = true;

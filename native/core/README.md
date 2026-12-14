@@ -1,0 +1,31 @@
+# Viora Rust 核心（第一阶段）
+
+仅依赖 Rust 标准库，输入均为已按权限和当前账号视图过滤后的数据。**不接触视频帧、密钥或真实服务器。** 这里只实现策略，不能以契约通过代替 UI、网络或真机验收。
+
+- [头文件](include/viora_core.h) 是 C ABI。JNI 对应 `com.viora.nativeplayer.tv.RustCore` 的 `abiVersion(): Int`、`seekMs(Long, Long, Long): Long` 和 `localResumeMs(Long, Long, Boolean): Long`。加载 `viora_core` 后先检查版本为 1。位置与片长用毫秒；片长负数表示未知。C 传入非法布尔值返回 -1，不能当成合法起点。
+- 其余是 Rust 库内规则，尚未暴露给播放器：选源按优先级和 80 ms 分档；跨服仅严格更新的时间覆盖进度；停止回调按打开代次隔离；回写确认只删除对应修订。时长转协议单位时检查溢出。见[五组契约](../../docs/native-playback-contract.md)。
+- 每个播放器使用一份 `Sessions`，每次打开捕获独立代次；将返回的旧停止快照与其原条目、版本绑定。调用方串行派发事件，不跨网络等待持锁。超时丢弃 `Ticket`，原条目保留。队列是内存模型；落盘仍需事务化修订号、过期策略和服务端新旧检查，不能把指针持久化。
+- `group_titles` 返回输入序号，保留首现顺序。同一批全有 TMDB 时仅按类型和 TMDB 分组，另按账号范围、条目去重，期望 O(n)。缺任一 TMDB 时保留旧的优先级和别名遍历，同名极端输入仍可能退化为 O(n²)。不是跨查询缓存。
+
+## 离线复验（Linux，仓库根目录）
+
+```sh
+cd native/core
+cargo fmt --check
+cargo test --offline --locked
+cargo build --release --offline --locked
+python3 -B tests/replay.py target/release/libviora_core.so
+cargo test --release --offline --locked --lib benchmark_grouping -- --ignored --nocapture
+```
+
+Python 只转换合成输入、加载 C 接口并比较输出，Rust 测试适配器不接收预期值。五组向量用实际 Rust 库回放，C 接口单独验证跳转和本地续播。分组基准每组先验完整输出一致，再交替测量 11 次，两条路径用同一份已归一化输入，每次重建分组。旧路径是同语言复写的 `media_index.dart` 别名查找，不是 Dart 运行时。P95 按最近秩即第 11 个值。
+
+单次 Linux x86-64、Rust 1.100.1 Release 对照（中位数，计入建表和释放）：
+
+| 输入 | 旧 → 新 | 倍数 |
+|---|---:|---:|
+| 420 个不同标题，完整 TMDB | 174.473 → 51.818 µs | 3.37× |
+| 420 个同名不同 TMDB | 758.094 → 49.725 µs | 15.25× |
+| 10,000 个同名不同 TMDB（合成压力） | 400.434 → 2.053 ms | 195.05× |
+
+每七条缺一条 TMDB 的对照仍是旧算法；不将其计时波动视作优化。以上不含真实服务器、画面、输入延迟或能耗。
