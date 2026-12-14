@@ -32,3 +32,23 @@ network permission. The runner accepts only an emulator and a positive result
 from the instrumentation, never an empty test result. This does not establish
 physical TV performance, WinUI rendering, remote-server account handling or
 overall UI parity.
+
+## Windows native frame probe
+
+Run on Windows with .NET 10 from the repository root:
+
+~~~powershell
+$env:DOTNET_GENERATE_ASPNET_CERTIFICATE = 'false'
+$env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
+dotnet run --project native/windows/tests/FrameProbe/FrameProbe.csproj -- native/fixtures/media/loopback.mp4
+~~~
+
+If .NET 9 is already installed, use the optional MSBuild argument
+~~~text
+-p:VioraProbeRuntime=net9.0
+~~~
+before the two hyphens. The test opens only the fixed synthetic clip over
+loopback, requires an actual MediaPlayer video-frame event, and uses Windows'
+own thumbnail decoder to reject blank frames separately. This is a headless
+decoder/playback gate, not a visible WinUI window or physical-device UI test.
+It does not open any account, install the app, or expose a server beyond loopback.

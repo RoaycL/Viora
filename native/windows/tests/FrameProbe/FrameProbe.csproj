@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <VioraProbeRuntime Condition="'$(VioraProbeRuntime)' == ''">net10.0</VioraProbeRuntime>
+    <TargetFramework>$(VioraProbeRuntime)-windows10.0.26100.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
