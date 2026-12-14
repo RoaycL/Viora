@@ -66,3 +66,24 @@ pub extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_localResumeMs(
 ) -> i64 {
     viora_local_resume_ms_v1(stored, duration, i32::from(seekable))
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_embySelect(
+    _: *mut c_void,
+    _: *mut c_void,
+    status: i32,
+    provider_failure: i32,
+    count: i32,
+    requested_index: i32,
+) -> i32 {
+    viora_emby_select_v1(status, provider_failure, count, requested_index)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_embyReportTicks(
+    _: *mut c_void,
+    _: *mut c_void,
+    position_ms: i64,
+) -> i64 {
+    viora_report_ticks_v1(position_ms)
+}

@@ -14,4 +14,8 @@ internal object RustCore {
     private external fun abiVersion(): Int
     external fun seekMs(baseMs: Long, deltaMs: Long, durationMs: Long): Long
     external fun localResumeMs(storedMs: Long, durationMs: Long, seekable: Boolean): Long
+    // Keep parsed HTTP data and credentials in the host. Rust chooses or
+    // rejects by status, validated source count and exact matched index.
+    external fun embySelect(status: Int, providerFailure: Int, count: Int, requestedIndex: Int): Int
+    external fun embyReportTicks(positionMs: Long): Long
 }

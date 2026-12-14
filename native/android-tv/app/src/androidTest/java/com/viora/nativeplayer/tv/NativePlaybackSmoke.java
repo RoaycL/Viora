@@ -17,7 +17,10 @@ import androidx.media3.ui.PlayerView;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
+import java.net.Proxy;
+import java.net.URL;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -55,9 +58,15 @@ public final class NativePlaybackSmoke extends Instrumentation {
             clip = input.readAllBytes();
         }
         try (var fixture = new LoopbackClip(clip)) {
+            RustCore.INSTANCE.checkAbi();
+            var selected = resolveFixture(fixture.base());
+            require(selected.getVersion().equals("second") && "visit".equals(selected.getSession()),
+                    "Rust did not select the requested provider version");
             var intent = new Intent(getTargetContext(), PlaybackActivity.class);
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            intent.putExtra("com.viora.nativeplayer.tv.VIDEO_URI", fixture.url());
+            intent.putExtra("com.viora.nativeplayer.tv.VIDEO_URI",
+                    fixture.base() + "/stream.mp4?MediaSourceId=" + selected.getVersion()
+                            + "&PlaySessionId=" + selected.getSession());
             var activity = startActivitySync(intent);
             try {
                 var view = (PlayerView) activity.findViewById(R.id.video);
@@ -115,6 +124,26 @@ public final class NativePlaybackSmoke extends Instrumentation {
         }
     }
 
+    private static EmbySourceDecoder.Source resolveFixture(String base) throws Exception {
+        var link = (HttpURLConnection) new URL(base + "/Items/movie/PlaybackInfo").openConnection(Proxy.NO_PROXY);
+        link.setInstanceFollowRedirects(false);
+        link.setConnectTimeout(3000);
+        link.setReadTimeout(3000);
+        link.setRequestMethod("POST");
+        link.setRequestProperty("X-Emby-Token", "fixture-only");
+        try {
+            int status = link.getResponseCode();
+            if (status != 200) return EmbySourceDecoder.INSTANCE.decode(status, null, "second");
+            try (var input = link.getInputStream()) {
+                byte[] body = input.readNBytes(64 * 1024 + 1);
+                require(body.length <= 64 * 1024, "provider fixture response over bound");
+                return EmbySourceDecoder.INSTANCE.decode(status, new String(body, StandardCharsets.UTF_8), "second");
+            }
+        } finally {
+            link.disconnect();
+        }
+    }
+
     private static void require(boolean success, String reason) {
         if (!success) throw new IllegalStateException(reason);
     }
@@ -134,7 +163,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             worker.start();
         }
 
-        String url() { return "http://127.0.0.1:" + server.getLocalPort() + "/stream.mp4"; }
+        String base() { return "http://127.0.0.1:" + server.getLocalPort(); }
         void release() { listenerReady.countDown(); }
 
         private void accept() {
@@ -151,13 +180,33 @@ public final class NativePlaybackSmoke extends Instrumentation {
         private void serve(Socket socket) throws Exception {
             var buffered = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
             String request = buffered.readLine();
-            if (request == null || !request.startsWith("GET /stream.mp4 HTTP/")) return;
+            if (request == null) return;
+            boolean info = request.startsWith("POST /Items/movie/PlaybackInfo HTTP/");
+            boolean video = request.startsWith("GET /stream.mp4?MediaSourceId=second&PlaySessionId=visit HTTP/");
             String range = null;
+            boolean authenticated = false;
             for (String header; (header = buffered.readLine()) != null && !header.isEmpty();) {
                 if (header.toLowerCase(Locale.ROOT).startsWith("range:")) range = header.substring(6).trim();
+                if (header.equalsIgnoreCase("X-Emby-Token: fixture-only")) authenticated = true;
+            }
+            var out = socket.getOutputStream();
+            if (info) {
+                if (!authenticated) {
+                    headers(out, "401 Unauthorized", 0, "", "application/json");
+                    return;
+                }
+                byte[] body = "{\"MediaSources\":[{\"Id\":\"first\"},{\"Id\":\"second\",\"RunTimeTicks\":5000000}],\"PlaySessionId\":\"visit\"}"
+                        .getBytes(StandardCharsets.UTF_8);
+                headers(out, "200 OK", body.length, "", "application/json");
+                out.write(body);
+                out.flush();
+                return;
+            }
+            if (!video) {
+                headers(out, "404 Not Found", 0, "", "text/plain");
+                return;
             }
             if (!listenerReady.await(10, TimeUnit.SECONDS)) return;
-            var out = socket.getOutputStream();
             int start = 0, end = clip.length - 1;
             if (range != null) {
                 var match = java.util.regex.Pattern.compile("bytes=([0-9]+)-([0-9]*)").matcher(range);
@@ -181,7 +230,11 @@ public final class NativePlaybackSmoke extends Instrumentation {
         }
 
         private static void headers(OutputStream out, String status, int length, String extra) throws Exception {
-            out.write(("HTTP/1.1 " + status + "\r\nContent-Type: video/mp4\r\nContent-Length: " + length +
+            headers(out, status, length, extra, "video/mp4");
+        }
+
+        private static void headers(OutputStream out, String status, int length, String extra, String contentType) throws Exception {
+            out.write(("HTTP/1.1 " + status + "\r\nContent-Type: " + contentType + "\r\nContent-Length: " + length +
                     "\r\nAccept-Ranges: bytes\r\nConnection: close\r\n" + extra + "\r\n")
                     .getBytes(StandardCharsets.US_ASCII));
         }

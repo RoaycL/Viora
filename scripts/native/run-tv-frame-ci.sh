@@ -41,17 +41,17 @@ fail() {
 }
 timeout 180 adb -s "$serial" wait-for-device || fail "ADB did not find emulator"
 for ((i=0; i<90; i++)); do
-  [[ $(adb -s "$serial" shell getprop sys.boot_completed | tr -d '\r') == 1 ]] && break
+  [[ $(adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]] && break
   kill -0 "$pid" 2>/dev/null || fail "emulator exited early"
   sleep 2
 done
-[[ $(adb -s "$serial" shell getprop sys.boot_completed | tr -d '\r') == 1 ]] || fail "boot timed out"
+[[ $(adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]] || fail "boot timed out"
 [[ $(adb -s "$serial" shell getprop ro.kernel.qemu | tr -d '\r') == 1 ]] || fail "target is not an emulator"
 adb -s "$serial" shell input keyevent 82
 adb -s "$serial" install native/android-tv/app/build/outputs/apk/debug/app-debug.apk
 adb -s "$serial" install native/android-tv/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 out="$RUNNER_TEMP/viora-instrumentation.txt"
-timeout 90 adb -s "$serial" shell am instrument -w \
+timeout 90 adb -s "$serial" shell am instrument -w -r \
   com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke | tr -d '\r' | tee "$out"
 if ! grep -Fxq 'INSTRUMENTATION_RESULT: viora_native_smoke=passed' "$out" ||
    ! grep -Fxq 'INSTRUMENTATION_CODE: -1' "$out"; then
