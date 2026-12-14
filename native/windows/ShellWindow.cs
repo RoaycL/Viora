@@ -9,12 +9,13 @@ using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.Windows.Storage.Pickers;
 using Windows.System;
 using Windows.UI;
 
 namespace Viora.WinUI;
 
-/// <summary>Native preview shell. Only the local player is connected at this stage.</summary>
+/// <summary>Native preview shell for local playback and settings.</summary>
 internal sealed class ShellWindow : Window
 {
     private readonly Grid _root = new();
@@ -32,6 +33,9 @@ internal sealed class ShellWindow : Window
     private readonly SeekPreference _seekPreference = SeekPreference.ForPreview();
     private long _seekStepMs = 10_000;
     private bool _writingPreference;
+    private bool _choosingLibraryFile;
+    private readonly LocalVideoLibrary _library = new();
+    private string? _libraryFeedback;
     private TextBlock? _preferenceNotice;
     private bool _hover, _keyboard = true, _exiting;
 
@@ -143,9 +147,13 @@ internal sealed class ShellWindow : Window
             _view.Children.Add(new TextBlock { Text = "本地播放", FontFamily = BodyFont, Foreground = Secondary, FontSize = 24 });
             var play = new Button { Content = "打开视频", FontFamily = BodyFont };
             play.Click += (_, _) => OpenPlayer();
-            AddAccelerator(play, VirtualKey.O, VirtualKeyModifiers.Control, OpenPlayer);
+            AddAccelerator(play, VirtualKey.O, VirtualKeyModifiers.Control, () => OpenPlayer());
             _view.Children.Add(play);
             _pageFocus = play;
+        }
+        else if (page == ShellPage.Library)
+        {
+            ShowLocalLibrary();
         }
         else if (page == ShellPage.Settings)
         {
@@ -228,9 +236,76 @@ internal sealed class ShellWindow : Window
         _view.Children.Add(note);
     }
 
-    private void OpenPlayer()
+    private void ShowLocalLibrary()
     {
-        if (_playerWindow is not null) { _playerWindow.Activate(); return; }
+        var add = new Button { Content = "添加本地视频", FontFamily = BodyFont, IsEnabled = !_choosingLibraryFile };
+        _pageFocus = add;
+        _view.Children.Add(add);
+        _view.Children.Add(new TextBlock
+        {
+            Text = _libraryFeedback ?? "本次预览会话有效。不会更改稳定版资源库；服务器资源库尚未接入。",
+            FontFamily = BodyFont, Foreground = Secondary, TextWrapping = TextWrapping.Wrap,
+        });
+        if (_library.Paths.Count > 0)
+        {
+            var list = new ListView { MaxHeight = 360, FontFamily = BodyFont, IsItemClickEnabled = true, SelectionMode = ListViewSelectionMode.None };
+            AutomationProperties.SetName(list, "本地视频");
+            foreach (string path in _library.Paths)
+            {
+                var row = new TextBlock { Text = Path.GetFileName(path), TextTrimming = TextTrimming.CharacterEllipsis };
+                list.Items.Add(row);
+            }
+            list.ItemClick += (_, args) =>
+            {
+                int index = list.Items.IndexOf(args.ClickedItem);
+                if (index >= 0 && index < _library.Paths.Count) OpenPlayer(_library.Paths[index]);
+            };
+            _view.Children.Add(list);
+        }
+
+        add.Click += async (_, _) =>
+        {
+            if (_choosingLibraryFile) return;
+            _choosingLibraryFile = true;
+            add.IsEnabled = false;
+            try
+            {
+                var picker = new FileOpenPicker(AppWindow.Id);
+                foreach (string suffix in LocalVideoLibrary.Extensions) picker.FileTypeFilter.Add(suffix);
+                var result = await picker.PickSingleFileAsync();
+                if (result is not null)
+                    _libraryFeedback = _library.Add(result.Path) switch
+                    {
+                        AddVideo.Invalid => "无法添加此文件，请选择支持的视频。",
+                        AddVideo.Full => "本次会话最多添加 32 个视频。",
+                        AddVideo.Duplicate => "此视频已经在列表中。",
+                        _ => null
+                    };
+            }
+            catch (Exception failure) when (failure is not OutOfMemoryException)
+            {
+                _libraryFeedback = $"无法添加本地视频。 (0x{failure.HResult:X8})";
+            }
+            finally
+            {
+                _choosingLibraryFile = false;
+                if (!_exiting && _selected == ShellPage.Library)
+                {
+                    Show(ShellPage.Library);
+                    _pageFocus?.Focus(FocusState.Programmatic);
+                }
+            }
+        };
+    }
+
+    private void OpenPlayer(string? path = null)
+    {
+        if (_playerWindow is { } existing)
+        {
+            existing.Activate();
+            if (path is not null) existing.DispatcherQueue.TryEnqueue(async () => await existing.ChooseFileAsync(path));
+            return;
+        }
         var window = new PlayerWindow(_seekStepMs);
         _playerWindow = window;
         window.Closed += (_, _) =>
@@ -241,7 +316,7 @@ internal sealed class ShellWindow : Window
             _pageFocus?.Focus(FocusState.Programmatic);
         };
         window.Activate();
-        window.DispatcherQueue.TryEnqueue(async () => await window.ChooseFileAsync());
+        window.DispatcherQueue.TryEnqueue(async () => await window.ChooseFileAsync(path));
     }
 
     private bool OnRail() =>

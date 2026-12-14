@@ -55,7 +55,7 @@ public sealed partial class PlayerWindow : Window
 
     private async void OpenFile(object sender, RoutedEventArgs args) => await ChooseFileAsync();
 
-    internal async System.Threading.Tasks.Task ChooseFileAsync()
+    internal async System.Threading.Tasks.Task ChooseFileAsync(string? selectedPath = null)
     {
         if (!OpenButton.IsEnabled || _closed) return;
         CancelPreview();
@@ -63,15 +63,16 @@ public sealed partial class PlayerWindow : Window
         int request = ++_request;
         try
         {
-            var picker = new FileOpenPicker(AppWindow.Id)
+            if (selectedPath is null)
             {
-                FileTypeFilter = { ".mp4", ".m4v", ".mkv", ".mov", ".webm", ".avi", ".wmv", ".ts" }
-            };
-            var result = await picker.PickSingleFileAsync();
-            if (result is null || request != _request) return;
+                var picker = new FileOpenPicker(AppWindow.Id);
+                foreach (string suffix in LocalVideoLibrary.Extensions) picker.FileTypeFilter.Add(suffix);
+                selectedPath = (await picker.PickSingleFileAsync())?.Path;
+            }
+            if (selectedPath is null || request != _request) return;
 
             // Do not replace the playing file on picker cancellation or a failed lookup.
-            var file = await StorageFile.GetFileFromPathAsync(result.Path);
+            var file = await StorageFile.GetFileFromPathAsync(selectedPath);
             if (request == _request) await ChooseStart(file, request);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)

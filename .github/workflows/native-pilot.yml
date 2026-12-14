@@ -137,6 +137,8 @@ jobs:
         run: dotnet run --file native/windows/tests/VerifyResume.cs
       - name: Check Windows shell layout tokens
         run: dotnet run --file native/windows/tests/VerifyShellLayout.cs
+      - name: Check Windows local video library
+        run: dotnet run --file native/windows/tests/VerifyLocalLibrary.cs
       - name: Compile XAML and stage independent native app
         shell: pwsh
         run: |

@@ -66,7 +66,10 @@ public final class NativePlaybackSmoke extends Instrumentation {
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
             awaitShell(activity, R.string.nav_library, 0);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
-            awaitShell(activity, R.string.nav_library, 0);
+            awaitShell(activity, R.string.nav_library, R.id.local_library_add);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(activity, R.string.nav_library, R.id.local_library_sample);
+            verifyLibraryLaunch();
             sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
             awaitShell(activity, R.string.title, 0);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
@@ -94,6 +97,28 @@ public final class NativePlaybackSmoke extends Instrumentation {
             }
         } finally {
             runOnMainSync(activity::finish);
+        }
+    }
+
+    private void verifyLibraryLaunch() throws Exception {
+        var directory = getTargetContext().getExternalFilesDir(android.os.Environment.DIRECTORY_MOVIES);
+        require(directory != null, "emulator sample directory unavailable");
+        var sample = new java.io.File(directory, "sample.mp4");
+        byte[] fixture;
+        try (var input = getContext().getAssets().open("loopback.mp4")) {
+            fixture = input.readAllBytes();
+        }
+        // Exclusive creation: the test may never overwrite a pre-existing video.
+        java.nio.file.Files.write(sample.toPath(), fixture, java.nio.file.StandardOpenOption.CREATE_NEW,
+                java.nio.file.StandardOpenOption.WRITE);
+        var monitor = addMonitor(PlaybackActivity.class.getName(), null, true);
+        try {
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            waitForIdleSync();
+            require(monitor.getHits() == 1, "TV local library did not launch the native player");
+        } finally {
+            removeMonitor(monitor);
+            java.nio.file.Files.deleteIfExists(sample.toPath());
         }
     }
 

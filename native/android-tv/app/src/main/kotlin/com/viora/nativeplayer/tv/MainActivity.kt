@@ -8,6 +8,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.OpenableColumns
 import android.view.KeyEvent
 import android.view.View
 import android.util.TypedValue
@@ -40,6 +41,43 @@ class MainActivity : ComponentActivity() {
     private var rememberedContent = R.id.open
     private var savingPreference = false
     private var settingsFocus: Button? = null
+    private val library = LocalVideoLibrary<Uri>()
+    private var libraryPickerBusy = false
+    private var libraryMessage = R.string.local_library_scope
+    private var libraryFocus: Button? = null
+    private val selectLibraryVideo = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == RESULT_CANCELED) {
+            finishLibraryPick()
+            return@registerForActivityResult
+        }
+        val video = result.data?.data
+        if (result.resultCode != RESULT_OK || video == null || !isDocument(video.scheme, video.authority)) {
+            finishLibraryPick(R.string.invalid_file)
+            return@registerForActivityResult
+        }
+        val context = applicationContext
+        Thread({
+            val name = try {
+                context.contentResolver.query(video, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                    ?.use { if (it.moveToFirst()) it.getString(0) else null }
+            } catch (_: RuntimeException) {
+                null // Some document providers allow access but omit display metadata.
+            }
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    val fallback = getString(R.string.local_library_untitled)
+                    val title = name?.trim()?.take(256)?.ifEmpty { fallback } ?: fallback
+                    finishLibraryPick(when (library.add(video, title)) {
+                        LibraryResult.ADDED -> R.string.local_library_scope
+                        LibraryResult.DUPLICATE -> R.string.local_library_duplicate
+                        LibraryResult.FULL -> R.string.local_library_full
+                    })
+                }
+            }
+        }, "viora-local-document-label").start()
+    }
     private val selectVideo = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
@@ -81,16 +119,7 @@ class MainActivity : ComponentActivity() {
                 status.setText(R.string.invalid_file)
             }
         }
-        sample.setOnClickListener {
-            val movies = getExternalFilesDir(Environment.DIRECTORY_MOVIES)
-            if (movies == null) {
-                status.setText(R.string.no_storage)
-                return@setOnClickListener
-            }
-            val file = File(movies, "sample.mp4")
-            if (file.isFile && file.canRead()) open(Uri.fromFile(file))
-            else status.text = getString(R.string.no_sample, file.absolutePath)
-        }
+        sample.setOnClickListener { openSample() }
         if (selection == TvShellPage.HOME) {
             (if (rememberedContent == R.id.sample) sample else choose).requestFocus()
         } else tabs[selection]?.requestFocus()
@@ -101,7 +130,7 @@ class MainActivity : ComponentActivity() {
         val page = tabs.entries.firstOrNull { it.value === currentFocus }?.key
         if (page != null && event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
-                (page == TvShellPage.HOME || page == TvShellPage.SETTINGS)) {
+                (page == TvShellPage.HOME || page == TvShellPage.SETTINGS || page == TvShellPage.LIBRARY)) {
                 showPage(page)
                 focusPage(page)
             }
@@ -198,15 +227,102 @@ class MainActivity : ComponentActivity() {
         findViewById<View>(R.id.home_actions).visibility = if (page == TvShellPage.HOME) View.VISIBLE else View.GONE
         val panel = findViewById<LinearLayout>(R.id.home_settings)
         panel.visibility = if (page == TvShellPage.SETTINGS) View.VISIBLE else View.GONE
-        if (page == TvShellPage.SETTINGS) showSettings(panel)
-        else status.setText(if (page == TvShellPage.HOME) R.string.instructions else R.string.native_unavailable)
+        val shelf = findViewById<View>(R.id.local_library_scroll)
+        shelf.visibility = if (page == TvShellPage.LIBRARY) View.VISIBLE else View.GONE
+        when (page) {
+            TvShellPage.SETTINGS -> showSettings(panel)
+            TvShellPage.LIBRARY -> showLibrary()
+            TvShellPage.HOME -> status.setText(R.string.instructions)
+            else -> status.setText(R.string.native_unavailable)
+        }
     }
 
     private fun focusPage(page: TvShellPage) {
         when (page) {
             TvShellPage.HOME -> findViewById<View>(rememberedContent).requestFocus()
             TvShellPage.SETTINGS -> settingsFocus?.requestFocus()
+            TvShellPage.LIBRARY -> libraryFocus?.requestFocus()
             else -> {}
+        }
+    }
+
+    private fun openSample() {
+        val movies = getExternalFilesDir(Environment.DIRECTORY_MOVIES)
+        if (movies == null) {
+            status.setText(R.string.no_storage)
+            return
+        }
+        val file = File(movies, "sample.mp4")
+        if (file.isFile && file.canRead()) open(Uri.fromFile(file))
+        else status.text = getString(R.string.no_sample, file.absolutePath)
+    }
+
+    private fun finishLibraryPick(message: Int? = null) {
+        libraryPickerBusy = false
+        if (message != null) libraryMessage = message
+        if (selection == TvShellPage.LIBRARY && !isFinishing && !isDestroyed) {
+            showLibrary()
+            libraryFocus?.requestFocus()
+        }
+    }
+
+    private fun showLibrary() {
+        status.setText(libraryMessage)
+        val panel = findViewById<LinearLayout>(R.id.local_library_items)
+        panel.removeAllViews()
+        val add = Button(this).apply {
+            id = R.id.local_library_add
+            setText(R.string.local_library_add)
+            isAllCaps = false
+            setTextColor(-1)
+            setBackgroundResource(R.drawable.home_tab)
+            isEnabled = !libraryPickerBusy
+            setOnClickListener {
+                if (libraryPickerBusy) return@setOnClickListener
+                isEnabled = false
+                libraryPickerBusy = true
+                try {
+                    selectLibraryVideo.launch(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        type = "video/*"
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+                    })
+                } catch (_: ActivityNotFoundException) {
+                    finishLibraryPick(R.string.no_picker)
+                } catch (_: SecurityException) {
+                    finishLibraryPick(R.string.invalid_file)
+                }
+            }
+        }
+        libraryFocus = add
+        panel.addView(add)
+        panel.addView(Button(this).apply {
+            id = R.id.local_library_sample
+            setText(R.string.play_sample)
+            isAllCaps = false
+            setTextColor(-1)
+            setBackgroundResource(R.drawable.home_tab)
+            setOnClickListener { openSample() }
+        })
+        library.items.forEach { (uri, title) ->
+            panel.addView(Button(this).apply {
+                id = View.generateViewId()
+                text = title
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                isAllCaps = false
+                setTextColor(-1)
+                setBackgroundResource(R.drawable.home_tab)
+                setOnClickListener { open(uri) }
+            })
+        }
+        for (i in 0 until panel.childCount) {
+            val row = panel.getChildAt(i)
+            row.nextFocusUpId = if (i == 0) tabs.getValue(TvShellPage.LIBRARY).id
+                else panel.getChildAt(i - 1).id
+            row.nextFocusDownId = if (i + 1 == panel.childCount) row.id else panel.getChildAt(i + 1).id
+            row.nextFocusLeftId = row.id
+            row.nextFocusRightId = row.id
         }
     }
 

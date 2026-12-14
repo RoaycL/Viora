@@ -36,4 +36,11 @@
     <string name="seek_step_scope">仅用于原生预览，不改动稳定版设置。</string>
     <string name="seek_step_save_failed">保存失败，播放仍使用此前的步长。</string>
     <string name="seek_step_read_failed">无法读取预览设置，暂时使用默认步长。</string>
+    <item name="local_library_add" type="id" />
+    <item name="local_library_sample" type="id" />
+    <string name="local_library_add">添加本地视频</string>
+    <string name="local_library_scope">仅在本次预览会话中保留，不改动稳定版资源库；服务器资源库尚未接入。</string>
+    <string name="local_library_duplicate">此视频已经在列表中。</string>
+    <string name="local_library_full">本次会话最多添加 32 个视频。</string>
+    <string name="local_library_untitled">未命名视频</string>
 </resources>
