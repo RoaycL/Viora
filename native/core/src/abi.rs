@@ -495,7 +495,9 @@ unsafe fn copy_provider_target(
                 "0000000000000000000000000000000000000000000000000000000000000000",
                 user,
             )
-            .and_then(|account| account.stream_target(item, source, Some(session), "mp4", "viora-loopback")),
+            .and_then(|account| {
+                account.stream_target(item, source, Some(session), "mp4", "viora-loopback")
+            }),
         ProviderTarget::Views(user) => endpoint
             .account(
                 "0000000000000000000000000000000000000000000000000000000000000000",
