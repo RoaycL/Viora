@@ -37,33 +37,83 @@ for (int i = 0; i + 3 < pixels.Length; i += 4)
     if (max - min > 30) colorful++;
 }
 if (colorful < 30) throw new InvalidDataException("Windows decoded a blank thumbnail.");
-using var fixture = new ProviderLoopbackFixture(bytes);
+using var fixture = new ProviderLoopbackFixture(bytes, expectedStopTicks: 2_500_000L, withholdJellyfinStopAck: false);
 var deadline = TimeSpan.FromSeconds(5);
 foreach (var (provider, name, scenario) in new[] { (1, "Emby", "valid-emby"), (2, "Jellyfin", "jellyfin") })
 {
     var origin = new Uri(fixture.BaseUri, $"login/{scenario}/");
-    var login = await ProviderDiscovery.SignInFixtureAsync(origin, provider, deadline, default);
-    var account = login.Session ?? throw new InvalidOperationException($"{name} sign-in: {login.Result}");
+    var (account, ticket, received) = await OpenFixtureAsync(origin, provider, ProviderDiscovery.FixtureLogin.Primary);
+    if (ticket.Session != "visit") throw new InvalidOperationException($"{name} did not issue the primary playback session.");
+    await VerifyPlayerAsync(name, received, null);
+
+    // Synthetic stop well inside the 500 ms generated clip, not a timestamp
+    // inferred from a frame event or a user's file.
+    var stopped = await ProviderDiscovery.ReportFixtureStopAsync(account, ticket, 250, deadline, default);
+    if (stopped != ProviderDiscovery.StopResult.Confirmed)
+        throw new InvalidOperationException($"{name} fixture stop was not acknowledged: {stopped}");
+    var (fresh, freshTicket, freshBytes) = await OpenFixtureAsync(origin, provider, ProviderDiscovery.FixtureLogin.ReturningClient);
+    if (ReferenceEquals(account, fresh) || fresh.Token == account.Token || fresh.UserId != account.UserId ||
+        freshTicket.Session != "visit-return")
+        throw new InvalidOperationException($"{name} did not open an independent login and playback session.");
+    var observed = await ProviderDiscovery.ObserveFixtureProgressAsync(fresh, freshTicket, deadline, default);
+    if (observed.Result != ProviderDiscovery.Result.Identified || observed.Ticks != 2_500_000L)
+        throw new InvalidDataException($"{name} did not read back the saved 250 ms.");
+    await VerifyPlayerAsync(name, freshBytes, TimeSpan.FromTicks(observed.Ticks.Value));
+}
+
+async Task<(ProviderDiscovery.FixtureSession Account, ProviderDiscovery.FixturePlayback Ticket, byte[] Bytes)>
+    OpenFixtureAsync(Uri origin, int provider, ProviderDiscovery.FixtureLogin kind)
+{
+    var login = await ProviderDiscovery.SignInFixtureAsync(origin, provider, deadline, default, kind);
+    var account = login.Session ?? throw new InvalidOperationException($"Fixture sign-in: {login.Result}");
     var views = await ProviderDiscovery.ListFixtureViewsAsync(account, deadline, default);
-    var view = views.Views?.SingleOrDefault(row => row.Id == "films") ?? throw new InvalidOperationException($"{name} views: {views.Result}");
+    var view = views.Views?.SingleOrDefault(row => row.Id == "films") ?? throw new InvalidOperationException($"Fixture views: {views.Result}");
     var catalog = await ProviderDiscovery.ListFixtureItemsAsync(account, view, deadline, default);
     var movie = catalog.Items?.SingleOrDefault(row => row.Id == "a" && row.Type == "Movie")
-        ?? throw new InvalidOperationException($"{name} catalog: {catalog.Result}");
+        ?? throw new InvalidOperationException($"Fixture catalog: {catalog.Result}");
     var resolved = await ProviderDiscovery.ReadFixturePlaybackInfoAsync(account, movie, "second", deadline, default);
-    if (resolved.Playback is not { Version: "second", Session: "visit" } ticket)
-        throw new InvalidOperationException($"{name} selected source: {resolved.Result}");
+    if (resolved.Playback is not { Version: "second", Session: not null } ticket)
+        throw new InvalidOperationException($"Fixture selected source: {resolved.Result}");
     var stream = await ProviderDiscovery.ReadFixtureClipAsync(account, ticket, null, deadline, default);
     if (stream.Bytes is not { } received || !received.AsSpan().SequenceEqual(bytes))
-        throw new InvalidDataException($"{name} transfer did not return the selected clip: {stream.Result}");
+        throw new InvalidDataException($"Fixture transfer did not return the selected clip: {stream.Result}");
+    return (account, ticket, received);
+}
 
+async Task VerifyPlayerAsync(string name, byte[] received, TimeSpan? resume)
+{
     // Serve precisely the provider response, never the original file as a fallback.
     using var server = new ClipServer(received);
     using var media = MediaSource.CreateFromUri(new Uri(server.Base, "stream.mp4"));
     using var player = new MediaPlayer { IsVideoFrameServerEnabled = true, IsMuted = true };
+    var opened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     var frame = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-    player.VideoFrameAvailable += (_, _) => frame.TrySetResult();
-    player.MediaFailed += (_, e) => frame.TrySetException(new InvalidOperationException($"{name} MediaPlayer failure: {e.Error}"));
+    var seek = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var playback = player.PlaybackSession;
+    player.MediaOpened += (_, _) => opened.TrySetResult();
+    player.MediaFailed += (_, e) =>
+    {
+        var failure = new InvalidOperationException($"{name} MediaPlayer failure: {e.Error}");
+        opened.TrySetException(failure);
+        seek.TrySetException(failure);
+        frame.TrySetException(failure);
+    };
     player.Source = media;
+    if (resume is { } saved)
+    {
+        await opened.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        if (!playback.CanSeek || saved <= TimeSpan.Zero || saved >= playback.NaturalDuration)
+            throw new InvalidDataException($"{name} resume timestamp is not seekable within the real clip.");
+        if (playback.Position > TimeSpan.FromMilliseconds(50))
+            throw new InvalidDataException($"{name} fresh player did not start near zero.");
+        playback.SeekCompleted += (sender, _) => seek.TrySetResult(sender.Position);
+        playback.Position = saved;
+        var actual = await seek.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        if ((actual - saved).Duration() > TimeSpan.FromMilliseconds(50))
+            throw new InvalidDataException($"{name} seek should land at {saved.TotalMilliseconds} ms, got {actual.TotalMilliseconds} ms.");
+        Console.WriteLine($"Windows {name} native resume: SeekCompleted at {actual.TotalMilliseconds:F1} ms from saved {saved.TotalMilliseconds:F1} ms.");
+    }
+    player.VideoFrameAvailable += (_, _) => frame.TrySetResult();
     player.Play();
     await frame.Task.WaitAsync(TimeSpan.FromSeconds(15));
     if (server.Streams == 0) throw new InvalidOperationException($"{name} native playback did not fetch the fixture.");

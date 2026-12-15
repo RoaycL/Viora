@@ -58,7 +58,11 @@ If .NET 9 is already installed, use the optional MSBuild argument
 before the two hyphens. For both synthetic providers, the probe signs in,
 reads the library, selects a precise media version, and feeds only the returned
 MP4 bytes into MediaPlayer via loopback. It requires a video-frame event per
-provider. Windows' thumbnail decoder separately checks the identical fixture
+provider. The probe also reports 250 ms, reauthenticates, reads the saved position
+and requires a fresh player's
+[SeekCompleted](https://learn.microsoft.com/uwp/api/windows.media.playback.mediaplaybacksession.seekcompleted)
+event within 50 ms of that target before checking another frame.
+Windows' thumbnail decoder separately checks the identical fixture
 for nonblank pixels. This does not test a visible WinUI window or a real
 account, install the app, or expose a server beyond loopback.
 

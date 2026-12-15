@@ -32,10 +32,17 @@ sealed class ProviderLoopbackFixture : IDisposable
     public TaskCompletionSource ReleaseStream { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource BodyEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    public ProviderLoopbackFixture(byte[] clip)
+    private readonly long _expectedStopTicks;
+
+    private readonly bool _withholdJellyfinStopAck;
+
+    public ProviderLoopbackFixture(byte[] clip, long expectedStopTicks = 700_010_000L,
+        bool withholdJellyfinStopAck = true)
     {
         if (clip.Length <= 1055) throw new ArgumentException("Fixture clip is too short.", nameof(clip));
         _clip = clip;
+        _expectedStopTicks = expectedStopTicks;
+        _withholdJellyfinStopAck = withholdJellyfinStopAck;
         var probe = new TcpListener(IPAddress.Loopback, 0);
         probe.Start();
         BaseUri = new($"http://127.0.0.1:{((IPEndPoint)probe.LocalEndpoint).Port}/fixture/");
@@ -131,10 +138,12 @@ sealed class ProviderLoopbackFixture : IDisposable
                     string streamCase = path[prefix.Length..^(streamPath.Length + (embyStream ? 5 : 0))];
                     var q = context.Request.QueryString;
                     var h = context.Request.Headers;
+                    bool validStreamIdentity = (q["api_key"], q["PlaySessionId"]) is
+                        ("fixture-token", "visit") or ("fixture-return-token", "visit-return");
                     if (context.Request.HttpMethod != "GET" || (streamCase == "valid-emby") != embyStream ||
                         q.Count != 5 || q["Static"] != "true" || q["MediaSourceId"] != "second" ||
-                        q["PlaySessionId"] != "visit" || q["DeviceId"] != "viora-loopback-server" ||
-                        q["api_key"] != "fixture-token" || h["Authorization"] is not null ||
+                        !validStreamIdentity || q["DeviceId"] != "viora-loopback-server" ||
+                        h["Authorization"] is not null ||
                         h["X-Emby-Authorization"] is not null || h["X-Emby-Token"] is not null)
                     {
                         reply.StatusCode = 400;
@@ -219,7 +228,7 @@ sealed class ProviderLoopbackFixture : IDisposable
                             fields.GetProperty("PlaySessionId").GetString() != "visit" ||
                             fields.GetProperty("PlayMethod").GetString() != "DirectPlay" ||
                             !fields.GetProperty("CanSeek").GetBoolean() ||
-                            fields.GetProperty("PositionTicks").GetInt64() != 700_010_000L)
+                            fields.GetProperty("PositionTicks").GetInt64() != _expectedStopTicks)
                         {
                             reply.StatusCode = 400;
                             return;
@@ -229,12 +238,12 @@ sealed class ProviderLoopbackFixture : IDisposable
                             reply.StatusCode = 401;
                             return;
                         }
-                        if (!_fixturePositions.TryAdd((viewCase, fixtureUserId, "a"), 700_010_000L))
+                        if (!_fixturePositions.TryAdd((viewCase, fixtureUserId, "a"), _expectedStopTicks))
                         {
                             reply.StatusCode = 409;
                             return;
                         }
-                        if (viewCase == "jellyfin") await Task.Delay(1200);
+                        if (viewCase == "jellyfin" && _withholdJellyfinStopAck) await Task.Delay(1200);
                         reply.StatusCode = 204;
                         return;
                     }
