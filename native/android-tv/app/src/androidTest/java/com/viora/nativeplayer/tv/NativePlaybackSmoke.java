@@ -53,7 +53,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             verifyShell();
             phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
-            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; reopening the movie with another fixture ticket resumed at that saved position. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay.\n");
+            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; reopening the movie with a fresh fixture playback session resumed at that saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
@@ -516,7 +516,12 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 verifyStopFixture(independent, selected);
             }
             phase = "reopen the selected movie after the saved stop";
-            verifyCatalogReopensAtSavedPosition(owner, fixture, selected);
+            var reopened = resolveFixture(fixture.base());
+            require(reopened != null && "second".equals(reopened.getVersion())
+                            && "visit-next".equals(reopened.getSession()) && !selected.getSession().equals(reopened.getSession()),
+                    "fixture did not issue a new playback session for the previously selected version");
+            verifyCatalogReopensAtSavedPosition(owner, fixture, reopened);
+            requireStaleFixtureStreamRejected(fixture.base());
             phase = "lost stop acknowledgment readback";
             try (var lostAck = new LoopbackClip(clip)) {
                 lostAck.dropStopAck = true;
@@ -528,6 +533,19 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 var guest = new PreviewMovie("movie", lostAck.server.getLocalPort(), selected, PreviewViewer.OTHER);
                 require(guest.readResumeTicks() == 0, "ambiguous stop changed another account");
             }
+        }
+    }
+
+    private static void requireStaleFixtureStreamRejected(String base) throws Exception {
+        var link = (HttpURLConnection) new URL(base + "/stream.mp4?MediaSourceId=second&PlaySessionId=visit")
+                .openConnection(Proxy.NO_PROXY);
+        link.setInstanceFollowRedirects(false);
+        link.setConnectTimeout(2_000);
+        link.setReadTimeout(2_000);
+        try {
+            require(link.getResponseCode() == 410, "old fixture playback session still served media");
+        } finally {
+            link.disconnect();
         }
     }
 
@@ -876,7 +894,8 @@ public final class NativePlaybackSmoke extends Instrumentation {
             String request = buffered.readLine();
             if (request == null) return;
             boolean info = request.startsWith("POST /Items/movie/PlaybackInfo HTTP/");
-            boolean video = request.startsWith("GET /stream.mp4?MediaSourceId=second&PlaySessionId=visit HTTP/");
+            boolean oldVideo = request.startsWith("GET /stream.mp4?MediaSourceId=second&PlaySessionId=visit HTTP/");
+            boolean nextVideo = request.startsWith("GET /stream.mp4?MediaSourceId=second&PlaySessionId=visit-next HTTP/");
             String range = null;
             int bodyLength = -1;
             boolean authenticated = false;
@@ -1008,15 +1027,20 @@ public final class NativePlaybackSmoke extends Instrumentation {
                     headers(out, "401 Unauthorized", 0, "", "application/json");
                     return;
                 }
-                byte[] body = "{\"MediaSources\":[{\"Id\":\"first\"},{\"Id\":\"second\",\"RunTimeTicks\":5000000}],\"PlaySessionId\":\"visit\"}"
-                        .getBytes(StandardCharsets.UTF_8);
+                String session = stopAccepted.get() ? "visit-next" : "visit";
+                byte[] body = ("{\"MediaSources\":[{\"Id\":\"first\"},{\"Id\":\"second\",\"RunTimeTicks\":5000000}],"
+                        + "\"PlaySessionId\":\"" + session + "\"}").getBytes(StandardCharsets.UTF_8);
                 headers(out, "200 OK", body.length, "", "application/json");
                 out.write(body);
                 out.flush();
                 return;
             }
-            if (!video) {
+            if (!oldVideo && !nextVideo) {
                 headers(out, "404 Not Found", 0, "", "text/plain");
+                return;
+            }
+            if (nextVideo != stopAccepted.get()) {
+                headers(out, "410 Gone", 0, "", "text/plain");
                 return;
             }
             if (!listenerReady.await(10, TimeUnit.SECONDS)) return;
