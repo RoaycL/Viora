@@ -88,6 +88,58 @@ pub extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_embyReportTicks(
     viora_report_ticks_v1(position_ms)
 }
 
+/// Translate validated provider ticks into a seekable Media3 millisecond position.
+/// -1 rejects the observation, 0 is an explicit start, and a positive value is a seek.
+#[no_mangle]
+pub extern "C" fn viora_provider_resume_ms_v1(ticks: i64, duration_ms: i64, seekable: i32) -> i64 {
+    if ticks < 0 || !matches!(seekable, 0 | 1) {
+        return -1;
+    }
+    if ticks == 0 {
+        return 0;
+    }
+    let position = ticks / 10_000;
+    if seekable == 1 && position > 0 && position < duration_ms {
+        position
+    } else {
+        -1
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_providerResumeMs(
+    _: *mut c_void,
+    _: *mut c_void,
+    ticks: i64,
+    duration_ms: i64,
+    seekable: u8,
+) -> i64 {
+    viora_provider_resume_ms_v1(ticks, duration_ms, i32::from(seekable))
+}
+
+#[cfg(test)]
+mod provider_resume_tests {
+    use super::viora_provider_resume_ms_v1 as classify;
+
+    #[test]
+    fn explicit_start_is_not_invalid_progress() {
+        assert_eq!(classify(0, -1, 0), 0);
+        assert_eq!(classify(-1, 500, 1), -1);
+        assert_eq!(classify(0, 500, 2), -1);
+        assert_eq!(classify(9_999, 500, 1), -1);
+    }
+
+    #[test]
+    fn positive_resume_must_be_inside_known_seekable_duration() {
+        assert_eq!(classify(2_500_000, 500, 1), 250);
+        assert_eq!(classify(4_999_999, 500, 1), 499);
+        assert_eq!(classify(5_000_000, 500, 1), -1);
+        assert_eq!(classify(2_500_000, -1, 1), -1);
+        assert_eq!(classify(2_500_000, 500, 0), -1);
+        assert_eq!(classify(i64::MAX, 500, 1), -1);
+    }
+}
+
 // Stable Flutter PlaybackSettings choice set. Invalid callers must not save it.
 #[no_mangle]
 pub extern "C" fn viora_preferred_seek_ms_v1(seconds: i32) -> i64 {

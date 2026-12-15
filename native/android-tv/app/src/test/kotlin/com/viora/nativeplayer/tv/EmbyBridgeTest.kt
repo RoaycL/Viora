@@ -30,4 +30,16 @@ class EmbyBridgeTest {
         assertEquals(-1L, RustCore.embyReportTicks(-1L))
         assertEquals(-1L, RustCore.embyReportTicks(Long.MAX_VALUE))
     }
+
+    @Test fun providerResumeKeepsExplicitZeroSeparateFromInvalidOrUnseekableProgress() {
+        assertEquals(250L, RustCore.providerResumeMs(2_500_000L, 500L, true))
+        assertEquals(0L, RustCore.providerResumeMs(0L, -1L, false))
+        assertEquals(-1L, RustCore.providerResumeMs(-1L, 500L, true))
+        assertEquals(-1L, RustCore.providerResumeMs(9_999L, 500L, true))
+        assertEquals(499L, RustCore.providerResumeMs(4_999_999L, 500L, true))
+        assertEquals(-1L, RustCore.providerResumeMs(5_000_000L, 500L, true))
+        assertEquals(-1L, RustCore.providerResumeMs(2_500_000L, -1L, true))
+        assertEquals(-1L, RustCore.providerResumeMs(2_500_000L, 500L, false))
+        assertEquals(-1L, RustCore.providerResumeMs(Long.MAX_VALUE, 500L, true))
+    }
 }
