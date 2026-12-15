@@ -115,6 +115,43 @@ foreach (var (provider, scenario, result) in new[]
 Check(server.Redirects == 0, "Views followed a redirect with identity");
 Console.WriteLine("Provider views: login-to-library for both fixtures; empty, invalid and denied remain distinct.");
 
+foreach (var (provider, scenario, result) in new[]
+{
+    (1, "valid-emby", ProviderDiscovery.Result.Identified),
+    (2, "jellyfin", ProviderDiscovery.Result.Identified),
+    (2, "items-empty", ProviderDiscovery.Result.Identified),
+    (2, "items-changing", ProviderDiscovery.Result.InvalidResponse),
+    (2, "items-duplicate", ProviderDiscovery.Result.InvalidResponse),
+    (2, "items-denied", ProviderDiscovery.Result.Rejected),
+    (2, "items-slow", ProviderDiscovery.Result.TimedOut),
+})
+{
+    var login = await ProviderDiscovery.SignInFixtureAsync(LoginOrigin(scenario), provider, timeout, default);
+    var session = login.Session ?? throw new InvalidOperationException("Catalog fixture sign-in failed.");
+    var views = await ProviderDiscovery.ListFixtureViewsAsync(session, timeout, default);
+    var view = views.Views?[0] ?? throw new InvalidOperationException("Catalog fixture views failed.");
+    var listing = await ProviderDiscovery.ListFixtureItemsAsync(session, view,
+        scenario == "items-slow" ? TimeSpan.FromMilliseconds(400) : timeout, default);
+    Check(listing.Result == result, $"Catalog {scenario} returned {listing.Result} instead of {result}");
+    if (result != ProviderDiscovery.Result.Identified)
+        Check(listing.Items is null, "Failed catalog exposed partial rows");
+    else if (scenario == "items-empty")
+        Check(listing.Items?.Count == 0, "Verified empty catalog was lost");
+    else
+        Check(listing.Items?.Count == 3 && listing.Items[0].Id == "a" && listing.Items[2].Id == "c",
+            "Catalog short pages were not counted correctly");
+    if (scenario == "jellyfin")
+    {
+        var second = await ProviderDiscovery.SignInFixtureAsync(LoginOrigin(scenario), provider, timeout, default);
+        Check((await ProviderDiscovery.ListFixtureItemsAsync(second.Session!, view, timeout, default)).Result
+            == ProviderDiscovery.Result.StaleSelection, "Different login accepted the view");
+        await ProviderDiscovery.ListFixtureViewsAsync(session, timeout, default);
+        Check((await ProviderDiscovery.ListFixtureItemsAsync(session, view, timeout, default)).Result
+            == ProviderDiscovery.Result.StaleSelection, "Superseded view accepted");
+    }
+}
+Console.WriteLine("Provider catalog: both authenticated fixtures verified short pages, empty, duplication, changed totals, denial, deadline and stale scope.");
+
 var play = await client.ResolveAsync("movie", "viewer", "second", default);
 Check(play.Version == "second" && play.Session == "visit" && play.DurationMs == 120_003, "exact version/ticks");
 Check((await client.FetchFixtureClipAsync(play, null)).SequenceEqual(clip), "selected clip bytes");
@@ -310,10 +347,13 @@ sealed class Fixture : IDisposable
             {
                 const string prefix = "/fixture/login/";
                 const string viewsPath = "/Users/fixture-user-id/Views";
-                if (path.EndsWith(viewsPath, StringComparison.Ordinal))
+                const string itemsPath = "/Users/fixture-user-id/Items";
+                bool catalog = path.EndsWith(itemsPath, StringComparison.Ordinal);
+                if (catalog || path.EndsWith(viewsPath, StringComparison.Ordinal))
                 {
-                    bool isEmby = path.EndsWith("/emby" + viewsPath, StringComparison.Ordinal);
-                    string viewCase = path[prefix.Length..^(viewsPath.Length + (isEmby ? 5 : 0))];
+                    string resource = catalog ? itemsPath : viewsPath;
+                    bool isEmby = path.EndsWith("/emby" + resource, StringComparison.Ordinal);
+                    string viewCase = path[prefix.Length..^(resource.Length + (isEmby ? 5 : 0))];
                     var headers = context.Request.Headers;
                     string? embyAuth = headers["X-Emby-Authorization"];
                     string? jellyfinAuth = headers["Authorization"];
@@ -324,10 +364,35 @@ sealed class Fixture : IDisposable
                         : jellyfinAuth?.StartsWith("MediaBrowser ", StringComparison.Ordinal) == true &&
                             jellyfinAuth.EndsWith(", Token=\"fixture-token\"", StringComparison.Ordinal) &&
                             embyAuth is null && headers["X-Emby-Token"] is null;
-                    if (!authorized || context.Request.HttpMethod != "GET" || context.Request.Url.Query.Length != 0 ||
+                    if (!authorized || context.Request.HttpMethod != "GET" || (!catalog && context.Request.Url.Query.Length != 0) ||
                         (viewCase == "valid-emby") != isEmby)
                     {
                         reply.StatusCode = 400;
+                        return;
+                    }
+                    if (catalog)
+                    {
+                        var query = context.Request.QueryString;
+                        string? offset = query["StartIndex"];
+                        if (query["ParentId"] != "films" || query["Limit"] != "100" ||
+                            query["SortBy"] != "DateCreated,SortName" ||
+                            query["IncludeItemTypes"] != "Movie,Series" || offset is not ("0" or "1"))
+                        {
+                            reply.StatusCode = 400;
+                            return;
+                        }
+                        if (viewCase == "items-denied" && offset == "1") { reply.StatusCode = 401; return; }
+                        if (viewCase == "items-slow" && offset == "1") await Task.Delay(1200);
+                        string catalogJson = (viewCase, offset) switch
+                        {
+                            ("items-empty", "0") => """{"Items":[],"TotalRecordCount":0}""",
+                            (_, "0") => """{"Items":[{"Id":"a","Name":"First","Type":"Movie"}],"TotalRecordCount":3}""",
+                            ("items-duplicate", "1") => """{"Items":[{"Id":"a","Name":"Duplicate","Type":"Movie"},{"Id":"c","Name":"Third","Type":"Series"}],"TotalRecordCount":3}""",
+                            ("items-changing", "1") => """{"Items":[{"Id":"b","Name":"Second","Type":"Movie"}],"TotalRecordCount":2}""",
+                            _ => """{"Items":[{"Id":"b","Name":"Second","Type":"Movie"},{"Id":"c","Name":"Third","Type":"Series"}],"TotalRecordCount":3}""",
+                        };
+                        reply.ContentType = "application/json";
+                        await reply.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(catalogJson));
                         return;
                     }
                     if (viewCase == "views-denied") { reply.StatusCode = 401; return; }

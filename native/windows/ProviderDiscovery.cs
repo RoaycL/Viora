@@ -42,8 +42,27 @@ internal static class ProviderDiscovery
     private static extern int ViewsTarget(int provider, byte[] prefix, uint prefixLength,
         byte[] user, uint userLength, [Out] byte[] target, uint capacity);
 
-    private enum Operation { Discovery, SignIn, Views }
-    internal sealed record LibraryView(string Id, string Name);
+    [DllImport("viora_core", EntryPoint = "viora_items_target_v1", ExactSpelling = true,
+        CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    private static extern int ItemsTarget(int provider, byte[] prefix, uint prefixLength,
+        byte[] user, uint userLength, byte[] library, uint libraryLength, int offset,
+        [Out] byte[] target, uint capacity);
+
+    [DllImport("viora_core", EntryPoint = "viora_catalog_page_v1", ExactSpelling = true,
+        CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    private static extern int CatalogPage(int status, int offset, int expected, int total, int count);
+
+    private enum Operation { Discovery, SignIn, Views, Items }
+    internal sealed class LibraryView(string id, string name, FixtureSession owner, long revision)
+    {
+        internal string Id { get; } = id;
+        internal string Name { get; } = name;
+        internal FixtureSession Owner { get; } = owner;
+        internal long Revision { get; } = revision;
+    }
+    internal sealed record CatalogItem(string Id, string Name, string Type);
 
     // No UI or caller-supplied credentials yet. Keep the fixture token in-memory only.
     internal sealed class FixtureSession(Uri origin, int provider, string userId, string token)
@@ -52,9 +71,34 @@ internal static class ProviderDiscovery
         internal int Provider { get; } = provider;
         internal string UserId { get; } = userId;
         internal string Token { get; } = token;
+        private readonly object _viewsGate = new();
+        private long _requestedViews;
+        private long _publishedViews;
+
+        internal long BeginViews()
+        {
+            lock (_viewsGate) return ++_requestedViews;
+        }
+
+        internal bool PublishViews(long revision)
+        {
+            lock (_viewsGate)
+            {
+                if (_requestedViews != revision) return false;
+                _publishedViews = revision;
+                return true;
+            }
+        }
+
+        internal bool OwnsView(LibraryView view)
+        {
+            lock (_viewsGate)
+                return ReferenceEquals(view.Owner, this) && _publishedViews != 0 &&
+                    view.Revision == _publishedViews;
+        }
     }
 
-    internal enum Result { Identified, InvalidEndpoint, Rejected, WrongProvider, InvalidResponse, TimedOut, Unavailable }
+    internal enum Result { Identified, InvalidEndpoint, Rejected, WrongProvider, InvalidResponse, TimedOut, Unavailable, StaleSelection }
 
     internal static async Task<Result> ProbeAsync(Uri origin, int provider, TimeSpan deadline, CancellationToken cancel)
     {
@@ -93,6 +137,8 @@ internal static class ProviderDiscovery
     internal static async Task<(Result Result, IReadOnlyList<LibraryView>? Views)> ListFixtureViewsAsync(
         FixtureSession session, TimeSpan deadline, CancellationToken cancel)
     {
+        cancel.ThrowIfCancellationRequested();
+        long revision = session.BeginViews();
         var (result, json) = await RequestAsync(session.Origin, session.Provider,
             Operation.Views, session, deadline, cancel);
         using var reply = json;
@@ -112,10 +158,60 @@ internal static class ProviderDiscovery
             if (item.ValueKind != JsonValueKind.Object || !TryText(item, "Id", out var id) ||
                 !TryText(item, "Name", out var name) || !seen.Add(id))
                 return (Result.InvalidResponse, null);
-            views.Add(new LibraryView(id, name));
+            views.Add(new LibraryView(id, name, session, revision));
         }
         cancel.ThrowIfCancellationRequested();
+        if (!session.PublishViews(revision)) return (Result.StaleSelection, null);
         return (Result.Identified, views.AsReadOnly());
+    }
+
+    internal static async Task<(Result Result, IReadOnlyList<CatalogItem>? Items)> ListFixtureItemsAsync(
+        FixtureSession session, LibraryView library, TimeSpan deadline, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        if (!session.OwnsView(library)) return (Result.StaleSelection, null);
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        budget.CancelAfter(deadline);
+        var staged = new List<CatalogItem>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        int offset = 0, expected = -1;
+        try
+        {
+            while (true)
+            {
+                budget.Token.ThrowIfCancellationRequested();
+                var (result, json) = await RequestAsync(session.Origin, session.Provider,
+                    Operation.Items, session, Timeout.InfiniteTimeSpan, budget.Token, library.Id, offset);
+                using var reply = json;
+                if (!session.OwnsView(library)) return (Result.StaleSelection, null);
+                if (reply is null) return (result, null);
+
+                var root = reply.RootElement;
+                if (!TryUnique(root, "TotalRecordCount", out var count) || count.ValueKind != JsonValueKind.Number ||
+                    !count.TryGetInt32(out int total) || !TryUnique(root, "Items", out var items) ||
+                    items.ValueKind != JsonValueKind.Array)
+                    return (Result.InvalidResponse, null);
+                int next = CatalogPage(200, offset, expected, total, items.GetArrayLength());
+                if (next < 0) return (Result.InvalidResponse, null);
+                foreach (var row in items.EnumerateArray())
+                {
+                    if (row.ValueKind != JsonValueKind.Object || !TryText(row, "Id", out var id) ||
+                        !TryText(row, "Name", out var name) || !TryText(row, "Type", out var type) ||
+                        type is not ("Movie" or "Series") || !seen.Add(id))
+                        return (Result.InvalidResponse, null);
+                    staged.Add(new CatalogItem(id, name, type));
+                }
+                budget.Token.ThrowIfCancellationRequested();
+                if (!session.OwnsView(library)) return (Result.StaleSelection, null);
+                if (next == 0) return (Result.Identified, staged.AsReadOnly());
+                offset = next;
+                expected = total;
+            }
+        }
+        catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+        {
+            return (Result.TimedOut, null);
+        }
     }
 
     private static bool TryUnique(JsonElement root, string property, out JsonElement value)
@@ -150,7 +246,7 @@ internal static class ProviderDiscovery
 
     private static async Task<(Result Result, JsonDocument? Json)> RequestAsync(
         Uri origin, int provider, Operation operation, FixtureSession? session,
-        TimeSpan deadline, CancellationToken cancel)
+        TimeSpan deadline, CancellationToken cancel, string? library = null, int offset = 0)
     {
         cancel.ThrowIfCancellationRequested();
         if (!origin.IsAbsoluteUri || origin.Scheme != Uri.UriSchemeHttp || origin.Host != "127.0.0.1" ||
@@ -165,13 +261,21 @@ internal static class ProviderDiscovery
         byte[] prefix = Encoding.UTF8.GetBytes(Uri.UnescapeDataString(rawPath));
         var output = new byte[(2048 + 256) * 3 + 64];
         int length;
-        if (operation == Operation.Views)
+        if (operation is Operation.Views or Operation.Items)
         {
             if (session is null || session.Token.Length == 0 || !ValidToken(session.Token))
                 return (Result.InvalidResponse, null);
             byte[] user = Encoding.UTF8.GetBytes(session.UserId);
-            length = ViewsTarget(provider, prefix, (uint)prefix.Length, user, (uint)user.Length,
-                output, (uint)output.Length);
+            if (operation == Operation.Items)
+            {
+                if (library is null) return (Result.InvalidEndpoint, null);
+                byte[] parent = Encoding.UTF8.GetBytes(library);
+                length = ItemsTarget(provider, prefix, (uint)prefix.Length, user, (uint)user.Length,
+                    parent, (uint)parent.Length, offset, output, (uint)output.Length);
+            }
+            else
+                length = ViewsTarget(provider, prefix, (uint)prefix.Length, user, (uint)user.Length,
+                    output, (uint)output.Length);
         }
         else
         {
@@ -189,7 +293,7 @@ internal static class ProviderDiscovery
             request.Content = new StringContent("""{"Username":"fixture-user","Pw":"fixture-password"}""",
                 Encoding.UTF8, "application/json");
         string authorization = Identity;
-        if (operation == Operation.Views && session is not null)
+        if ((operation is Operation.Views or Operation.Items) && session is not null)
         {
             if (provider == 1) request.Headers.Add("X-Emby-Token", session.Token);
             else authorization += $", Token=\"{session.Token}\"";
