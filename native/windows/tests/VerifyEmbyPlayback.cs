@@ -89,6 +89,32 @@ try
 catch (OperationCanceledException) when (discoveryCancel.IsCancellationRequested) { }
 Console.WriteLine("Provider sign-in: real loopback POST passed for both fixtures; invalid sessions never published.");
 
+foreach (var (provider, scenario, result) in new[]
+{
+    (1, "valid-emby", ProviderDiscovery.Result.Identified),
+    (2, "jellyfin", ProviderDiscovery.Result.Identified),
+    (2, "views-empty", ProviderDiscovery.Result.Identified),
+    (2, "views-duplicate", ProviderDiscovery.Result.InvalidResponse),
+    (2, "views-count", ProviderDiscovery.Result.InvalidResponse),
+    (2, "views-denied", ProviderDiscovery.Result.Rejected),
+    (2, "views-redirect", ProviderDiscovery.Result.Rejected),
+})
+{
+    var login = await ProviderDiscovery.SignInFixtureAsync(LoginOrigin(scenario), provider, timeout, default);
+    var session = login.Session ?? throw new InvalidOperationException("Views fixture sign-in failed.");
+    var got = await ProviderDiscovery.ListFixtureViewsAsync(session, timeout, default);
+    Check(got.Result == result, $"Views {scenario} returned {got.Result} instead of {result}");
+    if (result != ProviderDiscovery.Result.Identified)
+        Check(got.Views is null, "Failure silently became empty or partial views");
+    else if (scenario == "views-empty")
+        Check(got.Views?.Count == 0, "Confirmed empty views could not be distinguished");
+    else
+        Check(got.Views?.Count == 2 && got.Views[0].Id == "films" && got.Views[1].Name == "剧集",
+            "Authenticated media libraries were not returned in server order");
+}
+Check(server.Redirects == 0, "Views followed a redirect with identity");
+Console.WriteLine("Provider views: login-to-library for both fixtures; empty, invalid and denied remain distinct.");
+
 var play = await client.ResolveAsync("movie", "viewer", "second", default);
 Check(play.Version == "second" && play.Session == "visit" && play.DurationMs == 120_003, "exact version/ticks");
 Check((await client.FetchFixtureClipAsync(play, null)).SequenceEqual(clip), "selected clip bytes");
@@ -283,6 +309,40 @@ sealed class Fixture : IDisposable
             if (path.StartsWith("/fixture/login/", StringComparison.Ordinal))
             {
                 const string prefix = "/fixture/login/";
+                const string viewsPath = "/Users/fixture-user-id/Views";
+                if (path.EndsWith(viewsPath, StringComparison.Ordinal))
+                {
+                    bool isEmby = path.EndsWith("/emby" + viewsPath, StringComparison.Ordinal);
+                    string viewCase = path[prefix.Length..^(viewsPath.Length + (isEmby ? 5 : 0))];
+                    var headers = context.Request.Headers;
+                    string? embyAuth = headers["X-Emby-Authorization"];
+                    string? jellyfinAuth = headers["Authorization"];
+                    bool authorized = isEmby
+                        ? embyAuth?.StartsWith("MediaBrowser ", StringComparison.Ordinal) == true &&
+                            !embyAuth.Contains("Token=", StringComparison.OrdinalIgnoreCase) &&
+                            jellyfinAuth is null && headers["X-Emby-Token"] == "fixture-token"
+                        : jellyfinAuth?.StartsWith("MediaBrowser ", StringComparison.Ordinal) == true &&
+                            jellyfinAuth.EndsWith(", Token=\"fixture-token\"", StringComparison.Ordinal) &&
+                            embyAuth is null && headers["X-Emby-Token"] is null;
+                    if (!authorized || context.Request.HttpMethod != "GET" || context.Request.Url.Query.Length != 0 ||
+                        (viewCase == "valid-emby") != isEmby)
+                    {
+                        reply.StatusCode = 400;
+                        return;
+                    }
+                    if (viewCase == "views-denied") { reply.StatusCode = 401; return; }
+                    if (viewCase == "views-redirect") { reply.Redirect(new Uri(BaseUri, "redirect-target").AbsoluteUri); return; }
+                    string views = viewCase switch
+                    {
+                        "views-empty" => """{"Items":[],"TotalRecordCount":0}""",
+                        "views-duplicate" => """{"Items":[{"Id":"films","Name":"Movies"},{"Id":"films","Name":"Series"}]}""",
+                        "views-count" => """{"Items":[{"Id":"films","Name":"Movies"}],"TotalRecordCount":2}""",
+                        _ => """{"Items":[{"Id":"films","Name":"Movies"},{"Id":"shows","Name":"剧集"}],"TotalRecordCount":2}""",
+                    };
+                    reply.ContentType = "application/json";
+                    await reply.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(views));
+                    return;
+                }
                 const string suffix = "/Users/AuthenticateByName";
                 bool emby = path.EndsWith("/emby" + suffix, StringComparison.Ordinal);
                 int tail = suffix.Length + (emby ? 5 : 0);

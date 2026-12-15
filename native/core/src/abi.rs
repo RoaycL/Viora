@@ -213,7 +213,16 @@ pub unsafe extern "C" fn viora_public_info_target_v1(
     capacity: u32,
 ) -> i32 {
     // SAFETY: forwards the caller's buffer contract unchanged.
-    unsafe { copy_provider_target(provider, prefix, prefix_len, target, capacity, false) }
+    unsafe {
+        copy_provider_target(
+            provider,
+            prefix,
+            prefix_len,
+            target,
+            capacity,
+            ProviderTarget::Discovery,
+        )
+    }
 }
 
 /// Copies the origin-relative Emby/Jellyfin sign-in POST target only.
@@ -231,7 +240,59 @@ pub unsafe extern "C" fn viora_login_target_v1(
     capacity: u32,
 ) -> i32 {
     // SAFETY: forwards the caller's buffer contract unchanged.
-    unsafe { copy_provider_target(provider, prefix, prefix_len, target, capacity, true) }
+    unsafe {
+        copy_provider_target(
+            provider,
+            prefix,
+            prefix_len,
+            target,
+            capacity,
+            ProviderTarget::Login,
+        )
+    }
+}
+
+/// Copies a read-only media-library target scoped to the signed-in user.
+/// The host keeps the endpoint, identity and token bound to its session.
+///
+/// # Safety
+/// Non-null input and output spans must be valid for the supplied lengths.
+/// Inputs must be readable and output must be writable during the call.
+#[no_mangle]
+pub unsafe extern "C" fn viora_views_target_v1(
+    provider: i32,
+    prefix: *const u8,
+    prefix_len: u32,
+    user: *const u8,
+    user_len: u32,
+    target: *mut u8,
+    capacity: u32,
+) -> i32 {
+    if !(1..=256).contains(&user_len) || user.is_null() {
+        return -1;
+    }
+    // SAFETY: the caller supplies a readable user span of user_len bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(user, user_len as usize) };
+    let Ok(user_id) = std::str::from_utf8(bytes) else {
+        return -1;
+    };
+    // SAFETY: forwards the caller's prefix and target buffer contract unchanged.
+    unsafe {
+        copy_provider_target(
+            provider,
+            prefix,
+            prefix_len,
+            target,
+            capacity,
+            ProviderTarget::Views(user_id),
+        )
+    }
+}
+
+enum ProviderTarget<'a> {
+    Discovery,
+    Login,
+    Views(&'a str),
 }
 
 unsafe fn copy_provider_target(
@@ -240,7 +301,7 @@ unsafe fn copy_provider_target(
     prefix_len: u32,
     target: *mut u8,
     capacity: u32,
-    login: bool,
+    operation: ProviderTarget<'_>,
 ) -> i32 {
     use crate::emby_requests::Endpoint;
     use crate::provider_config::ProviderRouteV1;
@@ -268,15 +329,31 @@ unsafe fn copy_provider_target(
     let Ok(endpoint) = Endpoint::new(&route, "server", "line", path) else {
         return -1;
     };
-    let plan = if login {
-        endpoint.login()
-    } else {
-        endpoint.public_info()
+    let path = match operation {
+        ProviderTarget::Discovery => endpoint
+            .public_info()
+            .check(&endpoint)
+            .map(|wire| wire.target.clone()),
+        ProviderTarget::Login => endpoint
+            .login()
+            .check(&endpoint)
+            .map(|wire| wire.target.clone()),
+        ProviderTarget::Views(user) => endpoint
+            .account(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                user,
+            )
+            .and_then(|account| {
+                account
+                    .views()
+                    .check(&account)
+                    .map(|wire| wire.target.clone())
+            }),
     };
-    let Ok(wire) = plan.check(&endpoint) else {
+    let Ok(path) = path else {
         return -1;
     };
-    let bytes = wire.target.as_bytes();
+    let bytes = path.as_bytes();
     if target.is_null() || (capacity as usize) < bytes.len() {
         return -2;
     }
@@ -288,7 +365,29 @@ unsafe fn copy_provider_target(
 
 #[cfg(test)]
 mod discovery_test {
-    use super::{viora_login_target_v1, viora_public_info_target_v1};
+    use super::{viora_login_target_v1, viora_public_info_target_v1, viora_views_target_v1};
+
+    #[test]
+    fn views_target_encodes_user_as_one_segment_and_rejects_invalid_ids() {
+        let mut out = [0xAA; 96];
+        let mut call = |user: &str| unsafe {
+            viora_views_target_v1(
+                1,
+                b"/p".as_ptr(),
+                2,
+                user.as_ptr(),
+                user.len() as u32,
+                out.as_mut_ptr(),
+                96,
+            )
+        };
+        assert_eq!(call("../other"), -1);
+        assert_eq!(call("id%2Fother"), -1);
+        assert_eq!(call(""), -1);
+        let len = call("用户?").try_into().unwrap();
+        assert_eq!(&out[..len], b"/p/emby/Users/%E7%94%A8%E6%88%B7%3F/Views");
+        assert_eq!(out[len], 0xAA);
+    }
 
     #[test]
     fn login_target_keeps_reverse_proxy_prefix_and_never_partially_writes() {

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -35,6 +36,15 @@ internal static class ProviderDiscovery
     private static extern int LoginTarget(int provider, byte[] prefix, uint prefixLength,
         [Out] byte[] target, uint capacity);
 
+    [DllImport("viora_core", EntryPoint = "viora_views_target_v1", ExactSpelling = true,
+        CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    private static extern int ViewsTarget(int provider, byte[] prefix, uint prefixLength,
+        byte[] user, uint userLength, [Out] byte[] target, uint capacity);
+
+    private enum Operation { Discovery, SignIn, Views }
+    internal sealed record LibraryView(string Id, string Name);
+
     // No UI or caller-supplied credentials yet. Keep the fixture token in-memory only.
     internal sealed class FixtureSession(Uri origin, int provider, string userId, string token)
     {
@@ -48,7 +58,7 @@ internal static class ProviderDiscovery
 
     internal static async Task<Result> ProbeAsync(Uri origin, int provider, TimeSpan deadline, CancellationToken cancel)
     {
-        var (result, json) = await RequestAsync(origin, provider, false, deadline, cancel);
+        var (result, json) = await RequestAsync(origin, provider, Operation.Discovery, null, deadline, cancel);
         using var reply = json;
         if (reply is null) return result;
         var root = reply.RootElement;
@@ -61,16 +71,51 @@ internal static class ProviderDiscovery
     internal static async Task<(Result Result, FixtureSession? Session)> SignInFixtureAsync(
         Uri origin, int provider, TimeSpan deadline, CancellationToken cancel)
     {
-        var (result, json) = await RequestAsync(origin, provider, true, deadline, cancel);
+        var (result, json) = await RequestAsync(origin, provider, Operation.SignIn, null, deadline, cancel);
         using var reply = json;
         if (reply is null) return (result, null);
         var root = reply.RootElement;
-        if (!TryText(root, "AccessToken", out var token) ||
+        if (!TryText(root, "AccessToken", out var token) || !ValidToken(token) ||
             !TryUnique(root, "User", out var user) || user.ValueKind != JsonValueKind.Object ||
             !TryText(user, "Id", out var userId))
             return (Result.InvalidResponse, null);
         cancel.ThrowIfCancellationRequested();
         return (Result.Identified, new FixtureSession(origin, provider, userId, token));
+    }
+
+    private static bool ValidToken(string token)
+    {
+        foreach (char c in token)
+            if (!char.IsAsciiLetterOrDigit(c) && !"-_.~+/=".Contains(c)) return false;
+        return true;
+    }
+
+    internal static async Task<(Result Result, IReadOnlyList<LibraryView>? Views)> ListFixtureViewsAsync(
+        FixtureSession session, TimeSpan deadline, CancellationToken cancel)
+    {
+        var (result, json) = await RequestAsync(session.Origin, session.Provider,
+            Operation.Views, session, deadline, cancel);
+        using var reply = json;
+        if (reply is null) return (result, null);
+        var root = reply.RootElement;
+        if (!TryUnique(root, "Items", out var items) || items.ValueKind != JsonValueKind.Array ||
+            items.GetArrayLength() > 256)
+            return (Result.InvalidResponse, null);
+        if (root.TryGetProperty("TotalRecordCount", out _) &&
+            (!TryUnique(root, "TotalRecordCount", out var count) || count.ValueKind != JsonValueKind.Number ||
+                !count.TryGetInt32(out int total) || total != items.GetArrayLength()))
+            return (Result.InvalidResponse, null);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var views = new List<LibraryView>(items.GetArrayLength());
+        foreach (var item in items.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object || !TryText(item, "Id", out var id) ||
+                !TryText(item, "Name", out var name) || !seen.Add(id))
+                return (Result.InvalidResponse, null);
+            views.Add(new LibraryView(id, name));
+        }
+        cancel.ThrowIfCancellationRequested();
+        return (Result.Identified, views.AsReadOnly());
     }
 
     private static bool TryUnique(JsonElement root, string property, out JsonElement value)
@@ -104,7 +149,8 @@ internal static class ProviderDiscovery
     }
 
     private static async Task<(Result Result, JsonDocument? Json)> RequestAsync(
-        Uri origin, int provider, bool login, TimeSpan deadline, CancellationToken cancel)
+        Uri origin, int provider, Operation operation, FixtureSession? session,
+        TimeSpan deadline, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
         if (!origin.IsAbsoluteUri || origin.Scheme != Uri.UriSchemeHttp || origin.Host != "127.0.0.1" ||
@@ -117,20 +163,38 @@ internal static class ProviderDiscovery
             rawPath.Contains("%5c", StringComparison.OrdinalIgnoreCase))
             return (Result.InvalidEndpoint, null);
         byte[] prefix = Encoding.UTF8.GetBytes(Uri.UnescapeDataString(rawPath));
-        var output = new byte[2048 * 3 + 64];
-        int length = login
-            ? LoginTarget(provider, prefix, (uint)prefix.Length, output, (uint)output.Length)
-            : Target(provider, prefix, (uint)prefix.Length, output, (uint)output.Length);
+        var output = new byte[(2048 + 256) * 3 + 64];
+        int length;
+        if (operation == Operation.Views)
+        {
+            if (session is null || session.Token.Length == 0 || !ValidToken(session.Token))
+                return (Result.InvalidResponse, null);
+            byte[] user = Encoding.UTF8.GetBytes(session.UserId);
+            length = ViewsTarget(provider, prefix, (uint)prefix.Length, user, (uint)user.Length,
+                output, (uint)output.Length);
+        }
+        else
+        {
+            length = operation == Operation.SignIn
+                ? LoginTarget(provider, prefix, (uint)prefix.Length, output, (uint)output.Length)
+                : Target(provider, prefix, (uint)prefix.Length, output, (uint)output.Length);
+        }
         if (length <= 0 || length > output.Length) return (Result.InvalidEndpoint, null);
         var target = new Uri(origin, Encoding.ASCII.GetString(output, 0, length));
         if (target.Scheme != origin.Scheme || target.Host != origin.Host || target.Port != origin.Port)
             return (Result.InvalidEndpoint, null);
 
-        using var request = new HttpRequestMessage(login ? HttpMethod.Post : HttpMethod.Get, target);
-        if (login)
+        using var request = new HttpRequestMessage(operation == Operation.SignIn ? HttpMethod.Post : HttpMethod.Get, target);
+        if (operation == Operation.SignIn)
             request.Content = new StringContent("""{"Username":"fixture-user","Pw":"fixture-password"}""",
                 Encoding.UTF8, "application/json");
-        request.Headers.Add(provider == 1 ? "X-Emby-Authorization" : "Authorization", Identity);
+        string authorization = Identity;
+        if (operation == Operation.Views && session is not null)
+        {
+            if (provider == 1) request.Headers.Add("X-Emby-Token", session.Token);
+            else authorization += $", Token=\"{session.Token}\"";
+        }
+        request.Headers.Add(provider == 1 ? "X-Emby-Authorization" : "Authorization", authorization);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         budget.CancelAfter(deadline);
         try

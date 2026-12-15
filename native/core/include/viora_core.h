@@ -46,6 +46,11 @@ int32_t viora_public_info_target_v1(int32_t provider, const uint8_t *prefix,
 int32_t viora_login_target_v1(int32_t provider, const uint8_t *prefix,
                                uint32_t prefix_len, uint8_t *target, uint32_t capacity);
 
+/* Same span and error contract; user is a readable UTF-8 ID (1–256 bytes). */
+int32_t viora_views_target_v1(int32_t provider, const uint8_t *prefix,
+                               uint32_t prefix_len, const uint8_t *user,
+                               uint32_t user_len, uint8_t *target, uint32_t capacity);
+
 #ifdef __cplusplus
 }
 #endif
