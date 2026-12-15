@@ -487,7 +487,12 @@ public final class NativePlaybackSmoke extends Instrumentation {
                     SystemClock.sleep(30);
                 }
                 require(finalPosition.get() == 125, "cannot verify stop without a stable mid-clip position");
-                awaitPlaybackControls(activity, view, false);
+                // Media3 opens its controls on a paused seek. Hide them with Back
+                // again before verifying the actual close at the new position.
+                awaitPlaybackControls(activity, view, true, Player.STATE_READY);
+                sendBackPress();
+                awaitPlaybackControls(activity, view, false, Player.STATE_READY);
+                require(fixture.stopRequests.get() == 0, "hiding controls unexpectedly reported a stop");
                 sendBackPress();
                 awaitShell(owner, R.string.preview_catalog_card, R.id.preview_catalog_first);
                 long stopDeadline = SystemClock.uptimeMillis() + 4_000;
@@ -671,6 +676,10 @@ public final class NativePlaybackSmoke extends Instrumentation {
     }
 
     private void awaitPlaybackControls(Activity activity, PlayerView video, boolean visible) {
+        awaitPlaybackControls(activity, video, visible, Player.STATE_ENDED);
+    }
+
+    private void awaitPlaybackControls(Activity activity, PlayerView video, boolean visible, int expectedState) {
         long deadline = SystemClock.uptimeMillis() + 4000;
         var mismatch = new AtomicReference<String>();
         do {
@@ -683,7 +692,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 boolean ready = visible ? shown && video.isControllerFullyVisible()
                         : controls != null && !shown && video.isFocused();
                 if (focused && video.hasFocus() && video.isShown() && !activity.isFinishing() &&
-                        state == Player.STATE_ENDED && ready) {
+                        state == expectedState && ready) {
                     mismatch.set(null);
                 } else {
                     mismatch.set("state=" + state + ", windowFocused=" + focused +
@@ -694,7 +703,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             if (mismatch.get() == null) return;
             SystemClock.sleep(40);
         } while (SystemClock.uptimeMillis() < deadline);
-        throw new IllegalStateException("TV expected focused player at end with controlsVisible=" +
+        throw new IllegalStateException("TV expected focused player state=" + expectedState + " with controlsVisible=" +
                 visible + "; found " + mismatch.get());
     }
 
