@@ -68,15 +68,16 @@ trap cleanup EXIT
 fail() {
   echo "first_frame setup failed: $1" >&2
   tail -60 "$RUNNER_TEMP/viora-emulator-$variant.log" >&2 || true
-  exit 1
+  exit "${2:-1}"
 }
-timeout 180 adb -s "$serial" wait-for-device || fail "ADB did not find emulator"
+# Only launch failures can be retried; assertions and install errors remain fatal.
+timeout 180 adb -s "$serial" wait-for-device || fail "ADB did not find emulator" 75
 for ((i=0; i<90; i++)); do
   [[ $(adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]] && break
-  kill -0 "$pid" 2>/dev/null || fail "emulator exited early"
+  kill -0 "$pid" 2>/dev/null || fail "emulator exited early" 75
   sleep 2
 done
-[[ $(adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]] || fail "boot timed out"
+[[ $(adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]] || fail "boot timed out" 75
 [[ $(adb -s "$serial" shell getprop ro.kernel.qemu | tr -d '\r') == 1 ]] || fail "target is not an emulator"
 adb_tv() {
   local seconds=$1

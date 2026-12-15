@@ -115,7 +115,11 @@ jobs:
         id: tv_artifact
         run: python3 -B scripts/native/verify_artifact.py android-tv native/android-tv/app/build/outputs/apk/debug/app-debug.apk --require-rust
       - name: Verify first nonblank frame in Android TV emulator
-        run: scripts/native/run-tv-frame-ci.sh
+        run: |
+          if scripts/native/run-tv-frame-ci.sh; then exit 0; else status=$?; fi
+          if [[ "$status" != 75 ]]; then exit "$status"; fi
+          echo "::warning::Android TV boot failed before instrumentation; trying one clean boot"
+          scripts/native/run-tv-frame-ci.sh
       - name: Compare identical playback checks on Google TV emulator
         if: ${{ !cancelled() && steps.tv_artifact.outcome == 'success' }}
         env:
