@@ -1,6 +1,7 @@
 #!/usr/bin/env dotnet
 #:include EmbyPlaybackFixtureClient.cs
 #:include ../ProviderDiscovery.cs
+#:include ../ProviderPlaybackInfo.cs
 #:property PublishAot=false
 using System.Collections.Concurrent;
 using System.Net;
@@ -124,6 +125,9 @@ foreach (var (provider, scenario, result) in new[]
     (2, "items-duplicate", ProviderDiscovery.Result.InvalidResponse),
     (2, "items-denied", ProviderDiscovery.Result.Rejected),
     (2, "items-slow", ProviderDiscovery.Result.TimedOut),
+    (2, "play-denied", ProviderDiscovery.Result.Identified),
+    (2, "play-malformed", ProviderDiscovery.Result.Identified),
+    (2, "play-slow", ProviderDiscovery.Result.Identified),
 })
 {
     var login = await ProviderDiscovery.SignInFixtureAsync(LoginOrigin(scenario), provider, timeout, default);
@@ -140,6 +144,32 @@ foreach (var (provider, scenario, result) in new[]
     else
         Check(listing.Items?.Count == 3 && listing.Items[0].Id == "a" && listing.Items[2].Id == "c",
             "Catalog short pages were not counted correctly");
+    if (listing.Items is { Count: > 0 } rows)
+    {
+        var wanted = scenario switch
+        {
+            "play-denied" => ProviderDiscovery.Result.Rejected,
+            "play-malformed" => ProviderDiscovery.Result.InvalidResponse,
+            "play-slow" => ProviderDiscovery.Result.TimedOut,
+            _ => ProviderDiscovery.Result.Identified,
+        };
+        var info = await ProviderDiscovery.ReadFixturePlaybackInfoAsync(session, rows[0], "second",
+            scenario == "play-slow" ? TimeSpan.FromMilliseconds(400) : timeout, default);
+        Check(info.Result == wanted, $"PlaybackInfo {scenario} was {info.Result}, expected {wanted}");
+        if (wanted == ProviderDiscovery.Result.Identified)
+            Check(info.Playback is { Item: "a", Version: "second", Session: "visit", DurationMs: 120_003 },
+                "PlaybackInfo selected the wrong native source");
+        else
+            Check(info.Playback is null, "Failed PlaybackInfo published a source");
+        if (scenario == "jellyfin")
+        {
+            var secondLogin = await ProviderDiscovery.SignInFixtureAsync(LoginOrigin(scenario), provider, timeout, default);
+            Check((await ProviderDiscovery.ReadFixturePlaybackInfoAsync(secondLogin.Session!, rows[0], null, timeout, default)).Result
+                == ProviderDiscovery.Result.StaleSelection, "PlaybackInfo leaked through another login");
+            Check((await ProviderDiscovery.ReadFixturePlaybackInfoAsync(session, rows[0], "not-a-version", timeout, default)).Playback
+                is null, "Missing version silently fell back");
+        }
+    }
     if (scenario == "jellyfin")
     {
         var second = await ProviderDiscovery.SignInFixtureAsync(LoginOrigin(scenario), provider, timeout, default);
@@ -151,6 +181,8 @@ foreach (var (provider, scenario, result) in new[]
     }
 }
 Console.WriteLine("Provider catalog: both authenticated fixtures verified short pages, empty, duplication, changed totals, denial, deadline and stale scope.");
+
+Console.WriteLine("Provider PlaybackInfo: both fixtures used scoped POST and exact source selection; failure never published a source.");
 
 var play = await client.ResolveAsync("movie", "viewer", "second", default);
 Check(play.Version == "second" && play.Session == "visit" && play.DurationMs == 120_003, "exact version/ticks");
@@ -348,10 +380,12 @@ sealed class Fixture : IDisposable
                 const string prefix = "/fixture/login/";
                 const string viewsPath = "/Users/fixture-user-id/Views";
                 const string itemsPath = "/Users/fixture-user-id/Items";
+                const string playbackPath = "/Items/a/PlaybackInfo";
+                bool playback = path.EndsWith(playbackPath, StringComparison.Ordinal);
                 bool catalog = path.EndsWith(itemsPath, StringComparison.Ordinal);
-                if (catalog || path.EndsWith(viewsPath, StringComparison.Ordinal))
+                if (playback || catalog || path.EndsWith(viewsPath, StringComparison.Ordinal))
                 {
-                    string resource = catalog ? itemsPath : viewsPath;
+                    string resource = playback ? playbackPath : catalog ? itemsPath : viewsPath;
                     bool isEmby = path.EndsWith("/emby" + resource, StringComparison.Ordinal);
                     string viewCase = path[prefix.Length..^(resource.Length + (isEmby ? 5 : 0))];
                     var headers = context.Request.Headers;
@@ -364,10 +398,30 @@ sealed class Fixture : IDisposable
                         : jellyfinAuth?.StartsWith("MediaBrowser ", StringComparison.Ordinal) == true &&
                             jellyfinAuth.EndsWith(", Token=\"fixture-token\"", StringComparison.Ordinal) &&
                             embyAuth is null && headers["X-Emby-Token"] is null;
-                    if (!authorized || context.Request.HttpMethod != "GET" || (!catalog && context.Request.Url.Query.Length != 0) ||
+                    if (!authorized || context.Request.HttpMethod != (playback ? "POST" : "GET") ||
+                        (!playback && !catalog && context.Request.Url.Query.Length != 0) ||
                         (viewCase == "valid-emby") != isEmby)
                     {
                         reply.StatusCode = 400;
+                        return;
+                    }
+                    if (playback)
+                    {
+                        var query = context.Request.QueryString;
+                        using var body = await JsonDocument.ParseAsync(context.Request.InputStream);
+                        if (query["UserId"] != "fixture-user-id" || query["IsPlayback"] != "true" ||
+                            query["AutoOpenLiveStream"] != "true" ||
+                            body.RootElement.GetProperty("UserId").GetString() != "fixture-user-id")
+                        {
+                            reply.StatusCode = 400;
+                            return;
+                        }
+                        if (viewCase == "play-denied") { reply.StatusCode = 401; return; }
+                        if (viewCase == "play-slow") await Task.Delay(1200);
+                        string info = viewCase == "play-malformed"
+                            ? """{"MediaSources":[{"Id":"second"},{"Id":"second"}]}""" : Valid;
+                        reply.ContentType = "application/json";
+                        await reply.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(info));
                         return;
                     }
                     if (catalog)

@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using static Viora.WinUI.ProviderPlaybackInfo;
 
 namespace Viora.WinUI;
 
@@ -26,10 +27,6 @@ internal sealed class EmbyPlaybackFixtureClient(Uri baseUri, string token, TimeS
     private const string Core = "viora_core";
     private readonly Uri _baseUri = CheckEndpoint(baseUri);
     private readonly HttpClient _http = new(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
-
-    [DllImport(Core, EntryPoint = "viora_emby_select_v1", ExactSpelling = true, CallingConvention = CallingConvention.Cdecl)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
-    private static extern int SelectIndex(int status, int providerFailure, int count, int requestedIndex);
 
     [DllImport(Core, EntryPoint = "viora_report_ticks_v1", ExactSpelling = true, CallingConvention = CallingConvention.Cdecl)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
@@ -113,7 +110,12 @@ internal sealed class EmbyPlaybackFixtureClient(Uri baseUri, string token, TimeS
             if (status != 200) throw new Rejected(SelectIndex(status, 0, -1, -2));
             using var body = await ReadAsync(response, budget.Token);
             budget.Token.ThrowIfCancellationRequested();
-            return Decode(item, requested, body.RootElement);
+            try
+            {
+                var decoded = Decode(item, requested, body.RootElement);
+                return new(decoded.Item, decoded.Version, decoded.Session, decoded.DurationMs);
+            }
+            catch (ProviderPlaybackInfo.Rejected failure) { throw new Rejected(failure.Code); }
         }
         catch (OperationCanceledException)
         {
@@ -208,47 +210,6 @@ internal sealed class EmbyPlaybackFixtureClient(Uri baseUri, string token, TimeS
         catch (Exception error) when (error is HttpRequestException or JsonException or IOException) { return null; }
     }
 
-
-    private static Playback Decode(string item, string? requested, JsonElement body)
-    {
-        Rejected Invalid() => new(SelectIndex(200, 0, -1, -2));
-        if (body.ValueKind != JsonValueKind.Object) throw Invalid();
-        if (body.TryGetProperty("ErrorCode", out var error) &&
-            error.ValueKind != JsonValueKind.Null &&
-            (error.ValueKind != JsonValueKind.String || !string.IsNullOrEmpty(error.GetString())))
-            throw new Rejected(SelectIndex(200, 1, -1, -2));
-        if (!body.TryGetProperty("MediaSources", out var rows) || rows.ValueKind != JsonValueKind.Array)
-            throw Invalid();
-        string? session = null;
-        if (body.TryGetProperty("PlaySessionId", out var sid) && sid.ValueKind != JsonValueKind.Null)
-        {
-            if (sid.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(sid.GetString())) throw Invalid();
-            session = sid.GetString();
-        }
-
-        var versions = new List<(string Id, long? Ticks)>(rows.GetArrayLength());
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        int requestedIndex = requested is null ? -2 : -1;
-        foreach (var row in rows.EnumerateArray())
-        {
-            if (row.ValueKind != JsonValueKind.Object || !row.TryGetProperty("Id", out var id) ||
-                id.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(id.GetString()) ||
-                !seen.Add(id.GetString()!)) throw Invalid();
-            long? time = null;
-            if (row.TryGetProperty("RunTimeTicks", out var duration) && duration.ValueKind != JsonValueKind.Null)
-            {
-                if (duration.ValueKind != JsonValueKind.Number || !duration.TryGetInt64(out long ticks) || ticks < 0)
-                    throw Invalid();
-                time = ticks;
-            }
-            if (StringComparer.Ordinal.Equals(id.GetString(), requested)) requestedIndex = versions.Count;
-            versions.Add((id.GetString()!, time));
-        }
-        int index = SelectIndex(200, 0, versions.Count, requestedIndex);
-        if (index < 0) throw new Rejected(index);
-        var version = versions[index];
-        return new(item, version.Id, session, version.Ticks / 10_000);
-    }
 
     private HttpRequestMessage Request(string path, object body)
     {

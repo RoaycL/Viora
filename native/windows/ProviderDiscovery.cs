@@ -54,7 +54,13 @@ internal static class ProviderDiscovery
     [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
     private static extern int CatalogPage(int status, int offset, int expected, int total, int count);
 
-    private enum Operation { Discovery, SignIn, Views, Items }
+    [DllImport("viora_core", EntryPoint = "viora_playback_info_target_v1", ExactSpelling = true,
+        CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    private static extern int PlaybackTarget(int provider, byte[] prefix, uint prefixLength,
+        byte[] user, uint userLength, byte[] item, uint itemLength, [Out] byte[] target, uint capacity);
+
+    private enum Operation { Discovery, SignIn, Views, Items, PlaybackInfo }
     internal sealed class LibraryView(string id, string name, FixtureSession owner, long revision)
     {
         internal string Id { get; } = id;
@@ -62,7 +68,13 @@ internal static class ProviderDiscovery
         internal FixtureSession Owner { get; } = owner;
         internal long Revision { get; } = revision;
     }
-    internal sealed record CatalogItem(string Id, string Name, string Type);
+    internal sealed class CatalogItem(string id, string name, string type, LibraryView library)
+    {
+        internal string Id { get; } = id;
+        internal string Name { get; } = name;
+        internal string Type { get; } = type;
+        internal LibraryView Library { get; } = library;
+    }
 
     // No UI or caller-supplied credentials yet. Keep the fixture token in-memory only.
     internal sealed class FixtureSession(Uri origin, int provider, string userId, string token)
@@ -199,7 +211,7 @@ internal static class ProviderDiscovery
                         !TryText(row, "Name", out var name) || !TryText(row, "Type", out var type) ||
                         type is not ("Movie" or "Series") || !seen.Add(id))
                         return (Result.InvalidResponse, null);
-                    staged.Add(new CatalogItem(id, name, type));
+                    staged.Add(new CatalogItem(id, name, type, library));
                 }
                 budget.Token.ThrowIfCancellationRequested();
                 if (!session.OwnsView(library)) return (Result.StaleSelection, null);
@@ -212,6 +224,27 @@ internal static class ProviderDiscovery
         {
             return (Result.TimedOut, null);
         }
+    }
+
+    internal static async Task<(Result Result, ProviderPlaybackInfo.Playback? Playback)> ReadFixturePlaybackInfoAsync(
+        FixtureSession session, CatalogItem item, string? version, TimeSpan deadline, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        if (!session.OwnsView(item.Library)) return (Result.StaleSelection, null);
+        if (item.Type != "Movie") return (Result.InvalidEndpoint, null);
+        var (result, json) = await RequestAsync(session.Origin, session.Provider,
+            Operation.PlaybackInfo, session, deadline, cancel, item.Id);
+        using var reply = json;
+        if (!session.OwnsView(item.Library)) return (Result.StaleSelection, null);
+        if (reply is null) return (result, null);
+        try
+        {
+            var playback = ProviderPlaybackInfo.Decode(item.Id, version, reply.RootElement);
+            cancel.ThrowIfCancellationRequested();
+            return session.OwnsView(item.Library) ? (Result.Identified, playback) : (Result.StaleSelection, null);
+        }
+        catch (ProviderPlaybackInfo.Rejected) { return (Result.InvalidResponse, null); }
+        catch (InvalidOperationException) { return (Result.InvalidResponse, null); }
     }
 
     private static bool TryUnique(JsonElement root, string property, out JsonElement value)
@@ -261,17 +294,20 @@ internal static class ProviderDiscovery
         byte[] prefix = Encoding.UTF8.GetBytes(Uri.UnescapeDataString(rawPath));
         var output = new byte[(2048 + 256) * 3 + 64];
         int length;
-        if (operation is Operation.Views or Operation.Items)
+        if (operation is Operation.Views or Operation.Items or Operation.PlaybackInfo)
         {
             if (session is null || session.Token.Length == 0 || !ValidToken(session.Token))
                 return (Result.InvalidResponse, null);
             byte[] user = Encoding.UTF8.GetBytes(session.UserId);
-            if (operation == Operation.Items)
+            if (operation is Operation.Items or Operation.PlaybackInfo)
             {
                 if (library is null) return (Result.InvalidEndpoint, null);
                 byte[] parent = Encoding.UTF8.GetBytes(library);
-                length = ItemsTarget(provider, prefix, (uint)prefix.Length, user, (uint)user.Length,
-                    parent, (uint)parent.Length, offset, output, (uint)output.Length);
+                length = operation == Operation.Items
+                    ? ItemsTarget(provider, prefix, (uint)prefix.Length, user, (uint)user.Length,
+                        parent, (uint)parent.Length, offset, output, (uint)output.Length)
+                    : PlaybackTarget(provider, prefix, (uint)prefix.Length, user, (uint)user.Length,
+                        parent, (uint)parent.Length, output, (uint)output.Length);
             }
             else
                 length = ViewsTarget(provider, prefix, (uint)prefix.Length, user, (uint)user.Length,
@@ -288,12 +324,15 @@ internal static class ProviderDiscovery
         if (target.Scheme != origin.Scheme || target.Host != origin.Host || target.Port != origin.Port)
             return (Result.InvalidEndpoint, null);
 
-        using var request = new HttpRequestMessage(operation == Operation.SignIn ? HttpMethod.Post : HttpMethod.Get, target);
+        using var request = new HttpRequestMessage(operation is Operation.SignIn or Operation.PlaybackInfo ? HttpMethod.Post : HttpMethod.Get, target);
         if (operation == Operation.SignIn)
             request.Content = new StringContent("""{"Username":"fixture-user","Pw":"fixture-password"}""",
                 Encoding.UTF8, "application/json");
+        else if (operation == Operation.PlaybackInfo && session is not null)
+            request.Content = new StringContent(JsonSerializer.Serialize(new { session.UserId }),
+                Encoding.UTF8, "application/json");
         string authorization = Identity;
-        if ((operation is Operation.Views or Operation.Items) && session is not null)
+        if ((operation is Operation.Views or Operation.Items or Operation.PlaybackInfo) && session is not null)
         {
             if (provider == 1) request.Headers.Add("X-Emby-Token", session.Token);
             else authorization += $", Token=\"{session.Token}\"";
