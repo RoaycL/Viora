@@ -141,6 +141,8 @@ adb -s "$serial" shell wm dismiss-keyguard
 # The test must own activity creation. Attaching to a pre-launched app kept
 # window focus on Android TV 36 but produced no runner output before timeout.
 out="$RUNNER_TEMP/viora-instrumentation-$variant.txt"
+# Enable Back-only debug traces on the disposable CI emulator.
+adb_tv 8 shell setprop log.tag.VioraBack DEBUG || echo "Unable to enable Back traces" >&2
 instrument_rc=0
 timeout 90 adb -s "$serial" shell am instrument -w -r \
   com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke 2>&1 |
@@ -152,7 +154,7 @@ if [[ $instrument_rc != 0 ]] ||
   report_display_state
   # A launcher in the post-test dumpsys alone says nothing about who received Back.
   adb_tv 8 logcat -b events -d -s input_focus wm_set_resumed_activity wm_on_paused_called wm_on_resume_called am_crash >&2 || true
-  adb_tv 8 logcat -d -t 2000 -s VioraTvSmoke ActivityManager ActivityTaskManager AndroidRuntime TestRunner VioraTV MediaCodec ExoPlayerImpl >&2 || true
+  adb_tv 8 logcat -d -t 2000 -s VioraBack VioraTvSmoke ActivityManager ActivityTaskManager AndroidRuntime TestRunner VioraTV MediaCodec ExoPlayerImpl >&2 || true
   exit 1
 fi
 # Keep focus and crash events on passing runs too, to compare both images.

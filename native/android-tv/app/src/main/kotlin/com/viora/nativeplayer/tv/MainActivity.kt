@@ -112,7 +112,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.home)
         onBackPressedDispatcher.addCallback(this) {
-            if (back.system(SystemClock.uptimeMillis())) navigateBack()
+            val accepted = back.system(SystemClock.uptimeMillis())
+            traceTvBack { "shell system callback accepted=$accepted" }
+            if (accepted) navigateBack()
         }
         status = findViewById(R.id.status)
         val choose = findViewById<Button>(R.id.open)
