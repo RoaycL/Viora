@@ -60,6 +60,13 @@ internal static class ProviderDiscovery
     private static extern int PlaybackTarget(int provider, byte[] prefix, uint prefixLength,
         byte[] user, uint userLength, byte[] item, uint itemLength, [Out] byte[] target, uint capacity);
 
+    [DllImport("viora_core", EntryPoint = "viora_fixture_stream_target_v1", ExactSpelling = true,
+        CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    private static extern int StreamTarget(int provider, byte[] prefix, uint prefixLength,
+        byte[] user, uint userLength, byte[] item, uint itemLength, byte[] source, uint sourceLength,
+        byte[] session, uint sessionLength, [Out] byte[] target, uint capacity);
+
     private enum Operation { Discovery, SignIn, Views, Items, PlaybackInfo }
     internal sealed class LibraryView(string id, string name, FixtureSession owner, long revision)
     {
@@ -226,25 +233,114 @@ internal static class ProviderDiscovery
         }
     }
 
-    internal static async Task<(Result Result, ProviderPlaybackInfo.Playback? Playback)> ReadFixturePlaybackInfoAsync(
-        FixtureSession session, CatalogItem item, string? version, TimeSpan deadline, CancellationToken cancel)
+    internal static Task<(Result Result, FixturePlayback? Playback)> ReadFixturePlaybackInfoAsync(
+        FixtureSession session, CatalogItem item, string? version, TimeSpan deadline, CancellationToken cancel) =>
+        FixturePlayback.ResolveAsync(session, item, version, deadline, cancel);
+
+    internal sealed class FixturePlayback
     {
+        private FixturePlayback(LibraryView library, ProviderPlaybackInfo.Playback playback)
+        {
+            Library = library;
+            Item = playback.Item;
+            Version = playback.Version;
+            Session = playback.Session;
+            DurationMs = playback.DurationMs;
+        }
+
+        internal LibraryView Library { get; }
+        internal string Item { get; }
+        internal string Version { get; }
+        internal string? Session { get; }
+        internal long? DurationMs { get; }
+
+        internal static async Task<(Result Result, FixturePlayback? Playback)> ResolveAsync(
+            FixtureSession session, CatalogItem item, string? version, TimeSpan deadline, CancellationToken cancel)
+        {
+            cancel.ThrowIfCancellationRequested();
+            if (!session.OwnsView(item.Library)) return (Result.StaleSelection, null);
+            if (item.Type != "Movie") return (Result.InvalidEndpoint, null);
+            var (result, json) = await RequestAsync(session.Origin, session.Provider,
+                Operation.PlaybackInfo, session, deadline, cancel, item.Id);
+            using var reply = json;
+            if (!session.OwnsView(item.Library)) return (Result.StaleSelection, null);
+            if (reply is null) return (result, null);
+            try
+            {
+                var playback = ProviderPlaybackInfo.Decode(item.Id, version, reply.RootElement);
+                cancel.ThrowIfCancellationRequested();
+                return session.OwnsView(item.Library)
+                    ? (Result.Identified, new FixturePlayback(item.Library, playback)) : (Result.StaleSelection, null);
+            }
+            catch (ProviderPlaybackInfo.Rejected) { return (Result.InvalidResponse, null); }
+            catch (InvalidOperationException) { return (Result.InvalidResponse, null); }
+        }
+    }
+
+    // This only verifies the fixture transfer. The installed player does not use this byte buffer.
+    internal static async Task<(Result Result, byte[]? Bytes)> ReadFixtureClipAsync(FixtureSession session,
+        FixturePlayback playback, (long From, long To)? range, TimeSpan deadline, CancellationToken cancel)
+    {
+        const int maxClip = 256 * 1024;
         cancel.ThrowIfCancellationRequested();
-        if (!session.OwnsView(item.Library)) return (Result.StaleSelection, null);
-        if (item.Type != "Movie") return (Result.InvalidEndpoint, null);
-        var (result, json) = await RequestAsync(session.Origin, session.Provider,
-            Operation.PlaybackInfo, session, deadline, cancel, item.Id);
-        using var reply = json;
-        if (!session.OwnsView(item.Library)) return (Result.StaleSelection, null);
-        if (reply is null) return (result, null);
+        if (!session.OwnsView(playback.Library)) return (Result.StaleSelection, null);
+        if (range is { } requested && (requested.From < 0 || requested.To < requested.From ||
+            requested.To - requested.From >= maxClip))
+            return (Result.InvalidEndpoint, null);
+
+        var origin = session.Origin;
+        byte[]? prefix = LoopbackPrefix(origin, session.Provider);
+        if (prefix is null || session.Token.Length == 0 || !ValidToken(session.Token))
+            return (Result.InvalidEndpoint, null);
+        byte[] user = Encoding.UTF8.GetBytes(session.UserId);
+        byte[] item = Encoding.UTF8.GetBytes(playback.Item);
+        byte[] source = Encoding.UTF8.GetBytes(playback.Version);
+        if (string.IsNullOrEmpty(playback.Session)) return (Result.InvalidResponse, null);
+        byte[] playSession = Encoding.UTF8.GetBytes(playback.Session);
+        var output = new byte[(2048 + 3 * 256) * 3 + 256];
+        int length = StreamTarget(session.Provider, prefix, (uint)prefix.Length, user, (uint)user.Length,
+            item, (uint)item.Length, source, (uint)source.Length, playSession, (uint)playSession.Length,
+            output, (uint)output.Length);
+        if (length <= 0 || length > output.Length) return (Result.InvalidEndpoint, null);
+        var target = new Uri(origin, Encoding.ASCII.GetString(output, 0, length) +
+            "&api_key=" + Uri.EscapeDataString(session.Token));
+        if (!SameOrigin(origin, target)) return (Result.InvalidEndpoint, null);
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, target);
+        if (range is { } r) request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(r.From, r.To);
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        budget.CancelAfter(deadline);
         try
         {
-            var playback = ProviderPlaybackInfo.Decode(item.Id, version, reply.RootElement);
-            cancel.ThrowIfCancellationRequested();
-            return session.OwnsView(item.Library) ? (Result.Identified, playback) : (Result.StaleSelection, null);
+            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, budget.Token);
+            if (response.StatusCode != (range is null ? HttpStatusCode.OK : HttpStatusCode.PartialContent))
+                return (Result.Rejected, null);
+            var headers = response.Content.Headers;
+            if (!string.Equals(headers.ContentType?.MediaType, "video/mp4", StringComparison.OrdinalIgnoreCase) ||
+                headers.ContentEncoding.Count != 0 || headers.ContentLength is not long count ||
+                count <= 0 || count > maxClip)
+                return (Result.InvalidResponse, null);
+            var actual = headers.ContentRange;
+            if (range is { } expected)
+            {
+                if (actual is null || actual.Unit != "bytes" || actual.From != expected.From ||
+                    actual.To != expected.To || actual.Length is not long total || total <= expected.To ||
+                    count != expected.To - expected.From + 1)
+                    return (Result.InvalidResponse, null);
+            }
+            else if (actual is not null) return (Result.InvalidResponse, null);
+
+            using var stream = await response.Content.ReadAsStreamAsync(budget.Token);
+            var bytes = new byte[(int)count];
+            await stream.ReadExactlyAsync(bytes.AsMemory(), budget.Token);
+            if (await stream.ReadAsync(new byte[1].AsMemory(), budget.Token) != 0)
+                return (Result.InvalidResponse, null);
+            budget.Token.ThrowIfCancellationRequested();
+            return session.OwnsView(playback.Library) ? (Result.Identified, bytes) : (Result.StaleSelection, null);
         }
-        catch (ProviderPlaybackInfo.Rejected) { return (Result.InvalidResponse, null); }
-        catch (InvalidOperationException) { return (Result.InvalidResponse, null); }
+        catch (OperationCanceledException) when (!cancel.IsCancellationRequested) { return (Result.TimedOut, null); }
+        catch (HttpRequestException) { return (Result.Unavailable, null); }
+        catch (IOException) { return (Result.Unavailable, null); }
     }
 
     private static bool TryUnique(JsonElement root, string property, out JsonElement value)
@@ -277,21 +373,31 @@ internal static class ProviderDiscovery
         return true;
     }
 
+    private static bool SameOrigin(Uri origin, Uri target) =>
+        target.Scheme == origin.Scheme && target.Host == origin.Host && target.Port == origin.Port &&
+        target.UserInfo.Length == 0;
+
+    private static byte[]? LoopbackPrefix(Uri origin, int provider)
+    {
+        if (!origin.IsAbsoluteUri || origin.Scheme != Uri.UriSchemeHttp || origin.Host != "127.0.0.1" ||
+            origin.UserInfo.Length != 0 || origin.Query.Length != 0 || origin.Fragment.Length != 0 ||
+            provider is not (1 or 2))
+            return null;
+
+        string rawPath = origin.AbsolutePath;
+        if (rawPath.Contains("%2f", StringComparison.OrdinalIgnoreCase) ||
+            rawPath.Contains("%5c", StringComparison.OrdinalIgnoreCase))
+            return null;
+        return Encoding.UTF8.GetBytes(Uri.UnescapeDataString(rawPath));
+    }
+
     private static async Task<(Result Result, JsonDocument? Json)> RequestAsync(
         Uri origin, int provider, Operation operation, FixtureSession? session,
         TimeSpan deadline, CancellationToken cancel, string? library = null, int offset = 0)
     {
         cancel.ThrowIfCancellationRequested();
-        if (!origin.IsAbsoluteUri || origin.Scheme != Uri.UriSchemeHttp || origin.Host != "127.0.0.1" ||
-            origin.UserInfo.Length != 0 || origin.Query.Length != 0 || origin.Fragment.Length != 0 ||
-            provider is not (1 or 2))
-            return (Result.InvalidEndpoint, null);
-
-        string rawPath = origin.AbsolutePath;
-        if (rawPath.Contains("%2f", StringComparison.OrdinalIgnoreCase) ||
-            rawPath.Contains("%5c", StringComparison.OrdinalIgnoreCase))
-            return (Result.InvalidEndpoint, null);
-        byte[] prefix = Encoding.UTF8.GetBytes(Uri.UnescapeDataString(rawPath));
+        byte[]? prefix = LoopbackPrefix(origin, provider);
+        if (prefix is null) return (Result.InvalidEndpoint, null);
         var output = new byte[(2048 + 256) * 3 + 64];
         int length;
         if (operation is Operation.Views or Operation.Items or Operation.PlaybackInfo)
@@ -321,7 +427,7 @@ internal static class ProviderDiscovery
         }
         if (length <= 0 || length > output.Length) return (Result.InvalidEndpoint, null);
         var target = new Uri(origin, Encoding.ASCII.GetString(output, 0, length));
-        if (target.Scheme != origin.Scheme || target.Host != origin.Host || target.Port != origin.Port)
+        if (!SameOrigin(origin, target))
             return (Result.InvalidEndpoint, null);
 
         using var request = new HttpRequestMessage(operation is Operation.SignIn or Operation.PlaybackInfo ? HttpMethod.Post : HttpMethod.Get, target);

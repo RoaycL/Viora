@@ -128,6 +128,11 @@ foreach (var (provider, scenario, result) in new[]
     (2, "play-denied", ProviderDiscovery.Result.Identified),
     (2, "play-malformed", ProviderDiscovery.Result.Identified),
     (2, "play-slow", ProviderDiscovery.Result.Identified),
+    (2, "stream-type", ProviderDiscovery.Result.Identified),
+    (2, "stream-range", ProviderDiscovery.Result.Identified),
+    (2, "stream-redirect", ProviderDiscovery.Result.Identified),
+    (2, "stream-slow", ProviderDiscovery.Result.Identified),
+    (2, "stream-stale", ProviderDiscovery.Result.Identified),
 })
 {
     var login = await ProviderDiscovery.SignInFixtureAsync(LoginOrigin(scenario), provider, timeout, default);
@@ -161,6 +166,51 @@ foreach (var (provider, scenario, result) in new[]
                 "PlaybackInfo selected the wrong native source");
         else
             Check(info.Playback is null, "Failed PlaybackInfo published a source");
+        if (info.Playback is { } ticket)
+        {
+            var expected = scenario switch
+            {
+                "stream-type" or "stream-range" => ProviderDiscovery.Result.InvalidResponse,
+                "stream-redirect" => ProviderDiscovery.Result.Rejected,
+                "stream-slow" => ProviderDiscovery.Result.TimedOut,
+                _ => ProviderDiscovery.Result.Identified,
+            };
+            if (scenario == "stream-stale")
+            {
+                var pending = ProviderDiscovery.ReadFixtureClipAsync(session, ticket, null, timeout, default);
+                try
+                {
+                    await server.StreamEntered.Task.WaitAsync(timeout);
+                    Check((await ProviderDiscovery.ListFixtureViewsAsync(session, timeout, default)).Result ==
+                        ProviderDiscovery.Result.Identified, "Could not supersede blocked stream");
+                }
+                finally { server.ReleaseStream.TrySetResult(); }
+                Check(await pending is (ProviderDiscovery.Result.StaleSelection, null),
+                    "A superseded in-flight stream published bytes");
+                continue;
+            }
+            var transfer = await ProviderDiscovery.ReadFixtureClipAsync(session, ticket,
+                scenario == "stream-range" ? (1024, 1055) : null,
+                scenario == "stream-slow" ? TimeSpan.FromMilliseconds(400) : timeout, default);
+            Check(transfer.Result == expected, $"Fixture transfer {scenario}: {transfer.Result}, expected {expected}");
+            if (expected == ProviderDiscovery.Result.Identified)
+                Check(transfer.Bytes?.SequenceEqual(clip) == true, "Fixture transfer returned wrong bytes");
+            else
+                Check(transfer.Bytes is null, "Failed transfer published bytes");
+            if (scenario is "valid-emby" or "jellyfin")
+            {
+                var partial = await ProviderDiscovery.ReadFixtureClipAsync(session, ticket, (1024, 1055), timeout, default);
+                Check(partial.Result == ProviderDiscovery.Result.Identified &&
+                    partial.Bytes?.SequenceEqual(clip[1024..1056]) == true, "Fixture transfer returned wrong range");
+                var foreignStreamLogin = await ProviderDiscovery.SignInFixtureAsync(LoginOrigin(scenario), provider, timeout, default);
+                Check((await ProviderDiscovery.ReadFixtureClipAsync(foreignStreamLogin.Session!, ticket, null, timeout, default))
+                    is (ProviderDiscovery.Result.StaleSelection, null), "Foreign login got fixture bytes");
+                await ProviderDiscovery.ListFixtureViewsAsync(session, timeout, default);
+                Check((await ProviderDiscovery.ReadFixtureClipAsync(session, ticket, null, timeout, default))
+                    is (ProviderDiscovery.Result.StaleSelection, null), "Superseded view got fixture bytes");
+            }
+        }
+
         if (scenario == "jellyfin")
         {
             var secondLogin = await ProviderDiscovery.SignInFixtureAsync(LoginOrigin(scenario), provider, timeout, default);
@@ -183,6 +233,8 @@ foreach (var (provider, scenario, result) in new[]
 Console.WriteLine("Provider catalog: both authenticated fixtures verified short pages, empty, duplication, changed totals, denial, deadline and stale scope.");
 
 Console.WriteLine("Provider PlaybackInfo: both fixtures used scoped POST and exact source selection; failure never published a source.");
+
+Console.WriteLine("Provider fixture stream: verified full and ranged selected bytes, rejected stale scope, redirects, bad headers and deadline.");
 
 var play = await client.ResolveAsync("movie", "viewer", "second", default);
 Check(play.Version == "second" && play.Session == "visit" && play.DurationMs == 120_003, "exact version/ticks");
@@ -296,6 +348,8 @@ sealed class Fixture : IDisposable
     public int Redirects => Volatile.Read(ref _redirects);
     public TaskCompletionSource CatalogPauseEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource HeaderEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource StreamEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource ReleaseStream { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource BodyEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public Fixture(byte[] clip)
@@ -378,6 +432,50 @@ sealed class Fixture : IDisposable
             if (path.StartsWith("/fixture/login/", StringComparison.Ordinal))
             {
                 const string prefix = "/fixture/login/";
+                const string streamPath = "/Videos/a/stream.mp4";
+                if (path.EndsWith(streamPath, StringComparison.Ordinal))
+                {
+                    bool embyStream = path.EndsWith("/emby" + streamPath, StringComparison.Ordinal);
+                    string streamCase = path[prefix.Length..^(streamPath.Length + (embyStream ? 5 : 0))];
+                    var q = context.Request.QueryString;
+                    var h = context.Request.Headers;
+                    if (context.Request.HttpMethod != "GET" || (streamCase == "valid-emby") != embyStream ||
+                        q.Count != 5 || q["Static"] != "true" || q["MediaSourceId"] != "second" ||
+                        q["PlaySessionId"] != "visit" || q["DeviceId"] != "viora-loopback-server" ||
+                        q["api_key"] != "fixture-token" || h["Authorization"] is not null ||
+                        h["X-Emby-Authorization"] is not null || h["X-Emby-Token"] is not null)
+                    {
+                        reply.StatusCode = 400;
+                        return;
+                    }
+                    if (streamCase == "stream-redirect")
+                    {
+                        reply.Redirect("/fixture/login/jellyfin/Videos/a/stream.mp4?Static=true&MediaSourceId=second&PlaySessionId=visit&DeviceId=viora-loopback-server&api_key=fixture-token");
+                        return;
+                    }
+                    if (streamCase == "stream-stale")
+                    {
+                        StreamEntered.TrySetResult();
+                        await ReleaseStream.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    }
+                    if (streamCase == "stream-slow") await Task.Delay(1200);
+                    reply.ContentType = streamCase == "stream-type" ? "text/plain" : "video/mp4";
+                    if (h["Range"] is null)
+                    {
+                        reply.ContentLength64 = _clip.Length;
+                        await reply.OutputStream.WriteAsync(_clip);
+                    }
+                    else if (h["Range"] == "bytes=1024-1055")
+                    {
+                        reply.StatusCode = 206;
+                        string bounds = streamCase == "stream-range" ? "1025-1056" : "1024-1055";
+                        reply.AddHeader("Content-Range", $"bytes {bounds}/{_clip.Length}");
+                        reply.ContentLength64 = 32;
+                        await reply.OutputStream.WriteAsync(_clip.AsMemory(1024, 32));
+                    }
+                    else reply.StatusCode = 416;
+                    return;
+                }
                 const string viewsPath = "/Users/fixture-user-id/Views";
                 const string itemsPath = "/Users/fixture-user-id/Items";
                 const string playbackPath = "/Items/a/PlaybackInfo";
