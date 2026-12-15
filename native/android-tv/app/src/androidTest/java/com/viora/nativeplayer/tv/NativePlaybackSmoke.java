@@ -53,7 +53,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             verifyShell();
             phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
-            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; reopening the movie with a fresh fixture playback session resumed at that saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay.\n");
+            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
@@ -326,7 +326,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 ", tab=" + (labelId == 0 ? "(any)" : activity.getText(labelId)) + "; found " + focusResult.get());
     }
 
-    private Activity playFromCatalog(MainActivity owner, PreviewMovie movie) throws Exception {
+    private Activity playFromCatalog(MainActivity owner, PreviewSelection movie) throws Exception {
         var seriesId = new AtomicInteger(android.view.View.NO_ID);
         runOnMainSync(() -> {
             owner.previewMovie = movie;
@@ -381,7 +381,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                     "other synthetic account did not read its own zero progress");
             require(new PreviewMovie("movie", port, selected, PreviewViewer.MISMATCHED).readResumeTicks() == -1L,
                     "foreign ticket was accepted for the other account");
-            var activity = playFromCatalog(owner, new PreviewMovie("movie", port, selected, PreviewViewer.REOPENED));
+            var activity = playFromCatalog(owner, new PreviewSelection("movie", port, "second", PreviewViewer.REOPENED));
             try {
                 phase = "provider playback frame";
                 String expected = fixture.base() + "/stream.mp4?MediaSourceId=" + selected.getVersion()
@@ -516,11 +516,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 verifyStopFixture(independent, selected);
             }
             phase = "reopen the selected movie after the saved stop";
-            var reopened = resolveFixture(fixture.base());
-            require(reopened != null && "second".equals(reopened.getVersion())
-                            && "visit-next".equals(reopened.getSession()) && !selected.getSession().equals(reopened.getSession()),
-                    "fixture did not issue a new playback session for the previously selected version");
-            verifyCatalogReopensAtSavedPosition(owner, fixture, reopened);
+            verifyCatalogReopensAtSavedPosition(owner, fixture);
             requireStaleFixtureStreamRejected(fixture.base());
             phase = "lost stop acknowledgment readback";
             try (var lostAck = new LoopbackClip(clip)) {
@@ -549,11 +545,14 @@ public final class NativePlaybackSmoke extends Instrumentation {
         }
     }
 
-    private void verifyCatalogReopensAtSavedPosition(MainActivity owner, LoopbackClip fixture,
-                                                     EmbySourceDecoder.Source selected) throws Exception {
+    private void verifyCatalogReopensAtSavedPosition(MainActivity owner, LoopbackClip fixture) throws Exception {
         fixture.holdMedia();
-        var activity = playFromCatalog(owner, new PreviewMovie("movie", fixture.server.getLocalPort(), selected));
+        var activity = playFromCatalog(owner,
+                new PreviewSelection("movie", fixture.server.getLocalPort(), "second", PreviewViewer.ORIGINAL));
         try {
+            require((fixture.base() + "/stream.mp4?MediaSourceId=second&PlaySessionId=visit-next")
+                            .equals(activity.getIntent().getStringExtra(MainActivityKt.VIDEO_URI)),
+                    "App did not negotiate the fresh playback session for the exact version");
             var view = (PlayerView) activity.findViewById(R.id.video);
             var installed = new java.util.concurrent.atomic.AtomicBoolean();
             var resumed = new CountDownLatch(1);
@@ -1023,7 +1022,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 return;
             }
             if (info) {
-                if (!authenticated) {
+                if (!(authenticated ^ reopened) || guest) {
                     headers(out, "401 Unauthorized", 0, "", "application/json");
                     return;
                 }

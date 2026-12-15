@@ -27,7 +27,7 @@ import kotlin.math.roundToInt
 class MainActivity : ComponentActivity() {
     // In-process test binding only. Never take an endpoint from the exported launcher or snapshot.
     @JvmField @androidx.annotation.VisibleForTesting
-    internal var previewMovie: PreviewMovie? = null
+    internal var previewMovie: PreviewSelection? = null
 
     private var previewLaunch: Any? = null
     private var previewPlaying: PreviewMovie? = null
@@ -442,12 +442,11 @@ class MainActivity : ComponentActivity() {
                             if (!previewCatalogEnabled || !previewCatalogOpen || parent !== previewItems) {
                                 return@setOnClickListener
                             }
-                            val movie = previewMovie
-                            val url = movie?.urlFor(row)
-                            if (movie == null || url == null) {
+                            val choice = previewMovie
+                            if (choice == null || !choice.matches(row)) {
                                 status.setText(R.string.preview_catalog_unavailable)
                             } else {
-                                openPreviewMovie(movie, url)
+                                openPreviewMovie(choice, row)
                             }
                         }
                     }
@@ -458,19 +457,25 @@ class MainActivity : ComponentActivity() {
         linkLibraryFocus(previewItems)
     }
 
-    private fun openPreviewMovie(movie: PreviewMovie, url: String) {
+    private fun openPreviewMovie(choice: PreviewSelection, row: CatalogRefresh.Row) {
         if (previewLaunch != null || previewPlaying != null || previewStopBusy) return
         val ticket = Any()
         previewLaunch = ticket
         val epoch = previewCatalogEpoch
         Thread({
-            val ticks = movie.readResumeTicks()
+            val movie = choice.resolve()
+            val url = movie?.urlFor(row)
+            val ticks = movie?.readResumeTicks() ?: -1L
             runOnUiThread {
                 if (previewLaunch !== ticket) return@runOnUiThread
                 previewLaunch = null
                 if (isFinishing || isDestroyed || !previewCatalogEnabled || !previewCatalogOpen ||
-                    epoch != previewCatalogEpoch || previewMovie !== movie || selection != TvShellPage.LIBRARY
+                    epoch != previewCatalogEpoch || previewMovie !== choice || selection != TvShellPage.LIBRARY
                 ) return@runOnUiThread
+                if (movie == null || url == null) {
+                    status.setText(R.string.preview_catalog_unavailable)
+                    return@runOnUiThread
+                }
                 previewPlaying = movie
                 previewPlayer.launch(Intent(this, PlaybackActivity::class.java)
                     .putExtra(VIDEO_URI, url)

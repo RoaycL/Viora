@@ -16,6 +16,58 @@ internal enum class PreviewViewer(val account: String, val ticket: String) {
     MISMATCHED("guest", "fixture-viewer-reopened"),
 }
 
+/** The debug catalog binds an item/version choice, never a playback session or arbitrary URL. */
+internal class PreviewSelection(
+    private val itemId: String,
+    private val port: Int,
+    private val version: String,
+    private val viewer: PreviewViewer,
+) {
+    private val key = Regex("[A-Za-z0-9_-]{1,128}")
+
+    init {
+        require(port in 1..65535 && key.matches(itemId) && key.matches(version))
+    }
+
+    fun matches(row: CatalogRefresh.Row): Boolean = row.type == "Movie" && row.id == itemId
+
+    // Worker only. The call negotiates an exact version before looking up progress.
+    fun resolve(): PreviewMovie? {
+        val connection = URL("http://127.0.0.1:$port/Items/$itemId/PlaybackInfo")
+            .openConnection(Proxy.NO_PROXY) as HttpURLConnection
+        return try {
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = 2_000
+            connection.readTimeout = 2_000
+            connection.requestMethod = "POST"
+            connection.setRequestProperty("X-Emby-Token", viewer.ticket)
+            if (connection.responseCode != 200) return null
+            val data = ByteArray(64 * 1024 + 1)
+            var size = 0
+            connection.inputStream.use { input ->
+                while (size < data.size) {
+                    val read = input.read(data, size, data.size - size)
+                    if (read <= 0) break
+                    size += read
+                }
+            }
+            if (size == data.size) return null
+            val source = EmbySourceDecoder.decode(200, String(data, 0, size, Charsets.UTF_8), version)
+            if (source.version != version || !key.matches(source.session.orEmpty())) return null
+            PreviewMovie(itemId, port, source, viewer)
+        } catch (_: IOException) {
+            null
+        } catch (_: EmbySourceDecoder.Rejected) {
+            null
+        } catch (_: LinkageError) {
+            android.util.Log.w("VioraTV", "preview_playback_info_core_unavailable")
+            null
+        } finally {
+            connection.disconnect()
+        }
+    }
+}
+
 /** An already selected synthetic source. Snapshot text is never interpreted as a URI. */
 internal class PreviewMovie @JvmOverloads constructor(
     private val itemId: String,
