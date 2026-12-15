@@ -53,7 +53,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             verifyShell();
             phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
-            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek.\n");
+            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. Synthetic stop endpoint accepted one matching report and isolated account readback.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
@@ -472,6 +472,48 @@ public final class NativePlaybackSmoke extends Instrumentation {
             }
             phase = "provider resume on a fresh Media3 player";
             verifyProviderResume(fixture, fixture.base() + "/stream.mp4?MediaSourceId=second&PlaySessionId=visit");
+            phase = "synthetic stop endpoint and account-scoped readback";
+            verifyStopFixture(fixture, selected);
+        }
+    }
+
+    // Exercise the synthetic server before wiring Activity lifecycle to POST.
+    private void verifyStopFixture(LoopbackClip fixture, EmbySourceDecoder.Source source) throws Exception {
+        int port = fixture.server.getLocalPort();
+        var viewer = new PreviewMovie("movie", port, source, PreviewViewer.REOPENED);
+        var guest = new PreviewMovie("movie", port, source, PreviewViewer.OTHER);
+        require(viewer.readResumeTicks() == 2_500_000L, "unexpected fixture start position");
+        require(postFixtureStop(fixture.base(), "fixture-guest", "visit") == 401,
+                "guest ticket posted progress for the viewer");
+        require(postFixtureStop(fixture.base(), "fixture-only", "foreign") == 409,
+                "mismatched play session posted progress");
+        require(viewer.readResumeTicks() == 2_500_000L, "rejected stops changed progress");
+        require(postFixtureStop(fixture.base(), "fixture-only", "visit") == 204,
+                "matching stop was rejected");
+        require(postFixtureStop(fixture.base(), "fixture-only", "visit") == 409,
+                "duplicate stop was accepted");
+        require(viewer.readResumeTicks() == 1_250_000L && guest.readResumeTicks() == 0L,
+                "stop readback lost progress or changed the other account");
+    }
+
+    private static int postFixtureStop(String base, String ticket, String session) throws Exception {
+        var connection = (HttpURLConnection) new URL(base + "/Sessions/Playing/Stopped")
+                .openConnection(Proxy.NO_PROXY);
+        connection.setInstanceFollowRedirects(false);
+        connection.setConnectTimeout(2_000);
+        connection.setReadTimeout(2_000);
+        connection.setRequestMethod("POST");
+        connection.setRequestProperty("X-Emby-Token", ticket);
+        connection.setRequestProperty("Content-Type", "application/json");
+        byte[] body = ("{\"ItemId\":\"movie\",\"MediaSourceId\":\"second\",\"PlaySessionId\":\"" + session
+                + "\",\"PositionTicks\":1250000}").getBytes(StandardCharsets.UTF_8);
+        connection.setDoOutput(true);
+        connection.setFixedLengthStreamingMode(body.length);
+        try {
+            try (var output = connection.getOutputStream()) { output.write(body); }
+            return connection.getResponseCode();
+        } finally {
+            connection.disconnect();
         }
     }
 
@@ -704,6 +746,8 @@ public final class NativePlaybackSmoke extends Instrumentation {
         private final CountDownLatch listenerReady = new CountDownLatch(1);
         private final Thread worker;
         final AtomicInteger requests = new AtomicInteger();
+        private final java.util.concurrent.atomic.AtomicLong viewerTicks =
+                new java.util.concurrent.atomic.AtomicLong(2_500_000L);
 
         LoopbackClip(byte[] clip) throws Exception {
             this.clip = clip;
@@ -734,11 +778,14 @@ public final class NativePlaybackSmoke extends Instrumentation {
             boolean info = request.startsWith("POST /Items/movie/PlaybackInfo HTTP/");
             boolean video = request.startsWith("GET /stream.mp4?MediaSourceId=second&PlaySessionId=visit HTTP/");
             String range = null;
+            int bodyLength = -1;
             boolean authenticated = false;
             boolean reopened = false;
             boolean guest = false;
             for (String header; (header = buffered.readLine()) != null && !header.isEmpty();) {
                 if (header.toLowerCase(Locale.ROOT).startsWith("range:")) range = header.substring(6).trim();
+                if (header.regionMatches(true, 0, "Content-Length:", 0, 15))
+                    bodyLength = Integer.parseInt(header.substring(15).trim());
                 if (header.equalsIgnoreCase("X-Emby-Token: fixture-only")) authenticated = true;
                 if (header.equalsIgnoreCase("X-Emby-Token: fixture-viewer-reopened")) reopened = true;
                 if (header.equalsIgnoreCase("X-Emby-Token: fixture-guest")) guest = true;
@@ -777,6 +824,29 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 out.flush();
                 return;
             }
+            if (request.startsWith("POST /Sessions/Playing/Stopped HTTP/")) {
+                String status;
+                if (!authenticated || reopened || guest) {
+                    status = "401 Unauthorized";
+                } else if (bodyLength <= 0 || bodyLength > 512) {
+                    status = "400 Bad Request";
+                } else {
+                    char[] payload = new char[bodyLength]; // This fixture only accepts fixed ASCII JSON.
+                    int count = 0;
+                    while (count < payload.length) {
+                        int read = buffered.read(payload, count, payload.length - count);
+                        if (read < 0) break;
+                        count += read;
+                    }
+                    String expected = "{\"ItemId\":\"movie\",\"MediaSourceId\":\"second\","
+                            + "\"PlaySessionId\":\"visit\",\"PositionTicks\":1250000}";
+                    status = expected.equals(new String(payload, 0, count))
+                            && viewerTicks.compareAndSet(2_500_000L, 1_250_000L)
+                            ? "204 No Content" : "409 Conflict";
+                }
+                headers(out, status, 0, "", "application/json");
+                return;
+            }
             if (request.startsWith("GET /Users/guest/Items/movie HTTP/")) {
                 if (!guest || authenticated || reopened) {
                     headers(out, "401 Unauthorized", 0, "", "application/json");
@@ -809,9 +879,8 @@ public final class NativePlaybackSmoke extends Instrumentation {
                     case "/Users/viewer/Items/movie?case=out-of-clip" -> """
                             {"Id":"movie","UserData":{"PlaybackPositionTicks":600000000}}
                             """;
-                    case "/Users/viewer/Items/movie" -> """
-                            {"Id":"movie","UserData":{"PlaybackPositionTicks":2500000}}
-                            """;
+                    case "/Users/viewer/Items/movie" ->
+                            "{\"Id\":\"movie\",\"UserData\":{\"PlaybackPositionTicks\":" + viewerTicks.get() + "}}";
                     default -> null;
                 };
                 if (progress == null) {
