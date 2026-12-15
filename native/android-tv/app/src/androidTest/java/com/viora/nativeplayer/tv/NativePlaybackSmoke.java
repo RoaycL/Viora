@@ -53,7 +53,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             verifyShell();
             phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
-            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position and a fresh ticket read it back. Synthetic stop endpoint accepted one matching report and isolated account readback.\n");
+            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; reopening the movie with another fixture ticket resumed at that saved position. Synthetic stop endpoint accepted one matching report and isolated account readback.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
@@ -515,6 +515,46 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 phase = "synthetic stop endpoint and account-scoped readback";
                 verifyStopFixture(independent, selected);
             }
+            phase = "reopen the selected movie after the saved stop";
+            verifyCatalogReopensAtSavedPosition(owner, fixture, selected);
+        }
+    }
+
+    private void verifyCatalogReopensAtSavedPosition(MainActivity owner, LoopbackClip fixture,
+                                                     EmbySourceDecoder.Source selected) throws Exception {
+        fixture.holdMedia();
+        var activity = playFromCatalog(owner, new PreviewMovie("movie", fixture.server.getLocalPort(), selected));
+        try {
+            var view = (PlayerView) activity.findViewById(R.id.video);
+            var installed = new java.util.concurrent.atomic.AtomicBoolean();
+            var resumed = new CountDownLatch(1);
+            long deadline = SystemClock.uptimeMillis() + 4_000;
+            do {
+                runOnMainSync(() -> {
+                    var player = view.getPlayer();
+                    if (player == null || installed.getAndSet(true)) return;
+                    player.addListener(new Player.Listener() {
+                        @Override public void onPositionDiscontinuity(Player.PositionInfo oldPosition,
+                                Player.PositionInfo newPosition, int reason) {
+                            if (reason == Player.DISCONTINUITY_REASON_SEEK &&
+                                    oldPosition.positionMs == 0 && newPosition.positionMs == 125) resumed.countDown();
+                        }
+                    });
+                });
+                if (installed.get()) break;
+                SystemClock.sleep(30);
+            } while (SystemClock.uptimeMillis() < deadline);
+            require(installed.get(), "reopened player did not mount its Media3 view");
+            fixture.release();
+            require(resumed.await(10, TimeUnit.SECONDS),
+                    "reopened player did not apply the actual position saved at exit");
+            require(fixture.stopRequests.get() == 1, "reopening sent an extra stop report");
+        } finally {
+            fixture.release();
+            runOnMainSync(() -> {
+                if (!activity.isFinishing() && !activity.isDestroyed()) activity.finish();
+                owner.previewMovie = null;
+            });
         }
     }
 
@@ -788,7 +828,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
     private static final class LoopbackClip implements AutoCloseable {
         private final ServerSocket server;
         private final byte[] clip;
-        private final CountDownLatch listenerReady = new CountDownLatch(1);
+        private volatile CountDownLatch listenerReady = new CountDownLatch(1);
         private final Thread worker;
         final AtomicInteger requests = new AtomicInteger();
         final AtomicInteger stopRequests = new AtomicInteger();
@@ -806,6 +846,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
 
         String base() { return "http://127.0.0.1:" + server.getLocalPort(); }
         void release() { listenerReady.countDown(); }
+        void holdMedia() { listenerReady = new CountDownLatch(1); }
 
         private void accept() {
             while (!server.isClosed()) {
