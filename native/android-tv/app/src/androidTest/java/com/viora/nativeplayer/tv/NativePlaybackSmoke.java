@@ -64,6 +64,14 @@ public final class NativePlaybackSmoke extends Instrumentation {
         }
     }
 
+    // Instrumentation.sendKeyDownUpSync creates independent events whose
+    // default down times are filled in separately by sendKeySync.
+    private void sendBackPress() {
+        long down = SystemClock.uptimeMillis();
+        sendKeySync(new KeyEvent(down, down, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0));
+        sendKeySync(new KeyEvent(down, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0));
+    }
+
     private void verifySnapshotLibraryUi() throws Exception {
         var root = new java.io.File(getTargetContext().getFilesDir(), MainActivityKt.PREVIEW_CATALOG_DIRECTORY);
         require(root.mkdir(), "preview test needs a clean isolated directory");
@@ -96,7 +104,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 visible.set(row != null && row.isShown() && row.getText().toString().equals("Fixture Movie"));
             });
             require(visible.get(), "saved provider row did not become visible");
-            sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+            sendBackPress();
             awaitShell(activity, R.string.nav_library, R.id.preview_catalog_card);
 
             // Move away during the same UI turn that starts the read. The completion cannot have run yet.
@@ -107,7 +115,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             });
             awaitView(activity, R.id.preview_catalog_first);
             awaitTab(activity, R.string.preview_catalog_card, R.string.nav_library);
-            sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+            sendBackPress();
             awaitTab(activity, R.string.nav_library);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
             awaitShell(activity, R.string.nav_library, R.id.preview_catalog_card);
@@ -126,7 +134,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             phase = "provider fixture and playback frame";
             runSmoke((MainActivity) owner);
             phase = "catalog exit after playback";
-            sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+            sendBackPress();
             awaitShell(activity, R.string.nav_library, R.id.preview_catalog_card);
         } finally {
             if (activity != null) runOnMainSync(activity::finish);
@@ -153,9 +161,9 @@ public final class NativePlaybackSmoke extends Instrumentation {
             verifyLibraryPickerFocus(activity);
             awaitShell(activity, R.string.nav_library, R.id.local_library_sample);
             verifyLibraryLaunch();
-            sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+            sendBackPress();
             awaitTab(activity, R.string.nav_library);
-            sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+            sendBackPress();
             awaitShell(activity, R.string.title, R.id.open);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
             for (int i = 0; i < 5; i++) sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
@@ -164,7 +172,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             awaitSetting(activity, R.id.buffer_options, 1, true);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
-            sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+            sendBackPress();
             awaitSetting(activity, R.id.buffer_options, 2, false);
             awaitTab(activity, R.string.nav_settings);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
@@ -229,7 +237,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
 
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
             awaitShell(activity, R.string.nav_library, picked.get());
-            sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+            sendBackPress();
             awaitTab(activity, R.string.nav_library);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
             awaitTab(activity, R.string.nav_favorites);
@@ -436,10 +444,10 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 phase = "playback window and controls before Back";
                 awaitPlaybackControls(activity, view, true);
                 phase = "first Back hides controls and returns focus to video";
-                sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+                sendBackPress();
                 awaitPlaybackControls(activity, view, false);
                 phase = "return from playback to selected movie";
-                sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+                sendBackPress();
                 awaitShell(owner, R.string.preview_catalog_card, R.id.preview_catalog_first);
             } finally {
                 runOnMainSync(() -> {
