@@ -30,6 +30,23 @@ class MainActivity : ComponentActivity() {
     internal var previewMovie: PreviewMovie? = null
 
     private var previewLaunch: Any? = null
+    private var previewPlaying: PreviewMovie? = null
+    private var previewStopBusy = false
+    private val previewPlayer = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val movie = previewPlaying
+        previewPlaying = null
+        val position = result.data?.getLongExtra(PREVIEW_STOP_POSITION_MS, -1L) ?: -1L
+        if (movie != null && previewCatalogEnabled && result.resultCode == RESULT_OK && position > 0L) {
+            previewStopBusy = true
+            Thread({
+                try {
+                    movie.reportStopped(position)
+                } finally {
+                    runOnUiThread { previewStopBusy = false }
+                }
+            }, "viora-preview-stop").start()
+        }
+    }
     private var previewCatalogEpoch = 0
     private var previewCatalogOpen = false
     private val previewCatalogEnabled: Boolean
@@ -440,7 +457,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openPreviewMovie(movie: PreviewMovie, url: String) {
-        if (previewLaunch != null) return
+        if (previewLaunch != null || previewPlaying != null || previewStopBusy) return
         val ticket = Any()
         previewLaunch = ticket
         val epoch = previewCatalogEpoch
@@ -452,7 +469,8 @@ class MainActivity : ComponentActivity() {
                 if (isFinishing || isDestroyed || !previewCatalogEnabled || !previewCatalogOpen ||
                     epoch != previewCatalogEpoch || previewMovie !== movie || selection != TvShellPage.LIBRARY
                 ) return@runOnUiThread
-                startActivity(Intent(this, PlaybackActivity::class.java)
+                previewPlaying = movie
+                previewPlayer.launch(Intent(this, PlaybackActivity::class.java)
                     .putExtra(VIDEO_URI, url)
                     .putExtra(PREVIEW_RESUME_TICKS, ticks))
             }
@@ -638,6 +656,8 @@ class MainActivity : ComponentActivity() {
 }
 
 internal const val VIDEO_URI = "com.viora.nativeplayer.tv.VIDEO_URI"
+
+internal const val PREVIEW_STOP_POSITION_MS = "viora.debug.preview_stop_position_ms"
 
 internal const val PREVIEW_RESUME_TICKS = "viora.debug.preview_resume_ticks"
 

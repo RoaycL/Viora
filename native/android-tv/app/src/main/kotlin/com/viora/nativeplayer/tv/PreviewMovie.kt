@@ -20,7 +20,7 @@ internal enum class PreviewViewer(val account: String, val ticket: String) {
 internal class PreviewMovie @JvmOverloads constructor(
     private val itemId: String,
     private val port: Int,
-    source: EmbySourceDecoder.Source,
+    private val source: EmbySourceDecoder.Source,
     private val viewer: PreviewViewer = PreviewViewer.ORIGINAL,
 ) {
     private val url: String
@@ -36,6 +36,32 @@ internal class PreviewMovie @JvmOverloads constructor(
 
     fun urlFor(row: CatalogRefresh.Row): String? =
         url.takeIf { row.type == "Movie" && row.id == itemId }
+
+    // One report for an explicit close. No retry: an absent ack may hide a committed write.
+    fun reportStopped(positionMs: Long) {
+        if (positionMs <= 0L || positionMs > Long.MAX_VALUE / 10_000L) return
+        val body = JSONObject().put("ItemId", itemId).put("MediaSourceId", source.version)
+            .put("PlaySessionId", source.session).put("PositionTicks", positionMs * 10_000L)
+            .toString().toByteArray(Charsets.UTF_8)
+        val connection = URL("http://127.0.0.1:$port/Sessions/Playing/Stopped")
+            .openConnection(Proxy.NO_PROXY) as HttpURLConnection
+        try {
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = 2_000
+            connection.readTimeout = 2_000
+            connection.requestMethod = "POST"
+            connection.setRequestProperty("X-Emby-Token", viewer.ticket)
+            connection.setRequestProperty("Content-Type", "application/json")
+            connection.setFixedLengthStreamingMode(body.size)
+            connection.doOutput = true
+            connection.outputStream.use { it.write(body) }
+            if (connection.responseCode != 204) android.util.Log.w("VioraTV", "preview_stop_rejected")
+        } catch (_: IOException) {
+            android.util.Log.w("VioraTV", "preview_stop_unconfirmed")
+        } finally {
+            connection.disconnect()
+        }
+    }
 
     // Worker only. The host, account and token are fixtures, never user input.
     // A failed read is not a known zero and must never replace saved progress.

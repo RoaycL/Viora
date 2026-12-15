@@ -53,7 +53,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             verifyShell();
             phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
-            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. Synthetic stop endpoint accepted one matching report and isolated account readback.\n");
+            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position and a fresh ticket read it back. Synthetic stop endpoint accepted one matching report and isolated account readback.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
@@ -456,24 +456,46 @@ public final class NativePlaybackSmoke extends Instrumentation {
 
                 // A rendered frame is not a focused input window. The short fixture
                 // can also end and show the controls again during an early Back.
+                var ended = new java.util.concurrent.atomic.AtomicBoolean();
+                long endDeadline = SystemClock.uptimeMillis() + 4_000;
+                do {
+                    runOnMainSync(() -> ended.set(view.getPlayer().getPlaybackState() == Player.STATE_ENDED));
+                    if (!ended.get()) SystemClock.sleep(30);
+                } while (!ended.get() && SystemClock.uptimeMillis() < endDeadline);
+                require(ended.get(), "fixture did not settle at a stable final playback position");
                 phase = "playback window and controls before Back";
                 awaitPlaybackControls(activity, view, true);
                 phase = "first Back hides controls and returns focus to video";
                 sendBackPress();
                 awaitPlaybackControls(activity, view, false);
                 phase = "return from playback to selected movie";
+                var finalPosition = new java.util.concurrent.atomic.AtomicLong();
+                runOnMainSync(() -> {
+                    var player = view.getPlayer();
+                    finalPosition.set(player.getCurrentPosition());
+                });
+                require(finalPosition.get() > 0, "cannot verify stop with a zero position");
                 sendBackPress();
                 awaitShell(owner, R.string.preview_catalog_card, R.id.preview_catalog_first);
+                long stopDeadline = SystemClock.uptimeMillis() + 4_000;
+                while (!fixture.stopAccepted.get() && SystemClock.uptimeMillis() < stopDeadline) SystemClock.sleep(30);
+                require(fixture.stopAccepted.get(), "closing PlaybackActivity did not send the stop report");
+                var reader = new PreviewMovie("movie", port, selected);
+                require(reader.readResumeTicks() == finalPosition.get() * 10_000L,
+                        "fresh fixture ticket did not read back the Activity exit position");
             } finally {
                 runOnMainSync(() -> {
                     if (!activity.isFinishing() && !activity.isDestroyed()) activity.finish();
                     owner.previewMovie = null;
                 });
             }
-            phase = "provider resume on a fresh Media3 player";
-            verifyProviderResume(fixture, fixture.base() + "/stream.mp4?MediaSourceId=second&PlaySessionId=visit");
-            phase = "synthetic stop endpoint and account-scoped readback";
-            verifyStopFixture(fixture, selected);
+            try (var independent = new LoopbackClip(clip)) {
+                independent.release();
+                phase = "provider resume on a fresh Media3 player";
+                verifyProviderResume(independent, independent.base() + "/stream.mp4?MediaSourceId=second&PlaySessionId=visit");
+                phase = "synthetic stop endpoint and account-scoped readback";
+                verifyStopFixture(independent, selected);
+            }
         }
     }
 
@@ -746,6 +768,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
         private final CountDownLatch listenerReady = new CountDownLatch(1);
         private final Thread worker;
         final AtomicInteger requests = new AtomicInteger();
+        private final java.util.concurrent.atomic.AtomicBoolean stopAccepted = new java.util.concurrent.atomic.AtomicBoolean();
         private final java.util.concurrent.atomic.AtomicLong viewerTicks =
                 new java.util.concurrent.atomic.AtomicLong(2_500_000L);
 
@@ -826,7 +849,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             }
             if (request.startsWith("POST /Sessions/Playing/Stopped HTTP/")) {
                 String status;
-                if (!authenticated || reopened || guest) {
+                if (!(authenticated ^ reopened) || guest) {
                     status = "401 Unauthorized";
                 } else if (bodyLength <= 0 || bodyLength > 512) {
                     status = "400 Bad Request";
@@ -838,11 +861,19 @@ public final class NativePlaybackSmoke extends Instrumentation {
                         if (read < 0) break;
                         count += read;
                     }
-                    String expected = "{\"ItemId\":\"movie\",\"MediaSourceId\":\"second\","
-                            + "\"PlaySessionId\":\"visit\",\"PositionTicks\":1250000}";
-                    status = expected.equals(new String(payload, 0, count))
-                            && viewerTicks.compareAndSet(2_500_000L, 1_250_000L)
-                            ? "204 No Content" : "409 Conflict";
+                    var row = new org.json.JSONObject(new String(payload, 0, count));
+                    Object value = row.opt("PositionTicks");
+                    long ticks = value instanceof Integer || value instanceof Long ? ((Number) value).longValue() : -1L;
+                    boolean valid = count == bodyLength && row.length() == 4 && "movie".equals(row.opt("ItemId"))
+                            && "second".equals(row.opt("MediaSourceId")) && "visit".equals(row.opt("PlaySessionId"))
+                            && ticks > 0L && ticks <= 5_000_000L;
+                    if (valid && !stopAccepted.get()) {
+                        viewerTicks.set(ticks);
+                        stopAccepted.set(true);
+                        status = "204 No Content";
+                    } else {
+                        status = "409 Conflict";
+                    }
                 }
                 headers(out, status, 0, "", "application/json");
                 return;

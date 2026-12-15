@@ -2,6 +2,7 @@ package com.viora.nativeplayer.tv
 
 import android.app.ActivityManager
 import android.app.AlertDialog
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -322,6 +323,16 @@ class PlaybackActivity : ComponentActivity() {
             video.requestFocus()
         } else {
             cancelPreview()
+            val player = active
+            if (player != null && resume != null && error.visibility != View.VISIBLE &&
+                (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+                intent.hasExtra(PREVIEW_RESUME_TICKS)
+            ) {
+                val position = player.currentPosition
+                if (position > 0L && position <= player.duration) {
+                    setResult(RESULT_OK, Intent().putExtra(PREVIEW_STOP_POSITION_MS, position))
+                }
+            }
             finish()
         }
     }
