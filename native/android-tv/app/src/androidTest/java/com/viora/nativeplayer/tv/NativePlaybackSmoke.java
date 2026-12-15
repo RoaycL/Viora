@@ -53,7 +53,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             verifyShell();
             phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
-            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, and Media3 nonblank frame verified. D-pad movie selection and return focus verified.\n");
+            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Media3 provider resume settled at 250 ms.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
@@ -455,6 +455,104 @@ public final class NativePlaybackSmoke extends Instrumentation {
                     owner.previewMovie = null;
                 });
             }
+            phase = "provider resume on a fresh Media3 player";
+            verifyProviderResume(fixture, fixture.base() + "/stream.mp4?MediaSourceId=second&PlaySessionId=visit");
+        }
+    }
+
+    // Runs after the UI player has returned focus; this separate player never
+    // requests window focus or alters the D-pad/pixel-copy test.
+    private void verifyProviderResume(LoopbackClip fixture, String url) throws Exception {
+        long ticks = readFixtureProgress(fixture.base());
+        require(ticks == 2_500_000L, "fixture resume readback did not contain 250 ms");
+        var opened = new CountDownLatch(1);
+        var jumped = new CountDownLatch(1);
+        var failure = new AtomicReference<String>();
+        var playerRef = new AtomicReference<androidx.media3.exoplayer.ExoPlayer>();
+        try {
+            runOnMainSync(() -> {
+                var player = new androidx.media3.exoplayer.ExoPlayer.Builder(getTargetContext()).build();
+                playerRef.set(player);
+                player.addListener(new Player.Listener() {
+                    @Override public void onPlaybackStateChanged(int state) {
+                        if (state == Player.STATE_READY) opened.countDown();
+                    }
+
+                    @Override public void onPositionDiscontinuity(Player.PositionInfo oldPosition,
+                            Player.PositionInfo newPosition, int reason) {
+                        if (reason != Player.DISCONTINUITY_REASON_SEEK) return;
+                        if (oldPosition.positionMs == 0 && newPosition.positionMs == 250) {
+                            jumped.countDown();
+                        } else {
+                            failure.set("unexpected seek " + oldPosition.positionMs + " -> " + newPosition.positionMs);
+                            jumped.countDown();
+                        }
+                    }
+
+                    @Override public void onPlayerError(PlaybackException error) {
+                        failure.set(error.getErrorCodeName());
+                        opened.countDown();
+                        jumped.countDown();
+                    }
+                });
+                player.setPlayWhenReady(false);
+                player.setMediaItem(androidx.media3.common.MediaItem.fromUri(url));
+                player.prepare();
+            });
+            require(opened.await(12, TimeUnit.SECONDS), "Media3 resume fixture did not become ready");
+            require(failure.get() == null, "Media3 resume open: " + failure.get());
+            runOnMainSync(() -> {
+                var player = playerRef.get();
+                long decision = RustCore.INSTANCE.providerResumeMs(ticks, player.getDuration(),
+                        player.isCurrentMediaItemSeekable());
+                if (player.getCurrentPosition() != 0 || decision != 250) {
+                    failure.set("expected a fresh seekable timeline and Rust resume at 250 ms");
+                    jumped.countDown();
+                    return;
+                }
+                player.seekTo(decision);
+            });
+            require(jumped.await(5, TimeUnit.SECONDS), "Media3 did not report the resume seek");
+            long deadline = SystemClock.uptimeMillis() + 5000;
+            var settled = new java.util.concurrent.atomic.AtomicBoolean();
+            do {
+                runOnMainSync(() -> {
+                    var player = playerRef.get();
+                    settled.set(player.getPlaybackState() == Player.STATE_READY && !player.getPlayWhenReady()
+                            && player.getCurrentPosition() == 250 && player.getBufferedPosition() > 250);
+                });
+                if (settled.get() || failure.get() != null) break;
+                SystemClock.sleep(25);
+            } while (SystemClock.uptimeMillis() < deadline);
+            require(failure.get() == null && settled.get(), "Media3 did not settle at buffered 250 ms: " + failure.get());
+        } finally {
+            runOnMainSync(() -> {
+                var player = playerRef.getAndSet(null);
+                if (player != null) player.release();
+            });
+        }
+    }
+
+    private static long readFixtureProgress(String base) throws Exception {
+        var connection = (HttpURLConnection) new URL(base + "/Users/viewer/Items/movie")
+                .openConnection(Proxy.NO_PROXY);
+        connection.setInstanceFollowRedirects(false);
+        connection.setConnectTimeout(3000);
+        connection.setReadTimeout(3000);
+        connection.setRequestProperty("X-Emby-Token", "fixture-only");
+        try {
+            require(connection.getResponseCode() == 200, "fixture progress HTTP failed");
+            try (var input = connection.getInputStream()) {
+                byte[] body = input.readNBytes(1025);
+                require(body.length <= 1024, "fixture progress over bound");
+                var row = new org.json.JSONObject(new String(body, StandardCharsets.UTF_8));
+                require("movie".equals(row.opt("Id")), "fixture progress belongs to another item");
+                Object value = row.getJSONObject("UserData").get("PlaybackPositionTicks");
+                require(value instanceof Integer || value instanceof Long, "fixture progress is not integer ticks");
+                return ((Number) value).longValue();
+            }
+        } finally {
+            connection.disconnect();
         }
     }
 
@@ -636,6 +734,19 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 byte[] page = content.getBytes(StandardCharsets.UTF_8);
                 headers(out, "200 OK", page.length, "", "application/json");
                 out.write(page);
+                out.flush();
+                return;
+            }
+            if (request.startsWith("GET /Users/viewer/Items/movie HTTP/")) {
+                if (!authenticated) {
+                    headers(out, "401 Unauthorized", 0, "", "application/json");
+                    return;
+                }
+                byte[] body = """
+                        {"Id":"movie","UserData":{"PlaybackPositionTicks":2500000}}
+                        """.getBytes(StandardCharsets.UTF_8);
+                headers(out, "200 OK", body.length, "", "application/json");
+                out.write(body);
                 out.flush();
                 return;
             }
