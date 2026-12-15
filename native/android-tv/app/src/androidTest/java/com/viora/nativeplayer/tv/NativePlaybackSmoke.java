@@ -53,7 +53,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             verifyShell();
             phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
-            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; reopening the movie with another fixture ticket resumed at that saved position. Synthetic stop endpoint accepted one matching report and isolated account readback.\n");
+            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; reopening the movie with another fixture ticket resumed at that saved position. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
@@ -517,6 +517,17 @@ public final class NativePlaybackSmoke extends Instrumentation {
             }
             phase = "reopen the selected movie after the saved stop";
             verifyCatalogReopensAtSavedPosition(owner, fixture, selected);
+            phase = "lost stop acknowledgment readback";
+            try (var lostAck = new LoopbackClip(clip)) {
+                lostAck.dropStopAck = true;
+                var viewer = new PreviewMovie("movie", lostAck.server.getLocalPort(), selected);
+                require(viewer.reportStopped(175) == PreviewMovie.StopResult.POSITION_OBSERVED,
+                        "client did not observe persisted progress after the lost acknowledgment");
+                require(lostAck.stopAccepted.get() && lostAck.stopRequests.get() == 1,
+                        "lost acknowledgment did not produce precisely one committed stop");
+                var guest = new PreviewMovie("movie", lostAck.server.getLocalPort(), selected, PreviewViewer.OTHER);
+                require(guest.readResumeTicks() == 0, "ambiguous stop changed another account");
+            }
         }
     }
 
@@ -832,6 +843,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
         private final Thread worker;
         final AtomicInteger requests = new AtomicInteger();
         final AtomicInteger stopRequests = new AtomicInteger();
+        volatile boolean dropStopAck;
         private final java.util.concurrent.atomic.AtomicBoolean stopAccepted = new java.util.concurrent.atomic.AtomicBoolean();
         private final java.util.concurrent.atomic.AtomicLong viewerTicks =
                 new java.util.concurrent.atomic.AtomicLong(2_500_000L);
@@ -936,6 +948,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                     if (valid && !stopAccepted.get()) {
                         viewerTicks.set(ticks);
                         stopAccepted.set(true);
+                        if (dropStopAck) return; // Commit happened; close socket without sending headers.
                         status = "204 No Content";
                     } else {
                         status = "409 Conflict";

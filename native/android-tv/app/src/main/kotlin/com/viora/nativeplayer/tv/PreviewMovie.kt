@@ -37,9 +37,11 @@ internal class PreviewMovie @JvmOverloads constructor(
     fun urlFor(row: CatalogRefresh.Row): String? =
         url.takeIf { row.type == "Movie" && row.id == itemId }
 
-    // One report for an explicit close. No retry: an absent ack may hide a committed write.
-    fun reportStopped(positionMs: Long) {
-        if (positionMs <= 0L || positionMs > Long.MAX_VALUE / 10_000L) return
+    enum class StopResult { ACKNOWLEDGED, POSITION_OBSERVED, REJECTED, UNKNOWN }
+
+    // Never repeat a POST. A readback can observe the desired state, not attribute the write.
+    fun reportStopped(positionMs: Long): StopResult {
+        if (positionMs <= 0L || positionMs > Long.MAX_VALUE / 10_000L) return StopResult.REJECTED
         val body = JSONObject().put("ItemId", itemId).put("MediaSourceId", source.version)
             .put("PlaySessionId", source.session).put("PositionTicks", positionMs * 10_000L)
             .toString().toByteArray(Charsets.UTF_8)
@@ -55,12 +57,20 @@ internal class PreviewMovie @JvmOverloads constructor(
             connection.setFixedLengthStreamingMode(body.size)
             connection.doOutput = true
             connection.outputStream.use { it.write(body) }
-            if (connection.responseCode != 204) android.util.Log.w("VioraTV", "preview_stop_rejected")
+            val status = connection.responseCode
+            if (status == 204) return StopResult.ACKNOWLEDGED
+            if (status in 400..499) {
+                android.util.Log.w("VioraTV", "preview_stop_rejected status=$status")
+                return StopResult.REJECTED
+            }
         } catch (_: IOException) {
-            android.util.Log.w("VioraTV", "preview_stop_unconfirmed")
+            // The peer may have committed the write before disconnecting.
         } finally {
             connection.disconnect()
         }
+        if (readResumeTicks() == positionMs * 10_000L) return StopResult.POSITION_OBSERVED
+        android.util.Log.w("VioraTV", "preview_stop_unconfirmed")
+        return StopResult.UNKNOWN
     }
 
     // Worker only. The host, account and token are fixtures, never user input.
