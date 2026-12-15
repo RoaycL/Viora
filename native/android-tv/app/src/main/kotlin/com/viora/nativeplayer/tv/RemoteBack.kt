@@ -9,8 +9,13 @@ internal fun TvBack.dispatch(event: KeyEvent, onBack: () -> Unit): Boolean {
         KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_BUTTON_B -> Unit
         else -> return false
     }
-    if (key(SystemClock.uptimeMillis(), event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0)) {
-        onBack()
+    val now = SystemClock.uptimeMillis()
+    when (event.action) {
+        KeyEvent.ACTION_DOWN -> press(now, event.keyCode, event.deviceId, event.downTime, event.repeatCount == 0)
+        KeyEvent.ACTION_UP -> if (release(now, event.keyCode, event.deviceId, event.downTime, event.isCanceled)) {
+            // Do not finish on DOWN: it can leave the paired UP in the previous window.
+            onBack()
+        }
     }
     return true
 }

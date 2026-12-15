@@ -63,9 +63,19 @@ internal class TvBack {
     private var lastKey: Long? = null
     private var armed: Long? = null
 
-    fun key(nowMs: Long, firstDown: Boolean): Boolean {
+    private data class Press(val code: Int, val device: Int, val downAt: Long)
+    private var pending: Press? = null
+
+    fun press(nowMs: Long, code: Int, device: Int, downAt: Long, firstDown: Boolean) {
         lastKey = nowMs
-        return firstDown
+        if (firstDown) pending = Press(code, device, downAt)
+    }
+
+    fun release(nowMs: Long, code: Int, device: Int, downAt: Long, cancelled: Boolean): Boolean {
+        lastKey = nowMs
+        if (pending != Press(code, device, downAt)) return false
+        pending = null
+        return !cancelled
     }
 
     fun system(nowMs: Long): Boolean = lastKey?.let { nowMs - it >= 350 } ?: true
@@ -80,6 +90,7 @@ internal class TvBack {
 
     fun reset() {
         lastKey = null
+        pending = null
         disarmExit()
     }
 }

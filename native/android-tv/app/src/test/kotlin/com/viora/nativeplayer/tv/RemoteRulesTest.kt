@@ -59,20 +59,39 @@ class RemoteRulesTest {
 
     @Test fun heldBackSystemEchoAndDeliberateDoubleBackAreDifferent() {
         val back = TvBack()
-        assertTrue(back.key(0, true))
+        back.press(0, 4, 1, 0, true)
+        assertFalse(back.system(0))
         assertFalse(back.confirmExit(0))
-        repeat(10) { assertFalse(back.key(50L * it, false)) }
+        repeat(10) { back.press(50L * it, 4, 1, 0, false) }
         assertFalse(back.system(799))
-        assertTrue(back.key(799, true))
-        assertTrue(back.confirmExit(799))
+        assertTrue(back.release(799, 4, 1, 0, false))
+        assertFalse(back.release(800, 4, 1, 0, false))
+        back.press(810, 4, 1, 810, true)
+        assertTrue(back.release(811, 4, 1, 810, false))
+        assertTrue(back.confirmExit(811))
         back.reset()
-        assertTrue(back.system(810))
-        assertFalse(back.confirmExit(810))
-        assertFalse(back.confirmExit(2_810))
-        assertTrue(back.confirmExit(4_809))
-        assertTrue(back.key(5_000, true))
-        assertTrue(back.system(5_350))
+        assertTrue(back.system(820))
+        assertFalse(back.confirmExit(820))
+        assertFalse(back.confirmExit(2_820))
+        assertTrue(back.confirmExit(4_819))
+        back.press(5_000, 4, 1, 5_000, true)
+        assertTrue(back.release(5_001, 4, 1, 5_000, false))
+        assertTrue(back.system(5_351))
     }
+
+    @Test fun aBackReleaseNeverNavigatesAnActivityThatDidNotReceiveItsPress() {
+        val player = TvBack()
+        val home = TvBack()
+        player.press(10, 4, 1, 10, true)
+        assertFalse(home.release(11, 4, 1, 10, false))
+        assertFalse(home.system(12))
+        assertFalse(player.release(13, 4, 2, 10, false))
+        assertFalse(player.release(14, 4, 1, 10, true))
+        assertFalse(player.release(15, 4, 1, 10, false))
+        home.press(20, 4, 1, 20, true)
+        assertTrue(home.release(21, 4, 1, 20, false))
+    }
+
 
     @Test fun stableStepsAreValidatedAndChangeTheFirstRemotePress() {
         for (seconds in listOf(5, 10, 15, 30)) {

@@ -115,8 +115,9 @@ public final class NativePlaybackSmoke extends Instrumentation {
             // Cancel while the result is still queued, then reopen to verify the replacement read.
             runOnMainSync(() -> {
                 owner.findViewById(R.id.preview_catalog_card).performClick();
-                owner.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK));
-                owner.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK));
+                long at = SystemClock.uptimeMillis();
+                owner.dispatchKeyEvent(new KeyEvent(at, at, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0));
+                owner.dispatchKeyEvent(new KeyEvent(at, at, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0));
             });
             awaitShell(activity, R.string.nav_library, R.id.preview_catalog_card);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);

@@ -27,7 +27,8 @@ class TvShellLayoutTest {
     @Test fun tabNavigationDisarmsExitWithoutReenablingSystemBackEcho() {
         val back = TvBack()
         assertFalse(back.confirmExit(100))
-        assertTrue(back.key(200, true))
+        back.press(200, 4, 1, 200, true)
+        assertTrue(back.release(200, 4, 1, 200, false))
         back.disarmExit()
         assertFalse(back.system(201))
         assertFalse(back.confirmExit(300))
