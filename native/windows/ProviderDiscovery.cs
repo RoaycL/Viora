@@ -161,10 +161,20 @@ internal static class ProviderDiscovery
             StringComparison.OrdinalIgnoreCase) ? Result.Identified : Result.WrongProvider;
     }
 
+    internal enum FixtureLogin { Primary, ReturningClient, OtherAccount }
+
     internal static async Task<(Result Result, FixtureSession? Session)> SignInFixtureAsync(
-        Uri origin, int provider, TimeSpan deadline, CancellationToken cancel)
+        Uri origin, int provider, TimeSpan deadline, CancellationToken cancel, FixtureLogin login = FixtureLogin.Primary)
     {
-        var (result, json) = await RequestAsync(origin, provider, Operation.SignIn, null, deadline, cancel);
+        string? fixtureUser = login switch
+        {
+            FixtureLogin.Primary => "fixture-user",
+            FixtureLogin.ReturningClient => "fixture-returning",
+            FixtureLogin.OtherAccount => "fixture-other",
+            _ => null,
+        };
+        if (fixtureUser is null) return (Result.InvalidEndpoint, null);
+        var (result, json) = await RequestAsync(origin, provider, Operation.SignIn, null, deadline, cancel, fixtureUser);
         using var reply = json;
         if (reply is null) return (result, null);
         var root = reply.RootElement;
@@ -549,7 +559,7 @@ internal static class ProviderDiscovery
 
         using var request = new HttpRequestMessage(operation is Operation.SignIn or Operation.PlaybackInfo ? HttpMethod.Post : HttpMethod.Get, target);
         if (operation == Operation.SignIn)
-            request.Content = new StringContent("""{"Username":"fixture-user","Pw":"fixture-password"}""",
+            request.Content = new StringContent(JsonSerializer.Serialize(new { Username = library, Pw = "fixture-password" }),
                 Encoding.UTF8, "application/json");
         else if (operation == Operation.PlaybackInfo && session is not null)
             request.Content = new StringContent(JsonSerializer.Serialize(new { session.UserId }),

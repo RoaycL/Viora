@@ -11,6 +11,13 @@ cargo build --release --locked --offline --manifest-path native/core/Cargo.toml
 dotnet run --file native/windows/tests/VerifyEmbyPlayback.cs -- native/core/target/release/libviora_core.so native/fixtures/media/loopback.mp4
 ```
 
+The scoped provider fixture also verifies stop and readback on the same synthetic
+server. After a stop, a fresh login for the same account can read the saved
+position using its own token and playback ticket. A different account on the same
+server can select the same item but reads its own progress, not the first
+account's. This tests the account boundary, not real-server persistence or a
+physical-device handoff.
+
 Before connecting the transport to production, reflect the stable client's server prefixes, headers, HTTPS/proxy policy, session binding and media identity, and add a playback path that renders an actual frame using each host's player. Use cancellable operation generations, then reconcile an unknown stop write before any resend. Check Android with the same cases. Next, use a persistently revisioned queue and re-read the server's progress; in-memory revision comparison alone cannot survive shutdown.
 
 

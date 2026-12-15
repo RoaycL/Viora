@@ -22,7 +22,7 @@ sealed class ProviderLoopbackFixture : IDisposable
     private int _stopping;
     private readonly byte[] _clip;
     public Uri BaseUri { get; }
-    private readonly ConcurrentDictionary<string, long> _fixturePositions = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<(string Scenario, string User, string Item), long> _fixturePositions = new();
     public ConcurrentQueue<string> FixtureStopAttempts { get; } = new();
     public ConcurrentQueue<long> Stops { get; } = new();
     public int Redirects => Volatile.Read(ref _redirects);
@@ -50,6 +50,18 @@ sealed class ProviderLoopbackFixture : IDisposable
         try { while (_http.IsListening) _active.Add(ServeAsync(await _http.GetContextAsync())); }
         catch (HttpListenerException) when (Volatile.Read(ref _stopping) != 0) { }
         catch (ObjectDisposedException) when (Volatile.Read(ref _stopping) != 0) { }
+    }
+
+    private static bool TryFixtureLogin(string body, out string login)
+    {
+        login = body switch
+        {
+            """{"Username":"fixture-user","Pw":"fixture-password"}""" => "fixture-user",
+            """{"Username":"fixture-returning","Pw":"fixture-password"}""" => "fixture-returning",
+            """{"Username":"fixture-other","Pw":"fixture-password"}""" => "fixture-other",
+            _ => "",
+        };
+        return login.Length > 0;
     }
 
     private async Task ServeAsync(HttpListenerContext context)
@@ -156,10 +168,19 @@ sealed class ProviderLoopbackFixture : IDisposable
                     else reply.StatusCode = 416;
                     return;
                 }
-                const string viewsPath = "/Users/fixture-user-id/Views";
-                const string itemsPath = "/Users/fixture-user-id/Items";
+                var embyToken = context.Request.Headers["X-Emby-Token"];
+                var authorization = context.Request.Headers["Authorization"];
+                string? token = embyToken;
+                if (token is null && authorization is not null)
+                {
+                    foreach (string candidate in new[] { "fixture-token", "fixture-return-token", "fixture-other-token" })
+                        if (authorization.EndsWith($", Token=\"{candidate}\"", StringComparison.Ordinal)) token = candidate;
+                }
+                string fixtureUserId = token == "fixture-other-token" ? "fixture-other-id" : "fixture-user-id";
+                string viewsPath = $"/Users/{fixtureUserId}/Views";
+                string itemsPath = $"/Users/{fixtureUserId}/Items";
                 const string playbackPath = "/Items/a/PlaybackInfo";
-                const string progressPath = "/Users/fixture-user-id/Items/a";
+                string progressPath = $"/Users/{fixtureUserId}/Items/a";
                 const string stopPath = "/Sessions/Playing/Stopped";
                 bool stop = path.EndsWith(stopPath, StringComparison.Ordinal);
                 bool progress = path.EndsWith(progressPath, StringComparison.Ordinal);
@@ -176,11 +197,12 @@ sealed class ProviderLoopbackFixture : IDisposable
                     bool authorized = isEmby
                         ? embyAuth?.StartsWith("MediaBrowser ", StringComparison.Ordinal) == true &&
                             !embyAuth.Contains("Token=", StringComparison.OrdinalIgnoreCase) &&
-                            jellyfinAuth is null && headers["X-Emby-Token"] == "fixture-token"
+                            jellyfinAuth is null && embyToken == token
                         : jellyfinAuth?.StartsWith("MediaBrowser ", StringComparison.Ordinal) == true &&
-                            jellyfinAuth.EndsWith(", Token=\"fixture-token\"", StringComparison.Ordinal) &&
+                            jellyfinAuth.EndsWith($", Token=\"{token}\"", StringComparison.Ordinal) &&
                             embyAuth is null && headers["X-Emby-Token"] is null;
-                    if (!authorized || context.Request.HttpMethod != (stop || playback ? "POST" : "GET") ||
+                    if (!authorized || token is not ("fixture-token" or "fixture-return-token" or "fixture-other-token") ||
+                        context.Request.HttpMethod != (stop || playback ? "POST" : "GET") ||
                         (!playback && !catalog && !progress && context.Request.Url.Query.Length != 0) ||
                         (viewCase == "valid-emby") != isEmby)
                     {
@@ -207,7 +229,7 @@ sealed class ProviderLoopbackFixture : IDisposable
                             reply.StatusCode = 401;
                             return;
                         }
-                        if (!_fixturePositions.TryAdd(viewCase, 700_010_000L))
+                        if (!_fixturePositions.TryAdd((viewCase, fixtureUserId, "a"), 700_010_000L))
                         {
                             reply.StatusCode = 409;
                             return;
@@ -229,9 +251,9 @@ sealed class ProviderLoopbackFixture : IDisposable
                             "progress-missing" => """{"Id":"a","UserData":{}}""",
                             "progress-wrong-item" => """{"Id":"c","UserData":{"PlaybackPositionTicks":0}}""",
                             "progress-duplicate" => """{"Id":"a","UserData":{"PlaybackPositionTicks":0,"PlaybackPositionTicks":1}}""",
-                            _ when _fixturePositions.TryGetValue(viewCase, out var saved) =>
+                            _ when _fixturePositions.TryGetValue((viewCase, fixtureUserId, "a"), out var saved) =>
                                 JsonSerializer.Serialize(new { Id = "a", UserData = new { PlaybackPositionTicks = saved } }),
-                            _ when isEmby => """{"Id":"a","UserData":{"PlaybackPositionTicks":600000000}}""",
+                            _ when isEmby && fixtureUserId == "fixture-user-id" => """{"Id":"a","UserData":{"PlaybackPositionTicks":600000000}}""",
                             _ => """{"Id":"a","UserData":{"PlaybackPositionTicks":0}}""",
                         };
                         reply.ContentType = "application/json";
@@ -242,9 +264,9 @@ sealed class ProviderLoopbackFixture : IDisposable
                     {
                         var query = context.Request.QueryString;
                         using var body = await JsonDocument.ParseAsync(context.Request.InputStream);
-                        if (query["UserId"] != "fixture-user-id" || query["IsPlayback"] != "true" ||
+                        if (query["UserId"] != fixtureUserId || query["IsPlayback"] != "true" ||
                             query["AutoOpenLiveStream"] != "true" ||
-                            body.RootElement.GetProperty("UserId").GetString() != "fixture-user-id")
+                            body.RootElement.GetProperty("UserId").GetString() != fixtureUserId)
                         {
                             reply.StatusCode = 400;
                             return;
@@ -252,7 +274,13 @@ sealed class ProviderLoopbackFixture : IDisposable
                         if (viewCase == "play-denied") { reply.StatusCode = 401; return; }
                         if (viewCase == "play-slow") await Task.Delay(1200);
                         string info = viewCase == "play-malformed"
-                            ? """{"MediaSources":[{"Id":"second"},{"Id":"second"}]}""" : Valid;
+                            ? """{"MediaSources":[{"Id":"second"},{"Id":"second"}]}"""
+                            : token switch
+                            {
+                                "fixture-return-token" => Valid.Replace("\"visit\"", "\"visit-return\"", StringComparison.Ordinal),
+                                "fixture-other-token" => Valid.Replace("\"visit\"", "\"visit-other\"", StringComparison.Ordinal),
+                                _ => Valid,
+                            };
                         reply.ContentType = "application/json";
                         await reply.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(info));
                         return;
@@ -312,7 +340,7 @@ sealed class ProviderLoopbackFixture : IDisposable
                     identity.Contains("Token=", StringComparison.OrdinalIgnoreCase) ||
                     context.Request.Headers["X-Emby-Token"] is not null ||
                     context.Request.Headers[emby ? "Authorization" : "X-Emby-Authorization"] is not null ||
-                    await payload.ReadToEndAsync() != """{"Username":"fixture-user","Pw":"fixture-password"}""")
+                    !TryFixtureLogin(await payload.ReadToEndAsync(), out string fixtureLogin))
                 {
                     reply.StatusCode = 400;
                     return;
@@ -328,7 +356,12 @@ sealed class ProviderLoopbackFixture : IDisposable
                     "duplicate-token" => """{"AccessToken":"one","AccessToken":"two","User":{"Id":"fixture-user-id"}}""",
                     "invalid-unicode" => """{"AccessToken":"\ud800","User":{"Id":"fixture-user-id"}}""",
                     "oversize" => valid + new string(' ', 32 * 1024),
-                    _ => valid,
+                    _ => fixtureLogin switch
+                    {
+                        "fixture-returning" => """{"AccessToken":"fixture-return-token","User":{"Id":"fixture-user-id"}}""",
+                        "fixture-other" => """{"AccessToken":"fixture-other-token","User":{"Id":"fixture-other-id"}}""",
+                        _ => valid,
+                    },
                 };
                 reply.ContentType = "application/json";
                 await reply.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(response));

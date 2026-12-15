@@ -229,6 +229,37 @@ foreach (var (provider, scenario, result) in new[]
             }
             if (scenario is "valid-emby" or "jellyfin")
             {
+                foreach (var (loginKind, expectedUser, playSession, expectedTicks) in new[]
+                {
+                    (ProviderDiscovery.FixtureLogin.ReturningClient, session.UserId, "visit-return", 700_010_000L),
+                    (ProviderDiscovery.FixtureLogin.OtherAccount, "fixture-other-id", "visit-other", 0L),
+                })
+                {
+                    var freshLogin = await ProviderDiscovery.SignInFixtureAsync(LoginOrigin(scenario), provider,
+                        timeout, default, loginKind);
+                    var fresh = freshLogin.Session ?? throw new InvalidOperationException($"Independent sign-in: {freshLogin.Result}");
+                    Check(fresh.UserId == expectedUser && fresh.Token != session.Token,
+                        "Fresh fixture identity did not have the required account or a distinct session token");
+                    Check(await ProviderDiscovery.ObserveFixtureProgressAsync(fresh, ticket, timeout, default)
+                        is (ProviderDiscovery.Result.StaleSelection, null), "Independent login reused old ticket");
+                    var freshViews = await ProviderDiscovery.ListFixtureViewsAsync(fresh, timeout, default);
+                    var films = freshViews.Views?.SingleOrDefault(row => row.Id == "films")
+                        ?? throw new InvalidOperationException($"Independent views: {freshViews.Result}");
+                    var freshCatalog = await ProviderDiscovery.ListFixtureItemsAsync(fresh, films, timeout, default);
+                    var sameMovie = freshCatalog.Items?.SingleOrDefault(row => row.Id == "a")
+                        ?? throw new InvalidOperationException($"Independent catalog: {freshCatalog.Result}");
+                    var freshInfo = await ProviderDiscovery.ReadFixturePlaybackInfoAsync(fresh, sameMovie,
+                        "second", timeout, default);
+                    var freshTicket = freshInfo.Playback
+                        ?? throw new InvalidOperationException($"Independent playback info: {freshInfo.Result}");
+                    Check(freshTicket.Session == playSession && freshTicket.Version == "second",
+                        "Expected new server playback session for the same version");
+                    Check(await ProviderDiscovery.ObserveFixtureProgressAsync(fresh, freshTicket, timeout, default)
+                        == (ProviderDiscovery.Result.Identified, expectedTicks),
+                        $"{scenario} independent {loginKind} did not read its own progress");
+                }
+                Check(server.FixtureStopAttempts.Count(name => name == scenario) == 1,
+                    "Independent readback sent an unexpected write");
                 var partial = await ProviderDiscovery.ReadFixtureClipAsync(session, ticket, (1024, 1055), timeout, default);
                 Check(partial.Result == ProviderDiscovery.Result.Identified &&
                     partial.Bytes?.SequenceEqual(clip[1024..1056]) == true, "Fixture transfer returned wrong range");
@@ -266,6 +297,7 @@ Console.WriteLine("Provider catalog: both authenticated fixtures verified short 
 
 Console.WriteLine("Provider PlaybackInfo: both fixtures used scoped POST and exact source selection; failure never published a source.");
 
+Console.WriteLine("Provider independent logins: fresh token and playback ticket read saved position; another account on the same server got its own zero.");
 Console.WriteLine("Provider scoped stop: confirmed, rejected and lost acknowledgement reconciled by readback; no duplicate POST.");
 Console.WriteLine("Provider progress: both fixtures read exact account/item ticks; zero distinct from invalid data.");
 Console.WriteLine("Provider fixture stream: verified full and ranged selected bytes, rejected stale scope, redirects, bad headers and deadline.");
