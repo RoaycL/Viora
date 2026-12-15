@@ -130,6 +130,9 @@ foreach (var (provider, scenario, result) in new[]
     (2, "stream-redirect", ProviderDiscovery.Result.Identified),
     (2, "stream-slow", ProviderDiscovery.Result.Identified),
     (2, "stream-stale", ProviderDiscovery.Result.Identified),
+    (2, "progress-missing", ProviderDiscovery.Result.Identified),
+    (2, "progress-wrong-item", ProviderDiscovery.Result.Identified),
+    (2, "progress-duplicate", ProviderDiscovery.Result.Identified),
 })
 {
     var login = await ProviderDiscovery.SignInFixtureAsync(LoginOrigin(scenario), provider, timeout, default);
@@ -165,6 +168,13 @@ foreach (var (provider, scenario, result) in new[]
             Check(info.Playback is null, "Failed PlaybackInfo published a source");
         if (info.Playback is { } ticket)
         {
+            var observed = await ProviderDiscovery.ObserveFixtureProgressAsync(session, ticket, timeout, default);
+            if (scenario.StartsWith("progress-", StringComparison.Ordinal))
+                Check(observed is (ProviderDiscovery.Result.InvalidResponse, null),
+                    $"Invalid progress became a position: {scenario}");
+            else
+                Check(observed == (ProviderDiscovery.Result.Identified, provider == 1 ? 600_000_000L : 0L),
+                    $"Expected exact progress ticks for {scenario}");
             var expected = scenario switch
             {
                 "stream-type" or "stream-range" => ProviderDiscovery.Result.InvalidResponse,
@@ -202,6 +212,8 @@ foreach (var (provider, scenario, result) in new[]
                 var foreignStreamLogin = await ProviderDiscovery.SignInFixtureAsync(LoginOrigin(scenario), provider, timeout, default);
                 Check((await ProviderDiscovery.ReadFixtureClipAsync(foreignStreamLogin.Session!, ticket, null, timeout, default))
                     is (ProviderDiscovery.Result.StaleSelection, null), "Foreign login got fixture bytes");
+                Check(await ProviderDiscovery.ObserveFixtureProgressAsync(foreignStreamLogin.Session!, ticket, timeout, default)
+                    is (ProviderDiscovery.Result.StaleSelection, null), "Foreign login read progress");
                 await ProviderDiscovery.ListFixtureViewsAsync(session, timeout, default);
                 Check((await ProviderDiscovery.ReadFixtureClipAsync(session, ticket, null, timeout, default))
                     is (ProviderDiscovery.Result.StaleSelection, null), "Superseded view got fixture bytes");
@@ -231,6 +243,7 @@ Console.WriteLine("Provider catalog: both authenticated fixtures verified short 
 
 Console.WriteLine("Provider PlaybackInfo: both fixtures used scoped POST and exact source selection; failure never published a source.");
 
+Console.WriteLine("Provider progress: both fixtures read exact account/item ticks; zero distinct from invalid data.");
 Console.WriteLine("Provider fixture stream: verified full and ranged selected bytes, rejected stale scope, redirects, bad headers and deadline.");
 
 var play = await client.ResolveAsync("movie", "viewer", "second", default);

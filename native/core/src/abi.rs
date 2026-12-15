@@ -408,6 +408,42 @@ pub unsafe extern "C" fn viora_fixture_stream_target_v1(
     }
 }
 
+/// Copies one account- and item-specific resume readback target without I/O or credentials.
+///
+/// # Safety
+/// Non-null input and output spans must be valid for the supplied lengths.
+/// Inputs must be readable and output must be writable during the call.
+#[no_mangle]
+pub unsafe extern "C" fn viora_progress_target_v1(
+    provider: i32,
+    prefix: *const u8,
+    prefix_len: u32,
+    user: *const u8,
+    user_len: u32,
+    item: *const u8,
+    item_len: u32,
+    target: *mut u8,
+    capacity: u32,
+) -> i32 {
+    // SAFETY: the caller provides readable user and item spans.
+    let (Some(user), Some(item)) =
+        (unsafe { (provider_id(user, user_len), provider_id(item, item_len)) })
+    else {
+        return -1;
+    };
+    // SAFETY: forwards caller-owned prefix and target spans unchanged.
+    unsafe {
+        copy_provider_target(
+            provider,
+            prefix,
+            prefix_len,
+            target,
+            capacity,
+            ProviderTarget::Progress(user, item),
+        )
+    }
+}
+
 unsafe fn provider_id<'a>(ptr: *const u8, len: u32) -> Option<&'a str> {
     if !(1..=256).contains(&len) || ptr.is_null() {
         return None;
@@ -422,6 +458,7 @@ enum ProviderTarget<'a> {
     Views(&'a str),
     Items(&'a str, &'a str, i32),
     PlaybackInfo(&'a str, &'a str),
+    Progress(&'a str, &'a str),
     FixtureStream(&'a str, &'a str, &'a str, &'a str),
 }
 
@@ -487,6 +524,17 @@ unsafe fn copy_provider_target(
             .and_then(|account| {
                 account
                     .playback_info(item, None)?
+                    .check(&account)
+                    .map(|wire| wire.target.clone())
+            }),
+        ProviderTarget::Progress(user, item) => endpoint
+            .account(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                user,
+            )
+            .and_then(|account| {
+                account
+                    .progress(item)?
                     .check(&account)
                     .map(|wire| wire.target.clone())
             }),

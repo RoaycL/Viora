@@ -157,11 +157,13 @@ sealed class ProviderLoopbackFixture : IDisposable
                 const string viewsPath = "/Users/fixture-user-id/Views";
                 const string itemsPath = "/Users/fixture-user-id/Items";
                 const string playbackPath = "/Items/a/PlaybackInfo";
+                const string progressPath = "/Users/fixture-user-id/Items/a";
+                bool progress = path.EndsWith(progressPath, StringComparison.Ordinal);
                 bool playback = path.EndsWith(playbackPath, StringComparison.Ordinal);
                 bool catalog = path.EndsWith(itemsPath, StringComparison.Ordinal);
-                if (playback || catalog || path.EndsWith(viewsPath, StringComparison.Ordinal))
+                if (progress || playback || catalog || path.EndsWith(viewsPath, StringComparison.Ordinal))
                 {
-                    string resource = playback ? playbackPath : catalog ? itemsPath : viewsPath;
+                    string resource = playback ? playbackPath : catalog ? itemsPath : progress ? progressPath : viewsPath;
                     bool isEmby = path.EndsWith("/emby" + resource, StringComparison.Ordinal);
                     string viewCase = path[prefix.Length..^(resource.Length + (isEmby ? 5 : 0))];
                     var headers = context.Request.Headers;
@@ -175,10 +177,30 @@ sealed class ProviderLoopbackFixture : IDisposable
                             jellyfinAuth.EndsWith(", Token=\"fixture-token\"", StringComparison.Ordinal) &&
                             embyAuth is null && headers["X-Emby-Token"] is null;
                     if (!authorized || context.Request.HttpMethod != (playback ? "POST" : "GET") ||
-                        (!playback && !catalog && context.Request.Url.Query.Length != 0) ||
+                        (!playback && !catalog && !progress && context.Request.Url.Query.Length != 0) ||
                         (viewCase == "valid-emby") != isEmby)
                     {
                         reply.StatusCode = 400;
+                        return;
+                    }
+                    if (progress)
+                    {
+                        string fields = isEmby ? "UserData,UserDataPlayCount,UserDataLastPlayedDate" : "UserData";
+                        if (context.Request.QueryString.Count != 1 || context.Request.QueryString["Fields"] != fields)
+                        {
+                            reply.StatusCode = 400;
+                            return;
+                        }
+                        string body = viewCase switch
+                        {
+                            "progress-missing" => """{"Id":"a","UserData":{}}""",
+                            "progress-wrong-item" => """{"Id":"c","UserData":{"PlaybackPositionTicks":0}}""",
+                            "progress-duplicate" => """{"Id":"a","UserData":{"PlaybackPositionTicks":0,"PlaybackPositionTicks":1}}""",
+                            _ when isEmby => """{"Id":"a","UserData":{"PlaybackPositionTicks":600000000}}""",
+                            _ => """{"Id":"a","UserData":{"PlaybackPositionTicks":0}}""",
+                        };
+                        reply.ContentType = "application/json";
+                        await reply.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(body));
                         return;
                     }
                     if (playback)

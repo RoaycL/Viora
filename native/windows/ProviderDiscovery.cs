@@ -67,7 +67,13 @@ internal static class ProviderDiscovery
         byte[] user, uint userLength, byte[] item, uint itemLength, byte[] source, uint sourceLength,
         byte[] session, uint sessionLength, [Out] byte[] target, uint capacity);
 
-    private enum Operation { Discovery, SignIn, Views, Items, PlaybackInfo }
+    [DllImport("viora_core", EntryPoint = "viora_progress_target_v1", ExactSpelling = true,
+        CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    private static extern int ProgressTarget(int provider, byte[] prefix, uint prefixLength,
+        byte[] user, uint userLength, byte[] item, uint itemLength, [Out] byte[] target, uint capacity);
+
+    private enum Operation { Discovery, SignIn, Views, Items, PlaybackInfo, Progress }
     internal sealed class LibraryView(string id, string name, FixtureSession owner, long revision)
     {
         internal string Id { get; } = id;
@@ -277,6 +283,27 @@ internal static class ProviderDiscovery
         }
     }
 
+    // An observed value does not prove which playback session last wrote it.
+    internal static async Task<(Result Result, long? Ticks)> ObserveFixtureProgressAsync(
+        FixtureSession session, FixturePlayback playback, TimeSpan deadline, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        if (!session.OwnsView(playback.Library)) return (Result.StaleSelection, null);
+        var (result, json) = await RequestAsync(session.Origin, session.Provider,
+            Operation.Progress, session, deadline, cancel, playback.Item);
+        using var reply = json;
+        cancel.ThrowIfCancellationRequested();
+        if (!session.OwnsView(playback.Library)) return (Result.StaleSelection, null);
+        if (reply is null) return (result, null);
+        var row = reply.RootElement;
+        if (!TryText(row, "Id", out var id) || id != playback.Item ||
+            !TryUnique(row, "UserData", out var data) || data.ValueKind != JsonValueKind.Object ||
+            !TryUnique(data, "PlaybackPositionTicks", out var ticks) || ticks.ValueKind != JsonValueKind.Number ||
+            !ticks.TryGetInt64(out long value) || value < 0)
+            return (Result.InvalidResponse, null);
+        return (Result.Identified, value);
+    }
+
     // This only verifies the fixture transfer. The installed player does not use this byte buffer.
     internal static async Task<(Result Result, byte[]? Bytes)> ReadFixtureClipAsync(FixtureSession session,
         FixturePlayback playback, (long From, long To)? range, TimeSpan deadline, CancellationToken cancel)
@@ -400,20 +427,24 @@ internal static class ProviderDiscovery
         if (prefix is null) return (Result.InvalidEndpoint, null);
         var output = new byte[(2048 + 256) * 3 + 64];
         int length;
-        if (operation is Operation.Views or Operation.Items or Operation.PlaybackInfo)
+        if (operation is Operation.Views or Operation.Items or Operation.PlaybackInfo or Operation.Progress)
         {
             if (session is null || session.Token.Length == 0 || !ValidToken(session.Token))
                 return (Result.InvalidResponse, null);
             byte[] user = Encoding.UTF8.GetBytes(session.UserId);
-            if (operation is Operation.Items or Operation.PlaybackInfo)
+            if (operation is Operation.Items or Operation.PlaybackInfo or Operation.Progress)
             {
                 if (library is null) return (Result.InvalidEndpoint, null);
                 byte[] parent = Encoding.UTF8.GetBytes(library);
-                length = operation == Operation.Items
-                    ? ItemsTarget(provider, prefix, (uint)prefix.Length, user, (uint)user.Length,
-                        parent, (uint)parent.Length, offset, output, (uint)output.Length)
-                    : PlaybackTarget(provider, prefix, (uint)prefix.Length, user, (uint)user.Length,
-                        parent, (uint)parent.Length, output, (uint)output.Length);
+                length = operation switch
+                {
+                    Operation.Items => ItemsTarget(provider, prefix, (uint)prefix.Length, user, (uint)user.Length,
+                        parent, (uint)parent.Length, offset, output, (uint)output.Length),
+                    Operation.Progress => ProgressTarget(provider, prefix, (uint)prefix.Length, user,
+                        (uint)user.Length, parent, (uint)parent.Length, output, (uint)output.Length),
+                    _ => PlaybackTarget(provider, prefix, (uint)prefix.Length, user, (uint)user.Length,
+                        parent, (uint)parent.Length, output, (uint)output.Length),
+                };
             }
             else
                 length = ViewsTarget(provider, prefix, (uint)prefix.Length, user, (uint)user.Length,
@@ -438,7 +469,7 @@ internal static class ProviderDiscovery
             request.Content = new StringContent(JsonSerializer.Serialize(new { session.UserId }),
                 Encoding.UTF8, "application/json");
         string authorization = Identity;
-        if ((operation is Operation.Views or Operation.Items or Operation.PlaybackInfo) && session is not null)
+        if ((operation is Operation.Views or Operation.Items or Operation.PlaybackInfo or Operation.Progress) && session is not null)
         {
             if (provider == 1) request.Headers.Add("X-Emby-Token", session.Token);
             else authorization += $", Token=\"{session.Token}\"";
