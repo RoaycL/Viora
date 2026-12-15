@@ -137,6 +137,10 @@ impl<'a> Endpoint<'a> {
         self.before_login("/Users/AuthenticateByName", Method::PostLogin)
     }
 
+    pub(crate) fn stopped_target(&self) -> String {
+        format!("{}{}", self.prefix, STOPPED_PATH)
+    }
+
     fn before_login(&self, path: &str, method: Method<'static>) -> Plan<'_, Self> {
         Plan {
             owner: self,
@@ -343,6 +347,8 @@ impl<'a> Account<'a> {
     }
 }
 
+const STOPPED_PATH: &str = "/Sessions/Playing/Stopped";
+
 pub struct Playback<'a> {
     account: &'a Account<'a>,
     item: &'a str,
@@ -383,7 +389,7 @@ impl<'a> Playback<'a> {
     pub fn stopped(self, position_ms: i64) -> Result<Plan<'a, Account<'a>>, Error> {
         let position_ticks = crate::emby_report_ticks(position_ms).ok_or(Error::InvalidPosition)?;
         Ok(self.account.api(
-            "/Sessions/Playing/Stopped",
+            STOPPED_PATH,
             Method::PostStopped {
                 item_id: self.item,
                 source_id: self.selected.id,

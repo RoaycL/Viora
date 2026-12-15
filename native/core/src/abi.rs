@@ -444,6 +444,31 @@ pub unsafe extern "C" fn viora_progress_target_v1(
     }
 }
 
+/// Copies the stop-report target only. The host binds the authenticated playback and body.
+///
+/// # Safety
+/// The non-null spans must be valid for the supplied lengths, with writable output.
+#[no_mangle]
+pub unsafe extern "C" fn viora_stopped_target_v1(
+    provider: i32,
+    prefix: *const u8,
+    prefix_len: u32,
+    target: *mut u8,
+    capacity: u32,
+) -> i32 {
+    // SAFETY: forwards caller-owned prefix and target spans unchanged.
+    unsafe {
+        copy_provider_target(
+            provider,
+            prefix,
+            prefix_len,
+            target,
+            capacity,
+            ProviderTarget::Stopped,
+        )
+    }
+}
+
 unsafe fn provider_id<'a>(ptr: *const u8, len: u32) -> Option<&'a str> {
     if !(1..=256).contains(&len) || ptr.is_null() {
         return None;
@@ -459,6 +484,7 @@ enum ProviderTarget<'a> {
     Items(&'a str, &'a str, i32),
     PlaybackInfo(&'a str, &'a str),
     Progress(&'a str, &'a str),
+    Stopped,
     FixtureStream(&'a str, &'a str, &'a str, &'a str),
 }
 
@@ -497,6 +523,7 @@ unsafe fn copy_provider_target(
         return -1;
     };
     let path = match operation {
+        ProviderTarget::Stopped => Ok(endpoint.stopped_target()),
         ProviderTarget::Discovery => endpoint
             .public_info()
             .check(&endpoint)

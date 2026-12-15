@@ -22,6 +22,8 @@ sealed class ProviderLoopbackFixture : IDisposable
     private int _stopping;
     private readonly byte[] _clip;
     public Uri BaseUri { get; }
+    private readonly ConcurrentDictionary<string, long> _fixturePositions = new(StringComparer.Ordinal);
+    public ConcurrentQueue<string> FixtureStopAttempts { get; } = new();
     public ConcurrentQueue<long> Stops { get; } = new();
     public int Redirects => Volatile.Read(ref _redirects);
     public TaskCompletionSource CatalogPauseEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -158,12 +160,14 @@ sealed class ProviderLoopbackFixture : IDisposable
                 const string itemsPath = "/Users/fixture-user-id/Items";
                 const string playbackPath = "/Items/a/PlaybackInfo";
                 const string progressPath = "/Users/fixture-user-id/Items/a";
+                const string stopPath = "/Sessions/Playing/Stopped";
+                bool stop = path.EndsWith(stopPath, StringComparison.Ordinal);
                 bool progress = path.EndsWith(progressPath, StringComparison.Ordinal);
                 bool playback = path.EndsWith(playbackPath, StringComparison.Ordinal);
                 bool catalog = path.EndsWith(itemsPath, StringComparison.Ordinal);
-                if (progress || playback || catalog || path.EndsWith(viewsPath, StringComparison.Ordinal))
+                if (stop || progress || playback || catalog || path.EndsWith(viewsPath, StringComparison.Ordinal))
                 {
-                    string resource = playback ? playbackPath : catalog ? itemsPath : progress ? progressPath : viewsPath;
+                    string resource = stop ? stopPath : playback ? playbackPath : catalog ? itemsPath : progress ? progressPath : viewsPath;
                     bool isEmby = path.EndsWith("/emby" + resource, StringComparison.Ordinal);
                     string viewCase = path[prefix.Length..^(resource.Length + (isEmby ? 5 : 0))];
                     var headers = context.Request.Headers;
@@ -176,11 +180,40 @@ sealed class ProviderLoopbackFixture : IDisposable
                         : jellyfinAuth?.StartsWith("MediaBrowser ", StringComparison.Ordinal) == true &&
                             jellyfinAuth.EndsWith(", Token=\"fixture-token\"", StringComparison.Ordinal) &&
                             embyAuth is null && headers["X-Emby-Token"] is null;
-                    if (!authorized || context.Request.HttpMethod != (playback ? "POST" : "GET") ||
+                    if (!authorized || context.Request.HttpMethod != (stop || playback ? "POST" : "GET") ||
                         (!playback && !catalog && !progress && context.Request.Url.Query.Length != 0) ||
                         (viewCase == "valid-emby") != isEmby)
                     {
                         reply.StatusCode = 400;
+                        return;
+                    }
+                    if (stop)
+                    {
+                        FixtureStopAttempts.Enqueue(viewCase);
+                        using var report = await JsonDocument.ParseAsync(context.Request.InputStream);
+                        var fields = report.RootElement;
+                        if (fields.GetProperty("ItemId").GetString() != "a" ||
+                            fields.GetProperty("MediaSourceId").GetString() != "second" ||
+                            fields.GetProperty("PlaySessionId").GetString() != "visit" ||
+                            fields.GetProperty("PlayMethod").GetString() != "DirectPlay" ||
+                            !fields.GetProperty("CanSeek").GetBoolean() ||
+                            fields.GetProperty("PositionTicks").GetInt64() != 700_010_000L)
+                        {
+                            reply.StatusCode = 400;
+                            return;
+                        }
+                        if (viewCase == "stop-denied")
+                        {
+                            reply.StatusCode = 401;
+                            return;
+                        }
+                        if (!_fixturePositions.TryAdd(viewCase, 700_010_000L))
+                        {
+                            reply.StatusCode = 409;
+                            return;
+                        }
+                        if (viewCase == "jellyfin") await Task.Delay(1200);
+                        reply.StatusCode = 204;
                         return;
                     }
                     if (progress)
@@ -196,6 +229,8 @@ sealed class ProviderLoopbackFixture : IDisposable
                             "progress-missing" => """{"Id":"a","UserData":{}}""",
                             "progress-wrong-item" => """{"Id":"c","UserData":{"PlaybackPositionTicks":0}}""",
                             "progress-duplicate" => """{"Id":"a","UserData":{"PlaybackPositionTicks":0,"PlaybackPositionTicks":1}}""",
+                            _ when _fixturePositions.TryGetValue(viewCase, out var saved) =>
+                                JsonSerializer.Serialize(new { Id = "a", UserData = new { PlaybackPositionTicks = saved } }),
                             _ when isEmby => """{"Id":"a","UserData":{"PlaybackPositionTicks":600000000}}""",
                             _ => """{"Id":"a","UserData":{"PlaybackPositionTicks":0}}""",
                         };

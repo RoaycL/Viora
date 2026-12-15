@@ -130,6 +130,7 @@ foreach (var (provider, scenario, result) in new[]
     (2, "stream-redirect", ProviderDiscovery.Result.Identified),
     (2, "stream-slow", ProviderDiscovery.Result.Identified),
     (2, "stream-stale", ProviderDiscovery.Result.Identified),
+    (2, "stop-denied", ProviderDiscovery.Result.Identified),
     (2, "progress-missing", ProviderDiscovery.Result.Identified),
     (2, "progress-wrong-item", ProviderDiscovery.Result.Identified),
     (2, "progress-duplicate", ProviderDiscovery.Result.Identified),
@@ -204,6 +205,28 @@ foreach (var (provider, scenario, result) in new[]
                 Check(transfer.Bytes?.SequenceEqual(clip) == true, "Fixture transfer returned wrong bytes");
             else
                 Check(transfer.Bytes is null, "Failed transfer published bytes");
+            if (scenario is "valid-emby" or "jellyfin" or "stop-denied")
+            {
+                Check(await ProviderDiscovery.ReportFixtureStopAsync(session, ticket, -1, timeout, default)
+                    == ProviderDiscovery.StopResult.Invalid, "Invalid stop should not consume the ticket");
+                var expectedStop = scenario switch
+                {
+                    "jellyfin" => ProviderDiscovery.StopResult.Unknown,
+                    "stop-denied" => ProviderDiscovery.StopResult.Rejected,
+                    _ => ProviderDiscovery.StopResult.Confirmed,
+                };
+                var stop = await ProviderDiscovery.ReportFixtureStopAsync(session, ticket, 70_001,
+                    scenario == "jellyfin" ? TimeSpan.FromMilliseconds(450) : timeout, default);
+                Check(stop == expectedStop, $"{scenario} stop: expected {expectedStop}, got {stop}");
+                var readback = await ProviderDiscovery.ObserveFixtureProgressAsync(session, ticket, timeout, default);
+                Check(readback == (ProviderDiscovery.Result.Identified, scenario == "stop-denied" ? 0L : 700_010_000L),
+                    $"{scenario} readback must reflect exactly the accepted server position");
+                var reissued = await ProviderDiscovery.ReadFixturePlaybackInfoAsync(session, rows[0], "second", timeout, default);
+                Check(reissued.Playback is { } && await ProviderDiscovery.ReportFixtureStopAsync(
+                    session, reissued.Playback, 70_001, timeout, default) == ProviderDiscovery.StopResult.AlreadyDispatched,
+                    "A reissued ticket caused a second stop write");
+                Check(server.FixtureStopAttempts.Count(name => name == scenario) == 1, "Unexpected stop count");
+            }
             if (scenario is "valid-emby" or "jellyfin")
             {
                 var partial = await ProviderDiscovery.ReadFixtureClipAsync(session, ticket, (1024, 1055), timeout, default);
@@ -243,6 +266,7 @@ Console.WriteLine("Provider catalog: both authenticated fixtures verified short 
 
 Console.WriteLine("Provider PlaybackInfo: both fixtures used scoped POST and exact source selection; failure never published a source.");
 
+Console.WriteLine("Provider scoped stop: confirmed, rejected and lost acknowledgement reconciled by readback; no duplicate POST.");
 Console.WriteLine("Provider progress: both fixtures read exact account/item ticks; zero distinct from invalid data.");
 Console.WriteLine("Provider fixture stream: verified full and ranged selected bytes, rejected stale scope, redirects, bad headers and deadline.");
 

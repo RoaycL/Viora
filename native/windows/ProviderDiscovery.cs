@@ -73,6 +73,17 @@ internal static class ProviderDiscovery
     private static extern int ProgressTarget(int provider, byte[] prefix, uint prefixLength,
         byte[] user, uint userLength, byte[] item, uint itemLength, [Out] byte[] target, uint capacity);
 
+    [DllImport("viora_core", EntryPoint = "viora_stopped_target_v1", ExactSpelling = true,
+        CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    private static extern int StoppedTarget(int provider, byte[] prefix, uint prefixLength,
+        [Out] byte[] target, uint capacity);
+
+    [DllImport("viora_core", EntryPoint = "viora_report_ticks_v1", ExactSpelling = true,
+        CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    private static extern long ReportTicks(long positionMs);
+
     private enum Operation { Discovery, SignIn, Views, Items, PlaybackInfo, Progress }
     internal sealed class LibraryView(string id, string name, FixtureSession owner, long revision)
     {
@@ -112,6 +123,19 @@ internal static class ProviderDiscovery
                 if (_requestedViews != revision) return false;
                 _publishedViews = revision;
                 return true;
+            }
+        }
+
+        // One write per provider play session, even if it is resolved into a second ticket.
+        private readonly HashSet<string> _reportedStops = new(StringComparer.Ordinal);
+
+        internal StopResult? ReserveFixtureStop(FixturePlayback playback)
+        {
+            lock (_viewsGate)
+            {
+                if (!OwnsView(playback.Library)) return StopResult.StaleSelection;
+                return _reportedStops.Add(playback.Session!)
+                    ? null : StopResult.AlreadyDispatched;
             }
         }
 
@@ -304,6 +328,57 @@ internal static class ProviderDiscovery
         return (Result.Identified, value);
     }
 
+    internal enum StopResult { Confirmed, Rejected, Unknown, Invalid, StaleSelection, AlreadyDispatched }
+
+    internal static async Task<StopResult> ReportFixtureStopAsync(FixtureSession session,
+        FixturePlayback playback, long positionMs, TimeSpan deadline, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        if (!session.OwnsView(playback.Library)) return StopResult.StaleSelection;
+        long ticks = ReportTicks(positionMs);
+        if (ticks < 0 || playback.DurationMs is long duration && positionMs > duration ||
+            string.IsNullOrEmpty(playback.Session)) return StopResult.Invalid;
+
+        var origin = session.Origin;
+        byte[]? prefix = LoopbackPrefix(origin, session.Provider);
+        if (prefix is null || session.Token.Length == 0 || !ValidToken(session.Token))
+            return StopResult.Invalid;
+        var output = new byte[2048 * 3 + 64];
+        int length = StoppedTarget(session.Provider, prefix, (uint)prefix.Length, output, (uint)output.Length);
+        if (length <= 0 || length > output.Length) return StopResult.Invalid;
+        var target = new Uri(origin, Encoding.ASCII.GetString(output, 0, length));
+        if (!SameOrigin(origin, target)) return StopResult.Invalid;
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, target)
+        {
+            Content = new StringContent(JsonSerializer.Serialize(new
+            {
+                ItemId = playback.Item, MediaSourceId = playback.Version, PlaySessionId = playback.Session,
+                PositionTicks = ticks, CanSeek = true, PlayMethod = "DirectPlay",
+            }), Encoding.UTF8, "application/json"),
+        };
+        AttachApiIdentity(request, session.Provider, session);
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        budget.CancelAfter(deadline);
+        cancel.ThrowIfCancellationRequested();
+        var reservation = session.ReserveFixtureStop(playback);
+        if (reservation is { } blocked) return blocked;
+        // Once reserved, failure to receive a response does not permit a second POST.
+        try
+        {
+            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, budget.Token);
+            return (int)response.StatusCode switch
+            {
+                204 => StopResult.Confirmed,
+                400 or 401 or 403 or 404 => StopResult.Rejected,
+                _ => StopResult.Unknown,
+            };
+        }
+        catch (OperationCanceledException) { return StopResult.Unknown; }
+        catch (HttpRequestException) { return StopResult.Unknown; }
+        catch (IOException) { return StopResult.Unknown; }
+    }
+
     // This only verifies the fixture transfer. The installed player does not use this byte buffer.
     internal static async Task<(Result Result, byte[]? Bytes)> ReadFixtureClipAsync(FixtureSession session,
         FixturePlayback playback, (long From, long To)? range, TimeSpan deadline, CancellationToken cancel)
@@ -418,6 +493,17 @@ internal static class ProviderDiscovery
         return Encoding.UTF8.GetBytes(Uri.UnescapeDataString(rawPath));
     }
 
+    private static void AttachApiIdentity(HttpRequestMessage request, int provider, FixtureSession? session)
+    {
+        string identity = Identity;
+        if (session is not null)
+        {
+            if (provider == 1) request.Headers.Add("X-Emby-Token", session.Token);
+            else identity += $", Token=\"{session.Token}\"";
+        }
+        request.Headers.Add(provider == 1 ? "X-Emby-Authorization" : "Authorization", identity);
+    }
+
     private static async Task<(Result Result, JsonDocument? Json)> RequestAsync(
         Uri origin, int provider, Operation operation, FixtureSession? session,
         TimeSpan deadline, CancellationToken cancel, string? library = null, int offset = 0)
@@ -468,13 +554,8 @@ internal static class ProviderDiscovery
         else if (operation == Operation.PlaybackInfo && session is not null)
             request.Content = new StringContent(JsonSerializer.Serialize(new { session.UserId }),
                 Encoding.UTF8, "application/json");
-        string authorization = Identity;
-        if ((operation is Operation.Views or Operation.Items or Operation.PlaybackInfo or Operation.Progress) && session is not null)
-        {
-            if (provider == 1) request.Headers.Add("X-Emby-Token", session.Token);
-            else authorization += $", Token=\"{session.Token}\"";
-        }
-        request.Headers.Add(provider == 1 ? "X-Emby-Authorization" : "Authorization", authorization);
+        AttachApiIdentity(request, provider, operation is Operation.Views or Operation.Items or
+            Operation.PlaybackInfo or Operation.Progress ? session : null);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         budget.CancelAfter(deadline);
         try
