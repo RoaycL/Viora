@@ -53,6 +53,42 @@ catch (OperationCanceledException) when (discoveryCancel.IsCancellationRequested
 Console.WriteLine("Provider discovery: Rust targets and tokenless HTTP passed for both fixtures; timeout, redirect and invalid responses rejected.");
 
 
+Uri LoginOrigin(string scenario) => new(server.BaseUri, $"login/{scenario}/");
+foreach (var (provider, scenario) in new[] { (1, "valid-emby"), (2, "jellyfin") })
+{
+    var uri = LoginOrigin(scenario);
+    var (result, session) = await ProviderDiscovery.SignInFixtureAsync(uri, provider, timeout, default);
+    Check(result == ProviderDiscovery.Result.Identified && session is not null &&
+        session.Origin == uri && session.Provider == provider &&
+        session.UserId == "fixture-user-id" && session.Token == "fixture-token", $"fixture login {scenario} lost account scope ({result})");
+}
+foreach (var (scenario, result) in new[]
+{
+    ("denied", ProviderDiscovery.Result.Rejected),
+    ("redirect", ProviderDiscovery.Result.Rejected),
+    ("business-error", ProviderDiscovery.Result.InvalidResponse),
+    ("missing-user", ProviderDiscovery.Result.InvalidResponse),
+    ("duplicate-token", ProviderDiscovery.Result.InvalidResponse),
+    ("invalid-unicode", ProviderDiscovery.Result.InvalidResponse),
+    ("oversize", ProviderDiscovery.Result.InvalidResponse),
+    ("slow", ProviderDiscovery.Result.TimedOut),
+})
+{
+    var got = await ProviderDiscovery.SignInFixtureAsync(LoginOrigin(scenario), 2,
+        scenario == "slow" ? TimeSpan.FromMilliseconds(250) : timeout, default);
+    Check(got.Result == result && got.Session is null, $"login {scenario} did not fail closed as {result}");
+}
+var foreign = await ProviderDiscovery.SignInFixtureAsync(new Uri("https://example.invalid/"), 2, timeout, default);
+Check(foreign.Result == ProviderDiscovery.Result.InvalidEndpoint && foreign.Session is null && server.Redirects == 0,
+    "login followed a redirect or allowed a nonfixture origin");
+try
+{
+    await ProviderDiscovery.SignInFixtureAsync(LoginOrigin("jellyfin"), 2, timeout, discoveryCancel.Token);
+    throw new InvalidOperationException("Sign-in ignored caller cancellation.");
+}
+catch (OperationCanceledException) when (discoveryCancel.IsCancellationRequested) { }
+Console.WriteLine("Provider sign-in: real loopback POST passed for both fixtures; invalid sessions never published.");
+
 var play = await client.ResolveAsync("movie", "viewer", "second", default);
 Check(play.Version == "second" && play.Session == "visit" && play.DurationMs == 120_003, "exact version/ticks");
 Check((await client.FetchFixtureClipAsync(play, null)).SequenceEqual(clip), "selected clip bytes");
@@ -241,6 +277,49 @@ sealed class Fixture : IDisposable
                 byte[] discoveryBytes = Encoding.UTF8.GetBytes(discovery);
                 reply.ContentType = "application/json";
                 await reply.OutputStream.WriteAsync(discoveryBytes);
+                return;
+            }
+
+            if (path.StartsWith("/fixture/login/", StringComparison.Ordinal))
+            {
+                const string prefix = "/fixture/login/";
+                const string suffix = "/Users/AuthenticateByName";
+                bool emby = path.EndsWith("/emby" + suffix, StringComparison.Ordinal);
+                int tail = suffix.Length + (emby ? 5 : 0);
+                if (!path.EndsWith(suffix, StringComparison.Ordinal) || path.Length <= prefix.Length + tail)
+                {
+                    reply.StatusCode = 400;
+                    return;
+                }
+                string scenario = path[prefix.Length..^tail];
+                string? identity = context.Request.Headers[emby ? "X-Emby-Authorization" : "Authorization"];
+                using var payload = new StreamReader(context.Request.InputStream, Encoding.UTF8);
+                if (context.Request.HttpMethod != "POST" || context.Request.Url.Query.Length != 0 ||
+                    (scenario == "valid-emby") != emby || identity is null ||
+                    !identity.StartsWith("MediaBrowser ", StringComparison.Ordinal) ||
+                    identity.Contains("Token=", StringComparison.OrdinalIgnoreCase) ||
+                    context.Request.Headers["X-Emby-Token"] is not null ||
+                    context.Request.Headers[emby ? "Authorization" : "X-Emby-Authorization"] is not null ||
+                    await payload.ReadToEndAsync() != """{"Username":"fixture-user","Pw":"fixture-password"}""")
+                {
+                    reply.StatusCode = 400;
+                    return;
+                }
+                if (scenario == "denied") { reply.StatusCode = 401; return; }
+                if (scenario == "redirect") { reply.Redirect(new Uri(BaseUri, "redirect-target").AbsoluteUri); return; }
+                if (scenario == "slow") await Task.Delay(1200);
+                const string valid = """{"AccessToken":"fixture-token","User":{"Id":"fixture-user-id"}}""";
+                string response = scenario switch
+                {
+                    "business-error" => """{"AccessToken":"fixture-token","User":{"Id":"fixture-user-id"},"ErrorCode":"denied"}""",
+                    "missing-user" => """{"AccessToken":"fixture-token"}""",
+                    "duplicate-token" => """{"AccessToken":"one","AccessToken":"two","User":{"Id":"fixture-user-id"}}""",
+                    "invalid-unicode" => """{"AccessToken":"\ud800","User":{"Id":"fixture-user-id"}}""",
+                    "oversize" => valid + new string(' ', 32 * 1024),
+                    _ => valid,
+                };
+                reply.ContentType = "application/json";
+                await reply.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(response));
                 return;
             }
 
