@@ -52,3 +52,11 @@ loopback, requires an actual MediaPlayer video-frame event, and uses Windows'
 own thumbnail decoder to reject blank frames separately. This is a headless
 decoder/playback gate, not a visible WinUI window or physical-device UI test.
 It does not open any account, install the app, or expose a server beyond loopback.
+
+The Windows native transport also exercises tokenless Emby/Jellyfin discovery
+at `/System/Info/Public`. The Rust C boundary builds the exact relative target,
+including the Emby suffix and reverse-proxy path. The isolated fixture verifies
+both product identities and rejects redirects, invalid or oversized responses,
+path separators encoded as data, timeouts and caller cancellation. This gate
+only accepts HTTP on 127.0.0.1, does not attach credentials or save anything,
+and does not enable connection from the server-draft UI.

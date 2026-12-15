@@ -36,6 +36,13 @@ int32_t viora_playback_buffer_bytes_v1(int32_t requested_mib, int64_t heap_bytes
  * 0 valid, -1 unknown provider, -2 label length outside 1–256 bytes. */
 int32_t viora_provider_draft_v1(int32_t provider_code, int32_t label_utf8_bytes);
 
+/* UTF-8 prefix up to 2048 bytes; host rejects encoded separators before
+ * decoding. Provider codes: Emby 1, Jellyfin 2. Caller owns readable input
+ * and writable output spans. Returns bytes written (no trailing NUL),
+ * -1 invalid input or -2 short/absent output; never writes on failure. */
+int32_t viora_public_info_target_v1(int32_t provider, const uint8_t *prefix,
+                                    uint32_t prefix_len, uint8_t *target, uint32_t capacity);
+
 #ifdef __cplusplus
 }
 #endif

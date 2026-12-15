@@ -197,3 +197,107 @@ pub extern "C" fn viora_provider_draft_v1(provider_code: i32, label_utf8_bytes: 
         Err(error) => error as i32,
     }
 }
+
+/// Copies a public-discovery GET target into a caller-owned buffer.
+/// No host, credentials or opaque Rust state cross the boundary.
+///
+/// # Safety
+/// Non-null input and output spans must be valid for the supplied lengths.
+/// Input must be readable and output must be writable during the call.
+#[no_mangle]
+pub unsafe extern "C" fn viora_public_info_target_v1(
+    provider: i32,
+    prefix: *const u8,
+    prefix_len: u32,
+    target: *mut u8,
+    capacity: u32,
+) -> i32 {
+    use crate::emby_requests::Endpoint;
+    use crate::provider_config::ProviderRouteV1;
+
+    let provider = match provider {
+        1 => "emby",
+        2 => "jellyfin",
+        _ => return -1,
+    };
+    if prefix_len > 2048 || (prefix_len > 0 && prefix.is_null()) {
+        return -1;
+    }
+    // SAFETY: the caller supplies a readable input span of prefix_len bytes.
+    let input = if prefix_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(prefix, prefix_len as usize) }
+    };
+    let Ok(path) = std::str::from_utf8(input) else {
+        return -1;
+    };
+    let Ok(route) = ProviderRouteV1::validate(provider, &["line"], Some("line")) else {
+        return -1;
+    };
+    let Ok(endpoint) = Endpoint::new(&route, "server", "line", path) else {
+        return -1;
+    };
+    let plan = endpoint.public_info();
+    let Ok(wire) = plan.check(&endpoint) else {
+        return -1;
+    };
+    let bytes = wire.target.as_bytes();
+    if target.is_null() || (capacity as usize) < bytes.len() {
+        return -2;
+    }
+    // SAFETY: the caller supplies a writable span of capacity bytes. The
+    // allocation backing bytes is distinct from both caller-owned spans.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), target, bytes.len()) };
+    bytes.len() as i32
+}
+
+#[cfg(test)]
+mod discovery_test {
+    use super::viora_public_info_target_v1;
+
+    #[test]
+    fn copies_exact_target_and_leaves_output_untouched_on_error() {
+        let mut dst = [0xAA; 96];
+        for (provider, prefix, want) in [
+            (1, "/media", "/media/emby/System/Info/Public"),
+            (1, "/media/EMBY", "/media/EMBY/System/Info/Public"),
+            (2, "/媒体", "/%E5%AA%92%E4%BD%93/System/Info/Public"),
+            (2, "", "/System/Info/Public"),
+        ] {
+            dst.fill(0xAA);
+            let len = unsafe {
+                viora_public_info_target_v1(
+                    provider,
+                    prefix.as_ptr(),
+                    prefix.len() as u32,
+                    dst.as_mut_ptr(),
+                    dst.len() as u32,
+                )
+            };
+            assert_eq!(len as usize, want.len());
+            assert_eq!(&dst[..want.len()], want.as_bytes());
+            assert_eq!(dst[want.len()], 0xAA);
+        }
+        dst.fill(0xAA);
+        for (provider, prefix, capacity, error) in [
+            (3, b"/media".as_slice(), 96, -1),
+            (1, b"/a/../b".as_slice(), 96, -1),
+            (1, b"/a%2fb".as_slice(), 96, -1),
+            (2, b"/\xff".as_slice(), 96, -1),
+            (1, b"/media".as_slice(), 2, -2),
+        ] {
+            let n = unsafe {
+                viora_public_info_target_v1(
+                    provider,
+                    prefix.as_ptr(),
+                    prefix.len() as u32,
+                    dst.as_mut_ptr(),
+                    capacity,
+                )
+            };
+            assert_eq!(n, error);
+            assert_eq!(dst, [0xAA; 96]);
+        }
+    }
+}

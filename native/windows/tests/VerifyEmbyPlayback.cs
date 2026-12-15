@@ -1,5 +1,6 @@
 #!/usr/bin/env dotnet
 #:include EmbyPlaybackFixtureClient.cs
+#:include ../ProviderDiscovery.cs
 #:property PublishAot=false
 using System.Collections.Concurrent;
 using System.Net;
@@ -22,6 +23,36 @@ Check(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(clip)).Eq
 using var server = new Fixture(clip);
 using var client = new Client(server.BaseUri, "synthetic", TimeSpan.FromSeconds(5));
 using var shortDeadline = new Client(server.BaseUri, "synthetic", TimeSpan.FromMilliseconds(250));
+
+using var discoveryCancel = new CancellationTokenSource();
+var timeout = TimeSpan.FromSeconds(5);
+Uri ProbeOrigin(string scenario) => new(server.BaseUri, $"probe/{scenario}/");
+async Task CheckProbe(string scenario, int provider, ProviderDiscovery.Result expected, TimeSpan? budget = null) =>
+    Check(await ProviderDiscovery.ProbeAsync(ProbeOrigin(scenario), provider, budget ?? timeout, default) == expected,
+        $"Discovery {scenario} did not report {expected}");
+await CheckProbe("valid-emby", 1, ProviderDiscovery.Result.Identified);
+await CheckProbe("jellyfin", 2, ProviderDiscovery.Result.Identified);
+await CheckProbe("wrong", 2, ProviderDiscovery.Result.WrongProvider);
+await CheckProbe("invalid", 2, ProviderDiscovery.Result.InvalidResponse);
+await CheckProbe("oversize", 2, ProviderDiscovery.Result.InvalidResponse);
+await CheckProbe("oversize-chunked", 2, ProviderDiscovery.Result.InvalidResponse);
+await CheckProbe("redirect", 1, ProviderDiscovery.Result.Rejected);
+Check(server.Redirects == 0, "discovery followed redirect");
+await CheckProbe("slow", 2, ProviderDiscovery.Result.TimedOut, TimeSpan.FromMilliseconds(250));
+Check(await ProviderDiscovery.ProbeAsync(new Uri("https://example.invalid/"), 1, timeout, default)
+    == ProviderDiscovery.Result.InvalidEndpoint, "discovery allowed a non-loopback origin");
+Check(await ProviderDiscovery.ProbeAsync(new Uri(server.BaseUri, "probe/a%2Fb/"), 2, timeout, default)
+    == ProviderDiscovery.Result.InvalidEndpoint, "discovery allowed an encoded path separator");
+discoveryCancel.Cancel();
+try
+{
+    await ProviderDiscovery.ProbeAsync(ProbeOrigin("valid-emby"), 1, timeout, discoveryCancel.Token);
+    throw new InvalidOperationException("Discovery ignored caller cancellation.");
+}
+catch (OperationCanceledException) when (discoveryCancel.IsCancellationRequested) { }
+Console.WriteLine("Provider discovery: Rust targets and tokenless HTTP passed for both fixtures; timeout, redirect and invalid responses rejected.");
+
+
 var play = await client.ResolveAsync("movie", "viewer", "second", default);
 Check(play.Version == "second" && play.Session == "visit" && play.DurationMs == 120_003, "exact version/ticks");
 Check((await client.FetchFixtureClipAsync(play, null)).SequenceEqual(clip), "selected clip bytes");
@@ -158,7 +189,7 @@ sealed class Fixture : IDisposable
 
     private async Task ServeAsync(HttpListenerContext context)
     {
-        using var reply = context.Response;
+        var reply = context.Response;
         // Keep protocol cases independent: a deliberately unread oversized
         // response must not influence which connection serves the next case.
         reply.KeepAlive = false;
@@ -166,6 +197,53 @@ sealed class Fixture : IDisposable
         string json = Valid;
         try
         {
+            if (path.StartsWith("/fixture/probe/", StringComparison.Ordinal))
+            {
+                bool emby = path.EndsWith("/emby/System/Info/Public", StringComparison.Ordinal);
+                string tail = emby ? "/emby/System/Info/Public" : "/System/Info/Public";
+                if (context.Request.HttpMethod != "GET" || !path.EndsWith(tail, StringComparison.Ordinal) ||
+                    path.Length <= "/fixture/probe/".Length + tail.Length ||
+                    context.Request.Headers["X-Emby-Token"] is not null || context.Request.Url.Query.Length != 0)
+                {
+                    reply.StatusCode = 400;
+                    return;
+                }
+                string scenario = path["/fixture/probe/".Length..^tail.Length];
+                string? identity = context.Request.Headers[emby ? "X-Emby-Authorization" : "Authorization"];
+                if (identity is null || !identity.StartsWith("MediaBrowser ", StringComparison.Ordinal) ||
+                    identity.Contains("Token=", StringComparison.OrdinalIgnoreCase) ||
+                    context.Request.Headers[emby ? "Authorization" : "X-Emby-Authorization"] is not null ||
+                    (scenario is "valid-emby" or "redirect") != emby)
+                {
+                    reply.StatusCode = 400;
+                    return;
+                }
+                if (scenario == "redirect")
+                {
+                    reply.Redirect(new Uri(BaseUri, "redirect-target").AbsoluteUri);
+                    return;
+                }
+                if (scenario == "slow") await Task.Delay(1200);
+                if (scenario is "oversize" or "oversize-chunked")
+                {
+                    var invalid = new byte[32 * 1024 + 1];
+                    if (scenario == "oversize-chunked") reply.SendChunked = true;
+                    else reply.ContentLength64 = invalid.Length;
+                    await reply.OutputStream.WriteAsync(invalid);
+                    return;
+                }
+                string discovery = scenario switch
+                {
+                    "valid-emby" or "wrong" => """{"ProductName":"Emby Server","Id":"fake"}""",
+                    "invalid" => """{"ProductName":"Jellyfin Server","Id":""}""",
+                    _ => """{"ProductName":"Jellyfin Server","Id":"fake"}""",
+                };
+                byte[] discoveryBytes = Encoding.UTF8.GetBytes(discovery);
+                reply.ContentType = "application/json";
+                await reply.OutputStream.WriteAsync(discoveryBytes);
+                return;
+            }
+
             if (path.EndsWith("/redirect-target"))
             {
                 Interlocked.Increment(ref _redirects);
@@ -257,6 +335,8 @@ sealed class Fixture : IDisposable
                         {
                             if (scenario == "cancel") CatalogPauseEntered.TrySetResult();
                             await Task.Delay(900);
+                            reply.StatusCode = 503;
+                            return;
                         }
                         json = scenario switch
                         {
@@ -348,16 +428,28 @@ sealed class Fixture : IDisposable
             if (!reply.SendChunked) reply.ContentLength64 = bytes.Length;
             await reply.OutputStream.WriteAsync(bytes);
         }
-        catch (HttpListenerException) { } // Fixture's intentional client cancellation.
+        catch (HttpListenerException) { reply.Abort(); } // Fixture's intentional client cancellation.
         catch (ObjectDisposedException) { } // Shutdown before delay expires.
+        finally
+        {
+            // Cancellation can surface when a chunked response is closed,
+            // not just while its body is written (notably on Windows).
+            try { reply.Close(); }
+            catch (HttpListenerException) { }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException error) { throw new InvalidOperationException("Fixture response close: " + path, error); }
+        }
     }
 
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _stopping, 1) != 0) return;
-        _http.Stop();
-        _listen.GetAwaiter().GetResult();
-        Task.WhenAll(_active).GetAwaiter().GetResult();
-        _http.Close();
+        try { Task.WhenAll(_active).WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult(); }
+        finally
+        {
+            _http.Stop();
+            _listen.GetAwaiter().GetResult();
+            _http.Close();
+        }
     }
 }
