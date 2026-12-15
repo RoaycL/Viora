@@ -36,10 +36,22 @@ Rust 持有业务规则和状态，不接收视频帧；原生 UI 连接本机�
 
 ## 当前原生外壳覆盖
 
-Windows 原生预览使用 2240 设计宽度与 0.6 最小缩放，沿用左侧导航、右上角搜索和 MiSans 字体。导航展开覆盖内容，不推挤页面；首页已连到本地播放器，关闭播放器回到首页。Android TV 使用原版顶部标签顺序，保留 280 ms 焦点切页、搜索必须确认、返回首页及本地播放入口。右上角只显示本机时间，不模拟服务器在线状态。
+Windows 原生预览使用 2240 设计宽度与 0.6 最小缩放，沿用左侧导航、右上角搜索和 MiSans 字体。导航展开覆盖内容，不推挤页面；首页已连到本地播放器，关闭播放器回到原页面。Android TV 使用原版顶部标签顺序，保留 280 ms 焦点切页、搜索必须确认、返回首页及本地播放入口。右上角只显示本机时间，不模拟服务器在线状态。
 
-两端收藏、观看记录、下载、搜索只显示未接入提示。资源库及设置有下文所述的局部功能，未达到完整对等。原版画廊、实时磨砂、动态状态、数据、模拟器/真机截图对照仍需迁移或核验。现有外壳不代表视觉或功能等同，也不替换稳定版。
+两端收藏、下载、搜索以及电视端观看记录只显示未接入提示。Windows 观看记录仅列本次会话的本地视频。资源库及设置有下文所述的局部功能，未达到完整对等。原版画廊、实时磨砂、动态状态、数据、模拟器/真机截图对照仍需迁移或核验。现有外壳不代表视觉或功能等同，也不替换稳定版。
 
+
+### Windows：按原版行为核对
+
+以下是源码差距，不是实机验收结果。原生入口见 [ShellWindow.cs](../native/windows/ShellWindow.cs) 和 [PlayerWindow.xaml.cs](../native/windows/PlayerWindow.xaml.cs)。
+
+| 项目 | 原版行为与来源 | WinUI 3 预览及差距 |
+| --- | --- | --- |
+| 收藏 | [分组、海报与失败提示](../lib/features/collections/collections_pages.dart#L21)，[详情切换并在失败时回滚](../lib/features/detail/item_detail_page.dart#L588) | 只有入口；多服合并、筛选、增删及失败反馈都未接入。 |
+| 观看记录 | [继续观看与最近看过分组，剧集去重、横卡](../lib/features/collections/collections_pages.dart#L75) | [会话内本地列表](../native/windows/LocalHistory.cs)可重开并使用[原生断点](../native/windows/PlayerWindow.Resume.cs)。无服务器同步、持久列表、剧集定位或横卡还原。 |
+| 下载 | [账号与儿童模式筛选、限速、暂停/继续、删除、离线播放](../lib/features/downloads/downloads_page.dart#L47) | 只有入口。打开本地视频不等于有离线下载队列。 |
+| 设置 | [分类和搜索](../lib/features/settings/settings_page.dart#L1008)、[播放设置](../lib/features/settings/settings_page.dart#L478) | 只接入 5/10/15/30 秒步长。设置搜索、其它分类和旧配置迁移未接入。 |
+| 键鼠 | [导航与返回](../lib/app/shell.dart#L154)、[播放快捷键](../lib/features/player/player_page.dart#L2143)、[滚轮、双击与右键](../lib/features/player/player_page.dart#L3017) | 已接入导航、侧键返回、键盘跳转。原版的音量、全屏、小窗快捷键及鼠标控制层未完整实现；系统控件不算一致性证据。 |
 
 ## 快进 / 快退步长
 

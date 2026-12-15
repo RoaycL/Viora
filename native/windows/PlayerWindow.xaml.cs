@@ -28,13 +28,15 @@ public sealed partial class PlayerWindow : Window
 
     private readonly KeyboardSeek _preview = new();
     private readonly Func<long> _getSeekStepMs;
+    private readonly Action<LocalHistory.Video?>? _remember;
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _seekTimer;
 
     public PlayerWindow() : this(static () => SeekPreference.Default * 1000L) { }
 
-    internal PlayerWindow(Func<long> getSeekStepMs)
+    internal PlayerWindow(Func<long> getSeekStepMs, Action<LocalHistory.Video?>? remember = null)
     {
         _getSeekStepMs = getSeekStepMs;
+        _remember = remember;
         InitializeComponent();
         try { SeekPosition.CheckAbi(); }
         catch (Exception failure) when (failure is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
@@ -56,7 +58,7 @@ public sealed partial class PlayerWindow : Window
 
     private async void OpenFile(object sender, RoutedEventArgs args) => await ChooseFileAsync();
 
-    internal async System.Threading.Tasks.Task ChooseFileAsync(string? selectedPath = null)
+    internal async System.Threading.Tasks.Task ChooseFileAsync(string? selectedPath = null, LocalHistory.Video? replay = null)
     {
         if (!OpenButton.IsEnabled || _closed) return;
         CancelPreview();
@@ -64,6 +66,7 @@ public sealed partial class PlayerWindow : Window
         int request = ++_request;
         try
         {
+            if (replay is not null) selectedPath = replay.FilePath;
             if (selectedPath is null)
             {
                 var picker = new FileOpenPicker(AppWindow.Id);
@@ -74,7 +77,7 @@ public sealed partial class PlayerWindow : Window
 
             // Do not replace the playing file on picker cancellation or a failed lookup.
             var file = await StorageFile.GetFileFromPathAsync(selectedPath);
-            if (request == _request) await ChooseStart(file, request);
+            if (request == _request) await ChooseStart(file, request, replay);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -123,7 +126,8 @@ public sealed partial class PlayerWindow : Window
     }
 #endif
 
-    private void Start(Func<MediaSource> createSource, LocalBookmark? bookmark, long startMs)
+    private void Start(Func<MediaSource> createSource, LocalBookmark? bookmark, long startMs,
+        LocalHistory.Video? video = null)
     {
         Stop();
         // Read the latest saved value only for an accepted source, not on
@@ -138,7 +142,7 @@ public sealed partial class PlayerWindow : Window
         {
             _source = createSource();
             _player = new MediaPlayer();
-            Bind(_player, _progress);
+            Bind(_player, _progress, video);
             Video.SetMediaPlayer(_player);
             Video.Visibility = Visibility.Visible;
             Hint.Visibility = Visibility.Collapsed;
@@ -156,7 +160,7 @@ public sealed partial class PlayerWindow : Window
         }
     }
 
-    private void Bind(MediaPlayer player, PlaybackProgress state)
+    private void Bind(MediaPlayer player, PlaybackProgress state, LocalHistory.Video? video)
     {
         // Capture the generation at registration, not delivery. A queued callback can outlive
         // both the native player and a later open of the very same file.
@@ -204,10 +208,10 @@ public sealed partial class PlayerWindow : Window
             if (!opened) return;
             if (session.PlaybackState == MediaPlaybackState.Playing)
             {
-                if (!state.Started)
+                if (state.Playing())
                 {
-                    state.Playing();
                     if (state.PositionMs == 0) Save(state, 0); // Confirmed restart, not picker intent.
+                    _remember?.Invoke(video);
                 }
                 timer.Start();
             }

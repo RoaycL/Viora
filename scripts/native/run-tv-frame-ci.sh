@@ -29,7 +29,10 @@ image="system-images;android-36;$variant;x86_64"
 "$sdk" --sdk_root="$ANDROID_HOME" "platform-tools" "emulator" "$image"
 export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
 sudo chmod a+rw /dev/kvm
-printf 'no\n' | "$(dirname "$sdk")/avdmanager" create avd --force --name viora-test --package "$image"
+# The system image selects software, not TV hardware. The generic AVD can
+# boot with a handset-sized display even for android-tv and google-tv.
+"$(dirname "$sdk")/avdmanager" create avd --force --name viora-test \
+  --package "$image" --device tv_1080p </dev/null
 serial="emulator-$port"
 adb start-server
 emulator -avd viora-test -port "$port" -no-window -no-audio -no-boot-anim \
@@ -87,6 +90,9 @@ install_apk() {
   fail "could not install ${apk##*/}"
 }
 wait_for_package_manager
+echo "TV fixture: image=$image device=tv_1080p"
+adb_tv 8 shell wm size
+adb_tv 8 shell wm density
 install_apk native/android-tv/app/build/outputs/apk/debug/app-debug.apk
 install_apk native/android-tv/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 display_state() {
@@ -123,8 +129,10 @@ if [[ $instrument_rc != 0 ]] ||
    ! grep -Fxq 'INSTRUMENTATION_CODE: -1' "$out"; then
   echo "TV instrumentation did not pass (command exit $instrument_rc)" >&2
   report_display_state
-  # Capture focus changes before teardown, not only the window shown afterward.
-  adb_tv 8 logcat -b events -d -t 2000 -s input_focus wm_set_resumed_activity wm_on_paused_called wm_on_resume_called am_crash >&2 || true
+  # A launcher in the post-test dumpsys alone says nothing about who received Back.
+  adb_tv 8 logcat -b events -d -s input_focus wm_set_resumed_activity wm_on_paused_called wm_on_resume_called am_crash >&2 || true
   adb_tv 8 logcat -d -t 2000 -s VioraTvSmoke ActivityManager ActivityTaskManager AndroidRuntime TestRunner VioraTV MediaCodec ExoPlayerImpl >&2 || true
   exit 1
 fi
+# Keep focus and crash events on passing runs too, to compare both images.
+adb_tv 8 logcat -b events -d -s input_focus am_crash || true

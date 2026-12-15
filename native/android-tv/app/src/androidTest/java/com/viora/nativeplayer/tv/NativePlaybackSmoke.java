@@ -430,6 +430,13 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 require(colored >= 30, "rendered frame was blank or grayscale");
                 bitmap.recycle();
 
+                // A rendered frame is not a focused input window. The short fixture
+                // can also end and show the controls again during an early Back.
+                phase = "playback window and controls before Back";
+                awaitPlaybackControls(activity, view, true);
+                phase = "first Back hides controls and returns focus to video";
+                sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+                awaitPlaybackControls(activity, view, false);
                 phase = "return from playback to selected movie";
                 sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
                 awaitShell(owner, R.string.preview_catalog_card, R.id.preview_catalog_first);
@@ -440,6 +447,34 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 });
             }
         }
+    }
+
+    private void awaitPlaybackControls(Activity activity, PlayerView video, boolean visible) {
+        long deadline = SystemClock.uptimeMillis() + 4000;
+        var mismatch = new AtomicReference<String>();
+        do {
+            runOnMainSync(() -> {
+                var player = video.getPlayer();
+                var controls = video.findViewById(androidx.media3.ui.R.id.exo_controller);
+                int state = player == null ? -1 : player.getPlaybackState();
+                boolean focused = activity.hasWindowFocus();
+                boolean shown = controls != null && controls.isShown();
+                boolean ready = visible ? shown && video.isControllerFullyVisible()
+                        : controls != null && !shown && video.isFocused();
+                if (focused && video.hasFocus() && video.isShown() && !activity.isFinishing() &&
+                        state == Player.STATE_ENDED && ready) {
+                    mismatch.set(null);
+                } else {
+                    mismatch.set("state=" + state + ", windowFocused=" + focused +
+                            ", controlsShown=" + shown + ", playerHasFocus=" + video.hasFocus() +
+                            ", videoFocused=" + video.isFocused());
+                }
+            });
+            if (mismatch.get() == null) return;
+            SystemClock.sleep(40);
+        } while (SystemClock.uptimeMillis() < deadline);
+        throw new IllegalStateException("TV expected focused player at end with controlsVisible=" +
+                visible + "; found " + mismatch.get());
     }
 
     private static void verifyCatalog(String base) throws Exception {

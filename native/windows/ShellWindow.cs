@@ -46,6 +46,8 @@ internal sealed partial class ShellWindow : Window
     private bool _choosingLibraryFile;
     private Button? _localLibraryAdd;
     private readonly LocalVideoLibrary _library = new();
+    private readonly LocalHistory _history = new();
+    private Action? _refreshHistory;
     private string? _libraryFeedback;
     private TextBlock? _preferenceNotice;
     private bool _hover, _keyboard = true, _exiting;
@@ -197,6 +199,7 @@ internal sealed partial class ShellWindow : Window
         _view.Children.Clear();
         _lastContent = null;
         _localLibraryAdd = null;
+        _refreshHistory = null;
         _steps.Clear();
         _preferenceNotice = null;
         _view.Children.Add(new TextBlock { Text = ShellLayout.Label(page), FontFamily = BodyFont, Foreground = White, FontSize = 40 });
@@ -213,6 +216,10 @@ internal sealed partial class ShellWindow : Window
         else if (page == ShellPage.Library)
         {
             ShowLocalLibrary();
+        }
+        else if (page == ShellPage.History)
+        {
+            ShowHistory();
         }
         else if (page == ShellPage.Settings)
         {
@@ -456,22 +463,61 @@ internal sealed partial class ShellWindow : Window
     }
 #endif
 
-    private void OpenPlayer(string? path = null)
+    private void ShowHistory()
+    {
+        var note = new TextBlock { FontFamily = BodyFont, Foreground = Secondary, TextWrapping = TextWrapping.Wrap };
+        var list = new ListView
+        {
+            MaxHeight = 360, FontFamily = BodyFont, IsItemClickEnabled = true, SelectionMode = ListViewSelectionMode.None,
+        };
+        AutomationProperties.SetName(list, "本次会话的本地观看记录");
+        list.ItemClick += (_, args) =>
+        {
+            // Bind to the original item, not an index that can change while playback starts.
+            if (args.ClickedItem is TextBlock { Tag: LocalHistory.Video video }) OpenPlayer(replay: video);
+        };
+        _view.Children.Add(note);
+        _view.Children.Add(list);
+        _refreshHistory = () =>
+        {
+            list.Items.Clear();
+            foreach (var video in _history.Recent)
+                list.Items.Add(new TextBlock { Text = video.Title, Tag = video, TextTrimming = TextTrimming.CharacterEllipsis });
+            bool empty = list.Items.Count == 0;
+            note.Text = empty ? "本次会话还没有本地观看记录。" : "仅显示本次会话播放过的本地视频，选择后可重新打开。";
+            list.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
+            _pageFocus = empty ? null : list;
+        };
+        _refreshHistory();
+    }
+
+    private void Remember(LocalHistory.Video? video)
+    {
+        if (_exiting || !_history.Remember(video) || _refreshHistory is not { } refresh) return;
+        // Avoid rebuilding the shell or refreshing a page that has since been replaced.
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_exiting && ReferenceEquals(refresh, _refreshHistory)) refresh();
+        });
+    }
+
+    private void OpenPlayer(string? path = null, LocalHistory.Video? replay = null)
     {
         if (_playerWindow is { } existing)
         {
             existing.Activate();
-            if (path is not null) existing.DispatcherQueue.TryEnqueue(async () => await existing.ChooseFileAsync(path));
+            if (path is not null || replay is not null)
+                existing.DispatcherQueue.TryEnqueue(async () => await existing.ChooseFileAsync(path, replay));
             return;
         }
         var window = CreatePlayerWindow();
         window.Activate();
-        window.DispatcherQueue.TryEnqueue(async () => await window.ChooseFileAsync(path));
+        window.DispatcherQueue.TryEnqueue(async () => await window.ChooseFileAsync(path, replay));
     }
 
     private PlayerWindow CreatePlayerWindow()
     {
-        var window = new PlayerWindow(() => _seekStepMs);
+        var window = new PlayerWindow(() => _seekStepMs, Remember);
         _playerWindow = window;
         window.Closed += (_, _) =>
         {
@@ -559,7 +605,7 @@ internal sealed partial class ShellWindow : Window
                 }
             }
         }
-        else if ((key is VirtualKey.Left or VirtualKey.Right) && (focused is Button or ListViewItem))
+        else if ((key is VirtualKey.Left or VirtualKey.Right) && (focused is Button or ListView or ListViewItem))
         {
             // The current horizontal row is the seek-step selector. A single
             // action or a vertical list item is already at its left edge.

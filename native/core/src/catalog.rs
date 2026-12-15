@@ -2,8 +2,8 @@
 //! only a Complete result may replace the last known-good snapshot.
 
 use crate::emby_playback::{classify_status, ResolveError};
-const MAX_ROWS: i32 = 100_000;
-const PAGE_LIMIT: i32 = 100;
+pub(crate) const MAX_ROWS: i32 = 100_000;
+pub(crate) const PAGE_LIMIT: i32 = 100;
 
 /// Returns None for a verified end, or Some(next StartIndex). Errors use the same
 /// transport reasons as PlaybackInfo. Missing total/count is never empty.

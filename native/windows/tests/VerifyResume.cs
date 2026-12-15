@@ -1,6 +1,7 @@
 #!/usr/bin/env dotnet
 #:include ../PlaybackProgress.cs
 #:include ../LocalBookmark.cs
+#:include ../LocalHistory.cs
 #:property PublishAot=false
 using Viora.WinUI;
 
@@ -31,6 +32,34 @@ try
     Assert(Path.GetFileName(item) == key + ".ms" && File.ReadAllText(item) == "15000", "raw path persisted");
     var reloaded = new LocalBookmark(dir.FullName, key);
     Assert(reloaded.StoredMs == 15_000, "resume after reopening");
+
+    // No fixture files are opened. Names and metadata model two distinct selections.
+    var history = new LocalHistory();
+    var a = new LocalHistory.Video(Path.Combine(dir.FullName, "A", "样片.mp4"), 111, 222);
+    var b = new LocalHistory.Video(Path.Combine(dir.FullName, "B", "样片.mp4"), 111, 222);
+    Assert(a.Title == "样片.mp4" && b.Title == a.Title && !a.Matches(b), "name/path identity");
+    Expect<InvalidDataException>(() => new LocalHistory.Video("relative.mp4", 111, 222));
+    Expect<InvalidDataException>(() => new LocalHistory.Video(a.FilePath, 0, 222));
+    Assert(!history.Remember(null) && history.Recent.Count == 0, "debug sample recorded");
+    var canceled = new PlaybackProgress(1_000);
+    canceled.Finish();
+    Assert(!canceled.Playing() && !canceled.Started, "late Playing after failed open");
+    var playing = new PlaybackProgress(0);
+    Assert(playing.Playing() && history.Remember(a), "first playback missing");
+    Assert(!playing.Playing() && !history.Remember(a), "duplicate Playing or spurious refresh");
+    Assert(history.Remember(b) && history.Recent.SequenceEqual([b, a]), "same-name videos merged");
+    Assert(history.Remember(a) && history.Recent.SequenceEqual([a, b]), "replay must move to front once");
+    var replaced = new LocalHistory.Video(a.FilePath, 112, 222);
+    Assert(a.Matches(new LocalHistory.Video(a.FilePath, 111, 222)) && !a.Matches(null) &&
+        !a.Matches(replaced) && !a.Matches(new LocalHistory.Video(a.FilePath, 111, 223)), "unsafe replay identity");
+    Assert(history.Remember(replaced) && history.Recent.SequenceEqual([replaced, b]), "stale replacement retained");
+    for (int i = 0; i < 31; i++)
+        history.Remember(new LocalHistory.Video(Path.Combine(dir.FullName, $"{i}.mp4"), 1, 2));
+    Assert(history.Recent.Count == 32 && history.Recent[0].Title == "30.mp4" &&
+        history.Recent[^1] == replaced && !history.Recent.Contains(b), "history cap or eviction order");
+    Assert(new LocalHistory().Recent.Count == 0 && Directory.GetFiles(dir.FullName).Length == 1 &&
+        File.ReadAllText(item) == "15000", "history leaked across sessions or mutated the bookmark");
+    Console.WriteLine("Local history: first Playing, late callbacks, sample isolation, matching, replay, cap and session scope passed.");
 
     var neverPlayed = new PlaybackProgress(0);
     neverPlayed.Sample(99_000);

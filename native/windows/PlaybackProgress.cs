@@ -10,9 +10,12 @@ internal sealed class PlaybackProgress(long startMs)
     public bool Closed { get; private set; }
     public long PositionMs { get; private set; } = Math.Max(0, startMs);
 
-    public void Playing()
+    // Only the first Playing transition may publish a history entry or reset a bookmark.
+    public bool Playing()
     {
-        if (!Closed) Started = true;
+        if (Started || Closed) return false;
+        Started = true;
+        return true;
     }
 
     public void Sample(long positionMs)

@@ -12,6 +12,17 @@
 
 - Windows 原生名称与类型草稿通过 `viora_provider_draft_v1` 校验。前端负责去除首尾空白、严格编码和拒绝控制字符；Rust 只接收类型代码和 UTF-8 字节数（1–256），不接收名称正文。有效草稿不等于已连接服务器，也未创建线路。
 
+## Emby / Jellyfin 请求计划（Rust 库内，未接入客户端）
+
+[emby_requests](src/emby_requests.rs) 只产生相对路径、方法、非密数据和认证策略。对应稳定版 [RequestComposer](../../lib/data/net/request_composer.dart)、[EmbyClient](../../lib/data/emby/emby_client.dart) 与 [accountScope](../../lib/data/cache/account_scope.dart)。不新增 C / JNI 接口，不保存账号配置，不发网络请求。
+
+1. 宿主用系统 URL 解析器验证协议、主机、端口和代理策略。原始地址不能夹带凭据、查询、片段、路径回退或编码分隔符，必须在默认规范化之前检查。只传入已选线路的**已解码非密路径**及标识；Emby 补一次 `/emby`，Jellyfin 保留路径。按该线路快照的原点拼接，不能再次追加路径前缀。
+2. `public_info` 和 `login` 不带旧令牌。宿主按提供方填身份头、登录 JSON 和凭据；验证响应后，用稳定版摘要（64 位小写十六进制）和用户 ID 生成 `Account`。每次重登、换账号或更改线路都创建新实例。派发前和响应返回时对**当前实例**调用 `Plan::check`；同一账号内的查询、视图、播放和取消代次仍由宿主核对。
+3. `views` → `items` 使用原始条数与 `catalog::next_page` 推进，宿主另查重复条目、家长控制和完整性。用原始 `playback_info` 计划及其响应调用 `resolve`。播放 URL 最后由宿主仅在可信原点补流令牌，不附带 API 认证头；不得记录 URL、正文或令牌，不得把凭据转发到跳转目标。
+4. 已播放的会话在真实停止事件后消耗一次 `Playback` 生成 `stopped`。发送结果不明时保留原票据，用 `progress` 回读同账号、同条目并按上文核对。计划不会重试写入，回读不能证明本次写入成功。
+
+[六组合成测试](tests/emby_requests.rs) 验证请求与隔离规则，不代表真实登录、播放器、平台密钥存储或跨设备续播通过。
+
 ## 离线复验（Linux，仓库根目录）
 
 ```sh

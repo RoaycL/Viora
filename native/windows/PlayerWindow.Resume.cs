@@ -15,8 +15,10 @@ public sealed partial class PlayerWindow
     private Task _writes = Task.CompletedTask;
     private bool _asking;
 
-    private async Task ChooseStart(StorageFile file, int request)
+    private async Task ChooseStart(StorageFile file, int request, LocalHistory.Video? replay)
     {
+        const string changed = "无法确认文件仍是原视频。请重新选择文件。";
+        LocalHistory.Video? video = null;
         LocalBookmark? bookmark = null;
         long stored = 0;
         string? warning = null;
@@ -24,7 +26,13 @@ public sealed partial class PlayerWindow
         {
             var info = await file.GetBasicPropertiesAsync();
             if (request != _request) return;
-            string key = LocalBookmark.Identity(file.Path, info.Size, info.DateModified.UtcTicks);
+            video = new LocalHistory.Video(file.Path, info.Size, info.DateModified.UtcTicks);
+            if (replay is not null && !replay.Matches(video))
+            {
+                Status.Text = changed;
+                return;
+            }
+            string key = video.Key;
             if (_bookmark?.Key == key && _progress is { } current)
             {
                 Sample();
@@ -45,6 +53,11 @@ public sealed partial class PlayerWindow
             warning = $"无法读取本地进度，本次播放不覆盖记录。 (0x{ex.HResult:X8})";
         }
         if (request != _request) return;
+        if (replay is not null && video is null)
+        {
+            Status.Text = changed;
+            return;
+        }
         if (stored > 0)
         {
             var dialog = new ContentDialog
@@ -64,9 +77,20 @@ public sealed partial class PlayerWindow
             if (request != _request || result == ContentDialogResult.None) return;
             if (result == ContentDialogResult.Secondary) stored = 0;
         }
+        // The file can change while waiting for queued writes or the resume prompt.
+        if (replay is not null)
+        {
+            var latest = await file.GetBasicPropertiesAsync();
+            if (request != _request) return;
+            if (!replay.Matches(new LocalHistory.Video(file.Path, latest.Size, latest.DateModified.UtcTicks)))
+            {
+                Status.Text = changed;
+                return;
+            }
+        }
         ResumeNotice.Visibility = Visibility.Collapsed;
         if (warning != null) Notice(warning);
-        Start(() => MediaSource.CreateFromStorageFile(file), bookmark, stored);
+        Start(() => MediaSource.CreateFromStorageFile(file), bookmark, stored, video);
     }
 
     private void Notice(string text)
