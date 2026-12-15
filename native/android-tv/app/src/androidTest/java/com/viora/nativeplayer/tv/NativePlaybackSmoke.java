@@ -53,7 +53,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             verifyShell();
             phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
-            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek.\n");
+            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
@@ -374,10 +374,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             var selected = resolveFixture(fixture.base());
             require(selected.getVersion().equals("second") && "visit".equals(selected.getSession()),
                     "Rust did not select the requested provider version");
-            long appResumeTicks = readFixtureProgress(fixture.base(), "");
-            require(appResumeTicks == 2_500_000L, "fixture did not return the app resume point");
-            var activity = playFromCatalog(owner,
-                    new PreviewMovie("movie", fixture.server.getLocalPort(), selected, appResumeTicks));
+            var activity = playFromCatalog(owner, new PreviewMovie("movie", fixture.server.getLocalPort(), selected));
             try {
                 phase = "provider playback frame";
                 String expected = fixture.base() + "/stream.mp4?MediaSourceId=" + selected.getVersion()
@@ -437,7 +434,6 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 require(copyResult.get() == PixelCopy.SUCCESS, "PixelCopy result " + copyResult.get());
                 require(fixture.requests.get() > 0, "fixture stream was not requested");
                 require(soughtInApp.await(5, TimeUnit.SECONDS), "catalog Activity did not seek from 0 to 250ms");
-                System.out.println("Viora: catalog PlaybackActivity applied the 250ms provider resume.");
                 // Do not count a blank/black video surface as a rendered picture.
                 int colored = 0;
                 for (int y = 4; y < 32; y++) {

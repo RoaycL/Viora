@@ -29,6 +29,7 @@ class MainActivity : ComponentActivity() {
     @JvmField @androidx.annotation.VisibleForTesting
     internal var previewMovie: PreviewMovie? = null
 
+    private var previewLaunch: Any? = null
     private var previewCatalogEpoch = 0
     private var previewCatalogOpen = false
     private val previewCatalogEnabled: Boolean
@@ -427,9 +428,7 @@ class MainActivity : ComponentActivity() {
                             if (movie == null || url == null) {
                                 status.setText(R.string.preview_catalog_unavailable)
                             } else {
-                                startActivity(Intent(this@MainActivity, PlaybackActivity::class.java)
-                                    .putExtra(VIDEO_URI, url)
-                                    .putExtra(PREVIEW_RESUME_TICKS, movie.resumeTicks))
+                                openPreviewMovie(movie, url)
                             }
                         }
                     }
@@ -440,7 +439,28 @@ class MainActivity : ComponentActivity() {
         linkLibraryFocus(previewItems)
     }
 
+    private fun openPreviewMovie(movie: PreviewMovie, url: String) {
+        if (previewLaunch != null) return
+        val ticket = Any()
+        previewLaunch = ticket
+        val epoch = previewCatalogEpoch
+        Thread({
+            val ticks = movie.readResumeTicks()
+            runOnUiThread {
+                if (previewLaunch !== ticket) return@runOnUiThread
+                previewLaunch = null
+                if (isFinishing || isDestroyed || !previewCatalogEnabled || !previewCatalogOpen ||
+                    epoch != previewCatalogEpoch || previewMovie !== movie || selection != TvShellPage.LIBRARY
+                ) return@runOnUiThread
+                startActivity(Intent(this, PlaybackActivity::class.java)
+                    .putExtra(VIDEO_URI, url)
+                    .putExtra(PREVIEW_RESUME_TICKS, ticks))
+            }
+        }, "viora-preview-resume").start()
+    }
+
     private fun clearPreviewCatalog() {
+        previewLaunch = null
         previewCatalogOpen = false
         previewMovie = null
         previewCatalogEpoch++
