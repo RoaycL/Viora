@@ -28,6 +28,8 @@ class MainActivity : ComponentActivity() {
     // In-process test binding only. Never take an endpoint from the exported launcher or snapshot.
     @JvmField @androidx.annotation.VisibleForTesting
     internal var previewMovie: PreviewSelection? = null
+    @JvmField @androidx.annotation.VisibleForTesting
+    internal var previewLibrary: PreviewLibrary? = null
 
     private var previewLaunch: Any? = null
     private var previewPlaying: PreviewMovie? = null
@@ -399,11 +401,17 @@ class MainActivity : ComponentActivity() {
         close.requestFocus()
 
         val root = File(filesDir, PREVIEW_CATALOG_DIRECTORY)
+        val library = previewLibrary
         Thread({
-            val result = CatalogSnapshotStore(root).read(PREVIEW_CATALOG_SCOPE)
+            val result = try {
+                library?.fetch() ?: CatalogSnapshotStore(root).read(PREVIEW_CATALOG_SCOPE)
+            } catch (_: LinkageError) {
+                CatalogSnapshotStore.Read.Unreadable
+            }
             runOnUiThread {
                 if (isFinishing || isDestroyed || !previewCatalogOpen ||
-                    epoch != previewCatalogEpoch || selection != TvShellPage.LIBRARY) return@runOnUiThread
+                    epoch != previewCatalogEpoch || previewLibrary !== library ||
+                    selection != TvShellPage.LIBRARY) return@runOnUiThread
                 renderPreviewCatalog(result)
                 // Auto-enter the first row only if still on the original loading control.
                 // The user may have navigated up to the tabs, or away and back, during the read.

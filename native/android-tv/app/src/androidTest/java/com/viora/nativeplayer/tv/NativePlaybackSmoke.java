@@ -53,7 +53,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             verifyShell();
             phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
-            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay.\n");
+            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, network catalog rendered from two pages, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
@@ -128,11 +128,21 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 owner.dispatchKeyEvent(new KeyEvent(at, at, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0));
             });
             awaitShell(activity, R.string.nav_library, R.id.preview_catalog_card);
-            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
-            awaitShell(activity, R.string.preview_catalog_card, R.id.preview_catalog_first);
-
-            phase = "provider fixture and playback frame";
-            runSmoke((MainActivity) owner);
+            byte[] clip = loadClip();
+            try (var fixture = new LoopbackClip(clip)) {
+                runOnMainSync(() -> ((MainActivity) owner).previewLibrary = new PreviewLibrary(fixture.server.getLocalPort()));
+                sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+                awaitShell(activity, R.string.preview_catalog_card, R.id.preview_catalog_first);
+                runOnMainSync(() -> {
+                    var row = (TextView) owner.findViewById(R.id.preview_catalog_first);
+                    visible.set(row != null && row.isShown() && "Fixture Live Movie".contentEquals(row.getText()));
+                });
+                require(visible.get() && fixture.previewPages.get() == 2,
+                        "App did not render the complete network catalog instead of the saved snapshot");
+                phase = "provider fixture and playback frame";
+                runSmoke((MainActivity) owner, clip, fixture);
+                runOnMainSync(() -> ((MainActivity) owner).previewLibrary = null);
+            }
             phase = "catalog exit after playback";
             sendBackPress();
             awaitShell(activity, R.string.nav_library, R.id.preview_catalog_card);
@@ -363,172 +373,172 @@ public final class NativePlaybackSmoke extends Instrumentation {
         }
     }
 
-    private void runSmoke(MainActivity owner) throws Exception {
-        byte[] clip;
+    private byte[] loadClip() throws Exception {
         try (var input = getContext().getAssets().open("loopback.mp4")) {
-            clip = input.readAllBytes();
+            return input.readAllBytes();
         }
-        try (var fixture = new LoopbackClip(clip)) {
-            RustCore.INSTANCE.checkAbi();
-            verifyCatalog(fixture.base());
-            var selected = resolveFixture(fixture.base());
-            require(selected.getVersion().equals("second") && "visit".equals(selected.getSession()),
-                    "Rust did not select the requested provider version");
-            int port = fixture.server.getLocalPort();
-            require(new PreviewMovie("movie", port, selected, PreviewViewer.REOPENED).readResumeTicks() == 2_500_000L,
-                    "fresh synthetic ticket for the same account lost its resume point");
-            require(new PreviewMovie("movie", port, selected, PreviewViewer.OTHER).readResumeTicks() == 0L,
-                    "other synthetic account did not read its own zero progress");
-            require(new PreviewMovie("movie", port, selected, PreviewViewer.MISMATCHED).readResumeTicks() == -1L,
-                    "foreign ticket was accepted for the other account");
-            var activity = playFromCatalog(owner, new PreviewSelection("movie", port, "second", PreviewViewer.REOPENED));
-            try {
-                phase = "provider playback frame";
-                String expected = fixture.base() + "/stream.mp4?MediaSourceId=" + selected.getVersion()
-                        + "&PlaySessionId=" + selected.getSession();
-                require(expected.equals(activity.getIntent().getStringExtra(MainActivityKt.VIDEO_URI)),
-                        "catalog launch used a different version or session");
-                var view = (PlayerView) activity.findViewById(R.id.video);
-                // Settings load is ordered behind writes; the fixture remains blocked until we attach.
-                var initialized = new java.util.concurrent.atomic.AtomicBoolean();
-                long end = SystemClock.uptimeMillis() + 4_000;
-                while (SystemClock.uptimeMillis() < end) {
-                    runOnMainSync(() -> initialized.set(view.getPlayer() != null));
-                    if (initialized.get()) break;
-                    SystemClock.sleep(40);
+    }
+
+    private void runSmoke(MainActivity owner, byte[] clip, LoopbackClip fixture) throws Exception {
+        RustCore.INSTANCE.checkAbi();
+        verifyCatalog(fixture.base());
+        var selected = resolveFixture(fixture.base());
+        require(selected.getVersion().equals("second") && "visit".equals(selected.getSession()),
+                "Rust did not select the requested provider version");
+        int port = fixture.server.getLocalPort();
+        require(new PreviewMovie("movie", port, selected, PreviewViewer.REOPENED).readResumeTicks() == 2_500_000L,
+                "fresh synthetic ticket for the same account lost its resume point");
+        require(new PreviewMovie("movie", port, selected, PreviewViewer.OTHER).readResumeTicks() == 0L,
+                "other synthetic account did not read its own zero progress");
+        require(new PreviewMovie("movie", port, selected, PreviewViewer.MISMATCHED).readResumeTicks() == -1L,
+                "foreign ticket was accepted for the other account");
+        var activity = playFromCatalog(owner, new PreviewSelection("movie", port, "second", PreviewViewer.REOPENED));
+        try {
+            phase = "provider playback frame";
+            String expected = fixture.base() + "/stream.mp4?MediaSourceId=" + selected.getVersion()
+                    + "&PlaySessionId=" + selected.getSession();
+            require(expected.equals(activity.getIntent().getStringExtra(MainActivityKt.VIDEO_URI)),
+                    "catalog launch used a different version or session");
+            var view = (PlayerView) activity.findViewById(R.id.video);
+            // Settings load is ordered behind writes; the fixture remains blocked until we attach.
+            var initialized = new java.util.concurrent.atomic.AtomicBoolean();
+            long end = SystemClock.uptimeMillis() + 4_000;
+            while (SystemClock.uptimeMillis() < end) {
+                runOnMainSync(() -> initialized.set(view.getPlayer() != null));
+                if (initialized.get()) break;
+                SystemClock.sleep(40);
+            }
+            var gotFrame = new CountDownLatch(1);
+            var soughtInApp = new CountDownLatch(1);
+            var copyDone = new CountDownLatch(1);
+            var outcome = new AtomicReference<String>();
+            var copyResult = new AtomicInteger(PixelCopy.ERROR_UNKNOWN);
+            var bitmap = Bitmap.createBitmap(64, 36, Bitmap.Config.ARGB_8888);
+            runOnMainSync(() -> {
+                var player = view.getPlayer();
+                if (player == null || !(view.getVideoSurfaceView() instanceof SurfaceView surface)) {
+                    outcome.set("player or SurfaceView did not initialize");
+                    gotFrame.countDown();
+                    return;
                 }
-                var gotFrame = new CountDownLatch(1);
-                var soughtInApp = new CountDownLatch(1);
-                var copyDone = new CountDownLatch(1);
-                var outcome = new AtomicReference<String>();
-                var copyResult = new AtomicInteger(PixelCopy.ERROR_UNKNOWN);
-                var bitmap = Bitmap.createBitmap(64, 36, Bitmap.Config.ARGB_8888);
-                runOnMainSync(() -> {
-                    var player = view.getPlayer();
-                    if (player == null || !(view.getVideoSurfaceView() instanceof SurfaceView surface)) {
-                        outcome.set("player or SurfaceView did not initialize");
+                player.addListener(new Player.Listener() {
+                    @Override public void onPositionDiscontinuity(Player.PositionInfo oldPosition,
+                            Player.PositionInfo newPosition, int reason) {
+                        if (reason == Player.DISCONTINUITY_REASON_SEEK && oldPosition.positionMs == 0
+                                && newPosition.positionMs == 250) soughtInApp.countDown();
+                    }
+
+                    @Override public void onRenderedFirstFrame() {
+                        if (gotFrame.getCount() == 0) return;
                         gotFrame.countDown();
-                        return;
-                    }
-                    player.addListener(new Player.Listener() {
-                        @Override public void onPositionDiscontinuity(Player.PositionInfo oldPosition,
-                                Player.PositionInfo newPosition, int reason) {
-                            if (reason == Player.DISCONTINUITY_REASON_SEEK && oldPosition.positionMs == 0
-                                    && newPosition.positionMs == 250) soughtInApp.countDown();
-                        }
-
-                        @Override public void onRenderedFirstFrame() {
-                            if (gotFrame.getCount() == 0) return;
-                            gotFrame.countDown();
-                            PixelCopy.request(surface, bitmap, code -> {
-                                copyResult.set(code);
-                                copyDone.countDown();
-                            }, new Handler(Looper.getMainLooper()));
-                        }
-
-                        @Override public void onPlayerError(PlaybackException error) {
-                            outcome.compareAndSet(null, error.getErrorCodeName());
-                            gotFrame.countDown();
+                        PixelCopy.request(surface, bitmap, code -> {
+                            copyResult.set(code);
                             copyDone.countDown();
-                        }
-                    });
-                });
-                // Do not let the HTTP server respond before the listener is subscribed.
-                fixture.release();
-                require(gotFrame.await(20, TimeUnit.SECONDS), "no first rendered frame");
-                require(outcome.get() == null, "player: " + outcome.get());
-                require(copyDone.await(5, TimeUnit.SECONDS), "no SurfaceView copy");
-                require(copyResult.get() == PixelCopy.SUCCESS, "PixelCopy result " + copyResult.get());
-                require(fixture.requests.get() > 0, "fixture stream was not requested");
-                require(soughtInApp.await(5, TimeUnit.SECONDS), "catalog Activity did not seek from 0 to 250ms");
-                // Do not count a blank/black video surface as a rendered picture.
-                int colored = 0;
-                for (int y = 4; y < 32; y++) {
-                    for (int x = 4; x < 60; x++) {
-                        int p = bitmap.getPixel(x, y);
-                        int red = (p >>> 16) & 255, green = (p >>> 8) & 255, blue = p & 255;
-                        if (Math.max(red, Math.max(green, blue)) - Math.min(red, Math.min(green, blue)) > 30)
-                            colored++;
+                        }, new Handler(Looper.getMainLooper()));
                     }
-                }
-                require(colored >= 30, "rendered frame was blank or grayscale");
-                bitmap.recycle();
 
-                // A rendered frame is not a focused input window. The short fixture
-                // can also end and show the controls again during an early Back.
-                var ended = new java.util.concurrent.atomic.AtomicBoolean();
-                long endDeadline = SystemClock.uptimeMillis() + 4_000;
-                do {
-                    runOnMainSync(() -> ended.set(view.getPlayer().getPlaybackState() == Player.STATE_ENDED));
-                    if (!ended.get()) SystemClock.sleep(30);
-                } while (!ended.get() && SystemClock.uptimeMillis() < endDeadline);
-                require(ended.get(), "fixture did not settle at a stable final playback position");
-                phase = "playback window and controls before Back";
-                awaitPlaybackControls(activity, view, true);
-                phase = "first Back hides controls and returns focus to video";
-                sendBackPress();
-                awaitPlaybackControls(activity, view, false);
-                phase = "return from playback to selected movie";
-                var finalPosition = new java.util.concurrent.atomic.AtomicLong();
+                    @Override public void onPlayerError(PlaybackException error) {
+                        outcome.compareAndSet(null, error.getErrorCodeName());
+                        gotFrame.countDown();
+                        copyDone.countDown();
+                    }
+                });
+            });
+            // Do not let the HTTP server respond before the listener is subscribed.
+            fixture.release();
+            require(gotFrame.await(20, TimeUnit.SECONDS), "no first rendered frame");
+            require(outcome.get() == null, "player: " + outcome.get());
+            require(copyDone.await(5, TimeUnit.SECONDS), "no SurfaceView copy");
+            require(copyResult.get() == PixelCopy.SUCCESS, "PixelCopy result " + copyResult.get());
+            require(fixture.requests.get() > 0, "fixture stream was not requested");
+            require(soughtInApp.await(5, TimeUnit.SECONDS), "catalog Activity did not seek from 0 to 250ms");
+            // Do not count a blank/black video surface as a rendered picture.
+            int colored = 0;
+            for (int y = 4; y < 32; y++) {
+                for (int x = 4; x < 60; x++) {
+                    int p = bitmap.getPixel(x, y);
+                    int red = (p >>> 16) & 255, green = (p >>> 8) & 255, blue = p & 255;
+                    if (Math.max(red, Math.max(green, blue)) - Math.min(red, Math.min(green, blue)) > 30)
+                        colored++;
+                }
+            }
+            require(colored >= 30, "rendered frame was blank or grayscale");
+            bitmap.recycle();
+
+            // A rendered frame is not a focused input window. The short fixture
+            // can also end and show the controls again during an early Back.
+            var ended = new java.util.concurrent.atomic.AtomicBoolean();
+            long endDeadline = SystemClock.uptimeMillis() + 4_000;
+            do {
+                runOnMainSync(() -> ended.set(view.getPlayer().getPlaybackState() == Player.STATE_ENDED));
+                if (!ended.get()) SystemClock.sleep(30);
+            } while (!ended.get() && SystemClock.uptimeMillis() < endDeadline);
+            require(ended.get(), "fixture did not settle at a stable final playback position");
+            phase = "playback window and controls before Back";
+            awaitPlaybackControls(activity, view, true);
+            phase = "first Back hides controls and returns focus to video";
+            sendBackPress();
+            awaitPlaybackControls(activity, view, false);
+            phase = "return from playback to selected movie";
+            var finalPosition = new java.util.concurrent.atomic.AtomicLong();
+            runOnMainSync(() -> {
+                var player = view.getPlayer();
+                player.pause();
+                player.seekTo(125);
+            });
+            long positionDeadline = SystemClock.uptimeMillis() + 4_000;
+            while (SystemClock.uptimeMillis() < positionDeadline) {
                 runOnMainSync(() -> {
                     var player = view.getPlayer();
-                    player.pause();
-                    player.seekTo(125);
+                    if (player.getPlaybackState() == Player.STATE_READY && !player.getPlayWhenReady()) {
+                        finalPosition.set(player.getCurrentPosition());
+                    }
                 });
-                long positionDeadline = SystemClock.uptimeMillis() + 4_000;
-                while (SystemClock.uptimeMillis() < positionDeadline) {
-                    runOnMainSync(() -> {
-                        var player = view.getPlayer();
-                        if (player.getPlaybackState() == Player.STATE_READY && !player.getPlayWhenReady()) {
-                            finalPosition.set(player.getCurrentPosition());
-                        }
-                    });
-                    if (finalPosition.get() == 125) break;
-                    SystemClock.sleep(30);
-                }
-                require(finalPosition.get() == 125, "cannot verify stop without a stable mid-clip position");
-                // Media3 opens its controls on a paused seek. Hide them with Back
-                // again before verifying the actual close at the new position.
-                awaitPlaybackControls(activity, view, true, Player.STATE_READY);
-                sendBackPress();
-                awaitPlaybackControls(activity, view, false, Player.STATE_READY);
-                require(fixture.stopRequests.get() == 0, "hiding controls unexpectedly reported a stop");
-                sendBackPress();
-                awaitShell(owner, R.string.preview_catalog_card, R.id.preview_catalog_first);
-                long stopDeadline = SystemClock.uptimeMillis() + 4_000;
-                while (!fixture.stopAccepted.get() && SystemClock.uptimeMillis() < stopDeadline) SystemClock.sleep(30);
-                require(fixture.stopAccepted.get(), "fixture did not accept the Activity stop report; attempts="
-                        + fixture.stopRequests.get());
-                var reader = new PreviewMovie("movie", port, selected);
-                require(reader.readResumeTicks() == finalPosition.get() * 10_000L,
-                        "fresh fixture ticket did not read back the Activity exit position");
-            } finally {
-                runOnMainSync(() -> {
-                    if (!activity.isFinishing() && !activity.isDestroyed()) activity.finish();
-                    owner.previewMovie = null;
-                });
+                if (finalPosition.get() == 125) break;
+                SystemClock.sleep(30);
             }
-            try (var independent = new LoopbackClip(clip)) {
-                independent.release();
-                phase = "provider resume on a fresh Media3 player";
-                verifyProviderResume(independent, independent.base() + "/stream.mp4?MediaSourceId=second&PlaySessionId=visit");
-                phase = "synthetic stop endpoint and account-scoped readback";
-                verifyStopFixture(independent, selected);
-            }
-            phase = "reopen the selected movie after the saved stop";
-            verifyCatalogReopensAtSavedPosition(owner, fixture);
-            requireStaleFixtureStreamRejected(fixture.base());
-            phase = "lost stop acknowledgment readback";
-            try (var lostAck = new LoopbackClip(clip)) {
-                lostAck.dropStopAck = true;
-                var viewer = new PreviewMovie("movie", lostAck.server.getLocalPort(), selected);
-                require(viewer.reportStopped(175) == PreviewMovie.StopResult.POSITION_OBSERVED,
-                        "client did not observe persisted progress after the lost acknowledgment");
-                require(lostAck.stopAccepted.get() && lostAck.stopRequests.get() == 1,
-                        "lost acknowledgment did not produce precisely one committed stop");
-                var guest = new PreviewMovie("movie", lostAck.server.getLocalPort(), selected, PreviewViewer.OTHER);
-                require(guest.readResumeTicks() == 0, "ambiguous stop changed another account");
-            }
+            require(finalPosition.get() == 125, "cannot verify stop without a stable mid-clip position");
+            // Media3 opens its controls on a paused seek. Hide them with Back
+            // again before verifying the actual close at the new position.
+            awaitPlaybackControls(activity, view, true, Player.STATE_READY);
+            sendBackPress();
+            awaitPlaybackControls(activity, view, false, Player.STATE_READY);
+            require(fixture.stopRequests.get() == 0, "hiding controls unexpectedly reported a stop");
+            sendBackPress();
+            awaitShell(owner, R.string.preview_catalog_card, R.id.preview_catalog_first);
+            long stopDeadline = SystemClock.uptimeMillis() + 4_000;
+            while (!fixture.stopAccepted.get() && SystemClock.uptimeMillis() < stopDeadline) SystemClock.sleep(30);
+            require(fixture.stopAccepted.get(), "fixture did not accept the Activity stop report; attempts="
+                    + fixture.stopRequests.get());
+            var reader = new PreviewMovie("movie", port, selected);
+            require(reader.readResumeTicks() == finalPosition.get() * 10_000L,
+                    "fresh fixture ticket did not read back the Activity exit position");
+        } finally {
+            runOnMainSync(() -> {
+                if (!activity.isFinishing() && !activity.isDestroyed()) activity.finish();
+                owner.previewMovie = null;
+            });
+        }
+        try (var independent = new LoopbackClip(clip)) {
+            independent.release();
+            phase = "provider resume on a fresh Media3 player";
+            verifyProviderResume(independent, independent.base() + "/stream.mp4?MediaSourceId=second&PlaySessionId=visit");
+            phase = "synthetic stop endpoint and account-scoped readback";
+            verifyStopFixture(independent, selected);
+        }
+        phase = "reopen the selected movie after the saved stop";
+        verifyCatalogReopensAtSavedPosition(owner, fixture);
+        requireStaleFixtureStreamRejected(fixture.base());
+        phase = "lost stop acknowledgment readback";
+        try (var lostAck = new LoopbackClip(clip)) {
+            lostAck.dropStopAck = true;
+            var viewer = new PreviewMovie("movie", lostAck.server.getLocalPort(), selected);
+            require(viewer.reportStopped(175) == PreviewMovie.StopResult.POSITION_OBSERVED,
+                    "client did not observe persisted progress after the lost acknowledgment");
+            require(lostAck.stopAccepted.get() && lostAck.stopRequests.get() == 1,
+                    "lost acknowledgment did not produce precisely one committed stop");
+            var guest = new PreviewMovie("movie", lostAck.server.getLocalPort(), selected, PreviewViewer.OTHER);
+            require(guest.readResumeTicks() == 0, "ambiguous stop changed another account");
         }
     }
 
@@ -860,6 +870,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
         private final Thread worker;
         final AtomicInteger requests = new AtomicInteger();
         final AtomicInteger stopRequests = new AtomicInteger();
+        final AtomicInteger previewPages = new AtomicInteger();
         volatile boolean dropStopAck;
         private final java.util.concurrent.atomic.AtomicBoolean stopAccepted = new java.util.concurrent.atomic.AtomicBoolean();
         private final java.util.concurrent.atomic.AtomicLong viewerTicks =
@@ -919,7 +930,13 @@ public final class NativePlaybackSmoke extends Instrumentation {
                     return;
                 }
                 String content;
-                if (catalog.group(2).equals("0")) {
+                if (scenario.equals("preview")) {
+                    previewPages.incrementAndGet();
+                    content = catalog.group(2).equals("0")
+                            ? "{\"TotalRecordCount\":3,\"Items\":[{\"Id\":\"movie\",\"Name\":\"Fixture Live Movie\",\"Type\":\"Movie\"},"
+                                + "{\"Id\":\"sample-two\",\"Name\":\"Fixture Series\",\"Type\":\"Series\"}]}"
+                            : "{\"TotalRecordCount\":3,\"Items\":[{\"Id\":\"other\",\"Name\":\"Other\",\"Type\":\"Movie\"}]}";
+                } else if (catalog.group(2).equals("0")) {
                     content = """
                             {"TotalRecordCount":3,"Items":[{"Id":"a","Name":"One","Type":"Movie"},{"Id":"b","Name":"Two","Type":"Series"}]}
                             """;

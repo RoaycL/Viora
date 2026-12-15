@@ -16,6 +16,54 @@ internal enum class PreviewViewer(val account: String, val ticket: String) {
     MISMATCHED("guest", "fixture-viewer-reopened"),
 }
 
+/** Fixed debug-only network source; never interpreted from an intent or snapshot. */
+internal class PreviewLibrary(private val port: Int) {
+    init { require(port in 1..65535) }
+
+    fun fetch(): CatalogSnapshotStore.Read {
+        val refresh = CatalogRefresh()
+        var request = refresh.start(PREVIEW_CATALOG_SCOPE)
+        repeat(10) {
+            when (val result = refresh.accept(request, page(request.offset))) {
+                is CatalogRefresh.Result.More -> request = result.request
+                is CatalogRefresh.Result.Published -> return CatalogSnapshotStore.Read.Ready(result.rows)
+                else -> return CatalogSnapshotStore.Read.Unreadable
+            }
+        }
+        return CatalogSnapshotStore.Read.Unreadable
+    }
+
+    private fun page(offset: Int): CatalogRefresh.Page {
+        val target = "http://127.0.0.1:$port/Users/viewer/Items?" +
+            "ParentId=preview&StartIndex=$offset&Limit=100&EnableTotalRecordCount=true"
+        val connection = URL(target).openConnection(Proxy.NO_PROXY) as HttpURLConnection
+        return try {
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = 2_000
+            connection.readTimeout = 2_000
+            connection.setRequestProperty("X-Emby-Token", PreviewViewer.ORIGINAL.ticket)
+            val status = connection.responseCode
+            if (status != 200) return EmbyCatalogDecoder.decode(status, null)
+            val body = ByteArray(256 * 1024 + 1)
+            var size = 0
+            connection.inputStream.use { input ->
+                while (size < body.size) {
+                    val read = input.read(body, size, body.size - size)
+                    if (read <= 0) break
+                    size += read
+                }
+            }
+            EmbyCatalogDecoder.decode(status, if (size < body.size) String(body, 0, size, Charsets.UTF_8) else null)
+        } catch (_: IOException) {
+            EmbyCatalogDecoder.decode(503, null)
+        } catch (_: LinkageError) {
+            CatalogRefresh.Page(503, null, null)
+        } finally {
+            connection.disconnect()
+        }
+    }
+}
+
 /** The debug catalog binds an item/version choice, never a playback session or arbitrary URL. */
 internal class PreviewSelection(
     private val itemId: String,
