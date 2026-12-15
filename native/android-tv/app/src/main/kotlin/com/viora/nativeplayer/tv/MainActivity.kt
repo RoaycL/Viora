@@ -427,7 +427,7 @@ class MainActivity : ComponentActivity() {
                             if (movie == null || url == null) {
                                 status.setText(R.string.preview_catalog_unavailable)
                             } else {
-                                startActivity(Intent(this, PlaybackActivity::class.java)
+                                startActivity(Intent(this@MainActivity, PlaybackActivity::class.java)
                                     .putExtra(VIDEO_URI, url)
                                     .putExtra(PREVIEW_RESUME_TICKS, movie.resumeTicks))
                             }
