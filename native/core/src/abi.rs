@@ -325,6 +325,43 @@ pub unsafe extern "C" fn viora_items_target_v1(
     }
 }
 
+/// Copies the origin-relative POST PlaybackInfo target for one selected item.
+/// The caller retains the authenticated session and serializes its user ID.
+///
+/// # Safety
+/// Non-null input and output spans must be valid for the supplied lengths.
+/// Inputs must be readable and output must be writable during the call.
+#[no_mangle]
+pub unsafe extern "C" fn viora_playback_info_target_v1(
+    provider: i32,
+    prefix: *const u8,
+    prefix_len: u32,
+    user: *const u8,
+    user_len: u32,
+    item: *const u8,
+    item_len: u32,
+    target: *mut u8,
+    capacity: u32,
+) -> i32 {
+    // SAFETY: both input spans are readable for the duration of this call.
+    let (Some(user_id), Some(item_id)) =
+        (unsafe { (provider_id(user, user_len), provider_id(item, item_len)) })
+    else {
+        return -1;
+    };
+    // SAFETY: forwards caller-owned prefix and target spans unchanged.
+    unsafe {
+        copy_provider_target(
+            provider,
+            prefix,
+            prefix_len,
+            target,
+            capacity,
+            ProviderTarget::PlaybackInfo(user_id, item_id),
+        )
+    }
+}
+
 unsafe fn provider_id<'a>(ptr: *const u8, len: u32) -> Option<&'a str> {
     if !(1..=256).contains(&len) || ptr.is_null() {
         return None;
@@ -338,6 +375,7 @@ enum ProviderTarget<'a> {
     Login,
     Views(&'a str),
     Items(&'a str, &'a str, i32),
+    PlaybackInfo(&'a str, &'a str),
 }
 
 unsafe fn copy_provider_target(
@@ -394,6 +432,17 @@ unsafe fn copy_provider_target(
                     .check(&account)
                     .map(|wire| wire.target.clone())
             }),
+        ProviderTarget::PlaybackInfo(user, item) => endpoint
+            .account(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                user,
+            )
+            .and_then(|account| {
+                account
+                    .playback_info(item, None)?
+                    .check(&account)
+                    .map(|wire| wire.target.clone())
+            }),
         ProviderTarget::Views(user) => endpoint
             .account(
                 "0000000000000000000000000000000000000000000000000000000000000000",
@@ -425,6 +474,36 @@ mod discovery_test {
         viora_items_target_v1, viora_login_target_v1, viora_public_info_target_v1,
         viora_views_target_v1,
     };
+
+    #[test]
+    fn playback_target_keeps_item_and_user_separate() {
+        use super::viora_playback_info_target_v1;
+
+        let mut out = [0xAA; 256];
+        let item = b"film?1";
+        let user = b"who&me";
+        let mut query = |id: &[u8], capacity| unsafe {
+            viora_playback_info_target_v1(
+                1,
+                b"/p".as_ptr(),
+                2,
+                user.as_ptr(),
+                user.len() as u32,
+                id.as_ptr(),
+                id.len() as u32,
+                out.as_mut_ptr(),
+                capacity,
+            )
+        };
+        assert_eq!(query(b"../movie", 256), -1);
+        assert_eq!(query(item, 2), -2);
+        let n = query(item, 256) as usize;
+        assert_eq!(
+            &out[..n],
+            b"/p/emby/Items/film%3F1/PlaybackInfo?UserId=who%26me&IsPlayback=true&AutoOpenLiveStream=true"
+        );
+        assert_eq!(out[n], 0xAA);
+    }
 
     #[test]
     fn items_target_encodes_library_and_uses_bounded_offset() {
