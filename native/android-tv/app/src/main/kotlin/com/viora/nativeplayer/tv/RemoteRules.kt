@@ -78,7 +78,16 @@ internal class TvBack {
         return !cancelled
     }
 
-    fun system(nowMs: Long): Boolean = lastKey?.let { nowMs - it >= 350 } ?: true
+    fun system(nowMs: Long, platformBackCode: Int): Boolean {
+        if (pending?.code == platformBackCode) {
+            // Android can commit Back through the system callback before delivering
+            // a cancelled UP. Let that callback complete the press exactly once.
+            pending = null
+            lastKey = nowMs
+            return true
+        }
+        return lastKey?.let { nowMs - it >= 350 } ?: true
+    }
 
     fun confirmExit(nowMs: Long): Boolean {
         val exit = armed?.let { nowMs - it in 0L until 2_000L } ?: false

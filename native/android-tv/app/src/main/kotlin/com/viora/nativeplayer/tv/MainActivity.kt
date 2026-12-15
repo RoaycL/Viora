@@ -112,7 +112,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.home)
         onBackPressedDispatcher.addCallback(this) {
-            val accepted = back.system(SystemClock.uptimeMillis())
+            val accepted = back.system(SystemClock.uptimeMillis(), KeyEvent.KEYCODE_BACK)
             traceTvBack { "shell system callback accepted=$accepted" }
             if (accepted) navigateBack()
         }

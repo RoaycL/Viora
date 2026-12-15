@@ -58,7 +58,7 @@ class PlaybackActivity : ComponentActivity() {
         positionMs = savedInstanceState?.getLong("positionMs") ?: 0L
         autoPlay = savedInstanceState?.getBoolean("autoPlay", true) ?: true
         onBackPressedDispatcher.addCallback(this) {
-            val accepted = back.system(SystemClock.uptimeMillis())
+            val accepted = back.system(SystemClock.uptimeMillis(), KeyEvent.KEYCODE_BACK)
             traceTvBack { "player system callback accepted=$accepted" }
             if (accepted) handleBack()
         }

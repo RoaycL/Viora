@@ -59,24 +59,36 @@ class RemoteRulesTest {
 
     @Test fun heldBackSystemEchoAndDeliberateDoubleBackAreDifferent() {
         val back = TvBack()
-        back.press(0, 4, 1, 0, true)
-        assertFalse(back.system(0))
+        back.press(0, 111, 1, 0, true)
+        assertFalse(back.system(0, 4))
         assertFalse(back.confirmExit(0))
-        repeat(10) { back.press(50L * it, 4, 1, 0, false) }
-        assertFalse(back.system(799))
-        assertTrue(back.release(799, 4, 1, 0, false))
-        assertFalse(back.release(800, 4, 1, 0, false))
+        repeat(10) { back.press(50L * it, 111, 1, 0, false) }
+        assertFalse(back.system(799, 4))
+        assertTrue(back.release(799, 111, 1, 0, false))
+        assertFalse(back.release(800, 111, 1, 0, false))
         back.press(810, 4, 1, 810, true)
         assertTrue(back.release(811, 4, 1, 810, false))
         assertTrue(back.confirmExit(811))
         back.reset()
-        assertTrue(back.system(820))
+        assertTrue(back.system(820, 4))
         assertFalse(back.confirmExit(820))
         assertFalse(back.confirmExit(2_820))
         assertTrue(back.confirmExit(4_819))
         back.press(5_000, 4, 1, 5_000, true)
         assertTrue(back.release(5_001, 4, 1, 5_000, false))
-        assertTrue(back.system(5_351))
+        assertTrue(back.system(5_351, 4))
+    }
+
+    @Test fun systemBackCompletesAnInFlightPlatformPressOnlyOnce() {
+        val back = TvBack()
+        back.press(100, 4, -1, 100, true)
+        assertTrue(back.system(101, 4))
+        assertFalse(back.system(102, 4))
+        assertFalse(back.release(103, 4, -1, 100, true))
+        assertFalse(back.release(104, 4, -1, 100, false))
+        back.press(110, 4, -1, 110, true)
+        assertTrue(back.system(111, 4))
+        assertFalse(back.release(112, 4, -1, 110, true))
     }
 
     @Test fun aBackReleaseNeverNavigatesAnActivityThatDidNotReceiveItsPress() {
@@ -84,7 +96,7 @@ class RemoteRulesTest {
         val home = TvBack()
         player.press(10, 4, 1, 10, true)
         assertFalse(home.release(11, 4, 1, 10, false))
-        assertFalse(home.system(12))
+        assertFalse(home.system(12, 4))
         assertFalse(player.release(13, 4, 2, 10, false))
         assertFalse(player.release(14, 4, 1, 10, true))
         assertFalse(player.release(15, 4, 1, 10, false))

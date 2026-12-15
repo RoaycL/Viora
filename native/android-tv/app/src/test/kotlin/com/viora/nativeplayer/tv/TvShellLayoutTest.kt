@@ -30,7 +30,7 @@ class TvShellLayoutTest {
         back.press(200, 4, 1, 200, true)
         assertTrue(back.release(200, 4, 1, 200, false))
         back.disarmExit()
-        assertFalse(back.system(201))
+        assertFalse(back.system(201, 4))
         assertFalse(back.confirmExit(300))
         assertTrue(back.confirmExit(301))
     }
