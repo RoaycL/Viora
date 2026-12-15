@@ -157,9 +157,9 @@ jobs:
           dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o "$env:RUNNER_TEMP/viora-native"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B scripts/native/verify_artifact.py windows "$env:RUNNER_TEMP/viora-native" --require-rust
-      - name: Verify Windows MediaPlayer frame from synthetic loopback
+      - name: Verify Windows MediaPlayer frames from both provider fixtures
         timeout-minutes: 5
         env:
           DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
           DOTNET_CLI_TELEMETRY_OPTOUT: '1'
-        run: dotnet run --project native/windows/tests/FrameProbe/FrameProbe.csproj -- native/fixtures/media/loopback.mp4
+        run: dotnet run --project native/windows/tests/FrameProbe/FrameProbe.csproj -- native/core/target/release/viora_core.dll native/fixtures/media/loopback.mp4

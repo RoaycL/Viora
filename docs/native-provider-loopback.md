@@ -14,7 +14,7 @@ dotnet run --file native/windows/tests/VerifyEmbyPlayback.cs -- native/core/targ
 Before connecting the transport to production, reflect the stable client's server prefixes, headers, HTTPS/proxy policy, session binding and media identity, and add a playback path that renders an actual frame using each host's player. Use cancellable operation generations, then reconcile an unknown stop write before any resend. Check Android with the same cases. Next, use a persistently revisioned queue and re-read the server's progress; in-memory revision comparison alone cannot survive shutdown.
 
 
-The committed 0.5 s clip is generated, not user media. Only HTTP delivery is covered, not rendering. Regenerate the reference with:
+The committed 0.5 s clip is generated, not user media. The transport tests verify HTTP delivery; the platform probes below cover playback separately. Regenerate the reference with:
 ```sh
 ffmpeg -f lavfi -i testsrc2=size=64x36:rate=12 -t 0.5 -c:v libx264 -threads 1 \
   -preset veryfast -pix_fmt yuv420p -movflags +faststart -an -map_metadata -1 loopback.mp4
@@ -40,18 +40,20 @@ Run on Windows with .NET 10 from the repository root:
 ~~~powershell
 $env:DOTNET_GENERATE_ASPNET_CERTIFICATE = 'false'
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
-dotnet run --project native/windows/tests/FrameProbe/FrameProbe.csproj -- native/fixtures/media/loopback.mp4
+cargo build --release --locked --offline --manifest-path native/core/Cargo.toml
+dotnet run --project native/windows/tests/FrameProbe/FrameProbe.csproj -- native/core/target/release/viora_core.dll native/fixtures/media/loopback.mp4
 ~~~
 
 If .NET 9 is already installed, use the optional MSBuild argument
 ~~~text
 -p:VioraProbeRuntime=net9.0
 ~~~
-before the two hyphens. The test opens only the fixed synthetic clip over
-loopback, requires an actual MediaPlayer video-frame event, and uses Windows'
-own thumbnail decoder to reject blank frames separately. This is a headless
-decoder/playback gate, not a visible WinUI window or physical-device UI test.
-It does not open any account, install the app, or expose a server beyond loopback.
+before the two hyphens. For both synthetic providers, the probe signs in,
+reads the library, selects a precise media version, and feeds only the returned
+MP4 bytes into MediaPlayer via loopback. It requires a video-frame event per
+provider. Windows' thumbnail decoder separately checks the identical fixture
+for nonblank pixels. This does not test a visible WinUI window or a real
+account, install the app, or expose a server beyond loopback.
 
 The Windows native transport also exercises tokenless Emby/Jellyfin discovery
 at `/System/Info/Public`. The Rust C boundary builds the exact relative target,

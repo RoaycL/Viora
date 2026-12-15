@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+using Viora.WinUI;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -7,8 +9,12 @@ using Windows.Media.Editing;
 using Windows.Media.Playback;
 using Windows.Storage;
 
-if (args.Length != 1) throw new ArgumentException("Pass the repository's synthetic loopback MP4.");
-var path = Path.GetFullPath(args[0]);
+if (args.Length != 2) throw new ArgumentException("Pass the Rust core DLL and synthetic loopback MP4.");
+var corePath = Path.GetFullPath(args[0]);
+var core = NativeLibrary.Load(corePath);
+NativeLibrary.SetDllImportResolver(typeof(ProviderDiscovery).Assembly, (name, _, _) =>
+    name == "viora_core" ? core : IntPtr.Zero);
+var path = Path.GetFullPath(args[1]);
 if (new FileInfo(path).Length != 2507) throw new InvalidDataException("Invalid fixture length.");
 var bytes = await File.ReadAllBytesAsync(path);
 if (!Convert.ToHexString(SHA256.HashData(bytes)).Equals(
@@ -31,18 +37,38 @@ for (int i = 0; i + 3 < pixels.Length; i += 4)
     if (max - min > 30) colorful++;
 }
 if (colorful < 30) throw new InvalidDataException("Windows decoded a blank thumbnail.");
-using var server = new ClipServer(bytes);
-using var media = MediaSource.CreateFromUri(new Uri(server.Base, "stream.mp4"));
-using var player = new MediaPlayer { IsVideoFrameServerEnabled = true, IsMuted = true };
-var frame = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-player.VideoFrameAvailable += (_, _) => frame.TrySetResult();
-player.MediaFailed += (_, e) => frame.TrySetException(new InvalidOperationException($"MediaPlayer failure: {e.Error}"));
-player.Source = media;
-player.Play();
-await frame.Task.WaitAsync(TimeSpan.FromSeconds(15));
-if (server.Streams == 0) throw new InvalidOperationException("Native playback did not fetch the fixture.");
-server.Dispose();
-Console.WriteLine($"Windows MediaPlayer frame event from HTTP; OS decoder independently verified {colorful} colored pixels. No WinUI surface asserted.");
+using var fixture = new ProviderLoopbackFixture(bytes);
+var deadline = TimeSpan.FromSeconds(5);
+foreach (var (provider, name, scenario) in new[] { (1, "Emby", "valid-emby"), (2, "Jellyfin", "jellyfin") })
+{
+    var origin = new Uri(fixture.BaseUri, $"login/{scenario}/");
+    var login = await ProviderDiscovery.SignInFixtureAsync(origin, provider, deadline, default);
+    var account = login.Session ?? throw new InvalidOperationException($"{name} sign-in: {login.Result}");
+    var views = await ProviderDiscovery.ListFixtureViewsAsync(account, deadline, default);
+    var view = views.Views?.SingleOrDefault(row => row.Id == "films") ?? throw new InvalidOperationException($"{name} views: {views.Result}");
+    var catalog = await ProviderDiscovery.ListFixtureItemsAsync(account, view, deadline, default);
+    var movie = catalog.Items?.SingleOrDefault(row => row.Id == "a" && row.Type == "Movie")
+        ?? throw new InvalidOperationException($"{name} catalog: {catalog.Result}");
+    var resolved = await ProviderDiscovery.ReadFixturePlaybackInfoAsync(account, movie, "second", deadline, default);
+    if (resolved.Playback is not { Version: "second", Session: "visit" } ticket)
+        throw new InvalidOperationException($"{name} selected source: {resolved.Result}");
+    var stream = await ProviderDiscovery.ReadFixtureClipAsync(account, ticket, null, deadline, default);
+    if (stream.Bytes is not { } received || !received.AsSpan().SequenceEqual(bytes))
+        throw new InvalidDataException($"{name} transfer did not return the selected clip: {stream.Result}");
+
+    // Serve precisely the provider response, never the original file as a fallback.
+    using var server = new ClipServer(received);
+    using var media = MediaSource.CreateFromUri(new Uri(server.Base, "stream.mp4"));
+    using var player = new MediaPlayer { IsVideoFrameServerEnabled = true, IsMuted = true };
+    var frame = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    player.VideoFrameAvailable += (_, _) => frame.TrySetResult();
+    player.MediaFailed += (_, e) => frame.TrySetException(new InvalidOperationException($"{name} MediaPlayer failure: {e.Error}"));
+    player.Source = media;
+    player.Play();
+    await frame.Task.WaitAsync(TimeSpan.FromSeconds(15));
+    if (server.Streams == 0) throw new InvalidOperationException($"{name} native playback did not fetch the fixture.");
+    Console.WriteLine($"Windows {name}: MediaPlayer frame event from selected provider bytes; independently decoded identical clip: {colorful} colored pixels. No WinUI surface asserted.");
+}
 
 sealed class ClipServer : IDisposable
 {
