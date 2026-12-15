@@ -51,6 +51,14 @@ int32_t viora_views_target_v1(int32_t provider, const uint8_t *prefix,
                                uint32_t prefix_len, const uint8_t *user,
                                uint32_t user_len, uint8_t *target, uint32_t capacity);
 
+/* Same span and error contract, with UTF-8 account/library IDs and a bounded
+ * StartIndex. Use only initial offset 0 or the next-page ABI result. */
+int32_t viora_items_target_v1(int32_t provider, const uint8_t *prefix,
+                               uint32_t prefix_len, const uint8_t *user,
+                               uint32_t user_len, const uint8_t *library,
+                               uint32_t library_len, int32_t offset,
+                               uint8_t *target, uint32_t capacity);
+
 #ifdef __cplusplus
 }
 #endif

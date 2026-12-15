@@ -268,12 +268,8 @@ pub unsafe extern "C" fn viora_views_target_v1(
     target: *mut u8,
     capacity: u32,
 ) -> i32 {
-    if !(1..=256).contains(&user_len) || user.is_null() {
-        return -1;
-    }
-    // SAFETY: the caller supplies a readable user span of user_len bytes.
-    let bytes = unsafe { std::slice::from_raw_parts(user, user_len as usize) };
-    let Ok(user_id) = std::str::from_utf8(bytes) else {
+    // SAFETY: the caller owns and supplies a readable user span.
+    let Some(user_id) = (unsafe { provider_id(user, user_len) }) else {
         return -1;
     };
     // SAFETY: forwards the caller's prefix and target buffer contract unchanged.
@@ -289,10 +285,59 @@ pub unsafe extern "C" fn viora_views_target_v1(
     }
 }
 
+/// Copies one read-only library page target for the host's authenticated session.
+///
+/// # Safety
+/// Non-null input and output spans must be valid for the supplied lengths.
+/// Inputs must be readable and output must be writable during the call.
+#[no_mangle]
+pub unsafe extern "C" fn viora_items_target_v1(
+    provider: i32,
+    prefix: *const u8,
+    prefix_len: u32,
+    user: *const u8,
+    user_len: u32,
+    library: *const u8,
+    library_len: u32,
+    offset: i32,
+    target: *mut u8,
+    capacity: u32,
+) -> i32 {
+    // SAFETY: the caller owns and supplies both readable ID spans.
+    let (Some(user_id), Some(library_id)) = (unsafe {
+        (
+            provider_id(user, user_len),
+            provider_id(library, library_len),
+        )
+    }) else {
+        return -1;
+    };
+    // SAFETY: forwards caller-owned prefix and target spans unchanged.
+    unsafe {
+        copy_provider_target(
+            provider,
+            prefix,
+            prefix_len,
+            target,
+            capacity,
+            ProviderTarget::Items(user_id, library_id, offset),
+        )
+    }
+}
+
+unsafe fn provider_id<'a>(ptr: *const u8, len: u32) -> Option<&'a str> {
+    if !(1..=256).contains(&len) || ptr.is_null() {
+        return None;
+    }
+    // SAFETY: ptr is readable for len bytes for the duration of the FFI call.
+    std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len as usize) }).ok()
+}
+
 enum ProviderTarget<'a> {
     Discovery,
     Login,
     Views(&'a str),
+    Items(&'a str, &'a str, i32),
 }
 
 unsafe fn copy_provider_target(
@@ -338,6 +383,17 @@ unsafe fn copy_provider_target(
             .login()
             .check(&endpoint)
             .map(|wire| wire.target.clone()),
+        ProviderTarget::Items(user, library, offset) => endpoint
+            .account(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                user,
+            )
+            .and_then(|account| {
+                account
+                    .items(library, offset, None)?
+                    .check(&account)
+                    .map(|wire| wire.target.clone())
+            }),
         ProviderTarget::Views(user) => endpoint
             .account(
                 "0000000000000000000000000000000000000000000000000000000000000000",
@@ -365,7 +421,40 @@ unsafe fn copy_provider_target(
 
 #[cfg(test)]
 mod discovery_test {
-    use super::{viora_login_target_v1, viora_public_info_target_v1, viora_views_target_v1};
+    use super::{
+        viora_items_target_v1, viora_login_target_v1, viora_public_info_target_v1,
+        viora_views_target_v1,
+    };
+
+    #[test]
+    fn items_target_encodes_library_and_uses_bounded_offset() {
+        for (provider, base) in [(1, "/p/emby"), (2, "/p")] {
+            let mut out = [0xAA; 768];
+            let mut call = |library: &str, offset, capacity| unsafe {
+                viora_items_target_v1(
+                    provider,
+                    b"/p".as_ptr(),
+                    2,
+                    b"user".as_ptr(),
+                    4,
+                    library.as_ptr(),
+                    library.len() as u32,
+                    offset,
+                    out.as_mut_ptr(),
+                    capacity,
+                )
+            };
+            assert_eq!(call("one", -1, 768), -1);
+            assert_eq!(call("one", 100_000, 768), -1);
+            assert_eq!(call("", 0, 768), -1);
+            assert_eq!(call("a&Limit=3", 2, 2), -2);
+            let n = call("a&Limit=3", 2, 768) as usize;
+            let target = std::str::from_utf8(&out[..n]).unwrap();
+            assert!(target.starts_with(&format!("{base}/Users/user/Items?ParentId=a%26Limit%3D3&")));
+            assert!(target.contains("&StartIndex=2&Limit=100&"));
+            assert_eq!(out[n], 0xAA);
+        }
+    }
 
     #[test]
     fn views_target_encodes_user_as_one_segment_and_rejects_invalid_ids() {
