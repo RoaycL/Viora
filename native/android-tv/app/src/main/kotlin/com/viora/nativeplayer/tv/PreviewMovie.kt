@@ -8,11 +8,20 @@ import org.json.JSONException
 import org.json.JSONObject
 import org.json.JSONTokener
 
+/** Fixed test identities only. A ticket is never accepted for a different account path. */
+internal enum class PreviewViewer(val account: String, val ticket: String) {
+    ORIGINAL("viewer", "fixture-only"),
+    REOPENED("viewer", "fixture-viewer-reopened"),
+    OTHER("guest", "fixture-guest"),
+    MISMATCHED("guest", "fixture-viewer-reopened"),
+}
+
 /** An already selected synthetic source. Snapshot text is never interpreted as a URI. */
-internal class PreviewMovie(
+internal class PreviewMovie @JvmOverloads constructor(
     private val itemId: String,
     private val port: Int,
     source: EmbySourceDecoder.Source,
+    private val viewer: PreviewViewer = PreviewViewer.ORIGINAL,
 ) {
     private val url: String
 
@@ -31,13 +40,13 @@ internal class PreviewMovie(
     // Worker only. The host, account and token are fixtures, never user input.
     // A failed read is not a known zero and must never replace saved progress.
     fun readResumeTicks(): Long {
-        val connection = URL("http://127.0.0.1:$port/Users/viewer/Items/$itemId")
+        val connection = URL("http://127.0.0.1:$port/Users/${viewer.account}/Items/$itemId")
             .openConnection(Proxy.NO_PROXY) as HttpURLConnection
         return try {
             connection.instanceFollowRedirects = false
             connection.connectTimeout = 2_000
             connection.readTimeout = 2_000
-            connection.setRequestProperty("X-Emby-Token", "fixture-only")
+            connection.setRequestProperty("X-Emby-Token", viewer.ticket)
             if (connection.responseCode != 200) return -1L
             val body = ByteArray(1025)
             var size = 0

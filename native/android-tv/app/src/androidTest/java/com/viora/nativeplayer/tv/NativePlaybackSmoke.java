@@ -53,7 +53,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             verifyShell();
             phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
-            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek.\n");
+            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
@@ -374,7 +374,14 @@ public final class NativePlaybackSmoke extends Instrumentation {
             var selected = resolveFixture(fixture.base());
             require(selected.getVersion().equals("second") && "visit".equals(selected.getSession()),
                     "Rust did not select the requested provider version");
-            var activity = playFromCatalog(owner, new PreviewMovie("movie", fixture.server.getLocalPort(), selected));
+            int port = fixture.server.getLocalPort();
+            require(new PreviewMovie("movie", port, selected, PreviewViewer.REOPENED).readResumeTicks() == 2_500_000L,
+                    "fresh synthetic ticket for the same account lost its resume point");
+            require(new PreviewMovie("movie", port, selected, PreviewViewer.OTHER).readResumeTicks() == 0L,
+                    "other synthetic account did not read its own zero progress");
+            require(new PreviewMovie("movie", port, selected, PreviewViewer.MISMATCHED).readResumeTicks() == -1L,
+                    "foreign ticket was accepted for the other account");
+            var activity = playFromCatalog(owner, new PreviewMovie("movie", port, selected, PreviewViewer.REOPENED));
             try {
                 phase = "provider playback frame";
                 String expected = fixture.base() + "/stream.mp4?MediaSourceId=" + selected.getVersion()
@@ -728,9 +735,13 @@ public final class NativePlaybackSmoke extends Instrumentation {
             boolean video = request.startsWith("GET /stream.mp4?MediaSourceId=second&PlaySessionId=visit HTTP/");
             String range = null;
             boolean authenticated = false;
+            boolean reopened = false;
+            boolean guest = false;
             for (String header; (header = buffered.readLine()) != null && !header.isEmpty();) {
                 if (header.toLowerCase(Locale.ROOT).startsWith("range:")) range = header.substring(6).trim();
                 if (header.equalsIgnoreCase("X-Emby-Token: fixture-only")) authenticated = true;
+                if (header.equalsIgnoreCase("X-Emby-Token: fixture-viewer-reopened")) reopened = true;
+                if (header.equalsIgnoreCase("X-Emby-Token: fixture-guest")) guest = true;
             }
             var out = socket.getOutputStream();
             var catalog = java.util.regex.Pattern.compile(
@@ -766,9 +777,21 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 out.flush();
                 return;
             }
+            if (request.startsWith("GET /Users/guest/Items/movie HTTP/")) {
+                if (!guest || authenticated || reopened) {
+                    headers(out, "401 Unauthorized", 0, "", "application/json");
+                    return;
+                }
+                byte[] body = "{\"Id\":\"movie\",\"UserData\":{\"PlaybackPositionTicks\":0}}"
+                        .getBytes(StandardCharsets.UTF_8);
+                headers(out, "200 OK", body.length, "", "application/json");
+                out.write(body);
+                out.flush();
+                return;
+            }
             if (request.startsWith("GET /Users/viewer/Items/movie HTTP/") ||
                     request.startsWith("GET /Users/viewer/Items/movie?case=")) {
-                if (!authenticated) {
+                if (!(authenticated ^ reopened) || guest) {
                     headers(out, "401 Unauthorized", 0, "", "application/json");
                     return;
                 }
