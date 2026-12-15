@@ -472,14 +472,28 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 var finalPosition = new java.util.concurrent.atomic.AtomicLong();
                 runOnMainSync(() -> {
                     var player = view.getPlayer();
-                    finalPosition.set(player.getCurrentPosition());
+                    player.pause();
+                    player.seekTo(125);
                 });
-                require(finalPosition.get() > 0, "cannot verify stop with a zero position");
+                long positionDeadline = SystemClock.uptimeMillis() + 4_000;
+                while (SystemClock.uptimeMillis() < positionDeadline) {
+                    runOnMainSync(() -> {
+                        var player = view.getPlayer();
+                        if (player.getPlaybackState() == Player.STATE_READY && !player.getPlayWhenReady()) {
+                            finalPosition.set(player.getCurrentPosition());
+                        }
+                    });
+                    if (finalPosition.get() == 125) break;
+                    SystemClock.sleep(30);
+                }
+                require(finalPosition.get() == 125, "cannot verify stop without a stable mid-clip position");
+                awaitPlaybackControls(activity, view, false);
                 sendBackPress();
                 awaitShell(owner, R.string.preview_catalog_card, R.id.preview_catalog_first);
                 long stopDeadline = SystemClock.uptimeMillis() + 4_000;
                 while (!fixture.stopAccepted.get() && SystemClock.uptimeMillis() < stopDeadline) SystemClock.sleep(30);
-                require(fixture.stopAccepted.get(), "closing PlaybackActivity did not send the stop report");
+                require(fixture.stopAccepted.get(), "fixture did not accept the Activity stop report; attempts="
+                        + fixture.stopRequests.get());
                 var reader = new PreviewMovie("movie", port, selected);
                 require(reader.readResumeTicks() == finalPosition.get() * 10_000L,
                         "fresh fixture ticket did not read back the Activity exit position");
@@ -768,6 +782,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
         private final CountDownLatch listenerReady = new CountDownLatch(1);
         private final Thread worker;
         final AtomicInteger requests = new AtomicInteger();
+        final AtomicInteger stopRequests = new AtomicInteger();
         private final java.util.concurrent.atomic.AtomicBoolean stopAccepted = new java.util.concurrent.atomic.AtomicBoolean();
         private final java.util.concurrent.atomic.AtomicLong viewerTicks =
                 new java.util.concurrent.atomic.AtomicLong(2_500_000L);
@@ -848,6 +863,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 return;
             }
             if (request.startsWith("POST /Sessions/Playing/Stopped HTTP/")) {
+                stopRequests.incrementAndGet();
                 String status;
                 if (!(authenticated ^ reopened) || guest) {
                     status = "401 Unauthorized";

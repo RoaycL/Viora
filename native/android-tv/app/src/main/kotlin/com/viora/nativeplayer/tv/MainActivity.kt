@@ -45,6 +45,8 @@ class MainActivity : ComponentActivity() {
                     runOnUiThread { previewStopBusy = false }
                 }
             }, "viora-preview-stop").start()
+        } else if (movie != null) {
+            android.util.Log.w("VioraTV", "preview_stop_result_skipped result=${result.resultCode}")
         }
     }
     private var previewCatalogEpoch = 0

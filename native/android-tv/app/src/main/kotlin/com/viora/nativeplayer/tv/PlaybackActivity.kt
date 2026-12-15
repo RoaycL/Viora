@@ -331,6 +331,8 @@ class PlaybackActivity : ComponentActivity() {
                 val position = player.currentPosition
                 if (position > 0L && position <= player.duration) {
                     setResult(RESULT_OK, Intent().putExtra(PREVIEW_STOP_POSITION_MS, position))
+                } else {
+                    Log.w("VioraTV", "preview_stop_skipped positionMs=$position durationMs=${player.duration}")
                 }
             }
             finish()
