@@ -39,9 +39,30 @@ emulator -avd viora-test -port "$port" -no-window -no-audio -no-boot-anim \
   -no-snapshot -gpu swiftshader_indirect -accel on > "$RUNNER_TEMP/viora-emulator-$variant.log" 2>&1 &
 pid=$!
 cleanup() {
-  adb -s "$serial" emu kill >/dev/null 2>&1 || true
-  kill "$pid" >/dev/null 2>&1 || true
-  wait "$pid" 2>/dev/null || true
+  local status=$? attempt
+  # A wedged emulator console or process must not consume the whole CI job.
+  if kill -0 "$pid" 2>/dev/null; then
+    timeout --kill-after=2s 5s adb -s "$serial" emu kill >/dev/null 2>&1 || true
+    kill -TERM "$pid" 2>/dev/null || true
+    for ((attempt=0; attempt<10; attempt++)); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.5
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "TV fixture: forcing hung emulator shutdown ($variant)" >&2
+      kill -KILL "$pid" 2>/dev/null || true
+      for ((attempt=0; attempt<6; attempt++)); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.5
+      done
+    fi
+  fi
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "TV fixture: emulator did not exit after SIGKILL ($variant)" >&2
+    if ((status == 0)); then exit 1; fi
+  else
+    wait "$pid" 2>/dev/null || true
+  fi
 }
 trap cleanup EXIT
 fail() {
