@@ -62,6 +62,8 @@ provider. The probe also reports 250 ms, reauthenticates, reads the saved positi
 and requires a fresh player's
 [SeekCompleted](https://learn.microsoft.com/uwp/api/windows.media.playback.mediaplaybacksession.seekcompleted)
 event within 50 ms of that target before checking another frame.
+Explicit zero starts at the beginning. Out-of-duration, missing, and stale
+progress never issue a seek or report successful resume.
 Windows' thumbnail decoder separately checks the identical fixture
 for nonblank pixels. This does not test a visible WinUI window or a real
 account, install the app, or expose a server beyond loopback.

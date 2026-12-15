@@ -44,7 +44,11 @@ foreach (var (provider, name, scenario) in new[] { (1, "Emby", "valid-emby"), (2
     var origin = new Uri(fixture.BaseUri, $"login/{scenario}/");
     var (account, ticket, received) = await OpenFixtureAsync(origin, provider, ProviderDiscovery.FixtureLogin.Primary);
     if (ticket.Session != "visit") throw new InvalidOperationException($"{name} did not issue the primary playback session.");
-    await VerifyPlayerAsync(name, received, null);
+    var initial = await ProviderDiscovery.ObserveFixtureProgressAsync(account, ticket, deadline, default);
+    if (initial != (ProviderDiscovery.Result.Identified, provider == 1 ? 600_000_000L : 0L))
+        throw new InvalidDataException($"{name} did not return the expected initial fixture position.");
+    await VerifyPlayerAsync(name, received, initial,
+        provider == 1 ? ResumeDisposition.OutOfRange : ResumeDisposition.StartAtZero);
 
     // Synthetic stop well inside the 500 ms generated clip, not a timestamp
     // inferred from a frame event or a user's file.
@@ -58,8 +62,23 @@ foreach (var (provider, name, scenario) in new[] { (1, "Emby", "valid-emby"), (2
     var observed = await ProviderDiscovery.ObserveFixtureProgressAsync(fresh, freshTicket, deadline, default);
     if (observed.Result != ProviderDiscovery.Result.Identified || observed.Ticks != 2_500_000L)
         throw new InvalidDataException($"{name} did not read back the saved 250 ms.");
-    await VerifyPlayerAsync(name, freshBytes, TimeSpan.FromTicks(observed.Ticks.Value));
+    await VerifyPlayerAsync(name, freshBytes, observed, ResumeDisposition.SeekApplied);
+    var renewed = await ProviderDiscovery.ListFixtureViewsAsync(fresh, deadline, default);
+    if (renewed.Result != ProviderDiscovery.Result.Identified)
+        throw new InvalidOperationException($"{name} could not supersede the old ticket.");
+    var stale = await ProviderDiscovery.ObserveFixtureProgressAsync(fresh, freshTicket, deadline, default);
+    if (stale != (ProviderDiscovery.Result.StaleSelection, null))
+        throw new InvalidDataException($"{name} stale ticket exposed progress.");
+    await VerifyPlayerAsync(name + " stale", freshBytes, stale, ResumeDisposition.InvalidProgress);
 }
+
+var missingOrigin = new Uri(fixture.BaseUri, "login/progress-missing/");
+var (missingAccount, missingTicket, missingBytes) = await OpenFixtureAsync(
+    missingOrigin, 2, ProviderDiscovery.FixtureLogin.Primary);
+var missing = await ProviderDiscovery.ObserveFixtureProgressAsync(missingAccount, missingTicket, deadline, default);
+if (missing != (ProviderDiscovery.Result.InvalidResponse, null))
+    throw new InvalidDataException("Missing playback position was interpreted as a valid start.");
+await VerifyPlayerAsync("Jellyfin missing", missingBytes, missing, ResumeDisposition.InvalidProgress);
 
 async Task<(ProviderDiscovery.FixtureSession Account, ProviderDiscovery.FixturePlayback Ticket, byte[] Bytes)>
     OpenFixtureAsync(Uri origin, int provider, ProviderDiscovery.FixtureLogin kind)
@@ -80,7 +99,8 @@ async Task<(ProviderDiscovery.FixtureSession Account, ProviderDiscovery.FixtureP
     return (account, ticket, received);
 }
 
-async Task VerifyPlayerAsync(string name, byte[] received, TimeSpan? resume)
+async Task VerifyPlayerAsync(string name, byte[] received,
+    (ProviderDiscovery.Result Result, long? Ticks) progress, ResumeDisposition expected)
 {
     // Serve precisely the provider response, never the original file as a fallback.
     using var server = new ClipServer(received);
@@ -99,26 +119,50 @@ async Task VerifyPlayerAsync(string name, byte[] received, TimeSpan? resume)
         frame.TrySetException(failure);
     };
     player.Source = media;
-    if (resume is { } saved)
+    switch (await PrepareResumeAsync())
     {
-        await opened.Task.WaitAsync(TimeSpan.FromSeconds(15));
-        if (!playback.CanSeek || saved <= TimeSpan.Zero || saved >= playback.NaturalDuration)
-            throw new InvalidDataException($"{name} resume timestamp is not seekable within the real clip.");
-        if (playback.Position > TimeSpan.FromMilliseconds(50))
-            throw new InvalidDataException($"{name} fresh player did not start near zero.");
-        playback.SeekCompleted += (sender, _) => seek.TrySetResult(sender.Position);
-        playback.Position = saved;
-        var actual = await seek.Task.WaitAsync(TimeSpan.FromSeconds(15));
-        if ((actual - saved).Duration() > TimeSpan.FromMilliseconds(50))
-            throw new InvalidDataException($"{name} seek should land at {saved.TotalMilliseconds} ms, got {actual.TotalMilliseconds} ms.");
-        Console.WriteLine($"Windows {name} native resume: SeekCompleted at {actual.TotalMilliseconds:F1} ms from saved {saved.TotalMilliseconds:F1} ms.");
+        case var actual when actual != expected:
+            throw new InvalidDataException($"{name}: expected {expected}, got {actual}.");
+        case ResumeDisposition.InvalidProgress:
+        case ResumeDisposition.OutOfRange:
+            if (seek.Task.IsCompletedSuccessfully || playback.Position > TimeSpan.FromMilliseconds(50))
+                throw new InvalidDataException($"{name}: rejected resume caused a native seek.");
+            Console.WriteLine($"Windows {name} resume boundary: {expected}; no native seek issued.");
+            return;
+        case ResumeDisposition.StartAtZero:
+            if (seek.Task.IsCompletedSuccessfully || playback.Position > TimeSpan.FromMilliseconds(50))
+                throw new InvalidDataException($"{name}: zero progress caused a nonzero start.");
+            Console.WriteLine($"Windows {name} resume boundary: explicit zero; playback starts at the beginning.");
+            break;
     }
     player.VideoFrameAvailable += (_, _) => frame.TrySetResult();
     player.Play();
     await frame.Task.WaitAsync(TimeSpan.FromSeconds(15));
     if (server.Streams == 0) throw new InvalidOperationException($"{name} native playback did not fetch the fixture.");
     Console.WriteLine($"Windows {name}: MediaPlayer frame event from selected provider bytes; independently decoded identical clip: {colorful} colored pixels. No WinUI surface asserted.");
+
+    async Task<ResumeDisposition> PrepareResumeAsync()
+    {
+        await opened.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        if (playback.Position > TimeSpan.FromMilliseconds(50))
+            throw new InvalidDataException($"{name} fresh player did not start near zero.");
+        playback.SeekCompleted += (sender, _) => seek.TrySetResult(sender.Position);
+        if (progress is not (ProviderDiscovery.Result.Identified, >= 0L))
+            return ResumeDisposition.InvalidProgress;
+        var saved = TimeSpan.FromTicks(progress.Ticks.Value);
+        if (saved == TimeSpan.Zero) return ResumeDisposition.StartAtZero;
+        if (!playback.CanSeek || saved >= playback.NaturalDuration)
+            return ResumeDisposition.OutOfRange;
+        playback.Position = saved;
+        var actual = await seek.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        if ((actual - saved).Duration() > TimeSpan.FromMilliseconds(50))
+            throw new InvalidDataException($"{name} seek should land at {saved.TotalMilliseconds} ms, got {actual.TotalMilliseconds} ms.");
+        Console.WriteLine($"Windows {name} native resume: SeekCompleted at {actual.TotalMilliseconds:F1} ms from saved {saved.TotalMilliseconds:F1} ms.");
+        return ResumeDisposition.SeekApplied;
+    }
 }
+
+enum ResumeDisposition { InvalidProgress, OutOfRange, StartAtZero, SeekApplied }
 
 sealed class ClipServer : IDisposable
 {
