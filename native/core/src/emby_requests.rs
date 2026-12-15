@@ -202,6 +202,45 @@ impl<'a> Account<'a> {
         self.api(&format!("/Users/{}/Views", encode(self.user)), Method::Get)
     }
 
+    /// Shared path builder. The caller must keep the item and version bound
+    /// to its authenticated playback selection; no token is part of this path.
+    pub(crate) fn stream_target(
+        &self,
+        item: &str,
+        source: &str,
+        session: Option<&str>,
+        container: &str,
+        installation: &str,
+    ) -> Result<String, Error> {
+        segment(item)?;
+        valid_id(source)?;
+        if let Some(id) = session {
+            valid_id(id)?;
+        }
+        valid_id(installation)?;
+        let ext = container.split(',').next().unwrap_or("").trim();
+        if ext.len() > 32 || !ext.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+            return Err(Error::InvalidContainer);
+        }
+        let dot = if ext.is_empty() { "" } else { "." };
+        let mut target = format!(
+            "{}/Videos/{}/stream{dot}{ext}?Static=true&MediaSourceId={}",
+            self.endpoint.prefix,
+            encode(item),
+            encode(source)
+        );
+        if let Some(id) = session {
+            target.push_str("&PlaySessionId=");
+            target.push_str(&encode(id));
+        }
+        target.push_str(&format!(
+            "&DeviceId={}-{}",
+            encode(installation),
+            encode(self.endpoint.server)
+        ));
+        Ok(target)
+    }
+
     fn fields(&self) -> &'static str {
         if self.endpoint.provider == Provider::Emby {
             "UserData,UserDataPlayCount,UserDataLastPlayedDate"
@@ -322,27 +361,13 @@ impl<'a> Playback<'a> {
         container: &str,
         installation: &str,
     ) -> Result<Plan<'a, Account<'a>>, Error> {
-        valid_id(installation)?;
-        let ext = container.split(',').next().unwrap_or("").trim();
-        if ext.len() > 32 || !ext.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
-            return Err(Error::InvalidContainer);
-        }
-        let dot = if ext.is_empty() { "" } else { "." };
-        let mut target = format!(
-            "{}/Videos/{}/stream{dot}{ext}?Static=true&MediaSourceId={}",
-            self.account.endpoint.prefix,
-            encode(self.item),
-            encode(self.selected.id)
-        );
-        if let Some(id) = self.selected.session {
-            target.push_str("&PlaySessionId=");
-            target.push_str(&encode(id));
-        }
-        target.push_str(&format!(
-            "&DeviceId={}-{}",
-            encode(installation),
-            encode(self.account.endpoint.server)
-        ));
+        let target = self.account.stream_target(
+            self.item,
+            self.selected.id,
+            self.selected.session,
+            container,
+            installation,
+        )?;
         Ok(Plan {
             owner: self.account,
             wire: Wire {

@@ -362,6 +362,52 @@ pub unsafe extern "C" fn viora_playback_info_target_v1(
     }
 }
 
+/// Copies the synthetic direct-play MP4 path using the selected source and
+/// required playback session. Authentication never crosses this ABI.
+///
+/// # Safety
+/// Non-null input and output spans must be valid for the supplied lengths.
+/// Inputs must be readable and output must be writable during the call.
+#[no_mangle]
+pub unsafe extern "C" fn viora_fixture_stream_target_v1(
+    provider: i32,
+    prefix: *const u8,
+    prefix_len: u32,
+    user: *const u8,
+    user_len: u32,
+    item: *const u8,
+    item_len: u32,
+    source: *const u8,
+    source_len: u32,
+    session: *const u8,
+    session_len: u32,
+    target: *mut u8,
+    capacity: u32,
+) -> i32 {
+    // SAFETY: inputs are readable for the duration of this call.
+    let (Some(user), Some(item), Some(source), Some(session)) = (unsafe {
+        (
+            provider_id(user, user_len),
+            provider_id(item, item_len),
+            provider_id(source, source_len),
+            provider_id(session, session_len),
+        )
+    }) else {
+        return -1;
+    };
+    // SAFETY: forwards caller-owned prefix and target spans unchanged.
+    unsafe {
+        copy_provider_target(
+            provider,
+            prefix,
+            prefix_len,
+            target,
+            capacity,
+            ProviderTarget::FixtureStream(user, item, source, session),
+        )
+    }
+}
+
 unsafe fn provider_id<'a>(ptr: *const u8, len: u32) -> Option<&'a str> {
     if !(1..=256).contains(&len) || ptr.is_null() {
         return None;
@@ -376,6 +422,7 @@ enum ProviderTarget<'a> {
     Views(&'a str),
     Items(&'a str, &'a str, i32),
     PlaybackInfo(&'a str, &'a str),
+    FixtureStream(&'a str, &'a str, &'a str, &'a str),
 }
 
 unsafe fn copy_provider_target(
@@ -443,6 +490,12 @@ unsafe fn copy_provider_target(
                     .check(&account)
                     .map(|wire| wire.target.clone())
             }),
+        ProviderTarget::FixtureStream(user, item, source, session) => endpoint
+            .account(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                user,
+            )
+            .and_then(|account| account.stream_target(item, source, Some(session), "mp4", "viora-loopback")),
         ProviderTarget::Views(user) => endpoint
             .account(
                 "0000000000000000000000000000000000000000000000000000000000000000",
