@@ -374,7 +374,10 @@ public final class NativePlaybackSmoke extends Instrumentation {
             var selected = resolveFixture(fixture.base());
             require(selected.getVersion().equals("second") && "visit".equals(selected.getSession()),
                     "Rust did not select the requested provider version");
-            var activity = playFromCatalog(owner, new PreviewMovie("movie", fixture.server.getLocalPort(), selected));
+            long appResumeTicks = readFixtureProgress(fixture.base(), "");
+            require(appResumeTicks == 2_500_000L, "fixture did not return the app resume point");
+            var activity = playFromCatalog(owner,
+                    new PreviewMovie("movie", fixture.server.getLocalPort(), selected, appResumeTicks));
             try {
                 phase = "provider playback frame";
                 String expected = fixture.base() + "/stream.mp4?MediaSourceId=" + selected.getVersion()
@@ -391,6 +394,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                     SystemClock.sleep(40);
                 }
                 var gotFrame = new CountDownLatch(1);
+                var soughtInApp = new CountDownLatch(1);
                 var copyDone = new CountDownLatch(1);
                 var outcome = new AtomicReference<String>();
                 var copyResult = new AtomicInteger(PixelCopy.ERROR_UNKNOWN);
@@ -403,6 +407,12 @@ public final class NativePlaybackSmoke extends Instrumentation {
                         return;
                     }
                     player.addListener(new Player.Listener() {
+                        @Override public void onPositionDiscontinuity(Player.PositionInfo oldPosition,
+                                Player.PositionInfo newPosition, int reason) {
+                            if (reason == Player.DISCONTINUITY_REASON_SEEK && oldPosition.positionMs == 0
+                                    && newPosition.positionMs == 250) soughtInApp.countDown();
+                        }
+
                         @Override public void onRenderedFirstFrame() {
                             if (gotFrame.getCount() == 0) return;
                             gotFrame.countDown();
@@ -426,6 +436,8 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 require(copyDone.await(5, TimeUnit.SECONDS), "no SurfaceView copy");
                 require(copyResult.get() == PixelCopy.SUCCESS, "PixelCopy result " + copyResult.get());
                 require(fixture.requests.get() > 0, "fixture stream was not requested");
+                require(soughtInApp.await(5, TimeUnit.SECONDS), "catalog Activity did not seek from 0 to 250ms");
+                System.out.println("Viora: catalog PlaybackActivity applied the 250ms provider resume.");
                 // Do not count a blank/black video surface as a rendered picture.
                 int colored = 0;
                 for (int y = 4; y < 32; y++) {

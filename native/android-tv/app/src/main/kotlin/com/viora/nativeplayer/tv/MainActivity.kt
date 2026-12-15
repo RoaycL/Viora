@@ -422,11 +422,14 @@ class MainActivity : ComponentActivity() {
                             if (!previewCatalogEnabled || !previewCatalogOpen || parent !== previewItems) {
                                 return@setOnClickListener
                             }
-                            val url = previewMovie?.urlFor(row)
-                            if (url == null) {
+                            val movie = previewMovie
+                            val url = movie?.urlFor(row)
+                            if (movie == null || url == null) {
                                 status.setText(R.string.preview_catalog_unavailable)
                             } else {
-                                open(Uri.parse(url))
+                                startActivity(Intent(this, PlaybackActivity::class.java)
+                                    .putExtra(VIDEO_URI, url)
+                                    .putExtra(PREVIEW_RESUME_TICKS, movie.resumeTicks))
                             }
                         }
                     }
@@ -615,6 +618,8 @@ class MainActivity : ComponentActivity() {
 }
 
 internal const val VIDEO_URI = "com.viora.nativeplayer.tv.VIDEO_URI"
+
+internal const val PREVIEW_RESUME_TICKS = "viora.debug.preview_resume_ticks"
 
 internal const val PREVIEW_CATALOG_EXTRA = "viora.debug.preview_catalog"
 internal const val PREVIEW_CATALOG_DIRECTORY = "debug_catalog_fixture"

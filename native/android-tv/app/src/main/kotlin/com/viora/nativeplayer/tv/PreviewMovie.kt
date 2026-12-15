@@ -1,7 +1,12 @@
 package com.viora.nativeplayer.tv
 
 /** An already selected synthetic source. Snapshot text is never interpreted as a URI. */
-internal class PreviewMovie(private val itemId: String, port: Int, source: EmbySourceDecoder.Source) {
+internal class PreviewMovie(
+    private val itemId: String,
+    port: Int,
+    source: EmbySourceDecoder.Source,
+    val resumeTicks: Long = -1L,
+) {
     private val url: String
 
     init {

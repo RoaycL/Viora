@@ -132,7 +132,13 @@ class PlaybackActivity : ComponentActivity() {
         video.useController = false
         video.player = player
         video.requestFocus()
+        // Only the non-exported player, launched by the in-process debug catalog,
+        // accepts synthetic progress. It never writes a file or account bookmark.
+        val previewTicks = if ((applicationInfo.flags and
+            android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 && intent.hasExtra(PREVIEW_RESUME_TICKS)
+        ) intent.getLongExtra(PREVIEW_RESUME_TICKS, -1L) else null
         player.addListener(object : Player.Listener {
+            private var previewStarted = false
             private var firstFrame = true
             private var warnedAudio = false
 
@@ -145,7 +151,18 @@ class PlaybackActivity : ComponentActivity() {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (active !== player) return
                 when (playbackState) {
-                    Player.STATE_READY -> if (lookup == null) {
+                    Player.STATE_READY -> if (previewTicks != null) {
+                        if (!previewStarted) {
+                            previewStarted = true // Seek can trigger another READY callback.
+                            val fromMs = RustCore.providerResumeMs(previewTicks, player.duration, player.isCurrentMediaItemSeekable)
+                            resume = ResumeSession(fromMs) {}
+                            if (fromMs > 0L) player.seekTo(fromMs)
+                            video.useController = true
+                            video.requestFocus()
+                            player.playWhenReady = true
+                            showOnPicture()
+                        }
+                    } else if (lookup == null) {
                         lookup = LocalResume.load(applicationContext, Uri.parse(source)) { key, session ->
                             if (active === player && !isFinishing) chooseStart(player, key, session)
                         }
