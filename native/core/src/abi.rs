@@ -212,6 +212,36 @@ pub unsafe extern "C" fn viora_public_info_target_v1(
     target: *mut u8,
     capacity: u32,
 ) -> i32 {
+    // SAFETY: forwards the caller's buffer contract unchanged.
+    unsafe { copy_provider_target(provider, prefix, prefix_len, target, capacity, false) }
+}
+
+/// Copies the origin-relative Emby/Jellyfin sign-in POST target only.
+/// Does not receive or handle credentials, nor perform a network request.
+///
+/// # Safety
+/// Non-null input and output spans must be valid for the supplied lengths.
+/// Input must be readable and output must be writable during the call.
+#[no_mangle]
+pub unsafe extern "C" fn viora_login_target_v1(
+    provider: i32,
+    prefix: *const u8,
+    prefix_len: u32,
+    target: *mut u8,
+    capacity: u32,
+) -> i32 {
+    // SAFETY: forwards the caller's buffer contract unchanged.
+    unsafe { copy_provider_target(provider, prefix, prefix_len, target, capacity, true) }
+}
+
+unsafe fn copy_provider_target(
+    provider: i32,
+    prefix: *const u8,
+    prefix_len: u32,
+    target: *mut u8,
+    capacity: u32,
+    login: bool,
+) -> i32 {
     use crate::emby_requests::Endpoint;
     use crate::provider_config::ProviderRouteV1;
 
@@ -238,7 +268,11 @@ pub unsafe extern "C" fn viora_public_info_target_v1(
     let Ok(endpoint) = Endpoint::new(&route, "server", "line", path) else {
         return -1;
     };
-    let plan = endpoint.public_info();
+    let plan = if login {
+        endpoint.login()
+    } else {
+        endpoint.public_info()
+    };
     let Ok(wire) = plan.check(&endpoint) else {
         return -1;
     };
@@ -254,7 +288,41 @@ pub unsafe extern "C" fn viora_public_info_target_v1(
 
 #[cfg(test)]
 mod discovery_test {
-    use super::viora_public_info_target_v1;
+    use super::{viora_login_target_v1, viora_public_info_target_v1};
+
+    #[test]
+    fn login_target_keeps_reverse_proxy_prefix_and_never_partially_writes() {
+        for (provider, prefix, want) in [
+            (1, "/house", "/house/emby/Users/AuthenticateByName"),
+            (1, "/house/EMBY", "/house/EMBY/Users/AuthenticateByName"),
+            (2, "/媒体", "/%E5%AA%92%E4%BD%93/Users/AuthenticateByName"),
+            (2, "", "/Users/AuthenticateByName"),
+        ] {
+            let mut dst = [0xAA; 96];
+            let call = |dst: &mut [u8], capacity| unsafe {
+                viora_login_target_v1(
+                    provider,
+                    prefix.as_ptr(),
+                    prefix.len() as u32,
+                    dst.as_mut_ptr(),
+                    capacity,
+                )
+            };
+            assert_eq!(call(&mut dst, want.len() as u32 - 1), -2);
+            assert_eq!(dst, [0xAA; 96]);
+            assert_eq!(call(&mut dst, want.len() as u32), want.len() as i32);
+            assert_eq!(&dst[..want.len()], want.as_bytes());
+            assert_eq!(dst[want.len()], 0xAA);
+        }
+
+        let mut dst = [0xAA; 96];
+        let bad = b"/../unsafe";
+        let len = unsafe {
+            viora_login_target_v1(1, bad.as_ptr(), bad.len() as u32, dst.as_mut_ptr(), 96)
+        };
+        assert_eq!(len, -1);
+        assert_eq!(dst, [0xAA; 96]);
+    }
 
     #[test]
     fn copies_exact_target_and_leaves_output_untouched_on_error() {

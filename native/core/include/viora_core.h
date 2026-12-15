@@ -42,6 +42,9 @@ int32_t viora_provider_draft_v1(int32_t provider_code, int32_t label_utf8_bytes)
  * -1 invalid input or -2 short/absent output; never writes on failure. */
 int32_t viora_public_info_target_v1(int32_t provider, const uint8_t *prefix,
                                     uint32_t prefix_len, uint8_t *target, uint32_t capacity);
+/* Same span and error contract, for POST /Users/AuthenticateByName. */
+int32_t viora_login_target_v1(int32_t provider, const uint8_t *prefix,
+                               uint32_t prefix_len, uint8_t *target, uint32_t capacity);
 
 #ifdef __cplusplus
 }
