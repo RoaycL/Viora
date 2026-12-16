@@ -61,6 +61,114 @@ internal class PreviewLibrary(private val port: Int) {
         return Loaded(CatalogSnapshotStore.Read.Unreadable)
     }
 
+    data class ResumeRow(val item: CatalogRefresh.Row, val positionMs: Long, val durationMs: Long)
+    class ResumeFeed(val rows: List<ResumeRow>, val choice: PreviewSelection?)
+
+    // Worker only. Null means the whole read failed, never an authoritative empty feed.
+    // No per-row progress requests or playback negotiation until an explicit selection.
+    fun fetchResume(): ResumeFeed? {
+        RustCore.checkAbi()
+        var stage = "login"
+        try {
+            val session = login()
+            stage = "items"
+            val path = "/Users/${session.account}/Items/Resume?Limit=20&MediaTypes=Video" +
+                "&Fields=UserData,UserDataPlayCount,UserDataLastPlayedDate"
+            val rows = exchange(path, session.ticket, 256 * 1024) { status, body ->
+                resumeRows(session.account, status, body)
+            } ?: return null
+            val choice = PreviewSelection("movie", port, "second", session)
+            return ResumeFeed(rows, choice.takeIf { pick -> rows.any { pick.matches(it.item) } })
+        } catch (e: IOException) {
+            Log.w("VioraTV", "preview_resume_transport stage=$stage code=${e.javaClass.simpleName}")
+        } catch (_: IllegalArgumentException) {
+            Log.w("VioraTV", "preview_resume_invalid stage=$stage")
+        } catch (_: IllegalStateException) {
+            Log.w("VioraTV", "preview_resume_invalid stage=$stage")
+        }
+        return null
+    }
+
+    private fun resumeRows(account: String, status: Int, body: String?): List<ResumeRow>? {
+        val rows = mutableListOf<ResumeRow>()
+        var total = -1
+        var count = -1
+        if (body != null) {
+            val json = JsonReader(StringReader(body))
+            json.fields { field ->
+                when (field) {
+                    "UserId" -> require(json.text() == account)
+                    "TotalRecordCount" -> {
+                        require(json.peek() == JsonToken.NUMBER)
+                        total = json.nextString().toInt()
+                    }
+                    "Items" -> {
+                        val seen = mutableSetOf<String>()
+                        json.beginArray()
+                        while (json.hasNext()) {
+                            require(seen.size < 20)
+                            json.resumeRow(account, seen)?.let(rows::add)
+                        }
+                        json.endArray()
+                        count = seen.size // Validate the unfiltered page, including finished items.
+                    }
+                    else -> json.skipValue()
+                }
+            }
+            require(json.peek() == JsonToken.END_DOCUMENT)
+        }
+        val code = RustCore.resumeFeedShape(status, total, count)
+        if (code != 0) {
+            Log.w("VioraTV", "preview_resume_rejected status=$status code=$code")
+            return null
+        }
+        return java.util.Collections.unmodifiableList(rows)
+    }
+
+    private fun JsonReader.resumeRow(account: String, seen: MutableSet<String>): ResumeRow? {
+        var id = ""
+        var title = ""
+        var type = ""
+        var runtime = -1L
+        var ticks = -1L
+        var played: Boolean? = null
+        fields { field ->
+            when (field) {
+                "UserId" -> require(text() == account)
+                "Id" -> id = text()
+                "Name" -> title = text()
+                "Type" -> type = text()
+                "RunTimeTicks" -> runtime = integerTicks()
+                "UserData" -> fields {
+                    when (it) {
+                        "UserId" -> require(text() == account)
+                        "PlaybackPositionTicks" -> ticks = integerTicks()
+                        "Played" -> {
+                            require(peek() == JsonToken.BOOLEAN)
+                            played = nextBoolean()
+                        }
+                        else -> skipValue()
+                    }
+                }
+                else -> skipValue()
+            }
+        }
+        require(key.matches(id) && seen.add(id) && (type == "Movie" || type == "Episode"))
+        require(title.isNotBlank() && title.length <= 1024 && title.none { it.isISOControl() } &&
+            Charsets.UTF_8.newEncoder().canEncode(title))
+        require(runtime >= 10_000L && ticks in 0L..runtime)
+        if (requireNotNull(played) || ticks == 0L) return null
+        val durationMs = runtime / 10_000L
+        val positionMs = RustCore.providerResumeMs(ticks, durationMs, true)
+        require(positionMs > 0L)
+        return ResumeRow(CatalogRefresh.Row(id, title, type), positionMs, durationMs)
+    }
+
+    private fun JsonReader.integerTicks(): Long {
+        require(peek() == JsonToken.NUMBER)
+        return nextString().toLong()
+    }
+
     private fun login(): PreviewIdentity = exchange("/Users/AuthenticateByName", null, 32 * 1024) { _, body ->
         val json = JsonReader(StringReader(requireNotNull(body)))
         var account = ""

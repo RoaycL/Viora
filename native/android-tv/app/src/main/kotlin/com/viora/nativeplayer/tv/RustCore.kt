@@ -22,6 +22,7 @@ internal object RustCore {
     external fun embyReportTicks(positionMs: Long): Long
     // Host verifies account/item and freshness before submitting provider ticks.
     external fun providerResumeMs(ticks: Long, durationMs: Long, seekable: Boolean): Long
+    external fun resumeFeedShape(status: Int, total: Int, count: Int): Int
     external fun catalogPage(status: Int, offset: Int, expectedTotal: Int, total: Int, count: Int): Int
     external fun preferredSeekMs(seconds: Int): Long
     external fun playbackBufferBytes(

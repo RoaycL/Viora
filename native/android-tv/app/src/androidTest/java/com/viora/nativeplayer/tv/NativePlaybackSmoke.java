@@ -65,7 +65,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             verifyShell();
             phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
-            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, network catalog rejected a failed second page and recovered on reopen, network catalog rendered from two pages, native fixture login and movie view binding verified, catalog-issued identity drove playback and stop, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay. Distinct nonzero account bookmarks survived ticket switching. Unknown provider progress allowed playback but preserved the previous bookmark; an explicit zero allowed stop reporting. D-pad reached catalog row 21 without refetch and Back restored library focus. Numpad 5 sought to 50% without starting playback. Media Stop discarded a pending seek and preserved the actual position.\n");
+            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, network catalog rejected a failed second page and recovered on reopen, network catalog rendered from two pages, native fixture login and movie view binding verified, catalog-issued identity drove playback and stop, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay. Distinct nonzero account bookmarks survived ticket switching. Unknown provider progress allowed playback but preserved the previous bookmark; an explicit zero allowed stop reporting. D-pad reached catalog row 21 without refetch and Back restored library focus. Numpad 5 sought to 50% without starting playback. Media Stop discarded a pending seek and preserved the actual position. Continue Watching read the saved 125 ms without per-item requests and rejected incomplete or foreign feeds.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception | LinkageError failure) {
@@ -204,6 +204,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 runSmoke((MainActivity) owner, clip, fixture);
                 runOnMainSync(() -> ((MainActivity) owner).previewLibrary = null);
             }
+            verifyResumeFeed(clip);
             verifyCatalogLoginFailures(clip);
             phase = "catalog exit after playback";
             sendBackPress();
@@ -263,6 +264,49 @@ public final class NativePlaybackSmoke extends Instrumentation {
                     .equals(owner.getString(R.string.preview_catalog_window, first, last, 21)));
         });
         require(matches.get(), "wrong catalog window or focus: " + first + ".." + last);
+    }
+
+    private static void requireResumeRow(LoopbackClip fixture, long positionMs) {
+        int logins = fixture.auth.logins.get();
+        int reads = fixture.feedReads.get();
+        int other = fixture.nonFeedRequests.get();
+        var feed = new PreviewLibrary(fixture.server.getLocalPort()).fetchResume();
+        require(feed != null && feed.getRows().size() == 1, "missing resume movie or leaked finished/start rows");
+        var row = feed.getRows().get(0);
+        require(row.getItem().equals(new CatalogRefresh.Row("movie", "Fixture Live Movie", "Movie"))
+                        && row.getPositionMs() == positionMs && row.getDurationMs() == 500L
+                        && feed.getChoice() != null && feed.getChoice().matches(row.getItem()),
+                "Continue Watching misidentified the movie or its bookmark");
+        require(fixture.auth.logins.get() == logins + 1 && fixture.feedReads.get() == reads + 1
+                        && fixture.nonFeedRequests.get() == other,
+                "Continue Watching must use one fresh login and one GET without per-item requests");
+    }
+
+    private void verifyResumeFeed(byte[] clip) throws Exception {
+        phase = "Continue Watching read isolation and incomplete feeds";
+        try (var fixture = new LoopbackClip(clip)) {
+            var library = new PreviewLibrary(fixture.server.getLocalPort());
+            requireResumeRow(fixture, 250L);
+            fixture.feedMode = LoopbackClip.FeedMode.EMPTY;
+            var empty = library.fetchResume();
+            require(empty != null && empty.getRows().isEmpty() && empty.getChoice() == null,
+                    "empty resume feed was not authoritative");
+            for (var mode : LoopbackClip.FeedMode.values()) {
+                if (mode == LoopbackClip.FeedMode.OK || mode == LoopbackClip.FeedMode.EMPTY) continue;
+                fixture.feedMode = mode;
+                int reads = fixture.feedReads.get();
+                require(library.fetchResume() == null && fixture.feedReads.get() == reads + 1,
+                        "published an invalid or partial resume feed: " + mode);
+            }
+            fixture.feedMode = LoopbackClip.FeedMode.OK;
+            fixture.auth.mode = CatalogLogin.Mode.FOREIGN_USER;
+            int reads = fixture.feedReads.get();
+            require(library.fetchResume() == null && fixture.feedReads.get() == reads
+                            && fixture.nonFeedRequests.get() == 0 && fixture.auth.views.get() == 0,
+                    "foreign login read a bookmark or resume list triggered follow-up requests");
+            fixture.auth.mode = CatalogLogin.Mode.OK;
+            requireResumeRow(fixture, 250L);
+        }
     }
 
     private void verifyCatalogLoginFailures(byte[] clip) throws Exception {
@@ -620,6 +664,8 @@ public final class NativePlaybackSmoke extends Instrumentation {
             phase = "synthetic stop endpoint and account-scoped readback";
             verifyStopFixture(independent, selected);
         }
+        phase = "Continue Watching after the catalog stop";
+        requireResumeRow(fixture, 125L);
         phase = "reopen the selected movie after the saved stop";
         verifyCatalogReopensAtSavedPosition(owner, fixture);
         requireStaleFixtureStreamRejected(fixture.base());
@@ -1248,6 +1294,13 @@ public final class NativePlaybackSmoke extends Instrumentation {
         final AtomicInteger requests = new AtomicInteger();
         final AtomicInteger stopRequests = new AtomicInteger();
         final CountDownLatch stopAttempted = new CountDownLatch(1);
+        enum FeedMode {
+            OK, EMPTY, FAILED, MISSING_ITEMS, MISSING_TOTAL, INCOMPLETE, DUPLICATE, MISSING_TICKS,
+            WRONG_TYPE, END, FOREIGN_USER
+        }
+        volatile FeedMode feedMode = FeedMode.OK;
+        final AtomicInteger feedReads = new AtomicInteger();
+        final AtomicInteger nonFeedRequests = new AtomicInteger();
         final AtomicInteger failedResumeReads = new AtomicInteger();
         volatile boolean failResumeRead;
         final CatalogLogin auth = new CatalogLogin();
@@ -1293,6 +1346,47 @@ public final class NativePlaybackSmoke extends Instrumentation {
             return items.toString();
         }
 
+        private void serveResumeFeed(String token, OutputStream out) throws Exception {
+            feedReads.incrementAndGet();
+            if (!auth.acceptsTicket(token)) {
+                headers(out, "401 Unauthorized", 0, "", "application/json");
+                return;
+            }
+            String movie = "{\"Id\":\"movie\",\"Type\":\"Movie\",\"Name\":\"Fixture Live Movie\","
+                    + "\"RunTimeTicks\":5000000,\"UserData\":{\"Played\":false,\"PlaybackPositionTicks\":"
+                    + viewerTicks.get() + "}}";
+            String start = "{\"Id\":\"start\",\"Type\":\"Episode\",\"Name\":\"New\","
+                    + "\"RunTimeTicks\":5000000,\"UserData\":{\"Played\":false,\"PlaybackPositionTicks\":0}}";
+            if (feedMode == FeedMode.FAILED) {
+                headers(out, "503 Service Unavailable", 0, "", "application/json");
+                return;
+            }
+            String content = switch (feedMode) {
+                case OK -> "{\"TotalRecordCount\":3,\"Items\":[" + movie + "," + start + ","
+                        + movie.replace("\"movie\"", "\"finished\"").replace("false", "true") + "]}";
+                case EMPTY -> "{\"TotalRecordCount\":0,\"Items\":[]}";
+                case MISSING_TOTAL -> "{\"Items\":[]}";
+                case MISSING_ITEMS -> "{\"TotalRecordCount\":0}";
+                case INCOMPLETE -> "{\"TotalRecordCount\":1,\"Items\":[]}";
+                case DUPLICATE -> "{\"TotalRecordCount\":2,\"Items\":[" + movie + "," + movie + "]}";
+                case FOREIGN_USER -> "{\"TotalRecordCount\":1,\"Items\":["
+                        + movie.replace("\"Played\":", "\"UserId\":\"guest\",\"Played\":") + "]}";
+                case MISSING_TICKS, WRONG_TYPE, END -> {
+                    String bad = switch (feedMode) {
+                        case MISSING_TICKS -> start.replace("PlaybackPositionTicks", "Missing");
+                        case WRONG_TYPE -> start.replace(":0}", ":\"0\"}");
+                        default -> start.replace(":0}", ":5000000}");
+                    };
+                    yield "{\"TotalRecordCount\":2,\"Items\":[" + movie + "," + bad + "]}";
+                }
+                case FAILED -> throw new IllegalStateException();
+            };
+            byte[] body = content.getBytes(StandardCharsets.UTF_8);
+            headers(out, "200 OK", body.length, "", "application/json");
+            out.write(body);
+            out.flush();
+        }
+
         private void serve(Socket socket) throws Exception {
             var buffered = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
             String request = buffered.readLine();
@@ -1320,6 +1414,12 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 if (header.equalsIgnoreCase("X-Emby-Token: fixture-guest")) guest = true;
             }
             var out = socket.getOutputStream();
+            if (request.startsWith("GET /Users/viewer/Items/Resume?Limit=20&MediaTypes=Video"
+                    + "&Fields=UserData,UserDataPlayCount,UserDataLastPlayedDate HTTP/")) {
+                serveResumeFeed(token, out);
+                return;
+            }
+            if (!request.startsWith("POST /Users/AuthenticateByName HTTP/")) nonFeedRequests.incrementAndGet();
             if (auth.serve(request, identity, token, bodyLength, buffered, out)) return;
             var catalog = java.util.regex.Pattern.compile(
                     "GET /Users/viewer/Items\\?ParentId=([a-z]+)&StartIndex=([02])&Limit=100&EnableTotalRecordCount=true HTTP/1\\.[01]")
