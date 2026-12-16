@@ -719,25 +719,19 @@ public final class NativePlaybackSmoke extends Instrumentation {
             require(activity.getIntent().getLongExtra(MainActivityKt.PREVIEW_RESUME_TICKS, Long.MIN_VALUE) == expectedTicks,
                     "expected resume result did not reach the debug player");
             fixture.release();
-            prepareExitAt125Ms(activity, activity.findViewById(R.id.video), fixture);
+            phase = "Media Stop with pending seek, resumeTicks=" + expectedTicks;
+            PlayerView video = activity.findViewById(R.id.video);
+            prepareExitAt125Ms(activity, video, fixture);
             // One UI turn puts Stop inside the 800 ms seek debounce, not after the actual seek.
-            var ignoredRepeat = new java.util.concurrent.atomic.AtomicBoolean();
-            var handled = new java.util.concurrent.atomic.AtomicBoolean();
+            var failure = new AtomicReference<RuntimeException>();
             runOnMainSync(() -> {
-                long t = SystemClock.uptimeMillis();
-                activity.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_5, 0));
-                activity.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_5, 0));
-                var preview = activity.findViewById(R.id.seek_preview);
-                int stop = KeyEvent.KEYCODE_MEDIA_STOP;
-                ignoredRepeat.set(activity.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, stop, 1))
-                        && activity.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_UP, stop, 0))
-                        && !activity.isFinishing() && preview.isShown());
-                boolean down = activity.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, stop, 0));
-                boolean up = activity.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_UP, stop, 0));
-                handled.set(down && up && !preview.isShown());
+                try {
+                    verifyPendingSeekStop(activity, video);
+                } catch (RuntimeException e) {
+                    failure.set(e); // Surface the exact failed step on the instrumentation thread.
+                }
             });
-            require(ignoredRepeat.get(), "held Stop changed the preview without a fresh press");
-            require(handled.get(), "Stop did not consume both key events and discard the preview");
+            if (failure.get() != null) throw failure.get();
             awaitShell(owner, R.string.preview_catalog_card, R.id.preview_catalog_first);
             require(fixture.requests.get() > streamRequests, "player never read the fixture media");
         } finally {
@@ -746,6 +740,50 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 if (!activity.isFinishing() && !activity.isDestroyed()) activity.finish();
             });
         }
+    }
+
+    private static void verifyPendingSeekStop(Activity activity, PlayerView video) {
+        var player = video.getPlayer();
+        var preview = activity.findViewById(R.id.seek_preview);
+        int focusPolicy = video.getDescendantFocusability();
+        require(video.isFocused(), "picture did not have focus before digit 5");
+        require(player != null && player.getPlaybackState() == Player.STATE_READY, "player not ready for digit 5");
+        require(!player.getPlayWhenReady() && player.getCurrentPosition() == 125, "not paused at 125 ms before digit 5");
+        require(player.isCurrentMediaItemSeekable(), "digit 5 needs a seekable movie");
+        require(player.getDuration() > 0 && player.getDuration() / 2 != 125, "halfway target must differ from 125 ms");
+        require(!preview.isShown(), "stale preview before digit 5");
+
+        long t = SystemClock.uptimeMillis();
+        require(activity.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_5, 0)),
+                "digit 5 DOWN was not consumed");
+        require(preview.isShown(), "digit 5 DOWN did not open the seek preview");
+        require(video.getDescendantFocusability() == focusPolicy, "seek preview changed control focus policy");
+        require(video.getFocusedChild() == null, "Media3 kept a focused child after opening the seek preview");
+        require(video.isFocused(), "Media3 controls took picture focus when the seek preview opened");
+        require(activity.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_5, 0)),
+                "digit 5 UP was not consumed");
+        require(preview.isShown(), "digit 5 UP dismissed the seek preview");
+        require(player.getCurrentPosition() == 125, "digit 5 committed the preview before the debounce");
+
+        int stop = KeyEvent.KEYCODE_MEDIA_STOP;
+        require(activity.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, stop, 1)),
+                "repeated Stop DOWN was not consumed");
+        require(!activity.isFinishing(), "repeated Stop DOWN closed playback");
+        require(preview.isShown(), "repeated Stop DOWN discarded the preview");
+        require(activity.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_UP, stop, 0)),
+                "held Stop UP was not consumed");
+        require(!activity.isFinishing(), "held Stop UP closed playback");
+        require(preview.isShown(), "held Stop UP discarded the preview");
+        require(player.getCurrentPosition() == 125, "held Stop committed a pending seek");
+
+        long fresh = SystemClock.uptimeMillis();
+        require(activity.dispatchKeyEvent(new KeyEvent(fresh, fresh, KeyEvent.ACTION_DOWN, stop, 0)),
+                "fresh Stop DOWN was not consumed");
+        require(activity.isFinishing(), "fresh Stop DOWN did not close playback");
+        require(!preview.isShown(), "fresh Stop DOWN did not discard the preview");
+        require(activity.dispatchKeyEvent(new KeyEvent(fresh, fresh, KeyEvent.ACTION_UP, stop, 0)),
+                "fresh Stop UP was not consumed");
+        require(player.getCurrentPosition() == 125, "fresh Stop saved the preview instead of the actual position");
     }
 
     private void reopenNetworkCatalog(MainActivity owner, LoopbackClip fixture) throws Exception {

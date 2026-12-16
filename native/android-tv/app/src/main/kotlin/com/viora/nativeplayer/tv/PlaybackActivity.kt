@@ -14,6 +14,7 @@ import android.util.Log
 import android.util.TypedValue
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -363,7 +364,15 @@ class PlaybackActivity : ComponentActivity() {
         // An OSD can be visible without moving focus into its buttons.
         if (video.controllerShowTimeoutMs != 5_000) video.controllerShowTimeoutMs = 5_000
         video.showController()
-        video.requestFocus()
+        // Media3 focuses Play/Pause on show and normally prefers children on requestFocus.
+        // Reclaim just this request for the picture; leave control navigation unchanged.
+        val previous = video.descendantFocusability
+        try {
+            video.descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
+            video.requestFocus()
+        } finally {
+            video.descendantFocusability = previous
+        }
     }
 
     private fun showPreview(ms: Long) {
