@@ -83,6 +83,8 @@ if ($LASTEXITCODE) { throw 'WinUI catalog smoke failed' }
 
 ## 对照原版：播放器快捷键
 
+- 播放期间单按 F 切换 WinUI 播放器的全窗口模式；长按只切换一次。全窗口下按 Esc 先退出全窗口，松开后再按 Esc 才关闭影片。使用的是 `MediaPlayerElement.IsFullWindow`，不是原版应用窗口的系统级全屏。Debug 窗口测试在暂停的合成样片上直接调用按键处理逻辑；实际键盘焦点和画面仍需人工验证。
+
 - ↑ / ↓ 每次调整当前播放器音量 5 个百分点，长按连续调整；M 切换静音，长按只切换一次。调大音量会取消静音，调小或已经到上限时不会。滑块聚焦时保留方向键操作。只使用播放器的 0–100% 范围，不改系统音量；原版的额外音量增强、跨会话保存和浮层提示尚未接入。
 
 - 对照 `lib/features/player/player_page.dart` 的 `_onKey`、`_holdDelta`、`_seekBy`，以及 `test/player_page_test.dart`。播放画面聚焦时，空格 / K / Enter 切换播放状态；← → 或 J / L 默认每次 10 秒，按住按时间加速；Shift + 方向左右键跳 60 秒；主键盘和小键盘 0–9 定位到总时长的 0%–90%。Ctrl + 方向左右键不跳转，字幕偏移尚未接入。

@@ -101,6 +101,7 @@ internal sealed partial class ShellWindow
         long position = await player.CatalogSmokeSeekForCloseAsync(sampleCase == "saved" ? 167 : 175);
         if (sampleCase == "saved" && position >= observed)
             throw new InvalidOperationException("The fixture did not actually rewind.");
+        if (sampleCase == "saved") player.VerifyWindowKeys();
         if (sampleCase == "zero") player.CatalogSmokeCloseFile();
         player.Close();
         await WaitFor("player closed and focus restored to movie", () =>

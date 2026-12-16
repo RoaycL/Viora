@@ -45,6 +45,9 @@ public sealed partial class PlayerWindow : Window
             Status.Text = "无法加载 Viora Rust 播放核心。请重新解压完整安装包。";
             Log("initialize_core", "failed", failure.GetType().Name);
         }
+        // The full-window presenter can put the video outside the root Grid's key route.
+        // Handled events are ignored if both elements see the same press.
+        Video.PreviewKeyDown += OnPreviewKeyDown;
         // A direct transport-bar drag wins over an uncommitted keyboard preview.
         Video.AddHandler(UIElement.PointerPressedEvent,
             new PointerEventHandler((_, _) => CancelPreview()), true);
@@ -373,6 +376,22 @@ public sealed partial class PlayerWindow : Window
     private static bool Down(VirtualKey key) =>
         (InputKeyboardSource.GetKeyStateForCurrentThread(key) & CoreVirtualKeyStates.Down) != 0;
 
+    private void HandleWindowKey(VirtualKey key, bool repeat)
+    {
+        // Keep a held Escape from closing the file after it exits full-window mode.
+        if (repeat) return;
+        try
+        {
+            if (key == VirtualKey.F) Video.IsFullWindow = !Video.IsFullWindow;
+            else if (key is VirtualKey.Escape or VirtualKey.Back)
+            {
+                if (Video.IsFullWindow) Video.IsFullWindow = false;
+                else CloseCurrentFile();
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { ControlFailed("fullWindow", ex); }
+    }
+
     private void OnPreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (_asking || _closed || e.Handled) return;
@@ -381,9 +400,7 @@ public sealed partial class PlayerWindow : Window
         if ((key is VirtualKey.Escape or VirtualKey.Back) && (_player != null || !OpenButton.IsEnabled))
         {
             e.Handled = true;
-            if (repeat) return; // One physical press must not both leave full-window and close.
-            if (Video.IsFullWindow) Video.IsFullWindow = false;
-            else CloseFile(sender, e);
+            HandleWindowKey(key, repeat);
             return;
         }
 
@@ -399,6 +416,13 @@ public sealed partial class PlayerWindow : Window
             return; // Ctrl+O still belongs to the file picker.
         }
         if (Down(VirtualKey.Menu)) return;
+        if (key == VirtualKey.F)
+        {
+            if (Down(VirtualKey.Shift) || Down(VirtualKey.LeftWindows) || Down(VirtualKey.RightWindows)) return;
+            e.Handled = true;
+            HandleWindowKey(key, repeat);
+            return;
+        }
         if (key is VirtualKey.Up or VirtualKey.Down or VirtualKey.M)
         {
             if (key != VirtualKey.M && FocusManager.GetFocusedElement(Video.XamlRoot) is Slider) return;
@@ -459,7 +483,9 @@ public sealed partial class PlayerWindow : Window
         Status.Text = $"操作失败，请稍后重试或重新打开视频。 (0x{ex.HResult:X8})";
     }
 
-    private void CloseFile(object sender, RoutedEventArgs args)
+    private void CloseFile(object sender, RoutedEventArgs args) => CloseCurrentFile();
+
+    private void CloseCurrentFile()
     {
         ++_request;
 #if DEBUG
@@ -507,6 +533,7 @@ public sealed partial class PlayerWindow : Window
             // A failed decoder or a closing window must not prevent subsequent releases.
             Release("pause", () => { if (player.PlaybackSession.CanPause) player.Pause(); });
             Release("clearSource", () => player.Source = null);
+            if (!_closed) Release("leaveFullWindow", () => Video.IsFullWindow = false);
             Release("detach", () => Video.SetMediaPlayer(null));
             Release("disposePlayer", player.Dispose);
         }

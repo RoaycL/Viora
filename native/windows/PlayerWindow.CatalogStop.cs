@@ -2,6 +2,7 @@
 using System;
 using System.Threading.Tasks;
 using Windows.Media.Playback;
+using Windows.System;
 
 namespace Viora.WinUI;
 
@@ -49,7 +50,27 @@ public sealed partial class PlayerWindow
 
     internal bool CatalogSmokeIsPlaying => _progress is { Started: true };
     internal bool CatalogSmokeHasSource => _player is not null;
-    internal void CatalogSmokeCloseFile() => CloseFile(this, new Microsoft.UI.Xaml.RoutedEventArgs());
+    internal void CatalogSmokeCloseFile() => CloseCurrentFile();
+
+    internal void VerifyWindowKeys()
+    {
+        var player = _player ?? throw new InvalidOperationException("Missing paused test player.");
+        void Press(VirtualKey key, bool repeat, bool full)
+        {
+            HandleWindowKey(key, repeat);
+            if (Video.IsFullWindow != full || !ReferenceEquals(_player, player) || CatalogStopReport != null)
+                throw new InvalidOperationException($"Window key {key} repeat={repeat} failed, expected full={full}.");
+        }
+
+        Press(VirtualKey.F, false, true);
+        Press(VirtualKey.F, true, true);
+        Press(VirtualKey.F, false, false);
+        Press(VirtualKey.F, true, false);
+        Press(VirtualKey.F, false, true);
+        Press(VirtualKey.Escape, false, false);
+        Press(VirtualKey.Escape, true, false);
+        Console.WriteLine("VIORA_WINUI_WINDOW_KEYS: F and Escape changed presentation without closing the player.");
+    }
 
     internal async Task<long> CatalogSmokeSeekForCloseAsync(long targetMs)
     {

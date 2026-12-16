@@ -77,6 +77,7 @@ if (windowSmoke)
             Console.WriteLine($"WinUI {provider}/{resumeCase} [exit={process.ExitCode}]: {result.Trim()}");
             if (process.ExitCode != 0 || !result.Contains($"VIORA_WINUI_RESUME: {resumeCase} (", StringComparison.Ordinal) ||
                 !result.Contains("VIORA_WINUI_STOP: ", StringComparison.Ordinal) ||
+                (resumeCase == "saved" && !result.Contains("VIORA_WINUI_WINDOW_KEYS: ", StringComparison.Ordinal)) ||
                 ((resumeCase is "saved" or "zero") != result.Contains("VIORA_WINUI_REOPEN: ", StringComparison.Ordinal)) ||
                 !result.Split('\n').Any(line =>
                     line.TrimEnd('\r') == "VIORA_WINUI_SMOKE: catalog rows, player HWND, decoded frame, and return focus verified."))
