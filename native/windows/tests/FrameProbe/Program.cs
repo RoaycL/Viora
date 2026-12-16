@@ -124,11 +124,27 @@ async Task VerifyPlayerAsync(string name, byte[] received,
     using var server = new ClipServer(received);
     using var media = MediaSource.CreateFromUri(new Uri(server.Base, "stream.mp4"));
     using var player = new MediaPlayer { IsVideoFrameServerEnabled = true, IsMuted = true };
-    var opened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var opened = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
     var frame = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     var seek = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
     var playback = player.PlaybackSession;
-    player.MediaOpened += (_, _) => opened.TrySetResult();
+    // A paused Windows decoder can advance Position during preroll (166.7 ms for this
+    // 12 fps fixture) without a seek. Capture the first ready position, not the
+    // position after an arbitrary scheduler delay. Still require MediaOpened.
+    bool requestedSeek = false;
+    long firstReady = long.MinValue;
+    long ReadyPosition()
+    {
+        Interlocked.CompareExchange(ref firstReady, playback.Position.Ticks, long.MinValue);
+        return Interlocked.Read(ref firstReady);
+    }
+    playback.PlaybackStateChanged += (sender, _) =>
+    {
+        if (Interlocked.Read(ref firstReady) == long.MinValue && sender.PlaybackState == MediaPlaybackState.Paused)
+            ReadyPosition();
+    };
+    playback.SeekCompleted += (sender, _) => seek.TrySetResult(sender.Position);
+    player.MediaOpened += (_, _) => opened.TrySetResult(TimeSpan.FromTicks(ReadyPosition()));
     player.MediaFailed += (_, e) =>
     {
         var failure = new InvalidOperationException($"{name} MediaPlayer failure: {e.Error}");
@@ -143,13 +159,13 @@ async Task VerifyPlayerAsync(string name, byte[] received,
             throw new InvalidDataException($"{name}: expected {expected}, got {actual}.");
         case ResumeDisposition.InvalidProgress:
         case ResumeDisposition.OutOfRange:
-            if (seek.Task.IsCompletedSuccessfully || playback.Position > TimeSpan.FromMilliseconds(50))
+            if (requestedSeek || seek.Task.IsCompletedSuccessfully)
                 throw new InvalidDataException($"{name}: rejected resume caused a native seek.");
             Console.WriteLine($"Windows {name} resume boundary: {expected}; no native seek issued.");
             return;
         case ResumeDisposition.StartAtZero:
-            if (seek.Task.IsCompletedSuccessfully || playback.Position > TimeSpan.FromMilliseconds(50))
-                throw new InvalidDataException($"{name}: zero progress caused a nonzero start.");
+            if (requestedSeek || seek.Task.IsCompletedSuccessfully)
+                throw new InvalidDataException($"{name}: zero progress triggered a seek.");
             Console.WriteLine($"Windows {name} resume boundary: explicit zero; playback starts at the beginning.");
             break;
     }
@@ -161,16 +177,18 @@ async Task VerifyPlayerAsync(string name, byte[] received,
 
     async Task<ResumeDisposition> PrepareResumeAsync()
     {
-        await opened.Task.WaitAsync(TimeSpan.FromSeconds(15));
-        if (playback.Position > TimeSpan.FromMilliseconds(50))
-            throw new InvalidDataException($"{name} fresh player did not start near zero.");
-        playback.SeekCompleted += (sender, _) => seek.TrySetResult(sender.Position);
+        var start = await opened.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        if (start.Duration() > TimeSpan.FromMilliseconds(50))
+            throw new InvalidDataException($"{name} fresh player opened at {start.TotalMilliseconds:F1} ms, not near zero.");
         if (progress is not (ProviderDiscovery.Result.Identified, >= 0L))
             return ResumeDisposition.InvalidProgress;
         var saved = TimeSpan.FromTicks(progress.Ticks.Value);
         if (saved == TimeSpan.Zero) return ResumeDisposition.StartAtZero;
         if (!playback.CanSeek || saved >= playback.NaturalDuration)
             return ResumeDisposition.OutOfRange;
+        if (seek.Task.IsCompletedSuccessfully)
+            throw new InvalidDataException($"{name} unexpected seek before the requested resume.");
+        requestedSeek = true;
         playback.Position = saved;
         var actual = await seek.Task.WaitAsync(TimeSpan.FromSeconds(15));
         if ((actual - saved).Duration() > TimeSpan.FromMilliseconds(50))
