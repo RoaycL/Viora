@@ -41,6 +41,13 @@ class PackagingTests(unittest.TestCase):
         incomplete = self.zip("legacy.zip", {"release/viora.exe": b"test"})
         self.assertIn(exe, check_artifact(incomplete, "windows", exe)[0])
 
+    def test_windows_rejects_mixed_native_and_stable_output(self):
+        exe = "Viora.Native.Windows.exe"
+        mixed = self.zip("mixed.zip", {f"app/{exe}": b"test", "app/viora_core.dll": b"test",
+                                       r"legacy\VIORA.EXE": b""})
+        self.assertEqual(check_artifact(mixed, "windows", exe, require_rust=True),
+                         ["Native Windows output must not contain the stable installer's Viora.exe."])
+
     def test_rust_abi_libraries_must_be_nonempty_and_colocated(self):
         tv = {"AndroidManifest.xml": b"test", "classes.dex": b"test",
               "lib/arm64-v8a/libviora_core.so": b"test", "lib/armeabi-v7a/libviora_core.so": b"test",

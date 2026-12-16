@@ -48,6 +48,11 @@ def check_artifact(path: Path, platform: str, exe_name: str, *, require_rust: bo
             errors.append("APK must contain a nonempty AndroidManifest.xml and a DEX file.")
     if platform == "windows" and not any(PurePosixPath(name).name == exe_name.casefold() for name in real_names):
         errors.append(f"Windows output must contain a nonempty {exe_name!r}.")
+    if platform == "windows" and any(
+        PurePosixPath(name.replace("\\", "/").casefold()).name == "viora.exe"
+        for name, _ in entries
+    ):
+        errors.append("Native Windows output must not contain the stable installer's Viora.exe.")
     if require_rust and platform == "android-tv":
         for abi in TV_RUST_ABIS:
             if f"lib/{abi}/libviora_core.so" not in real_names:
