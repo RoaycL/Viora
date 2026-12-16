@@ -24,6 +24,8 @@ internal object RustCore {
     external fun providerResumeMs(ticks: Long, durationMs: Long, seekable: Boolean): Long
     external fun resumeFeedShape(status: Int, total: Int, count: Int): Int
     external fun catalogPage(status: Int, offset: Int, expectedTotal: Int, total: Int, count: Int): Int
+    // One already authenticated snapshot; only bounded title metadata reaches Rust.
+    external fun favoritePrimary(rows: ByteArray, primary: ByteArray): Int
     external fun preferredSeekMs(seconds: Int): Long
     external fun playbackBufferBytes(
         requestedMiB: Int, heapBytes: Long, totalRamBytes: Long, lowRamDevice: Boolean, leanback: Boolean,

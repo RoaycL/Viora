@@ -1,5 +1,6 @@
 //! Fixed-width scalar ABI. No pointers to Rust state or platform objects cross
-//! the boundary. The JNI entry points do not call the VM or retain references.
+//! the boundary. The optional Favorites JNI shim borrows Java arrays only for
+//! the current call, and no references are retained.
 use crate::{local_resume_ms, seek_ms};
 use std::ffi::c_void;
 
@@ -886,4 +887,61 @@ mod discovery_test {
             assert_eq!(dst, [0xAA; 96]);
         }
     }
+}
+
+/// Return grouped primary rows from one prevalidated Favorites snapshot.
+///
+/// # Safety
+/// Non-null input must span len readable bytes. If output is needed,
+/// primary must span capacity writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn viora_favorite_primary_v1(
+    rows: *const u8,
+    len: u32,
+    primary: *mut u8,
+    capacity: u32,
+) -> i32 {
+    if rows.is_null() || !(2..=crate::favorites::MAX_FAVORITE_BYTES).contains(&(len as usize)) {
+        return -1;
+    }
+    let Some(indices) = crate::favorites::primary_indices(unsafe {
+        std::slice::from_raw_parts(rows, len as usize)
+    }) else {
+        return -1;
+    };
+    if indices.is_empty() {
+        return 0;
+    }
+    let written = indices.len() * 2;
+    if primary.is_null() || (capacity as usize) < written {
+        return -2;
+    }
+    let target = unsafe { std::slice::from_raw_parts_mut(primary, written) };
+    let count = indices.len() as i32;
+    for (index, dest) in indices.into_iter().zip(target.chunks_exact_mut(2)) {
+        dest.copy_from_slice(&(index as u16).to_le_bytes());
+    }
+    count
+}
+
+#[cfg(all(feature = "favorite-jni", target_os = "android"))]
+extern "C" {
+    fn viora_favorite_primary_from_java(
+        env: *mut c_void,
+        rows: *mut c_void,
+        primary: *mut c_void,
+    ) -> i32;
+}
+
+#[cfg(all(feature = "favorite-jni", target_os = "android"))]
+/// # Safety
+/// The VM supplies its current JNI environment and valid Java array references.
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_favoritePrimary(
+    env: *mut c_void,
+    _: *mut c_void,
+    rows: *mut c_void,
+    primary: *mut c_void,
+) -> i32 {
+    unsafe { viora_favorite_primary_from_java(env, rows, primary) }
 }

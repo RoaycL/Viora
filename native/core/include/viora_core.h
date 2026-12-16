@@ -91,6 +91,15 @@ int32_t viora_progress_target_v1(int32_t provider, const uint8_t *prefix,
 int32_t viora_stopped_target_v1(int32_t provider, const uint8_t *prefix,
                                 uint32_t prefix_len, uint8_t *target, uint32_t capacity);
 
+/* Single prevalidated account, <=1000 rows and <=256 KiB of input.
+ * Wire: LE u16 count; per row u8 kind (1 Movie/2 Series), LE u16 year
+ * (0 unknown), then five LE u16 lengths, each followed by its UTF-8 field:
+ * item, normalized title, TMDb, IMDb, TVDb. Only IDs may be absent (length 0).
+ * Returns count of LE u16 primary indices, -1 malformed, -2 output short.
+ * Capacity is bytes. Caller owns both spans; no writes on failure. */
+int32_t viora_favorite_primary_v1(const uint8_t *rows, uint32_t len,
+                                  uint8_t *primary, uint32_t capacity);
+
 #ifdef __cplusplus
 }
 #endif

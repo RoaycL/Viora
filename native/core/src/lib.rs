@@ -3,6 +3,7 @@ mod abi;
 pub mod catalog;
 pub mod emby_playback;
 pub mod emby_requests;
+mod favorites;
 pub mod grouping;
 pub mod progress;
 pub mod provider_config;

@@ -223,6 +223,12 @@ internal sealed partial class ShellWindow : Window
         {
             ShowLocalLibrary();
         }
+#if DEBUG
+        else if (page == ShellPage.Favorites && ResumeEndpoint() is { } endpoint)
+        {
+            ShowFavorites(endpoint);
+        }
+#endif
         else if (page == ShellPage.History)
         {
             ShowHistory();
@@ -397,6 +403,10 @@ internal sealed partial class ShellWindow : Window
 #if DEBUG
     private void CancelPreview()
     {
+        _favorites = null;
+        _favoriteStop?.Cancel();
+        _favoriteStop?.Dispose();
+        _favoriteStop = null;
         _reloadResume = null;
         _resumeStop?.Cancel();
         _resumeStop?.Dispose();
@@ -727,6 +737,11 @@ internal sealed partial class ShellWindow : Window
         foreach (var item in _nav) item.Label.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
         _view.Margin = new Thickness(left, ShellLayout.PageTop * s, ShellLayout.SafeRight * s, 0);
         _top.Margin = new Thickness(0, ShellLayout.SafeTop * s, ShellLayout.SafeRight * s, 0);
+#if DEBUG
+        // The surrounding StackPanel is not a scrolling viewport. Keep GridView virtualized.
+        if (_favorites is { } favorites)
+            favorites.MaxHeight = Math.Max(130, _root.ActualHeight - _view.Margin.Top - 210);
+#endif
     }
 
     private void UpdateTime() => _clock.Text = DateTime.Now.ToString("HH:mm");

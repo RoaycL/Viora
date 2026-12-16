@@ -67,7 +67,8 @@ public final class NativePlaybackSmoke extends Instrumentation {
             verifySnapshotLibraryUi();
             result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, network catalog rejected a failed second page and recovered on reopen, network catalog rendered from two pages, native fixture login and movie view binding verified, catalog-issued identity drove playback and stop, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay. Distinct nonzero account bookmarks survived ticket switching. Unknown provider progress allowed playback but preserved the previous bookmark; an explicit zero allowed stop reporting. D-pad reached catalog row 21 without refetch and Back restored library focus. Numpad 5 sought to 50% without starting playback. Media Stop discarded a pending seek and preserved the actual position. Continue Watching read the saved 125 ms without per-item requests and rejected incomplete or foreign feeds.\n"
                     + "History D-pad resumed at 175 ms, saved 125 ms and restored row focus.\n"
-                    + "History: Resume first, Recently Played deduped, partial failure preserved, no extra playback requests.\n");
+                    + "History: Resume first, Recently Played deduped, partial failure preserved, no extra playback requests.\n"
+                    + "Favorites: complete pages grouped in order, failed and foreign pages rejected, D-pad browsing read-only.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception | LinkageError failure) {
@@ -214,6 +215,8 @@ public final class NativePlaybackSmoke extends Instrumentation {
             runOnMainSync(() -> ((MainActivity) owner).bindPreviewLibrary(null));
             verifyPagedPreview((MainActivity) owner, clip);
             verifyHistory((MainActivity) owner, clip);
+            verifyFavoriteFeed(clip);
+            verifyFavorites((MainActivity) owner, clip);
         } finally {
             if (activity != null) runOnMainSync(activity::finish);
             var files = root.listFiles();
@@ -295,17 +298,130 @@ public final class NativePlaybackSmoke extends Instrumentation {
         }
     }
 
+    private void verifyFavoriteFeed(byte[] clip) throws Exception {
+        phase = "complete favorites use one login, not per-item playback";
+        try (var fixture = new LoopbackClip(clip)) {
+            var library = new PreviewLibrary(fixture.server.getLocalPort());
+            var rows = library.fetchFavorites(() -> false).getRows();
+            require(rows != null && rows.size() == 2 && rows.get(0).getId().equals("film")
+                            && rows.get(1).getId().equals("show") && fixture.auth.logins.get() == 1
+                            && fixture.favoriteReads.get() == 2, "wrong favorite grouping or page count");
+            for (String invalid : new String[] {
+                    null, LoopbackClip.FAVORITE_PAGE_TWO.replace("\"StartIndex\":2", "\"StartIndex\":1"),
+                    LoopbackClip.FAVORITE_PAGE_TWO.replace("\"TotalRecordCount\":4", "\"TotalRecordCount\":5"),
+                    LoopbackClip.FAVORITE_PAGE_TWO.replace("\"copy\"", "\"film\""),
+                    LoopbackClip.FAVORITE_PAGE_TWO.replace("\"IsFavorite\":true", "\"IsFavorite\":false"),
+                    LoopbackClip.FAVORITE_PAGE_TWO.replace("\"IsFavorite\":true", "\"Played\":true"),
+                    LoopbackClip.FAVORITE_PAGE_TWO.replace("\"IsFavorite\":true", "\"IsFavorite\":\"true\""),
+                    LoopbackClip.FAVORITE_PAGE_TWO.replace("\"Movie\"", "\"Episode\""),
+                    "{\"TotalRecordCount\":4,\"Items\":[]}"}) {
+                fixture.favoriteNext = invalid;
+                var rejected = library.fetchFavorites(() -> false);
+                require(rejected != null && rejected.getRows() == null, "incomplete favorites published as valid");
+            }
+            fixture.favoriteNext = LoopbackClip.FAVORITE_PAGE_TWO.replace("\"IsFavorite\":true",
+                    "\"UserId\":\"guest\",\"IsFavorite\":true");
+            require(library.fetchFavorites(() -> false) == null, "foreign favorite retained the old binding");
+            fixture.favoriteFirst = LoopbackClip.playedPage(101).replace("\"Played\"", "\"IsFavorite\"");
+            require(library.fetchFavorites(() -> false).getRows() == null, "101 raw items bypassed page limits");
+            fixture.favoriteFirst = LoopbackClip.EMPTY_PLAYED;
+            require(library.fetchFavorites(() -> false).getRows().isEmpty(), "verified empty ignored");
+            int reads = fixture.favoriteReads.get();
+            fixture.auth.mode = CatalogLogin.Mode.FOREIGN_USER;
+            require(library.fetchFavorites(() -> false) == null && fixture.favoriteReads.get() == reads
+                            && fixture.nonFeedRequests.get() == 0 && fixture.feedReads.get() == 0
+                            && fixture.playedReads.get() == 0,
+                    "favorites accepted foreign login or fetched unrelated endpoints");
+        }
+    }
+
+    private void verifyFavorites(MainActivity owner, byte[] clip) throws Exception {
+        phase = "favorites failure, empty and recovery";
+        try (var fixture = new LoopbackClip(clip)) {
+            // verifyHistory finished on the History tab with the binding removed.
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);
+            awaitTab(owner, R.string.nav_favorites);
+            fixture.favoriteNext = null;
+            runOnMainSync(() -> owner.bindPreviewLibrary(new PreviewLibrary(fixture.server.getLocalPort())));
+            awaitFavorites(owner, R.string.favorites_failed, 0, -1);
+            awaitTab(owner, R.string.nav_favorites);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(owner, R.string.nav_favorites, R.id.favorites_refresh);
+            fixture.favoriteFirst = LoopbackClip.EMPTY_PLAYED;
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            awaitFavorites(owner, R.string.favorites_empty, 0, -1);
+            fixture.favoriteFirst = LoopbackClip.FAVORITE_PAGE_ONE;
+            fixture.favoriteNext = LoopbackClip.FAVORITE_PAGE_TWO;
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            awaitFavorites(owner, R.string.favorites_count, 2, 0);
+            phase = "favorites D-pad focus and no mutation";
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+            awaitFavorites(owner, R.string.favorites_count, 2, 1);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            sendBackPress();
+            awaitTab(owner, R.string.nav_favorites);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitFavorites(owner, R.string.favorites_count, 2, 1);
+            require(fixture.auth.logins.get() == 3 && fixture.favoriteReads.get() == 5
+                            && fixture.nonFeedRequests.get() == 0 && fixture.stopRequests.get() == 0,
+                    "browsing favorites caused a network request");
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+            awaitShell(owner, R.string.nav_favorites, R.id.favorites_refresh);
+            fixture.favoriteNext = null;
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            awaitFavorites(owner, R.string.favorites_stale, 2, -1);
+            awaitShell(owner, R.string.nav_favorites, R.id.favorites_refresh);
+            fixture.auth.mode = CatalogLogin.Mode.FOREIGN_USER;
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            awaitFavorites(owner, R.string.favorites_failed, 0, -1);
+            phase = "late favorite response cannot populate a detached shelf";
+            fixture.auth.mode = CatalogLogin.Mode.OK;
+            fixture.favoriteNext = LoopbackClip.FAVORITE_PAGE_TWO;
+            fixture.holdFavorite = true;
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            require(fixture.favoriteStarted.await(4, TimeUnit.SECONDS), "refresh did not start");
+            runOnMainSync(() -> owner.bindPreviewLibrary(null));
+            fixture.favoriteContinue.countDown();
+            awaitTab(owner, R.string.nav_favorites);
+            awaitFavorites(owner, R.string.native_unavailable, 0, -1);
+        }
+    }
+
+    private void awaitFavorites(MainActivity owner, int message, int count, int index) {
+        var ready = new java.util.concurrent.atomic.AtomicBoolean();
+        long deadline = SystemClock.uptimeMillis() + 5_000;
+        do {
+            runOnMainSync(() -> {
+                var status = (TextView) owner.findViewById(R.id.status);
+                var grid = (android.widget.GridView) owner.findViewById(R.id.favorites_grid);
+                if (!owner.getString(message, count).contentEquals(status.getText())) return;
+                if (message == R.string.native_unavailable) {
+                    ready.set(grid == null && owner.findViewById(R.id.favorites_refresh) == null);
+                    return;
+                }
+                if (grid == null || grid.getCount() != count) return;
+                if (count > 0 && (!grid.isShown() || grid.getChildCount() < 2
+                        || !"film".equals(grid.getChildAt(0).getTag()) || !"show".equals(grid.getChildAt(1).getTag()))) return;
+                ready.set(index < 0 || (grid.isFocused() && grid.getSelectedItemPosition() == index));
+            });
+            if (ready.get()) return;
+            SystemClock.sleep(40);
+        } while (SystemClock.uptimeMillis() < deadline);
+        throw new IllegalStateException("expected Favorites state=" + owner.getString(message, count) + ", index=" + index);
+    }
+
     private void verifyHistory(MainActivity owner, byte[] clip) throws Exception {
         phase = "History failed, empty and successful refresh";
         try (var fixture = new LoopbackClip(clip)) {
             fixture.feedMode = LoopbackClip.FeedMode.FAILED;
             fixture.playedBody = null;
-            runOnMainSync(() -> owner.bindPreviewLibrary(new PreviewLibrary(fixture.server.getLocalPort())));
+            // Do not let the intermediate Favorites tab consume a History fixture login.
             sendBackPress();
             awaitTab(owner, R.string.nav_library);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
             awaitTab(owner, R.string.nav_history);
+            runOnMainSync(() -> owner.bindPreviewLibrary(new PreviewLibrary(fixture.server.getLocalPort())));
             awaitHistory(owner, R.string.history_failed, 0);
             awaitTab(owner, R.string.nav_history);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
@@ -1526,9 +1642,42 @@ public final class NativePlaybackSmoke extends Instrumentation {
             return rows.toString();
         }
 
+        final AtomicInteger favoriteReads = new AtomicInteger();
+        static final String FAVORITE_PAGE_ONE = """
+                {"TotalRecordCount":4,"StartIndex":0,"Items":[
+                  {"Id":"film","Type":"Movie","Name":"Film","ProviderIds":{"Tmdb":"6"},
+                    "ProductionYear":2024,"UserData":{"IsFavorite":true}},
+                  {"Id":"show","Type":"Series","Name":"Show","ProviderIds":{"Tmdb":"6"},
+                    "UserData":{"IsFavorite":true}}]}
+                """;
+        static final String FAVORITE_PAGE_TWO = """
+                {"TotalRecordCount":4,"StartIndex":2,"Items":[
+                  {"Id":"copy","Type":"Movie","Name":"Other Version","ProviderIds":{"Tmdb":"6"},
+                    "UserData":{"IsFavorite":true}},
+                  {"Id":"dub","Type":"Movie","Name":"Ｆｉｌｍ！","ProductionYear":2025,
+                    "UserData":{"IsFavorite":true}}]}
+                """;
+        volatile String favoriteFirst = FAVORITE_PAGE_ONE;
+        volatile String favoriteNext = FAVORITE_PAGE_TWO;
+        volatile boolean holdFavorite;
+        final CountDownLatch favoriteStarted = new CountDownLatch(1);
+        final CountDownLatch favoriteContinue = new CountDownLatch(1);
+
+        private void serveFavorite(String token, OutputStream out, boolean first) throws Exception {
+            favoriteReads.incrementAndGet();
+            if (holdFavorite && first) {
+                favoriteStarted.countDown();
+                favoriteContinue.await(2, TimeUnit.SECONDS);
+            }
+            serveList(token, out, first ? favoriteFirst : favoriteNext);
+        }
+
         private void servePlayed(String token, OutputStream out) throws Exception {
             playedReads.incrementAndGet();
-            String content = playedBody;
+            serveList(token, out, playedBody);
+        }
+
+        private void serveList(String token, OutputStream out, String content) throws Exception {
             if (!auth.acceptsTicket(token)) {
                 headers(out, "401 Unauthorized", 0, "", "application/json");
             } else if (content == null) {
@@ -1619,6 +1768,16 @@ public final class NativePlaybackSmoke extends Instrumentation {
                     + "&Fields=UserData,ProviderIds,ProductionYear,SeriesName,SeriesId HTTP/")) {
                 servePlayed(token, out);
                 return;
+            }
+            if (request.startsWith("GET /Users/viewer/Items?Recursive=true&IncludeItemTypes=Movie,Series"
+                    + "&Filters=IsFavorite&StartIndex=")) {
+                for (int offset : new int[] {0, 2}) {
+                    if (request.contains("&StartIndex=" + offset + "&Limit=100&SortBy=SortName&SortOrder=Ascending"
+                            + "&Fields=UserData,ProviderIds,ProductionYear HTTP/")) {
+                        serveFavorite(token, out, offset == 0);
+                        return;
+                    }
+                }
             }
             if (!request.startsWith("POST /Users/AuthenticateByName HTTP/")) nonFeedRequests.incrementAndGet();
             if (auth.serve(request, identity, token, bodyLength, buffered, out)) return;

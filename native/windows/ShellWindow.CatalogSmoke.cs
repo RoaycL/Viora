@@ -173,9 +173,19 @@ internal sealed partial class ShellWindow
                 await WaitFor("focus restored to History", () =>
                     _selected == ShellPage.History && ReferenceEquals(movie, FocusManager.GetFocusedElement(_root.XamlRoot)));
                 Console.WriteLine($"VIORA_WINUI_HISTORY: {resumed} ms; focus returned to the selected movie.");
+                Invoke(_nav.Single(page => page.Page == ShellPage.Favorites).Button);
+                await WaitFor("read-only favorite grid", () => _selected == ShellPage.Favorites &&
+                    _favorites is { IsLoaded: true, Items.Count: 2 } grid &&
+                    grid.ContainerFromIndex(0) is GridViewItem { Content: StackPanel });
+                if (_favorites!.IsItemClickEnabled || _favorites.SelectionMode != ListViewSelectionMode.None ||
+                    _favorites.Items[0] is not ProviderDiscovery.FavoriteItem { Id: "fav1" } ||
+                    _favorites.Items[1] is not ProviderDiscovery.FavoriteItem { Id: "fav3" } ||
+                    _playerWindow is not null)
+                    throw new InvalidOperationException("Favorites lost grouped order or started playback.");
+                Console.WriteLine("VIORA_WINUI_FAVORITES: read-only movie and series grid after two pages.");
             }
         }
-        if (_selected != ShellPage.History) await ReturnToLibraryAsync();
+        if (_catalogOpen) await ReturnToLibraryAsync();
         _catalogSmokeFrame = null;
         _catalogSmokeResume = null;
     }

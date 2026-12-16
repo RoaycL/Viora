@@ -51,12 +51,19 @@ internal static class ProviderPreview
     internal static bool CanPlay(CatalogItem item) =>
         item is { Id: "a", Type: "Movie", Library.Id: "films" } && item.Library.Owner.OwnsView(item.Library);
 
-    private static async Task<FixtureSession> HistoryAccountAsync(string endpoint, CancellationToken cancel,
+    private static async Task<FixtureSession> CollectionAccountAsync(string endpoint, CancellationToken cancel,
         FixtureLogin login)
     {
         var account = await AuthenticateAsync(endpoint, cancel, login);
         if (account.Provider != 1 || account.UserId != "fixture-user-id") throw new UnauthorizedAccessException();
         return account;
+    }
+
+    internal static async Task<(Result Result, IReadOnlyList<FavoriteItem>? Items)> LoadFavoritesAsync(
+        string endpoint, CancellationToken cancel)
+    {
+        var account = await CollectionAccountAsync(endpoint, cancel, FixtureLogin.Primary);
+        return await ListFixtureFavoritesAsync(account, TimeSpan.FromSeconds(10), cancel);
     }
 
     internal readonly record struct History(
@@ -65,7 +72,7 @@ internal static class ProviderPreview
 
     internal static async Task<History> LoadHistoryAsync(string endpoint, CancellationToken cancel)
     {
-        var account = await HistoryAccountAsync(endpoint, cancel, FixtureLogin.Primary);
+        var account = await CollectionAccountAsync(endpoint, cancel, FixtureLogin.Primary);
         var resume = ListFixtureResumeAsync(account, Deadline, cancel);
         var played = ListFixturePlayedAsync(account, Deadline, cancel);
         await Task.WhenAll(resume, played);
@@ -83,7 +90,7 @@ internal static class ProviderPreview
         // A list entry is not a playback capability. Re-read membership under a fresh login, then
         // bind the current catalog's own item (and version), never the feed's cached time or title.
         if (!CanResume(row)) throw new InvalidDataException("此记录不支持测试播放。");
-        var account = await HistoryAccountAsync(endpoint, cancel, FixtureLogin.ReturningClient);
+        var account = await CollectionAccountAsync(endpoint, cancel, FixtureLogin.ReturningClient);
         var feed = await ListFixtureResumeAsync(account, Deadline, cancel);
         cancel.ThrowIfCancellationRequested();
         if (feed.Result == Result.Rejected) throw new UnauthorizedAccessException();

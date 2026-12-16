@@ -89,6 +89,8 @@ if (windowSmoke)
         Check(resumeFixture.ProgressReads == (valid ? 5 : 2) &&
             resumeFixture.ResumeFeedReads == (resumeCase == "saved" ? 2 : 0) &&
             resumeFixture.PlayedFeedReads == (resumeCase == "saved" ? 1 : 0) &&
+            (resumeCase == "saved" ? resumeFixture.FavoriteOffsets.SequenceEqual([0, 1]) :
+                resumeFixture.FavoriteOffsets.IsEmpty) &&
             resumeFixture.FixtureStopAttempts.Count == (valid ? 2 : 0) && resumeFixture.Stops.IsEmpty,
             $"WinUI {resumeCase} smoke had unexpected progress or stop attempts.");
     }
@@ -298,6 +300,115 @@ using (var recent = new ProviderLoopbackFixture(clip))
         recent.PlaybackInfoReads == 0 && recent.ProgressReads == 0 && recent.FixtureStopAttempts.IsEmpty,
         "Rendering history issued playback requests, a foreign read or a write.");
     Console.WriteLine("Windows History: Resume first, Recently Played deduped, partial failure preserved, no extra playback requests.");
+}
+using (var favorites = new ProviderLoopbackFixture(clip))
+{
+    string endpoint = $"emby:{favorites.BaseUri.Port}";
+    static string Favorite(int i) =>
+        $$$"""{"Id":"v{{{i}}}","Name":"Title {{{i}}}","Type":"Movie","UserData":{"IsFavorite":true}}""";
+    static string PageOf(int total, params string[] rows) =>
+        $$"""{"TotalRecordCount":{{total}},"Items":[{{string.Join(",", rows)}}]}""";
+    async Task CheckFailure(ProviderDiscovery.Result reason)
+    {
+        var failed = await ProviderPreview.LoadFavoritesAsync(endpoint, default);
+        Check(failed.Result == reason && failed.Items is null && favorites.FavoriteReplies.IsEmpty,
+            "Invalid Favorites exposed an incomplete collection or lost the failure reason.");
+    }
+
+    var favoriteShelf = await ProviderPreview.LoadFavoritesAsync(endpoint, default);
+    Check(favoriteShelf.Items is [{ Id: "fav1", Year: 2025 }, { Id: "fav3", Type: "Series" }] &&
+        favorites.FavoriteOffsets.SequenceEqual([0, 1]) && favorites.LoginCount == 1,
+        "Short pages must group copies across offsets without dropping the same-ID series.");
+
+    const string aliases = """
+        {"TotalRecordCount":7,"Items":[
+          {"Id":"a","Type":"Movie","Name":"Film","ProviderIds":{"Tmdb":"1","Imdb":"aa"},"UserData":{"IsFavorite":true}},
+          {"Id":"b","Type":"Movie","Name":"Film","ProviderIds":{"Tmdb":"2","Imdb":"aa"},"UserData":{"IsFavorite":true}},
+          {"Id":"c","Type":"Movie","Name":"Copy","ProviderIds":{"imdb":"aa"},"UserData":{"IsFavorite":true}},
+          {"Id":"d","Type":"Series","Name":"Ｔest 第一季","ProductionYear":2025,"UserData":{"IsFavorite":true}},
+          {"Id":"e","Type":"Series","Name":"Test (2024)","ProductionYear":2024,"UserData":{"IsFavorite":true}},
+          {"Id":"f","Type":"Series","Name":"Test season 2","ProductionYear":2030,"UserData":{"IsFavorite":true}},
+          {"Id":"g","Type":"Series","Name":"Test","UserData":{"IsFavorite":true}}
+        ]}
+        """;
+    favorites.FavoriteReplies.Enqueue((200, aliases, false));
+    Check((await ProviderPreview.LoadFavoritesAsync(endpoint, default)).Items is
+        [{ Id: "a" }, { Id: "b" }, { Id: "d" }, { Id: "f" }], "Favorite alias precedence or year fallback drifted.");
+
+    string first = PageOf(2, Favorite(1));
+    string last = PageOf(2, Favorite(2));
+    foreach (string malformed in new[] {
+        first, PageOf(2), PageOf(3, Favorite(2)), last.Replace("\"Items\":", "\"StartIndex\":0,\"Items\":"),
+        last.Replace("\"IsFavorite\":true", "\"IsFavorite\":false"),
+        last.Replace("\"IsFavorite\":true", "\"IsFavorite\":true,\"IsFavorite\":true"),
+        last.Replace("\"IsFavorite\"", "\"Played\""), last.Replace("\"Movie\"", "\"Episode\""),
+        last.Replace("\"UserData\":{", "\"UserData\":{\"UserId\":\"other\","),
+        last.Replace("\"Items\":", "\"UserId\":\"guest\",\"Items\":"),
+        last.Replace("\"Type\":", "\"UserId\":\"guest\",\"Type\":"),
+        last.PadRight(256 * 1024 + 1),
+    })
+    {
+        favorites.FavoriteReplies.Enqueue((200, first, false));
+        favorites.FavoriteReplies.Enqueue((200, malformed, false));
+        await CheckFailure(ProviderDiscovery.Result.InvalidResponse);
+    }
+
+    favorites.FavoriteReplies.Enqueue((200, first, false));
+    favorites.FavoriteReplies.Enqueue((503, "", false));
+    await CheckFailure(ProviderDiscovery.Result.Unavailable);
+    favorites.FavoriteReplies.Enqueue((200, PageOf(0), false));
+    Check((await ProviderPreview.LoadFavoritesAsync(endpoint, default)).Items is { Count: 0 } &&
+        favorites.FavoriteOffsets.TakeLast(3).SequenceEqual([0, 1, 0]), "No clean restart after page two failed.");
+
+    favorites.FavoriteReplies.Enqueue((200, PageOf(101, Enumerable.Range(0, 101).Select(Favorite).ToArray()), false));
+    await CheckFailure(ProviderDiscovery.Result.InvalidResponse);
+    for (int i = 0; i < 10; i++)
+        favorites.FavoriteReplies.Enqueue((200, PageOf(11, Favorite(i)), false));
+    await CheckFailure(ProviderDiscovery.Result.InvalidResponse);
+    for (int i = 0; i < 10; i++)
+        favorites.FavoriteReplies.Enqueue((200, PageOf(1000, Enumerable.Range(i * 100, 100)
+            .Select(Favorite).ToArray()).PadRight(256 * 1024), false));
+    Check((await ProviderPreview.LoadFavoritesAsync(endpoint, default)).Items is { Count: 1000 } all &&
+        all[^1].Id == "v999", "Favorites truncated or grouped pages independently at the exact limits.");
+    favorites.FavoriteReplies.Enqueue((200, PageOf(1001, Favorite(0)), false));
+    await CheckFailure(ProviderDiscovery.Result.InvalidResponse);
+
+    // Three modest HTTP pages can still exceed the single compact Rust grouping limit.
+    for (int i = 0; i < 3; i++)
+        favorites.FavoriteReplies.Enqueue((200, PageOf(300, Enumerable.Range(i * 100, 100)
+            .Select(n => Favorite(n).Replace("Title", new string('x', 900))).ToArray()), false));
+    await CheckFailure(ProviderDiscovery.Result.InvalidResponse);
+
+    // A cancelled old generation must not fill a newer, genuinely empty page.
+    using var cancel = new CancellationTokenSource();
+    favorites.FavoriteReplies.Enqueue((200, first, false));
+    favorites.FavoriteReplies.Enqueue((200, last, true));
+    var pending = ProviderPreview.LoadFavoritesAsync(endpoint, cancel.Token);
+    try
+    {
+        await favorites.FavoriteEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancel.Cancel();
+        favorites.FavoriteReplies.Enqueue((200, PageOf(0), false));
+        Check((await ProviderPreview.LoadFavoritesAsync(endpoint, default)).Items is { Count: 0 },
+            "Reopening Favorites was blocked by the old generation.");
+        await pending;
+        throw new InvalidOperationException("Cancelled Favorites published stale rows.");
+    }
+    catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
+    finally { favorites.ReleaseFavorite.TrySetResult(); }
+
+    int previousReads = favorites.FavoriteOffsets.Count;
+    favorites.ReturnForeignUser = true;
+    try
+    {
+        await ProviderPreview.LoadFavoritesAsync(endpoint, default);
+        throw new InvalidOperationException("Foreign login was trusted by Favorites.");
+    }
+    catch (UnauthorizedAccessException) { }
+    Check(favorites.FavoriteOffsets.Count == previousReads && favorites.PlaybackInfoReads == 0 &&
+        favorites.ResumeFeedReads == 0 && favorites.PlayedFeedReads == 0 && favorites.ProgressReads == 0 &&
+        favorites.FixtureStopAttempts.IsEmpty, "Favorites accessed foreign data or triggered playback traffic.");
+    Console.WriteLine("Windows Favorites: scoped complete pages, Rust grouping, cancellation and read-only access verified.");
 }
 using (var changing = new ProviderLoopbackFixture(clip, previewResume: "pause"))
 {

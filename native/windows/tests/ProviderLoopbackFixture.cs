@@ -43,6 +43,10 @@ sealed class ProviderLoopbackFixture : IDisposable
     private readonly string? _previewResume;
     public ConcurrentQueue<(int Status, string Json)> ResumeFeedReplies { get; } = new();
     public ConcurrentQueue<(int Status, string Json)> PlayedFeedReplies { get; } = new();
+    public ConcurrentQueue<(int Status, string Json, bool Delay)> FavoriteReplies { get; } = new();
+    public ConcurrentQueue<int> FavoriteOffsets { get; } = new();
+    public TaskCompletionSource FavoriteEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource ReleaseFavorite { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int _playedFeedReads;
     private int _loginCount;
     public int PlayedFeedReads => Volatile.Read(ref _playedFeedReads);
@@ -513,6 +517,49 @@ sealed class ProviderLoopbackFixture : IDisposable
                             : Valid.Replace("visit", playSession, StringComparison.Ordinal);
                         reply.ContentType = "application/json";
                         await reply.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(info));
+                        return;
+                    }
+                    if (catalog && context.Request.QueryString["Filters"] == "IsFavorite")
+                    {
+                        string? start = context.Request.QueryString["StartIndex"];
+                        string query = $"?Recursive=true&IncludeItemTypes=Movie,Series&Filters=IsFavorite&StartIndex={start}" +
+                            "&Limit=100&SortBy=SortName&SortOrder=Ascending&Fields=UserData,ProviderIds,ProductionYear";
+                        if (!isEmby || context.Request.HasEntityBody || context.Request.Url.Query != query ||
+                            !int.TryParse(start, out int offset) || offset < 0 || offset.ToString(System.Globalization.CultureInfo.InvariantCulture) != start)
+                        {
+                            reply.StatusCode = 400;
+                            return;
+                        }
+                        FavoriteOffsets.Enqueue(offset);
+                        if (FavoriteReplies.TryDequeue(out var forced))
+                        {
+                            reply.StatusCode = forced.Status;
+                            json = forced.Json;
+                            if (forced.Delay)
+                            {
+                                FavoriteEntered.TrySetResult();
+                                await ReleaseFavorite.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                            }
+                        }
+                        else if (fixtureUserId != "fixture-user-id")
+                            json = """{"TotalRecordCount":0,"Items":[]}""";
+                        else if (offset == 0)
+                            json = """
+                                {"TotalRecordCount":3,"StartIndex":0,"Items":[
+                                  {"Id":"fav1","Type":"Movie","Name":"First","ProductionYear":2025,
+                                   "ProviderIds":{"Tmdb":"42"},"UserData":{"IsFavorite":true}}
+                                ]}
+                                """;
+                        else if (offset == 1)
+                            json = """
+                                {"TotalRecordCount":3,"StartIndex":1,"Items":[
+                                  {"Id":"fav2","Type":"Movie","Name":"First HD","ProviderIds":{"Tmdb":"42"},"UserData":{"IsFavorite":true}},
+                                  {"Id":"fav3","Type":"Series","Name":"Series","ProviderIds":{"Tmdb":"42"},"UserData":{"IsFavorite":true}}
+                                ]}
+                                """;
+                        else { reply.StatusCode = 400; return; }
+                        reply.ContentType = "application/json";
+                        await reply.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(json));
                         return;
                     }
                     if (catalog && context.Request.QueryString["Filters"] is not null)

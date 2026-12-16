@@ -91,7 +91,7 @@ internal static class ProviderDiscovery
     {
         Discovery, SignIn, Views, Items, PlaybackInfo, Progress,
 #if DEBUG
-        ResumeFeed, PlayedFeed,
+        ResumeFeed, PlayedFeed, FavoriteFeed,
 #endif
     }
     internal sealed class LibraryView(string id, string name, FixtureSession owner, long revision)
@@ -307,20 +307,27 @@ internal static class ProviderDiscovery
             : count <= 60 && CatalogPage(200, 0, -1, total, count) >= 0);
     }
 
-    private static bool HistoryRow(JsonElement row, FixtureSession account, HashSet<string> seen,
-        out string id, out string name, out string type, out JsonElement data, out bool played)
+    private static bool CollectionRow(JsonElement row, FixtureSession account, HashSet<string> seen,
+        out string id, out string name, out string type, out JsonElement data)
     {
         id = name = type = "";
         data = default;
-        played = false;
         if (row.ValueKind != JsonValueKind.Object || !Scoped(row, account) || !TryText(row, "Id", out id) ||
             id.Length > 128 || !seen.Add(id) || !TryText(row, "Name", out name) || !TryText(row, "Type", out type) ||
-            type is not ("Movie" or "Episode") ||
-            !TryUnique(row, "UserData", out data) || data.ValueKind != JsonValueKind.Object || !Scoped(data, account) ||
-            !TryUnique(data, "Played", out var flag) || flag.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            !TryUnique(row, "UserData", out data) || data.ValueKind != JsonValueKind.Object || !Scoped(data, account))
             return false;
         foreach (char c in id)
             if (!char.IsAsciiLetterOrDigit(c) && c is not ('_' or '-')) return false;
+        return true;
+    }
+
+    private static bool HistoryRow(JsonElement row, FixtureSession account, HashSet<string> seen,
+        out string id, out string name, out string type, out JsonElement data, out bool played)
+    {
+        played = false;
+        if (!CollectionRow(row, account, seen, out id, out name, out type, out data) ||
+            type is not ("Movie" or "Episode") || !TryUnique(data, "Played", out var flag) ||
+            flag.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return false;
         played = flag.GetBoolean();
         return true;
     }
@@ -348,28 +355,51 @@ internal static class ProviderDiscovery
             key = "ep:" + identity;
             return true;
         }
+        if (!TryYear(row, out year)) return false;
+        if (row.TryGetProperty("ProviderIds", out _))
+        {
+            if (!TryUnique(row, "ProviderIds", out var ids) || ids.ValueKind != JsonValueKind.Object) return false;
+            foreach (string field in MovieProviders)
+            {
+                if (!TryAlias(ids, field, out var id)) return false;
+                if (id is null) continue;
+                key = field + ":" + id;
+                return true;
+            }
+        }
+        string normalized = NormalizeTitle(name);
+        key = FormattableString.Invariant($"title:{normalized}:{year}");
+        return normalized.Length > 0;
+    }
+
+    private static bool TryYear(JsonElement row, out int? year)
+    {
+        year = null;
         if (row.TryGetProperty("ProductionYear", out _))
         {
             if (!TryUnique(row, "ProductionYear", out var value) || value.ValueKind != JsonValueKind.Number ||
                 !value.TryGetInt32(out int parsed) || parsed is < 1 or > 9999) return false;
             year = parsed;
         }
-        if (row.TryGetProperty("ProviderIds", out _))
-        {
-            if (!TryUnique(row, "ProviderIds", out var ids) || ids.ValueKind != JsonValueKind.Object) return false;
-            foreach (string field in MovieProviders)
-            {
-                string alias = field.ToLowerInvariant();
-                bool primary = ids.TryGetProperty(field, out _);
-                bool alternate = ids.TryGetProperty(alias, out _);
-                if (!primary && !alternate) continue;
-                if (primary && alternate || !TryUnique(ids, primary ? field : alias, out var value)) return false;
-                if (value.ValueKind == JsonValueKind.String && value.ValueEquals("")) continue;
-                if (!TryText(ids, primary ? field : alias, out var providerId)) return false;
-                key = field + ":" + providerId;
-                return true;
-            }
-        }
+        return true;
+    }
+
+    private static bool TryAlias(JsonElement ids, string field, out string? alias)
+    {
+        alias = null;
+        string lower = field.ToLowerInvariant();
+        bool primary = ids.TryGetProperty(field, out _);
+        bool alternate = ids.TryGetProperty(lower, out _);
+        if (!primary && !alternate) return true;
+        if (primary && alternate || !TryUnique(ids, primary ? field : lower, out var value)) return false;
+        if (value.ValueKind == JsonValueKind.String && value.ValueEquals("")) return true;
+        if (!TryText(ids, primary ? field : lower, out var id)) return false;
+        alias = id;
+        return true;
+    }
+
+    private static string NormalizeTitle(string name)
+    {
         // Synthetic title fallback only. Full traditional/simplified conversion remains outside this pilot.
         var normalized = new StringBuilder();
         foreach (var rune in name.EnumerateRunes())
@@ -378,8 +408,126 @@ internal static class ProviderDiscovery
             if (!Rune.IsWhiteSpace(half) && !Rune.IsPunctuation(half) && !Rune.IsSymbol(half))
                 normalized.Append(Rune.ToLowerInvariant(half).ToString());
         }
-        key = FormattableString.Invariant($"title:{normalized}:{year}");
-        return normalized.Length > 0;
+        return normalized.ToString();
+    }
+
+    [DllImport("viora_core", EntryPoint = "viora_favorite_primary_v1", ExactSpelling = true,
+        CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    private static extern int FavoritePrimary(byte[] rows, uint length, [Out] byte[] primary, uint capacity);
+
+    internal sealed record FavoriteItem(string Id, string Name, string Type, int? Year);
+
+    // Keep the same title fallback as the pilot history plus the year/season labels stripped
+    // by title_norm.dart. No Traditional/Simplified conversion in this synthetic preview yet.
+    private static string FavoriteTitle(string name)
+    {
+        var half = new StringBuilder(name.Length);
+        foreach (char c in name)
+            half.Append(c is >= '\uff01' and <= '\uff5e' ? (char)(c - 0xfee0) : c == '\u3000' ? ' ' : c);
+        return NormalizeTitle(System.Text.RegularExpressions.Regex.Replace(half.ToString().ToLowerInvariant(),
+            @"[\(\[【]\s*[0-9]{4}\s*[\)\]】]|第\s*[0-9一二三四五六七八九十]+\s*[季部]|\bseason\s*[0-9]+\b", ""));
+    }
+
+    private static bool WriteFavorite(BinaryWriter output, FavoriteItem item, JsonElement row)
+    {
+        bool WriteText(string text)
+        {
+            int size = Encoding.UTF8.GetByteCount(text);
+            if (size > ushort.MaxValue || output.BaseStream.Position + 2 + size > MaxItemsResponse) return false;
+            output.Write((ushort)size);
+            output.Write(Encoding.UTF8.GetBytes(text));
+            return true;
+        }
+
+        string normalized = FavoriteTitle(item.Name);
+        output.Write((byte)(item.Type == "Movie" ? 1 : 2));
+        output.Write((ushort)(item.Year ?? 0));
+        if (normalized.Length == 0 || !WriteText(item.Id) || !WriteText(normalized)) return false;
+        JsonElement ids = default;
+        if (row.TryGetProperty("ProviderIds", out _) &&
+            (!TryUnique(row, "ProviderIds", out ids) || ids.ValueKind != JsonValueKind.Object)) return false;
+        foreach (string field in MovieProviders)
+        {
+            string? alias = null;
+            if (ids.ValueKind == JsonValueKind.Object && !TryAlias(ids, field, out alias)) return false;
+            if (!WriteText(alias?.Trim() ?? "")) return false;
+        }
+        return true;
+    }
+
+    // Favorites are a complete collection, not a first-page feed. One deadline covers every
+    // short page. An invalid later page must never turn a partial response into a snapshot.
+    internal static async Task<(Result Result, IReadOnlyList<FavoriteItem>? Items)> ListFixtureFavoritesAsync(
+        FixtureSession session, TimeSpan deadline, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        if (session.Provider != 1) return (Result.WrongProvider, null);
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        budget.CancelAfter(deadline);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var staged = new List<FavoriteItem>();
+        using var bytes = new MemoryStream();
+        using var output = new BinaryWriter(bytes, Encoding.UTF8);
+        output.Write((ushort)0);
+        int expected = -1;
+        try
+        {
+            for (int page = 0; page < 10; page++)
+            {
+                int offset = staged.Count;
+                var (result, json) = await RequestAsync(session.Origin, session.Provider, Operation.FavoriteFeed,
+                    session, Timeout.InfiniteTimeSpan, budget.Token, offset: offset);
+                using var reply = json;
+                if (reply is null) return (result, null);
+                var root = reply.RootElement;
+                if (!Scoped(root, session) ||
+                    !TryUnique(root, "TotalRecordCount", out var count) || count.ValueKind != JsonValueKind.Number ||
+                    !count.TryGetInt32(out int total) || total > 1000 || !TryUnique(root, "Items", out var items) ||
+                    items.ValueKind != JsonValueKind.Array) return (Result.InvalidResponse, null);
+                if (root.TryGetProperty("StartIndex", out _) &&
+                    (!TryUnique(root, "StartIndex", out var start) || start.ValueKind != JsonValueKind.Number ||
+                     !start.TryGetInt32(out int actual) || actual != offset)) return (Result.InvalidResponse, null);
+                int next = CatalogPage(200, offset, expected, total, items.GetArrayLength());
+                if (next < 0) return (Result.InvalidResponse, null);
+                foreach (var row in items.EnumerateArray())
+                {
+                    if (!CollectionRow(row, session, seen, out var id, out var name, out var type, out var data) ||
+                        type is not ("Movie" or "Series") || !TryUnique(data, "IsFavorite", out var flag) ||
+                        flag.ValueKind != JsonValueKind.True || !TryYear(row, out int? year))
+                        return (Result.InvalidResponse, null);
+                    var item = new FavoriteItem(id, name, type, year);
+                    if (!WriteFavorite(output, item, row)) return (Result.InvalidResponse, null);
+                    staged.Add(item);
+                }
+                budget.Token.ThrowIfCancellationRequested();
+                expected = total;
+                if (next != 0) continue;
+                if (staged.Count == 0) return (Result.Identified, Array.Empty<FavoriteItem>());
+                // Rust applies ordered provider aliases, media kind and year rules to ALL pages.
+                bytes.Position = 0;
+                output.Write((ushort)staged.Count);
+                var indices = new byte[2 * staged.Count];
+                int groups = FavoritePrimary(bytes.GetBuffer(), (uint)bytes.Length, indices, (uint)indices.Length);
+                if (groups <= 0 || groups > staged.Count) return (Result.InvalidResponse, null);
+                var primary = new List<FavoriteItem>(groups);
+                int previous = -1;
+                for (int i = 0; i < groups; i++)
+                {
+                    int index = indices[i * 2] | indices[i * 2 + 1] << 8;
+                    if (index <= previous || index >= staged.Count) return (Result.InvalidResponse, null);
+                    primary.Add(staged[index]);
+                    previous = index;
+                }
+                budget.Token.ThrowIfCancellationRequested();
+                return (Result.Identified, primary.AsReadOnly());
+            }
+            return (Result.InvalidResponse, null);
+        }
+        catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+        {
+            return (Result.TimedOut, null);
+        }
     }
 
     internal static async Task<(Result Result, IReadOnlyList<PlayedItem>? Items)> ListFixturePlayedAsync(
@@ -724,15 +872,18 @@ internal static class ProviderDiscovery
         if (length <= 0 || length > output.Length) return (Result.InvalidEndpoint, null);
         var target = new Uri(origin, Encoding.ASCII.GetString(output, 0, length));
 #if DEBUG
-        if (operation is Operation.ResumeFeed or Operation.PlayedFeed)
+        if (operation is Operation.ResumeFeed or Operation.PlayedFeed or Operation.FavoriteFeed)
         {
             // Keep the Rust-validated server prefix and account segment; only replace the fixed leaf.
             if (!target.AbsolutePath.EndsWith("/Views", StringComparison.Ordinal))
                 return (Result.InvalidEndpoint, null);
-            target = new Uri(target, operation == Operation.ResumeFeed
-                ? "Items/Resume?Limit=20&MediaTypes=Video&Fields=UserData,UserDataPlayCount,UserDataLastPlayedDate"
-                : "Items?Recursive=true&IncludeItemTypes=Movie,Episode&Filters=IsPlayed&StartIndex=0&Limit=60" +
-                  "&SortBy=DatePlayed&SortOrder=Descending&Fields=UserData,ProviderIds,ProductionYear,SeriesName,SeriesId");
+            target = new Uri(target, operation switch
+            {
+                Operation.FavoriteFeed => FormattableString.Invariant($"Items?Recursive=true&IncludeItemTypes=Movie,Series&Filters=IsFavorite&StartIndex={offset}&Limit=100&SortBy=SortName&SortOrder=Ascending&Fields=UserData,ProviderIds,ProductionYear"),
+                Operation.PlayedFeed => "Items?Recursive=true&IncludeItemTypes=Movie,Episode&Filters=IsPlayed&StartIndex=0&Limit=60" +
+                    "&SortBy=DatePlayed&SortOrder=Descending&Fields=UserData,ProviderIds,ProductionYear,SeriesName,SeriesId",
+                _ => "Items/Resume?Limit=20&MediaTypes=Video&Fields=UserData,UserDataPlayCount,UserDataLastPlayedDate",
+            });
         }
 #endif
         if (!SameOrigin(origin, target))
@@ -753,8 +904,8 @@ internal static class ProviderDiscovery
             using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, budget.Token);
             int maxResponse = operation == Operation.Items ? MaxItemsResponse : MaxResponse;
 #if DEBUG
-            if (operation == Operation.PlayedFeed) maxResponse = MaxItemsResponse;
-            if (operation is Operation.ResumeFeed or Operation.PlayedFeed or Operation.SignIn)
+            if (operation is Operation.PlayedFeed or Operation.FavoriteFeed) maxResponse = MaxItemsResponse;
+            if (operation is Operation.ResumeFeed or Operation.PlayedFeed or Operation.FavoriteFeed or Operation.SignIn)
             {
                 if ((int)response.StatusCode is 408 or 429 or >= 500) return (Result.Unavailable, null);
                 if (operation != Operation.SignIn &&

@@ -37,8 +37,8 @@ class MainActivity : ComponentActivity() {
         previewPlaying = null
         previewLaunch = null
         if (previewCatalogOpen) closePreviewCatalog(restoreEntryFocus = previewItems.hasFocus())
-        if (selection == TvShellPage.HISTORY) {
-            if (previewItems.hasFocus()) tabs[selection]?.requestFocus()
+        if (selection == TvShellPage.HISTORY || selection == TvShellPage.FAVORITES) {
+            if (previewItems.hasFocus() || favoriteShelf?.hasFocus() == true) tabs[selection]?.requestFocus()
             showPage(selection)
         }
     }
@@ -96,6 +96,7 @@ class MainActivity : ComponentActivity() {
     private var libraryMessage = R.string.local_library_scope
     private var libraryFocus: View? = null
     private var previewFocus: View? = null
+    private var favoriteShelf: FavoriteShelf? = null
     private val libraryItems: LinearLayout get() = findViewById(R.id.local_library_items)
     private val previewItems: LinearLayout get() = findViewById(R.id.preview_catalog_items)
     private val selectLibraryVideo = registerForActivityResult(
@@ -199,7 +200,8 @@ class MainActivity : ComponentActivity() {
         if (page != null && event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
                 (page == TvShellPage.HOME || page == TvShellPage.SETTINGS || page == TvShellPage.LIBRARY ||
-                    (page == TvShellPage.HISTORY && previewCatalogEnabled && previewLibrary != null))) {
+                    ((page == TvShellPage.HISTORY || page == TvShellPage.FAVORITES) &&
+                        previewCatalogEnabled && previewLibrary != null))) {
                 selectTabContent(page)
             }
             return true // no empty page steals focus from the tabs
@@ -287,7 +289,7 @@ class MainActivity : ComponentActivity() {
             exitHint?.cancel()
             exitHint = null
         }
-        if ((page != TvShellPage.LIBRARY && previewCatalogOpen) || selection == TvShellPage.HISTORY) {
+        if ((page != TvShellPage.LIBRARY && previewCatalogOpen) || selection == TvShellPage.HISTORY || favoriteShelf != null) {
             clearPreviewPanel()
         }
         selection = page
@@ -305,6 +307,8 @@ class MainActivity : ComponentActivity() {
         when (page) {
             TvShellPage.SETTINGS -> status.setText(settingsStatus)
             TvShellPage.LIBRARY -> status.setText(libraryMessage)
+            TvShellPage.FAVORITES -> previewLibrary?.takeIf { previewCatalogEnabled }?.let(::openFavorites)
+                ?: status.setText(R.string.native_unavailable)
             TvShellPage.HISTORY -> if (history != null) openHistory(history) else status.setText(R.string.native_unavailable)
             TvShellPage.HOME -> status.setText(R.string.instructions)
             else -> status.setText(R.string.native_unavailable)
@@ -324,6 +328,7 @@ class MainActivity : ComponentActivity() {
             TvShellPage.SETTINGS -> settingsFocus?.requestFocus()
             TvShellPage.LIBRARY -> (if (previewCatalogOpen) previewFocus else libraryFocus)?.requestFocus()
             TvShellPage.HISTORY -> previewFocus?.requestFocus()
+            TvShellPage.FAVORITES -> favoriteShelf?.focusContent()
             else -> {}
         }
     }
@@ -405,6 +410,23 @@ class MainActivity : ComponentActivity() {
         setBackgroundResource(R.drawable.home_tab)
     }
 
+    private fun openFavorites(library: PreviewLibrary) {
+        val content = findViewById<LinearLayout>(R.id.home_content)
+        val shelf = FavoriteShelf(this, tabs.getValue(TvShellPage.FAVORITES).id)
+        favoriteShelf = shelf
+        content.addView(shelf, content.indexOfChild(status), LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f,
+        ))
+        fun reload() {
+            status.setText(R.string.favorites_loading)
+            readPreview(library, { epoch -> library.fetchFavorites { epoch != previewEpoch } }) { result, _ ->
+                status.text = shelf.render(result)
+            }
+        }
+        shelf.refresh.setOnClickListener { if (favoriteShelf === shelf && !previewReading) reload() }
+        reload()
+    }
+
     private fun openHistory(library: PreviewLibrary) {
         val refresh = catalogButton(R.id.history_refresh, getString(R.string.history_refresh)).apply {
             setOnFocusChangeListener { _, focused -> if (focused) previewFocus = this }
@@ -429,7 +451,7 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshHistory(library: PreviewLibrary) {
         status.setText(R.string.history_loading)
-        readPreview(library, library::fetchHistory) { history, epoch ->
+        readPreview(library, { library.fetchHistory() }) { history, epoch ->
             if (history == null) {
                 // Unverified identity (including rejected login): clear both sections.
                 resumeRows = emptyList()
@@ -512,9 +534,14 @@ class MainActivity : ComponentActivity() {
     private fun currentPreview(page: TvShellPage, library: PreviewLibrary?, epoch: Int): Boolean =
         !isFinishing && !isDestroyed && previewCatalogEnabled && selection == page &&
             epoch == previewEpoch && previewLibrary === library &&
-            (if (page == TvShellPage.LIBRARY) previewCatalogOpen else page == TvShellPage.HISTORY && library != null)
+            when (page) {
+                TvShellPage.LIBRARY -> previewCatalogOpen
+                TvShellPage.HISTORY -> library != null
+                TvShellPage.FAVORITES -> favoriteShelf != null && library != null
+                else -> false
+            }
 
-    private fun <T> readPreview(library: PreviewLibrary?, read: () -> T?, show: (T?, Int) -> Unit) {
+    private fun <T> readPreview(library: PreviewLibrary?, read: (Int) -> T?, show: (T?, Int) -> Unit) {
         val page = selection
         val epoch = ++previewEpoch
         previewLaunch = null
@@ -522,7 +549,7 @@ class MainActivity : ComponentActivity() {
         previewWorker.execute {
             if (epoch != previewEpoch) return@execute
             val result = try {
-                read()
+                read(epoch)
             } catch (_: LinkageError) {
                 android.util.Log.w("VioraTV", "preview_read_core_unavailable page=$page")
                 null
@@ -666,6 +693,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun clearPreviewPanel() {
+        favoriteShelf?.let { findViewById<LinearLayout>(R.id.home_content).removeView(it) }
+        favoriteShelf = null
         resumeRows = emptyList()
         playedRows = emptyList()
         previewReading = false

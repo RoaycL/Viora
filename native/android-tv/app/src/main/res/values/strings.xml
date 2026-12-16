@@ -61,6 +61,16 @@
     <string name="preview_catalog_rows">测试片库 · 仅已绑定的测试片可播放。</string>
     <string name="preview_catalog_window">第 %1$d–%2$d 条 / 共 %3$d 条 · 左右键翻页 · 仅已绑定的测试片可播放。</string>
     <string name="preview_catalog_unavailable">该条目没有可播放的测试片，请选择其他条目。</string>
+    <item name="favorites_refresh" type="id" />
+    <item name="favorites_grid" type="id" />
+    <string name="favorites_refresh">收藏 · 刷新</string>
+    <string name="favorites_loading">正在同步收藏…</string>
+    <string name="favorites_empty">还没有收藏。</string>
+    <string name="favorites_failed">暂时无法获取完整收藏，请刷新重试。</string>
+    <string name="favorites_stale">同步失败，仍显示上次的完整收藏。请刷新重试。</string>
+    <string name="favorites_count">%1$d 部作品 · 仅供浏览</string>
+    <string name="favorites_movie">电影</string>
+    <string name="favorites_series">剧集</string>
     <item name="history_refresh" type="id" />
     <item name="history_first" type="id" />
     <item name="history_played_first" type="id" />

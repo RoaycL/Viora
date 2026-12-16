@@ -21,9 +21,12 @@ build() {
   fi
   local key=${target^^}
   key=${key//-/_}
+  local shim="$stage/$abi-favorite-jni.o"
+  "$driver" -std=c11 -Wall -Wextra -Wconversion -Werror -fPIC -I"$core/include" \
+    -c "$core/src/favorite_jni.c" -o "$shim"
   env "CARGO_TARGET_${key}_LINKER=$driver" \
-    "CARGO_TARGET_${key}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384" CARGO_TARGET_DIR="$core/target" \
-    cargo +1.100.1 build --locked --offline --release --manifest-path "$core/Cargo.toml" --target "$target"
+    "CARGO_TARGET_${key}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=$shim" CARGO_TARGET_DIR="$core/target" \
+    cargo +1.100.1 build --locked --offline --release --features favorite-jni --manifest-path "$core/Cargo.toml" --target "$target"
   local lib="$core/target/$target/release/libviora_core.so"
   local -a aligns
   mapfile -t aligns < <("$llvm/bin/llvm-readelf" -lW "$lib" | awk '$1 == "LOAD" {print $NF}')
