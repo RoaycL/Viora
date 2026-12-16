@@ -7,6 +7,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../KeyboardVolume.cs" Link="KeyboardVolume.cs" />
     <Compile Include="../../ProviderDiscovery.cs" Link="ProviderDiscovery.cs" />
     <Compile Include="../../ProviderPreview.cs" Link="ProviderPreview.cs" />
     <Compile Include="../../CatalogPreview.cs" Link="CatalogPreview.cs" />

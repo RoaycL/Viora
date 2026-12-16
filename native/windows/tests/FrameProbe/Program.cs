@@ -8,6 +8,7 @@ using Windows.Media.Core;
 using Windows.Media.Editing;
 using Windows.Media.Playback;
 using Windows.Storage;
+using Windows.System;
 
 if (args.Length != 2) throw new ArgumentException("Pass the Rust core DLL and synthetic loopback MP4.");
 var corePath = Path.GetFullPath(args[0]);
@@ -20,6 +21,36 @@ var bytes = await File.ReadAllBytesAsync(path);
 if (!Convert.ToHexString(SHA256.HashData(bytes)).Equals(
      "16b7614123344644d1f37a71d4b3f3333ae9d950d508c99599e6459ecfaabf54", StringComparison.OrdinalIgnoreCase))
     throw new InvalidDataException("This probe accepts only the generated fixture.");
+
+// Exercise the same native handler as WinUI, without a source or audio output.
+using (var volume = new MediaPlayer { Volume = 1, IsMuted = false })
+{
+    void Press(VirtualKey key, bool repeat, double expected, bool muted)
+    {
+        KeyboardVolume.Apply(volume, key, repeat);
+        if (Math.Abs(volume.Volume - expected) > 0.00001 || volume.IsMuted != muted)
+            throw new InvalidOperationException($"Volume {key} repeat={repeat}: got {volume.Volume}, muted={volume.IsMuted}.");
+    }
+
+    Press(VirtualKey.Down, false, .95, false);
+    Press(VirtualKey.M, false, .95, true);
+    Press(VirtualKey.M, true, .95, true);
+    Press(VirtualKey.Down, true, .90, true);
+    Press(VirtualKey.M, false, .90, false);
+    Press(VirtualKey.M, false, .90, true);
+    Press(VirtualKey.Up, true, .95, false);
+    volume.Volume = .98; // Independent slider position, not the last keyboard value.
+    Press(VirtualKey.Up, false, 1, false);
+    Press(VirtualKey.M, false, 1, true);
+    Press(VirtualKey.Up, true, 1, true);
+    Press(VirtualKey.Up, false, 1, true);
+    volume.Volume = .03;
+    Press(VirtualKey.Down, true, 0, true);
+    Press(VirtualKey.Up, false, .05, false);
+    volume.Volume = .826;
+    Press(VirtualKey.Up, true, .88, false);
+    Console.WriteLine("Player volume: 5% steps, repeats, mute, independent slider and native limits passed.");
+}
 
 var clipFile = await StorageFile.GetFileFromPathAsync(path);
 var clip = await MediaClip.CreateFromFileAsync(clipFile);

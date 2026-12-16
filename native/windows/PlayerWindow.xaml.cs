@@ -399,6 +399,14 @@ public sealed partial class PlayerWindow : Window
             return; // Ctrl+O still belongs to the file picker.
         }
         if (Down(VirtualKey.Menu)) return;
+        if (key is VirtualKey.Up or VirtualKey.Down or VirtualKey.M)
+        {
+            if (key != VirtualKey.M && FocusManager.GetFocusedElement(Video.XamlRoot) is Slider) return;
+            e.Handled = true;
+            try { KeyboardVolume.Apply(player, key, repeat); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { ControlFailed("volume", ex); }
+            return;
+        }
         if (key is VirtualKey.Enter or VirtualKey.Space or VirtualKey.Left or VirtualKey.Right)
         {
             var focus = FocusManager.GetFocusedElement(Video.XamlRoot);
