@@ -40,8 +40,13 @@ import java.util.concurrent.atomic.AtomicReference;
 /** Isolated emulator test; no account data or framebuffer images leave the process. */
 @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
 public final class NativePlaybackSmoke extends Instrumentation {
+    private String handoffPort;
+
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
+        if (arguments != null && arguments.containsKey("handoffPort")) {
+            handoffPort = arguments.getString("handoffPort", "");
+        }
         start();
     }
 
@@ -50,18 +55,45 @@ public final class NativePlaybackSmoke extends Instrumentation {
     @Override public void onStart() {
         var result = new Bundle();
         try {
+            if (handoffPort != null) {
+                phase = "shared provider handoff";
+                verifyHandoff(handoffPort);
+                result.putString("viora_handoff_tv", "passed");
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             verifyShell();
             phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
             result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, network catalog rejected a failed second page and recovered on reopen, network catalog rendered from two pages, native fixture login and movie view binding verified, catalog-issued identity drove playback and stop, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay. Distinct nonzero account bookmarks survived ticket switching. Unknown provider progress allowed playback but preserved the previous bookmark; an explicit zero allowed stop reporting. D-pad reached catalog row 21 without refetch and Back restored library focus.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
-        } catch (Exception failure) {
+        } catch (Exception | LinkageError failure) {
             android.util.Log.e("VioraTvSmoke", "Test failed: " + phase, failure);
             result.putString("stream", "\nViora native smoke failed (" + phase + "): " + failure.getMessage() + "\n");
-            result.putString("viora_native_smoke", "failed");
+            result.putString(handoffPort == null ? "viora_native_smoke" : "viora_handoff_tv", "failed");
             finish(Activity.RESULT_CANCELED, result);
         }
+    }
+
+    // Separate transport probe: the host keeps one in-memory fixture alive across both clients.
+    private static void verifyHandoff(String value) {
+        require(value.matches("[1-9][0-9]{3,4}"), "expected a decimal handoff port");
+        int port = Integer.parseInt(value);
+        require(port >= 1024 && port <= 65535, "handoff port out of range");
+        RustCore.INSTANCE.checkAbi();
+        var viewer = new PreviewIdentity("fixture-user-id", "fixture-tv-token");
+        var movie = new PreviewSelection("a", port, "second", viewer).resolve();
+        require(movie != null, "TV could not resolve the shared movie version");
+        require(movie.readResumeTicks() == 2_500_000L, "TV did not read the Windows bookmark");
+        require(movie.reportStopped(175) == PreviewMovie.StopResult.ACKNOWLEDGED,
+                "host did not acknowledge the TV rewind");
+        require(movie.readResumeTicks() == 1_750_000L, "TV rewind was not persisted");
+
+        var mismatch = new PreviewIdentity("fixture-other-id", viewer.getTicket());
+        var source = new EmbySourceDecoder.Source("second", "visit-tv", null);
+        require(new PreviewMovie("a", port, source, mismatch).readResumeTicks() == -1L,
+                "TV ticket returned a bookmark for the wrong account");
     }
 
     // Instrumentation.sendKeyDownUpSync creates independent events whose
