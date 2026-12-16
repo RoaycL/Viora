@@ -28,14 +28,17 @@ public sealed partial class PlayerWindow : Window
 
     private readonly KeyboardSeek _preview = new();
     private readonly Func<long> _getSeekStepMs;
+    private readonly Func<SubtitleChoice>? _getSubtitleChoice;
     private readonly Action<LocalHistory.Video?>? _remember;
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _seekTimer;
 
     public PlayerWindow() : this(static () => SeekPreference.Default * 1000L) { }
 
-    internal PlayerWindow(Func<long> getSeekStepMs, Action<LocalHistory.Video?>? remember = null)
+    internal PlayerWindow(Func<long> getSeekStepMs, Action<LocalHistory.Video?>? remember = null,
+        Func<SubtitleChoice>? getSubtitleChoice = null)
     {
         _getSeekStepMs = getSeekStepMs;
+        _getSubtitleChoice = getSubtitleChoice;
         _remember = remember;
         InitializeComponent();
         try { SeekPosition.CheckAbi(); }
@@ -140,7 +143,7 @@ public sealed partial class PlayerWindow : Window
 #endif
 
     private void Start(Func<MediaSource> createSource, LocalBookmark? bookmark, long startMs,
-        LocalHistory.Video? video = null)
+        LocalHistory.Video? video = null, bool localSubtitles = false)
     {
         Stop();
         // Read the latest saved value only for an accepted source, not on
@@ -166,14 +169,16 @@ public sealed partial class PlayerWindow : Window
                     frame.TrySetException(new InvalidOperationException($"Debug app sample failed: {args.Error}."));
             }
 #endif
-            Bind(_player, _progress, video);
+            var choice = localSubtitles && _getSubtitleChoice != null ? _getSubtitleChoice() : SubtitleChoice.Auto;
+            var item = choice == SubtitleChoice.Auto ? null : new MediaPlaybackItem(_source);
+            Bind(_player, _progress, video, item, choice);
             Video.SetMediaPlayer(_player);
             Video.Visibility = Visibility.Visible;
             Hint.Visibility = Visibility.Collapsed;
             CloseButton.IsEnabled = true;
             Status.Text = "正在打开视频…";
             Log("open", "started");
-            _player.Source = _source;
+            _player.Source = item is null ? _source : item;
             Video.Focus(FocusState.Programmatic);
         }
         catch (Exception ex)
@@ -184,7 +189,8 @@ public sealed partial class PlayerWindow : Window
         }
     }
 
-    private void Bind(MediaPlayer player, PlaybackProgress state, LocalHistory.Video? video)
+    private void Bind(MediaPlayer player, PlaybackProgress state, LocalHistory.Video? video,
+        MediaPlaybackItem? item, SubtitleChoice choice)
     {
         // Capture the generation at registration, not delivery. A queued callback can outlive
         // both the native player and a later open of the very same file.
@@ -209,6 +215,21 @@ public sealed partial class PlayerWindow : Window
                 Status.Text = $"播放操作失败，请重新打开视频。 (0x{ex.HResult:X8})";
             }
         });
+
+        _subtitleDefaults = item == null ? null : new SubtitleDefaults(item, choice);
+        void ApplySubtitles()
+        {
+            if (!opened || _subtitleDefaults == null) return;
+            try { _subtitleDefaults.Apply(); }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                _subtitleDefaults = null;
+                Log("defaultSubtitle", "failed", $"0x{error.HResult:X8}");
+                Notice("默认字幕设置未能应用，请在播放器中手动切换。");
+            }
+        }
+        void TracksChanged(MediaPlaybackItem sender, Windows.Foundation.Collections.IVectorChangedEventArgs args) =>
+            Dispatch(ApplySubtitles);
 
         void Opened(MediaPlayer sender, object args) => Dispatch(() =>
         {
@@ -246,6 +267,7 @@ public sealed partial class PlayerWindow : Window
                     Notice("该视频无法跳到原进度，已从头播放，本次不覆盖记录。");
                 }
             }
+            ApplySubtitles();
             player.Play();
             Status.Text = "空格 / K 暂停    ← → 或 J L 跳转    Shift + ← → 60 秒    0–9 定位    Esc 退出";
         });
@@ -329,12 +351,14 @@ public sealed partial class PlayerWindow : Window
             Release("unsubscribeCommit", () => seekTimer.Tick -= CommitSeek);
             Release("timer", timer.Stop);
             Release("unsubscribeTick", () => timer.Tick -= Tick);
+            if (item != null) Release("unsubscribeSubtitles", () => item.TimedMetadataTracksChanged -= TracksChanged);
             Release("unsubscribeOpened", () => player.MediaOpened -= Opened);
             Release("unsubscribeFailed", () => player.MediaFailed -= Failed);
             Release("unsubscribeEnded", () => player.MediaEnded -= Ended);
             Release("unsubscribeSeek", () => session.SeekCompleted -= Sought);
             Release("unsubscribeState", () => session.PlaybackStateChanged -= Changed);
         };
+        if (item != null) item.TimedMetadataTracksChanged += TracksChanged;
         player.MediaOpened += Opened;
         player.MediaFailed += Failed;
         player.MediaEnded += Ended;
@@ -525,6 +549,7 @@ public sealed partial class PlayerWindow : Window
         _bookmark = null;
         _unhook?.Invoke();
         _unhook = null;
+        _subtitleDefaults = null;
         var source = _source;
         _player = null;
         _source = null;

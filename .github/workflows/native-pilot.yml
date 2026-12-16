@@ -68,6 +68,9 @@ jobs:
       - name: Verify offline Downloads artifacts through Rust (Linux)
         if: runner.os == 'Linux'
         run: dotnet run --file native/windows/tests/VerifyDownloadsFixture.cs -- native/core/target/release/libviora_core.so native/fixtures/media/loopback.mp4
+      - name: Verify Windows default subtitle rules and persistence through Rust (Linux)
+        if: runner.os == 'Linux'
+        run: dotnet run --file native/windows/tests/VerifySubtitles.cs -- native/core/target/release/libviora_core.so
   android-tv:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -164,6 +167,7 @@ jobs:
       - name: Check WinUI server drafts through the Rust bridge
         run: dotnet run --file native/windows/tests/VerifyProviderDrafts.cs -- native/core/target/release/viora_core.dll
       - name: Compile WinUI XAML with the debug catalog sample
+        id: winui_debug
         run: dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
       - name: Compile XAML and stage independent native app
         shell: pwsh
@@ -221,3 +225,28 @@ jobs:
           $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
           dotnet run --file native/windows/tests/VerifyDownloadsFixture.cs -- native/core/target/release/viora_core.dll native/fixtures/media/loopback.mp4 --window $app
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # Independent of other smoke results, but only after a successful Debug build.
+      - name: Verify Debug WinUI default subtitles and preserve manual selection
+        if: >-
+          ${{ !cancelled() && steps.winui_debug.outcome == 'success' &&
+          github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'native/windows-android-tv' && github.event.pull_request.draft }}
+        timeout-minutes: 4
+        shell: pwsh
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          $session = (Get-Process -Id $PID).SessionId
+          if ($session -le 0 -or -not [Environment]::UserInteractive) {
+            throw "WinUI subtitles require an interactive Windows desktop (session $session); no UI test ran."
+          }
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifySubtitles.cs -- native/core/target/release/viora_core.dll --window $app |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $marker = 'VIORA_WINUI_SUBTITLES: preference restored, native selection and cue verified, manual track preserved.'
+          if (@($smoke | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+            throw 'Expected one WinUI default subtitle selection and cue confirmation.'
+          }

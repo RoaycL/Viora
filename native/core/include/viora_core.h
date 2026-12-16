@@ -64,6 +64,14 @@ int64_t viora_provider_resume_ms_v1(int64_t ticks, int64_t duration_ms, int32_t 
 
 /* Supported seconds: 5, 10, 15, 30. Returns milliseconds, or -1. */
 int64_t viora_preferred_seek_ms_v1(int32_t seconds);
+/* Initial subtitle preference: 0 auto (default), 1 zhHans, 2 zhHant,
+ * 3 English, 4 off. Caller owns a readable snapshot of supported tracks:
+ * LE u16 count <=128, each row u8 external (0/1), then language and title
+ * each as LE u16 byte length (0..256) followed by strict UTF-8. No trailing
+ * bytes. Entire packet <=65536 bytes, including the count (empty: 00 00).
+ * Returns -1 invalid (apply nothing), 0 unchanged (auto or no match),
+ * 1 disable, 2+i choose zero-based input row i. Never a player track ID. */
+int32_t viora_pick_subtitle_v1(int32_t pref, const uint8_t *rows, uint32_t len);
 /* Android Media3 target in bytes, -1 for invalid input (never pass -1 on
  * to the player). Choices: 64/256/512/1024/2048 MiB, default 256 on absence.
  * Positive heap, total RAM >= 0 (unknown = 0), boolean flags must be 0/1. */

@@ -147,6 +147,8 @@ class PlaybackActivity : ComponentActivity() {
         val previewTicks = if (offline == null && (applicationInfo.flags and
             android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 && intent.hasExtra(PREVIEW_RESUME_TICKS)
         ) intent.getLongExtra(PREVIEW_RESUME_TICKS, -1L) else null
+        val subtitles = SubtitlePreference(choices.getValue(PlaybackSetting.SUBTITLE).value)
+        video.setShowSubtitleButton(false)
         player.addListener(object : Player.Listener {
             private var previewStarted = false
             private var firstFrame = true
@@ -230,7 +232,14 @@ class PlaybackActivity : ComponentActivity() {
                 if (!tracks.isTypeSupported(C.TRACK_TYPE_VIDEO)) {
                     Log.w("VioraTV", "no_supported_video_track")
                     fail(getString(R.string.unsupported_video))
-                } else if (!warnedAudio && tracks.containsType(C.TRACK_TYPE_AUDIO) &&
+                    return
+                }
+                video.setShowSubtitleButton(tracks.isTypeSupported(C.TRACK_TYPE_TEXT))
+                if (!subtitles.applyOnce(player, tracks)) {
+                    Log.w("VioraTV", "operation=playback stage=subtitle_preference outcome=rejected")
+                    Toast.makeText(this@PlaybackActivity, R.string.subtitle_unavailable, Toast.LENGTH_LONG).show()
+                }
+                if (!warnedAudio && tracks.containsType(C.TRACK_TYPE_AUDIO) &&
                     !tracks.isTypeSupported(C.TRACK_TYPE_AUDIO)) {
                     warnedAudio = true
                     Toast.makeText(this@PlaybackActivity, R.string.unsupported_audio, Toast.LENGTH_LONG).show()

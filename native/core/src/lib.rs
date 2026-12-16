@@ -10,6 +10,7 @@ pub mod grouping;
 pub mod progress;
 pub mod provider_config;
 pub mod sources;
+mod subtitles;
 
 /// Media3 target from stable Android ExoController. The choice is in MiB;
 /// heap and total device RAM are bytes. Zero total RAM means unavailable.

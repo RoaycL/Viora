@@ -26,6 +26,8 @@ internal object RustCore {
     external fun catalogPage(status: Int, offset: Int, expectedTotal: Int, total: Int, count: Int): Int
     // One already authenticated snapshot; only bounded title metadata reaches Rust.
     external fun favoritePrimary(rows: ByteArray, primary: ByteArray): Int
+    // 0 leaves Media3 unchanged, 1 disables, 2 + index picks a supported text track.
+    external fun pickSubtitle(preference: Int, rows: ByteArray): Int
     external fun offlineStatus(
         identity: Int, saved: Int, received: Long, total: Long, observed: Int, bytes: Long, verified: Int,
     ): Int

@@ -30,6 +30,16 @@ def check_abi(binary, vectors):
     for low_ram, leanback in [(0, -1), (2, 1)]:
         if target(256, 512 << 20, 0, low_ram, leanback) != -1:
             raise ValueError("C ABI playback buffer accepted non-boolean flags")
+    subtitle = dll.viora_pick_subtitle_v1
+    subtitle.argtypes, subtitle.restype = [c.c_int32, c.c_char_p, c.c_uint32], c.c_int32
+    # Independent wire fixture: external eng, embedded chi/繁, embedded zh_CN.
+    tracks = bytes.fromhex("03 00 01 03 00 65 6e 67 00 00 "
+                           "00 03 00 63 68 69 03 00 e7 b9 81 "
+                           "00 05 00 7a 68 5f 43 4e 00 00")
+    if [subtitle(p, tracks, len(tracks)) for p in range(5)] != [0, 4, 3, 2, 1]:
+        raise ValueError("C ABI subtitle decision mismatch")
+    if subtitle(4, tracks, len(tracks) - 1) != -1 or subtitle(1, None, 2) != -1:
+        raise ValueError("C ABI subtitle accepted an incomplete snapshot")
     draft = dll.viora_provider_draft_v1
     draft.argtypes, draft.restype = [c.c_int32, c.c_int32], c.c_int32
     for provider, size, status in [

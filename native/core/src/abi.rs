@@ -889,6 +889,19 @@ mod discovery_test {
     }
 }
 
+/// Choose only among the supplied snapshot of supported text tracks.
+///
+/// # Safety
+/// Non-null rows must span len readable, immutable bytes for this call.
+#[no_mangle]
+pub unsafe extern "C" fn viora_pick_subtitle_v1(pref: i32, rows: *const u8, len: u32) -> i32 {
+    if rows.is_null() || !(2..=crate::subtitles::MAX_BYTES).contains(&(len as usize)) {
+        return -1;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(rows, len as usize) };
+    crate::subtitles::pick(pref, bytes).unwrap_or(-1)
+}
+
 /// Return grouped primary rows from one prevalidated Favorites snapshot.
 ///
 /// # Safety
@@ -926,6 +939,7 @@ pub unsafe extern "C" fn viora_favorite_primary_v1(
 
 #[cfg(all(feature = "favorite-jni", target_os = "android"))]
 extern "C" {
+    fn viora_pick_subtitle_from_java(env: *mut c_void, pref: i32, rows: *mut c_void) -> i32;
     fn viora_favorite_primary_from_java(
         env: *mut c_void,
         rows: *mut c_void,
@@ -944,6 +958,19 @@ pub unsafe extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_favoritePr
     primary: *mut c_void,
 ) -> i32 {
     unsafe { viora_favorite_primary_from_java(env, rows, primary) }
+}
+
+#[cfg(all(feature = "favorite-jni", target_os = "android"))]
+/// # Safety
+/// The VM supplies its current JNI environment and a valid byte array reference.
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_pickSubtitle(
+    env: *mut c_void,
+    _: *mut c_void,
+    pref: i32,
+    rows: *mut c_void,
+) -> i32 {
+    unsafe { viora_pick_subtitle_from_java(env, pref, rows) }
 }
 
 /// Scalar transfer facts only. No result grants permission to play a file.

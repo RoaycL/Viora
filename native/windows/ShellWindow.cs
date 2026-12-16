@@ -32,7 +32,10 @@ internal sealed partial class ShellWindow : Window
     private PlayerWindow? _playerWindow;
     private Control? _pageFocus;
     private Control? _lastContent;
-    private readonly List<(int Seconds, Button Button)> _steps = [];
+    private readonly List<(int Value, Button Button)> _steps = [];
+    private readonly List<(int Value, Button Button)> _subtitles = [];
+    private readonly SubtitlePreference _subtitlePreference;
+    private SubtitleChoice _subtitleChoice;
     private readonly SeekPreference _seekPreference;
     private long _seekStepMs = 10_000;
 #if DEBUG
@@ -64,6 +67,8 @@ internal sealed partial class ShellWindow : Window
     internal ShellWindow(SeekPreference seekPreference, ProviderDraftStore providerDrafts)
     {
         _seekPreference = seekPreference;
+        _subtitlePreference = new SubtitlePreference(seekPreference.ProfileDirectory);
+        _subtitleChoice = _subtitlePreference.Read().Choice;
         _providerDrafts = providerDrafts;
         Title = "Viora · 原生预览";
         _root.Background = new SolidColorBrush(Color.FromArgb(255, 7, 8, 11));
@@ -207,6 +212,7 @@ internal sealed partial class ShellWindow : Window
         _localLibraryAdd = null;
         _refreshHistory = null;
         _steps.Clear();
+        _subtitles.Clear();
         _preferenceNotice = null;
         _view.Children.Add(new TextBlock { Text = ShellLayout.Label(page), FontFamily = BodyFont, Foreground = White, FontSize = 40 });
         _pageFocus = null;
@@ -239,7 +245,7 @@ internal sealed partial class ShellWindow : Window
         }
         else if (page == ShellPage.Settings)
         {
-            ShowSeekPreference();
+            ShowPlaybackPreferences();
         }
         else
         {
@@ -268,69 +274,96 @@ internal sealed partial class ShellWindow : Window
         }
     }
 
-    private void ShowSeekPreference()
+    private void ShowPlaybackPreferences()
     {
-        _view.Children.Add(new TextBlock { Text = "快进 / 快退步长", FontFamily = BodyFont, Foreground = Secondary, FontSize = 24 });
-        bool readable = ReadSeekStep();
-        var note = new TextBlock { Foreground = Secondary, FontFamily = BodyFont, TextWrapping = TextWrapping.Wrap };
-        _preferenceNotice = note;
-        AutomationProperties.SetLiveSetting(note, AutomationLiveSetting.Polite);
-        note.Text = _writingPreference ? "正在保存步长…" :
-            readable ? "仅用于原生预览，不改动稳定版设置。" : "无法读取预览设置，当前使用默认步长。";
-        var choices = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
-        foreach (int seconds in new[] { 5, 10, 15, 30 })
+        const string hint = "仅用于原生预览，下次打开视频时生效。";
+        var subtitle = _subtitlePreference.Read();
+        _subtitleChoice = subtitle.Choice;
+        bool readable = ReadSeekStep() && subtitle.Readable;
+        AddChoices("默认字幕", _subtitles,
+            [(0, "跟随片源"), (1, "简体中文"), (2, "繁体中文"), (3, "英文"), (4, "不显示")]);
+        AddChoices("快进 / 快退步长", _steps, [(5, "5 秒"), (10, "10 秒"), (15, "15 秒"), (30, "30 秒")]);
+        _preferenceNotice = new TextBlock { Foreground = Secondary, FontFamily = BodyFont, TextWrapping = TextWrapping.Wrap };
+        AutomationProperties.SetLiveSetting(_preferenceNotice, AutomationLiveSetting.Polite);
+        _preferenceNotice.Text = _writingPreference ? "正在保存设置…" :
+            readable ? hint : "部分预览设置无法读取，已使用默认值。";
+        _view.Children.Add(_preferenceNotice);
+        RefreshChoices();
+
+        void AddChoices(string label, List<(int Value, Button Button)> row, (int Value, string Text)[] options)
         {
-            var button = new Button
+            _view.Children.Add(new TextBlock { Text = label, FontFamily = BodyFont, Foreground = Secondary, FontSize = 24 });
+            var choices = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
+            foreach (var (value, text) in options)
             {
-                Content = $"{seconds} 秒", FontFamily = BodyFont,
-                AllowFocusWhenDisabled = true, IsEnabled = !_writingPreference,
-            };
-            _steps.Add((seconds, button));
-            if (_seekStepMs == seconds * 1000L) button.Background = Active;
-            button.Click += async (_, _) =>
-            {
-                if (_writingPreference) return;
-                _writingPreference = true;
-                foreach (var option in _steps) option.Button.IsEnabled = false;
-                note.Text = "正在保存步长…";
-                bool saved = false;
-                try
+                var button = new Button { Content = text, FontFamily = BodyFont, AllowFocusWhenDisabled = true };
+                row.Add((value, button));
+                button.Click += async (_, _) =>
                 {
-                    await Task.Run(() => _seekPreference.Write(seconds));
-                    _seekStepMs = seconds * 1000L; // the completed write validated this via Rust
-                    saved = true;
-                }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException or
-                    DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
-                {
-                    // The previous value remains selected on an unsuccessful write.
-                }
-                finally
-                {
-                    _writingPreference = false;
-                    if (_selected == ShellPage.Settings && !_exiting && _preferenceNotice is not null)
+                    if (_writingPreference || _exiting || !row.Contains((value, button))) return;
+                    _writingPreference = true;
+                    RefreshChoices();
+                    _preferenceNotice!.Text = "正在保存设置…";
+                    bool saved = false;
+                    try
                     {
-                        // Keep the actual buttons, not a fresh tree that moves the
-                        // user back to the chosen step after they have left the row.
-                        foreach (var option in _steps)
+                        if (row == _subtitles)
                         {
-                            option.Button.IsEnabled = true;
-                            if (_seekStepMs == option.Seconds * 1000L)
-                            {
-                                option.Button.Background = Active;
-                                _pageFocus = option.Button;
-                            }
-                            else option.Button.ClearValue(Control.BackgroundProperty);
+                            var choice = (SubtitleChoice)value;
+                            await Task.Run(() => _subtitlePreference.Write(choice));
+                            _subtitleChoice = choice;
                         }
-                        _preferenceNotice.Text = saved ? "仅用于原生预览，不改动稳定版设置。" : "保存失败，播放仍使用此前的步长。";
+                        else
+                        {
+                            await Task.Run(() => _seekPreference.Write(value));
+                            _seekStepMs = value * 1000L;
+                        }
+                        saved = true;
                     }
-                }
-            };
-            if (_pageFocus is null || _seekStepMs == seconds * 1000L) _pageFocus = button;
-            choices.Children.Add(button);
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException or
+                        DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+                    {
+                        // Keep the previous value on failure.
+                    }
+                    finally
+                    {
+                        _writingPreference = false;
+                        if (_selected == ShellPage.Settings && !_exiting && _preferenceNotice is not null)
+                        {
+                            RefreshChoices(); // Refresh the current page without rebuilding or stealing focus.
+                            _preferenceNotice.Text = saved ? hint : "保存失败，播放仍使用此前的设置。";
+                        }
+                    }
+                };
+                choices.Children.Add(button);
+            }
+            _view.Children.Add(new ScrollViewer
+            {
+                HorizontalScrollMode = ScrollMode.Enabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+                VerticalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Content = choices,
+            });
         }
-        _view.Children.Add(choices);
-        _view.Children.Add(note);
+    }
+
+    private void RefreshChoices()
+    {
+        void Refresh(List<(int Value, Button Button)> row, int selected)
+        {
+            foreach (var (value, button) in row)
+            {
+                button.IsEnabled = !_writingPreference;
+                if (value == selected)
+                {
+                    button.Background = Active;
+                    if (row == _subtitles) _pageFocus = button;
+                }
+                else button.ClearValue(Control.BackgroundProperty);
+                AutomationProperties.SetItemStatus(button, value == selected ? "已选择" : "");
+            }
+        }
+        Refresh(_subtitles, (int)_subtitleChoice);
+        Refresh(_steps, (int)(_seekStepMs / 1000));
     }
 
     private void ShowLocalLibrary()
@@ -622,7 +655,7 @@ internal sealed partial class ShellWindow : Window
 
     private PlayerWindow CreatePlayerWindow()
     {
-        var window = new PlayerWindow(() => _seekStepMs, Remember);
+        var window = new PlayerWindow(() => _seekStepMs, Remember, () => _subtitleChoice);
         _playerWindow = window;
         window.Closed += (_, _) =>
         {
@@ -716,18 +749,29 @@ internal sealed partial class ShellWindow : Window
                 }
             }
         }
-        else if ((key is VirtualKey.Left or VirtualKey.Right) && (focused is Button or ListView or ListViewItem))
+        else if (focused is Button or ListView or ListViewItem)
         {
-            // The current horizontal row is the seek-step selector. A single
-            // action or a vertical list item is already at its left edge.
-            int index = _steps.FindIndex(x => ReferenceEquals(x.Button, focused));
-            var target = index < 0
-                ? ShellNavigation.Horizontal(0, 1, key == VirtualKey.Left)
-                : ShellNavigation.Horizontal(index, _steps.Count, key == VirtualKey.Left);
-            args.Handled = true;
-            if (target == ShellDestination.Rail) SelectedRailButton().Focus(FocusState.Keyboard);
-            else if (target == ShellDestination.Previous) _steps[index - 1].Button.Focus(FocusState.Keyboard);
-            else if (target == ShellDestination.Next) _steps[index + 1].Button.Focus(FocusState.Keyboard);
+            int index = _subtitles.FindIndex(x => ReferenceEquals(x.Button, focused));
+            var row = index >= 0 ? _subtitles : _steps;
+            if (index < 0) index = _steps.FindIndex(x => ReferenceEquals(x.Button, focused));
+            if (key is VirtualKey.Left or VirtualKey.Right)
+            {
+                var target = index < 0
+                    ? ShellNavigation.Horizontal(0, 1, key == VirtualKey.Left)
+                    : ShellNavigation.Horizontal(index, row.Count, key == VirtualKey.Left);
+                args.Handled = true;
+                if (target == ShellDestination.Rail) SelectedRailButton().Focus(FocusState.Keyboard);
+                else if (target == ShellDestination.Previous) row[index - 1].Button.Focus(FocusState.Keyboard);
+                else if (target == ShellDestination.Next) row[index + 1].Button.Focus(FocusState.Keyboard);
+            }
+            else if (index >= 0)
+            {
+                args.Handled = true;
+                if (row == _subtitles && key == VirtualKey.Down)
+                    _steps.Find(x => x.Value * 1000L == _seekStepMs).Button?.Focus(FocusState.Keyboard);
+                else if (row == _steps && key == VirtualKey.Up)
+                    _subtitles[(int)_subtitleChoice].Button.Focus(FocusState.Keyboard);
+            }
         }
         Layout();
     }

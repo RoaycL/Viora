@@ -46,6 +46,7 @@ import java.util.concurrent.atomic.AtomicReference;
 @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
 public final class NativePlaybackSmoke extends Instrumentation {
     private String handoffPort;
+    private String subtitlePhase;
     private String downloadPhase;
     private String downloadId;
     private final AtomicReference<Runnable> beforePlaybackCreate = new AtomicReference<>();
@@ -63,6 +64,9 @@ public final class NativePlaybackSmoke extends Instrumentation {
         if (arguments != null && arguments.containsKey("handoffPort")) {
             handoffPort = arguments.getString("handoffPort", "");
         }
+        if (arguments != null && arguments.containsKey("subtitlePhase")) {
+            subtitlePhase = arguments.getString("subtitlePhase", "");
+        }
         if (arguments != null && arguments.containsKey("downloadPhase")) {
             downloadPhase = arguments.getString("downloadPhase", "");
             downloadId = arguments.getString("downloadId");
@@ -75,6 +79,15 @@ public final class NativePlaybackSmoke extends Instrumentation {
     @Override public void onStart() {
         var result = new Bundle();
         try {
+            if (subtitlePhase != null) {
+                phase = "default subtitle settings";
+                require("verify".equals(subtitlePhase) && downloadPhase == null && handoffPort == null,
+                        "expected an isolated default subtitle probe");
+                verifyDefaultSubtitles();
+                result.putString("viora_default_subtitle", "passed");
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             if (downloadPhase != null) {
                 phase = "Downloads: process restart " + downloadPhase;
                 verifyDownloadRestart(result);
@@ -1000,6 +1013,68 @@ public final class NativePlaybackSmoke extends Instrumentation {
         }
     }
 
+    private void verifyDefaultSubtitles() throws Exception {
+        RustCore.INSTANCE.checkAbi();
+        SubtitleSmoke.verifyPolicy();
+        var directory = getTargetContext().getFilesDir();
+        var setting = directory.toPath().resolve("native_subtitle_v1");
+        require(Files.notExists(setting), "refusing to replace a pre-existing subtitle preference");
+        var root = Files.createTempDirectory(directory.toPath(), "viora-subtitle-");
+        try {
+            var media = Files.write(root.resolve("clip.mp4"), loadClip());
+            var captions = SubtitleSmoke.writeCaptions(root);
+            int previous = 0;
+            for (int choice : new int[]{2, 4}) {
+                phase = "default subtitle Settings choice=" + choice;
+                var shell = startActivitySync(new Intent(getTargetContext(), MainActivity.class)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                try {
+                    awaitShell(shell, R.string.title, R.id.open);
+                    sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+                    for (int i = 0; i < 5; i++) sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+                    awaitTab(shell, R.string.nav_settings);
+                    var buffer = PlaybackSetting.BUFFER_MIB;
+                    int bufferIndex = buffer.getOptions().indexOf(buffer.read(directory).getValue());
+                    awaitSetting(shell, R.id.buffer_options, bufferIndex, false);
+                    sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+                    awaitSetting(shell, R.id.buffer_options, bufferIndex, true);
+                    sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+                    awaitSetting(shell, R.id.subtitle_options, previous, true);
+                    for (int i = previous; i < choice; i++) sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+                    sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+                    sendBackPress();
+                    awaitTab(shell, R.string.nav_settings);
+                    awaitSetting(shell, R.id.subtitle_options, choice, false);
+                    sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+                    awaitSetting(shell, R.id.subtitle_options, choice, true);
+                    require(PlaybackSetting.SUBTITLE.read(directory).getValue() == choice,
+                            "saved preference did not match selected chip");
+                    previous = choice;
+                } finally {
+                    runOnMainSync(shell::finish);
+                }
+                phase = "Media3 subtitle cue and manual override choice=" + choice;
+                var playback = startActivitySync(new Intent(getTargetContext(), PlaybackActivity.class)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        .putExtra(MainActivityKt.VIDEO_URI, Uri.fromFile(media.toFile()).toString())
+                        .putExtra(MainActivityKt.PREVIEW_RESUME_TICKS, 0L));
+                try {
+                    var view = (PlayerView) playback.findViewById(R.id.video);
+                    awaitPlaybackControls(playback, view, true);
+                    new SubtitleSmoke(this, view).verify(captions, choice == 4);
+                } finally {
+                    runOnMainSync(playback::finish);
+                }
+            }
+        } finally {
+            Files.deleteIfExists(setting);
+            try (var files = Files.newDirectoryStream(root)) {
+                for (Path file : files) Files.deleteIfExists(file);
+            }
+            Files.deleteIfExists(root);
+        }
+    }
+
     private void verifyShell() throws Exception {
         var intent = new Intent(getTargetContext(), MainActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -1032,10 +1107,14 @@ public final class NativePlaybackSmoke extends Instrumentation {
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
             awaitSetting(activity, R.id.buffer_options, 2, true);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitSetting(activity, R.id.subtitle_options, 0, true);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
             awaitSetting(activity, R.id.seek_options, 1, true);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
             awaitSetting(activity, R.id.seek_options, 2, true);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+            awaitSetting(activity, R.id.subtitle_options, 0, true);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
             awaitSetting(activity, R.id.buffer_options, 2, true);
             var directory = getTargetContext().getFilesDir();

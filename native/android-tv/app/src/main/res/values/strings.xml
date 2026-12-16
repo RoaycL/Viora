@@ -35,6 +35,16 @@
     <string name="seek_step_seconds">%1$d 秒</string>
     <item name="buffer_options" type="id" />
     <item name="seek_options" type="id" />
+    <item name="subtitle_options" type="id" />
+    <string name="subtitle_title">默认字幕（片子里有这种语言时起播自动选上，内封字幕优先；没有就沿用片源默认的字幕）</string>
+    <string-array name="subtitle_choices">
+        <item>跟随片源</item>
+        <item>简体中文</item>
+        <item>繁体中文</item>
+        <item>英文</item>
+        <item>不显示</item>
+    </string-array>
+    <string name="subtitle_unavailable">无法应用默认字幕，已沿用片源设置。</string>
     <string name="buffer_title">播放缓冲上限</string>
     <string name="buffer_mb">%1$d MB</string>
     <string name="buffer_gb">%1$d GB</string>

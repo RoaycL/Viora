@@ -90,7 +90,7 @@ public sealed partial class PlayerWindow
         }
         ResumeNotice.Visibility = Visibility.Collapsed;
         if (warning != null) Notice(warning);
-        Start(() => MediaSource.CreateFromStorageFile(file), bookmark, stored, video);
+        Start(() => MediaSource.CreateFromStorageFile(file), bookmark, stored, video, localSubtitles: true);
     }
 
     private void Notice(string text)

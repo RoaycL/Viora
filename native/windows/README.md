@@ -88,6 +88,18 @@ if ($LASTEXITCODE) { throw 'WinUI Downloads smoke failed' }
 
 不带 `--window $app` 只测传输、并发及文件状态和重建任务对象，不证明进程重启或窗口可用。两种模式均不连接真实服务器或读取原版下载记录；不支持任意崩溃点恢复、后台队列或正式下载。
 
+### 本地视频默认字幕
+
+「设置 → 默认字幕」提供跟随片源、简体中文、繁体中文、英文、不显示。Windows 仅处理系统已识别的 Caption / Subtitle 文本轨。成功保存的偏好在下次接受本地片源时读取，取消选片不改变当前视频。跟随片源或找不到所选语言时不改系统默认；明确选中或关闭时仅初始化一次，之后可手动改选。图片字幕、搜索与加载外挂字幕、旧版设置导入不在此范围。
+
+```powershell
+dotnet run --file native/windows/tests/VerifySubtitles.cs -- native/core/target/release/viora_core.dll
+$app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+dotnet run --file native/windows/tests/VerifySubtitles.cs -- native/core/target/release/viora_core.dll --window $app
+```
+
+第二条在独立临时配置下用 WinUI 按钮保存英文与不显示，重新进入设置并检查本机合成字幕轨、提示事件、系统呈现模式和手动改选后的状态。提示事件本身不证明字幕可见；正式验收仍需用真实内封字幕人工确认画面、系统语言默认、字幕菜单与键盘焦点。
+
 ## 对照原版：Windows 导航和返回
 
 对照 `lib/app/shell.dart`、`lib/app/app.dart`、`lib/app/input/intents.dart`、`test/focus_navigation_test.dart`。第三条命令只核对布局常量和导航决策，不能证明真实 WinUI 焦点已移动。请在 Windows 上分别用键盘和鼠标验收：

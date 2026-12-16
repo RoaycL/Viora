@@ -31,3 +31,19 @@ int32_t viora_favorite_primary_from_java(JNIEnv *env, jbyteArray rows,
     }
     return count;
 }
+
+int32_t viora_pick_subtitle_from_java(JNIEnv *env, jint pref, jbyteArray rows) {
+    if (env == NULL || rows == NULL)
+        return -1;
+    jsize size = (*env)->GetArrayLength(env, rows);
+    if (size < 2 || size > 65536)
+        return -1;
+    uint8_t *input = malloc((size_t)size);
+    if (input == NULL)
+        return -1;
+    (*env)->GetByteArrayRegion(env, rows, 0, size, (jbyte *)input);
+    int32_t result = (*env)->ExceptionCheck(env)
+        ? -1 : viora_pick_subtitle_v1(pref, input, (uint32_t)size);
+    free(input);
+    return result;
+}

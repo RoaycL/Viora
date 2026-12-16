@@ -14,6 +14,7 @@ internal enum class PlaybackSetting(
     val default: Int,
 ) {
     BUFFER_MIB("native_buffer_mib_v1", listOf(64, 256, 512, 1024, 2048), 256),
+    SUBTITLE("native_subtitle_v1", listOf(0, 1, 2, 3, 4), 0),
     SEEK_SECONDS("native_seek_step_v1", listOf(5, 10, 15, 30), 10);
 
     data class Choice(val value: Int, val readable: Boolean)

@@ -756,16 +756,21 @@ class MainActivity : ComponentActivity() {
         // Stable VChoice TV chips use the 1920-wide canvas, not a desktop dropdown.
         val scale = resources.displayMetrics.widthPixels / TvShellLayout.width.toFloat()
         fun px(size: Int) = (size * scale).roundToInt()
+        val subtitles = resources.getStringArray(R.array.subtitle_choices)
         val rows = PlaybackSetting.entries.map { setting ->
-            val buffer = setting == PlaybackSetting.BUFFER_MIB
+            val (title, optionsId) = when (setting) {
+                PlaybackSetting.BUFFER_MIB -> R.string.buffer_title to R.id.buffer_options
+                PlaybackSetting.SUBTITLE -> R.string.subtitle_title to R.id.subtitle_options
+                PlaybackSetting.SEEK_SECONDS -> R.string.seek_step_title to R.id.seek_options
+            }
             panel.addView(TextView(this).apply {
-                setText(if (buffer) R.string.buffer_title else R.string.seek_step_title)
+                setText(title)
                 setTextColor(0xC7FFFFFF.toInt())
                 setTextSize(TypedValue.COMPLEX_UNIT_PX, 20 * scale)
-                setPadding(0, if (buffer) 0 else px(20), 0, px(10))
+                setPadding(0, if (setting == PlaybackSetting.BUFFER_MIB) 0 else px(20), 0, px(10))
             })
             val row = LinearLayout(this).apply {
-                id = if (buffer) R.id.buffer_options else R.id.seek_options
+                id = optionsId
                 orientation = LinearLayout.HORIZONTAL
                 clipChildren = false
             }
@@ -776,7 +781,8 @@ class MainActivity : ComponentActivity() {
                 val chip = Button(this).apply {
                     id = View.generateViewId()
                     text = when {
-                        !buffer -> getString(R.string.seek_step_seconds, value)
+                        setting == PlaybackSetting.SUBTITLE -> subtitles[value]
+                        setting == PlaybackSetting.SEEK_SECONDS -> getString(R.string.seek_step_seconds, value)
                         value >= 1024 -> getString(R.string.buffer_gb, value / 1024)
                         else -> getString(R.string.buffer_mb, value)
                     }
