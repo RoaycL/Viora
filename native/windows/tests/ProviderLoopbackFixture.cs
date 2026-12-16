@@ -41,6 +41,11 @@ sealed class ProviderLoopbackFixture : IDisposable
 
     private readonly bool _withholdJellyfinStopAck;
     private readonly string? _previewResume;
+    public ConcurrentQueue<(int Status, string Json)> ResumeFeedReplies { get; } = new();
+    private int _resumeFeedReads;
+    private int _playbackInfoReads;
+    public int ResumeFeedReads => Volatile.Read(ref _resumeFeedReads);
+    public int PlaybackInfoReads => Volatile.Read(ref _playbackInfoReads);
     private int _progressReads;
     public int ProgressReads => Volatile.Read(ref _progressReads);
     public TaskCompletionSource ProgressEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -351,6 +356,13 @@ sealed class ProviderLoopbackFixture : IDisposable
                 string fixtureUserId = token == "fixture-other-token" ? "fixture-other-id" : "fixture-user-id";
                 string viewsPath = $"/Users/{fixtureUserId}/Views";
                 string itemsPath = $"/Users/{fixtureUserId}/Items";
+                string resumePath = itemsPath + "/Resume";
+                bool resumeFeed = path.EndsWith(resumePath, StringComparison.Ordinal);
+                if (!resumeFeed && path.EndsWith("/Items/Resume", StringComparison.Ordinal))
+                {
+                    reply.StatusCode = 403;
+                    return;
+                }
                 const string playbackPath = "/Items/a/PlaybackInfo";
                 string progressPath = $"/Users/{fixtureUserId}/Items/a";
                 const string stopPath = "/Sessions/Playing/Stopped";
@@ -358,9 +370,10 @@ sealed class ProviderLoopbackFixture : IDisposable
                 bool progress = path.EndsWith(progressPath, StringComparison.Ordinal);
                 bool playback = path.EndsWith(playbackPath, StringComparison.Ordinal);
                 bool catalog = path.EndsWith(itemsPath, StringComparison.Ordinal);
-                if (stop || progress || playback || catalog || path.EndsWith(viewsPath, StringComparison.Ordinal))
+                if (stop || progress || playback || catalog || resumeFeed || path.EndsWith(viewsPath, StringComparison.Ordinal))
                 {
-                    string resource = stop ? stopPath : playback ? playbackPath : catalog ? itemsPath : progress ? progressPath : viewsPath;
+                    string resource = stop ? stopPath : playback ? playbackPath : catalog ? itemsPath :
+                        resumeFeed ? resumePath : progress ? progressPath : viewsPath;
                     bool isEmby = path.EndsWith("/emby" + resource, StringComparison.Ordinal);
                     string viewCase = path[prefix.Length..^(resource.Length + (isEmby ? 5 : 0))];
                     var headers = context.Request.Headers;
@@ -375,7 +388,7 @@ sealed class ProviderLoopbackFixture : IDisposable
                             embyAuth is null && headers["X-Emby-Token"] is null;
                     if (!authorized || token is not ("fixture-token" or "fixture-return-token" or "fixture-other-token") ||
                         context.Request.HttpMethod != (stop || playback ? "POST" : "GET") ||
-                        (!playback && !catalog && !progress && context.Request.Url.Query.Length != 0) ||
+                        (!playback && !catalog && !progress && !resumeFeed && context.Request.Url.Query.Length != 0) ||
                         IsEmbyLoginScenario(viewCase) != isEmby)
                     {
                         reply.StatusCode = 400;
@@ -449,8 +462,34 @@ sealed class ProviderLoopbackFixture : IDisposable
                         await reply.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(body));
                         return;
                     }
+                    if (resumeFeed)
+                    {
+                        if (!isEmby || context.Request.HasEntityBody ||
+                            context.Request.Url.Query != "?Limit=20&MediaTypes=Video&Fields=UserData,UserDataPlayCount,UserDataLastPlayedDate")
+                        {
+                            reply.StatusCode = 400;
+                            return;
+                        }
+                        Interlocked.Increment(ref _resumeFeedReads);
+                        if (ResumeFeedReplies.TryDequeue(out var forced))
+                        {
+                            reply.StatusCode = forced.Status;
+                            json = forced.Json;
+                        }
+                        else if (_fixturePositions.TryGetValue((viewCase, fixtureUserId, "a"), out var saved))
+                        {
+                            var row = new { Id = "a", Name = "First", Type = "Movie", RunTimeTicks = 1_200_030_000L,
+                                UserData = new { Played = false, PlaybackPositionTicks = saved } };
+                            json = JsonSerializer.Serialize(new { TotalRecordCount = 1, Items = new[] { row } });
+                        }
+                        else json = """{"TotalRecordCount":0,"Items":[]}""";
+                        reply.ContentType = "application/json";
+                        await reply.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(json));
+                        return;
+                    }
                     if (playback)
                     {
+                        Interlocked.Increment(ref _playbackInfoReads);
                         var query = context.Request.QueryString;
                         using var body = await JsonDocument.ParseAsync(context.Request.InputStream);
                         if (query["UserId"] != fixtureUserId || query["IsPlayback"] != "true" ||

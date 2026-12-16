@@ -3,6 +3,7 @@
 #:include ProviderLoopbackFixture.cs
 #:include ProviderHandoff.cs
 #:include ../ProviderDiscovery.cs
+#:include ../SeekPosition.cs
 #:include ../ProviderPreview.cs
 #:include ../CatalogPreview.cs
 #:include ../ProviderPlaybackInfo.cs
@@ -242,6 +243,72 @@ try
 catch (OperationCanceledException) when (discoveryCancel.IsCancellationRequested) { }
 Console.WriteLine("Provider sign-in: real loopback POST passed for both fixtures; invalid sessions never published.");
 
+async Task<IReadOnlyList<ProviderDiscovery.ResumeItem>?> FeedAsync(ProviderDiscovery.FixtureSession session,
+    ProviderDiscovery.Result expected = ProviderDiscovery.Result.Identified)
+{
+    var before = (server.PlaybackInfoReads, server.ProgressReads, server.FixtureStopAttempts.Count);
+    int reads = server.ResumeFeedReads;
+    var feed = await ProviderDiscovery.ListFixtureResumeAsync(session, timeout, default);
+    Check(feed.Result == expected && (feed.Items != null) == (expected == ProviderDiscovery.Result.Identified),
+        $"Resume feed returned {feed.Result} instead of {expected} or published partial rows");
+    Check((server.PlaybackInfoReads, server.ProgressReads, server.FixtureStopAttempts.Count) == before,
+        "Resume list must not open playback tickets, poll per-row progress or write stops");
+    if (expected == ProviderDiscovery.Result.Identified)
+        Check(server.ResumeFeedReads == reads + 1, "Resume feed must make exactly one authenticated read");
+    return feed.Items;
+}
+
+{
+    var login = await ProviderDiscovery.SignInFixtureAsync(LoginOrigin("valid-emby"), 1, timeout, default);
+    var account = login.Session ?? throw new InvalidOperationException("Resume feed login failed.");
+    Check(await FeedAsync(account) is { Count: 0 }, "Confirmed empty feed was not preserved");
+    await FeedAsync(new(account.Origin, 1, "fixture-other-id", account.Token), ProviderDiscovery.Result.Rejected);
+    await FeedAsync(new(account.Origin, 1, "../untrusted", account.Token), ProviderDiscovery.Result.InvalidEndpoint);
+    await FeedAsync(new(new Uri("https://example.invalid/"), 1, account.UserId, account.Token), ProviderDiscovery.Result.InvalidEndpoint);
+    await FeedAsync(new(account.Origin, 2, account.UserId, account.Token), ProviderDiscovery.Result.WrongProvider);
+    try
+    {
+        await ProviderDiscovery.ListFixtureResumeAsync(account, timeout, discoveryCancel.Token);
+        throw new InvalidOperationException("Resume feed ignored caller cancellation.");
+    }
+    catch (OperationCanceledException) when (discoveryCancel.IsCancellationRequested) { }
+
+    static string Row(int n, long ticks = 2_500_000, bool played = false) =>
+        System.Text.Json.JsonSerializer.Serialize(new { Id = $"item-{n}", Name = $"第 {n} 集", Type = "Episode",
+            RunTimeTicks = 5_000_000, UserData = new { Played = played, PlaybackPositionTicks = ticks } });
+    static string Page(int total, params string[] rows) =>
+        $$"""{"TotalRecordCount":{{total}},"Items":[{{string.Join(",", rows)}}]}""";
+
+    server.ResumeFeedReplies.Enqueue((200, Page(21, Enumerable.Range(1, 20).Select(i => Row(i)).ToArray())));
+    var full = await FeedAsync(account);
+    Check(full is { Count: 20 } && full[19] is { Id: "item-20", Name: "第 20 集", PositionMs: 250, DurationMs: 500 },
+        "Bounded first page lost order, Unicode or tick precision");
+    server.ResumeFeedReplies.Enqueue((200, Page(3, Row(1, 0), Row(2, 5_000_000, true), Row(3, 1_259_999))));
+    Check(await FeedAsync(account) is [{ Id: "item-3", PositionMs: 125 }], "Played or zero rows leaked into resume feed");
+
+    foreach (var malformed in new[]
+    {
+        """{"Items":[]}""", """{"TotalRecordCount":0}""", Page(1), Page(0, Row(1)),
+        Page(21, Enumerable.Range(1, 21).Select(i => Row(i)).ToArray()),
+        Page(2, Row(1), Row(1)), Page(2, Row(1), "{}"),
+        Page(1, Row(1).Replace("item-1", "../bad")), Page(1, Row(1).Replace("Episode", "Series")),
+        Page(1, Row(1).Replace("Played", "Ignored")), Page(1, Row(1).Replace("RunTimeTicks", "Missing")),
+        Page(1, Row(1).Replace("Name", "Missing")), Page(1, Row(1).Replace("item-1", new string('a', 129))),
+        Page(1, Row(1).Replace("\"Played\"", "\"UserId\":\"fixture-other-id\",\"Played\"")),
+        """{"TotalRecordCount":0,"Items":[],"UserId":"fixture-other-id"}""",
+        Page(1, Row(1).Replace("2500000", "null")), Page(1, Row(1).Replace("2500000", "1,\"PlaybackPositionTicks\":2500000")),
+        Page(1, Row(1, -1)), Page(1, Row(1, 9_999)), Page(1, Row(1, 5_000_000)), Page(1, Row(1, long.MaxValue)),
+        Page(0) + new string(' ', 32 * 1024),
+    })
+    {
+        server.ResumeFeedReplies.Enqueue((200, malformed));
+        await FeedAsync(account, ProviderDiscovery.Result.InvalidResponse);
+    }
+    server.ResumeFeedReplies.Enqueue((503, Page(0)));
+    await FeedAsync(account, ProviderDiscovery.Result.Rejected);
+    Check(server.ResumeFeedReplies.IsEmpty, "Injected failures were not read");
+}
+
 foreach (var (provider, scenario, result) in new[]
 {
     (1, "valid-emby", ProviderDiscovery.Result.Identified),
@@ -420,6 +487,9 @@ foreach (var (provider, scenario, result) in new[]
                 var readback = await ProviderDiscovery.ObserveFixtureProgressAsync(session, ticket, timeout, default);
                 Check(readback == (ProviderDiscovery.Result.Identified, scenario == "stop-denied" ? 0L : 700_010_000L),
                     $"{scenario} readback must reflect exactly the accepted server position");
+                if (scenario == "valid-emby")
+                    Check(await FeedAsync(session) is [{ Id: "a", Name: "First", PositionMs: 70_001 }],
+                        "Resume feed did not reflect the recorded stop");
                 var reissued = await ProviderDiscovery.ReadFixturePlaybackInfoAsync(session, rows[0], "second", timeout, default);
                 Check(reissued.Playback is { } && await ProviderDiscovery.ReportFixtureStopAsync(
                     session, reissued.Playback, 70_001, timeout, default) == ProviderDiscovery.StopResult.AlreadyDispatched,
@@ -467,6 +537,9 @@ foreach (var (provider, scenario, result) in new[]
 
                 // Two accounts stop the same movie/version concurrently; only the returning client's
                 // deliberate rewind should reach the original login. A duplicate must not reach the wire.
+                if (scenario == "valid-emby")
+                    Check(await FeedAsync(returning.Library.Owner) is [{ PositionMs: 70_001 }] &&
+                        await FeedAsync(other.Library.Owner) is { Count: 0 }, "Re-login mixed account feeds");
                 var rewind = ProviderDiscovery.ReportFixtureStopAsync(returning.Library.Owner, returning, 42_123, timeout, default);
                 var separate = ProviderDiscovery.ReportFixtureStopAsync(other.Library.Owner, other, 17_999, timeout, default);
                 Check(await ProviderDiscovery.ReportFixtureStopAsync(returning.Library.Owner, returning, 42_123, timeout, default)
@@ -481,6 +554,12 @@ foreach (var (provider, scenario, result) in new[]
                 Check(await ProviderDiscovery.ObserveFixtureProgressAsync(other.Library.Owner, other, timeout, default)
                     == (ProviderDiscovery.Result.Identified, 179_990_000L),
                     $"{scenario} concurrent stop leaked across accounts");
+                if (scenario == "valid-emby")
+                {
+                    Check(await FeedAsync(session) is [{ PositionMs: 42_123 }] &&
+                        await FeedAsync(other.Library.Owner) is [{ PositionMs: 17_999 }], "Rewind mixed account feeds");
+                    Console.WriteLine("Emby continue watching: bounded read-only feed, invalid/empty, stop, rewind and account isolation passed.");
+                }
                 var partial = await ProviderDiscovery.ReadFixtureClipAsync(session, ticket, (1024, 1055), timeout, default);
                 Check(partial.Result == ProviderDiscovery.Result.Identified &&
                     partial.Bytes?.SequenceEqual(clip[1024..1056]) == true, "Fixture transfer returned wrong range");

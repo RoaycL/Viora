@@ -87,7 +87,13 @@ internal static class ProviderDiscovery
     [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
     private static extern long ReportTicks(long positionMs);
 
-    private enum Operation { Discovery, SignIn, Views, Items, PlaybackInfo, Progress }
+    private enum Operation
+    {
+        Discovery, SignIn, Views, Items, PlaybackInfo, Progress,
+#if DEBUG
+        ResumeFeed,
+#endif
+    }
     internal sealed class LibraryView(string id, string name, FixtureSession owner, long revision)
     {
         internal string Id { get; } = id;
@@ -275,6 +281,61 @@ internal static class ProviderDiscovery
             return (Result.TimedOut, null);
         }
     }
+
+#if DEBUG
+    [DllImport("viora_core", EntryPoint = "viora_resume_feed_shape_v1", ExactSpelling = true,
+        CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    private static extern int ResumeFeedShape(int status, int total, int count);
+
+    internal readonly record struct ResumeItem(string Id, string Name, string Type, long PositionMs, long DurationMs);
+
+    // A read-only first page, not a catalog selection. Never request playback tickets for the rows.
+    internal static async Task<(Result Result, IReadOnlyList<ResumeItem>? Items)> ListFixtureResumeAsync(
+        FixtureSession session, TimeSpan deadline, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        if (session.Provider != 1) return (Result.WrongProvider, null);
+        var (result, json) = await RequestAsync(session.Origin, session.Provider,
+            Operation.ResumeFeed, session, deadline, cancel);
+        using var reply = json;
+        if (reply is null) return (result, null);
+        var root = reply.RootElement;
+        int total = TryUnique(root, "TotalRecordCount", out var value) && value.ValueKind == JsonValueKind.Number &&
+            value.TryGetInt32(out int parsed) ? parsed : -1;
+        int count = TryUnique(root, "Items", out var items) && items.ValueKind == JsonValueKind.Array
+            ? items.GetArrayLength() : -1;
+        bool Scoped(JsonElement obj) => !obj.TryGetProperty("UserId", out _) ||
+            (TryText(obj, "UserId", out var user) && user == session.UserId);
+        if (ResumeFeedShape(200, total, count) != 0 || !Scoped(root)) return (Result.InvalidResponse, null);
+
+        var staged = new List<ResumeItem>(count);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var row in items.EnumerateArray())
+        {
+            if (row.ValueKind != JsonValueKind.Object || !Scoped(row) || !TryText(row, "Id", out var id) ||
+                id.Length > 128 || !seen.Add(id) ||
+                !TryText(row, "Name", out var name) || !TryText(row, "Type", out var type) ||
+                type is not ("Movie" or "Episode") ||
+                !TryUnique(row, "RunTimeTicks", out var runtime) || runtime.ValueKind != JsonValueKind.Number ||
+                !runtime.TryGetInt64(out long duration) || duration < TimeSpan.TicksPerMillisecond ||
+                !TryUnique(row, "UserData", out var data) || data.ValueKind != JsonValueKind.Object || !Scoped(data) ||
+                !TryUnique(data, "Played", out var played) || played.ValueKind is not (JsonValueKind.True or JsonValueKind.False) ||
+                !TryUnique(data, "PlaybackPositionTicks", out var ticks) || ticks.ValueKind != JsonValueKind.Number ||
+                !ticks.TryGetInt64(out long position) || position < 0 || position > duration)
+                return (Result.InvalidResponse, null);
+            foreach (char c in id)
+                if (!char.IsAsciiLetterOrDigit(c) && c is not ('_' or '-')) return (Result.InvalidResponse, null);
+            if (played.GetBoolean() || position == 0) continue;
+            long durationMs = duration / TimeSpan.TicksPerMillisecond;
+            long positionMs = SeekPosition.ProviderResumeMs(position, durationMs, true);
+            if (positionMs <= 0) return (Result.InvalidResponse, null);
+            staged.Add(new(id, name, type, positionMs, durationMs));
+        }
+        cancel.ThrowIfCancellationRequested();
+        return (Result.Identified, staged.AsReadOnly());
+    }
+#endif
 
     internal static Task<(Result Result, FixturePlayback? Playback)> ReadFixturePlaybackInfoAsync(
         FixtureSession session, CatalogItem item, string? version, TimeSpan deadline, CancellationToken cancel) =>
@@ -526,7 +587,8 @@ internal static class ProviderDiscovery
         if (prefix is null) return (Result.InvalidEndpoint, null);
         var output = new byte[(2048 + 256) * 3 + 64];
         int length;
-        if (operation is Operation.Views or Operation.Items or Operation.PlaybackInfo or Operation.Progress)
+        bool authenticated = operation is not (Operation.Discovery or Operation.SignIn);
+        if (authenticated)
         {
             if (session is null || session.Token.Length == 0 || !ValidToken(session.Token))
                 return (Result.InvalidResponse, null);
@@ -557,6 +619,15 @@ internal static class ProviderDiscovery
         }
         if (length <= 0 || length > output.Length) return (Result.InvalidEndpoint, null);
         var target = new Uri(origin, Encoding.ASCII.GetString(output, 0, length));
+#if DEBUG
+        if (operation == Operation.ResumeFeed)
+        {
+            // Keep the Rust-validated server prefix and account segment; only replace the fixed leaf.
+            if (!target.AbsolutePath.EndsWith("/Views", StringComparison.Ordinal))
+                return (Result.InvalidEndpoint, null);
+            target = new Uri(target, "Items/Resume?Limit=20&MediaTypes=Video&Fields=UserData,UserDataPlayCount,UserDataLastPlayedDate");
+        }
+#endif
         if (!SameOrigin(origin, target))
             return (Result.InvalidEndpoint, null);
 
@@ -567,8 +638,7 @@ internal static class ProviderDiscovery
         else if (operation == Operation.PlaybackInfo && session is not null)
             request.Content = new StringContent(JsonSerializer.Serialize(new { session.UserId }),
                 Encoding.UTF8, "application/json");
-        AttachApiIdentity(request, provider, operation is Operation.Views or Operation.Items or
-            Operation.PlaybackInfo or Operation.Progress ? session : null);
+        AttachApiIdentity(request, provider, authenticated ? session : null);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         budget.CancelAfter(deadline);
         try
