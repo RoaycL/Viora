@@ -8,12 +8,17 @@ import org.json.JSONException
 import org.json.JSONObject
 import org.json.JSONTokener
 
-/** Fixed test identities only. A ticket is never accepted for a different account path. */
-internal enum class PreviewViewer(val account: String, val ticket: String) {
+/** A loopback authorization identity, separate from the PlaySessionId returned for each play. */
+internal class PreviewIdentity(val account: String, val ticket: String)
+
+/** Static identities for the isolated transport probes, not for the catalog/player path. */
+internal enum class PreviewViewer(account: String, ticket: String) {
     ORIGINAL("viewer", "fixture-only"),
     REOPENED("viewer", "fixture-viewer-reopened"),
     OTHER("guest", "fixture-guest"),
-    MISMATCHED("guest", "fixture-viewer-reopened"),
+    MISMATCHED("guest", "fixture-viewer-reopened");
+
+    val identity = PreviewIdentity(account, ticket)
 }
 
 /** The debug catalog binds an item/version choice, never a playback session or arbitrary URL. */
@@ -21,7 +26,7 @@ internal class PreviewSelection(
     private val itemId: String,
     private val port: Int,
     private val version: String,
-    private val viewer: PreviewViewer,
+    private val viewer: PreviewIdentity,
 ) {
     private val key = Regex("[A-Za-z0-9_-]{1,128}")
 
@@ -33,7 +38,7 @@ internal class PreviewSelection(
 
     // Worker only. The call negotiates an exact version before looking up progress.
     fun resolve(): PreviewMovie? {
-        val connection = URL("http://127.0.0.1:$port/Items/$itemId/PlaybackInfo")
+        val connection = URL("http://127.0.0.1:$port/Items/$itemId/PlaybackInfo?UserId=${viewer.account}")
             .openConnection(Proxy.NO_PROXY) as HttpURLConnection
         return try {
             connection.instanceFollowRedirects = false
@@ -69,12 +74,16 @@ internal class PreviewSelection(
 }
 
 /** An already selected synthetic source. Snapshot text is never interpreted as a URI. */
-internal class PreviewMovie @JvmOverloads constructor(
+internal class PreviewMovie(
     private val itemId: String,
     private val port: Int,
     private val source: EmbySourceDecoder.Source,
-    private val viewer: PreviewViewer = PreviewViewer.ORIGINAL,
+    private val viewer: PreviewIdentity,
 ) {
+    @JvmOverloads
+    constructor(itemId: String, port: Int, source: EmbySourceDecoder.Source,
+                viewer: PreviewViewer = PreviewViewer.ORIGINAL) : this(itemId, port, source, viewer.identity)
+
     private val url: String
 
     init {

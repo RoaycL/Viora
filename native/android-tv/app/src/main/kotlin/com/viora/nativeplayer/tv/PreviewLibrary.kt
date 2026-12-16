@@ -14,16 +14,16 @@ import java.nio.ByteBuffer
 internal class PreviewLibrary(private val port: Int) {
     init { require(port in 1..65535) }
 
-    private class Session(val account: String, val ticket: String)
+    class Loaded(val snapshot: CatalogSnapshotStore.Read, val choice: PreviewSelection? = null)
     private val key = Regex("[A-Za-z0-9_-]{1,128}")
 
-    fun fetch(): CatalogSnapshotStore.Read {
+    fun fetch(): Loaded {
         RustCore.checkAbi()
         var stage = "login"
         try {
             val session = login()
             stage = "views"
-            val library = movieLibrary(session) ?: return CatalogSnapshotStore.Read.Ready(emptyList())
+            val library = movieLibrary(session) ?: return Loaded(CatalogSnapshotStore.Read.Ready(emptyList()))
             val refresh = CatalogRefresh()
             var request = refresh.start(PREVIEW_CATALOG_SCOPE)
             repeat(10) {
@@ -35,12 +35,19 @@ internal class PreviewLibrary(private val port: Int) {
                 }
                 when (val result = refresh.accept(request, page)) {
                     is CatalogRefresh.Result.More -> request = result.request
-                    is CatalogRefresh.Result.Published -> return CatalogSnapshotStore.Read.Ready(result.rows)
+                    is CatalogRefresh.Result.Published -> {
+                        // This fixture has one known playable sample. Neither a snapshot nor an
+                        // arbitrary catalog row can choose the media URL or substitute a version.
+                        val choice = PreviewSelection("movie", port, "second", session)
+                        return Loaded(CatalogSnapshotStore.Read.Ready(result.rows), choice.takeIf { pick ->
+                            result.rows.any(pick::matches)
+                        })
+                    }
                     is CatalogRefresh.Result.Rejected -> {
                         Log.w("VioraTV", "preview_catalog_rejected $stage code=${result.code}")
-                        return CatalogSnapshotStore.Read.Unreadable
+                        return Loaded(CatalogSnapshotStore.Read.Unreadable)
                     }
-                    CatalogRefresh.Result.Stale -> return CatalogSnapshotStore.Read.Unreadable
+                    CatalogRefresh.Result.Stale -> return Loaded(CatalogSnapshotStore.Read.Unreadable)
                 }
             }
             Log.w("VioraTV", "preview_catalog_page_limit")
@@ -51,10 +58,10 @@ internal class PreviewLibrary(private val port: Int) {
         } catch (_: IllegalStateException) {
             Log.w("VioraTV", "preview_catalog_invalid stage=$stage")
         }
-        return CatalogSnapshotStore.Read.Unreadable
+        return Loaded(CatalogSnapshotStore.Read.Unreadable)
     }
 
-    private fun login(): Session = exchange("/Users/AuthenticateByName", null, 32 * 1024) { _, body ->
+    private fun login(): PreviewIdentity = exchange("/Users/AuthenticateByName", null, 32 * 1024) { _, body ->
         val json = JsonReader(StringReader(requireNotNull(body)))
         var account = ""
         var ticket = ""
@@ -66,12 +73,12 @@ internal class PreviewLibrary(private val port: Int) {
             }
         }
         // Only the fixed test account can own this catalog and the matching playback fixture.
-        require(json.peek() == JsonToken.END_DOCUMENT && account == PreviewViewer.ORIGINAL.account && key.matches(ticket))
-        Session(account, ticket)
+        require(json.peek() == JsonToken.END_DOCUMENT && account == "viewer" && key.matches(ticket))
+        PreviewIdentity(account, ticket)
     }
 
     // No implicit "first view": a missing movie library is empty, multiple choices require explicit selection.
-    private fun movieLibrary(session: Session): String? =
+    private fun movieLibrary(session: PreviewIdentity): String? =
         exchange("/Users/${session.account}/Views", session.ticket, 32 * 1024) { _, body ->
             val json = JsonReader(StringReader(requireNotNull(body)))
             val seen = mutableSetOf<String>()

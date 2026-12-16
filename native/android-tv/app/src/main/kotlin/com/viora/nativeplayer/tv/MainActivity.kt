@@ -27,8 +27,6 @@ import kotlin.math.roundToInt
 class MainActivity : ComponentActivity() {
     // In-process test binding only. Never take an endpoint from the exported launcher or snapshot.
     @JvmField @androidx.annotation.VisibleForTesting
-    internal var previewMovie: PreviewSelection? = null
-    @JvmField @androidx.annotation.VisibleForTesting
     internal var previewLibrary: PreviewLibrary? = null
 
     private var previewLaunch: Any? = null
@@ -404,15 +402,15 @@ class MainActivity : ComponentActivity() {
         val library = previewLibrary
         Thread({
             val result = try {
-                library?.fetch() ?: CatalogSnapshotStore(root).read(PREVIEW_CATALOG_SCOPE)
+                library?.fetch() ?: PreviewLibrary.Loaded(CatalogSnapshotStore(root).read(PREVIEW_CATALOG_SCOPE))
             } catch (_: LinkageError) {
-                CatalogSnapshotStore.Read.Unreadable
+                PreviewLibrary.Loaded(CatalogSnapshotStore.Read.Unreadable)
             }
             runOnUiThread {
                 if (isFinishing || isDestroyed || !previewCatalogOpen ||
                     epoch != previewCatalogEpoch || previewLibrary !== library ||
                     selection != TvShellPage.LIBRARY) return@runOnUiThread
-                renderPreviewCatalog(result)
+                renderPreviewCatalog(result, library)
                 // Auto-enter the first row only if still on the original loading control.
                 // The user may have navigated up to the tabs, or away and back, during the read.
                 if (followFirstRow && close.isFocused) {
@@ -422,8 +420,8 @@ class MainActivity : ComponentActivity() {
         }, "viora-preview-catalog").start()
     }
 
-    private fun renderPreviewCatalog(result: CatalogSnapshotStore.Read) {
-        when (result) {
+    private fun renderPreviewCatalog(loaded: PreviewLibrary.Loaded, library: PreviewLibrary?) {
+        when (val result = loaded.snapshot) {
             CatalogSnapshotStore.Read.Missing -> status.setText(R.string.preview_catalog_missing)
             CatalogSnapshotStore.Read.Unreadable -> status.setText(R.string.preview_catalog_unreadable)
             is CatalogSnapshotStore.Read.Ready -> {
@@ -450,11 +448,11 @@ class MainActivity : ComponentActivity() {
                             if (!previewCatalogEnabled || !previewCatalogOpen || parent !== previewItems) {
                                 return@setOnClickListener
                             }
-                            val choice = previewMovie
-                            if (choice == null || !choice.matches(row)) {
+                            val choice = loaded.choice
+                            if (library == null || choice == null || !choice.matches(row)) {
                                 status.setText(R.string.preview_catalog_unavailable)
                             } else {
-                                openPreviewMovie(choice, row)
+                                openPreviewMovie(library, choice, row)
                             }
                         }
                     }
@@ -465,8 +463,8 @@ class MainActivity : ComponentActivity() {
         linkLibraryFocus(previewItems)
     }
 
-    private fun openPreviewMovie(choice: PreviewSelection, row: CatalogRefresh.Row) {
-        if (previewLaunch != null || previewPlaying != null || previewStopBusy) return
+    private fun openPreviewMovie(library: PreviewLibrary, choice: PreviewSelection, row: CatalogRefresh.Row) {
+        if (previewLibrary !== library || previewLaunch != null || previewPlaying != null || previewStopBusy) return
         val ticket = Any()
         previewLaunch = ticket
         val epoch = previewCatalogEpoch
@@ -478,7 +476,7 @@ class MainActivity : ComponentActivity() {
                 if (previewLaunch !== ticket) return@runOnUiThread
                 previewLaunch = null
                 if (isFinishing || isDestroyed || !previewCatalogEnabled || !previewCatalogOpen ||
-                    epoch != previewCatalogEpoch || previewMovie !== choice || selection != TvShellPage.LIBRARY
+                    epoch != previewCatalogEpoch || previewLibrary !== library || selection != TvShellPage.LIBRARY
                 ) return@runOnUiThread
                 if (movie == null || url == null) {
                     status.setText(R.string.preview_catalog_unavailable)
@@ -495,7 +493,6 @@ class MainActivity : ComponentActivity() {
     private fun clearPreviewCatalog() {
         previewLaunch = null
         previewCatalogOpen = false
-        previewMovie = null
         previewCatalogEpoch++
         previewFocus = null
         previewItems.visibility = View.GONE

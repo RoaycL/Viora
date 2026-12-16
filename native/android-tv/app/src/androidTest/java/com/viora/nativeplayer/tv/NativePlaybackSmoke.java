@@ -53,7 +53,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             verifyShell();
             phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
-            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, network catalog rejected a failed second page and recovered on reopen, network catalog rendered from two pages, native fixture login and movie view binding verified, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay. Unknown provider progress allowed playback but preserved the previous bookmark; an explicit zero allowed stop reporting.\n");
+            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, network catalog rejected a failed second page and recovered on reopen, network catalog rendered from two pages, native fixture login and movie view binding verified, catalog-issued identity drove playback and stop, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay. Unknown provider progress allowed playback but preserved the previous bookmark; an explicit zero allowed stop reporting.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
@@ -104,6 +104,11 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 visible.set(row != null && row.isShown() && row.getText().toString().equals("Fixture Movie"));
             });
             require(visible.get(), "saved provider row did not become visible");
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            runOnMainSync(() -> visible.set(((TextView) owner.findViewById(R.id.status)).getText().toString()
+                    .contentEquals(owner.getText(R.string.preview_catalog_unavailable))));
+            require(visible.get(), "offline snapshot acquired playback authority");
+            awaitShell(activity, R.string.preview_catalog_card, R.id.preview_catalog_first);
             sendBackPress();
             awaitShell(activity, R.string.nav_library, R.id.preview_catalog_card);
 
@@ -160,27 +165,9 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 fixture.failPreviewSecondPage = false;
                 phase = "native network catalog load after failure";
                 sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
-                var onReturn = new java.util.concurrent.atomic.AtomicBoolean();
-                var pageStatus = new AtomicReference<String>();
-                long loadedDeadline = SystemClock.uptimeMillis() + 5_000;
-                do {
-                    runOnMainSync(() -> {
-                        var row = (TextView) owner.findViewById(R.id.preview_catalog_first);
-                        visible.set(row != null && row.isShown() && "Fixture Live Movie".contentEquals(row.getText())
-                                && row.getParent() instanceof android.view.ViewGroup list && list.getChildCount() == 4
-                                && list.getChildAt(3) instanceof TextView last && "Other".contentEquals(last.getText()));
-                        var focused = owner.getCurrentFocus();
-                        onReturn.set(focused != null && focused.getId() == R.id.preview_catalog_close);
-                        pageStatus.set(((TextView) owner.findViewById(R.id.status)).getText().toString());
-                    });
-                    if (visible.get()) break;
-                    SystemClock.sleep(40);
-                } while (SystemClock.uptimeMillis() < loadedDeadline);
-                require(visible.get() && fixture.auth.logins.get() == 2 && fixture.auth.views.get() == 2
-                                && fixture.previewPages.get() == 4,
-                        "network catalog was not rendered; pages=" + fixture.previewPages.get() + ", status=" + pageStatus.get());
-                if (onReturn.get()) sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
-                awaitShell(activity, R.string.preview_catalog_card, R.id.preview_catalog_first);
+                awaitNetworkMovies((MainActivity) owner);
+                require(fixture.auth.logins.get() == 2 && fixture.auth.views.get() == 2 && fixture.previewPages.get() == 4,
+                        "failed and successful catalog attempts did not each request two pages");
                 phase = "provider fixture and playback frame";
                 runSmoke((MainActivity) owner, clip, fixture);
                 runOnMainSync(() -> ((MainActivity) owner).previewLibrary = null);
@@ -209,12 +196,15 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 auth.mode = mode;
                 int before = auth.views.get();
                 int expectedViews = mode == CatalogLogin.Mode.INVALID_VIEW || mode == CatalogLogin.Mode.AMBIGUOUS ? 1 : 0;
-                require(library.fetch() instanceof CatalogSnapshotStore.Read.Unreadable
+                var result = library.fetch();
+                require(result.getSnapshot() instanceof CatalogSnapshotStore.Read.Unreadable && result.getChoice() == null
                                 && auth.views.get() == before + expectedViews && auth.itemAttempts.get() == 0,
                         "bad login or view did not stop at the correct boundary: " + mode);
             }
             auth.mode = CatalogLogin.Mode.EMPTY;
-            require(library.fetch() instanceof CatalogSnapshotStore.Read.Ready empty && empty.getRows().isEmpty()
+            var result = library.fetch();
+            require(result.getSnapshot() instanceof CatalogSnapshotStore.Read.Ready empty && empty.getRows().isEmpty()
+                            && result.getChoice() == null
                             && auth.logins.get() == 6 && auth.views.get() == 3 && auth.itemAttempts.get() == 0,
                     "valid empty views treated as a failure or fetched a fallback catalog");
         }
@@ -400,10 +390,9 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 ", tab=" + (labelId == 0 ? "(any)" : activity.getText(labelId)) + "; found " + focusResult.get());
     }
 
-    private Activity playFromCatalog(MainActivity owner, PreviewSelection movie) throws Exception {
+    private Activity playFromCatalog(MainActivity owner) throws Exception {
         var seriesId = new AtomicInteger(android.view.View.NO_ID);
         runOnMainSync(() -> {
-            owner.previewMovie = movie;
             var first = owner.findViewById(R.id.preview_catalog_first);
             if (first != null && owner.findViewById(first.getNextFocusDownId()) instanceof TextView series
                     && "Fixture Series".contentEquals(series.getText())) {
@@ -445,18 +434,22 @@ public final class NativePlaybackSmoke extends Instrumentation {
 
     private void runSmoke(MainActivity owner, byte[] clip, LoopbackClip fixture) throws Exception {
         RustCore.INSTANCE.checkAbi();
-        verifyCatalog(fixture.base());
-        var selected = resolveFixture(fixture.base());
-        require(selected.getVersion().equals("second") && "visit".equals(selected.getSession()),
-                "Rust did not select the requested provider version");
-        int port = fixture.server.getLocalPort();
-        require(new PreviewMovie("movie", port, selected, PreviewViewer.REOPENED).readResumeTicks() == 2_500_000L,
-                "fresh synthetic ticket for the same account lost its resume point");
-        require(new PreviewMovie("movie", port, selected, PreviewViewer.OTHER).readResumeTicks() == 0L,
-                "other synthetic account did not read its own zero progress");
-        require(new PreviewMovie("movie", port, selected, PreviewViewer.MISMATCHED).readResumeTicks() == -1L,
-                "foreign ticket was accepted for the other account");
-        var activity = playFromCatalog(owner, new PreviewSelection("movie", port, "second", PreviewViewer.REOPENED));
+        EmbySourceDecoder.Source selected;
+        try (var isolated = new LoopbackClip(clip)) {
+            verifyCatalog(isolated.base());
+            selected = resolveFixture(isolated.base());
+            require(selected.getVersion().equals("second") && "visit".equals(selected.getSession()),
+                    "Rust did not select the requested provider version");
+            int port = isolated.server.getLocalPort();
+            require(new PreviewMovie("movie", port, selected, PreviewViewer.REOPENED).readResumeTicks() == 2_500_000L,
+                    "fresh synthetic ticket for the same account lost its resume point");
+            require(new PreviewMovie("movie", port, selected, PreviewViewer.OTHER).readResumeTicks() == 0L,
+                    "other synthetic account did not read its own zero progress");
+            require(new PreviewMovie("movie", port, selected, PreviewViewer.MISMATCHED).readResumeTicks() == -1L,
+                    "foreign ticket was accepted for the other account");
+        }
+        requirePlaybackInfoRefused(fixture.base(), "fixture-only", "viewer");
+        var activity = playFromCatalog(owner);
         try {
             phase = "provider playback frame";
             String expected = fixture.base() + "/stream.mp4?MediaSourceId=" + selected.getVersion()
@@ -532,13 +525,11 @@ public final class NativePlaybackSmoke extends Instrumentation {
             phase = "return from playback to selected movie";
             closeClipAt125Ms(owner, activity, view, fixture);
             awaitStopReport(fixture);
-            var reader = new PreviewMovie("movie", port, selected);
-            require(reader.readResumeTicks() == 1_250_000L,
-                    "fresh fixture ticket did not read back the Activity exit position");
+            require(fixture.viewerTicks.get() == 1_250_000L,
+                    "catalog-issued identity did not store the Activity exit position");
         } finally {
             runOnMainSync(() -> {
                 if (!activity.isFinishing() && !activity.isDestroyed()) activity.finish();
-                owner.previewMovie = null;
             });
         }
         try (var independent = new LoopbackClip(clip)) {
@@ -562,7 +553,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             var guest = new PreviewMovie("movie", lostAck.server.getLocalPort(), selected, PreviewViewer.OTHER);
             require(guest.readResumeTicks() == 0, "ambiguous stop changed another account");
         }
-        verifyUnavailableResumeDoesNotOverwrite(owner, clip, selected);
+        verifyUnavailableResumeDoesNotOverwrite(owner, clip);
     }
 
     // Seek to a stable positive position and take the same two Back actions as the user.
@@ -604,14 +595,12 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 "fixture did not accept exactly one Activity stop report; attempts=" + fixture.stopRequests.get());
     }
 
-    private void verifyUnavailableResumeDoesNotOverwrite(MainActivity owner, byte[] clip,
-            EmbySourceDecoder.Source source) throws Exception {
+    private void verifyUnavailableResumeDoesNotOverwrite(MainActivity owner, byte[] clip) throws Exception {
         phase = "unavailable progress allows playback but never writes a stop";
         awaitShell(owner, R.string.preview_catalog_card, R.id.preview_catalog_first);
         try (var fixture = new LoopbackClip(clip)) {
-            int port = fixture.server.getLocalPort();
-            var reader = new PreviewMovie("movie", port, source);
-            require(reader.readResumeTicks() == 2_500_000L, "expected a preexisting 250ms bookmark");
+            reopenNetworkCatalog(owner, fixture);
+            require(fixture.viewerTicks.get() == 2_500_000L, "expected a preexisting 250ms bookmark");
             fixture.failResumeRead = true;
             playAndCloseAt125WithResume(owner, fixture, -1L);
             require(fixture.failedResumeReads.get() == 1, "launch did not consume one failed progress read");
@@ -619,7 +608,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             require(!fixture.stopAttempted.await(2, TimeUnit.SECONDS),
                     "player tried to replace an unreadable bookmark with a smaller position");
             fixture.failResumeRead = false;
-            require(reader.readResumeTicks() == 2_500_000L && fixture.stopRequests.get() == 0,
+            require(fixture.viewerTicks.get() == 2_500_000L && fixture.stopRequests.get() == 0,
                     "prior bookmark changed after read failure");
 
             phase = "explicit zero allows saving at actual player exit";
@@ -627,15 +616,14 @@ public final class NativePlaybackSmoke extends Instrumentation {
             fixture.holdMedia();
             playAndCloseAt125WithResume(owner, fixture, 0L);
             awaitStopReport(fixture);
-            require(reader.readResumeTicks() == 1_250_000L, "explicit zero did not allow a new bookmark");
+            require(fixture.viewerTicks.get() == 1_250_000L, "explicit zero did not allow a new bookmark");
         }
     }
 
     private void playAndCloseAt125WithResume(MainActivity owner, LoopbackClip fixture, long expectedTicks)
             throws Exception {
         int streamRequests = fixture.requests.get();
-        var activity = playFromCatalog(owner,
-                new PreviewSelection("movie", fixture.server.getLocalPort(), "second", PreviewViewer.ORIGINAL));
+        var activity = playFromCatalog(owner);
         try {
             require(activity.getIntent().getLongExtra(MainActivityKt.PREVIEW_RESUME_TICKS, Long.MIN_VALUE) == expectedTicks,
                     "expected resume result did not reach the debug player");
@@ -646,8 +634,54 @@ public final class NativePlaybackSmoke extends Instrumentation {
             fixture.release();
             runOnMainSync(() -> {
                 if (!activity.isFinishing() && !activity.isDestroyed()) activity.finish();
-                owner.previewMovie = null;
             });
+        }
+    }
+
+    private void reopenNetworkCatalog(MainActivity owner, LoopbackClip fixture) throws Exception {
+        awaitShell(owner, R.string.preview_catalog_card, R.id.preview_catalog_first);
+        sendBackPress();
+        awaitShell(owner, R.string.nav_library, R.id.preview_catalog_card);
+        runOnMainSync(() -> owner.previewLibrary = new PreviewLibrary(fixture.server.getLocalPort()));
+        sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+        awaitNetworkMovies(owner);
+    }
+
+    private void awaitNetworkMovies(MainActivity owner) throws Exception {
+        var visible = new java.util.concurrent.atomic.AtomicBoolean();
+        var onClose = new java.util.concurrent.atomic.AtomicBoolean();
+        var status = new AtomicReference<String>();
+        long deadline = SystemClock.uptimeMillis() + 5_000;
+        do {
+            runOnMainSync(() -> {
+                var row = (TextView) owner.findViewById(R.id.preview_catalog_first);
+                visible.set(row != null && row.isShown() && "Fixture Live Movie".contentEquals(row.getText())
+                        && row.getParent() instanceof android.view.ViewGroup list && list.getChildCount() == 4
+                        && list.getChildAt(3) instanceof TextView last && "Other".contentEquals(last.getText()));
+                var focused = owner.getCurrentFocus();
+                onClose.set(focused != null && focused.getId() == R.id.preview_catalog_close);
+                status.set(((TextView) owner.findViewById(R.id.status)).getText().toString());
+            });
+            if (visible.get()) break;
+            SystemClock.sleep(40);
+        } while (SystemClock.uptimeMillis() < deadline);
+        require(visible.get(), "network catalog was not rendered; status=" + status.get());
+        if (onClose.get()) sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+        awaitShell(owner, R.string.preview_catalog_card, R.id.preview_catalog_first);
+    }
+
+    private static void requirePlaybackInfoRefused(String base, String token, String account) throws Exception {
+        var link = (HttpURLConnection) new URL(base + "/Items/movie/PlaybackInfo?UserId=" + account)
+                .openConnection(Proxy.NO_PROXY);
+        link.setInstanceFollowRedirects(false);
+        link.setConnectTimeout(2_000);
+        link.setReadTimeout(2_000);
+        link.setRequestMethod("POST");
+        link.setRequestProperty("X-Emby-Token", token);
+        try {
+            require(link.getResponseCode() == 401, "PlaybackInfo accepted a static, expired or wrong-account ticket");
+        } finally {
+            link.disconnect();
         }
     }
 
@@ -665,9 +699,13 @@ public final class NativePlaybackSmoke extends Instrumentation {
     }
 
     private void verifyCatalogReopensAtSavedPosition(MainActivity owner, LoopbackClip fixture) throws Exception {
+        int oldLoginCount = fixture.auth.logins.get();
+        reopenNetworkCatalog(owner, fixture);
+        require(fixture.auth.logins.get() == oldLoginCount + 1, "did not obtain a new catalog ticket");
+        requirePlaybackInfoRefused(fixture.base(), "issued-" + oldLoginCount, "viewer");
+        requirePlaybackInfoRefused(fixture.base(), "issued-" + (oldLoginCount + 1), "guest");
         fixture.holdMedia();
-        var activity = playFromCatalog(owner,
-                new PreviewSelection("movie", fixture.server.getLocalPort(), "second", PreviewViewer.ORIGINAL));
+        var activity = playFromCatalog(owner);
         try {
             require((fixture.base() + "/stream.mp4?MediaSourceId=second&PlaySessionId=visit-next")
                             .equals(activity.getIntent().getStringExtra(MainActivityKt.VIDEO_URI)),
@@ -700,7 +738,6 @@ public final class NativePlaybackSmoke extends Instrumentation {
             fixture.release();
             runOnMainSync(() -> {
                 if (!activity.isFinishing() && !activity.isDestroyed()) activity.finish();
-                owner.previewMovie = null;
             });
         }
     }
@@ -980,6 +1017,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
         final AtomicInteger views = new AtomicInteger();
         final AtomicInteger itemAttempts = new AtomicInteger();
         private String ticket;
+        private String account;
         private String library;
 
         boolean serve(String request, String identity, String token, int length, BufferedReader input, OutputStream out)
@@ -992,6 +1030,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             String response;
             if (login) {
                 ticket = null;
+                account = null;
                 library = null;
                 String expected = "{\"Username\":\"fixture-user\",\"Pw\":\"fixture-password\"}";
                 if (!identified || token != null || length != expected.length()
@@ -1000,11 +1039,11 @@ public final class NativePlaybackSmoke extends Instrumentation {
                     return true;
                 }
                 ticket = "issued-" + logins.get();
-                String user = mode == Mode.FOREIGN_USER ? "guest" : "viewer";
+                account = mode == Mode.FOREIGN_USER ? "guest" : "viewer";
                 String duplicate = mode == Mode.DUPLICATE_TOKEN ? "\"AccessToken\":\"old\"," : "";
-                response = "{" + duplicate + "\"AccessToken\":\"" + ticket + "\",\"User\":{\"Id\":\"" + user + "\"}}";
+                response = "{" + duplicate + "\"AccessToken\":\"" + ticket + "\",\"User\":{\"Id\":\"" + account + "\"}}";
             } else {
-                if (!identified || ticket == null || !ticket.equals(token)) {
+                if (!identified || !acceptsTicket(token)) {
                     LoopbackClip.headers(out, "401 Unauthorized", 0, "", "application/json");
                     return true;
                 }
@@ -1029,7 +1068,11 @@ public final class NativePlaybackSmoke extends Instrumentation {
         }
 
         boolean accepts(String token, String parent) {
-            return ticket != null && ticket.equals(token) && parent.equals(library);
+            return acceptsTicket(token) && parent.equals(library);
+        }
+
+        boolean acceptsTicket(String token) {
+            return "viewer".equals(account) && ticket != null && ticket.equals(token);
         }
     }
 
@@ -1078,7 +1121,9 @@ public final class NativePlaybackSmoke extends Instrumentation {
             var buffered = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
             String request = buffered.readLine();
             if (request == null) return;
-            boolean info = request.startsWith("POST /Items/movie/PlaybackInfo HTTP/");
+            boolean standaloneInfo = request.startsWith("POST /Items/movie/PlaybackInfo HTTP/");
+            boolean previewInfo = request.startsWith("POST /Items/movie/PlaybackInfo?");
+            boolean viewerInfo = request.startsWith("POST /Items/movie/PlaybackInfo?UserId=viewer HTTP/");
             boolean oldVideo = request.startsWith("GET /stream.mp4?MediaSourceId=second&PlaySessionId=visit HTTP/");
             boolean nextVideo = request.startsWith("GET /stream.mp4?MediaSourceId=second&PlaySessionId=visit-next HTTP/");
             String range = null;
@@ -1106,7 +1151,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             if (catalog.matches()) {
                 String scenario = catalog.group(1);
                 boolean preview = scenario.startsWith("preview");
-                if (preview ? !auth.accepts(token, scenario) : !authenticated || scenario.equals("auth")) {
+                if (preview ? !auth.accepts(token, scenario) : auth.logins.get() != 0 || !authenticated || scenario.equals("auth")) {
                     headers(out, "401 Unauthorized", 0, "", "application/json");
                     return;
                 }
@@ -1144,11 +1189,15 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 out.flush();
                 return;
             }
+            // Once login is attempted, the app path must use its current issued ticket.
+            // Static tickets are only available on separate, never-logged-in fixtures.
+            boolean networkCatalog = auth.logins.get() != 0;
+            boolean viewerAuthorized = networkCatalog ? auth.acceptsTicket(token) : (authenticated ^ reopened) && !guest;
             if (request.startsWith("POST /Sessions/Playing/Stopped HTTP/")) {
                 stopRequests.incrementAndGet();
                 stopAttempted.countDown();
                 String status;
-                if (!(authenticated ^ reopened) || guest) {
+                if (!viewerAuthorized) {
                     status = "401 Unauthorized";
                 } else if (bodyLength <= 0 || bodyLength > 512) {
                     status = "400 Bad Request";
@@ -1179,7 +1228,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 return;
             }
             if (request.startsWith("GET /Users/guest/Items/movie HTTP/")) {
-                if (!guest || authenticated || reopened) {
+                if (networkCatalog || !guest || authenticated || reopened) {
                     headers(out, "401 Unauthorized", 0, "", "application/json");
                     return;
                 }
@@ -1192,7 +1241,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             }
             if (request.startsWith("GET /Users/viewer/Items/movie HTTP/") ||
                     request.startsWith("GET /Users/viewer/Items/movie?case=")) {
-                if (!(authenticated ^ reopened) || guest) {
+                if (!viewerAuthorized) {
                     headers(out, "401 Unauthorized", 0, "", "application/json");
                     return;
                 }
@@ -1229,8 +1278,8 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 out.flush();
                 return;
             }
-            if (info) {
-                if (!(authenticated ^ reopened) || guest) {
+            if (standaloneInfo || previewInfo) {
+                if (!viewerAuthorized || !(networkCatalog ? viewerInfo : standaloneInfo)) {
                     headers(out, "401 Unauthorized", 0, "", "application/json");
                     return;
                 }
