@@ -420,19 +420,14 @@ foreach (var (provider, scenario, result) in new[]
             }
             if (scenario is "valid-emby" or "jellyfin")
             {
-                foreach (var (loginKind, expectedUser, playSession, expectedTicks) in new[]
-                {
-                    (ProviderDiscovery.FixtureLogin.ReturningClient, session.UserId, "visit-return", 700_010_000L),
-                    (ProviderDiscovery.FixtureLogin.OtherAccount, "fixture-other-id", "visit-other", 0L),
-                })
+                async Task<ProviderDiscovery.FixturePlayback> OpenIndependentAsync(ProviderDiscovery.FixtureLogin loginKind,
+                    string expectedUser, string playSession, long expectedTicks)
                 {
                     var freshLogin = await ProviderDiscovery.SignInFixtureAsync(LoginOrigin(scenario), provider,
                         timeout, default, loginKind);
                     var fresh = freshLogin.Session ?? throw new InvalidOperationException($"Independent sign-in: {freshLogin.Result}");
                     Check(fresh.UserId == expectedUser && fresh.Token != session.Token,
                         "Fresh fixture identity did not have the required account or a distinct session token");
-                    Check(await ProviderDiscovery.ObserveFixtureProgressAsync(fresh, ticket, timeout, default)
-                        is (ProviderDiscovery.Result.StaleSelection, null), "Independent login reused old ticket");
                     var freshViews = await ProviderDiscovery.ListFixtureViewsAsync(fresh, timeout, default);
                     var films = freshViews.Views?.SingleOrDefault(row => row.Id == "films")
                         ?? throw new InvalidOperationException($"Independent views: {freshViews.Result}");
@@ -448,9 +443,36 @@ foreach (var (provider, scenario, result) in new[]
                     Check(await ProviderDiscovery.ObserveFixtureProgressAsync(fresh, freshTicket, timeout, default)
                         == (ProviderDiscovery.Result.Identified, expectedTicks),
                         $"{scenario} independent {loginKind} did not read its own progress");
+                    Check(await ProviderDiscovery.ObserveFixtureProgressAsync(fresh, ticket, timeout, default)
+                        is (ProviderDiscovery.Result.StaleSelection, null), "Independent login reused old ticket");
+                    Check(await ProviderDiscovery.ReportFixtureStopAsync(fresh, ticket, 70_001, timeout, default)
+                        == ProviderDiscovery.StopResult.StaleSelection, $"{scenario} {loginKind} accepted a foreign stop ticket");
+                    return freshTicket;
                 }
+
+                var returning = await OpenIndependentAsync(ProviderDiscovery.FixtureLogin.ReturningClient,
+                    session.UserId, "visit-return", 700_010_000L);
+                var other = await OpenIndependentAsync(ProviderDiscovery.FixtureLogin.OtherAccount,
+                    "fixture-other-id", "visit-other", 0L);
                 Check(server.FixtureStopAttempts.Count(name => name == scenario) == 1,
-                    "Independent readback sent an unexpected write");
+                    "Independent readback or foreign stop validation sent an unexpected write");
+
+                // Two accounts stop the same movie/version concurrently; only the returning client's
+                // deliberate rewind should reach the original login. A duplicate must not reach the wire.
+                var rewind = ProviderDiscovery.ReportFixtureStopAsync(returning.Library.Owner, returning, 42_123, timeout, default);
+                var separate = ProviderDiscovery.ReportFixtureStopAsync(other.Library.Owner, other, 17_999, timeout, default);
+                Check(await ProviderDiscovery.ReportFixtureStopAsync(returning.Library.Owner, returning, 42_123, timeout, default)
+                    == ProviderDiscovery.StopResult.AlreadyDispatched, $"{scenario} duplicate stop not suppressed");
+                var results = await Task.WhenAll(rewind, separate);
+                Check(results.All(result => result == ProviderDiscovery.StopResult.Confirmed) &&
+                    server.FixtureStopAttempts.Count(name => name == scenario) == 3,
+                    $"{scenario} expected one accepted write per play session; got {string.Join(", ", results)}");
+                Check(await ProviderDiscovery.ObserveFixtureProgressAsync(session, ticket, timeout, default)
+                    == (ProviderDiscovery.Result.Identified, 421_230_000L),
+                    $"{scenario} original client did not receive the returning client's rewind");
+                Check(await ProviderDiscovery.ObserveFixtureProgressAsync(other.Library.Owner, other, timeout, default)
+                    == (ProviderDiscovery.Result.Identified, 179_990_000L),
+                    $"{scenario} concurrent stop leaked across accounts");
                 var partial = await ProviderDiscovery.ReadFixtureClipAsync(session, ticket, (1024, 1055), timeout, default);
                 Check(partial.Result == ProviderDiscovery.Result.Identified &&
                     partial.Bytes?.SequenceEqual(clip[1024..1056]) == true, "Fixture transfer returned wrong range");
@@ -488,7 +510,7 @@ Console.WriteLine("Provider catalog: both authenticated fixtures verified short 
 
 Console.WriteLine("Provider PlaybackInfo: both fixtures used scoped POST and exact source selection; failure never published a source.");
 
-Console.WriteLine("Provider independent logins: fresh token and playback ticket read saved position; another account on the same server got its own zero.");
+Console.WriteLine("Provider independent logins: fresh token and playback ticket read saved position; concurrent stops preserved the same-account rewind and separate account progress.");
 Console.WriteLine("Provider scoped stop: confirmed, rejected and lost acknowledgement reconciled by readback; no duplicate POST.");
 Console.WriteLine("Provider progress: both fixtures read exact account/item ticks; zero distinct from invalid data.");
 Console.WriteLine("Provider fixture stream: verified full and ranged selected bytes, rejected stale scope, redirects, bad headers and deadline.");

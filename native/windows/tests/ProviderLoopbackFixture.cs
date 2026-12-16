@@ -24,6 +24,7 @@ sealed class ProviderLoopbackFixture : IDisposable
     private readonly byte[] _clip;
     public Uri BaseUri { get; }
     private readonly ConcurrentDictionary<(string Scenario, string User, string Item), long> _fixturePositions = new();
+    private readonly ConcurrentDictionary<(string Scenario, string Session), byte> _stoppedSessions = new();
     public ConcurrentQueue<string> FixtureStopAttempts { get; } = new();
     public ConcurrentQueue<(string Scenario, string Offset)> WideCatalogAttempts { get; } = new();
     private int _wideSecondPageFailures;
@@ -68,8 +69,9 @@ sealed class ProviderLoopbackFixture : IDisposable
         catch (ObjectDisposedException) when (Volatile.Read(ref _stopping) != 0) { }
     }
 
-    private bool IsExpectedStopPosition(long ticks) => _previewResume switch
+    private bool IsExpectedStopPosition(string session, long ticks) => _previewResume switch
     {
+        null when session != "visit" => ticks is >= 0 and <= 1_200_030_000L,
         "saved" or "zero" => ticks is >= 1_500_000 and <= 1_900_000,
         "unavailable" or "out-of-range" => false,
         _ => ticks == _expectedStopTicks,
@@ -292,17 +294,24 @@ sealed class ProviderLoopbackFixture : IDisposable
                         reply.StatusCode = 400;
                         return;
                     }
+                    string playSession = token switch
+                    {
+                        "fixture-return-token" => "visit-return",
+                        "fixture-other-token" => "visit-other",
+                        _ => "visit",
+                    };
                     if (stop)
                     {
                         FixtureStopAttempts.Enqueue(viewCase);
                         using var report = await JsonDocument.ParseAsync(context.Request.InputStream);
                         var fields = report.RootElement;
+                        long position = fields.GetProperty("PositionTicks").GetInt64();
                         if (fields.GetProperty("ItemId").GetString() != "a" ||
                             fields.GetProperty("MediaSourceId").GetString() != "second" ||
-                            fields.GetProperty("PlaySessionId").GetString() != "visit" ||
+                            fields.GetProperty("PlaySessionId").GetString() != playSession ||
                             fields.GetProperty("PlayMethod").GetString() != "DirectPlay" ||
                             !fields.GetProperty("CanSeek").GetBoolean() ||
-                            !IsExpectedStopPosition(fields.GetProperty("PositionTicks").GetInt64()))
+                            !IsExpectedStopPosition(playSession, position))
                         {
                             reply.StatusCode = 400;
                             return;
@@ -312,12 +321,13 @@ sealed class ProviderLoopbackFixture : IDisposable
                             reply.StatusCode = 401;
                             return;
                         }
-                        long position = fields.GetProperty("PositionTicks").GetInt64();
-                        if (!_fixturePositions.TryAdd((viewCase, fixtureUserId, "a"), position))
+                        // Deduplicate the play session, not the movie: a new session may rewind it.
+                        if (!_stoppedSessions.TryAdd((viewCase, playSession), 0))
                         {
                             reply.StatusCode = 409;
                             return;
                         }
+                        _fixturePositions[(viewCase, fixtureUserId, "a")] = position;
                         if (viewCase == "jellyfin" && _withholdJellyfinStopAck) await Task.Delay(1200);
                         reply.StatusCode = 204;
                         return;
@@ -369,12 +379,7 @@ sealed class ProviderLoopbackFixture : IDisposable
                         if (viewCase == "play-slow") await Task.Delay(1200);
                         string info = viewCase == "play-malformed"
                             ? """{"MediaSources":[{"Id":"second"},{"Id":"second"}]}"""
-                            : token switch
-                            {
-                                "fixture-return-token" => Valid.Replace("\"visit\"", "\"visit-return\"", StringComparison.Ordinal),
-                                "fixture-other-token" => Valid.Replace("\"visit\"", "\"visit-other\"", StringComparison.Ordinal),
-                                _ => Valid,
-                            };
+                            : Valid.Replace("visit", playSession, StringComparison.Ordinal);
                         reply.ContentType = "application/json";
                         await reply.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(info));
                         return;
