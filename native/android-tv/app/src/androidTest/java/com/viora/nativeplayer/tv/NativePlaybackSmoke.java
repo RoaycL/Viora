@@ -53,7 +53,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             verifyShell();
             phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
-            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, network catalog rejected a failed second page and recovered on reopen, network catalog rendered from two pages, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay.\n");
+            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, network catalog rejected a failed second page and recovered on reopen, network catalog rendered from two pages, native fixture login and movie view binding verified, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
@@ -149,7 +149,8 @@ public final class NativePlaybackSmoke extends Instrumentation {
                     if (rejected.get()) break;
                     SystemClock.sleep(40);
                 } while (SystemClock.uptimeMillis() < failureDeadline);
-                require(rejected.get() && fixture.previewPages.get() == 2,
+                require(rejected.get() && fixture.auth.logins.get() == 1 && fixture.auth.views.get() == 1
+                                && fixture.previewPages.get() == 2,
                         "failed second page published rows or hid the failure; pages=" + fixture.previewPages.get());
                 sendBackPress();
                 awaitShell(activity, R.string.nav_library, R.id.preview_catalog_card);
@@ -175,7 +176,8 @@ public final class NativePlaybackSmoke extends Instrumentation {
                     if (visible.get()) break;
                     SystemClock.sleep(40);
                 } while (SystemClock.uptimeMillis() < loadedDeadline);
-                require(visible.get() && fixture.previewPages.get() == 4,
+                require(visible.get() && fixture.auth.logins.get() == 2 && fixture.auth.views.get() == 2
+                                && fixture.previewPages.get() == 4,
                         "network catalog was not rendered; pages=" + fixture.previewPages.get() + ", status=" + pageStatus.get());
                 if (onReturn.get()) sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
                 awaitShell(activity, R.string.preview_catalog_card, R.id.preview_catalog_first);
@@ -183,6 +185,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 runSmoke((MainActivity) owner, clip, fixture);
                 runOnMainSync(() -> ((MainActivity) owner).previewLibrary = null);
             }
+            verifyCatalogLoginFailures(clip);
             phase = "catalog exit after playback";
             sendBackPress();
             awaitShell(activity, R.string.nav_library, R.id.preview_catalog_card);
@@ -193,6 +196,27 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 if (file.isFile()) java.nio.file.Files.deleteIfExists(file.toPath());
             }
             java.nio.file.Files.deleteIfExists(root.toPath());
+        }
+    }
+
+    private void verifyCatalogLoginFailures(byte[] clip) throws Exception {
+        phase = "fixture identity, library isolation and empty views";
+        try (var fixture = new LoopbackClip(clip)) {
+            var library = new PreviewLibrary(fixture.server.getLocalPort());
+            var auth = fixture.auth;
+            for (var mode : new CatalogLogin.Mode[] { CatalogLogin.Mode.DENIED, CatalogLogin.Mode.FOREIGN_USER,
+                    CatalogLogin.Mode.DUPLICATE_TOKEN, CatalogLogin.Mode.INVALID_VIEW, CatalogLogin.Mode.AMBIGUOUS }) {
+                auth.mode = mode;
+                int before = auth.views.get();
+                int expectedViews = mode == CatalogLogin.Mode.INVALID_VIEW || mode == CatalogLogin.Mode.AMBIGUOUS ? 1 : 0;
+                require(library.fetch() instanceof CatalogSnapshotStore.Read.Unreadable
+                                && auth.views.get() == before + expectedViews && auth.itemAttempts.get() == 0,
+                        "bad login or view did not stop at the correct boundary: " + mode);
+            }
+            auth.mode = CatalogLogin.Mode.EMPTY;
+            require(library.fetch() instanceof CatalogSnapshotStore.Read.Ready empty && empty.getRows().isEmpty()
+                            && auth.logins.get() == 6 && auth.views.get() == 3 && auth.itemAttempts.get() == 0,
+                    "valid empty views treated as a failure or fetched a fallback catalog");
         }
     }
 
@@ -903,6 +927,67 @@ public final class NativePlaybackSmoke extends Instrumentation {
         if (!success) throw new IllegalStateException(reason);
     }
 
+    /** Issues a distinct ticket and library on each login so stale or fixed bindings cannot pass. */
+    private static final class CatalogLogin {
+        enum Mode { OK, DENIED, FOREIGN_USER, DUPLICATE_TOKEN, INVALID_VIEW, AMBIGUOUS, EMPTY }
+        volatile Mode mode = Mode.OK;
+        final AtomicInteger logins = new AtomicInteger();
+        final AtomicInteger views = new AtomicInteger();
+        final AtomicInteger itemAttempts = new AtomicInteger();
+        private String ticket;
+        private String library;
+
+        boolean serve(String request, String identity, String token, int length, BufferedReader input, OutputStream out)
+                throws Exception {
+            boolean login = request.startsWith("POST /Users/AuthenticateByName HTTP/");
+            if (request.startsWith("GET /Users/viewer/Items?")) itemAttempts.incrementAndGet();
+            if (!login && !request.startsWith("GET /Users/viewer/Views HTTP/")) return false;
+            boolean identified = identity != null && identity.startsWith("MediaBrowser ") && !identity.contains("Token=");
+            if (login) logins.incrementAndGet(); else views.incrementAndGet();
+            String response;
+            if (login) {
+                ticket = null;
+                library = null;
+                String expected = "{\"Username\":\"fixture-user\",\"Pw\":\"fixture-password\"}";
+                if (!identified || token != null || length != expected.length()
+                        || !matchesBody(input, expected) || mode == Mode.DENIED) {
+                    LoopbackClip.headers(out, "401 Unauthorized", 0, "", "application/json");
+                    return true;
+                }
+                ticket = "issued-" + logins.get();
+                String user = mode == Mode.FOREIGN_USER ? "guest" : "viewer";
+                String duplicate = mode == Mode.DUPLICATE_TOKEN ? "\"AccessToken\":\"old\"," : "";
+                response = "{" + duplicate + "\"AccessToken\":\"" + ticket + "\",\"User\":{\"Id\":\"" + user + "\"}}";
+            } else {
+                if (!identified || ticket == null || !ticket.equals(token)) {
+                    LoopbackClip.headers(out, "401 Unauthorized", 0, "", "application/json");
+                    return true;
+                }
+                library = "preview" + (views.get() % 2 == 0 ? "beta" : "alpha");
+                String first = mode == Mode.AMBIGUOUS ? "movies" : "music";
+                String id = mode == Mode.INVALID_VIEW ? "bad&view" : library;
+                response = mode == Mode.EMPTY ? "{\"TotalRecordCount\":0,\"Items\":[]}" :
+                        "{\"TotalRecordCount\":2,\"Items\":[{\"Id\":\"other\",\"CollectionType\":\"" + first + "\"},"
+                                + "{\"Id\":\"" + id + "\",\"CollectionType\":\"movies\"}]}";
+            }
+            byte[] body = response.getBytes(StandardCharsets.UTF_8);
+            LoopbackClip.headers(out, "200 OK", body.length, "", "application/json");
+            out.write(body);
+            out.flush();
+            return true;
+        }
+
+        private static boolean matchesBody(BufferedReader input, String expected) throws IOException {
+            // Fixed ASCII payload with Content-Length, not a line-delimited HTTP body.
+            for (int i = 0; i < expected.length(); i++) if (input.read() != expected.charAt(i)) return false;
+            return true;
+        }
+
+        boolean accepts(String token, String parent) {
+            return ticket != null && ticket.equals(token) && parent.equals(library);
+        }
+    }
+
     private static final class LoopbackClip implements AutoCloseable {
         private final ServerSocket server;
         private final byte[] clip;
@@ -910,6 +995,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
         private final Thread worker;
         final AtomicInteger requests = new AtomicInteger();
         final AtomicInteger stopRequests = new AtomicInteger();
+        final CatalogLogin auth = new CatalogLogin();
         final AtomicInteger previewPages = new AtomicInteger();
         volatile boolean failPreviewSecondPage;
         volatile boolean dropStopAck;
@@ -949,6 +1035,8 @@ public final class NativePlaybackSmoke extends Instrumentation {
             boolean nextVideo = request.startsWith("GET /stream.mp4?MediaSourceId=second&PlaySessionId=visit-next HTTP/");
             String range = null;
             int bodyLength = -1;
+            String identity = null;
+            String token = null;
             boolean authenticated = false;
             boolean reopened = false;
             boolean guest = false;
@@ -956,22 +1044,26 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 if (header.toLowerCase(Locale.ROOT).startsWith("range:")) range = header.substring(6).trim();
                 if (header.regionMatches(true, 0, "Content-Length:", 0, 15))
                     bodyLength = Integer.parseInt(header.substring(15).trim());
+                if (header.regionMatches(true, 0, "X-Emby-Authorization:", 0, 21)) identity = header.substring(21).trim();
+                if (header.regionMatches(true, 0, "X-Emby-Token:", 0, 13)) token = header.substring(13).trim();
                 if (header.equalsIgnoreCase("X-Emby-Token: fixture-only")) authenticated = true;
                 if (header.equalsIgnoreCase("X-Emby-Token: fixture-viewer-reopened")) reopened = true;
                 if (header.equalsIgnoreCase("X-Emby-Token: fixture-guest")) guest = true;
             }
             var out = socket.getOutputStream();
+            if (auth.serve(request, identity, token, bodyLength, buffered, out)) return;
             var catalog = java.util.regex.Pattern.compile(
                     "GET /Users/viewer/Items\\?ParentId=([a-z]+)&StartIndex=([02])&Limit=100&EnableTotalRecordCount=true HTTP/1\\.[01]")
                     .matcher(request);
             if (catalog.matches()) {
                 String scenario = catalog.group(1);
-                if (!authenticated || scenario.equals("auth")) {
+                boolean preview = scenario.startsWith("preview");
+                if (preview ? !auth.accepts(token, scenario) : !authenticated || scenario.equals("auth")) {
                     headers(out, "401 Unauthorized", 0, "", "application/json");
                     return;
                 }
                 String content;
-                if (scenario.equals("preview")) {
+                if (preview) {
                     previewPages.incrementAndGet();
                     if (failPreviewSecondPage && catalog.group(2).equals("2")) {
                         headers(out, "503 Service Unavailable", 0, "", "application/json");
