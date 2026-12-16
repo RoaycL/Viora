@@ -22,6 +22,10 @@ int32_t viora_catalog_page_v1(int32_t status, int32_t offset, int32_t expected_t
                               int32_t reported_total, int32_t count);
 /* Returns -1 for negative/overflowing input. */
 int64_t viora_report_ticks_v1(int64_t position_ms);
+/* Convert nonnegative 100 ns ticks to ms. Zero means start; a positive
+ * result must be seekable and before duration_ms. Invalid observations: -1. */
+int64_t viora_provider_resume_ms_v1(int64_t ticks, int64_t duration_ms, int32_t seekable);
+
 /* Supported seconds: 5, 10, 15, 30. Returns milliseconds, or -1. */
 int64_t viora_preferred_seek_ms_v1(int32_t seconds);
 /* Android Media3 target in bytes, -1 for invalid input (never pass -1 on
@@ -72,6 +76,16 @@ int32_t viora_fixture_stream_target_v1(int32_t provider, const uint8_t *prefix,
                                         uint32_t item_len, const uint8_t *source,
                                         uint32_t source_len, const uint8_t *session,
                                         uint32_t session_len, uint8_t *target, uint32_t capacity);
+
+/* Same span contract as playback info; read progress for the account/item. */
+int32_t viora_progress_target_v1(int32_t provider, const uint8_t *prefix,
+                                 uint32_t prefix_len, const uint8_t *user,
+                                 uint32_t user_len, const uint8_t *item,
+                                 uint32_t item_len, uint8_t *target, uint32_t capacity);
+
+/* Same span contract as login; build the Sessions/Playing/Stopped target. */
+int32_t viora_stopped_target_v1(int32_t provider, const uint8_t *prefix,
+                                uint32_t prefix_len, uint8_t *target, uint32_t capacity);
 
 #ifdef __cplusplus
 }
