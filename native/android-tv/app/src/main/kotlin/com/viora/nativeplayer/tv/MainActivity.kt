@@ -420,14 +420,41 @@ class MainActivity : ComponentActivity() {
         }, "viora-preview-catalog").start()
     }
 
-    private fun renderPreviewCatalog(loaded: PreviewLibrary.Loaded, library: PreviewLibrary?) {
+    private fun renderPreviewCatalog(loaded: PreviewLibrary.Loaded, library: PreviewLibrary?, offset: Int = 0) {
         when (val result = loaded.snapshot) {
             CatalogSnapshotStore.Read.Missing -> status.setText(R.string.preview_catalog_missing)
             CatalogSnapshotStore.Read.Unreadable -> status.setText(R.string.preview_catalog_unreadable)
             is CatalogSnapshotStore.Read.Ready -> {
-                status.setText(if (result.rows.isEmpty()) R.string.preview_catalog_empty else R.string.preview_catalog_rows)
-                // Only a movie bound to this synthetic preview can launch a player.
-                result.rows.take(20).forEachIndexed { index, row ->
+                val rows = result.rows
+                val end = minOf(offset + PREVIEW_PAGE_ROWS, rows.size)
+                val summary = when {
+                    rows.isEmpty() -> getString(R.string.preview_catalog_empty)
+                    rows.size <= PREVIEW_PAGE_ROWS -> getString(R.string.preview_catalog_rows)
+                    else -> getString(R.string.preview_catalog_window, offset + 1, end, rows.size)
+                }
+                status.text = summary
+                val panel = previewItems
+                val pageKeys = if (rows.size <= PREVIEW_PAGE_ROWS) null else View.OnKeyListener { view, key, event ->
+                    val next = when (key) {
+                        KeyEvent.KEYCODE_DPAD_LEFT -> offset - PREVIEW_PAGE_ROWS
+                        KeyEvent.KEYCODE_DPAD_RIGHT -> end
+                        else -> return@OnKeyListener false
+                    }
+                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
+                        next in rows.indices && previewCatalogEnabled && previewCatalogOpen &&
+                        previewLibrary === library && view.parent === panel) {
+                        // Keep focus inside the panel while replacing rows; a pending
+                        // playback resolution must not launch a now-hidden selection.
+                        previewLaunch = null
+                        panel.getChildAt(0).requestFocus()
+                        panel.removeViews(1, panel.childCount - 1)
+                        renderPreviewCatalog(loaded, library, next)
+                        panel.getChildAt(1).requestFocus()
+                    }
+                    true
+                }
+                // Page the complete, validated snapshot locally, never the in-flight network prefix.
+                rows.subList(offset, end).forEachIndexed { index, row ->
                     val entry = TextView(this).apply {
                         id = if (index == 0) R.id.preview_catalog_first else View.generateViewId()
                         text = row.title
@@ -441,9 +468,10 @@ class MainActivity : ComponentActivity() {
                         setOnFocusChangeListener { _, focused ->
                             if (focused) {
                                 previewFocus = this
-                                status.setText(R.string.preview_catalog_rows)
+                                status.text = summary
                             }
                         }
+                        if (pageKeys != null) setOnKeyListener(pageKeys)
                         setOnClickListener {
                             if (!previewCatalogEnabled || !previewCatalogOpen || parent !== previewItems) {
                                 return@setOnClickListener
@@ -456,7 +484,7 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
-                    previewItems.addView(entry)
+                    panel.addView(entry)
                 }
             }
         }
@@ -673,6 +701,7 @@ internal const val PREVIEW_STOP_POSITION_MS = "viora.debug.preview_stop_position
 
 internal const val PREVIEW_RESUME_TICKS = "viora.debug.preview_resume_ticks"
 
+private const val PREVIEW_PAGE_ROWS = 20
 internal const val PREVIEW_CATALOG_EXTRA = "viora.debug.preview_catalog"
 internal const val PREVIEW_CATALOG_DIRECTORY = "debug_catalog_fixture"
 internal const val PREVIEW_CATALOG_SCOPE = "synthetic:isolated-tv-library"

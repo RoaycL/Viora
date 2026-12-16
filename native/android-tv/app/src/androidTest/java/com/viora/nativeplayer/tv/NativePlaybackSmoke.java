@@ -53,7 +53,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             verifyShell();
             phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
-            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, network catalog rejected a failed second page and recovered on reopen, network catalog rendered from two pages, native fixture login and movie view binding verified, catalog-issued identity drove playback and stop, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay. Unknown provider progress allowed playback but preserved the previous bookmark; an explicit zero allowed stop reporting.\n");
+            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, network catalog rejected a failed second page and recovered on reopen, network catalog rendered from two pages, native fixture login and movie view binding verified, catalog-issued identity drove playback and stop, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay. Unknown provider progress allowed playback but preserved the previous bookmark; an explicit zero allowed stop reporting. D-pad reached catalog row 21 without refetch and Back restored library focus.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
@@ -176,6 +176,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             phase = "catalog exit after playback";
             sendBackPress();
             awaitShell(activity, R.string.nav_library, R.id.preview_catalog_card);
+            verifyPagedPreview((MainActivity) owner, clip);
         } finally {
             if (activity != null) runOnMainSync(activity::finish);
             var files = root.listFiles();
@@ -184,6 +185,52 @@ public final class NativePlaybackSmoke extends Instrumentation {
             }
             java.nio.file.Files.deleteIfExists(root.toPath());
         }
+    }
+
+    private void verifyPagedPreview(MainActivity owner, byte[] clip) throws Exception {
+        phase = "D-pad paging across the first 20 movies";
+        try (var fixture = new LoopbackClip(clip)) {
+            fixture.largePreview = true;
+            runOnMainSync(() -> owner.previewLibrary = new PreviewLibrary(fixture.server.getLocalPort()));
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            checkPreviewWindow(owner, 1, 20);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+            checkPreviewWindow(owner, 21, 21);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+            checkPreviewWindow(owner, 21, 21);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            waitForIdleSync();
+            var unavailable = new java.util.concurrent.atomic.AtomicBoolean();
+            runOnMainSync(() -> unavailable.set(((TextView) owner.findViewById(R.id.status))
+                    .getText().toString().contentEquals(owner.getText(R.string.preview_catalog_unavailable))));
+            require(unavailable.get(), "movie 21 inherited the first movie's playback binding");
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);
+            checkPreviewWindow(owner, 1, 20);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+            checkPreviewWindow(owner, 21, 21);
+            sendBackPress();
+            awaitShell(owner, R.string.nav_library, R.id.preview_catalog_card);
+            require(fixture.auth.logins.get() == 1 && fixture.auth.views.get() == 1 && fixture.auth.itemAttempts.get() == 2,
+                    "D-pad paging refetched the catalog");
+        } finally {
+            runOnMainSync(() -> owner.previewLibrary = null);
+        }
+    }
+
+    private void checkPreviewWindow(MainActivity owner, int first, int last) throws Exception {
+        awaitShell(owner, R.string.preview_catalog_card, R.id.preview_catalog_first);
+        var matches = new java.util.concurrent.atomic.AtomicBoolean();
+        runOnMainSync(() -> {
+            var panel = (android.view.ViewGroup) owner.findViewById(R.id.preview_catalog_items);
+            if (panel.getChildCount() != 1 + (last - first + 1) || !panel.getChildAt(1).isFocused()) return;
+            for (int i = first; i <= last; i++) {
+                var row = (TextView) panel.getChildAt(i - first + 1);
+                if (!("Movie " + i).contentEquals(row.getText())) return;
+            }
+            matches.set(((TextView) owner.findViewById(R.id.status)).getText().toString()
+                    .equals(owner.getString(R.string.preview_catalog_window, first, last, 21)));
+        });
+        require(matches.get(), "wrong catalog window or focus: " + first + ".." + last);
     }
 
     private void verifyCatalogLoginFailures(byte[] clip) throws Exception {
@@ -1089,6 +1136,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
         final CatalogLogin auth = new CatalogLogin();
         final AtomicInteger previewPages = new AtomicInteger();
         volatile boolean failPreviewSecondPage;
+        volatile boolean largePreview;
         volatile boolean dropStopAck;
         private final java.util.concurrent.atomic.AtomicBoolean stopAccepted = new java.util.concurrent.atomic.AtomicBoolean();
         private final java.util.concurrent.atomic.AtomicLong viewerTicks =
@@ -1115,6 +1163,16 @@ public final class NativePlaybackSmoke extends Instrumentation {
                     if (server.isClosed()) return;
                 }
             }
+        }
+
+        // Keep the HTTP split at 2 + 19, independent of the 20 + 1 displayed rows.
+        private static String largePreviewPage(boolean first) {
+            var items = new java.util.StringJoiner(",", "{\"TotalRecordCount\":21,\"Items\":[", "]}");
+            for (int i = first ? 1 : 3; i <= (first ? 2 : 21); i++) {
+                String id = i == 1 ? "movie" : "movie-" + i;
+                items.add("{\"Id\":\"" + id + "\",\"Type\":\"Movie\",\"Name\":\"Movie " + i + "\"}");
+            }
+            return items.toString();
         }
 
         private void serve(Socket socket) throws Exception {
@@ -1162,7 +1220,9 @@ public final class NativePlaybackSmoke extends Instrumentation {
                         headers(out, "503 Service Unavailable", 0, "", "application/json");
                         return;
                     }
-                    content = catalog.group(2).equals("0")
+                    boolean first = catalog.group(2).equals("0");
+                    if (largePreview) content = largePreviewPage(first);
+                    else content = first
                             ? "{\"TotalRecordCount\":3,\"Items\":[{\"Id\":\"movie\",\"Name\":\"Fixture Live Movie\",\"Type\":\"Movie\"},"
                                 + "{\"Id\":\"sample-two\",\"Name\":\"Fixture Series\",\"Type\":\"Series\"}]}"
                             : "{\"TotalRecordCount\":3,\"Items\":[{\"Id\":\"other\",\"Name\":\"Other\",\"Type\":\"Movie\"}]}";

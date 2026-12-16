@@ -58,6 +58,7 @@
     <string name="preview_catalog_missing">未找到已保存的测试片库。</string>
     <string name="preview_catalog_unreadable">测试片库无法读取，未将其视为空库。</string>
     <string name="preview_catalog_empty">已确认测试片库为空。</string>
-    <string name="preview_catalog_rows">显示已保存的测试片库（最多 20 条），仅已绑定的测试片可播放。</string>
+    <string name="preview_catalog_rows">测试片库 · 仅已绑定的测试片可播放。</string>
+    <string name="preview_catalog_window">第 %1$d–%2$d 条 / 共 %3$d 条 · 左右键翻页 · 仅已绑定的测试片可播放。</string>
     <string name="preview_catalog_unavailable">该条目没有可播放的测试片，请选择其他条目。</string>
 </resources>
