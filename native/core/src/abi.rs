@@ -203,6 +203,75 @@ pub extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_catalogPage(
 }
 
 #[no_mangle]
+pub extern "C" fn viora_resume_feed_shape_v1(status: i32, total: i32, count: i32) -> i32 {
+    crate::catalog::resume_feed_shape(status, total, count)
+        .map(|()| 0)
+        .unwrap_or_else(|e| e as i32)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_resumeFeedShape(
+    _: *mut c_void,
+    _: *mut c_void,
+    status: i32,
+    total: i32,
+    count: i32,
+) -> i32 {
+    viora_resume_feed_shape_v1(status, total, count)
+}
+
+#[cfg(test)]
+mod resume_feed_tests {
+    use super::viora_resume_feed_shape_v1 as shape;
+    use crate::{catalog::MAX_ROWS, emby_playback::ResolveError};
+
+    #[test]
+    fn accepts_short_or_full_first_page_but_never_returns_a_next_offset() {
+        for (total, count) in [(0, 0), (1, 1), (20, 20), (21, 1), (MAX_ROWS, 20)] {
+            assert_eq!(shape(200, total, count), 0, "total={total} count={count}");
+        }
+    }
+
+    #[test]
+    fn missing_inconsistent_and_oversize_counts_are_not_empty_successes() {
+        for (total, count) in [
+            (-1, 0),
+            (0, -1),
+            (0, 1),
+            (1, 0),
+            (2, 3),
+            (21, 21),
+            (MAX_ROWS + 1, 1),
+            (i32::MIN, i32::MIN),
+            (i32::MAX, i32::MAX),
+        ] {
+            assert_eq!(
+                shape(200, total, count),
+                ResolveError::InvalidResponse as i32,
+                "total={total} count={count}"
+            );
+        }
+    }
+
+    #[test]
+    fn transport_failures_survive_even_when_counts_are_absent() {
+        for (status, error) in [
+            (-1, ResolveError::Timeout),
+            (-2, ResolveError::Cancelled),
+            (-3, ResolveError::Transport),
+            (204, ResolveError::InvalidResponse),
+            (206, ResolveError::InvalidResponse),
+            (401, ResolveError::AuthRejected),
+            (429, ResolveError::RateLimited),
+            (503, ResolveError::ServerError),
+        ] {
+            assert_eq!(shape(status, 0, 0), error as i32);
+            assert_eq!(shape(status, -1, -1), error as i32);
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn viora_playback_buffer_bytes_v1(
     requested_mib: i32,
     heap_bytes: i64,

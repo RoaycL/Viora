@@ -33,6 +33,16 @@ pub fn next_page(
     Ok((end != reported_total).then_some(end))
 }
 
+/// Continue Watching is one bounded first page, not the full paginated library.
+/// Validate the raw item count before hosts filter individual progress records.
+pub(crate) fn resume_feed_shape(status: i32, total: i32, count: i32) -> Result<(), ResolveError> {
+    next_page(status, 0, -1, total, count)?;
+    if count > 20 {
+        return Err(ResolveError::InvalidResponse);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
