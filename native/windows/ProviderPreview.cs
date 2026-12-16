@@ -41,7 +41,10 @@ internal static class ProviderPreview
     internal static bool CanPlay(CatalogItem item) =>
         item is { Id: "a", Type: "Movie", Library.Id: "films" } && item.Library.Owner.OwnsView(item.Library);
 
-    internal static async Task<byte[]> ReadSampleAsync(CatalogItem item, CancellationToken cancel)
+    // -1 means unavailable; distinguish it from a confirmed start at zero.
+    internal readonly record struct Sample(byte[] Bytes, long ResumeTicks);
+
+    internal static async Task<Sample> ReadSampleAsync(CatalogItem item, CancellationToken cancel)
     {
         if (!CanPlay(item)) throw new InvalidDataException("此测试影片不可播放，请返回重试。");
         var account = item.Library.Owner;
@@ -54,6 +57,9 @@ internal static class ProviderPreview
             throw new InvalidDataException($"测试样片读取失败：{stream.Result}。");
         if (!CatalogPreview.IsFixtureClip(bytes))
             throw new InvalidDataException("测试样片校验失败，已取消播放。");
-        return bytes;
+        var progress = await ObserveFixtureProgressAsync(account, ticket, Deadline, cancel);
+        if (progress.Result == Result.StaleSelection || !CanPlay(item))
+            throw new InvalidDataException("测试片库已更新，请重新选择影片。");
+        return new Sample(bytes, progress is (Result.Identified, long ticks) ? ticks : -1);
     }
 }

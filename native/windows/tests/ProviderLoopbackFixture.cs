@@ -38,14 +38,20 @@ sealed class ProviderLoopbackFixture : IDisposable
     private readonly long _expectedStopTicks;
 
     private readonly bool _withholdJellyfinStopAck;
+    private readonly string? _previewResume;
+    private int _progressReads;
+    public int ProgressReads => Volatile.Read(ref _progressReads);
+    public TaskCompletionSource ProgressEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource ReleaseProgress { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public ProviderLoopbackFixture(byte[] clip, long expectedStopTicks = 700_010_000L,
-        bool withholdJellyfinStopAck = true)
+        bool withholdJellyfinStopAck = true, string? previewResume = null)
     {
         if (clip.Length <= 1055) throw new ArgumentException("Fixture clip is too short.", nameof(clip));
         _clip = clip;
         _expectedStopTicks = expectedStopTicks;
         _withholdJellyfinStopAck = withholdJellyfinStopAck;
+        _previewResume = previewResume;
         var probe = new TcpListener(IPAddress.Loopback, 0);
         probe.Start();
         BaseUri = new($"http://127.0.0.1:{((IPEndPoint)probe.LocalEndpoint).Port}/fixture/");
@@ -316,8 +322,17 @@ sealed class ProviderLoopbackFixture : IDisposable
                             reply.StatusCode = 400;
                             return;
                         }
+                        Interlocked.Increment(ref _progressReads);
+                        if (_previewResume == "pause")
+                        {
+                            ProgressEntered.TrySetResult();
+                            await ReleaseProgress.Task;
+                        }
                         string body = viewCase switch
                         {
+                            _ when _previewResume == "saved" => """{"Id":"a","UserData":{"PlaybackPositionTicks":2500000}}""",
+                            _ when _previewResume == "zero" => """{"Id":"a","UserData":{"PlaybackPositionTicks":0}}""",
+                            _ when _previewResume == "unavailable" => """{"Id":"a","UserData":{}}""",
                             "progress-missing" => """{"Id":"a","UserData":{}}""",
                             "progress-wrong-item" => """{"Id":"c","UserData":{"PlaybackPositionTicks":0}}""",
                             "progress-duplicate" => """{"Id":"a","UserData":{"PlaybackPositionTicks":0,"PlaybackPositionTicks":1}}""",

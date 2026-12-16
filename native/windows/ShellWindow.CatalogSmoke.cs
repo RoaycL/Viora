@@ -14,6 +14,7 @@ namespace Viora.WinUI;
 internal sealed partial class ShellWindow
 {
     private TaskCompletionSource? _catalogSmokeFrame;
+    private TaskCompletionSource<long>? _catalogSmokeResume;
 
     internal async Task VerifyCatalogWindowAsync()
     {
@@ -55,13 +56,27 @@ internal sealed partial class ShellWindow
         if (!movie!.Focus(FocusState.Programmatic))
             throw new InvalidOperationException("The catalog movie cannot take focus.");
 
+        var sampleCase = Environment.GetEnvironmentVariable("VIORA_DEBUG_EXPECTED_RESUME");
+        if (sampleCase is not ("saved" or "zero" or "unavailable"))
+            throw new InvalidOperationException("Window smoke must specify the expected provider resume case.");
         _catalogSmokeFrame = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _catalogSmokeResume = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
         Invoke(movie);
         await WaitFor("distinct visible player HWND", () =>
             _playerWindow is { } player && Hwnd(player) != IntPtr.Zero && Hwnd(player) != Hwnd(this) &&
             player.AppWindow.IsVisible && player.Content.XamlRoot is { IsHostVisible: true });
         await WaitFor("decoded provider video frame", () => _catalogSmokeFrame.Task.IsCompleted);
         await _catalogSmokeFrame.Task;
+        await WaitFor("native provider resume outcome", () => _catalogSmokeResume.Task.IsCompleted);
+        long observed = await _catalogSmokeResume.Task;
+        if (!(sampleCase switch
+        {
+            "saved" => observed is >= 200 and <= 300 && !_playerWindow!.CatalogSmokeResumeWarning,
+            "zero" => observed == 0 && !_playerWindow!.CatalogSmokeResumeWarning,
+            _ => observed == -1 && _playerWindow!.CatalogSmokeResumeWarning,
+        }))
+            throw new InvalidOperationException($"Invalid provider resume outcome for {sampleCase}: {observed} ms.");
+        Console.WriteLine($"VIORA_WINUI_RESUME: {sampleCase} ({observed} ms)");
 
         _playerWindow!.Close();
         await WaitFor("player closed and focus restored to movie", () =>
@@ -70,6 +85,7 @@ internal sealed partial class ShellWindow
         await WaitFor("focus restored to library card", () => !_catalogOpen && _catalogCard is { IsLoaded: true } card &&
             ReferenceEquals(card, FocusManager.GetFocusedElement(_root.XamlRoot)));
         _catalogSmokeFrame = null;
+        _catalogSmokeResume = null;
     }
 
     private static IntPtr Hwnd(Window window) => WinRT.Interop.WindowNative.GetWindowHandle(window);

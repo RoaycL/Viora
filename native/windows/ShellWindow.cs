@@ -429,7 +429,7 @@ internal sealed partial class ShellWindow : Window
 
         bool opening = false;
         var rows = new StackPanel { Spacing = 12 };
-        void AddRow(string title, Func<Task<byte[]>>? load)
+        void AddRow(string title, Func<Task<ProviderPreview.Sample>>? load)
         {
             if (load is null)
             {
@@ -446,13 +446,14 @@ internal sealed partial class ShellWindow : Window
                 notice.Text = "正在读取测试样片…";
                 try
                 {
-                    var bytes = await load();
+                    var sample = await load();
                     if (cancel.IsCancellationRequested) return;
                     notice.Text = summary;
                     var window = _playerWindow ?? CreatePlayerWindow();
                     window.CatalogSmokeFrame = _catalogSmokeFrame;
+                    window.CatalogSmokeResume = _catalogSmokeResume;
                     window.Activate();
-                    window.PlayCatalogSample(bytes);
+                    window.PlayCatalogSample(sample);
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
@@ -472,7 +473,7 @@ internal sealed partial class ShellWindow : Window
                 var items = await Task.Run(() => ProviderPreview.LoadAsync(endpoint, cancel), cancel);
                 if (cancel.IsCancellationRequested) return;
                 notice.Text = items.Count == 0 ? "已确认测试片库为空。" :
-                    $"模拟服务器返回 {items.Count} 项 · 最多展示 20 项。仅指定版本可播放，不记录进度。";
+                    $"模拟服务器返回 {items.Count} 项 · 最多展示 20 项。仅指定版本可播放，不写入进度。";
                 foreach (var item in System.Linq.Enumerable.Take(items, CatalogPreview.VisibleRows))
                 {
                     if (ProviderPreview.CanPlay(item))
@@ -500,7 +501,8 @@ internal sealed partial class ShellWindow : Window
                     else AddRow($"{row.Title} · 播放内置样片", () =>
                     {
                         using var clip = typeof(CatalogPreview).Assembly.GetManifestResourceStream("Viora.Debug.Loopback.mp4");
-                        return Task.FromResult(CatalogPreview.ReadSample(row, Environment.GetEnvironmentVariable("VIORA_DEBUG_CATALOG"), clip));
+                        var bytes = CatalogPreview.ReadSample(row, Environment.GetEnvironmentVariable("VIORA_DEBUG_CATALOG"), clip);
+                        return Task.FromResult(new ProviderPreview.Sample(bytes, ResumeTicks: 0));
                     });
                 }
             }

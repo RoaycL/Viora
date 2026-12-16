@@ -57,11 +57,11 @@ $env:VIORA_DEBUG_PROVIDER = 'emby:54321' # 或 jellyfin:54321
 dotnet run --project native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
 ```
 
-进入「资源库 → 服务器片库 · 测试预览」。应用自行发现并登录 127.0.0.1 上的合成服务，读取 films 两页，显示 First / Second / Third。仅 First 可选，播放其 second 版本，校验返回样片摘要后交给原生播放器。退出片库会取消未完成的请求。服务窗口按 Enter 停止后重进片库，应提示失败，不回退到旧快照或内置样片。不设置 `VIORA_DEBUG_PROVIDER` 时仍按原逻辑只读合成 VCS1 快照。Release 不编入该入口。
+进入「资源库 → 服务器片库 · 测试预览」。应用自行发现并登录 127.0.0.1 上的合成服务，读取 films 两页，显示 First / Second / Third。仅 First 可选。校验 second 版本的样片摘要后，只读该账号该影片的播放进度，再交给原生播放器。有效进度由 Rust 判定是否能跳转；确认是零就从头播放，无法确认或进度不适用于样片时从头播放并提示。应用不会写入服务器进度。退出片库会取消未完成的请求。服务窗口按 Enter 停止后重进片库，应提示失败，不回退到旧快照或内置样片。不设置 `VIORA_DEBUG_PROVIDER` 时仍按原逻辑只读合成 VCS1 快照。Release 不编入该入口。
 
 #### 可选：自动检查 Debug 窗口
 
-在有交互桌面的 Windows 上，从仓库根目录执行。此命令会依次打开、关闭 Emby 和 Jellyfin 两组真实应用窗口，自行启动回环服务，无需先运行 `--serve`。不在无人值守的托管 CI 中要求此检查。
+在有交互桌面的 Windows 上，从仓库根目录执行。此命令会依次打开、关闭 Emby 和 Jellyfin 的自动检查窗口，自行启动回环服务，无需先运行 `--serve`。不在无人值守的托管 CI 中要求此检查。
 
 ```powershell
 dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
@@ -71,7 +71,7 @@ dotnet run --file native/windows/tests/VerifyEmbyPlayback.cs -- native/core/targ
 if ($LASTEXITCODE) { throw 'WinUI catalog smoke failed' }
 ```
 
-入口只接受带检查逻辑的 Debug 构建，使用临时设置和服务器草稿。通过 WinUI 自动化调用按钮，检查两页合成片库的三行顺序、独立播放器窗口、静音解码帧，以及关闭播放器后焦点回到影片、退出片库后焦点回到入口。帧服务器回调不证明画面已绘制；仍需人工检查可见画面、真实按键和鼠标操作。
+入口只接受带检查逻辑的 Debug 构建，使用临时设置和服务器草稿。通过 WinUI 自动化调用按钮，检查两页合成片库的三行顺序、独立播放器窗口、静音解码帧，以及关闭播放器后焦点回到影片、退出片库后焦点回到入口。每个服务分别验证原生播放器跳到已保存的 250 ms、确认零进度直接播放、缺失进度提示，并检查服务始终只收到进度读取。帧服务器回调不证明画面已绘制；仍需人工检查可见画面、真实按键和鼠标操作。
 
 ## 对照原版：Windows 导航和返回
 

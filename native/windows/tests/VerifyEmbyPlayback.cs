@@ -13,10 +13,10 @@ using System.Runtime.InteropServices;
 using Viora.WinUI;
 using Client = Viora.WinUI.EmbyPlaybackFixtureClient;
 
-bool serve = args is [_, _, "--serve"];
+bool serve = args is [_, _, "--serve"] or [_, _, "--serve", "saved" or "zero" or "unavailable"];
 bool windowSmoke = args is [_, _, "--window", _];
 if (args.Length != 2 && !serve && !windowSmoke)
-    throw new ArgumentException("Pass the Rust core and synthetic MP4 paths, optionally --serve or --window <absolute Debug exe>.");
+    throw new ArgumentException("Pass the Rust core and synthetic MP4 paths; optionally --serve [saved|zero|unavailable] or --window <absolute Debug exe>.");
 string library = Path.GetFullPath(args[0]);
 NativeLibrary.SetDllImportResolver(typeof(Client).Assembly, (name, _, _) =>
     name == "viora_core" ? NativeLibrary.Load(library) : IntPtr.Zero);
@@ -25,7 +25,6 @@ var clip = File.ReadAllBytes(args[1]);
 Check(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(clip)).Equals(
     "16b7614123344644d1f37a71d4b3f3333ae9d950d508c99599e6459ecfaabf54",
     StringComparison.OrdinalIgnoreCase), "Unexpected test clip");
-using var server = new ProviderLoopbackFixture(clip);
 if (windowSmoke)
 {
     string app = args[3];
@@ -39,42 +38,52 @@ if (windowSmoke)
                 metadata.StringComparer.Equals(metadata.GetMethodDefinition(id).Name, "RunCatalogSmoke")))
             throw new ArgumentException("This app lacks the catalog smoke entry point. Build the current Debug project first.");
     }
-    foreach (string provider in new[] { "emby", "jellyfin" })
+    foreach (string resumeCase in new[] { "saved", "zero", "unavailable" })
     {
-        using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(app)
+        using var resumeFixture = new ProviderLoopbackFixture(clip, previewResume: resumeCase);
+        foreach (string provider in new[] { "emby", "jellyfin" })
         {
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            WorkingDirectory = Path.GetDirectoryName(app)!,
-            Environment =
+            using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(app)
             {
-                ["VIORA_DEBUG_CATALOG"] = "1",
-                ["VIORA_DEBUG_PROVIDER"] = $"{provider}:{server.BaseUri.Port}",
-                ["VIORA_DEBUG_CATALOG_SMOKE"] = "1",
-            },
-        }) ?? throw new InvalidOperationException("WinUI process did not launch.");
-        var output = process.StandardOutput.ReadToEndAsync();
-        var errors = process.StandardError.ReadToEndAsync();
-        try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(40)); }
-        catch (TimeoutException)
-        {
-            if (!process.HasExited) process.Kill();
-            throw new TimeoutException($"WinUI {provider} app did not exit after smoke. Interactive desktop/runtime may be unavailable.");
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                WorkingDirectory = Path.GetDirectoryName(app)!,
+                Environment =
+                {
+                    ["VIORA_DEBUG_CATALOG"] = "1",
+                    ["VIORA_DEBUG_PROVIDER"] = $"{provider}:{resumeFixture.BaseUri.Port}",
+                    ["VIORA_DEBUG_CATALOG_SMOKE"] = "1",
+                    ["VIORA_DEBUG_EXPECTED_RESUME"] = resumeCase,
+                },
+            }) ?? throw new InvalidOperationException("WinUI process did not launch.");
+            var output = process.StandardOutput.ReadToEndAsync();
+            var errors = process.StandardError.ReadToEndAsync();
+            try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(40)); }
+            catch (TimeoutException)
+            {
+                if (!process.HasExited) process.Kill();
+                throw new TimeoutException($"WinUI {provider}/{resumeCase} app did not exit after smoke. Interactive desktop/runtime may be unavailable.");
+            }
+            string result = await output;
+            string detail = await errors;
+            Console.WriteLine($"WinUI {provider}/{resumeCase} [exit={process.ExitCode}]: {result.Trim()}");
+            if (process.ExitCode != 0 || !result.Contains($"VIORA_WINUI_RESUME: {resumeCase} (", StringComparison.Ordinal) ||
+                !result.Split('\n').Any(line =>
+                    line.TrimEnd('\r') == "VIORA_WINUI_SMOKE: catalog rows, player HWND, decoded frame, and return focus verified."))
+                throw new InvalidOperationException($"WinUI {provider}/{resumeCase} window smoke failed.\n{detail}");
         }
-        string result = await output;
-        string detail = await errors;
-        Console.WriteLine($"WinUI {provider} [exit={process.ExitCode}]: {result.Trim()}");
-        if (process.ExitCode != 0 || !result.Split('\n').Any(line =>
-                line.TrimEnd('\r') == "VIORA_WINUI_SMOKE: catalog rows, player HWND, decoded frame, and return focus verified."))
-            throw new InvalidOperationException($"WinUI {provider} window smoke failed.\n{detail}");
+        Check(resumeFixture.ProgressReads == 2 && resumeFixture.FixtureStopAttempts.IsEmpty && resumeFixture.Stops.IsEmpty,
+            $"WinUI {resumeCase} smoke did not make exactly two progress reads and zero writes.");
     }
     return;
 }
+using var server = new ProviderLoopbackFixture(clip, previewResume: serve && args.Length == 4 ? args[3] : null);
 if (serve)
 {
     Console.WriteLine($"Debug shell: VIORA_DEBUG_CATALOG=1 and VIORA_DEBUG_PROVIDER=emby:{server.BaseUri.Port} or jellyfin:{server.BaseUri.Port}. Press Enter to stop.");
     Console.ReadLine();
+    Console.WriteLine($"Fixture progress reads={server.ProgressReads}; stop attempts={server.FixtureStopAttempts.Count + server.Stops.Count}");
     return;
 }
 
@@ -84,7 +93,8 @@ foreach (string provider in new[] { "emby", "jellyfin" })
     Check(rows.Select(item => item.Id).SequenceEqual(new[] { "a", "b", "c" }) &&
         rows.Where(ProviderPreview.CanPlay).Single() == rows[0], "Debug shell did not bind its playable movie");
     var sample = await ProviderPreview.ReadSampleAsync(rows[0], default);
-    Check(sample.SequenceEqual(clip), "Debug shell received wrong media");
+    Check(sample.Bytes.SequenceEqual(clip) && sample.ResumeTicks == (provider == "emby" ? 600_000_000L : 0),
+        "Debug shell received wrong media or associated progress");
     await ProviderDiscovery.ListFixtureViewsAsync(rows[0].Library.Owner, TimeSpan.FromSeconds(5), default);
     try
     {
@@ -112,7 +122,39 @@ using (var corrupt = new ProviderLoopbackFixture(new byte[clip.Length]))
     }
     catch (InvalidDataException) { }
 }
-Console.WriteLine("Debug shell provider bridge: both catalogs, pinned movie/version and rejection of stale rows and substituted media passed.");
+foreach (string resumeCase in new[] { "saved", "zero", "unavailable" })
+{
+    using var resumeFixture = new ProviderLoopbackFixture(clip, previewResume: resumeCase);
+    foreach (string provider in new[] { "emby", "jellyfin" })
+    {
+        var rows = await ProviderPreview.LoadAsync($"{provider}:{resumeFixture.BaseUri.Port}", default);
+        var sample = await ProviderPreview.ReadSampleAsync(rows.Single(ProviderPreview.CanPlay), default);
+        long expected = resumeCase switch { "saved" => 2_500_000, "zero" => 0, _ => -1 };
+        Check(sample.Bytes.SequenceEqual(clip) && sample.ResumeTicks == expected,
+            $"Debug shell {provider}/{resumeCase} did not distinguish observed progress from unavailable.");
+    }
+    Check(resumeFixture.ProgressReads == 2 && resumeFixture.FixtureStopAttempts.IsEmpty && resumeFixture.Stops.IsEmpty,
+        $"Debug shell {resumeCase} verification must only read progress.");
+}
+using (var changing = new ProviderLoopbackFixture(clip, previewResume: "pause"))
+{
+    var rows = await ProviderPreview.LoadAsync($"jellyfin:{changing.BaseUri.Port}", default);
+    var pendingSample = ProviderPreview.ReadSampleAsync(rows.Single(ProviderPreview.CanPlay), default);
+    try
+    {
+        await changing.ProgressEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var refreshed = await ProviderDiscovery.ListFixtureViewsAsync(rows[0].Library.Owner, TimeSpan.FromSeconds(5), default);
+        Check(refreshed.Result == ProviderDiscovery.Result.Identified, "Failed to supersede provider ticket during resume read.");
+    }
+    finally { changing.ReleaseProgress.TrySetResult(); }
+    try
+    {
+        await pendingSample;
+        throw new InvalidOperationException("Debug shell allowed playback after the resume request lost its account scope.");
+    }
+    catch (InvalidDataException error) when (error.Message == "测试片库已更新，请重新选择影片。") { }
+}
+Console.WriteLine("Debug shell provider bridge: matched source and progress, rejected corrupt bytes and expired rows, including a scope change during progress read.");
 using var client = new Client(server.BaseUri, "synthetic", TimeSpan.FromSeconds(5));
 using var shortDeadline = new Client(server.BaseUri, "synthetic", TimeSpan.FromMilliseconds(250));
 

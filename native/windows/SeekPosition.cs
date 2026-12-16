@@ -27,6 +27,15 @@ internal static class SeekPosition
     public static long LocalResumeMs(long storedMs, long durationMs, bool seekable) =>
         ResumeMs(storedMs, durationMs, seekable ? 1 : 0);
 
+#if DEBUG
+    [DllImport(Core, EntryPoint = "viora_provider_resume_ms_v1", ExactSpelling = true, CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    private static extern long ClassifyProviderResume(long ticks, long durationMs, int seekable);
+
+    internal static long ProviderResumeMs(long ticks, long durationMs, bool seekable) =>
+        ClassifyProviderResume(ticks, durationMs, seekable ? 1 : 0);
+#endif
+
     public static void CheckAbi()
     {
         var actual = AbiVersion();

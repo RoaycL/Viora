@@ -85,7 +85,7 @@ foreach (string provider in new[] { "emby", "jellyfin" })
 {
     var catalog = await ProviderPreview.LoadAsync($"{provider}:{fixture.BaseUri.Port}", default);
     var sample = await ProviderPreview.ReadSampleAsync(catalog.Single(ProviderPreview.CanPlay), default);
-    using var stream = new MemoryStream(sample, writable: false).AsRandomAccessStream();
+    using var stream = new MemoryStream(sample.Bytes, writable: false).AsRandomAccessStream();
     using var source = MediaSource.CreateFromStream(stream, "video/mp4");
     using var player = new MediaPlayer { IsVideoFrameServerEnabled = true, IsMuted = true, AutoPlay = false };
     var frame = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

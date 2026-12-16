@@ -98,9 +98,14 @@ public sealed partial class PlayerWindow : Window
 
 #if DEBUG
     private Windows.Storage.Streams.IRandomAccessStream? _sampleStream;
+    private long _sampleResumeTicks;
+    private const string SampleResumeUnavailable = "无法确认测试服务器进度，已从头播放；不会写入进度。";
     internal System.Threading.Tasks.TaskCompletionSource? CatalogSmokeFrame { get; set; }
+    internal System.Threading.Tasks.TaskCompletionSource<long>? CatalogSmokeResume { get; set; }
+    internal bool CatalogSmokeResumeWarning => ResumeNotice.Visibility == Visibility.Visible &&
+        ResumeNotice.Text == SampleResumeUnavailable;
 
-    internal void PlayCatalogSample(byte[] bytes)
+    internal void PlayCatalogSample(ProviderPreview.Sample sample)
     {
         if (_closed || !OpenButton.IsEnabled) return;
         if (_player is not null)
@@ -110,12 +115,13 @@ public sealed partial class PlayerWindow : Window
         }
         try
         {
-            if (Environment.GetEnvironmentVariable("VIORA_DEBUG_CATALOG") != "1" || !CatalogPreview.IsFixtureClip(bytes))
+            if (Environment.GetEnvironmentVariable("VIORA_DEBUG_CATALOG") != "1" || !CatalogPreview.IsFixtureClip(sample.Bytes))
                 throw new InvalidDataException("Expected a verified debug sample.");
             ResumeNotice.Visibility = Visibility.Collapsed;
             Start(() =>
             {
-                _sampleStream = new MemoryStream(bytes, writable: false).AsRandomAccessStream();
+                _sampleResumeTicks = sample.ResumeTicks;
+                _sampleStream = new MemoryStream(sample.Bytes, writable: false).AsRandomAccessStream();
                 return MediaSource.CreateFromStream(_sampleStream, "video/mp4");
             }, bookmark: null, startMs: 0);
         }
@@ -179,6 +185,9 @@ public sealed partial class PlayerWindow : Window
         var queue = DispatcherQueue;
         var session = player.PlaybackSession;
         bool opened = false;
+#if DEBUG
+        long requestedSampleResumeMs = 0;
+#endif
         var timer = queue.CreateTimer();
         timer.Interval = TimeSpan.FromSeconds(15);
         var seekTimer = _seekTimer = queue.CreateTimer();
@@ -200,6 +209,25 @@ public sealed partial class PlayerWindow : Window
             if (opened) return;
             opened = true;
             Log("mediaOpened", "ok"); // Not proof of a rendered frame.
+#if DEBUG
+            if (_sampleStream is not null)
+            {
+                long target = SeekPosition.ProviderResumeMs(_sampleResumeTicks,
+                    session.NaturalDuration.Ticks / TimeSpan.TicksPerMillisecond, session.CanSeek);
+                if (target > 0)
+                {
+                    requestedSampleResumeMs = target;
+                    session.Position = TimeSpan.FromMilliseconds(target);
+                }
+                else
+                {
+                    if (target < 0) Notice(_sampleResumeTicks < 0 ? SampleResumeUnavailable :
+                        "测试服务器进度不适用于当前样片，已从头播放；不会写入进度。");
+                    CatalogSmokeResume?.TrySetResult(target);
+                }
+            }
+            else
+#endif
             if (state.PositionMs > 0)
             {
                 long target = SeekPosition.LocalResumeMs(state.PositionMs,
@@ -234,7 +262,18 @@ public sealed partial class PlayerWindow : Window
             }
         });
 
-        void Sought(MediaPlaybackSession sender, object args) => Dispatch(() => _seeking = false);
+        void Sought(MediaPlaybackSession sender, object args) => Dispatch(() =>
+        {
+            _seeking = false;
+#if DEBUG
+            if (requestedSampleResumeMs > 0 && CatalogSmokeResume is { } observation)
+            {
+                // Ignore decoder preroll; only confirm the seek that reached the requested region.
+                long actual = sender.Position.Ticks / TimeSpan.TicksPerMillisecond;
+                if (Math.Abs(actual - requestedSampleResumeMs) <= 50) observation.TrySetResult(actual);
+            }
+#endif
+        });
 
         void Failed(MediaPlayer sender, MediaPlayerFailedEventArgs args) =>
             Dispatch(() => OnFailed(args.Error, args.ExtendedErrorCode?.HResult));
