@@ -195,3 +195,16 @@ if [[ $instrument_rc != 0 ]] ||
 fi
 # Keep focus and crash events on passing runs too, to compare both images.
 adb_tv 8 logcat -b events -d -s input_focus am_crash || true
+
+# The C# transport and TV instrumentation share one host-side loopback fixture.
+# A failed handoff must never propagate the pre-install reboot signal (75).
+handoff="$RUNNER_TEMP/viora-handoff-$variant.txt"
+handoff_rc=0
+timeout --kill-after=10s 180s dotnet run --file native/windows/tests/VerifyEmbyPlayback.cs -- \
+  native/core/target/release/libviora_core.so native/fixtures/media/loopback.mp4 --handoff "$serial" |
+  tee "$handoff" || handoff_rc=$?
+if [[ $handoff_rc != 0 ]] ||
+   ! grep -Fxq 'VIORA_HANDOFF: Windows 250 ms -> TV 175 ms -> Windows; other account 375 ms unchanged.' "$handoff"; then
+  echo "Provider handoff did not pass ($variant, command exit $handoff_rc)" >&2
+  exit 1
+fi
