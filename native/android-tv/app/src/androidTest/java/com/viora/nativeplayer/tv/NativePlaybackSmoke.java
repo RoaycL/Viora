@@ -53,7 +53,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             verifyShell();
             phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
-            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, network catalog rendered from two pages, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay.\n");
+            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, network catalog rejected a failed second page and recovered on reopen, network catalog rendered from two pages, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
@@ -131,7 +131,33 @@ public final class NativePlaybackSmoke extends Instrumentation {
             byte[] clip = loadClip();
             try (var fixture = new LoopbackClip(clip)) {
                 runOnMainSync(() -> ((MainActivity) owner).previewLibrary = new PreviewLibrary(fixture.server.getLocalPort()));
-                phase = "native network catalog load";
+                phase = "native network catalog failed second page";
+                fixture.failPreviewSecondPage = true;
+                sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+                var rejected = new java.util.concurrent.atomic.AtomicBoolean();
+                long failureDeadline = SystemClock.uptimeMillis() + 5_000;
+                do {
+                    runOnMainSync(() -> {
+                        var status = (TextView) owner.findViewById(R.id.status);
+                        var close = owner.findViewById(R.id.preview_catalog_close);
+                        rejected.set(status.getText().toString().contentEquals(
+                                owner.getText(R.string.preview_catalog_unreadable))
+                                && close != null && close.isFocused()
+                                && ((android.view.ViewGroup) close.getParent()).getChildCount() == 1
+                                && owner.findViewById(R.id.preview_catalog_first) == null);
+                    });
+                    if (rejected.get()) break;
+                    SystemClock.sleep(40);
+                } while (SystemClock.uptimeMillis() < failureDeadline);
+                require(rejected.get() && fixture.previewPages.get() == 2,
+                        "failed second page published rows or hid the failure; pages=" + fixture.previewPages.get());
+                sendBackPress();
+                awaitShell(activity, R.string.nav_library, R.id.preview_catalog_card);
+                var saved = new CatalogSnapshotStore(root).read(MainActivityKt.PREVIEW_CATALOG_SCOPE);
+                require(saved instanceof CatalogSnapshotStore.Read.Ready ready && ready.getRows().equals(rows),
+                        "failed network catalog changed the saved snapshot");
+                fixture.failPreviewSecondPage = false;
+                phase = "native network catalog load after failure";
                 sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
                 var onReturn = new java.util.concurrent.atomic.AtomicBoolean();
                 var pageStatus = new AtomicReference<String>();
@@ -139,7 +165,9 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 do {
                     runOnMainSync(() -> {
                         var row = (TextView) owner.findViewById(R.id.preview_catalog_first);
-                        visible.set(row != null && row.isShown() && "Fixture Live Movie".contentEquals(row.getText()));
+                        visible.set(row != null && row.isShown() && "Fixture Live Movie".contentEquals(row.getText())
+                                && row.getParent() instanceof android.view.ViewGroup list && list.getChildCount() == 4
+                                && list.getChildAt(3) instanceof TextView last && "Other".contentEquals(last.getText()));
                         var focused = owner.getCurrentFocus();
                         onReturn.set(focused != null && focused.getId() == R.id.preview_catalog_close);
                         pageStatus.set(((TextView) owner.findViewById(R.id.status)).getText().toString());
@@ -147,7 +175,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                     if (visible.get()) break;
                     SystemClock.sleep(40);
                 } while (SystemClock.uptimeMillis() < loadedDeadline);
-                require(visible.get() && fixture.previewPages.get() == 2,
+                require(visible.get() && fixture.previewPages.get() == 4,
                         "network catalog was not rendered; pages=" + fixture.previewPages.get() + ", status=" + pageStatus.get());
                 if (onReturn.get()) sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
                 awaitShell(activity, R.string.preview_catalog_card, R.id.preview_catalog_first);
@@ -883,6 +911,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
         final AtomicInteger requests = new AtomicInteger();
         final AtomicInteger stopRequests = new AtomicInteger();
         final AtomicInteger previewPages = new AtomicInteger();
+        volatile boolean failPreviewSecondPage;
         volatile boolean dropStopAck;
         private final java.util.concurrent.atomic.AtomicBoolean stopAccepted = new java.util.concurrent.atomic.AtomicBoolean();
         private final java.util.concurrent.atomic.AtomicLong viewerTicks =
@@ -944,6 +973,10 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 String content;
                 if (scenario.equals("preview")) {
                     previewPages.incrementAndGet();
+                    if (failPreviewSecondPage && catalog.group(2).equals("2")) {
+                        headers(out, "503 Service Unavailable", 0, "", "application/json");
+                        return;
+                    }
                     content = catalog.group(2).equals("0")
                             ? "{\"TotalRecordCount\":3,\"Items\":[{\"Id\":\"movie\",\"Name\":\"Fixture Live Movie\",\"Type\":\"Movie\"},"
                                 + "{\"Id\":\"sample-two\",\"Name\":\"Fixture Series\",\"Type\":\"Series\"}]}"
