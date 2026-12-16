@@ -14,7 +14,8 @@ internal static class ProviderPreview
 {
     private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(5);
 
-    internal static async Task<IReadOnlyList<CatalogItem>> LoadAsync(string endpoint, CancellationToken cancel)
+    internal static async Task<IReadOnlyList<CatalogItem>> LoadAsync(string endpoint, CancellationToken cancel,
+        FixtureLogin loginKind = FixtureLogin.Primary)
     {
         var parts = endpoint.Split(':');
         if (parts.Length != 2 || parts[0] is not ("emby" or "jellyfin") ||
@@ -27,7 +28,7 @@ internal static class ProviderPreview
 
         var probe = await ProbeAsync(origin, provider, Deadline, cancel);
         if (probe != Result.Identified) throw new InvalidDataException($"测试服务发现失败：{probe}。");
-        var login = await SignInFixtureAsync(origin, provider, Deadline, cancel);
+        var login = await SignInFixtureAsync(origin, provider, Deadline, cancel, loginKind);
         var account = login.Session ?? throw new InvalidDataException($"测试登录失败：{login.Result}。");
         var views = await ListFixtureViewsAsync(account, Deadline, cancel);
         if (views.Views is null) throw new InvalidDataException($"测试片库列表读取失败：{views.Result}。");
@@ -42,7 +43,27 @@ internal static class ProviderPreview
         item is { Id: "a", Type: "Movie", Library.Id: "films" } && item.Library.Owner.OwnsView(item.Library);
 
     // -1 means unavailable; distinguish it from a confirmed start at zero.
-    internal readonly record struct Sample(byte[] Bytes, long ResumeTicks);
+    internal readonly record struct Sample(byte[] Bytes, long ResumeTicks, FixturePlayback? Ticket = null);
+
+    internal readonly record struct StopObservation(StopResult Response, bool MatchingReadback, long PositionMs);
+
+    internal static long? StopPosition(long ticks, long durationMs, long lastPositionMs, bool canSeek)
+    {
+        long observedMs = ticks / TimeSpan.TicksPerMillisecond;
+        return !canSeek || ticks < 0 || observedMs >= durationMs || observedMs == 0 && lastPositionMs > 0
+            ? null : observedMs;
+    }
+
+    internal static async Task<StopObservation> ReportStopAsync(FixturePlayback ticket, long positionMs)
+    {
+        var account = ticket.Library.Owner;
+        // Small timeout for the synthetic loopback; a delayed response never allows a retry POST.
+        var response = await ReportFixtureStopAsync(account, ticket, positionMs, TimeSpan.FromMilliseconds(500), default)
+            .ConfigureAwait(false);
+        if (response != StopResult.Unknown) return new(response, false, positionMs);
+        var read = await ObserveFixtureProgressAsync(account, ticket, Deadline, default).ConfigureAwait(false);
+        return new(response, read == (Result.Identified, checked(positionMs * TimeSpan.TicksPerMillisecond)), positionMs);
+    }
 
     internal static async Task<Sample> ReadSampleAsync(CatalogItem item, CancellationToken cancel)
     {
@@ -60,6 +81,6 @@ internal static class ProviderPreview
         var progress = await ObserveFixtureProgressAsync(account, ticket, Deadline, cancel);
         if (progress.Result == Result.StaleSelection || !CanPlay(item))
             throw new InvalidDataException("测试片库已更新，请重新选择影片。");
-        return new Sample(bytes, progress is (Result.Identified, long ticks) ? ticks : -1);
+        return new Sample(bytes, progress is (Result.Identified, long ticks) ? ticks : -1, ticket);
     }
 }

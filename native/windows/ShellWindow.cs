@@ -446,6 +446,8 @@ internal sealed partial class ShellWindow : Window
                 notice.Text = "正在读取测试样片…";
                 try
                 {
+                    if ((_playerWindow?.CatalogStopReport ?? _catalogStopReport) is { } report)
+                        await report.WaitAsync(cancel);
                     var sample = await load();
                     if (cancel.IsCancellationRequested) return;
                     notice.Text = summary;
@@ -470,10 +472,12 @@ internal sealed partial class ShellWindow : Window
         {
             if (endpoint is not null)
             {
-                var items = await Task.Run(() => ProviderPreview.LoadAsync(endpoint, cancel), cancel);
+                var login = _catalogSmokeReturning ? ProviderDiscovery.FixtureLogin.ReturningClient :
+                    ProviderDiscovery.FixtureLogin.Primary;
+                var items = await Task.Run(() => ProviderPreview.LoadAsync(endpoint, cancel, login), cancel);
                 if (cancel.IsCancellationRequested) return;
                 notice.Text = items.Count == 0 ? "已确认测试片库为空。" :
-                    $"模拟服务器返回 {items.Count} 项 · 最多展示 20 项。仅指定版本可播放，不写入进度。";
+                    $"模拟服务器返回 {items.Count} 项 · 最多展示 20 项。仅指定版本可播放，关闭时可同步测试进度。";
                 foreach (var item in System.Linq.Enumerable.Take(items, CatalogPreview.VisibleRows))
                 {
                     if (ProviderPreview.CanPlay(item))
@@ -587,6 +591,9 @@ internal sealed partial class ShellWindow : Window
         _playerWindow = window;
         window.Closed += (_, _) =>
         {
+#if DEBUG
+            _catalogStopReport = window.CatalogStopReport ?? _catalogStopReport;
+#endif
             _playerWindow = null;
             if (_exiting) return;
             Activate();

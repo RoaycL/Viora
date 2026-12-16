@@ -104,6 +104,8 @@ public sealed partial class PlayerWindow : Window
     internal System.Threading.Tasks.TaskCompletionSource<long>? CatalogSmokeResume { get; set; }
     internal bool CatalogSmokeResumeWarning => ResumeNotice.Visibility == Visibility.Visible &&
         ResumeNotice.Text == SampleResumeUnavailable;
+    internal bool CatalogSmokeRangeWarning => ResumeNotice.Visibility == Visibility.Visible &&
+        ResumeNotice.Text != SampleResumeUnavailable;
 
     internal void PlayCatalogSample(ProviderPreview.Sample sample)
     {
@@ -121,6 +123,7 @@ public sealed partial class PlayerWindow : Window
             Start(() =>
             {
                 _sampleResumeTicks = sample.ResumeTicks;
+                _sampleStopTicket = sample.Ticket;
                 _sampleStream = new MemoryStream(sample.Bytes, writable: false).AsRandomAccessStream();
                 return MediaSource.CreateFromStream(_sampleStream, "video/mp4");
             }, bookmark: null, startMs: 0);
@@ -221,6 +224,7 @@ public sealed partial class PlayerWindow : Window
                 }
                 else
                 {
+                    _sampleStopAuthorized = target == 0;
                     if (target < 0) Notice(_sampleResumeTicks < 0 ? SampleResumeUnavailable :
                         "测试服务器进度不适用于当前样片，已从头播放；不会写入进度。");
                     CatalogSmokeResume?.TrySetResult(target);
@@ -266,11 +270,16 @@ public sealed partial class PlayerWindow : Window
         {
             _seeking = false;
 #if DEBUG
-            if (requestedSampleResumeMs > 0 && CatalogSmokeResume is { } observation)
+            if (requestedSampleResumeMs > 0)
             {
-                // Ignore decoder preroll; only confirm the seek that reached the requested region.
+                // Ignore decoder preroll; only accept progress after the real resume seek.
                 long actual = sender.Position.Ticks / TimeSpan.TicksPerMillisecond;
-                if (Math.Abs(actual - requestedSampleResumeMs) <= 50) observation.TrySetResult(actual);
+                if (Math.Abs(actual - requestedSampleResumeMs) <= 50)
+                {
+                    _sampleStopAuthorized = true;
+                    requestedSampleResumeMs = 0;
+                    CatalogSmokeResume?.TrySetResult(actual);
+                }
             }
 #endif
         });
@@ -445,6 +454,9 @@ public sealed partial class PlayerWindow : Window
     private void CloseFile(object sender, RoutedEventArgs args)
     {
         ++_request;
+#if DEBUG
+        ReportSampleClose();
+#endif
         Stop();
         Status.Text = "已关闭。按 Ctrl + O 重新选择视频。";
         OpenButton.Focus(FocusState.Programmatic);
@@ -454,6 +466,9 @@ public sealed partial class PlayerWindow : Window
     {
         _closed = true;
         ++_request;
+#if DEBUG
+        ReportSampleClose();
+#endif
         Stop();
         Release("drainBookmarks", () => _writes.GetAwaiter().GetResult());
     }
@@ -491,6 +506,8 @@ public sealed partial class PlayerWindow : Window
 #if DEBUG
         var sample = _sampleStream;
         _sampleStream = null;
+        _sampleStopTicket = null;
+        _sampleStopAuthorized = false;
         if (sample is not null) Release("disposeSample", sample.Dispose);
 #endif
         if (!_closed)

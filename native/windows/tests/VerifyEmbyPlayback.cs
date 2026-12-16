@@ -13,10 +13,10 @@ using System.Runtime.InteropServices;
 using Viora.WinUI;
 using Client = Viora.WinUI.EmbyPlaybackFixtureClient;
 
-bool serve = args is [_, _, "--serve"] or [_, _, "--serve", "saved" or "zero" or "unavailable"];
+bool serve = args is [_, _, "--serve"] or [_, _, "--serve", "saved" or "zero" or "unavailable" or "out-of-range"];
 bool windowSmoke = args is [_, _, "--window", _];
 if (args.Length != 2 && !serve && !windowSmoke)
-    throw new ArgumentException("Pass the Rust core and synthetic MP4 paths; optionally --serve [saved|zero|unavailable] or --window <absolute Debug exe>.");
+    throw new ArgumentException("Pass the Rust core and synthetic MP4 paths; optionally --serve [saved|zero|unavailable|out-of-range] or --window <absolute Debug exe>.");
 string library = Path.GetFullPath(args[0]);
 NativeLibrary.SetDllImportResolver(typeof(Client).Assembly, (name, _, _) =>
     name == "viora_core" ? NativeLibrary.Load(library) : IntPtr.Zero);
@@ -38,7 +38,7 @@ if (windowSmoke)
                 metadata.StringComparer.Equals(metadata.GetMethodDefinition(id).Name, "RunCatalogSmoke")))
             throw new ArgumentException("This app lacks the catalog smoke entry point. Build the current Debug project first.");
     }
-    foreach (string resumeCase in new[] { "saved", "zero", "unavailable" })
+    foreach (string resumeCase in new[] { "saved", "zero", "unavailable", "out-of-range" })
     {
         using var resumeFixture = new ProviderLoopbackFixture(clip, previewResume: resumeCase);
         foreach (string provider in new[] { "emby", "jellyfin" })
@@ -69,12 +69,16 @@ if (windowSmoke)
             string detail = await errors;
             Console.WriteLine($"WinUI {provider}/{resumeCase} [exit={process.ExitCode}]: {result.Trim()}");
             if (process.ExitCode != 0 || !result.Contains($"VIORA_WINUI_RESUME: {resumeCase} (", StringComparison.Ordinal) ||
+                !result.Contains("VIORA_WINUI_STOP: ", StringComparison.Ordinal) ||
+                ((resumeCase is "saved" or "zero") != result.Contains("VIORA_WINUI_REOPEN: ", StringComparison.Ordinal)) ||
                 !result.Split('\n').Any(line =>
                     line.TrimEnd('\r') == "VIORA_WINUI_SMOKE: catalog rows, player HWND, decoded frame, and return focus verified."))
                 throw new InvalidOperationException($"WinUI {provider}/{resumeCase} window smoke failed.\n{detail}");
         }
-        Check(resumeFixture.ProgressReads == 2 && resumeFixture.FixtureStopAttempts.IsEmpty && resumeFixture.Stops.IsEmpty,
-            $"WinUI {resumeCase} smoke did not make exactly two progress reads and zero writes.");
+        bool valid = resumeCase is "saved" or "zero";
+        Check(resumeFixture.ProgressReads == (valid ? 5 : 2) &&
+            resumeFixture.FixtureStopAttempts.Count == (valid ? 2 : 0) && resumeFixture.Stops.IsEmpty,
+            $"WinUI {resumeCase} smoke had unexpected progress or stop attempts.");
     }
     return;
 }
@@ -103,6 +107,13 @@ foreach (string provider in new[] { "emby", "jellyfin" })
     }
     catch (InvalidDataException) { }
 }
+Check(ProviderPreview.StopPosition(0, 500, 0, true) == 0 &&
+    ProviderPreview.StopPosition(0, 500, 250, true) is null &&
+    ProviderPreview.StopPosition(1_660_000, 500, 250, true) == 166 &&
+    ProviderPreview.StopPosition(-1, 500, 0, true) is null &&
+    ProviderPreview.StopPosition(5_000_000, 500, 0, true) is null &&
+    ProviderPreview.StopPosition(0, 500, 0, false) is null,
+    "Close sampling must preserve a confirmed zero and rewinds, not teardown zero or invalid positions.");
 foreach (string invalid in new[] { "http://example.invalid/", "emby:0", "emby:65536", "jellyfin:80", "jellyfin:1234/other", "plex:8080" })
 {
     try

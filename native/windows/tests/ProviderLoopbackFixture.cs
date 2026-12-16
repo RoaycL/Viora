@@ -68,6 +68,13 @@ sealed class ProviderLoopbackFixture : IDisposable
         catch (ObjectDisposedException) when (Volatile.Read(ref _stopping) != 0) { }
     }
 
+    private bool IsExpectedStopPosition(long ticks) => _previewResume switch
+    {
+        "saved" or "zero" => ticks is >= 1_500_000 and <= 1_900_000,
+        "unavailable" or "out-of-range" => false,
+        _ => ticks == _expectedStopTicks,
+    };
+
     private static bool IsEmbyLoginScenario(string scenario) => scenario is "valid-emby" or "items-wide-emby";
 
     internal static string WideCatalogTitle(int index) => $"第 {index:D3} 集 · 雪国の記憶 🎬 — São João";
@@ -295,7 +302,7 @@ sealed class ProviderLoopbackFixture : IDisposable
                             fields.GetProperty("PlaySessionId").GetString() != "visit" ||
                             fields.GetProperty("PlayMethod").GetString() != "DirectPlay" ||
                             !fields.GetProperty("CanSeek").GetBoolean() ||
-                            fields.GetProperty("PositionTicks").GetInt64() != _expectedStopTicks)
+                            !IsExpectedStopPosition(fields.GetProperty("PositionTicks").GetInt64()))
                         {
                             reply.StatusCode = 400;
                             return;
@@ -305,7 +312,8 @@ sealed class ProviderLoopbackFixture : IDisposable
                             reply.StatusCode = 401;
                             return;
                         }
-                        if (!_fixturePositions.TryAdd((viewCase, fixtureUserId, "a"), _expectedStopTicks))
+                        long position = fields.GetProperty("PositionTicks").GetInt64();
+                        if (!_fixturePositions.TryAdd((viewCase, fixtureUserId, "a"), position))
                         {
                             reply.StatusCode = 409;
                             return;
@@ -330,14 +338,15 @@ sealed class ProviderLoopbackFixture : IDisposable
                         }
                         string body = viewCase switch
                         {
+                            _ when _fixturePositions.TryGetValue((viewCase, fixtureUserId, "a"), out var saved) =>
+                                JsonSerializer.Serialize(new { Id = "a", UserData = new { PlaybackPositionTicks = saved } }),
+                            _ when _previewResume == "out-of-range" => """{"Id":"a","UserData":{"PlaybackPositionTicks":600000000}}""",
                             _ when _previewResume == "saved" => """{"Id":"a","UserData":{"PlaybackPositionTicks":2500000}}""",
                             _ when _previewResume == "zero" => """{"Id":"a","UserData":{"PlaybackPositionTicks":0}}""",
                             _ when _previewResume == "unavailable" => """{"Id":"a","UserData":{}}""",
                             "progress-missing" => """{"Id":"a","UserData":{}}""",
                             "progress-wrong-item" => """{"Id":"c","UserData":{"PlaybackPositionTicks":0}}""",
                             "progress-duplicate" => """{"Id":"a","UserData":{"PlaybackPositionTicks":0,"PlaybackPositionTicks":1}}""",
-                            _ when _fixturePositions.TryGetValue((viewCase, fixtureUserId, "a"), out var saved) =>
-                                JsonSerializer.Serialize(new { Id = "a", UserData = new { PlaybackPositionTicks = saved } }),
                             _ when isEmby && fixtureUserId == "fixture-user-id" => """{"Id":"a","UserData":{"PlaybackPositionTicks":600000000}}""",
                             _ => """{"Id":"a","UserData":{"PlaybackPositionTicks":0}}""",
                         };

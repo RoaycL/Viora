@@ -15,6 +15,8 @@ internal sealed partial class ShellWindow
 {
     private TaskCompletionSource? _catalogSmokeFrame;
     private TaskCompletionSource<long>? _catalogSmokeResume;
+    private Task<ProviderPreview.StopObservation?>? _catalogStopReport;
+    private bool _catalogSmokeReturning;
 
     internal async Task VerifyCatalogWindowAsync()
     {
@@ -57,33 +59,89 @@ internal sealed partial class ShellWindow
             throw new InvalidOperationException("The catalog movie cannot take focus.");
 
         var sampleCase = Environment.GetEnvironmentVariable("VIORA_DEBUG_EXPECTED_RESUME");
-        if (sampleCase is not ("saved" or "zero" or "unavailable"))
+        if (sampleCase is not ("saved" or "zero" or "unavailable" or "out-of-range"))
             throw new InvalidOperationException("Window smoke must specify the expected provider resume case.");
-        _catalogSmokeFrame = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        _catalogSmokeResume = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
-        Invoke(movie);
-        await WaitFor("distinct visible player HWND", () =>
-            _playerWindow is { } player && Hwnd(player) != IntPtr.Zero && Hwnd(player) != Hwnd(this) &&
-            player.AppWindow.IsVisible && player.Content.XamlRoot is { IsHostVisible: true });
-        await WaitFor("decoded provider video frame", () => _catalogSmokeFrame.Task.IsCompleted);
-        await _catalogSmokeFrame.Task;
-        await WaitFor("native provider resume outcome", () => _catalogSmokeResume.Task.IsCompleted);
-        long observed = await _catalogSmokeResume.Task;
+
+        async Task<(PlayerWindow Player, long Position)> OpenAndObserveAsync(Button row)
+        {
+            _catalogSmokeFrame = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _catalogSmokeResume = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Invoke(row);
+            await WaitFor("distinct visible player HWND", () =>
+                _playerWindow is { } player && Hwnd(player) != IntPtr.Zero && Hwnd(player) != Hwnd(this) &&
+                player.AppWindow.IsVisible && player.Content.XamlRoot is { IsHostVisible: true });
+            var player = _playerWindow!;
+            await WaitFor("decoded provider video frame and native provider resume outcome", () =>
+                _catalogSmokeFrame.Task.IsCompleted && _catalogSmokeResume.Task.IsCompleted);
+            await _catalogSmokeFrame.Task;
+            return (player, await _catalogSmokeResume.Task);
+        }
+
+        async Task ReturnToLibraryAsync()
+        {
+            Invoke(_view.Children.OfType<Button>().Single(button => button.Content as string == "返回资源库"));
+            await WaitFor("focus restored to library card", () => !_catalogOpen && _catalogCard is { IsLoaded: true } card &&
+                ReferenceEquals(card, FocusManager.GetFocusedElement(_root.XamlRoot)));
+        }
+
+        var (player, observed) = await OpenAndObserveAsync(movie!);
         if (!(sampleCase switch
         {
-            "saved" => observed is >= 200 and <= 300 && !_playerWindow!.CatalogSmokeResumeWarning,
-            "zero" => observed == 0 && !_playerWindow!.CatalogSmokeResumeWarning,
-            _ => observed == -1 && _playerWindow!.CatalogSmokeResumeWarning,
+            "saved" => observed is >= 200 and <= 300 && !player.CatalogSmokeResumeWarning,
+            "zero" => observed == 0 && !player.CatalogSmokeResumeWarning,
+            "out-of-range" => observed == -1 && player.CatalogSmokeRangeWarning,
+            _ => observed == -1 && player.CatalogSmokeResumeWarning,
         }))
             throw new InvalidOperationException($"Invalid provider resume outcome for {sampleCase}: {observed} ms.");
         Console.WriteLine($"VIORA_WINUI_RESUME: {sampleCase} ({observed} ms)");
 
-        _playerWindow!.Close();
+        await WaitFor("provider sample started", () => player.CatalogSmokeIsPlaying);
+        // Seek to a known frame in the tiny fixture. Windows may snap a zero seek to 166 ms,
+        // so assert a real rewind from the saved position rather than the requested timestamp.
+        long position = await player.CatalogSmokeSeekForCloseAsync(sampleCase == "saved" ? 167 : 175);
+        if (sampleCase == "saved" && position >= observed)
+            throw new InvalidOperationException("The fixture did not actually rewind.");
+        if (sampleCase == "zero") player.CatalogSmokeCloseFile();
+        player.Close();
         await WaitFor("player closed and focus restored to movie", () =>
             _playerWindow is null && ReferenceEquals(movie, FocusManager.GetFocusedElement(_root.XamlRoot)));
-        Invoke(_view.Children.OfType<Button>().Single(button => button.Content as string == "返回资源库"));
-        await WaitFor("focus restored to library card", () => !_catalogOpen && _catalogCard is { IsLoaded: true } card &&
-            ReferenceEquals(card, FocusManager.GetFocusedElement(_root.XamlRoot)));
+        if (sampleCase is "unavailable" or "out-of-range")
+        {
+            if (player.CatalogStopReport is not null)
+                throw new InvalidOperationException("Unusable progress attempted a stop write.");
+            Console.WriteLine($"VIORA_WINUI_STOP: protected {sampleCase}");
+        }
+        else
+        {
+            var report = player.CatalogStopReport ?? throw new InvalidOperationException("Closing a valid sample did not report progress.");
+            var result = await report.WaitAsync(TimeSpan.FromSeconds(8)) ??
+                throw new InvalidOperationException("The sample stop outcome was unavailable.");
+            bool emby = Environment.GetEnvironmentVariable("VIORA_DEBUG_PROVIDER")!.StartsWith("emby:", StringComparison.Ordinal);
+            if (result.PositionMs != position || (emby
+                ? result.Response != ProviderDiscovery.StopResult.Confirmed
+                : result.Response != ProviderDiscovery.StopResult.Unknown || !result.MatchingReadback))
+                throw new InvalidOperationException($"Provider stop did not verify {position} ms: {result}.");
+            Console.WriteLine($"VIORA_WINUI_STOP: {result.Response}; matchingReadback={result.MatchingReadback}; {result.PositionMs} ms");
+            await ReturnToLibraryAsync();
+            _catalogSmokeReturning = true;
+            movie = null;
+            Invoke(_catalogCard!);
+            await WaitFor("fresh same-account catalog", () =>
+            {
+                movie = (_view.Children.OfType<ScrollViewer>().SingleOrDefault()?.Content as StackPanel)?
+                    .Children.OfType<Button>().SingleOrDefault();
+                return movie is { IsLoaded: true };
+            });
+            var (reopened, resumed) = await OpenAndObserveAsync(movie!);
+            if (position == 0 ? resumed != 0 : Math.Abs(resumed - position) > 50)
+                throw new InvalidOperationException($"Reopen did not use saved {position} ms: {resumed} ms.");
+            Console.WriteLine($"VIORA_WINUI_REOPEN: {resumed} ms");
+            // Let this short fixture finish; the verification does not submit a second stop.
+            await WaitFor("reopened sample finished", () => !reopened.CatalogSmokeHasSource);
+            reopened.Close();
+            await WaitFor("reopened window closed", () => _playerWindow is null);
+        }
+        await ReturnToLibraryAsync();
         _catalogSmokeFrame = null;
         _catalogSmokeResume = null;
     }
