@@ -88,6 +88,7 @@ if (windowSmoke)
         bool valid = resumeCase is "saved" or "zero";
         Check(resumeFixture.ProgressReads == (valid ? 5 : 2) &&
             resumeFixture.ResumeFeedReads == (resumeCase == "saved" ? 2 : 0) &&
+            resumeFixture.PlayedFeedReads == (resumeCase == "saved" ? 1 : 0) &&
             resumeFixture.FixtureStopAttempts.Count == (valid ? 2 : 0) && resumeFixture.Stops.IsEmpty,
             $"WinUI {resumeCase} smoke had unexpected progress or stop attempts.");
     }
@@ -167,8 +168,11 @@ using (var history = new ProviderLoopbackFixture(clip, previewResume: "saved"))
         (await ProviderPreview.ReportStopAsync(initial.Ticket!, 167)).Response == ProviderDiscovery.StopResult.Confirmed,
         "History fixture did not record the rewind.");
 
-    var entry = (await ProviderPreview.LoadResumeAsync(endpoint, default)).Single();
-    Check(entry.PositionMs == 167 && ProviderPreview.CanResume(entry) &&
+    var feeds = await ProviderPreview.LoadHistoryAsync(endpoint, default);
+    var entry = feeds.Resume.Items!.Single();
+    Check(feeds.Played.Items is [{ Id: "b", Year: 2025 }, { Id: "ep2", SeriesName: "剧集" }] &&
+        history.LoginCount == 2 && history.PlayedFeedReads == 1 &&
+        entry.PositionMs == 167 && ProviderPreview.CanResume(entry) &&
         history.ResumeFeedReads == 1 && history.PlaybackInfoReads == 1 && history.ProgressReads == 1,
         "Opening History must only read the saved entry, without additional media requests.");
 
@@ -180,7 +184,7 @@ using (var history = new ProviderLoopbackFixture(clip, previewResume: "saved"))
     }
     catch (UnauthorizedAccessException) { }
     history.ReturnForeignUser = false;
-    Check(history.ResumeFeedReads == 1, "History tried to read a foreign feed.");
+    Check(history.ResumeFeedReads == 1 && history.PlayedFeedReads == 1, "History tried to read a foreign feed.");
 
     history.ResumeFeedReplies.Enqueue((200, """{"TotalRecordCount":0,"Items":[]}"""));
     try
@@ -205,6 +209,95 @@ using (var history = new ProviderLoopbackFixture(clip, previewResume: "saved"))
         history.PlaybackInfoReads == 2 && history.ProgressReads == 2 && history.FixtureStopAttempts.Count == 1,
         "History reused a stale bookmark, account, ticket or stop.");
     Console.WriteLine("Windows preview History: reauthenticated and resolved the 167 ms rewind; foreign user, removed row and missing catalog movie rejected.");
+}
+using (var recent = new ProviderLoopbackFixture(clip))
+{
+    string endpoint = $"emby:{recent.BaseUri.Port}";
+    const string resume = """
+        {"TotalRecordCount":1,"Items":[{"Id":"a","Type":"Movie","Name":"First","RunTimeTicks":5000000,
+            "UserData":{"Played":false,"PlaybackPositionTicks":1250000}}]}
+        """;
+    async Task<ProviderPreview.History> ReadHistory(string body, int status = 200, int resumeStatus = 200)
+    {
+        int logins = recent.LoginCount;
+        recent.ResumeFeedReplies.Enqueue((resumeStatus, resume));
+        recent.PlayedFeedReplies.Enqueue((status, body));
+        var history = await ProviderPreview.LoadHistoryAsync(endpoint, default);
+        Check(recent.LoginCount == logins + 1 && recent.ResumeFeedReads == recent.LoginCount &&
+            recent.PlayedFeedReads == recent.LoginCount, "History needs one login and one read per section.");
+        return history;
+    }
+
+    const string page = """
+        {"TotalRecordCount":11,"Items":[
+            {"Id":"a","Type":"Movie","Name":"First","ProviderIds":{"Tmdb":"1","Imdb":"2"},"UserData":{"Played":true,"PlaybackPositionTicks":0}},
+            {"Id":"b","Type":"Movie","Name":"Copy","ProviderIds":{"tmdb":"1","Imdb":"3"},"UserData":{"Played":true}},
+            {"Id":"c","Type":"Movie","Name":"First","ProviderIds":{"Tmdb":"","imdb":"2","Tvdb":"4"},"UserData":{"Played":true}},
+            {"Id":"d","Type":"Movie","Name":"Copy","ProviderIds":{"Imdb":"2"},"UserData":{"Played":true}},
+            {"Id":"e","Type":"Movie","Name":"Original","ProviderIds":{"tvdb":"4"},"UserData":{"Played":true}},
+            {"Id":"f","Type":"Movie","Name":"Copy","ProviderIds":{"Tvdb":"4"},"UserData":{"Played":true}},
+            {"Id":"g","Type":"Movie","Name":"第 Ａ 集！","ProductionYear":2025,"UserData":{"Played":true}},
+            {"Id":"h","Type":"Movie","Name":"第a集","ProductionYear":2025,"UserData":{"Played":true}},
+            {"Id":"i","Type":"Movie","Name":"第a集","ProductionYear":2024,"UserData":{"Played":true}},
+            {"Id":"ep2","Type":"Episode","Name":"B","SeriesId":"s1","SeriesName":"","UserData":{"Played":true}},
+            {"Id":"ep1","Type":"Episode","Name":"A","SeriesId":"s1","UserData":{"Played":true}}
+        ]}
+        """;
+    var both = await ReadHistory(page);
+    Check(both.Resume.Items is [{ Id: "a", PositionMs: 125 }] &&
+        both.Played.Items is [{ Id: "a" }, { Id: "c" }, { Id: "e" }, { Id: "g" }, { Id: "i" }, { Id: "ep2" }],
+        "History combined feeds or changed provider precedence, exact year or series order.");
+    const string empty = """{"TotalRecordCount":0,"Items":[]}""";
+    Check((await ReadHistory(empty)).Played.Items is { Count: 0 }, "Confirmed empty was lost.");
+    var playedDown = await ReadHistory(empty, 503);
+    var resumeDown = await ReadHistory(page, resumeStatus: 503);
+    Check(playedDown.Resume.Items is [{ Id: "a" }] && playedDown.Played is (ProviderDiscovery.Result.Unavailable, null) &&
+        resumeDown.Resume is (ProviderDiscovery.Result.Unavailable, null) && resumeDown.Played.Items?.Count == 6,
+        "Failure in one section changed the other section or looked empty.");
+
+    static string Many(int count) => System.Text.Json.JsonSerializer.Serialize(new
+    {
+        TotalRecordCount = 80,
+        Items = Enumerable.Range(0, count).Select(n => new { Id = $"film-{n}", Type = "Movie", Name = $"Film {n}",
+            UserData = new { Played = true, PlaybackPositionTicks = 0 } }),
+    });
+    string limit = Many(60).PadRight(256 * 1024);
+    Check((await ReadHistory(limit)).Played.Items is { Count: 60 }, "Lost exact row or byte limit.");
+    foreach (string invalid in new[]
+    {
+        Many(61), limit + " ", """{"TotalRecordCount":1,"Items":[]}""",
+        """{"TotalRecordCount":0,"UserId":"fixture-other-id","Items":[]}""",
+        page.Replace("\"Played\":true", "\"Played\":false"),
+        page.Replace("\"Played\":true", "\"NoFlag\":true"),
+        page.Replace("\"Played\":true", "\"UserId\":\"fixture-other-id\",\"Played\":true"),
+        page.Replace("\"Id\":\"b\"", "\"Id\":\"a\""),
+        page.Replace("\"SeriesId\"", "\"Invalid\""),
+        page.Replace("\"ProductionYear\":2025", "\"ProductionYear\":1.5"),
+        page.Replace("\"Tmdb\":\"1\"", "\"Tmdb\":\"1\",\"tmdb\":\"2\""),
+    })
+    {
+        var invalidSection = await ReadHistory(invalid);
+        Check(invalidSection.Played is (ProviderDiscovery.Result.InvalidResponse, null) &&
+            invalidSection.Resume.Items is [{ Id: "a" }], "Incomplete played section leaked partial rows.");
+    }
+    try
+    {
+        await ReadHistory(empty, 401);
+        throw new InvalidOperationException("History ignored expired authentication.");
+    }
+    catch (UnauthorizedAccessException) { }
+    recent.ReturnForeignUser = true;
+    int reads = recent.PlayedFeedReads;
+    try
+    {
+        await ProviderPreview.LoadHistoryAsync(endpoint, default);
+        throw new InvalidOperationException("History accepted a different login identity.");
+    }
+    catch (UnauthorizedAccessException) { }
+    Check(recent.PlayedFeedReads == reads && recent.ResumeFeedReads == reads &&
+        recent.PlaybackInfoReads == 0 && recent.ProgressReads == 0 && recent.FixtureStopAttempts.IsEmpty,
+        "Rendering history issued playback requests, a foreign read or a write.");
+    Console.WriteLine("Windows History: Resume first, Recently Played deduped, partial failure preserved, no extra playback requests.");
 }
 using (var changing = new ProviderLoopbackFixture(clip, previewResume: "pause"))
 {
@@ -355,7 +448,7 @@ async Task<IReadOnlyList<ProviderDiscovery.ResumeItem>?> FeedAsync(ProviderDisco
         await FeedAsync(account, ProviderDiscovery.Result.InvalidResponse);
     }
     server.ResumeFeedReplies.Enqueue((503, Page(0)));
-    await FeedAsync(account, ProviderDiscovery.Result.Rejected);
+    await FeedAsync(account, ProviderDiscovery.Result.Unavailable);
     Check(server.ResumeFeedReplies.IsEmpty, "Injected failures were not read");
 }
 

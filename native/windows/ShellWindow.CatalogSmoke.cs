@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Automation.Provider;
 using Microsoft.UI.Xaml.Controls;
@@ -132,8 +133,17 @@ internal sealed partial class ShellWindow
                 await WaitFor("saved movie in Continue Watching", () =>
                 {
                     var body = _view.Children.OfType<ScrollViewer>().SingleOrDefault()?.Content as StackPanel;
-                    movie = body?.Children.OfType<StackPanel>().Single().Children.OfType<Button>().SingleOrDefault();
-                    return movie is { IsLoaded: true };
+                    if (body is null) return false;
+                    var sections = body.Children.OfType<StackPanel>().ToArray();
+                    var resume = sections.Single(panel => AutomationProperties.GetAutomationId(panel) == "ResumeRows");
+                    var played = sections.Single(panel => AutomationProperties.GetAutomationId(panel) == "PlayedRows");
+                    movie = resume.Children.OfType<Button>().SingleOrDefault();
+                    if (movie is not { IsLoaded: true }) return false;
+                    if (Array.IndexOf(sections, resume) >= Array.IndexOf(sections, played) ||
+                        played.Children.Count != 2 || played.Children[0] is not TextBlock { Text: "Second (2025)" } ||
+                        played.Children[1] is not TextBlock { Text: "剧集 · 第二集" })
+                        throw new InvalidOperationException("History lost its read-only Recently Played section or order.");
+                    return true;
                 });
                 if (movie!.Content as string != FormattableString.Invariant($"First · 已看 {position / 1000m:0.###} 秒") ||
                     !movie.Focus(FocusState.Programmatic))

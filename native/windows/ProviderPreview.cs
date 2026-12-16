@@ -51,18 +51,30 @@ internal static class ProviderPreview
     internal static bool CanPlay(CatalogItem item) =>
         item is { Id: "a", Type: "Movie", Library.Id: "films" } && item.Library.Owner.OwnsView(item.Library);
 
-    private static async Task<IReadOnlyList<ResumeItem>> ReadFeedAsync(FixtureSession account, CancellationToken cancel)
+    private static async Task<FixtureSession> HistoryAccountAsync(string endpoint, CancellationToken cancel,
+        FixtureLogin login)
     {
-        // The two synthetic logins must represent the same account. Never show a guest's rows.
+        var account = await AuthenticateAsync(endpoint, cancel, login);
         if (account.Provider != 1 || account.UserId != "fixture-user-id") throw new UnauthorizedAccessException();
-        var feed = await ListFixtureResumeAsync(account, Deadline, cancel);
-        cancel.ThrowIfCancellationRequested();
-        if (feed.Result == Result.Rejected) throw new UnauthorizedAccessException();
-        return feed.Items ?? throw new InvalidDataException($"继续观看读取失败：{feed.Result}。");
+        return account;
     }
 
-    internal static async Task<IReadOnlyList<ResumeItem>> LoadResumeAsync(string endpoint, CancellationToken cancel) =>
-        await ReadFeedAsync(await AuthenticateAsync(endpoint, cancel, FixtureLogin.Primary), cancel);
+    internal readonly record struct History(
+        (Result Result, IReadOnlyList<ResumeItem>? Items) Resume,
+        (Result Result, IReadOnlyList<PlayedItem>? Items) Played);
+
+    internal static async Task<History> LoadHistoryAsync(string endpoint, CancellationToken cancel)
+    {
+        var account = await HistoryAccountAsync(endpoint, cancel, FixtureLogin.Primary);
+        var resume = ListFixtureResumeAsync(account, Deadline, cancel);
+        var played = ListFixturePlayedAsync(account, Deadline, cancel);
+        await Task.WhenAll(resume, played);
+        cancel.ThrowIfCancellationRequested();
+        var history = new History(await resume, await played);
+        if (history.Resume.Result == Result.Rejected || history.Played.Result == Result.Rejected)
+            throw new UnauthorizedAccessException();
+        return history;
+    }
 
     internal static bool CanResume(ResumeItem row) => row is { Id: "a", Type: "Movie" };
 
@@ -71,9 +83,12 @@ internal static class ProviderPreview
         // A list entry is not a playback capability. Re-read membership under a fresh login, then
         // bind the current catalog's own item (and version), never the feed's cached time or title.
         if (!CanResume(row)) throw new InvalidDataException("此记录不支持测试播放。");
-        var account = await AuthenticateAsync(endpoint, cancel, FixtureLogin.ReturningClient);
-        var feed = await ReadFeedAsync(account, cancel);
-        if (!feed.Any(current => current.Id == row.Id && current.Type == row.Type))
+        var account = await HistoryAccountAsync(endpoint, cancel, FixtureLogin.ReturningClient);
+        var feed = await ListFixtureResumeAsync(account, Deadline, cancel);
+        cancel.ThrowIfCancellationRequested();
+        if (feed.Result == Result.Rejected) throw new UnauthorizedAccessException();
+        if (feed.Items is null) throw new InvalidDataException($"继续观看读取失败：{feed.Result}。");
+        if (!feed.Items.Any(current => current.Id == row.Id && current.Type == row.Type))
             throw new InvalidDataException("此记录已更新，请刷新继续观看。");
         var catalog = await LoadCatalogAsync(account, cancel);
         var item = catalog.SingleOrDefault(current => current.Id == row.Id && current.Type == row.Type && CanPlay(current))

@@ -422,31 +422,46 @@ class MainActivity : ComponentActivity() {
         refreshHistory(library)
     }
 
+    // Only display data is retained during a same-binding refresh. A stale
+    // resume section never retains its old playback capability.
+    private var resumeRows = emptyList<PreviewLibrary.ResumeRow>()
+    private var playedRows = emptyList<CatalogRefresh.Row>()
+
     private fun refreshHistory(library: PreviewLibrary) {
         status.setText(R.string.history_loading)
-        readPreview(library, library::fetchResume) { feed, epoch ->
-            if (feed == null) {
-                // Keep this account's visible rows, but the old login is no longer valid.
-                status.setText(R.string.history_failed)
-            } else renderHistory(feed, library, epoch)
+        readPreview(library, library::fetchHistory) { history, epoch ->
+            if (history == null) {
+                // Unverified identity (including rejected login): clear both sections.
+                resumeRows = emptyList()
+                playedRows = emptyList()
+            } else {
+                history.resume?.let { resumeRows = it.rows }
+                history.played?.let { playedRows = it }
+            }
+            renderHistory(history, library, epoch)
         }
     }
 
-    private fun renderHistory(feed: PreviewLibrary.ResumeFeed, library: PreviewLibrary, epoch: Int) {
+    private fun renderHistory(history: PreviewLibrary.History?, library: PreviewLibrary, epoch: Int) {
         val panel = previewItems
         val refresh = panel.getChildAt(0)
         val previousId = previewFocus?.tag
         val restore = panel.hasFocus()
         if (restore) refresh.requestFocus()
         panel.removeViews(1, panel.childCount - 1)
-        val summary = if (feed.rows.isEmpty()) getString(R.string.history_empty)
-            else getString(R.string.history_count, feed.rows.size)
+        val summary = when {
+            history == null || history.resume == null && history.played == null -> getString(R.string.history_failed)
+            history.resume == null -> getString(R.string.history_resume_failed, playedRows.size)
+            history.played == null -> getString(R.string.history_played_failed, resumeRows.size)
+            resumeRows.isEmpty() && playedRows.isEmpty() -> getString(R.string.history_empty)
+            else -> getString(R.string.history_count, resumeRows.size, playedRows.size)
+        }
         status.text = summary
-        feed.rows.forEachIndexed { index, row ->
+        resumeRows.forEachIndexed { index, row ->
             val id = if (index == 0) R.id.history_first else View.generateViewId()
             val caption = getString(R.string.history_position, row.item.title, row.positionMs * 100 / row.durationMs)
             panel.addView(catalogButton(id, caption).apply {
-                tag = row.item.id
+                tag = "resume:${row.item.id}"
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.END
                 setOnFocusChangeListener { _, focused ->
@@ -457,17 +472,38 @@ class MainActivity : ComponentActivity() {
                 }
                 setOnClickListener {
                     if (parent !== panel || previewLibrary !== library || previewReading) return@setOnClickListener
-                    val choice = feed.choice
+                    val choice = history?.resume?.choice
                     when {
-                        epoch != previewEpoch -> refreshHistory(library)
+                        epoch != previewEpoch || history?.resume == null -> refreshHistory(library)
                         choice == null || !choice.matches(row.item) -> status.setText(R.string.preview_catalog_unavailable)
                         else -> openPreviewMovie(library, choice, row.item)
                     }
                 }
             })
         }
+        playedRows.forEachIndexed { index, row ->
+            // Focusable so the remote can scroll the entire list, never a playback button.
+            panel.addView(TextView(this).apply {
+                id = if (index == 0) R.id.history_played_first else View.generateViewId()
+                tag = "played:${row.id}"
+                text = getString(R.string.history_played, row.title)
+                setTextColor(-1)
+                setBackgroundResource(R.drawable.home_tab)
+                isFocusable = true
+                gravity = android.view.Gravity.CENTER
+                minimumHeight = (48 * resources.displayMetrics.density).toInt()
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setOnFocusChangeListener { _, focused ->
+                    if (focused) {
+                        previewFocus = this
+                        if (epoch == previewEpoch) status.text = summary
+                    }
+                }
+            })
+        }
         linkLibraryFocus(panel, TvShellPage.HISTORY)
-        // Follow the item, not its old rank; never pull focus away from the tab strip.
+        // Follow the entry within its section. The same ID can occur in both windows.
         val target = previousId?.let { panel.findViewWithTag<View>(it) } ?: panel.getChildAt(1) ?: refresh
         previewFocus = target
         if (restore) target.requestFocus()
@@ -630,6 +666,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun clearPreviewPanel() {
+        resumeRows = emptyList()
+        playedRows = emptyList()
         previewReading = false
         previewLaunch = null
         previewCatalogOpen = false

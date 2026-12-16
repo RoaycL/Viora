@@ -91,7 +91,7 @@ internal static class ProviderDiscovery
     {
         Discovery, SignIn, Views, Items, PlaybackInfo, Progress,
 #if DEBUG
-        ResumeFeed,
+        ResumeFeed, PlayedFeed,
 #endif
     }
     internal sealed class LibraryView(string id, string name, FixtureSession owner, long revision)
@@ -290,6 +290,124 @@ internal static class ProviderDiscovery
 
     internal readonly record struct ResumeItem(string Id, string Name, string Type, long PositionMs, long DurationMs);
 
+    internal readonly record struct PlayedItem(string Id, string Name, string? SeriesName, int? Year);
+
+    private static bool Scoped(JsonElement obj, FixtureSession account) => !obj.TryGetProperty("UserId", out _) ||
+        (TryText(obj, "UserId", out var user) && user == account.UserId);
+
+    private static bool HistoryPage(JsonElement root, FixtureSession account, Operation operation, out JsonElement items)
+    {
+        int total = TryUnique(root, "TotalRecordCount", out var value) && value.ValueKind == JsonValueKind.Number &&
+            value.TryGetInt32(out int parsed) ? parsed : -1;
+        int count = TryUnique(root, "Items", out items) && items.ValueKind == JsonValueKind.Array
+            ? items.GetArrayLength() : -1;
+        // The raw count is bounded before deduplication. Neither feed is an exhaustive catalog.
+        return Scoped(root, account) && (operation == Operation.ResumeFeed
+            ? ResumeFeedShape(200, total, count) == 0
+            : count <= 60 && CatalogPage(200, 0, -1, total, count) >= 0);
+    }
+
+    private static bool HistoryRow(JsonElement row, FixtureSession account, HashSet<string> seen,
+        out string id, out string name, out string type, out JsonElement data, out bool played)
+    {
+        id = name = type = "";
+        data = default;
+        played = false;
+        if (row.ValueKind != JsonValueKind.Object || !Scoped(row, account) || !TryText(row, "Id", out id) ||
+            id.Length > 128 || !seen.Add(id) || !TryText(row, "Name", out name) || !TryText(row, "Type", out type) ||
+            type is not ("Movie" or "Episode") ||
+            !TryUnique(row, "UserData", out data) || data.ValueKind != JsonValueKind.Object || !Scoped(data, account) ||
+            !TryUnique(data, "Played", out var flag) || flag.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            return false;
+        foreach (char c in id)
+            if (!char.IsAsciiLetterOrDigit(c) && c is not ('_' or '-')) return false;
+        played = flag.GetBoolean();
+        return true;
+    }
+
+    private static readonly string[] MovieProviders = ["Tmdb", "Imdb", "Tvdb"];
+
+    // This is not search grouping: don't merge different movie years or episodes across series.
+    private static bool PlayedKey(JsonElement row, string type, string name,
+        out string key, out string? series, out int? year)
+    {
+        key = "";
+        series = null;
+        year = null;
+        if (type == "Episode")
+        {
+            if (row.TryGetProperty("SeriesName", out _))
+            {
+                if (!TryUnique(row, "SeriesName", out var label)) return false;
+                if (label.ValueKind != JsonValueKind.Null &&
+                    !(label.ValueKind == JsonValueKind.String && label.ValueEquals("")) &&
+                    !TryText(row, "SeriesName", out series)) return false;
+            }
+            string? identity = series;
+            if (identity is null && !TryText(row, "SeriesId", out identity)) return false;
+            key = "ep:" + identity;
+            return true;
+        }
+        if (row.TryGetProperty("ProductionYear", out _))
+        {
+            if (!TryUnique(row, "ProductionYear", out var value) || value.ValueKind != JsonValueKind.Number ||
+                !value.TryGetInt32(out int parsed) || parsed is < 1 or > 9999) return false;
+            year = parsed;
+        }
+        if (row.TryGetProperty("ProviderIds", out _))
+        {
+            if (!TryUnique(row, "ProviderIds", out var ids) || ids.ValueKind != JsonValueKind.Object) return false;
+            foreach (string field in MovieProviders)
+            {
+                string alias = field.ToLowerInvariant();
+                bool primary = ids.TryGetProperty(field, out _);
+                bool alternate = ids.TryGetProperty(alias, out _);
+                if (!primary && !alternate) continue;
+                if (primary && alternate || !TryUnique(ids, primary ? field : alias, out var value)) return false;
+                if (value.ValueKind == JsonValueKind.String && value.ValueEquals("")) continue;
+                if (!TryText(ids, primary ? field : alias, out var providerId)) return false;
+                key = field + ":" + providerId;
+                return true;
+            }
+        }
+        // Synthetic title fallback only. Full traditional/simplified conversion remains outside this pilot.
+        var normalized = new StringBuilder();
+        foreach (var rune in name.EnumerateRunes())
+        {
+            Rune half = rune.Value is >= 0xff01 and <= 0xff5e ? new Rune(rune.Value - 0xfee0) : rune;
+            if (!Rune.IsWhiteSpace(half) && !Rune.IsPunctuation(half) && !Rune.IsSymbol(half))
+                normalized.Append(Rune.ToLowerInvariant(half).ToString());
+        }
+        key = FormattableString.Invariant($"title:{normalized}:{year}");
+        return normalized.Length > 0;
+    }
+
+    internal static async Task<(Result Result, IReadOnlyList<PlayedItem>? Items)> ListFixturePlayedAsync(
+        FixtureSession session, TimeSpan deadline, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        if (session.Provider != 1) return (Result.WrongProvider, null);
+        var (result, json) = await RequestAsync(session.Origin, session.Provider,
+            Operation.PlayedFeed, session, deadline, cancel);
+        using var reply = json;
+        if (reply is null) return (result, null);
+        if (!HistoryPage(reply.RootElement, session, Operation.PlayedFeed, out var items))
+            return (Result.InvalidResponse, null);
+
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var titles = new HashSet<string>(StringComparer.Ordinal);
+        var staged = new List<PlayedItem>(items.GetArrayLength());
+        foreach (var row in items.EnumerateArray())
+        {
+            if (!HistoryRow(row, session, seen, out var id, out var name, out var type, out _, out bool played) ||
+                !played || !PlayedKey(row, type, name, out var key, out var series, out var year))
+                return (Result.InvalidResponse, null);
+            if (titles.Add(key)) staged.Add(new(id, name, series, year));
+        }
+        cancel.ThrowIfCancellationRequested();
+        return (Result.Identified, staged.AsReadOnly());
+    }
+
     // A read-only first page, not a catalog selection. Never request playback tickets for the rows.
     internal static async Task<(Result Result, IReadOnlyList<ResumeItem>? Items)> ListFixtureResumeAsync(
         FixtureSession session, TimeSpan deadline, CancellationToken cancel)
@@ -300,33 +418,19 @@ internal static class ProviderDiscovery
             Operation.ResumeFeed, session, deadline, cancel);
         using var reply = json;
         if (reply is null) return (result, null);
-        var root = reply.RootElement;
-        int total = TryUnique(root, "TotalRecordCount", out var value) && value.ValueKind == JsonValueKind.Number &&
-            value.TryGetInt32(out int parsed) ? parsed : -1;
-        int count = TryUnique(root, "Items", out var items) && items.ValueKind == JsonValueKind.Array
-            ? items.GetArrayLength() : -1;
-        bool Scoped(JsonElement obj) => !obj.TryGetProperty("UserId", out _) ||
-            (TryText(obj, "UserId", out var user) && user == session.UserId);
-        if (ResumeFeedShape(200, total, count) != 0 || !Scoped(root)) return (Result.InvalidResponse, null);
-
-        var staged = new List<ResumeItem>(count);
+        if (!HistoryPage(reply.RootElement, session, Operation.ResumeFeed, out var items))
+            return (Result.InvalidResponse, null);
+        var staged = new List<ResumeItem>(items.GetArrayLength());
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var row in items.EnumerateArray())
         {
-            if (row.ValueKind != JsonValueKind.Object || !Scoped(row) || !TryText(row, "Id", out var id) ||
-                id.Length > 128 || !seen.Add(id) ||
-                !TryText(row, "Name", out var name) || !TryText(row, "Type", out var type) ||
-                type is not ("Movie" or "Episode") ||
+            if (!HistoryRow(row, session, seen, out var id, out var name, out var type, out var data, out bool played) ||
                 !TryUnique(row, "RunTimeTicks", out var runtime) || runtime.ValueKind != JsonValueKind.Number ||
                 !runtime.TryGetInt64(out long duration) || duration < TimeSpan.TicksPerMillisecond ||
-                !TryUnique(row, "UserData", out var data) || data.ValueKind != JsonValueKind.Object || !Scoped(data) ||
-                !TryUnique(data, "Played", out var played) || played.ValueKind is not (JsonValueKind.True or JsonValueKind.False) ||
                 !TryUnique(data, "PlaybackPositionTicks", out var ticks) || ticks.ValueKind != JsonValueKind.Number ||
                 !ticks.TryGetInt64(out long position) || position < 0 || position > duration)
                 return (Result.InvalidResponse, null);
-            foreach (char c in id)
-                if (!char.IsAsciiLetterOrDigit(c) && c is not ('_' or '-')) return (Result.InvalidResponse, null);
-            if (played.GetBoolean() || position == 0) continue;
+            if (played || position == 0) continue;
             long durationMs = duration / TimeSpan.TicksPerMillisecond;
             long positionMs = SeekPosition.ProviderResumeMs(position, durationMs, true);
             if (positionMs <= 0) return (Result.InvalidResponse, null);
@@ -620,12 +724,15 @@ internal static class ProviderDiscovery
         if (length <= 0 || length > output.Length) return (Result.InvalidEndpoint, null);
         var target = new Uri(origin, Encoding.ASCII.GetString(output, 0, length));
 #if DEBUG
-        if (operation == Operation.ResumeFeed)
+        if (operation is Operation.ResumeFeed or Operation.PlayedFeed)
         {
             // Keep the Rust-validated server prefix and account segment; only replace the fixed leaf.
             if (!target.AbsolutePath.EndsWith("/Views", StringComparison.Ordinal))
                 return (Result.InvalidEndpoint, null);
-            target = new Uri(target, "Items/Resume?Limit=20&MediaTypes=Video&Fields=UserData,UserDataPlayCount,UserDataLastPlayedDate");
+            target = new Uri(target, operation == Operation.ResumeFeed
+                ? "Items/Resume?Limit=20&MediaTypes=Video&Fields=UserData,UserDataPlayCount,UserDataLastPlayedDate"
+                : "Items?Recursive=true&IncludeItemTypes=Movie,Episode&Filters=IsPlayed&StartIndex=0&Limit=60" +
+                  "&SortBy=DatePlayed&SortOrder=Descending&Fields=UserData,ProviderIds,ProductionYear,SeriesName,SeriesId");
         }
 #endif
         if (!SameOrigin(origin, target))
@@ -644,8 +751,18 @@ internal static class ProviderDiscovery
         try
         {
             using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, budget.Token);
-            if (response.StatusCode != HttpStatusCode.OK) return (Result.Rejected, null);
             int maxResponse = operation == Operation.Items ? MaxItemsResponse : MaxResponse;
+#if DEBUG
+            if (operation == Operation.PlayedFeed) maxResponse = MaxItemsResponse;
+            if (operation is Operation.ResumeFeed or Operation.PlayedFeed or Operation.SignIn)
+            {
+                if ((int)response.StatusCode is 408 or 429 or >= 500) return (Result.Unavailable, null);
+                if (operation != Operation.SignIn &&
+                    response.StatusCode is not (HttpStatusCode.OK or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden))
+                    return (Result.InvalidResponse, null);
+            }
+#endif
+            if (response.StatusCode != HttpStatusCode.OK) return (Result.Rejected, null);
             long? declared = response.Content.Headers.ContentLength;
             if (declared > maxResponse) return (Result.InvalidResponse, null);
             using var stream = await response.Content.ReadAsStreamAsync(budget.Token);

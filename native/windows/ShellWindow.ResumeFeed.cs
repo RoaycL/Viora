@@ -22,41 +22,66 @@ internal sealed partial class ShellWindow
 
     private Button AddResumeSection(Panel body, string endpoint)
     {
-        var refresh = new Button { Content = "刷新继续观看", FontFamily = BodyFont };
+        var refresh = new Button { Content = "刷新观看记录", FontFamily = BodyFont };
         var notice = new TextBlock { FontFamily = BodyFont, Foreground = Secondary, TextWrapping = TextWrapping.Wrap };
         AutomationProperties.SetLiveSetting(notice, AutomationLiveSetting.Polite);
         var rows = new StackPanel { Spacing = 8 };
+        var playedNotice = new TextBlock { FontFamily = BodyFont, Foreground = Secondary, TextWrapping = TextWrapping.Wrap };
+        AutomationProperties.SetLiveSetting(playedNotice, AutomationLiveSetting.Polite);
+        var playedRows = new StackPanel { Spacing = 8 };
+        AutomationProperties.SetAutomationId(rows, "ResumeRows");
+        AutomationProperties.SetAutomationId(playedRows, "PlayedRows");
         body.Children.Add(new TextBlock { Text = "继续观看 · 模拟 Emby", FontFamily = BodyFont, Foreground = White, FontSize = 24 });
         body.Children.Add(refresh);
         body.Children.Add(notice);
         body.Children.Add(rows);
+        body.Children.Add(new TextBlock { Text = "最近看过", FontFamily = BodyFont, Foreground = White, FontSize = 24 });
+        body.Children.Add(playedNotice);
+        body.Children.Add(playedRows);
         string summary = "";
         bool busy = false;
+
+        void ClearHistory(string reason)
+        {
+            rows.Children.Clear();
+            playedRows.Children.Clear();
+            summary = notice.Text = reason;
+            playedNotice.Text = "";
+        }
 
         bool Current(CancellationToken cancel)
         {
             if (cancel.IsCancellationRequested || _exiting || _selected != ShellPage.History) return false;
             if (ResumeEndpoint() == endpoint) return true;
-            rows.Children.Clear();
-            summary = notice.Text = "模拟服务已更改，请重新进入观看记录。";
+            ClearHistory("模拟服务已更改，请重新进入观看记录。");
             return false;
         }
 
-        void Failed(Exception error)
+        static void DisableResumeRows(StackPanel section)
+        {
+            foreach (var row in section.Children)
+                if (row is Button button) button.IsEnabled = false;
+        }
+
+        void Failed(Exception error, bool refreshing = false)
         {
             if (error is UnauthorizedAccessException)
             {
-                rows.Children.Clear();
-                summary = notice.Text = "测试账号已失效，请重新进入观看记录。";
+                ClearHistory("测试账号已失效，请重新进入观看记录。");
                 return;
             }
             notice.Text = error is InvalidDataException ? error.Message : $"无法读取测试服务。 (0x{error.HResult:X8})";
+            if (refreshing)
+            {
+                DisableResumeRows(rows);
+                playedNotice.Text = playedRows.Children.Count > 0 ? "同步失败，仍显示上次结果。" : "同步失败，请刷新观看记录。";
+            }
             if (rows.Children.Count > 0) notice.Text += " 仍显示上次结果。";
         }
 
         async Task PlayAsync(Button source, ProviderDiscovery.ResumeItem row)
         {
-            if (busy || !source.IsLoaded || !rows.Children.Contains(source) || _resumeStop is null) return;
+            if (busy || !source.IsEnabled || !source.IsLoaded || !rows.Children.Contains(source) || _resumeStop is null) return;
             var cancel = _resumeStop.Token;
             if (!Current(cancel)) return;
             if (_playerWindow is not null)
@@ -86,6 +111,14 @@ internal sealed partial class ShellWindow
             finally { if (!cancel.IsCancellationRequested) busy = false; }
         }
 
+        static string SectionFailed(StackPanel section, ProviderDiscovery.Result reason)
+        {
+            if (reason is not (ProviderDiscovery.Result.Unavailable or ProviderDiscovery.Result.TimedOut))
+                section.Children.Clear();
+            DisableResumeRows(section);
+            return $"读取失败：{reason}。" + (section.Children.Count > 0 ? " 仅显示上次结果，请刷新。" : " 请刷新观看记录。");
+        }
+
         async Task RefreshAsync()
         {
             _resumeStop?.Cancel();
@@ -96,10 +129,28 @@ internal sealed partial class ShellWindow
             try
             {
                 if (!Current(cancel)) return;
-                notice.Text = "正在读取继续观看…";
+                notice.Text = playedNotice.Text = "同步中…";
                 if ((_playerWindow?.CatalogStopReport ?? _catalogStopReport) is { } report) await report.WaitAsync(cancel);
-                var items = await Task.Run(() => ProviderPreview.LoadResumeAsync(endpoint, cancel), cancel);
+                var history = await Task.Run(() => ProviderPreview.LoadHistoryAsync(endpoint, cancel), cancel);
                 if (!Current(cancel)) return;
+                if (history.Played.Items is { } played)
+                {
+                    playedRows.Children.Clear();
+                    foreach (var item in played)
+                    {
+                        var title = item.SeriesName is { } series ? $"{series} · {item.Name}" :
+                            item.Year is { } year ? $"{item.Name} ({year})" : item.Name;
+                        playedRows.Children.Add(new TextBlock { Text = title, FontFamily = BodyFont,
+                            Foreground = Secondary, TextTrimming = TextTrimming.CharacterEllipsis });
+                    }
+                    playedNotice.Text = played.Count == 0 ? "当前没有已看完的测试记录。" : $"{played.Count} 项 · 仅供查看。";
+                }
+                else playedNotice.Text = SectionFailed(playedRows, history.Played.Result);
+                if (history.Resume.Items is not { } items)
+                {
+                    summary = notice.Text = SectionFailed(rows, history.Resume.Result);
+                    return;
+                }
                 bool restore = _root.XamlRoot is { } root &&
                     IsDescendant(Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(root) as DependencyObject, rows);
                 rows.Children.Clear();
@@ -118,12 +169,12 @@ internal sealed partial class ShellWindow
                     rows.Children.Add(button);
                     resume = button;
                 }
-                summary = notice.Text = items.Count == 0 ? "当前没有可继续观看的测试记录。" : "最多显示 20 项，仅指定样片可播放。";
+                summary = notice.Text = items.Count == 0 ? "当前没有可继续观看的测试记录。" : $"{items.Count} 项 · 仅指定样片可播放。";
                 if (restore) (resume ?? refresh).Focus(FocusState.Programmatic);
             }
             catch (Exception error) when (error is not OutOfMemoryException)
             {
-                if (Current(cancel)) Failed(error);
+                if (Current(cancel)) Failed(error, refreshing: true);
             }
             finally { if (!cancel.IsCancellationRequested) busy = false; }
         }

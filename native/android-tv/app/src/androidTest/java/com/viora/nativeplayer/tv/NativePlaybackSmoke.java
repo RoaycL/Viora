@@ -66,7 +66,8 @@ public final class NativePlaybackSmoke extends Instrumentation {
             phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
             result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, network catalog rejected a failed second page and recovered on reopen, network catalog rendered from two pages, native fixture login and movie view binding verified, catalog-issued identity drove playback and stop, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay. Distinct nonzero account bookmarks survived ticket switching. Unknown provider progress allowed playback but preserved the previous bookmark; an explicit zero allowed stop reporting. D-pad reached catalog row 21 without refetch and Back restored library focus. Numpad 5 sought to 50% without starting playback. Media Stop discarded a pending seek and preserved the actual position. Continue Watching read the saved 125 ms without per-item requests and rejected incomplete or foreign feeds.\n"
-                    + "History D-pad resumed at 175 ms, saved 125 ms and restored row focus.\n");
+                    + "History D-pad resumed at 175 ms, saved 125 ms and restored row focus.\n"
+                    + "History: Resume first, Recently Played deduped, partial failure preserved, no extra playback requests.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception | LinkageError failure) {
@@ -205,6 +206,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 runSmoke((MainActivity) owner, clip, fixture);
             }
             verifyResumeFeed(clip);
+            verifyPlayedFeed(clip);
             verifyCatalogLoginFailures(clip);
             phase = "catalog exit after playback";
             sendBackPress();
@@ -252,10 +254,52 @@ public final class NativePlaybackSmoke extends Instrumentation {
         }
     }
 
+    private void verifyPlayedFeed(byte[] clip) throws Exception {
+        phase = "one History login, two independent bounded feeds";
+        try (var fixture = new LoopbackClip(clip)) {
+            var library = new PreviewLibrary(fixture.server.getLocalPort());
+            fixture.feedMode = LoopbackClip.FeedMode.FAILED;
+            fixture.playedBody = LoopbackClip.PLAYED_SAMPLE;
+            var history = library.fetchHistory();
+            require(history != null && history.getResume() == null && history.getPlayed().size() == 2
+                            && history.getPlayed().get(0).getId().equals("movie")
+                            && history.getPlayed().get(1).getId().equals("latest"),
+                    "a failed resume read hid played rows, or the wrong copies survived");
+            fixture.feedMode = LoopbackClip.FeedMode.OK;
+            fixture.playedBody = LoopbackClip.playedPage(60);
+            history = library.fetchHistory();
+            require(history != null && history.getPlayed().size() == 60 && history.getResume() != null,
+                    "60 played rows should be a valid first page");
+            String empty = LoopbackClip.EMPTY_PLAYED;
+            String padded = empty + " ".repeat(256 * 1024 - empty.length());
+            fixture.playedBody = padded;
+            history = library.fetchHistory();
+            require(history != null && history.getPlayed().isEmpty(), "exact byte limit rejected");
+            for (String invalid : new String[] {
+                    padded + " ", LoopbackClip.playedPage(61), empty.replace(":0", ":1"),
+                    LoopbackClip.PLAYED_SAMPLE.replace("\"Played\":true", "\"Played\":false"),
+                    LoopbackClip.PLAYED_SAMPLE.replace("\"Played\":true", "\"Other\":true"),
+                    LoopbackClip.PLAYED_SAMPLE.replace("\"older\"", "\"latest\"") }) {
+                fixture.playedBody = invalid;
+                history = library.fetchHistory();
+                require(history != null && history.getPlayed() == null && history.getResume() != null,
+                        "invalid played page published or discarded the valid resume section");
+            }
+            fixture.playedBody = LoopbackClip.PLAYED_SAMPLE.replace("\"Played\":true",
+                    "\"UserId\":\"guest\",\"Played\":true");
+            require(library.fetchHistory() == null, "wrong played owner retained a live History session");
+            require(fixture.auth.logins.get() == fixture.feedReads.get()
+                            && fixture.feedReads.get() == fixture.playedReads.get()
+                            && fixture.nonFeedRequests.get() == 0,
+                    "History fetched more than one login and two bounded windows per refresh");
+        }
+    }
+
     private void verifyHistory(MainActivity owner, byte[] clip) throws Exception {
         phase = "History failed, empty and successful refresh";
         try (var fixture = new LoopbackClip(clip)) {
             fixture.feedMode = LoopbackClip.FeedMode.FAILED;
+            fixture.playedBody = null;
             runOnMainSync(() -> owner.bindPreviewLibrary(new PreviewLibrary(fixture.server.getLocalPort())));
             sendBackPress();
             awaitTab(owner, R.string.nav_library);
@@ -267,15 +311,35 @@ public final class NativePlaybackSmoke extends Instrumentation {
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
             awaitShell(owner, R.string.nav_history, R.id.history_refresh);
             fixture.feedMode = LoopbackClip.FeedMode.EMPTY;
+            fixture.playedBody = LoopbackClip.EMPTY_PLAYED;
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
             awaitHistory(owner, R.string.history_empty, 0);
             awaitShell(owner, R.string.nav_history, R.id.history_refresh);
             fixture.feedMode = LoopbackClip.FeedMode.OK;
+            fixture.playedBody = LoopbackClip.PLAYED_SAMPLE;
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
             awaitHistory(owner, R.string.history_count, 50);
             awaitShell(owner, R.string.nav_history, R.id.history_first);
-            require(fixture.feedReads.get() == 3 && fixture.auth.logins.get() == 3 &&
+            require(fixture.feedReads.get() == 3 && fixture.playedReads.get() == 3 && fixture.auth.logins.get() == 3 &&
                     fixture.nonFeedRequests.get() == 0, "History negotiated playback before selection");
+
+            phase = "Recently Played is read-only and remains visible on transient failure";
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(owner, R.string.nav_history, R.id.history_played_first);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            awaitShell(owner, R.string.nav_history, R.id.history_played_first);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+            awaitShell(owner, R.string.nav_history, R.id.history_first);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+            awaitShell(owner, R.string.nav_history, R.id.history_refresh);
+            fixture.playedBody = null;
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            awaitHistory(owner, R.string.history_played_failed, 50);
+            awaitShell(owner, R.string.nav_history, R.id.history_first);
+            require(fixture.auth.logins.get() == 4 && fixture.feedReads.get() == 4
+                            && fixture.playedReads.get() == 4 && fixture.nonFeedRequests.get() == 0,
+                    "played selection created a playback or a partial failure retried automatically");
+            fixture.playedBody = LoopbackClip.PLAYED_SAMPLE;
 
             phase = "History movie selection uses newer progress, not the feed position";
             fixture.viewerTicks.set(1_750_000L);
@@ -293,8 +357,8 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 awaitStopReport(fixture);
                 awaitHistory(owner, R.string.history_count, 25);
                 awaitShell(owner, R.string.nav_history, R.id.history_first);
-                require(fixture.viewerTicks.get() == 1_250_000L && fixture.feedReads.get() == 4
-                                && fixture.auth.logins.get() == 4 && fixture.stopRequests.get() == 1,
+                require(fixture.viewerTicks.get() == 1_250_000L && fixture.feedReads.get() == 5
+                                && fixture.playedReads.get() == 5 && fixture.auth.logins.get() == 5 && fixture.stopRequests.get() == 1,
                         "History did not refresh exactly once after the committed stop");
             } finally {
                 fixture.release();
@@ -318,15 +382,22 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 var status = (TextView) owner.findViewById(R.id.status);
                 var first = (TextView) owner.findViewById(R.id.history_first);
                 var panel = (android.view.ViewGroup) owner.findViewById(R.id.preview_catalog_items);
-                ready.set(owner.getString(message, 1).contentEquals(status.getText()) &&
-                        (percent == 0 ? first == null : first != null && first.isShown() && panel.getChildCount() == 2
+                var played = (TextView) owner.findViewById(R.id.history_played_first);
+                ready.set(owner.getString(message, 1, 2).contentEquals(status.getText()) &&
+                        (percent == 0 ? first == null && played == null :
+                                first != null && first.isShown() && panel.getChildCount() == 4
+                                && panel.getChildAt(1) == first && panel.getChildAt(2) == played && played != null
+                                && !played.isClickable() && played.isFocusable()
+                                && owner.getString(R.string.history_played, "Fixture Live Movie").contentEquals(played.getText())
+                                && owner.getString(R.string.history_played, "Last Episode")
+                                        .contentEquals(((TextView) panel.getChildAt(3)).getText())
                                 && owner.getString(R.string.history_position, "Fixture Live Movie", percent)
                                         .contentEquals(first.getText())));
             });
             if (ready.get()) return;
             SystemClock.sleep(40);
         } while (SystemClock.uptimeMillis() < deadline);
-        throw new IllegalStateException("expected History status=" + owner.getString(message, 1) + ", progress=" + percent);
+        throw new IllegalStateException("expected History status=" + owner.getString(message, 1, 2) + ", progress=" + percent);
     }
 
     private void checkPreviewWindow(MainActivity owner, int first, int last) throws Exception {
@@ -349,7 +420,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
         int logins = fixture.auth.logins.get();
         int reads = fixture.feedReads.get();
         int other = fixture.nonFeedRequests.get();
-        var feed = new PreviewLibrary(fixture.server.getLocalPort()).fetchResume();
+        var feed = new PreviewLibrary(fixture.server.getLocalPort()).fetchHistory().getResume();
         require(feed != null && feed.getRows().size() == 1, "missing resume movie or leaked finished/start rows");
         var row = feed.getRows().get(0);
         require(row.getItem().equals(new CatalogRefresh.Row("movie", "Fixture Live Movie", "Movie"))
@@ -367,20 +438,21 @@ public final class NativePlaybackSmoke extends Instrumentation {
             var library = new PreviewLibrary(fixture.server.getLocalPort());
             requireResumeRow(fixture, 250L);
             fixture.feedMode = LoopbackClip.FeedMode.EMPTY;
-            var empty = library.fetchResume();
+            var empty = library.fetchHistory().getResume();
             require(empty != null && empty.getRows().isEmpty() && empty.getChoice() == null,
                     "empty resume feed was not authoritative");
             for (var mode : LoopbackClip.FeedMode.values()) {
                 if (mode == LoopbackClip.FeedMode.OK || mode == LoopbackClip.FeedMode.EMPTY) continue;
                 fixture.feedMode = mode;
                 int reads = fixture.feedReads.get();
-                require(library.fetchResume() == null && fixture.feedReads.get() == reads + 1,
+                var rejected = library.fetchHistory();
+                require((rejected == null || rejected.getResume() == null) && fixture.feedReads.get() == reads + 1,
                         "published an invalid or partial resume feed: " + mode);
             }
             fixture.feedMode = LoopbackClip.FeedMode.OK;
             fixture.auth.mode = CatalogLogin.Mode.FOREIGN_USER;
             int reads = fixture.feedReads.get();
-            require(library.fetchResume() == null && fixture.feedReads.get() == reads
+            require(library.fetchHistory() == null && fixture.feedReads.get() == reads
                             && fixture.nonFeedRequests.get() == 0 && fixture.auth.views.get() == 0,
                     "foreign login read a bookmark or resume list triggered follow-up requests");
             fixture.auth.mode = CatalogLogin.Mode.OK;
@@ -1429,6 +1501,46 @@ public final class NativePlaybackSmoke extends Instrumentation {
             return items.toString();
         }
 
+        final AtomicInteger playedReads = new AtomicInteger();
+        static final String EMPTY_PLAYED = "{\"TotalRecordCount\":0,\"Items\":[]}";
+        // The first movie also appears in Resume. Keep both sections independent.
+        static final String PLAYED_SAMPLE = """
+                {"TotalRecordCount":4,"Items":[
+                  {"Id":"movie","Type":"Movie","Name":"Fixture Live Movie","ProviderIds":{"Tmdb":"6"},
+                    "UserData":{"Played":true,"PlaybackPositionTicks":0}},
+                  {"Id":"latest","Type":"Episode","Name":"Last Episode","SeriesName":"Show",
+                    "UserData":{"Played":true}},
+                  {"Id":"older","Type":"Episode","Name":"Old Episode","SeriesName":"Show",
+                    "UserData":{"Played":true}},
+                  {"Id":"copy","Type":"Movie","Name":"Other Movie Version","ProviderIds":{"tmdb":"6"},
+                    "UserData":{"Played":true}}]}
+                """;
+        volatile String playedBody = EMPTY_PLAYED;
+
+        private static String playedPage(int count) {
+            var rows = new java.util.StringJoiner(",", "{\"TotalRecordCount\":" + count + ",\"Items\":[", "]}");
+            for (int i = 0; i < count; i++) {
+                rows.add("{\"Id\":\"film-" + i + "\",\"Type\":\"Movie\",\"Name\":\"Remake\","
+                        + "\"ProductionYear\":" + (1920 + i) + ",\"UserData\":{\"Played\":true}}");
+            }
+            return rows.toString();
+        }
+
+        private void servePlayed(String token, OutputStream out) throws Exception {
+            playedReads.incrementAndGet();
+            String content = playedBody;
+            if (!auth.acceptsTicket(token)) {
+                headers(out, "401 Unauthorized", 0, "", "application/json");
+            } else if (content == null) {
+                headers(out, "503 Service Unavailable", 0, "", "application/json");
+            } else {
+                byte[] body = content.getBytes(StandardCharsets.UTF_8);
+                headers(out, "200 OK", body.length, "", "application/json");
+                out.write(body);
+                out.flush();
+            }
+        }
+
         private void serveResumeFeed(String token, OutputStream out) throws Exception {
             feedReads.incrementAndGet();
             if (!auth.acceptsTicket(token)) {
@@ -1500,6 +1612,12 @@ public final class NativePlaybackSmoke extends Instrumentation {
             if (request.startsWith("GET /Users/viewer/Items/Resume?Limit=20&MediaTypes=Video"
                     + "&Fields=UserData,UserDataPlayCount,UserDataLastPlayedDate HTTP/")) {
                 serveResumeFeed(token, out);
+                return;
+            }
+            if (request.startsWith("GET /Users/viewer/Items?Recursive=true&IncludeItemTypes=Movie,Episode"
+                    + "&Filters=IsPlayed&StartIndex=0&Limit=60&SortBy=DatePlayed&SortOrder=Descending"
+                    + "&Fields=UserData,ProviderIds,ProductionYear,SeriesName,SeriesId HTTP/")) {
+                servePlayed(token, out);
                 return;
             }
             if (!request.startsWith("POST /Users/AuthenticateByName HTTP/")) nonFeedRequests.incrementAndGet();

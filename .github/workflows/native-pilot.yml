@@ -174,3 +174,28 @@ jobs:
           DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
           DOTNET_CLI_TELEMETRY_OPTOUT: '1'
         run: dotnet run --project native/windows/tests/FrameProbe/FrameProbe.csproj -- native/core/target/release/viora_core.dll native/fixtures/media/loopback.mp4
+      # Only this repository's draft pilot: native-pilot.yml is not on main for manual dispatch.
+      - name: Verify Debug WinUI History resume and return focus
+        if: >-
+          github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'native/windows-android-tv' && github.event.pull_request.draft
+        timeout-minutes: 7
+        shell: pwsh
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          $session = (Get-Process -Id $PID).SessionId
+          if ($session -le 0 -or -not [Environment]::UserInteractive) {
+            throw "WinUI History requires an interactive Windows desktop (session $session); no UI test ran."
+          }
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          # The harness closes each window and kills its own child on the 40-second timeout.
+          dotnet run --file native/windows/tests/VerifyEmbyPlayback.cs -- native/core/target/release/viora_core.dll native/fixtures/media/loopback.mp4 --window $app |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $marker = '^VIORA_WINUI_HISTORY: [1-9][0-9]* ms; focus returned to the selected movie\.$'
+          if (@($smoke | Where-Object { $_ -cmatch $marker }).Count -ne 1) {
+            throw 'Expected one saved Emby History resume and focus confirmation from the Debug window.'
+          }

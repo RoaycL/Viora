@@ -42,6 +42,11 @@ sealed class ProviderLoopbackFixture : IDisposable
     private readonly bool _withholdJellyfinStopAck;
     private readonly string? _previewResume;
     public ConcurrentQueue<(int Status, string Json)> ResumeFeedReplies { get; } = new();
+    public ConcurrentQueue<(int Status, string Json)> PlayedFeedReplies { get; } = new();
+    private int _playedFeedReads;
+    private int _loginCount;
+    public int PlayedFeedReads => Volatile.Read(ref _playedFeedReads);
+    public int LoginCount => Volatile.Read(ref _loginCount);
     public volatile bool ReturnForeignUser = false;
     public volatile bool HideCatalogMovie = false;
     private int _resumeFeedReads;
@@ -510,6 +515,35 @@ sealed class ProviderLoopbackFixture : IDisposable
                         await reply.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(info));
                         return;
                     }
+                    if (catalog && context.Request.QueryString["Filters"] is not null)
+                    {
+                        const string query = "?Recursive=true&IncludeItemTypes=Movie,Episode&Filters=IsPlayed&StartIndex=0" +
+                            "&Limit=60&SortBy=DatePlayed&SortOrder=Descending&Fields=UserData,ProviderIds,ProductionYear,SeriesName,SeriesId";
+                        if (!isEmby || context.Request.HasEntityBody || context.Request.Url.Query != query)
+                        {
+                            reply.StatusCode = 400;
+                            return;
+                        }
+                        Interlocked.Increment(ref _playedFeedReads);
+                        if (PlayedFeedReplies.TryDequeue(out var forced))
+                        {
+                            reply.StatusCode = forced.Status;
+                            json = forced.Json;
+                        }
+                        else if (fixtureUserId == "fixture-user-id")
+                            json = """
+                                {"TotalRecordCount":3,"Items":[
+                                  {"Id":"b","Type":"Movie","Name":"Second","ProductionYear":2025,
+                                   "ProviderIds":{"Tmdb":"42"},"UserData":{"Played":true,"PlaybackPositionTicks":0}},
+                                  {"Id":"ep2","Type":"Episode","Name":"第二集","SeriesName":"剧集","UserData":{"Played":true}},
+                                  {"Id":"ep1","Type":"Episode","Name":"第一集","SeriesName":"剧集","UserData":{"Played":true}}
+                                ]}
+                                """;
+                        else json = """{"TotalRecordCount":0,"Items":[]}""";
+                        reply.ContentType = "application/json";
+                        await reply.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(json));
+                        return;
+                    }
                     if (catalog)
                     {
                         var query = context.Request.QueryString;
@@ -577,6 +611,7 @@ sealed class ProviderLoopbackFixture : IDisposable
                     reply.StatusCode = 400;
                     return;
                 }
+                Interlocked.Increment(ref _loginCount);
                 if (scenario == "denied") { reply.StatusCode = 401; return; }
                 if (scenario == "redirect") { reply.Redirect(new Uri(BaseUri, "redirect-target").AbsoluteUri); return; }
                 if (scenario == "slow") await Task.Delay(1200);
@@ -590,7 +625,7 @@ sealed class ProviderLoopbackFixture : IDisposable
                     "oversize" => valid + new string(' ', 32 * 1024),
                     _ => fixtureLogin switch
                     {
-                        "fixture-returning" when ReturnForeignUser => """{"AccessToken":"fixture-other-token","User":{"Id":"fixture-other-id"}}""",
+                        "fixture-user" or "fixture-returning" when ReturnForeignUser => """{"AccessToken":"fixture-other-token","User":{"Id":"fixture-other-id"}}""",
                         "fixture-returning" => """{"AccessToken":"fixture-return-token","User":{"Id":"fixture-user-id"}}""",
                         "fixture-other" => """{"AccessToken":"fixture-other-token","User":{"Id":"fixture-other-id"}}""",
                         _ => valid,
