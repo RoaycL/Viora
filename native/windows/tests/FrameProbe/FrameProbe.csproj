@@ -8,6 +8,8 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../ProviderDiscovery.cs" Link="ProviderDiscovery.cs" />
+    <Compile Include="../../ProviderPreview.cs" Link="ProviderPreview.cs" />
+    <Compile Include="../../CatalogPreview.cs" Link="CatalogPreview.cs" />
     <Compile Include="../../ProviderPlaybackInfo.cs" Link="ProviderPlaybackInfo.cs" />
     <Compile Include="../ProviderLoopbackFixture.cs" Link="ProviderLoopbackFixture.cs" />
   </ItemGroup>

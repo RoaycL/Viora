@@ -80,6 +80,24 @@ if (missing != (ProviderDiscovery.Result.InvalidResponse, null))
     throw new InvalidDataException("Missing playback position was interpreted as a valid start.");
 await VerifyPlayerAsync("Jellyfin missing", missingBytes, missing, ResumeDisposition.InvalidProgress);
 
+// The Debug shell feeds authenticated provider bytes into an in-memory source, not the URL probe above.
+foreach (string provider in new[] { "emby", "jellyfin" })
+{
+    var catalog = await ProviderPreview.LoadAsync($"{provider}:{fixture.BaseUri.Port}", default);
+    var sample = await ProviderPreview.ReadSampleAsync(catalog.Single(ProviderPreview.CanPlay), default);
+    using var stream = new MemoryStream(sample, writable: false).AsRandomAccessStream();
+    using var source = MediaSource.CreateFromStream(stream, "video/mp4");
+    using var player = new MediaPlayer { IsVideoFrameServerEnabled = true, IsMuted = true, AutoPlay = false };
+    var frame = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    player.VideoFrameAvailable += (_, _) => frame.TrySetResult();
+    player.MediaFailed += (_, error) => frame.TrySetException(
+        new InvalidOperationException($"{provider} Debug stream: {error.Error}"));
+    player.Source = source;
+    player.Play();
+    await frame.Task.WaitAsync(TimeSpan.FromSeconds(15));
+    Console.WriteLine($"Windows {provider} Debug catalog: MediaPlayer frame from verified in-memory provider stream. No WinUI surface asserted.");
+}
+
 async Task<(ProviderDiscovery.FixtureSession Account, ProviderDiscovery.FixturePlayback Ticket, byte[] Bytes)>
     OpenFixtureAsync(Uri origin, int provider, ProviderDiscovery.FixtureLogin kind)
 {
