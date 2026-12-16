@@ -85,6 +85,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                     + "History: Resume first, Recently Played deduped, partial failure preserved, no extra playback requests.\n"
                     + "Favorites: complete pages grouped in order, failed and foreign pages rejected, D-pad browsing read-only.\n"
                     + "Downloads: exact local media source and nonblank Media3 frame, replacement and malformed metadata refused, D-pad focus restored.\n");
+            result.putString("viora_range_transfer", "passed");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception | LinkageError failure) {
@@ -437,11 +438,16 @@ public final class NativePlaybackSmoke extends Instrumentation {
             var second = root.resolve("second.captured.mp4");
             var corrupt = clip.clone();
             corrupt[corrupt.length - 1] ^= 1;
-            for (String item : List.of("first", "second", "bad-length", "unknown", "queued", "foreign", "duplicate")) {
+            phase = "Downloads: bounded Range transfer and staged commit";
+            RustCore.INSTANCE.checkAbi();
+            OfflineRangeSmoke.produceDownload(getTargetContext(), root, clip);
+            phase = "offline Downloads: reject invalid records and verify actual local files";
+            for (String item : List.of("first", "bad-length", "unknown", "queued", "foreign", "duplicate", "coexisting")) {
                 Files.write(root.resolve(item + ".captured.mp4"), clip, StandardOpenOption.CREATE_NEW);
             }
             Files.write(root.resolve("wrong-hash.captured.mp4"), corrupt, StandardOpenOption.CREATE_NEW);
             Files.write(root.resolve("uncommitted.captured.mp4.part"), clip, StandardOpenOption.CREATE_NEW);
+            Files.write(root.resolve("coexisting.captured.mp4.part"), clip, StandardOpenOption.CREATE_NEW);
             Files.createSymbolicLink(root.resolve("link.captured.mp4"), first.getFileName());
             long size = clip.length;
             String account = "fixture-viewer";
@@ -457,6 +463,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                     offlineRow("wrong-hash", account, "Changed same-size file", true, size, size, CLIP_HASH),
                     offlineRow("../first", account, "Traversal", true, size, size, CLIP_HASH),
                     offlineRow("uncommitted", account, "Only part exists", true, size, size, CLIP_HASH),
+                    offlineRow("coexisting", account, "Part coexists with final", true, size, size, CLIP_HASH),
                     offlineRow("link", account, "Symbolic link", true, size, size, CLIP_HASH),
                     duplicate, duplicate);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);

@@ -946,6 +946,71 @@ pub unsafe extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_favoritePr
     unsafe { viora_favorite_primary_from_java(env, rows, primary) }
 }
 
+/// Scalar transfer facts only. No result grants permission to play a file.
+#[no_mangle]
+pub extern "C" fn viora_range_status_v1(
+    status: i32,
+    partial: i64,
+    expected_total: i64,
+    start: i64,
+    end: i64,
+    range_total: i64,
+    content_length: i64,
+    strong_match: i32,
+    received: i64,
+    complete: i32,
+) -> i32 {
+    use crate::{download_range::Response, emby_playback::ResolveError};
+    if !matches!(strong_match, 0 | 1) {
+        return ResolveError::InvalidResponse as i32;
+    }
+    let body = match (received, complete) {
+        (-1, 0) => None,
+        (0.., 0 | 1) => Some((received, complete == 1)),
+        _ => return ResolveError::InvalidResponse as i32,
+    };
+    let range = (start, end, range_total);
+    Response {
+        status,
+        partial,
+        expected_total,
+        content_range: (range != (-1, -1, -1)).then_some(range),
+        content_length,
+        strong_match: strong_match == 1,
+    }
+    .decide(body)
+    .map_or_else(|err| err, |plan| plan as i32)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_rangeStatus(
+    _: *mut c_void,
+    _: *mut c_void,
+    status: i32,
+    partial: i64,
+    expected_total: i64,
+    start: i64,
+    end: i64,
+    range_total: i64,
+    content_length: i64,
+    strong_match: i32,
+    received: i64,
+    complete: i32,
+) -> i32 {
+    viora_range_status_v1(
+        status,
+        partial,
+        expected_total,
+        start,
+        end,
+        range_total,
+        content_length,
+        strong_match,
+        received,
+        complete,
+    )
+}
+
 /// Scalar restart facts only. IDs and verified file handles stay on the host.
 #[no_mangle]
 pub extern "C" fn viora_offline_status_v1(

@@ -12,6 +12,25 @@ int64_t viora_seek_ms_v1(int64_t base_ms, int64_t delta_ms, int64_t duration_ms)
 /* seekable must be 0/1; returns -1 otherwise. Never seek to a negative result. */
 int64_t viora_local_resume_ms_v1(int64_t stored_ms, int64_t duration_ms, int32_t seekable);
 
+/* One identity-encoded download. Host binds the committed prefix (partial)
+ * and known positive expected_total to the same server/account/item/source.
+ * Request bytes=partial- only if partial > 0. Recheck durable prefix on retry;
+ * an interrupted response's received count is not a committed offset.
+ * Require a single positive Content-Length; reject duplicate, malformed or
+ * multipart ranges. Content-Range bytes start-end/total inclusive; use three
+ * -1s only when absent. strong_match=1 only for the exact same strong ETag
+ * as sent in If-Range, else 0. Status: HTTP, -1 timeout, -2 cancel, -3 I/O.
+ * Preflight (received=-1, complete=0): 1 stage fresh (even after Range),
+ * 2 append suffix. Cap writes at content_length. Recheck identical facts
+ * with actual body bytes, complete=1 only on clean EOF, 0 on interruption.
+ * 3 means check whole-file digest, length and generation before atomic
+ * promotion; NEVER permission to play. Failures: negative ResolveError,
+ * -12 validator mismatch, -13 body mismatch/interrupted, -14 HTTP 416. */
+int32_t viora_range_status_v1(int32_t status, int64_t partial, int64_t expected_total,
+                             int64_t start, int64_t end, int64_t range_total,
+                             int64_t content_length, int32_t strong_match,
+                             int64_t received, int32_t complete);
+
 /* Offline restart observation, no file I/O. Host checks exact server,
  * account, item and source (identity: 0 mismatch, 1 match, 2 invalid).
  * saved: 0 queued, 1 downloading, 2 paused, 3 failed, 4 done.

@@ -1,0 +1,143 @@
+package com.viora.nativeplayer.tv;
+
+import android.content.Context;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongPredicate;
+
+import static com.viora.nativeplayer.tv.OfflineRangeFixture.Result.BODY;
+import static com.viora.nativeplayer.tv.OfflineRangeFixture.Result.INTEGRITY;
+import static com.viora.nativeplayer.tv.OfflineRangeFixture.Result.PAUSED;
+import static com.viora.nativeplayer.tv.OfflineRangeFixture.Result.READY;
+import static com.viora.nativeplayer.tv.OfflineRangeFixture.Result.RESPONSE;
+
+/** Fixed clip served on a fresh local port; no user input or provider calls. */
+final class OfflineRangeSmoke {
+    private static final int CUT = 1024;
+    private static final int SIZE = 2507;
+    private static final String ETAG = "\"viora-v1\"";
+    private static final String RANGE = "bytes 1024-2506/2507";
+    private static final LongPredicate NEVER = bytes -> false;
+    private static final String MEDIA = "second.captured.mp4";
+
+    private record Reply(String status, String range, String tag, int length, byte[] body) { }
+
+    static void produceDownload(Context context, Path root, byte[] clip) throws Exception {
+        require(clip.length == SIZE, "fixture clip size changed");
+        var prefix = Arrays.copyOf(clip, CUT);
+        var suffix = Arrays.copyOfRange(clip, CUT, SIZE);
+        var initial = new Reply("200 OK", null, ETAG, SIZE, prefix);
+        var valid = new Reply("206 Partial Content", RANGE, ETAG, suffix.length, suffix);
+        var part = root.resolve(MEDIA + ".part");
+        var finalPath = root.resolve(MEDIA);
+        require(exchange(new OfflineRangeFixture(context, root.toFile()), false, initial, bytes -> bytes == CUT)
+                == PAUSED, "initial transfer did not pause at the split");
+
+        // A new reader rehydrates from disk without a server, then waits for explicit resume.
+        var reopened = new OfflineRangeFixture(context, root.toFile());
+        require(reopened.pausedBytes() == CUT, "paused offset was not recovered after reopen");
+        requirePaused(part, finalPath, prefix);
+
+        var corrupt = clip.clone();
+        corrupt[corrupt.length - 1] ^= 1;
+        var badReplies = List.of(
+                new Reply("206 Partial Content", "bytes 1023-2506/2507", ETAG, 1484, new byte[0]),
+                new Reply("206 Partial Content", RANGE, "\"another\"", suffix.length, new byte[0]),
+                new Reply("416 Range Not Satisfiable", "bytes */2507", ETAG, 0, new byte[0]),
+                new Reply("206 Partial Content", RANGE, ETAG, suffix.length, Arrays.copyOf(suffix, 600)),
+                new Reply("200 OK", null, ETAG, SIZE, corrupt));
+        var expected = List.of(RESPONSE, RESPONSE, RESPONSE, BODY, INTEGRITY);
+        for (int i = 0; i < badReplies.size(); i++) {
+            var result = exchange(reopened, true, badReplies.get(i), NEVER);
+            require(result == expected.get(i), "negative Range case " + i + " returned " + result);
+            requirePaused(part, finalPath, prefix);
+        }
+        require(exchange(reopened, true, valid, NEVER) == READY, "valid range did not commit");
+        require(!Files.exists(part) && Files.size(finalPath) == SIZE, "valid Range left staging or wrong size");
+
+        // A complete 200 in reply to a resume must start at byte zero.
+        var restartRoot = Files.createDirectory(context.getFilesDir().toPath().resolve("viora-download-smoke-" + UUID.randomUUID()));
+        try {
+            var restart = new OfflineRangeFixture(context, restartRoot.toFile());
+            require(exchange(restart, false, initial, bytes -> bytes == CUT) == PAUSED, "restart setup did not pause");
+            require(exchange(restart, true, new Reply("200 OK", null, ETAG, SIZE, clip), NEVER) == READY,
+                    "fresh 200 response was not committed from byte zero");
+            require(!Files.exists(restartRoot.resolve(MEDIA + ".part"))
+                    && Arrays.equals(Files.readAllBytes(restartRoot.resolve(MEDIA)), Files.readAllBytes(finalPath)),
+                    "fresh 200 was appended or left an orphan prefix");
+        } finally {
+            try (var files = Files.newDirectoryStream(restartRoot)) {
+                for (var file : files) Files.delete(file);
+            }
+            Files.delete(restartRoot);
+        }
+    }
+
+    private static void requirePaused(Path part, Path finalPath, byte[] original) throws Exception {
+        require(!Files.exists(finalPath) && Files.size(part) == CUT && Arrays.equals(Files.readAllBytes(part), original),
+                "failed transfer changed the saved prefix or published media");
+        try (var staging = Files.newDirectoryStream(part.getParent(), "range-*.part")) {
+            require(!staging.iterator().hasNext(), "transfer leaked a staged file");
+        }
+    }
+
+    private static OfflineRangeFixture.Result exchange(OfflineRangeFixture transfer, boolean resume, Reply reply,
+                                                       LongPredicate pause) throws Exception {
+        try (var server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            server.setSoTimeout(2000);
+            var served = new FutureTask<Void>(() -> {
+                try (Socket socket = server.accept()) {
+                    socket.setSoTimeout(1500);
+                    var input = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
+                    require("GET /viora-download-fixture HTTP/1.1".equals(input.readLine()), "unexpected fixture request");
+                    var headers = new HashMap<String, String>();
+                    for (int i = 0; ; i++) {
+                        String line = input.readLine();
+                        require(line != null && i < 24, "incomplete fixture request");
+                        if (line.isEmpty()) break;
+                        int colon = line.indexOf(':');
+                        require(colon > 0 && headers.put(line.substring(0, colon).toLowerCase(java.util.Locale.ROOT),
+                                line.substring(colon + 1).trim()) == null, "ambiguous fixture request");
+                    }
+                    require("identity".equals(headers.get("accept-encoding")) && !headers.containsKey("authorization"),
+                            "fixture request did not isolate its representation and identity");
+                    require(resume
+                            ? "bytes=1024-".equals(headers.get("range")) && ETAG.equals(headers.get("if-range"))
+                            : !headers.containsKey("range") && !headers.containsKey("if-range"),
+                            "unexpected Range or If-Range in fixture request");
+                    var raw = "HTTP/1.1 " + reply.status + "\r\nConnection: close\r\nContent-Length: " + reply.length
+                            + "\r\nETag: " + reply.tag + "\r\n"
+                            + (reply.range == null ? "" : "Content-Range: " + reply.range + "\r\n") + "\r\n";
+                    var output = socket.getOutputStream();
+                    output.write(raw.getBytes(StandardCharsets.US_ASCII));
+                    output.write(reply.body);
+                    output.flush(); // Closing the socket deterministically truncates the specified cases.
+                }
+                return null;
+            });
+            var thread = new Thread(served, "viora-range-loopback");
+            thread.setDaemon(true);
+            thread.start();
+            var result = transfer.transfer(server.getLocalPort(), pause);
+            served.get(2, TimeUnit.SECONDS);
+            return result;
+        }
+    }
+
+    private static void require(boolean condition, String message) {
+        if (!condition) throw new IllegalStateException(message);
+    }
+}

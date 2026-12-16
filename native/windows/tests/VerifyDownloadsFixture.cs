@@ -1,6 +1,7 @@
 #!/usr/bin/env dotnet
 #:include ../CatalogPreview.cs
 #:include ../DownloadsFixture.cs
+#:include DownloadRangeLoopback.cs
 #:property PublishAot=false
 using System.Diagnostics;
 using System.Reflection.Metadata;
@@ -16,6 +17,7 @@ NativeLibrary.SetDllImportResolver(typeof(DownloadsFixture).Assembly, (name, _, 
     name == "viora_core" ? NativeLibrary.Load(library) : IntPtr.Zero);
 var clip = File.ReadAllBytes(args[1]);
 Check(CatalogPreview.IsFixtureClip(clip), "Expected the exact synthetic clip.");
+if (args.Length == 2) await DownloadRangeLoopback.VerifyAsync(clip);
 
 var temp = Directory.CreateTempSubdirectory("viora-winui-downloads-contract-");
 string index = Path.Combine(temp.FullName, DownloadsFixture.IndexFile);

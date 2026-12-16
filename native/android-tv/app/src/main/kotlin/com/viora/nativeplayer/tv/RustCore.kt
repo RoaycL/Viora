@@ -29,6 +29,11 @@ internal object RustCore {
     external fun offlineStatus(
         identity: Int, saved: Int, received: Long, total: Long, observed: Int, bytes: Long, verified: Int,
     ): Int
+    // Scalar policy for the Debug Downloads transfer; not playback authority.
+    external fun rangeStatus(
+        status: Int, partial: Long, expectedTotal: Long, start: Long, end: Long, rangeTotal: Long,
+        contentLength: Long, strongMatch: Int, received: Long, complete: Int,
+    ): Int
     external fun preferredSeekMs(seconds: Int): Long
     external fun playbackBufferBytes(
         requestedMiB: Int, heapBytes: Long, totalRamBytes: Long, lowRamDevice: Boolean, leanback: Boolean,

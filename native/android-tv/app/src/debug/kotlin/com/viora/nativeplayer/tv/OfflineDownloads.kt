@@ -178,6 +178,13 @@ internal class OfflineDownloads(private val activity: MainActivity) {
             // Only a direct, instrumentation-created child of internal filesDir is allowed.
             // O_NOFOLLOW refuses final symlinks; O_NONBLOCK avoids blocking before fstat on a FIFO.
             if (!OsConstants.S_ISDIR(Os.lstat(fixture.directory.path).st_mode)) return null
+            // Like Windows, fail closed if a part for this exact copy coexists.
+            try {
+                Os.lstat(file.path + ".part")
+                return null
+            } catch (absence: ErrnoException) {
+                if (absence.errno != OsConstants.ENOENT) return null
+            }
             val fd = Os.open(file.path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK, 0)
             try {
                 val stat = Os.fstat(fd)
