@@ -65,7 +65,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             verifyShell();
             phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
-            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, network catalog rejected a failed second page and recovered on reopen, network catalog rendered from two pages, native fixture login and movie view binding verified, catalog-issued identity drove playback and stop, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay. Distinct nonzero account bookmarks survived ticket switching. Unknown provider progress allowed playback but preserved the previous bookmark; an explicit zero allowed stop reporting. D-pad reached catalog row 21 without refetch and Back restored library focus.\n");
+            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, network catalog rejected a failed second page and recovered on reopen, network catalog rendered from two pages, native fixture login and movie view binding verified, catalog-issued identity drove playback and stop, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay. Distinct nonzero account bookmarks survived ticket switching. Unknown provider progress allowed playback but preserved the previous bookmark; an explicit zero allowed stop reporting. D-pad reached catalog row 21 without refetch and Back restored library focus. Numpad 5 sought to 50% without starting playback.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception | LinkageError failure) {
@@ -654,18 +654,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             player.pause();
             player.seekTo(125);
         });
-        var settled = new java.util.concurrent.atomic.AtomicBoolean();
-        long positionDeadline = SystemClock.uptimeMillis() + 4_000;
-        do {
-            runOnMainSync(() -> {
-                var player = view.getPlayer();
-                settled.set(player.getPlaybackState() == Player.STATE_READY && !player.getPlayWhenReady()
-                        && player.getCurrentPosition() == 125);
-            });
-            if (settled.get()) break;
-            SystemClock.sleep(30);
-        } while (SystemClock.uptimeMillis() < positionDeadline);
-        require(settled.get(), "cannot verify stop without a stable mid-clip position");
+        awaitPausedPosition(view, 125);
         // Media3 opens its controls on a paused seek. Close the controls, then close the player.
         awaitPlaybackControls(activity, view, true, Player.STATE_READY);
         sendBackPress();
@@ -673,6 +662,21 @@ public final class NativePlaybackSmoke extends Instrumentation {
         require(fixture.stopRequests.get() == 0, "hiding controls unexpectedly reported a stop");
         sendBackPress();
         awaitShell(owner, R.string.preview_catalog_card, R.id.preview_catalog_first);
+    }
+
+    private void awaitPausedPosition(PlayerView view, long expectedMs) {
+        var settled = new java.util.concurrent.atomic.AtomicBoolean();
+        long positionDeadline = SystemClock.uptimeMillis() + 4_000;
+        do {
+            runOnMainSync(() -> {
+                var player = view.getPlayer();
+                settled.set(player.getPlaybackState() == Player.STATE_READY && !player.getPlayWhenReady()
+                        && player.getCurrentPosition() == expectedMs);
+            });
+            if (settled.get()) break;
+            SystemClock.sleep(30);
+        } while (SystemClock.uptimeMillis() < positionDeadline);
+        require(settled.get(), "paused seek did not settle at " + expectedMs + " ms");
     }
 
     private void awaitStopReport(LoopbackClip fixture) {
@@ -820,7 +824,23 @@ public final class NativePlaybackSmoke extends Instrumentation {
             fixture.release();
             require(resumed.await(10, TimeUnit.SECONDS),
                     "reopened player did not apply the actual position saved at exit");
-            require(fixture.stopRequests.get() == 1, "reopening sent an extra stop report");
+            phase = "TV numpad percentage seek";
+            awaitPlaybackControls(activity, view, true);
+            runOnMainSync(() -> view.getPlayer().pause());
+            sendBackPress();
+            awaitPlaybackControls(activity, view, false);
+            var half = new java.util.concurrent.atomic.AtomicLong();
+            runOnMainSync(() -> {
+                half.set(view.getPlayer().getDuration() / 2);
+                long down = SystemClock.uptimeMillis();
+                activity.dispatchKeyEvent(new KeyEvent(down, down, KeyEvent.ACTION_DOWN,
+                        KeyEvent.KEYCODE_NUMPAD_5, 0, KeyEvent.META_NUM_LOCK_ON));
+                activity.dispatchKeyEvent(new KeyEvent(down, down, KeyEvent.ACTION_UP,
+                        KeyEvent.KEYCODE_NUMPAD_5, 0, KeyEvent.META_NUM_LOCK_ON));
+            });
+            require(half.get() > 0, "test movie duration unavailable");
+            awaitPausedPosition(view, half.get());
+            require(fixture.stopRequests.get() == 1, "reopening or seeking sent an extra stop report");
         } finally {
             fixture.release();
             runOnMainSync(() -> {

@@ -398,7 +398,13 @@ class PlaybackActivity : ComponentActivity() {
         if (sign != 0 && event.action == KeyEvent.ACTION_UP) seekPreview.release(sign)
         // Focused Media3 buttons own their arrows and OK. Do not seek while navigating.
         if (video.focusedChild != null) return routeKey(event)
-        if (sign != 0 || key in KeyEvent.KEYCODE_1..KeyEvent.KEYCODE_9) {
+        // Match PlayerPage._digitOf: TV accepts 1–9 on either row, never 0.
+        val digit = when (key) {
+            in KeyEvent.KEYCODE_1..KeyEvent.KEYCODE_9 -> key - KeyEvent.KEYCODE_0
+            in KeyEvent.KEYCODE_NUMPAD_1..KeyEvent.KEYCODE_NUMPAD_9 -> key - KeyEvent.KEYCODE_NUMPAD_0
+            else -> 0
+        }
+        if (sign != 0 || digit != 0) {
             if (event.action != KeyEvent.ACTION_DOWN) return true
             if (!player.isCurrentMediaItemSeekable) {
                 if (firstDown) Toast.makeText(this, R.string.cannot_seek, Toast.LENGTH_SHORT).show()
@@ -406,7 +412,7 @@ class PlaybackActivity : ComponentActivity() {
                 seekPreview.step(player.currentPosition, player.duration, sign, !firstDown, event.eventTime)
                     ?.let(::showPreview)
             } else if (firstDown) {
-                seekPreview.tenth(key - KeyEvent.KEYCODE_0, player.duration)?.let(::showPreview)
+                seekPreview.tenth(digit, player.duration)?.let(::showPreview)
                     ?: Toast.makeText(this, R.string.duration_unknown, Toast.LENGTH_SHORT).show()
             }
             return true
