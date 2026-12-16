@@ -65,7 +65,8 @@ public final class NativePlaybackSmoke extends Instrumentation {
             verifyShell();
             phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
-            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, network catalog rejected a failed second page and recovered on reopen, network catalog rendered from two pages, native fixture login and movie view binding verified, catalog-issued identity drove playback and stop, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay. Distinct nonzero account bookmarks survived ticket switching. Unknown provider progress allowed playback but preserved the previous bookmark; an explicit zero allowed stop reporting. D-pad reached catalog row 21 without refetch and Back restored library focus. Numpad 5 sought to 50% without starting playback. Media Stop discarded a pending seek and preserved the actual position. Continue Watching read the saved 125 ms without per-item requests and rejected incomplete or foreign feeds.\n");
+            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, network catalog rejected a failed second page and recovered on reopen, network catalog rendered from two pages, native fixture login and movie view binding verified, catalog-issued identity drove playback and stop, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay. Distinct nonzero account bookmarks survived ticket switching. Unknown provider progress allowed playback but preserved the previous bookmark; an explicit zero allowed stop reporting. D-pad reached catalog row 21 without refetch and Back restored library focus. Numpad 5 sought to 50% without starting playback. Media Stop discarded a pending seek and preserved the actual position. Continue Watching read the saved 125 ms without per-item requests and rejected incomplete or foreign feeds.\n"
+                    + "History D-pad resumed at 175 ms, saved 125 ms and restored row focus.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception | LinkageError failure) {
@@ -167,7 +168,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             awaitShell(activity, R.string.nav_library, R.id.preview_catalog_card);
             byte[] clip = loadClip();
             try (var fixture = new LoopbackClip(clip)) {
-                runOnMainSync(() -> ((MainActivity) owner).previewLibrary = new PreviewLibrary(fixture.server.getLocalPort()));
+                runOnMainSync(() -> ((MainActivity) owner).bindPreviewLibrary(new PreviewLibrary(fixture.server.getLocalPort())));
                 phase = "native network catalog failed second page";
                 fixture.failPreviewSecondPage = true;
                 sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
@@ -202,14 +203,15 @@ public final class NativePlaybackSmoke extends Instrumentation {
                         "failed and successful catalog attempts did not each request two pages");
                 phase = "provider fixture and playback frame";
                 runSmoke((MainActivity) owner, clip, fixture);
-                runOnMainSync(() -> ((MainActivity) owner).previewLibrary = null);
             }
             verifyResumeFeed(clip);
             verifyCatalogLoginFailures(clip);
             phase = "catalog exit after playback";
             sendBackPress();
             awaitShell(activity, R.string.nav_library, R.id.preview_catalog_card);
+            runOnMainSync(() -> ((MainActivity) owner).bindPreviewLibrary(null));
             verifyPagedPreview((MainActivity) owner, clip);
+            verifyHistory((MainActivity) owner, clip);
         } finally {
             if (activity != null) runOnMainSync(activity::finish);
             var files = root.listFiles();
@@ -224,7 +226,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
         phase = "D-pad paging across the first 20 movies";
         try (var fixture = new LoopbackClip(clip)) {
             fixture.largePreview = true;
-            runOnMainSync(() -> owner.previewLibrary = new PreviewLibrary(fixture.server.getLocalPort()));
+            runOnMainSync(() -> owner.bindPreviewLibrary(new PreviewLibrary(fixture.server.getLocalPort())));
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
             checkPreviewWindow(owner, 1, 20);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
@@ -246,8 +248,85 @@ public final class NativePlaybackSmoke extends Instrumentation {
             require(fixture.auth.logins.get() == 1 && fixture.auth.views.get() == 1 && fixture.auth.itemAttempts.get() == 2,
                     "D-pad paging refetched the catalog");
         } finally {
-            runOnMainSync(() -> owner.previewLibrary = null);
+            runOnMainSync(() -> owner.bindPreviewLibrary(null));
         }
+    }
+
+    private void verifyHistory(MainActivity owner, byte[] clip) throws Exception {
+        phase = "History failed, empty and successful refresh";
+        try (var fixture = new LoopbackClip(clip)) {
+            fixture.feedMode = LoopbackClip.FeedMode.FAILED;
+            runOnMainSync(() -> owner.bindPreviewLibrary(new PreviewLibrary(fixture.server.getLocalPort())));
+            sendBackPress();
+            awaitTab(owner, R.string.nav_library);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+            awaitTab(owner, R.string.nav_history);
+            awaitHistory(owner, R.string.history_failed, 0);
+            awaitTab(owner, R.string.nav_history);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(owner, R.string.nav_history, R.id.history_refresh);
+            fixture.feedMode = LoopbackClip.FeedMode.EMPTY;
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            awaitHistory(owner, R.string.history_empty, 0);
+            awaitShell(owner, R.string.nav_history, R.id.history_refresh);
+            fixture.feedMode = LoopbackClip.FeedMode.OK;
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            awaitHistory(owner, R.string.history_count, 50);
+            awaitShell(owner, R.string.nav_history, R.id.history_first);
+            require(fixture.feedReads.get() == 3 && fixture.auth.logins.get() == 3 &&
+                    fixture.nonFeedRequests.get() == 0, "History negotiated playback before selection");
+
+            phase = "History movie selection uses newer progress, not the feed position";
+            fixture.viewerTicks.set(1_750_000L);
+            var monitor = addMonitor(PlaybackActivity.class.getName(), null, false);
+            try {
+                sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+                var activity = waitForMonitorWithTimeout(monitor, 5000);
+                require(activity != null && monitor.getHits() == 1, "History did not launch exactly one player");
+                waitForIdleSync();
+                var video = (PlayerView) activity.findViewById(R.id.video);
+                awaitPreviewSeek(video, fixture, 175L);
+                phase = "History Stop precedes refresh and restores focus";
+                prepareExitAt125Ms(activity, video, fixture);
+                sendBackPress();
+                awaitStopReport(fixture);
+                awaitHistory(owner, R.string.history_count, 25);
+                awaitShell(owner, R.string.nav_history, R.id.history_first);
+                require(fixture.viewerTicks.get() == 1_250_000L && fixture.feedReads.get() == 4
+                                && fixture.auth.logins.get() == 4 && fixture.stopRequests.get() == 1,
+                        "History did not refresh exactly once after the committed stop");
+            } finally {
+                fixture.release();
+                removeMonitor(monitor);
+            }
+            sendBackPress();
+            awaitTab(owner, R.string.nav_history);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(owner, R.string.nav_history, R.id.history_first);
+            runOnMainSync(() -> owner.bindPreviewLibrary(null));
+            awaitTab(owner, R.string.nav_history);
+            awaitHistory(owner, R.string.native_unavailable, 0);
+        }
+    }
+
+    private void awaitHistory(MainActivity owner, int message, int percent) {
+        var ready = new java.util.concurrent.atomic.AtomicBoolean();
+        long deadline = SystemClock.uptimeMillis() + 5_000;
+        do {
+            runOnMainSync(() -> {
+                var status = (TextView) owner.findViewById(R.id.status);
+                var first = (TextView) owner.findViewById(R.id.history_first);
+                var panel = (android.view.ViewGroup) owner.findViewById(R.id.preview_catalog_items);
+                ready.set(owner.getString(message, 1).contentEquals(status.getText()) &&
+                        (percent == 0 ? first == null : first != null && first.isShown() && panel.getChildCount() == 2
+                                && owner.getString(R.string.history_position, "Fixture Live Movie", percent)
+                                        .contentEquals(first.getText())));
+            });
+            if (ready.get()) return;
+            SystemClock.sleep(40);
+        } while (SystemClock.uptimeMillis() < deadline);
+        throw new IllegalStateException("expected History status=" + owner.getString(message, 1) + ", progress=" + percent);
     }
 
     private void checkPreviewWindow(MainActivity owner, int first, int last) throws Exception {
@@ -836,7 +915,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
         awaitShell(owner, R.string.preview_catalog_card, R.id.preview_catalog_first);
         sendBackPress();
         awaitShell(owner, R.string.nav_library, R.id.preview_catalog_card);
-        runOnMainSync(() -> owner.previewLibrary = new PreviewLibrary(fixture.server.getLocalPort()));
+        runOnMainSync(() -> owner.bindPreviewLibrary(new PreviewLibrary(fixture.server.getLocalPort())));
         sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
         awaitNetworkMovies(owner);
     }
@@ -892,6 +971,31 @@ public final class NativePlaybackSmoke extends Instrumentation {
         }
     }
 
+    private void awaitPreviewSeek(PlayerView view, LoopbackClip fixture, long expectedMs) throws Exception {
+        var installed = new java.util.concurrent.atomic.AtomicBoolean();
+        var resumed = new CountDownLatch(1);
+        long deadline = SystemClock.uptimeMillis() + 4_000;
+        do {
+            runOnMainSync(() -> {
+                var player = view.getPlayer();
+                if (player == null || installed.getAndSet(true)) return;
+                player.addListener(new Player.Listener() {
+                    @Override public void onPositionDiscontinuity(Player.PositionInfo oldPosition,
+                            Player.PositionInfo newPosition, int reason) {
+                        if (reason == Player.DISCONTINUITY_REASON_SEEK &&
+                                oldPosition.positionMs == 0 && newPosition.positionMs == expectedMs) resumed.countDown();
+                    }
+                });
+            });
+            if (installed.get()) break;
+            SystemClock.sleep(30);
+        } while (SystemClock.uptimeMillis() < deadline);
+        require(installed.get(), "reopened player did not mount its Media3 view");
+        fixture.release();
+        require(resumed.await(10, TimeUnit.SECONDS),
+                "player did not seek to the expected bookmark: " + expectedMs + " ms");
+    }
+
     private void verifyCatalogReopensAtSavedPosition(MainActivity owner, LoopbackClip fixture) throws Exception {
         int oldLoginCount = fixture.auth.logins.get();
         reopenNetworkCatalog(owner, fixture);
@@ -905,28 +1009,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                             .equals(activity.getIntent().getStringExtra(MainActivityKt.VIDEO_URI)),
                     "App did not negotiate the fresh playback session for the exact version");
             var view = (PlayerView) activity.findViewById(R.id.video);
-            var installed = new java.util.concurrent.atomic.AtomicBoolean();
-            var resumed = new CountDownLatch(1);
-            long deadline = SystemClock.uptimeMillis() + 4_000;
-            do {
-                runOnMainSync(() -> {
-                    var player = view.getPlayer();
-                    if (player == null || installed.getAndSet(true)) return;
-                    player.addListener(new Player.Listener() {
-                        @Override public void onPositionDiscontinuity(Player.PositionInfo oldPosition,
-                                Player.PositionInfo newPosition, int reason) {
-                            if (reason == Player.DISCONTINUITY_REASON_SEEK &&
-                                    oldPosition.positionMs == 0 && newPosition.positionMs == 125) resumed.countDown();
-                        }
-                    });
-                });
-                if (installed.get()) break;
-                SystemClock.sleep(30);
-            } while (SystemClock.uptimeMillis() < deadline);
-            require(installed.get(), "reopened player did not mount its Media3 view");
-            fixture.release();
-            require(resumed.await(10, TimeUnit.SECONDS),
-                    "reopened player did not apply the actual position saved at exit");
+            awaitPreviewSeek(view, fixture, 125L);
             phase = "TV numpad percentage seek";
             awaitPlaybackControls(activity, view, true);
             runOnMainSync(() -> view.getPlayer().pause());

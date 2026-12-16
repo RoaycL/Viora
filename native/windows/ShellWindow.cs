@@ -397,6 +397,10 @@ internal sealed partial class ShellWindow : Window
 #if DEBUG
     private void CancelPreview()
     {
+        _reloadResume = null;
+        _resumeStop?.Cancel();
+        _resumeStop?.Dispose();
+        _resumeStop = null;
         var previous = _catalogStop;
         _catalogStop = null;
         previous?.Cancel();
@@ -451,11 +455,7 @@ internal sealed partial class ShellWindow : Window
                     var sample = await load();
                     if (cancel.IsCancellationRequested) return;
                     notice.Text = summary;
-                    var window = _playerWindow ?? CreatePlayerWindow();
-                    window.CatalogSmokeFrame = _catalogSmokeFrame;
-                    window.CatalogSmokeResume = _catalogSmokeResume;
-                    window.Activate();
-                    window.PlayCatalogSample(sample);
+                    PlaySample(sample);
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
@@ -526,6 +526,15 @@ internal sealed partial class ShellWindow : Window
         }
     }
 
+    private void PlaySample(ProviderPreview.Sample sample)
+    {
+        var window = _playerWindow ?? CreatePlayerWindow();
+        window.CatalogSmokeFrame = _catalogSmokeFrame;
+        window.CatalogSmokeResume = _catalogSmokeResume;
+        window.Activate();
+        window.PlayCatalogSample(sample);
+    }
+
     private void ClosePreviewCatalog()
     {
         Show(ShellPage.Library);
@@ -546,8 +555,18 @@ internal sealed partial class ShellWindow : Window
             // Bind to the original item, not an index that can change while playback starts.
             if (args.ClickedItem is TextBlock { Tag: LocalHistory.Video video }) OpenPlayer(replay: video);
         };
-        _view.Children.Add(note);
-        _view.Children.Add(list);
+        Panel body = _view;
+        Button? resume = null;
+#if DEBUG
+        if (ResumeEndpoint() is { } endpoint)
+        {
+            body = new StackPanel { Spacing = 14, XYFocusKeyboardNavigation = XYFocusKeyboardNavigationMode.Enabled };
+            _view.Children.Add(new ScrollViewer { Content = body, MaxHeight = 380 });
+            resume = AddResumeSection(body, endpoint);
+        }
+#endif
+        body.Children.Add(note);
+        body.Children.Add(list);
         _refreshHistory = () =>
         {
             list.Items.Clear();
@@ -556,7 +575,7 @@ internal sealed partial class ShellWindow : Window
             bool empty = list.Items.Count == 0;
             note.Text = empty ? "本次会话还没有本地观看记录。" : "仅显示本次会话播放过的本地视频，选择后可重新打开。";
             list.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
-            _pageFocus = empty ? null : list;
+            _pageFocus = empty ? resume : list;
         };
         _refreshHistory();
     }
@@ -596,6 +615,9 @@ internal sealed partial class ShellWindow : Window
 #endif
             _playerWindow = null;
             if (_exiting) return;
+#if DEBUG
+            if (window.CatalogStopReport is not null) _reloadResume?.Invoke();
+#endif
             Activate();
             FocusContent(FocusState.Programmatic);
         };

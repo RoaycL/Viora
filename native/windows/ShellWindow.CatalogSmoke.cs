@@ -124,15 +124,32 @@ internal sealed partial class ShellWindow
                 throw new InvalidOperationException($"Provider stop did not verify {position} ms: {result}.");
             Console.WriteLine($"VIORA_WINUI_STOP: {result.Response}; matchingReadback={result.MatchingReadback}; {result.PositionMs} ms");
             await ReturnToLibraryAsync();
-            _catalogSmokeReturning = true;
+            bool fromHistory = emby && sampleCase == "saved";
             movie = null;
-            Invoke(_catalogCard!);
-            await WaitFor("fresh same-account catalog", () =>
+            if (fromHistory)
             {
-                movie = (_view.Children.OfType<ScrollViewer>().SingleOrDefault()?.Content as StackPanel)?
-                    .Children.OfType<Button>().SingleOrDefault();
-                return movie is { IsLoaded: true };
-            });
+                Invoke(_nav.Single(page => page.Page == ShellPage.History).Button);
+                await WaitFor("saved movie in Continue Watching", () =>
+                {
+                    var body = _view.Children.OfType<ScrollViewer>().SingleOrDefault()?.Content as StackPanel;
+                    movie = body?.Children.OfType<StackPanel>().Single().Children.OfType<Button>().SingleOrDefault();
+                    return movie is { IsLoaded: true };
+                });
+                if (movie!.Content as string != FormattableString.Invariant($"First · 已看 {position / 1000m:0.###} 秒") ||
+                    !movie.Focus(FocusState.Programmatic))
+                    throw new InvalidOperationException("The saved history row lost its title, position or focus.");
+            }
+            else
+            {
+                _catalogSmokeReturning = true;
+                Invoke(_catalogCard!);
+                await WaitFor("fresh same-account catalog", () =>
+                {
+                    movie = (_view.Children.OfType<ScrollViewer>().SingleOrDefault()?.Content as StackPanel)?
+                        .Children.OfType<Button>().SingleOrDefault();
+                    return movie is { IsLoaded: true };
+                });
+            }
             var (reopened, resumed) = await OpenAndObserveAsync(movie!);
             if (position == 0 ? resumed != 0 : Math.Abs(resumed - position) > 50)
                 throw new InvalidOperationException($"Reopen did not use saved {position} ms: {resumed} ms.");
@@ -141,8 +158,14 @@ internal sealed partial class ShellWindow
             await WaitFor("reopened sample finished", () => !reopened.CatalogSmokeHasSource);
             reopened.Close();
             await WaitFor("reopened window closed", () => _playerWindow is null);
+            if (fromHistory)
+            {
+                await WaitFor("focus restored to History", () =>
+                    _selected == ShellPage.History && ReferenceEquals(movie, FocusManager.GetFocusedElement(_root.XamlRoot)));
+                Console.WriteLine($"VIORA_WINUI_HISTORY: {resumed} ms; focus returned to the selected movie.");
+            }
         }
-        await ReturnToLibraryAsync();
+        if (_selected != ShellPage.History) await ReturnToLibraryAsync();
         _catalogSmokeFrame = null;
         _catalogSmokeResume = null;
     }

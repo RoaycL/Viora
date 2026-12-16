@@ -22,12 +22,31 @@ import androidx.activity.result.contract.ActivityResultContracts
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
+import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     // In-process test binding only. Never take an endpoint from the exported launcher or snapshot.
-    @JvmField @androidx.annotation.VisibleForTesting
-    internal var previewLibrary: PreviewLibrary? = null
+    private var previewLibrary: PreviewLibrary? = null
+
+    @androidx.annotation.VisibleForTesting
+    @JvmName("bindPreviewLibrary")
+    internal fun bindPreviewLibrary(library: PreviewLibrary?) {
+        if (previewLibrary === library) return
+        previewLibrary = library
+        previewPlaying = null
+        previewLaunch = null
+        if (previewCatalogOpen) closePreviewCatalog(restoreEntryFocus = previewItems.hasFocus())
+        if (selection == TvShellPage.HISTORY) {
+            if (previewItems.hasFocus()) tabs[selection]?.requestFocus()
+            showPage(selection)
+        }
+    }
+
+    // A fixture login replaces its previous ticket. Never let a later page login
+    // overtake a pending stop or let a cancelled page invalidate the new ticket.
+    private val previewWorker = Executors.newSingleThreadExecutor { Thread(it, "viora-preview") }
+    private var previewReading = false
 
     private var previewLaunch: Any? = null
     private var previewPlaying: PreviewMovie? = null
@@ -38,18 +57,19 @@ class MainActivity : ComponentActivity() {
         val position = result.data?.getLongExtra(PREVIEW_STOP_POSITION_MS, -1L) ?: -1L
         if (movie != null && previewCatalogEnabled && result.resultCode == RESULT_OK && position > 0L) {
             previewStopBusy = true
-            Thread({
+            previewWorker.execute {
                 try {
                     movie.reportStopped(position)
                 } finally {
                     runOnUiThread { previewStopBusy = false }
                 }
-            }, "viora-preview-stop").start()
+            }
+            if (selection == TvShellPage.HISTORY) previewLibrary?.let(::refreshHistory)
         } else if (movie != null) {
             android.util.Log.w("VioraTV", "preview_stop_result_skipped result=${result.resultCode}")
         }
     }
-    private var previewCatalogEpoch = 0
+    @Volatile private var previewEpoch = 0
     private var previewCatalogOpen = false
     private val previewCatalogEnabled: Boolean
         get() = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
@@ -178,7 +198,8 @@ class MainActivity : ComponentActivity() {
         val page = tabs.entries.firstOrNull { it.value === currentFocus }?.key
         if (page != null && event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
-                (page == TvShellPage.HOME || page == TvShellPage.SETTINGS || page == TvShellPage.LIBRARY)) {
+                (page == TvShellPage.HOME || page == TvShellPage.SETTINGS || page == TvShellPage.LIBRARY ||
+                    (page == TvShellPage.HISTORY && previewCatalogEnabled && previewLibrary != null))) {
                 selectTabContent(page)
             }
             return true // no empty page steals focus from the tabs
@@ -266,7 +287,9 @@ class MainActivity : ComponentActivity() {
             exitHint?.cancel()
             exitHint = null
         }
-        if (page != TvShellPage.LIBRARY && previewCatalogOpen) clearPreviewCatalog()
+        if ((page != TvShellPage.LIBRARY && previewCatalogOpen) || selection == TvShellPage.HISTORY) {
+            clearPreviewPanel()
+        }
         selection = page
         tabs.forEach { (key, view) ->
             view.isSelected = key == page
@@ -277,10 +300,12 @@ class MainActivity : ComponentActivity() {
         val panel = findViewById<LinearLayout>(R.id.home_settings)
         panel.visibility = if (page == TvShellPage.SETTINGS) View.VISIBLE else View.GONE
         val shelf = findViewById<View>(R.id.local_library_scroll)
-        shelf.visibility = if (page == TvShellPage.LIBRARY) View.VISIBLE else View.GONE
+        val history = previewLibrary?.takeIf { page == TvShellPage.HISTORY && previewCatalogEnabled }
+        shelf.visibility = if (page == TvShellPage.LIBRARY || history != null) View.VISIBLE else View.GONE
         when (page) {
             TvShellPage.SETTINGS -> status.setText(settingsStatus)
             TvShellPage.LIBRARY -> status.setText(libraryMessage)
+            TvShellPage.HISTORY -> if (history != null) openHistory(history) else status.setText(R.string.native_unavailable)
             TvShellPage.HOME -> status.setText(R.string.instructions)
             else -> status.setText(R.string.native_unavailable)
         }
@@ -298,6 +323,7 @@ class MainActivity : ComponentActivity() {
             TvShellPage.HOME -> findViewById<View>(rememberedContent).requestFocus()
             TvShellPage.SETTINGS -> settingsFocus?.requestFocus()
             TvShellPage.LIBRARY -> (if (previewCatalogOpen) previewFocus else libraryFocus)?.requestFocus()
+            TvShellPage.HISTORY -> previewFocus?.requestFocus()
             else -> {}
         }
     }
@@ -379,10 +405,103 @@ class MainActivity : ComponentActivity() {
         setBackgroundResource(R.drawable.home_tab)
     }
 
+    private fun openHistory(library: PreviewLibrary) {
+        val refresh = catalogButton(R.id.history_refresh, getString(R.string.history_refresh)).apply {
+            setOnFocusChangeListener { _, focused -> if (focused) previewFocus = this }
+            setOnClickListener {
+                if (parent === previewItems && previewLibrary === library && !previewReading) {
+                    refreshHistory(library)
+                }
+            }
+        }
+        previewFocus = refresh
+        previewItems.addView(refresh)
+        linkLibraryFocus(previewItems, TvShellPage.HISTORY)
+        previewItems.visibility = View.VISIBLE
+        libraryItems.visibility = View.GONE
+        refreshHistory(library)
+    }
+
+    private fun refreshHistory(library: PreviewLibrary) {
+        status.setText(R.string.history_loading)
+        readPreview(library, library::fetchResume) { feed, epoch ->
+            if (feed == null) {
+                // Keep this account's visible rows, but the old login is no longer valid.
+                status.setText(R.string.history_failed)
+            } else renderHistory(feed, library, epoch)
+        }
+    }
+
+    private fun renderHistory(feed: PreviewLibrary.ResumeFeed, library: PreviewLibrary, epoch: Int) {
+        val panel = previewItems
+        val refresh = panel.getChildAt(0)
+        val previousId = previewFocus?.tag
+        val restore = panel.hasFocus()
+        if (restore) refresh.requestFocus()
+        panel.removeViews(1, panel.childCount - 1)
+        val summary = if (feed.rows.isEmpty()) getString(R.string.history_empty)
+            else getString(R.string.history_count, feed.rows.size)
+        status.text = summary
+        feed.rows.forEachIndexed { index, row ->
+            val id = if (index == 0) R.id.history_first else View.generateViewId()
+            val caption = getString(R.string.history_position, row.item.title, row.positionMs * 100 / row.durationMs)
+            panel.addView(catalogButton(id, caption).apply {
+                tag = row.item.id
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setOnFocusChangeListener { _, focused ->
+                    if (focused) {
+                        previewFocus = this
+                        if (epoch == previewEpoch) status.text = summary
+                    }
+                }
+                setOnClickListener {
+                    if (parent !== panel || previewLibrary !== library || previewReading) return@setOnClickListener
+                    val choice = feed.choice
+                    when {
+                        epoch != previewEpoch -> refreshHistory(library)
+                        choice == null || !choice.matches(row.item) -> status.setText(R.string.preview_catalog_unavailable)
+                        else -> openPreviewMovie(library, choice, row.item)
+                    }
+                }
+            })
+        }
+        linkLibraryFocus(panel, TvShellPage.HISTORY)
+        // Follow the item, not its old rank; never pull focus away from the tab strip.
+        val target = previousId?.let { panel.findViewWithTag<View>(it) } ?: panel.getChildAt(1) ?: refresh
+        previewFocus = target
+        if (restore) target.requestFocus()
+    }
+
+    private fun currentPreview(page: TvShellPage, library: PreviewLibrary?, epoch: Int): Boolean =
+        !isFinishing && !isDestroyed && previewCatalogEnabled && selection == page &&
+            epoch == previewEpoch && previewLibrary === library &&
+            (if (page == TvShellPage.LIBRARY) previewCatalogOpen else page == TvShellPage.HISTORY && library != null)
+
+    private fun <T> readPreview(library: PreviewLibrary?, read: () -> T?, show: (T?, Int) -> Unit) {
+        val page = selection
+        val epoch = ++previewEpoch
+        previewLaunch = null
+        previewReading = true
+        previewWorker.execute {
+            if (epoch != previewEpoch) return@execute
+            val result = try {
+                read()
+            } catch (_: LinkageError) {
+                android.util.Log.w("VioraTV", "preview_read_core_unavailable page=$page")
+                null
+            }
+            runOnUiThread {
+                if (!currentPreview(page, library, epoch)) return@runOnUiThread
+                previewReading = false
+                show(result, epoch)
+            }
+        }
+    }
+
     private fun openPreviewCatalog() {
         if (!previewCatalogEnabled || previewCatalogOpen || selection != TvShellPage.LIBRARY) return
         previewCatalogOpen = true
-        val epoch = ++previewCatalogEpoch
         findViewById<TextView>(R.id.home_title).setText(R.string.preview_catalog_card)
         status.setText(R.string.preview_catalog_loading)
         val close = catalogButton(R.id.preview_catalog_close, getString(R.string.preview_catalog_close))
@@ -400,24 +519,16 @@ class MainActivity : ComponentActivity() {
 
         val root = File(filesDir, PREVIEW_CATALOG_DIRECTORY)
         val library = previewLibrary
-        Thread({
-            val result = try {
-                library?.fetch() ?: PreviewLibrary.Loaded(CatalogSnapshotStore(root).read(PREVIEW_CATALOG_SCOPE))
-            } catch (_: LinkageError) {
-                PreviewLibrary.Loaded(CatalogSnapshotStore.Read.Unreadable)
+        readPreview(library, {
+            library?.fetch() ?: PreviewLibrary.Loaded(CatalogSnapshotStore(root).read(PREVIEW_CATALOG_SCOPE))
+        }) { result, _ ->
+            renderPreviewCatalog(result ?: PreviewLibrary.Loaded(CatalogSnapshotStore.Read.Unreadable), library)
+            // Auto-enter the first row only if still on the original loading control.
+            // The user may have navigated up to the tabs, or away and back, during the read.
+            if (followFirstRow && close.isFocused) {
+                previewItems.findViewById<View>(R.id.preview_catalog_first)?.requestFocus()
             }
-            runOnUiThread {
-                if (isFinishing || isDestroyed || !previewCatalogOpen ||
-                    epoch != previewCatalogEpoch || previewLibrary !== library ||
-                    selection != TvShellPage.LIBRARY) return@runOnUiThread
-                renderPreviewCatalog(result, library)
-                // Auto-enter the first row only if still on the original loading control.
-                // The user may have navigated up to the tabs, or away and back, during the read.
-                if (followFirstRow && close.isFocused) {
-                    previewItems.findViewById<View>(R.id.preview_catalog_first)?.requestFocus()
-                }
-            }
-        }, "viora-preview-catalog").start()
+        }
     }
 
     private fun renderPreviewCatalog(loaded: PreviewLibrary.Loaded, library: PreviewLibrary?, offset: Int = 0) {
@@ -495,17 +606,17 @@ class MainActivity : ComponentActivity() {
         if (previewLibrary !== library || previewLaunch != null || previewPlaying != null || previewStopBusy) return
         val ticket = Any()
         previewLaunch = ticket
-        val epoch = previewCatalogEpoch
-        Thread({
+        val epoch = previewEpoch
+        val page = selection
+        val entry = currentFocus
+        previewWorker.execute {
             val movie = choice.resolve()
             val url = movie?.urlFor(row)
             val ticks = movie?.readResumeTicks() ?: -1L
             runOnUiThread {
                 if (previewLaunch !== ticket) return@runOnUiThread
                 previewLaunch = null
-                if (isFinishing || isDestroyed || !previewCatalogEnabled || !previewCatalogOpen ||
-                    epoch != previewCatalogEpoch || previewLibrary !== library || selection != TvShellPage.LIBRARY
-                ) return@runOnUiThread
+                if (!currentPreview(page, library, epoch) || currentFocus !== entry) return@runOnUiThread
                 if (movie == null || url == null) {
                     status.setText(R.string.preview_catalog_unavailable)
                     return@runOnUiThread
@@ -515,13 +626,14 @@ class MainActivity : ComponentActivity() {
                     .putExtra(VIDEO_URI, url)
                     .putExtra(PREVIEW_RESUME_TICKS, ticks))
             }
-        }, "viora-preview-resume").start()
+        }
     }
 
-    private fun clearPreviewCatalog() {
+    private fun clearPreviewPanel() {
+        previewReading = false
         previewLaunch = null
         previewCatalogOpen = false
-        previewCatalogEpoch++
+        previewEpoch++
         previewFocus = null
         previewItems.visibility = View.GONE
         previewItems.removeAllViews()
@@ -529,16 +641,16 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun closePreviewCatalog(restoreEntryFocus: Boolean) {
-        clearPreviewCatalog()
+        clearPreviewPanel()
         findViewById<TextView>(R.id.home_title).setText(R.string.nav_library)
         status.setText(libraryMessage)
         if (restoreEntryFocus) libraryItems.findViewById<View>(R.id.preview_catalog_card)?.requestFocus()
     }
 
-    private fun linkLibraryFocus(panel: LinearLayout) {
+    private fun linkLibraryFocus(panel: LinearLayout, page: TvShellPage = TvShellPage.LIBRARY) {
         for (i in 0 until panel.childCount) {
             val row = panel.getChildAt(i)
-            row.nextFocusUpId = if (i == 0) tabs.getValue(TvShellPage.LIBRARY).id
+            row.nextFocusUpId = if (i == 0) tabs.getValue(page).id
                 else panel.getChildAt(i - 1).id
             row.nextFocusDownId = if (i + 1 == panel.childCount) row.id else panel.getChildAt(i + 1).id
             row.nextFocusLeftId = row.id
@@ -680,7 +792,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onDestroy() {
+        previewEpoch++
+        previewWorker.shutdown() // Allow an already accepted stop to finish.
+        super.onDestroy()
+    }
+
     override fun onPause() {
+        previewLaunch = null
         back.reset()
         cancelTabPreview()
         main.removeCallbacks(clockTick)

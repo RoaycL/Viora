@@ -14,8 +14,8 @@ internal static class ProviderPreview
 {
     private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(5);
 
-    internal static async Task<IReadOnlyList<CatalogItem>> LoadAsync(string endpoint, CancellationToken cancel,
-        FixtureLogin loginKind = FixtureLogin.Primary)
+    private static async Task<FixtureSession> AuthenticateAsync(string endpoint, CancellationToken cancel,
+        FixtureLogin loginKind)
     {
         var parts = endpoint.Split(':');
         if (parts.Length != 2 || parts[0] is not ("emby" or "jellyfin") ||
@@ -29,7 +29,16 @@ internal static class ProviderPreview
         var probe = await ProbeAsync(origin, provider, Deadline, cancel);
         if (probe != Result.Identified) throw new InvalidDataException($"测试服务发现失败：{probe}。");
         var login = await SignInFixtureAsync(origin, provider, Deadline, cancel, loginKind);
-        var account = login.Session ?? throw new InvalidDataException($"测试登录失败：{login.Result}。");
+        if (login.Result == Result.Rejected) throw new UnauthorizedAccessException();
+        return login.Session ?? throw new InvalidDataException($"测试登录失败：{login.Result}。");
+    }
+
+    internal static async Task<IReadOnlyList<CatalogItem>> LoadAsync(string endpoint, CancellationToken cancel,
+        FixtureLogin loginKind = FixtureLogin.Primary) =>
+        await LoadCatalogAsync(await AuthenticateAsync(endpoint, cancel, loginKind), cancel);
+
+    private static async Task<IReadOnlyList<CatalogItem>> LoadCatalogAsync(FixtureSession account, CancellationToken cancel)
+    {
         var views = await ListFixtureViewsAsync(account, Deadline, cancel);
         if (views.Views is null) throw new InvalidDataException($"测试片库列表读取失败：{views.Result}。");
         var films = views.Views.SingleOrDefault(view => view.Id == "films")
@@ -41,6 +50,40 @@ internal static class ProviderPreview
 
     internal static bool CanPlay(CatalogItem item) =>
         item is { Id: "a", Type: "Movie", Library.Id: "films" } && item.Library.Owner.OwnsView(item.Library);
+
+    private static async Task<IReadOnlyList<ResumeItem>> ReadFeedAsync(FixtureSession account, CancellationToken cancel)
+    {
+        // The two synthetic logins must represent the same account. Never show a guest's rows.
+        if (account.Provider != 1 || account.UserId != "fixture-user-id") throw new UnauthorizedAccessException();
+        var feed = await ListFixtureResumeAsync(account, Deadline, cancel);
+        cancel.ThrowIfCancellationRequested();
+        if (feed.Result == Result.Rejected) throw new UnauthorizedAccessException();
+        return feed.Items ?? throw new InvalidDataException($"继续观看读取失败：{feed.Result}。");
+    }
+
+    internal static async Task<IReadOnlyList<ResumeItem>> LoadResumeAsync(string endpoint, CancellationToken cancel) =>
+        await ReadFeedAsync(await AuthenticateAsync(endpoint, cancel, FixtureLogin.Primary), cancel);
+
+    internal static bool CanResume(ResumeItem row) => row is { Id: "a", Type: "Movie" };
+
+    internal static async Task<Sample> ReadResumeSampleAsync(string endpoint, ResumeItem row, CancellationToken cancel)
+    {
+        // A list entry is not a playback capability. Re-read membership under a fresh login, then
+        // bind the current catalog's own item (and version), never the feed's cached time or title.
+        if (!CanResume(row)) throw new InvalidDataException("此记录不支持测试播放。");
+        var account = await AuthenticateAsync(endpoint, cancel, FixtureLogin.ReturningClient);
+        var feed = await ReadFeedAsync(account, cancel);
+        if (!feed.Any(current => current.Id == row.Id && current.Type == row.Type))
+            throw new InvalidDataException("此记录已更新，请刷新继续观看。");
+        var catalog = await LoadCatalogAsync(account, cancel);
+        var item = catalog.SingleOrDefault(current => current.Id == row.Id && current.Type == row.Type && CanPlay(current))
+            ?? throw new InvalidDataException("当前片库找不到此影片。");
+        var sample = await ReadSampleAsync(item, cancel);
+        cancel.ThrowIfCancellationRequested();
+        if (sample.ResumeTicks < TimeSpan.TicksPerMillisecond)
+            throw new InvalidDataException("无法确认最新进度，请刷新继续观看。");
+        return sample;
+    }
 
     // -1 means unavailable; distinguish it from a confirmed start at zero.
     internal readonly record struct Sample(byte[] Bytes, long ResumeTicks, FixturePlayback? Ticket = null);

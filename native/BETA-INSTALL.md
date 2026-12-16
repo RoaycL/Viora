@@ -10,3 +10,17 @@
 4. **验证升级和回滚。** 从上一预览版本升级后检查预览配置是否保留，再回退；不要覆盖或卸载稳定版。TV 预览升级须保持包名和签名兼容，且提高 versionCode，降级可能需要先备份预览数据。
 
 本地运行 `python3 -B -m unittest discover -s scripts/native`；CI 的制品检查只能验证文件和已知 Flutter 标记，不能代替实际签名、安装、数据迁移或窗口验收。完全替换 Flutter 仍须通过[迁移与发布边界](../docs/22-native-migration.md)和[界面交互验收](../docs/native-ui-parity.md)。
+
+### TV 预览升级前核对两个 APK 的元数据
+
+分别为已安装版本和候选 APK 创建一份 UTF-8 JSON。从各自的 APK 读取 `application_id` 和整数 `version_code`，确认 `apksigner verify --print-certs` 成功后，将所有签名证书的 SHA-256 指纹（无冒号）填入 `signer_sha256`。结构示例（合成数据）：
+
+```json
+{"application_id":"com.viora.nativeplayer.tv","version_code":2,"signer_sha256":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}
+```
+
+```sh
+python3 -B scripts/native/verify_tv_upgrade.py installed.json candidate.json
+```
+
+只有两份元数据都属于原生 TV 预览、签名证书集合相同、候选版本号严格递增时才通过。它不会读取或验签 APK，不支持换证书，也不能代替实际安装、数据迁移和回滚验收。普通 APK 内容检查仍用 `verify_artifact.py`。

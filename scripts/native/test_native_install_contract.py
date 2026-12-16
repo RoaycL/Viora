@@ -5,6 +5,8 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from verify_tv_upgrade import PREVIEW_APPLICATION_ID
+
 
 ROOT = Path(__file__).resolve().parents[2]
 ANDROID = "{http://schemas.android.com/apk/res/android}"
@@ -42,8 +44,11 @@ class NativeInstallContractTests(unittest.TestCase):
         native = ROOT / "native/android-tv/app"
         stable_id = self.application_id(stable)
         self.assertEqual(stable_id, "com.viora.viora", "Changing the stable ID breaks updates.")
-        self.assertNotEqual(self.application_id(native), stable_id,
+        native_id = self.application_id(native)
+        self.assertNotEqual(native_id, stable_id,
                             "A TV-only preview must not take the stable Android package ID.")
+        self.assertEqual(native_id, PREVIEW_APPLICATION_ID,
+                         "Changing the preview ID prevents upgrading installed previews.")
 
         stable_launchers, stable_leanback = launcher_categories(stable)
         self.assertTrue({MOBILE_LAUNCHER, TV_LAUNCHER}.issubset(stable_launchers))

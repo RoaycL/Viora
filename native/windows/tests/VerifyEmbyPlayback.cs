@@ -80,12 +80,14 @@ if (windowSmoke)
                 !result.Contains("VIORA_WINUI_STOP: ", StringComparison.Ordinal) ||
                 (resumeCase == "saved" && !result.Contains("VIORA_WINUI_WINDOW_KEYS: ", StringComparison.Ordinal)) ||
                 ((resumeCase is "saved" or "zero") != result.Contains("VIORA_WINUI_REOPEN: ", StringComparison.Ordinal)) ||
+                ((resumeCase == "saved" && provider == "emby") != result.Contains("VIORA_WINUI_HISTORY: ", StringComparison.Ordinal)) ||
                 !result.Split('\n').Any(line =>
                     line.TrimEnd('\r') == "VIORA_WINUI_SMOKE: catalog rows, player HWND, decoded frame, and return focus verified."))
                 throw new InvalidOperationException($"WinUI {provider}/{resumeCase} window smoke failed.\n{detail}");
         }
         bool valid = resumeCase is "saved" or "zero";
         Check(resumeFixture.ProgressReads == (valid ? 5 : 2) &&
+            resumeFixture.ResumeFeedReads == (resumeCase == "saved" ? 2 : 0) &&
             resumeFixture.FixtureStopAttempts.Count == (valid ? 2 : 0) && resumeFixture.Stops.IsEmpty,
             $"WinUI {resumeCase} smoke had unexpected progress or stop attempts.");
     }
@@ -155,6 +157,54 @@ foreach (string resumeCase in new[] { "saved", "zero", "unavailable" })
     }
     Check(resumeFixture.ProgressReads == 2 && resumeFixture.FixtureStopAttempts.IsEmpty && resumeFixture.Stops.IsEmpty,
         $"Debug shell {resumeCase} verification must only read progress.");
+}
+using (var history = new ProviderLoopbackFixture(clip, previewResume: "saved"))
+{
+    string endpoint = $"emby:{history.BaseUri.Port}";
+    var rows = await ProviderPreview.LoadAsync(endpoint, default);
+    var initial = await ProviderPreview.ReadSampleAsync(rows.Single(ProviderPreview.CanPlay), default);
+    Check(initial.ResumeTicks == 2_500_000 &&
+        (await ProviderPreview.ReportStopAsync(initial.Ticket!, 167)).Response == ProviderDiscovery.StopResult.Confirmed,
+        "History fixture did not record the rewind.");
+
+    var entry = (await ProviderPreview.LoadResumeAsync(endpoint, default)).Single();
+    Check(entry.PositionMs == 167 && ProviderPreview.CanResume(entry) &&
+        history.ResumeFeedReads == 1 && history.PlaybackInfoReads == 1 && history.ProgressReads == 1,
+        "Opening History must only read the saved entry, without additional media requests.");
+
+    history.ReturnForeignUser = true;
+    try
+    {
+        await ProviderPreview.ReadResumeSampleAsync(endpoint, entry, default);
+        throw new InvalidOperationException("History accepted a different user on re-login.");
+    }
+    catch (UnauthorizedAccessException) { }
+    history.ReturnForeignUser = false;
+    Check(history.ResumeFeedReads == 1, "History tried to read a foreign feed.");
+
+    history.ResumeFeedReplies.Enqueue((200, """{"TotalRecordCount":0,"Items":[]}"""));
+    try
+    {
+        await ProviderPreview.ReadResumeSampleAsync(endpoint, entry, default);
+        throw new InvalidOperationException("A removed history entry still played.");
+    }
+    catch (InvalidDataException) { }
+    history.HideCatalogMovie = true;
+    try
+    {
+        await ProviderPreview.ReadResumeSampleAsync(endpoint, entry, default);
+        throw new InvalidOperationException("The resume feed bypassed the current catalog.");
+    }
+    catch (InvalidDataException) { }
+    history.HideCatalogMovie = false;
+    Check(history.PlaybackInfoReads == 1, "An invalid history selection issued a playback ticket.");
+
+    var reopened = await ProviderPreview.ReadResumeSampleAsync(endpoint, entry with { PositionMs = 250 }, default);
+    Check(reopened.ResumeTicks == 1_670_000 && reopened.Bytes.SequenceEqual(clip) &&
+        reopened.Ticket is { Version: "second", Session: "visit-return" } &&
+        history.PlaybackInfoReads == 2 && history.ProgressReads == 2 && history.FixtureStopAttempts.Count == 1,
+        "History reused a stale bookmark, account, ticket or stop.");
+    Console.WriteLine("Windows preview History: reauthenticated and resolved the 167 ms rewind; foreign user, removed row and missing catalog movie rejected.");
 }
 using (var changing = new ProviderLoopbackFixture(clip, previewResume: "pause"))
 {

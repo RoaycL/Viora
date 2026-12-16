@@ -42,6 +42,8 @@ sealed class ProviderLoopbackFixture : IDisposable
     private readonly bool _withholdJellyfinStopAck;
     private readonly string? _previewResume;
     public ConcurrentQueue<(int Status, string Json)> ResumeFeedReplies { get; } = new();
+    public volatile bool ReturnForeignUser = false;
+    public volatile bool HideCatalogMovie = false;
     private int _resumeFeedReads;
     private int _playbackInfoReads;
     public int ResumeFeedReads => Volatile.Read(ref _resumeFeedReads);
@@ -529,6 +531,7 @@ sealed class ProviderLoopbackFixture : IDisposable
                         if (viewCase == "items-slow" && offset == "1") await Task.Delay(1200);
                         string catalogJson = (viewCase, offset) switch
                         {
+                            (_, "0") when HideCatalogMovie => """{"Items":[],"TotalRecordCount":0}""",
                             ("items-empty", "0") => """{"Items":[],"TotalRecordCount":0}""",
                             (_, "0") => """{"Items":[{"Id":"a","Name":"First","Type":"Movie"}],"TotalRecordCount":3}""",
                             ("items-duplicate", "1") => """{"Items":[{"Id":"a","Name":"Duplicate","Type":"Movie"},{"Id":"c","Name":"Third","Type":"Series"}],"TotalRecordCount":3}""",
@@ -587,6 +590,7 @@ sealed class ProviderLoopbackFixture : IDisposable
                     "oversize" => valid + new string(' ', 32 * 1024),
                     _ => fixtureLogin switch
                     {
+                        "fixture-returning" when ReturnForeignUser => """{"AccessToken":"fixture-other-token","User":{"Id":"fixture-other-id"}}""",
                         "fixture-returning" => """{"AccessToken":"fixture-return-token","User":{"Id":"fixture-user-id"}}""",
                         "fixture-other" => """{"AccessToken":"fixture-other-token","User":{"Id":"fixture-other-id"}}""",
                         _ => valid,

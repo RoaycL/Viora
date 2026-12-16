@@ -61,4 +61,12 @@
     <string name="preview_catalog_rows">测试片库 · 仅已绑定的测试片可播放。</string>
     <string name="preview_catalog_window">第 %1$d–%2$d 条 / 共 %3$d 条 · 左右键翻页 · 仅已绑定的测试片可播放。</string>
     <string name="preview_catalog_unavailable">该条目没有可播放的测试片，请选择其他条目。</string>
+    <item name="history_refresh" type="id" />
+    <item name="history_first" type="id" />
+    <string name="history_refresh">继续观看 · 刷新</string>
+    <string name="history_loading">正在同步继续观看…</string>
+    <string name="history_empty">还没有可继续观看的影片。</string>
+    <string name="history_failed">暂时无法同步继续观看，请刷新重试。</string>
+    <string name="history_count">继续观看 %1$d · 仅已绑定的测试片可播放。</string>
+    <string name="history_position">%1$s · %2$d%%</string>
 </resources>
