@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -24,6 +25,8 @@ sealed class ProviderLoopbackFixture : IDisposable
     public Uri BaseUri { get; }
     private readonly ConcurrentDictionary<(string Scenario, string User, string Item), long> _fixturePositions = new();
     public ConcurrentQueue<string> FixtureStopAttempts { get; } = new();
+    public ConcurrentQueue<(string Scenario, string Offset)> WideCatalogAttempts { get; } = new();
+    private int _wideSecondPageFailures;
     public ConcurrentQueue<long> Stops { get; } = new();
     public int Redirects => Volatile.Read(ref _redirects);
     public TaskCompletionSource CatalogPauseEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -57,6 +60,61 @@ sealed class ProviderLoopbackFixture : IDisposable
         try { while (_http.IsListening) _active.Add(ServeAsync(await _http.GetContextAsync())); }
         catch (HttpListenerException) when (Volatile.Read(ref _stopping) != 0) { }
         catch (ObjectDisposedException) when (Volatile.Read(ref _stopping) != 0) { }
+    }
+
+    private static bool IsEmbyLoginScenario(string scenario) => scenario is "valid-emby" or "items-wide-emby";
+
+    internal static string WideCatalogTitle(int index) => $"第 {index:D3} 集 · 雪国の記憶 🎬 — São João";
+
+    private async Task ServeWideCatalogAsync(HttpListenerResponse reply, string scenario, string offset)
+    {
+        const int byteLimit = 256 * 1024;
+        WideCatalogAttempts.Enqueue((scenario, offset));
+        if (offset is not ("0" or "100"))
+        {
+            reply.StatusCode = 400;
+            return;
+        }
+        if (offset == "100" && scenario == "items-wide-retry" && Interlocked.Increment(ref _wideSecondPageFailures) == 1)
+        {
+            reply.StatusCode = 503;
+            return;
+        }
+
+        int start = offset == "0" ? 0 : 100;
+        int count = start == 100 ? 2 : scenario == "items-wide-too-many" ? 101 : 100;
+        string overview = string.Concat(Enumerable.Repeat(
+            "山海之间的旅人发现一封未寄出的信。雪国の村では、失われた記憶を辿る旅が始まる。", 7));
+        byte[] body = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            TotalRecordCount = 102,
+            Items = Enumerable.Range(start, count).Select(index => new
+            {
+                Id = $"media-{index:D3}",
+                Name = WideCatalogTitle(index),
+                Type = index % 3 == 0 ? "Series" : "Movie",
+                Overview = overview,
+                ProductionYear = 2000 + index % 24,
+                Genres = new[] { "剧情", "冒険" },
+                UserData = new { Played = false, PlaybackPositionTicks = 0 },
+            }),
+        }, new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+
+        if (start == 0 && (body.Length <= 32 * 1024 || body.Length > byteLimit))
+            throw new InvalidOperationException("The fixture should require the Items limit, not the ordinary metadata limit.");
+
+        if (start == 100 && scenario.Contains("-limit", StringComparison.Ordinal))
+        {
+            // A valid JSON prefix followed by whitespace: accepting a truncated prefix would be a false success.
+            int length = body.Length;
+            Array.Resize(ref body, byteLimit + (scenario.Contains("-over-", StringComparison.Ordinal) ? 1 : 0));
+            body.AsSpan(length).Fill((byte)' ');
+        }
+
+        reply.ContentType = "application/json";
+        if (scenario.EndsWith("-chunked", StringComparison.Ordinal)) reply.SendChunked = true;
+        else reply.ContentLength64 = body.Length;
+        await reply.OutputStream.WriteAsync(body);
     }
 
     private static bool TryFixtureLogin(string body, out string login)
@@ -143,7 +201,7 @@ sealed class ProviderLoopbackFixture : IDisposable
                     var h = context.Request.Headers;
                     bool validStreamIdentity = (q["api_key"], q["PlaySessionId"]) is
                         ("fixture-token", "visit") or ("fixture-return-token", "visit-return");
-                    if (context.Request.HttpMethod != "GET" || (streamCase == "valid-emby") != embyStream ||
+                    if (context.Request.HttpMethod != "GET" || IsEmbyLoginScenario(streamCase) != embyStream ||
                         q.Count != 5 || q["Static"] != "true" || q["MediaSourceId"] != "second" ||
                         !validStreamIdentity || q["DeviceId"] != "viora-loopback-server" ||
                         h["Authorization"] is not null ||
@@ -216,7 +274,7 @@ sealed class ProviderLoopbackFixture : IDisposable
                     if (!authorized || token is not ("fixture-token" or "fixture-return-token" or "fixture-other-token") ||
                         context.Request.HttpMethod != (stop || playback ? "POST" : "GET") ||
                         (!playback && !catalog && !progress && context.Request.Url.Query.Length != 0) ||
-                        (viewCase == "valid-emby") != isEmby)
+                        IsEmbyLoginScenario(viewCase) != isEmby)
                     {
                         reply.StatusCode = 400;
                         return;
@@ -303,11 +361,17 @@ sealed class ProviderLoopbackFixture : IDisposable
                         string? offset = query["StartIndex"];
                         if (query["ParentId"] != "films" || query["Limit"] != "100" ||
                             query["SortBy"] != "DateCreated,SortName" ||
-                            query["IncludeItemTypes"] != "Movie,Series" || offset is not ("0" or "1"))
+                            query["IncludeItemTypes"] != "Movie,Series" || offset is null)
                         {
                             reply.StatusCode = 400;
                             return;
                         }
+                        if (viewCase.StartsWith("items-wide", StringComparison.Ordinal))
+                        {
+                            await ServeWideCatalogAsync(reply, viewCase, offset);
+                            return;
+                        }
+                        if (offset is not ("0" or "1")) { reply.StatusCode = 400; return; }
                         if (viewCase == "items-denied" && offset == "1") { reply.StatusCode = 401; return; }
                         if (viewCase == "items-slow" && offset == "1") await Task.Delay(1200);
                         string catalogJson = (viewCase, offset) switch
@@ -347,7 +411,7 @@ sealed class ProviderLoopbackFixture : IDisposable
                 string? identity = context.Request.Headers[emby ? "X-Emby-Authorization" : "Authorization"];
                 using var payload = new StreamReader(context.Request.InputStream, Encoding.UTF8);
                 if (context.Request.HttpMethod != "POST" || context.Request.Url.Query.Length != 0 ||
-                    (scenario == "valid-emby") != emby || identity is null ||
+                    IsEmbyLoginScenario(scenario) != emby || identity is null ||
                     !identity.StartsWith("MediaBrowser ", StringComparison.Ordinal) ||
                     identity.Contains("Token=", StringComparison.OrdinalIgnoreCase) ||
                     context.Request.Headers["X-Emby-Token"] is not null ||

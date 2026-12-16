@@ -17,6 +17,9 @@ internal static class ProviderDiscovery
 {
     private const string Identity = "MediaBrowser Client=\"Viora\", Device=\"Native Fixture\", DeviceId=\"viora-loopback\", Version=\"1\"";
     private const int MaxResponse = 32 * 1024;
+    // A 100-row Items page includes fields such as Overview in addition to the row identity.
+    // Keep the same per-page byte ceiling as the TV preview without widening other operations.
+    private const int MaxItemsResponse = 256 * 1024;
     private static readonly HttpClient Http = new(new HttpClientHandler
     {
         AllowAutoRedirect = false,
@@ -572,9 +575,12 @@ internal static class ProviderDiscovery
         {
             using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, budget.Token);
             if (response.StatusCode != HttpStatusCode.OK) return (Result.Rejected, null);
-            if (response.Content.Headers.ContentLength is > MaxResponse) return (Result.InvalidResponse, null);
+            int maxResponse = operation == Operation.Items ? MaxItemsResponse : MaxResponse;
+            long? declared = response.Content.Headers.ContentLength;
+            if (declared > maxResponse) return (Result.InvalidResponse, null);
             using var stream = await response.Content.ReadAsStreamAsync(budget.Token);
-            var body = new byte[MaxResponse + 1];
+            // Read one past the ceiling for chunked replies; never parse a truncated valid prefix.
+            var body = new byte[(int)(declared ?? maxResponse) + 1];
             int read = 0;
             while (read < body.Length)
             {
@@ -583,7 +589,8 @@ internal static class ProviderDiscovery
                 read += count;
             }
             budget.Token.ThrowIfCancellationRequested();
-            if (read > MaxResponse) return (Result.InvalidResponse, null);
+            if (read > maxResponse || (declared is long expectedLength && read != expectedLength))
+                return (Result.InvalidResponse, null);
             var json = JsonDocument.Parse(body.AsMemory(0, read));
             if (json.RootElement.ValueKind != JsonValueKind.Object ||
                 json.RootElement.TryGetProperty("ErrorCode", out _))

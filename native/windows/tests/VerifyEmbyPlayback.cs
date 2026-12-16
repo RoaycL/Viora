@@ -158,6 +158,50 @@ foreach (var (provider, scenario, result) in new[]
 Check(server.Redirects == 0, "Views followed a redirect with identity");
 Console.WriteLine("Provider views: login-to-library for both fixtures; empty, invalid and denied remain distinct.");
 
+foreach (var (provider, scenario, expected, retry) in new[]
+{
+    (1, "items-wide-emby", ProviderDiscovery.Result.Identified, false),
+    (2, "items-wide", ProviderDiscovery.Result.Identified, false),
+    (2, "items-wide-limit", ProviderDiscovery.Result.Identified, false),
+    (2, "items-wide-limit-chunked", ProviderDiscovery.Result.Identified, false),
+    (2, "items-wide-over-limit", ProviderDiscovery.Result.InvalidResponse, false),
+    (2, "items-wide-over-limit-chunked", ProviderDiscovery.Result.InvalidResponse, false),
+    (2, "items-wide-too-many", ProviderDiscovery.Result.InvalidResponse, false),
+    (2, "items-wide-retry", ProviderDiscovery.Result.Rejected, true),
+})
+{
+    var login = await ProviderDiscovery.SignInFixtureAsync(LoginOrigin(scenario), provider, timeout, default);
+    var account = login.Session ?? throw new InvalidOperationException($"Wide catalog login {scenario}: {login.Result}");
+    var views = await ProviderDiscovery.ListFixtureViewsAsync(account, timeout, default);
+    var films = views.Views?.Single(view => view.Id == "films") ??
+        throw new InvalidOperationException($"Wide catalog lost its library: {views.Result}");
+
+    var got = await ProviderDiscovery.ListFixtureItemsAsync(account, films, timeout, default);
+    Check(got.Result == expected, $"Wide catalog {scenario}: {got.Result} instead of {expected}");
+    if (expected == ProviderDiscovery.Result.Identified) CheckWideRows(got.Items, scenario);
+    else Check(got.Items is null, $"Failed wide catalog exposed staged rows for {scenario}");
+    if (retry)
+    {
+        got = await ProviderDiscovery.ListFixtureItemsAsync(account, films, timeout, default);
+        Check(got.Result == ProviderDiscovery.Result.Identified, $"Wide catalog did not recover after second-page failure: {got.Result}");
+        CheckWideRows(got.Items, scenario);
+    }
+
+    string[] requested = server.WideCatalogAttempts.Where(attempt => attempt.Scenario == scenario)
+        .Select(attempt => attempt.Offset).ToArray();
+    string[] offsets = retry ? ["0", "100", "0", "100"] :
+        scenario == "items-wide-too-many" ? ["0"] : ["0", "100"];
+    Check(requested.SequenceEqual(offsets), $"Wide catalog requested wrong offsets for {scenario}");
+}
+Console.WriteLine("Windows catalog: 100-row Unicode pages for both providers; exact and excess byte bounds in framed/chunked bodies; 101-row rejection; failed second page stays unpublished and restarts from offset zero.");
+
+static void CheckWideRows(IReadOnlyList<ProviderDiscovery.CatalogItem>? items, string scenario)
+{
+    Check(items?.Count == 102 && Enumerable.Range(0, 102).All(i =>
+        items[i].Id == $"media-{i:D3}" && items[i].Name == ProviderLoopbackFixture.WideCatalogTitle(i)),
+        $"Wide catalog lost rows, ordering, or UTF-8 names for {scenario}");
+}
+
 foreach (var (provider, scenario, result) in new[]
 {
     (1, "valid-emby", ProviderDiscovery.Result.Identified),
