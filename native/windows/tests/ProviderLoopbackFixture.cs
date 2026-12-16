@@ -25,6 +25,7 @@ sealed class ProviderLoopbackFixture : IDisposable
     public Uri BaseUri { get; }
     private readonly ConcurrentDictionary<(string Scenario, string User, string Item), long> _fixturePositions = new();
     private readonly ConcurrentDictionary<(string Scenario, string Session), byte> _stoppedSessions = new();
+    public ConcurrentQueue<string> TvSteps { get; } = new();
     public ConcurrentQueue<string> FixtureStopAttempts { get; } = new();
     public ConcurrentQueue<(string Scenario, string Offset)> WideCatalogAttempts { get; } = new();
     private int _wideSecondPageFailures;
@@ -46,7 +47,7 @@ sealed class ProviderLoopbackFixture : IDisposable
     public TaskCompletionSource ReleaseProgress { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public ProviderLoopbackFixture(byte[] clip, long expectedStopTicks = 700_010_000L,
-        bool withholdJellyfinStopAck = true, string? previewResume = null)
+        bool withholdJellyfinStopAck = true, string? previewResume = null, bool tvHandoff = false)
     {
         if (clip.Length <= 1055) throw new ArgumentException("Fixture clip is too short.", nameof(clip));
         _clip = clip;
@@ -58,6 +59,12 @@ sealed class ProviderLoopbackFixture : IDisposable
         BaseUri = new($"http://127.0.0.1:{((IPEndPoint)probe.LocalEndpoint).Port}/fixture/");
         probe.Stop();
         _http.Prefixes.Add(BaseUri.AbsoluteUri);
+        if (tvHandoff)
+        {
+            _fixturePositions[("valid-emby", "fixture-user-id", "a")] = 0;
+            foreach (var prefix in new[] { "/Items/", "/Users/", "/Sessions/" })
+                _http.Prefixes.Add(new Uri(BaseUri, prefix).AbsoluteUri);
+        }
         _http.Start();
         _listen = ListenAsync();
     }
@@ -144,6 +151,81 @@ sealed class ProviderLoopbackFixture : IDisposable
         return login.Length > 0;
     }
 
+    // Deduplicate the play session, not the movie: a new session may rewind it.
+    private bool CommitStop(string scenario, string user, string session, long ticks)
+    {
+        if (!_stoppedSessions.TryAdd((scenario, session), 0)) return false;
+        _fixturePositions[(scenario, user, "a")] = ticks;
+        return true;
+    }
+
+    // Only the handoff fixture registers these unprefixed TV routes. Keep Windows
+    // request validation separate, but use the exact same account and stop store.
+    private async Task ServeTvAsync(HttpListenerRequest request, HttpListenerResponse reply)
+    {
+        const string scenario = "valid-emby", user = "fixture-user-id", session = "visit-tv";
+        if (request.Headers["X-Emby-Token"] != "fixture-tv-token" ||
+            request.Headers["Authorization"] != null || request.Headers["X-Emby-Authorization"] != null)
+        {
+            reply.StatusCode = 401;
+            return;
+        }
+
+        string json;
+        switch (request.HttpMethod, request.RawUrl)
+        {
+            case ("POST", "/Items/a/PlaybackInfo?UserId=fixture-user-id") when !request.HasEntityBody:
+                TvSteps.Enqueue("info");
+                json = Valid.Replace("visit", session, StringComparison.Ordinal);
+                break;
+            case ("GET", "/Users/fixture-user-id/Items/a") when !request.HasEntityBody:
+                long position = _fixturePositions[(scenario, user, "a")];
+                TvSteps.Enqueue($"read:{position}");
+                json = JsonSerializer.Serialize(new { Id = "a", UserData = new { PlaybackPositionTicks = position } });
+                break;
+            case ("GET", "/Users/fixture-other-id/Items/a") when !request.HasEntityBody:
+                TvSteps.Enqueue("refused");
+                reply.StatusCode = 403;
+                return;
+            case ("POST", "/Sessions/Playing/Stopped"):
+                FixtureStopAttempts.Enqueue(scenario);
+                if (request.ContentLength64 is <= 0 or > 1024 || request.ContentType != "application/json")
+                {
+                    reply.StatusCode = 400;
+                    return;
+                }
+                using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3)))
+                try
+                {
+                    using var report = await JsonDocument.ParseAsync(request.InputStream, cancellationToken: deadline.Token);
+                    var fields = report.RootElement;
+                    if (fields.ValueKind != JsonValueKind.Object || fields.EnumerateObject().Count() != 4 ||
+                        !fields.TryGetProperty("ItemId", out var item) || !item.ValueEquals("a") ||
+                        !fields.TryGetProperty("MediaSourceId", out var version) || !version.ValueEquals("second") ||
+                        !fields.TryGetProperty("PlaySessionId", out var play) || !play.ValueEquals(session) ||
+                        !fields.TryGetProperty("PositionTicks", out var value) || value.ValueKind != JsonValueKind.Number ||
+                        !value.TryGetInt64(out long ticks) || ticks is <= 0 or >= 5_000_000)
+                    {
+                        reply.StatusCode = 400;
+                        return;
+                    }
+                    TvSteps.Enqueue($"stop:{ticks}");
+                    reply.StatusCode = CommitStop(scenario, user, session, ticks) ? 204 : 409;
+                }
+                catch (JsonException) { reply.StatusCode = 400; }
+                catch (InvalidOperationException) { reply.StatusCode = 400; }
+                catch (OperationCanceledException) { reply.StatusCode = 408; }
+                return;
+            default:
+                reply.StatusCode = 404;
+                return;
+        }
+        var bytes = Encoding.UTF8.GetBytes(json);
+        reply.ContentType = "application/json";
+        reply.ContentLength64 = bytes.Length;
+        await reply.OutputStream.WriteAsync(bytes);
+    }
+
     private async Task ServeAsync(HttpListenerContext context)
     {
         var reply = context.Response;
@@ -154,6 +236,11 @@ sealed class ProviderLoopbackFixture : IDisposable
         string json = Valid;
         try
         {
+            if (!path.StartsWith("/fixture/", StringComparison.Ordinal))
+            {
+                await ServeTvAsync(context.Request, reply);
+                return;
+            }
             // The interactive shell uses one fixed origin for discovery and subsequent requests.
             string probePrefix = path.StartsWith("/fixture/login/", StringComparison.Ordinal) &&
                 path.EndsWith("/System/Info/Public", StringComparison.Ordinal) ? "/fixture/login/" : "/fixture/probe/";
@@ -321,13 +408,11 @@ sealed class ProviderLoopbackFixture : IDisposable
                             reply.StatusCode = 401;
                             return;
                         }
-                        // Deduplicate the play session, not the movie: a new session may rewind it.
-                        if (!_stoppedSessions.TryAdd((viewCase, playSession), 0))
+                        if (!CommitStop(viewCase, fixtureUserId, playSession, position))
                         {
                             reply.StatusCode = 409;
                             return;
                         }
-                        _fixturePositions[(viewCase, fixtureUserId, "a")] = position;
                         if (viewCase == "jellyfin" && _withholdJellyfinStopAck) await Task.Delay(1200);
                         reply.StatusCode = 204;
                         return;

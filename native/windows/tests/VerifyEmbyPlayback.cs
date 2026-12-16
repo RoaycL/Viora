@@ -1,6 +1,7 @@
 #!/usr/bin/env dotnet
 #:include EmbyPlaybackFixtureClient.cs
 #:include ProviderLoopbackFixture.cs
+#:include ProviderHandoff.cs
 #:include ../ProviderDiscovery.cs
 #:include ../ProviderPreview.cs
 #:include ../CatalogPreview.cs
@@ -15,8 +16,9 @@ using Client = Viora.WinUI.EmbyPlaybackFixtureClient;
 
 bool serve = args is [_, _, "--serve"] or [_, _, "--serve", "saved" or "zero" or "unavailable" or "out-of-range"];
 bool windowSmoke = args is [_, _, "--window", _];
-if (args.Length != 2 && !serve && !windowSmoke)
-    throw new ArgumentException("Pass the Rust core and synthetic MP4 paths; optionally --serve [saved|zero|unavailable|out-of-range] or --window <absolute Debug exe>.");
+bool handoff = args is [_, _, "--handoff", "emulator-5580" or "emulator-5582"];
+if (args.Length != 2 && !serve && !windowSmoke && !handoff)
+    throw new ArgumentException("Pass the Rust core and synthetic MP4 paths; optionally --serve [saved|zero|unavailable|out-of-range] or --window <absolute Debug exe> or --handoff <emulator-5580|emulator-5582> (CI only).");
 string library = Path.GetFullPath(args[0]);
 NativeLibrary.SetDllImportResolver(typeof(Client).Assembly, (name, _, _) =>
     name == "viora_core" ? NativeLibrary.Load(library) : IntPtr.Zero);
@@ -25,6 +27,11 @@ var clip = File.ReadAllBytes(args[1]);
 Check(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(clip)).Equals(
     "16b7614123344644d1f37a71d4b3f3333ae9d950d508c99599e6459ecfaabf54",
     StringComparison.OrdinalIgnoreCase), "Unexpected test clip");
+if (handoff)
+{
+    await ProviderHandoff.RunAsync(clip, args[3]);
+    return;
+}
 if (windowSmoke)
 {
     string app = args[3];
