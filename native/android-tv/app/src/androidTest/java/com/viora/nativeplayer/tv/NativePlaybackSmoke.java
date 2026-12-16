@@ -131,14 +131,26 @@ public final class NativePlaybackSmoke extends Instrumentation {
             byte[] clip = loadClip();
             try (var fixture = new LoopbackClip(clip)) {
                 runOnMainSync(() -> ((MainActivity) owner).previewLibrary = new PreviewLibrary(fixture.server.getLocalPort()));
+                phase = "native network catalog load";
                 sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
-                awaitShell(activity, R.string.preview_catalog_card, R.id.preview_catalog_first);
-                runOnMainSync(() -> {
-                    var row = (TextView) owner.findViewById(R.id.preview_catalog_first);
-                    visible.set(row != null && row.isShown() && "Fixture Live Movie".contentEquals(row.getText()));
-                });
+                var onReturn = new java.util.concurrent.atomic.AtomicBoolean();
+                var pageStatus = new AtomicReference<String>();
+                long loadedDeadline = SystemClock.uptimeMillis() + 5_000;
+                do {
+                    runOnMainSync(() -> {
+                        var row = (TextView) owner.findViewById(R.id.preview_catalog_first);
+                        visible.set(row != null && row.isShown() && "Fixture Live Movie".contentEquals(row.getText()));
+                        var focused = owner.getCurrentFocus();
+                        onReturn.set(focused != null && focused.getId() == R.id.preview_catalog_close);
+                        pageStatus.set(((TextView) owner.findViewById(R.id.status)).getText().toString());
+                    });
+                    if (visible.get()) break;
+                    SystemClock.sleep(40);
+                } while (SystemClock.uptimeMillis() < loadedDeadline);
                 require(visible.get() && fixture.previewPages.get() == 2,
-                        "App did not render the complete network catalog instead of the saved snapshot");
+                        "network catalog was not rendered; pages=" + fixture.previewPages.get() + ", status=" + pageStatus.get());
+                if (onReturn.get()) sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+                awaitShell(activity, R.string.preview_catalog_card, R.id.preview_catalog_first);
                 phase = "provider fixture and playback frame";
                 runSmoke((MainActivity) owner, clip, fixture);
                 runOnMainSync(() -> ((MainActivity) owner).previewLibrary = null);

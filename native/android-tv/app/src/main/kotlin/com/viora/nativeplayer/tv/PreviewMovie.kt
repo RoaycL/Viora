@@ -21,13 +21,18 @@ internal class PreviewLibrary(private val port: Int) {
     init { require(port in 1..65535) }
 
     fun fetch(): CatalogSnapshotStore.Read {
+        RustCore.checkAbi()
         val refresh = CatalogRefresh()
         var request = refresh.start(PREVIEW_CATALOG_SCOPE)
         repeat(10) {
             when (val result = refresh.accept(request, page(request.offset))) {
                 is CatalogRefresh.Result.More -> request = result.request
                 is CatalogRefresh.Result.Published -> return CatalogSnapshotStore.Read.Ready(result.rows)
-                else -> return CatalogSnapshotStore.Read.Unreadable
+                is CatalogRefresh.Result.Rejected -> {
+                    android.util.Log.w("VioraTV", "preview_catalog_rejected offset=${request.offset} code=${result.code}")
+                    return CatalogSnapshotStore.Read.Unreadable
+                }
+                CatalogRefresh.Result.Stale -> return CatalogSnapshotStore.Read.Unreadable
             }
         }
         return CatalogSnapshotStore.Read.Unreadable
@@ -43,7 +48,10 @@ internal class PreviewLibrary(private val port: Int) {
             connection.readTimeout = 2_000
             connection.setRequestProperty("X-Emby-Token", PreviewViewer.ORIGINAL.ticket)
             val status = connection.responseCode
-            if (status != 200) return EmbyCatalogDecoder.decode(status, null)
+            if (status != 200) {
+                android.util.Log.w("VioraTV", "preview_catalog_http offset=$offset status=$status")
+                return EmbyCatalogDecoder.decode(status, null)
+            }
             val body = ByteArray(256 * 1024 + 1)
             var size = 0
             connection.inputStream.use { input ->
@@ -54,7 +62,8 @@ internal class PreviewLibrary(private val port: Int) {
                 }
             }
             EmbyCatalogDecoder.decode(status, if (size < body.size) String(body, 0, size, Charsets.UTF_8) else null)
-        } catch (_: IOException) {
+        } catch (error: IOException) {
+            android.util.Log.w("VioraTV", "preview_catalog_transport offset=$offset code=${error.javaClass.simpleName}")
             EmbyCatalogDecoder.decode(503, null)
         } catch (_: LinkageError) {
             CatalogRefresh.Page(503, null, null)
