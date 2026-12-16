@@ -53,7 +53,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             verifyShell();
             phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
-            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, network catalog rejected a failed second page and recovered on reopen, network catalog rendered from two pages, native fixture login and movie view binding verified, catalog-issued identity drove playback and stop, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay. Unknown provider progress allowed playback but preserved the previous bookmark; an explicit zero allowed stop reporting. D-pad reached catalog row 21 without refetch and Back restored library focus.\n");
+            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, network catalog rejected a failed second page and recovered on reopen, network catalog rendered from two pages, native fixture login and movie view binding verified, catalog-issued identity drove playback and stop, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay. Distinct nonzero account bookmarks survived ticket switching. Unknown provider progress allowed playback but preserved the previous bookmark; an explicit zero allowed stop reporting. D-pad reached catalog row 21 without refetch and Back restored library focus.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
@@ -592,13 +592,21 @@ public final class NativePlaybackSmoke extends Instrumentation {
         phase = "lost stop acknowledgment readback";
         try (var lostAck = new LoopbackClip(clip)) {
             lostAck.dropStopAck = true;
-            var viewer = new PreviewMovie("movie", lostAck.server.getLocalPort(), selected);
+            // A constant zero for every other account would conceal a missing bookmark.
+            lostAck.guestTicks = 3_750_000L;
+            int port = lostAck.server.getLocalPort();
+            var guest = new PreviewMovie("movie", port, selected, PreviewViewer.OTHER);
+            require(guest.readResumeTicks() == 3_750_000L, "guest lost its own saved bookmark");
+            var viewer = new PreviewMovie("movie", port, selected);
             require(viewer.reportStopped(175) == PreviewMovie.StopResult.POSITION_OBSERVED,
                     "client did not observe persisted progress after the lost acknowledgment");
             require(lostAck.stopAccepted.get() && lostAck.stopRequests.get() == 1,
                     "lost acknowledgment did not produce precisely one committed stop");
-            var guest = new PreviewMovie("movie", lostAck.server.getLocalPort(), selected, PreviewViewer.OTHER);
-            require(guest.readResumeTicks() == 0, "ambiguous stop changed another account");
+            require(guest.readResumeTicks() == 3_750_000L, "ambiguous stop changed another account");
+            require(new PreviewMovie("movie", port, selected, PreviewViewer.MISMATCHED).readResumeTicks() == -1L,
+                    "mismatched ticket reused a previous bookmark");
+            require(new PreviewMovie("movie", port, selected, PreviewViewer.REOPENED).readResumeTicks() == 1_750_000L,
+                    "new viewer ticket did not recover the committed position after switching accounts");
         }
         verifyUnavailableResumeDoesNotOverwrite(owner, clip);
     }
@@ -1138,6 +1146,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
         volatile boolean failPreviewSecondPage;
         volatile boolean largePreview;
         volatile boolean dropStopAck;
+        volatile long guestTicks;
         private final java.util.concurrent.atomic.AtomicBoolean stopAccepted = new java.util.concurrent.atomic.AtomicBoolean();
         private final java.util.concurrent.atomic.AtomicLong viewerTicks =
                 new java.util.concurrent.atomic.AtomicLong(2_500_000L);
@@ -1292,7 +1301,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                     headers(out, "401 Unauthorized", 0, "", "application/json");
                     return;
                 }
-                byte[] body = "{\"Id\":\"movie\",\"UserData\":{\"PlaybackPositionTicks\":0}}"
+                byte[] body = ("{\"Id\":\"movie\",\"UserData\":{\"PlaybackPositionTicks\":" + guestTicks + "}}")
                         .getBytes(StandardCharsets.UTF_8);
                 headers(out, "200 OK", body.length, "", "application/json");
                 out.write(body);
