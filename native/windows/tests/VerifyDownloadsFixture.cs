@@ -1,6 +1,8 @@
 #!/usr/bin/env dotnet
 #:include ../CatalogPreview.cs
 #:include ../DownloadsFixture.cs
+#:include ../DownloadRangeLoopback.cs
+#:include ../DownloadsTask.cs
 #:include DownloadRangeLoopback.cs
 #:property PublishAot=false
 using System.Diagnostics;
@@ -17,7 +19,11 @@ NativeLibrary.SetDllImportResolver(typeof(DownloadsFixture).Assembly, (name, _, 
     name == "viora_core" ? NativeLibrary.Load(library) : IntPtr.Zero);
 var clip = File.ReadAllBytes(args[1]);
 Check(CatalogPreview.IsFixtureClip(clip), "Expected the exact synthetic clip.");
-if (args.Length == 2) await DownloadRangeLoopback.VerifyAsync(clip);
+if (args.Length == 2)
+{
+    await DownloadRangeLoopback.VerifyAsync(clip);
+    await DownloadRangeLoopback.VerifyControlsAsync(clip);
+}
 
 var temp = Directory.CreateTempSubdirectory("viora-winui-downloads-contract-");
 string index = Path.Combine(temp.FullName, DownloadsFixture.IndexFile);
@@ -114,9 +120,10 @@ if (args.Length == 4)
     using (var pe = new PEReader(File.OpenRead(Path.ChangeExtension(app, ".dll"))))
     {
         var metadata = pe.GetMetadataReader();
-        Check(metadata.MethodDefinitions.Any(id =>
-            metadata.StringComparer.Equals(metadata.GetMethodDefinition(id).Name, "RunDownloadsSmoke")),
-            "This app lacks the isolated offline Downloads smoke entry point.");
+        foreach (var method in new[] { "RunDownloadsSmoke", "VerifyDownloadButtonsAsync" })
+            Check(metadata.MethodDefinitions.Any(id =>
+                metadata.StringComparer.Equals(metadata.GetMethodDefinition(id).Name, method)),
+                "This app lacks the isolated Downloads smoke entry point: " + method);
     }
     var start = new ProcessStartInfo(app)
     {
@@ -128,20 +135,25 @@ if (args.Length == 4)
     start.Environment.Remove("VIORA_DEBUG_CATALOG_SMOKE");
     start.Environment.Remove("VIORA_DEBUG_PROVIDER");
     start.Environment.Remove("VIORA_DEBUG_EXPECTED_RESUME");
-    using var child = Process.Start(start) ?? throw new InvalidOperationException("WinUI process did not launch.");
-    var output = child.StandardOutput.ReadToEndAsync();
-    var errors = child.StandardError.ReadToEndAsync();
-    try { await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(40)); }
-    catch (TimeoutException)
+    // The first process stays completely offline. Only the second starts a pinned local fixture.
+    foreach (var marker in new[] { DownloadsFixture.WindowMarker, DownloadRangeLoopback.WindowMarker })
     {
-        if (!child.HasExited) child.Kill();
-        throw new TimeoutException("WinUI offline Downloads did not exit. Interactive desktop/runtime may be unavailable.");
+        if (marker == DownloadRangeLoopback.WindowMarker) start.ArgumentList.Add("--viora-download-transfer");
+        using var child = Process.Start(start) ?? throw new InvalidOperationException("WinUI process did not launch.");
+        var output = child.StandardOutput.ReadToEndAsync();
+        var errors = child.StandardError.ReadToEndAsync();
+        try { await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(40)); }
+        catch (TimeoutException)
+        {
+            if (!child.HasExited) child.Kill();
+            throw new TimeoutException("WinUI Downloads did not exit. Interactive desktop/runtime may be unavailable.");
+        }
+        var lines = (await output).Split('\n', StringSplitOptions.TrimEntries);
+        var detail = await errors;
+        Check(child.ExitCode == 0 && lines.Count(line => line == marker) == 1,
+            $"WinUI Downloads failed (exit {child.ExitCode}): {detail}\n{string.Join('\n', lines)}");
+        Console.WriteLine(marker);
     }
-    var lines = (await output).Split('\n', StringSplitOptions.TrimEntries);
-    var detail = await errors;
-    Check(child.ExitCode == 0 && lines.Count(line => line == DownloadsFixture.WindowMarker) == 1,
-        $"WinUI offline Downloads failed (exit {child.ExitCode}): {detail}\n{string.Join('\n', lines)}");
-    Console.WriteLine(DownloadsFixture.WindowMarker);
 }
 
 void Expect(Result expected)

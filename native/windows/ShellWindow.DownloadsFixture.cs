@@ -9,6 +9,7 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Phase = Viora.WinUI.DownloadRangeLoopback.Phase;
 
 namespace Viora.WinUI;
 
@@ -17,6 +18,7 @@ internal sealed partial class ShellWindow
     // Supplied exclusively by the isolated smoke launch. The ordinary preview and Release
     // must not treat this PoC as migrated user Downloads or read any legacy data.
     internal string? DownloadsFixtureDirectory { get; init; }
+    internal DownloadRangeLoopback? DownloadsTransfer { get; init; }
 
     private static string DownloadNotice(DownloadsFixture.Outcome outcome) => outcome switch
     {
@@ -39,6 +41,11 @@ internal sealed partial class ShellWindow
         AutomationProperties.SetAutomationId(notice, "OfflineFixtureStatus");
         AutomationProperties.SetLiveSetting(notice, AutomationLiveSetting.Polite);
         _view.Children.Add(notice);
+        if (DownloadsTransfer is { State: not Phase.Completed } transfer)
+        {
+            ShowDownloadButtons(transfer, notice);
+            return;
+        }
         if (snapshot.Result != DownloadsFixture.Outcome.Ready) return;
 
         var row = new Button { Content = "合成样片 · 离线播放", FontFamily = BodyFont };
@@ -69,6 +76,83 @@ internal sealed partial class ShellWindow
         _pageFocus = row;
     }
 
+    private void ShowDownloadButtons(DownloadRangeLoopback transfer, TextBlock notice)
+    {
+        var action = new Button { FontFamily = BodyFont };
+        AutomationProperties.SetAutomationId(action, "DownloadFixtureAction");
+        _view.Children.Add(action);
+        _pageFocus = action;
+        bool Current() => !_exiting && _selected == ShellPage.Downloads && action == _pageFocus;
+        void Refresh()
+        {
+            var state = transfer.State;
+            if (state == Phase.Completed)
+            {
+                Show(ShellPage.Downloads);
+                SelectPage(ShellPage.Downloads);
+                return;
+            }
+            var progress = $"{transfer.Received} / {CatalogPreview.FixtureClipLength} B";
+            (action.Content, notice.Text) = state switch
+            {
+                Phase.Idle => ("开始下载", "合成样片 · 未下载"),
+                Phase.Downloading => ("暂停", "下载中 · " + progress),
+                Phase.Paused => ("继续下载", "已暂停 · " + progress),
+                Phase.Cancelled => ("已取消", "本次下载已取消"),
+                _ => ("无法继续", "下载未通过校验，无法播放"),
+            };
+            action.IsEnabled = state is Phase.Idle or Phase.Downloading or Phase.Paused;
+        }
+        action.Click += async (_, _) =>
+        {
+            if (!Current() || !action.IsEnabled) return;
+            action.IsEnabled = false;
+            var phase = transfer.State;
+            notice.Text = phase switch
+            {
+                Phase.Idle => "正在连接测试源…",
+                Phase.Downloading => "正在暂停…",
+                _ => "正在继续下载…",
+            };
+            try
+            {
+                if (phase == Phase.Idle) await transfer.StartAsync();
+                else if (phase == Phase.Downloading) await transfer.PauseAsync();
+                else if (phase == Phase.Paused) await transfer.ResumeAsync();
+            }
+            catch (InvalidDataException) when (transfer.State is Phase.Cancelled or Phase.Failed)
+            {
+                // A timeout or navigation invalidated the previously displayed action.
+            }
+            if (!Current()) return; // navigation and close invalidate the prior control
+            Refresh();
+            if (Current() && action.IsEnabled) action.Focus(FocusState.Programmatic);
+        };
+        Refresh();
+    }
+
+    private async Task VerifyDownloadButtonsAsync(Func<string, Func<bool>, Task> waitFor)
+    {
+        var transfer = DownloadsTransfer!;
+        foreach (var (text, phase) in new[]
+        {
+            ("开始下载", Phase.Idle), ("暂停", Phase.Downloading), ("继续下载", Phase.Paused),
+        })
+        {
+            await waitFor(text, () => transfer.Failure != null || _selected == ShellPage.Downloads &&
+                _pageFocus is Button { IsLoaded: true, IsEnabled: true } action && action.Content as string == text &&
+                AutomationProperties.GetAutomationId(action) == "DownloadFixtureAction");
+            if (transfer.State != phase || transfer.Failure != null)
+                throw new InvalidDataException($"Unexpected transfer phase before {text}: {transfer.State}.", transfer.Failure);
+            if (phase == Phase.Paused && DownloadsFixture.Read(transfer.Root).Result != DownloadsFixture.Outcome.Paused)
+                throw new InvalidDataException("Pause was not persisted.");
+            Invoke((Button)_pageFocus!);
+        }
+        await waitFor("resume", () => transfer.State is Phase.Completed or Phase.Failed);
+        if (transfer.State != Phase.Completed)
+            throw new InvalidDataException("Resume did not verify the file.", transfer.Failure);
+    }
+
     internal async Task VerifyDownloadsFixtureAsync(byte[] clip)
     {
         var budget = Stopwatch.StartNew();
@@ -85,9 +169,8 @@ internal sealed partial class ShellWindow
         await WaitFor("visible WinUI shell", () => Hwnd(this) != IntPtr.Zero && AppWindow.IsVisible &&
             _root.XamlRoot is { IsHostVisible: true } && _root.ActualWidth > 0);
         var downloads = _nav.Single(page => page.Page == ShellPage.Downloads).Button;
-        async Task<Button> OpenDownloadsAsync()
+        async Task<Button> FindPlayAsync()
         {
-            Invoke(downloads);
             await WaitFor("verified Downloads row", () => _selected == ShellPage.Downloads &&
                 _pageFocus is Button { IsLoaded: true, Content: "合成样片 · 离线播放" } row &&
                 AutomationProperties.GetAutomationId(row) == "OfflineFixturePlay" &&
@@ -97,21 +180,30 @@ internal sealed partial class ShellWindow
             return (Button)_pageFocus!;
         }
 
-        var stale = await OpenDownloadsAsync();
-        var media = Path.Combine(DownloadsFixtureDirectory!, DownloadsFixture.MediaFile);
-        File.Delete(media);
-        Invoke(stale);
-        await WaitFor("missing file causes row removal and rail focus", () => _pageFocus is null &&
-            !_view.Children.Contains(stale) && ReferenceEquals(downloads, FocusManager.GetFocusedElement(_root.XamlRoot)));
-        if (_playerWindow is not null || !_view.Children.OfType<TextBlock>().Any(block =>
-            AutomationProperties.GetAutomationId(block) == "OfflineFixtureStatus" &&
-            block.Text == DownloadNotice(DownloadsFixture.Outcome.FileMissing)))
-            throw new InvalidOperationException("A vanished offline object remained playable or failed silently.");
+        Invoke(downloads);
+        if (DownloadsTransfer != null)
+        {
+            await VerifyDownloadButtonsAsync(WaitFor);
+        }
+        else
+        {
+            var stale = await FindPlayAsync();
+            var media = Path.Combine(DownloadsFixtureDirectory!, DownloadsFixture.MediaFile);
+            File.Delete(media);
+            Invoke(stale);
+            await WaitFor("missing file causes row removal and rail focus", () => _pageFocus is null &&
+                !_view.Children.Contains(stale) && ReferenceEquals(downloads, FocusManager.GetFocusedElement(_root.XamlRoot)));
+            if (_playerWindow is not null || !_view.Children.OfType<TextBlock>().Any(block =>
+                AutomationProperties.GetAutomationId(block) == "OfflineFixtureStatus" &&
+                block.Text == DownloadNotice(DownloadsFixture.Outcome.FileMissing)))
+                throw new InvalidOperationException("A vanished offline object remained playable or failed silently.");
 
-        File.WriteAllBytes(media, clip);
-        Invoke(_nav.Single(page => page.Page == ShellPage.Home).Button);
-        await WaitFor("Home before reload", () => _selected == ShellPage.Home);
-        var row = await OpenDownloadsAsync();
+            File.WriteAllBytes(media, clip);
+            Invoke(_nav.Single(page => page.Page == ShellPage.Home).Button);
+            await WaitFor("Home before reload", () => _selected == ShellPage.Home);
+            Invoke(downloads);
+        }
+        var row = await FindPlayAsync();
         var frame = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _catalogSmokeFrame = frame;
         try

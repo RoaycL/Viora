@@ -1,37 +1,16 @@
 using System.Net;
-using System.Net.Http.Headers;
 using System.Net.Sockets;
-using System.Runtime.InteropServices;
-using System.Text;
 
 namespace Viora.WinUI;
 
-// A single synthetic source and account, in memory only. The offline window smoke
-// stays server-free. Rust decides whether a response may start, append or finish.
-internal static class DownloadRangeLoopback
+internal sealed partial class DownloadRangeLoopback
 {
-    private const string Tag = "\"viora-v1\"";
-    private const int Total = CatalogPreview.FixtureClipLength;
-    private sealed record Reply(int Status, byte[] Body, int Length, string? Range = null,
-        string? ETag = Tag, string? ExtraHeader = null);
-    private sealed record Partial(byte[] Bytes, string ETag);
-    private sealed record Result(int Plan, int? Finish = null, Partial? Saved = null, byte[]? Verified = null);
-
-    [DllImport("viora_core", EntryPoint = "viora_range_status_v1", ExactSpelling = true,
-        CallingConvention = CallingConvention.Cdecl)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
-    private static extern int Status(int status, long partial, long total, long start, long end,
-        long rangeTotal, long length, int strongMatch, long received, int complete);
-
     internal static async Task VerifyAsync(byte[] clip)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
-        using var client = new HttpClient(new SocketsHttpHandler
-        {
-            UseProxy = false, AllowAutoRedirect = false, UseCookies = false,
-        }) { BaseAddress = new Uri($"http://{listener.LocalEndpoint}/") };
+        using var client = Client(listener);
 
         async Task<Result> Probe(Reply reply, Partial? saved = null)
         {
@@ -66,6 +45,8 @@ internal static class DownloadRangeLoopback
             ("missing ETag", suffix with { ETag = null }),
             ("duplicate ETag", suffix with { ExtraHeader = "ETag: \"viora-v2\"" }),
             ("duplicate Content-Range", suffix with { ExtraHeader = "Content-Range: " + suffix.Range }),
+            ("transfer encoding", suffix with { ExtraHeader = "Transfer-Encoding: chunked" }),
+            ("duplicate type", suffix with { ExtraHeader = "Content-Type: video/mp4\r\nContent-Type: multipart/byteranges" }),
             ("encoded body", suffix with { ExtraHeader = "Content-Encoding: gzip" }),
             ("multipart body", suffix with { ExtraHeader = "Content-Type: multipart/byteranges; boundary=BAD" }),
             ("malformed range on 200", full with { Range = "bytes broken" }),
@@ -95,94 +76,90 @@ internal static class DownloadRangeLoopback
         Console.WriteLine("Windows download loopback: short 200 resumed by If-Range; restart, invalid ranges, 416 and digest checked.");
     }
 
-    private static async Task<Result> TransferAsync(HttpClient client, Partial? saved, CancellationToken token)
+    internal static async Task VerifyControlsAsync(byte[] clip)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, "fixture.mp4");
-        request.Headers.AcceptEncoding.Add(new StringWithQualityHeaderValue("identity"));
-        if (saved != null)
+        static void Refuse(Func<Task> action)
         {
-            request.Headers.Range = new RangeHeaderValue(saved.Bytes.Length, null);
-            request.Headers.IfRange = new RangeConditionHeaderValue(new EntityTagHeaderValue(saved.ETag));
+            try { _ = action(); }
+            catch (InvalidDataException) { return; }
+            throw new InvalidOperationException("Out-of-order download action accepted.");
         }
-        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
-        var headers = response.Content.Headers;
-        var raw = headers.NonValidated;
-        var strong = response.Headers.NonValidated.TryGetValues("ETag", out var tags) && tags.Count == 1
-            && response.Headers.ETag is { IsWeak: false, Tag: not "*" } etag ? etag.Tag : null;
-        // A duplicate or unparseable range is not an absent one. Only pass a known
-        // length to the scalar ABI for a single identity-encoded representation.
-        var range = headers.ContentRange;
-        bool invalid = !raw.TryGetValues("Content-Length", out var lengths) || lengths.Count != 1
-            || headers.ContentType?.MediaType?.StartsWith("multipart/", StringComparison.OrdinalIgnoreCase) == true
-            || raw.TryGetValues("Content-Encoding", out var encodings) &&
-                (encodings.Count != 1 || !encodings.Single().Equals("identity", StringComparison.OrdinalIgnoreCase))
-            || raw.TryGetValues("Content-Range", out var values) &&
-                (values.Count != 1 || range == null || !range.Unit.Equals("bytes", StringComparison.OrdinalIgnoreCase));
-        long length = invalid ? -1 : headers.ContentLength ?? -1;
-        int Decide(long received, bool complete) => Status((int)response.StatusCode,
-            saved?.Bytes.Length ?? 0, Total, range?.From ?? -1,
-            range?.To ?? -1, range?.Length ?? -1, length,
-            saved != null && saved.ETag == strong ? 1 : 0, received, complete ? 1 : 0);
 
-        int plan = Decide(-1, false);
-        if (plan < 0) return new Result(plan, Saved: saved);
-        Check(plan is 1 or 2, "unexpected preflight decision");
-        var candidate = new byte[Total + 1]; // also detect an overrun without unbounded buffering
-        int offset = plan == 2 ? saved!.Bytes.Length : 0;
-        if (plan == 2) saved!.Bytes.CopyTo(candidate, 0);
-        using var body = await response.Content.ReadAsStreamAsync(token);
-        int used = offset;
-        bool eof = false;
-        try
+        static async Task Pause(DownloadRangeLoopback task)
         {
-            while (used < candidate.Length)
+            Refuse(task.ResumeAsync);
+            var first = task.StartAsync();
+            Refuse(task.StartAsync);
+            await first;
+            Check(task.State == Phase.Downloading && task.Received == Cut && !Directory.EnumerateFileSystemEntries(task.Root).Any(),
+                $"first GET failed or prewrote the sample: {task.Failure}");
+            Refuse(task.ResumeAsync);
+            await task.PauseAsync();
+            Refuse(task.PauseAsync);
+            Check(task.State == Phase.Paused && !task._resume.Task.IsCompleted &&
+                DownloadsFixture.Read(task.Root).Result == DownloadsFixture.Outcome.Paused &&
+                !File.Exists(task.Media) && File.ReadAllBytes(task.Part).SequenceEqual(task._source[..Cut]),
+                $"pause did not checkpoint the actual prefix: {task.Failure}");
+        }
+
+        await using (var task = new DownloadRangeLoopback(clip))
+        {
+            await Pause(task);
+            var contenders = Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
             {
-                int count = await body.ReadAsync(candidate.AsMemory(used), token);
-                if (count == 0) { eof = true; break; }
-                used += count;
+                try { await task.ResumeAsync(); return true; }
+                catch (InvalidDataException) { return false; }
+            }));
+            Check((await Task.WhenAll(contenders)).Count(accepted => accepted) == 1, "more than one resume writer");
+            Refuse(task.ResumeAsync);
+            Check(task.State == Phase.Completed && task.Received == Total && !File.Exists(task.Part) &&
+                DownloadsFixture.Read(task.Root).Clip?.SequenceEqual(clip) == true,
+                $"explicit resume did not publish exact clip: {task.Failure}");
+            task.Cancel();
+            Check(task.State == Phase.Completed, "late cancellation clobbered completion");
+        }
+
+        foreach (var edit in new Action<DownloadRangeLoopback>[]
+        {
+            task => File.Delete(task.Part),
+            task => File.WriteAllBytes(task.Part, new byte[Cut]),
+            task => File.WriteAllText(task.Index, DownloadsFixture.PausedIndex(Cut).Replace("fixture-user-id", "other")),
+            task => File.WriteAllText(task.Index, DownloadsFixture.PausedIndex(Cut - 1)),
+            task => File.WriteAllBytes(task.Media, [7]),
+        })
+        {
+            await using var task = new DownloadRangeLoopback(clip);
+            await Pause(task);
+            edit(task);
+            if (File.Exists(task.Media))
+                Check(DownloadsFixture.Read(task.Root).Result == DownloadsFixture.Outcome.Uncommitted, "two files");
+            await task.ResumeAsync();
+            Check(task.State == Phase.Failed && task.Failure != null &&
+                (!File.Exists(task.Media) || File.ReadAllBytes(task.Media).SequenceEqual(new byte[] { 7 })),
+                "resumed a removed, replaced, ambiguous or foreign copy");
+        }
+
+        await using (var task = new DownloadRangeLoopback(clip))
+        {
+            await task.StartAsync();
+            task.Cancel();
+            await task._worker;
+            Check(task.State == Phase.Cancelled && !Directory.EnumerateFileSystemEntries(task.Root).Any(),
+                "cancellation wrote a checkpoint");
+        }
+        await using (var task = new DownloadRangeLoopback(clip))
+        {
+            await Pause(task);
+            Task resume;
+            lock (task._gate)
+            {
+                resume = task.ResumeAsync();
+                task.Cancel(); // invalidate the page before a worker can publish
             }
+            await resume;
+            Check(task.State == Phase.Cancelled && !File.Exists(task.Media) &&
+                File.ReadAllBytes(task.Part).SequenceEqual(clip[..Cut]), "late callback published");
         }
-        catch (HttpIOException e) when (e.HttpRequestError == HttpRequestError.ResponseEnded)
-        {
-            // An advertised length followed by an early FIN is not a successful EOF.
-        }
-        int finish = Decide(used - offset, eof);
-        if (finish == 3)
-        {
-            var bytes = candidate[..used];
-            if (CatalogPreview.IsFixtureClip(bytes)) return new Result(plan, finish, Verified: bytes);
-        }
-        if (saved == null && !eof && strong != null && used is > 0 and < Total)
-            saved = new Partial(candidate[..used], strong);
-        return new Result(plan, finish, saved);
-    }
-
-    private static async Task ServeAsync(TcpListener listener, Reply reply, Partial? saved, CancellationToken token)
-    {
-        using var peer = await listener.AcceptTcpClientAsync(token);
-        using var stream = peer.GetStream();
-        using var reader = new StreamReader(stream, Encoding.ASCII, leaveOpen: true);
-        Check(await reader.ReadLineAsync(token) == "GET /fixture.mp4 HTTP/1.1", "unexpected request");
-        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        while (await reader.ReadLineAsync(token) is { Length: > 0 } line)
-        {
-            int colon = line.IndexOf(':');
-            Check(colon > 0 && headers.Count < 32, "bad request header");
-            headers.Add(line[..colon], line[(colon + 1)..].Trim());
-        }
-        Check(headers.GetValueOrDefault("Accept-Encoding") == "identity", "expected identity encoding");
-        Check(headers.GetValueOrDefault("Range") == (saved == null ? null : $"bytes={saved.Bytes.Length}-")
-            && headers.GetValueOrDefault("If-Range") == saved?.ETag, "wrong Range or If-Range on wire");
-        var head = $"HTTP/1.1 {reply.Status} Fixture\r\nConnection: close\r\nContent-Length: {reply.Length}\r\n";
-        if (reply.ETag != null) head += $"ETag: {reply.ETag}\r\n";
-        if (reply.Range != null) head += $"Content-Range: {reply.Range}\r\n";
-        if (reply.ExtraHeader != null) head += reply.ExtraHeader + "\r\n";
-        await stream.WriteAsync(Encoding.ASCII.GetBytes(head + "\r\n"), token);
-        await stream.WriteAsync(reply.Body, token);
-    }
-
-    private static void Check(bool ok, string reason)
-    {
-        if (!ok) throw new InvalidDataException("Download loopback: " + reason);
+        Console.WriteLine("Windows transfer controls: pause, explicit resume, duplicate guard, cancellation and stale files checked.");
     }
 }

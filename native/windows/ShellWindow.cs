@@ -407,6 +407,8 @@ internal sealed partial class ShellWindow : Window
 #if DEBUG
     private void CancelPreview()
     {
+        if (_selected == ShellPage.Downloads && DownloadsTransfer is { State: not DownloadRangeLoopback.Phase.Paused } transfer)
+            transfer.Cancel();
         _favorites = null;
         _favoriteStop?.Cancel();
         _favoriteStop?.Dispose();

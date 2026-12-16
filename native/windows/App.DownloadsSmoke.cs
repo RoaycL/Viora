@@ -10,6 +10,7 @@ public partial class App
     {
         ShellWindow? shell = null;
         DirectoryInfo? data = null;
+        DownloadRangeLoopback? transfer = null;
         try
         {
             if (Environment.GetEnvironmentVariable("VIORA_DEBUG_CATALOG") != "1" ||
@@ -23,13 +24,20 @@ public partial class App
             embedded.ReadExactly(clip);
             if (embedded.ReadByte() != -1 || !CatalogPreview.IsFixtureClip(clip))
                 throw new InvalidDataException("Invalid embedded offline fixture.");
-            File.WriteAllText(Path.Combine(data.FullName, DownloadsFixture.IndexFile), DownloadsFixture.CompletedIndex);
-            File.WriteAllBytes(Path.Combine(data.FullName, DownloadsFixture.MediaFile), clip);
+            if (Environment.GetCommandLineArgs() is [_, "--viora-download-transfer"])
+                transfer = new DownloadRangeLoopback(clip);
+            else
+            {
+                // Separate offline-only run: no listener, no transfer, no provider.
+                File.WriteAllText(Path.Combine(data.FullName, DownloadsFixture.IndexFile), DownloadsFixture.CompletedIndex);
+                File.WriteAllBytes(Path.Combine(data.FullName, DownloadsFixture.MediaFile), clip);
+            }
 
             shell = new ShellWindow(new SeekPreference(Path.Combine(data.FullName, "seek")),
                                     new ProviderDraftStore(Path.Combine(data.FullName, "drafts")))
             {
-                DownloadsFixtureDirectory = data.FullName,
+                DownloadsFixtureDirectory = transfer?.Root ?? data.FullName,
+                DownloadsTransfer = transfer,
             };
             _window = shell;
             shell.Activate();
@@ -44,6 +52,7 @@ public partial class App
         {
             try
             {
+                if (transfer != null) await transfer.DisposeAsync();
                 shell?.Close();
                 if (data is not null)
                 {
@@ -60,7 +69,8 @@ public partial class App
             }
             finally
             {
-                if (Environment.ExitCode == 0) Console.WriteLine(DownloadsFixture.WindowMarker);
+                if (Environment.ExitCode == 0)
+                    Console.WriteLine(transfer == null ? DownloadsFixture.WindowMarker : DownloadRangeLoopback.WindowMarker);
                 Exit();
             }
         }

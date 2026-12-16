@@ -186,6 +186,7 @@ timeout 90 adb -s "$serial" shell am instrument -w -r \
 if [[ $instrument_rc != 0 ]] ||
    ! grep -Fxq 'INSTRUMENTATION_RESULT: viora_native_smoke=passed' "$out" ||
    ! grep -Fxq 'INSTRUMENTATION_RESULT: viora_range_transfer=passed' "$out" ||
+   ! grep -Fxq 'INSTRUMENTATION_RESULT: viora_download_controls=passed' "$out" ||
    ! grep -Fxq 'INSTRUMENTATION_CODE: -1' "$out"; then
   echo "TV instrumentation did not pass (command exit $instrument_rc)" >&2
   report_display_state

@@ -86,6 +86,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                     + "Favorites: complete pages grouped in order, failed and foreign pages rejected, D-pad browsing read-only.\n"
                     + "Downloads: exact local media source and nonblank Media3 frame, replacement and malformed metadata refused, D-pad focus restored.\n");
             result.putString("viora_range_transfer", "passed");
+            result.putString("viora_download_controls", "passed");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception | LinkageError failure) {
@@ -440,7 +441,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             corrupt[corrupt.length - 1] ^= 1;
             phase = "Downloads: bounded Range transfer and staged commit";
             RustCore.INSTANCE.checkAbi();
-            OfflineRangeSmoke.produceDownload(getTargetContext(), root, clip);
+            OfflineRangeSmoke.verifyTransport(getTargetContext(), clip);
             phase = "offline Downloads: reject invalid records and verify actual local files";
             for (String item : List.of("first", "bad-length", "unknown", "queued", "foreign", "duplicate", "coexisting")) {
                 Files.write(root.resolve(item + ".captured.mp4"), clip, StandardOpenOption.CREATE_NEW);
@@ -454,7 +455,6 @@ public final class NativePlaybackSmoke extends Instrumentation {
             var duplicate = offlineRow("duplicate", account, "Duplicated fixture", true, size, size, CLIP_HASH);
             var rows = List.of(
                     offlineRow("first", account, "First completed fixture", true, size, size, CLIP_HASH),
-                    offlineRow("second", account, "Second completed fixture", true, size, size, CLIP_HASH),
                     offlineRow("missing", account, "Missing final", true, size, size, CLIP_HASH),
                     offlineRow("bad-length", account, "Inconsistent byte count", true, size - 1, size, CLIP_HASH),
                     offlineRow("unknown", account, "Unknown total", true, size, null, CLIP_HASH),
@@ -473,14 +473,76 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
                 awaitTab(owner, tab);
             }
-            runOnMainSync(() -> owner.offlineDownloads().bind(root.toFile(), "fixture-server", account, rows));
             var buttonIds = new int[2];
-            awaitDownloadRows(owner, R.string.offline_download_partial,
-                    List.of("First completed fixture", "Second completed fixture"), buttonIds);
-            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
-            awaitShell(owner, R.string.nav_downloads, buttonIds[0]);
-            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
-            awaitShell(owner, R.string.nav_downloads, buttonIds[1]);
+            var part = root.resolve("second.captured.mp4.part");
+            var startTitles = List.of("First completed fixture", "Start download");
+            var activeTitles = List.of("First completed fixture", "Pause download");
+            var pausedTitles = List.of("First completed fixture", "Resume download");
+            var saved = owner.getString(R.string.offline_task_paused, 1024L);
+            var progress = owner.getString(R.string.offline_task_progress, 1024L);
+            phase = "Downloads: wrong account and detached writer must not publish";
+            try (var stale = new OfflineRangeSmoke.Controls(clip, false)) {
+                runOnMainSync(() -> {
+                    try {
+                        owner.offlineDownloads().bind(root.toFile(), "fixture-server", "other-account", rows, stale.port());
+                        throw new IllegalStateException("foreign account bound a task");
+                    } catch (IllegalArgumentException expected) {
+                        // No connection or file is acquired for an untrusted scope.
+                    }
+                    owner.offlineDownloads().bind(root.toFile(), "fixture-server", account, rows, stale.port());
+                });
+                awaitDownloadRows(owner, R.string.offline_task_waiting, startTitles, buttonIds);
+                focusDownloadTask(owner, buttonIds);
+                sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+                awaitDownloadRows(owner, progress, activeTitles, null);
+                runOnMainSync(() -> owner.offlineDownloads().unbind());
+                stale.release();
+                stale.verify();
+                awaitTab(owner, R.string.nav_downloads);
+            }
+
+            phase = "Downloads: D-pad start and explicit durable pause";
+            try (var source = new OfflineRangeSmoke.Controls(clip, true)) {
+                runOnMainSync(() -> owner.offlineDownloads().bind(root.toFile(), "fixture-server", account, rows, source.port()));
+                // This worker is serialized behind the cancelled one; no late write can appear.
+                awaitDownloadRows(owner, R.string.offline_task_waiting, startTitles, buttonIds);
+                require(!Files.exists(part) && !Files.exists(second), "abandoned transfer published data");
+                focusDownloadTask(owner, buttonIds);
+                sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+                awaitDownloadRows(owner, progress, activeTitles, null);
+                require(!Files.exists(part) && !Files.exists(second), "active transfer was advertised as complete");
+                sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+                // Wait for the UI to process the key before releasing the blocked response.
+                var acknowledged = new java.util.concurrent.atomic.AtomicBoolean();
+                runOnMainSync(() -> {
+                    var status = ((TextView) owner.findViewById(R.id.status)).getText().toString();
+                    acknowledged.set(status.equals(owner.getString(R.string.offline_task_pausing)) || status.equals(saved));
+                });
+                require(acknowledged.get(), "D-pad pause was not accepted by the task");
+                source.release();
+                awaitDownloadRows(owner, saved, pausedTitles, null);
+                awaitShell(owner, R.string.nav_downloads, buttonIds[1]);
+                require(!Files.exists(second) && java.util.Arrays.equals(Files.readAllBytes(part),
+                        java.util.Arrays.copyOf(clip, 1024)), "D-pad pause lost its checkpoint");
+
+                phase = "Downloads: reopen paused and explicitly resume to a verified playable row";
+                sendBackPress();
+                awaitTab(owner, R.string.nav_downloads);
+                sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);
+                awaitTab(owner, R.string.nav_history);
+                sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+                awaitTab(owner, R.string.nav_downloads);
+                awaitDownloadRows(owner, saved, pausedTitles, buttonIds);
+                focusDownloadTask(owner, buttonIds);
+                sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+                awaitDownloadRows(owner, R.string.offline_download_partial,
+                        List.of("First completed fixture", "Second completed fixture"), null);
+                awaitShell(owner, R.string.nav_downloads, buttonIds[1]);
+                source.verify();
+                require(!Files.exists(part) && java.util.Arrays.equals(Files.readAllBytes(second), clip),
+                        "D-pad resume failed to commit exact media");
+            }
+            require(observer.getHits() == 0, "controls opened playback without explicit user selection");
 
             phase = "offline Downloads: source stays immutable across the launch";
             var removed = new java.util.concurrent.atomic.AtomicBoolean();
@@ -541,7 +603,18 @@ public final class NativePlaybackSmoke extends Instrumentation {
         }
     }
 
+    private void focusDownloadTask(MainActivity owner, int[] ids) throws Exception {
+        sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+        awaitShell(owner, R.string.nav_downloads, ids[0]);
+        sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+        awaitShell(owner, R.string.nav_downloads, ids[1]);
+    }
+
     private void awaitDownloadRows(MainActivity owner, int message, List<String> titles, int[] ids) {
+        awaitDownloadRows(owner, owner.getString(message), titles, ids);
+    }
+
+    private void awaitDownloadRows(MainActivity owner, String message, List<String> titles, int[] ids) {
         var ready = new java.util.concurrent.atomic.AtomicBoolean();
         long deadline = SystemClock.uptimeMillis() + 4_000;
         do {
@@ -549,7 +622,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 var status = (TextView) owner.findViewById(R.id.status);
                 var list = (android.widget.LinearLayout) owner.findViewById(R.id.offline_download_list);
                 if (list == null || !list.isShown() || list.getChildCount() != titles.size() ||
-                        !owner.getText(message).toString().contentEquals(status.getText())) return;
+                        !message.contentEquals(status.getText())) return;
                 for (int i = 0; i < titles.size(); i++) {
                     if (!(list.getChildAt(i) instanceof android.widget.Button row)
                             || !titles.get(i).contentEquals(row.getText())) return;
@@ -560,7 +633,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             if (ready.get()) return;
             SystemClock.sleep(40);
         } while (SystemClock.uptimeMillis() < deadline);
-        throw new IllegalStateException("Downloads did not show " + titles + " with " + owner.getText(message));
+        throw new IllegalStateException("Downloads did not show " + titles + " with " + message);
     }
 
     private void verifyOfflineFrame(Activity player, Uri expected) throws Exception {

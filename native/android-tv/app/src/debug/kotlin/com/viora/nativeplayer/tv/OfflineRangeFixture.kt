@@ -20,27 +20,74 @@ import java.util.function.LongPredicate
  * One synthetic copy in a caller-created private root, with one synchronous writer.
  * The filename, fixture validator and expected digest are fixed test inputs.
  */
-class OfflineRangeFixture(context: Context, private val root: File) {
-    enum class Result { PAUSED, READY, RESPONSE, BODY, INTEGRITY }
+internal class OfflineRangeFixture @JvmOverloads constructor(
+    context: Context, private val root: File, restored: Checkpoint = Checkpoint(0, ""),
+) {
+    enum class Result { PAUSED, READY, RESPONSE, BODY, INTEGRITY, CANCELLED, BUSY }
+
+    // Keep the exact prefix identity in the synthetic binding, not just a byte count guessed from disk.
+    data class Checkpoint(val bytes: Long, val digest: String)
+    @Volatile var checkpoint = restored
+        private set
+
+    // The UI can abandon a queued or in-flight attempt. A previously accepted rename
+    // wins, otherwise cancellation forbids both publication and checkpoint advancement.
+    class Attempt {
+        @Volatile var cancelled = false
+            private set
+        @Volatile var pausing = false
+            private set
+        @Synchronized fun cancel() { cancelled = true }
+        @Synchronized fun pause() { pausing = true }
+    }
 
     private val part = File(root, "second.captured.mp4.part")
     private val finalFile = File(root, "second.captured.mp4")
 
+    private val directory: Pair<Long, Long>
+
     init {
         require(root.absoluteFile.parentFile == context.filesDir.absoluteFile &&
-            root.name.matches(Regex("viora-download-smoke-[0-9a-f-]{36}")) &&
-            OsConstants.S_ISDIR(Os.lstat(root.path).st_mode)) { "Expected isolated Downloads fixture root" }
+            root.name.matches(Regex("viora-download-smoke-[0-9a-f-]{36}"))) {
+            "Expected isolated Downloads fixture root"
+        }
+        directory = directoryId()
     }
 
-    @Synchronized
-    fun pausedBytes(): Long = size(part) ?: 0
+    private fun directoryId(): Pair<Long, Long> {
+        val stat = Os.lstat(root.path)
+        require(OsConstants.S_ISDIR(stat.st_mode)) { "Expected private Downloads directory" }
+        return stat.st_dev to stat.st_ino
+    }
 
-    @Synchronized
-    fun transfer(port: Int, pause: LongPredicate): Result {
+    fun pausedBytes(): Long {
+        check(matchesPrefix()) { "Missing or changed Downloads prefix" }
+        return checkpoint.bytes
+    }
+
+    private fun matchesPrefix(): Boolean {
+        val saved = checkpoint
+        if (saved.bytes !in 0L until TOTAL || directoryId() != directory || size(finalFile) != null) return false
+        return if (saved.bytes == 0L) size(part) == null else
+            size(part) == saved.bytes && digest(part, saved.bytes) == saved.digest
+    }
+
+    @JvmOverloads
+    fun transfer(port: Int, pause: LongPredicate, attempt: Attempt = Attempt()): Result {
         require(port in 1024..65535)
-        check(size(finalFile) == null) { "Refusing to replace a completed Downloads fixture" }
-        val offset = pausedBytes()
-        if (offset !in 0L until TOTAL) return Result.INTEGRITY
+        // One fixed copy per private directory, including across separately opened readers.
+        if (!synchronized(writers) { writers.add(directory) }) return Result.BUSY
+        return try {
+            if (attempt.cancelled) Result.CANCELLED
+            else if (!matchesPrefix()) Result.INTEGRITY
+            else download(port, pause, attempt)
+        } finally {
+            synchronized(writers) { writers.remove(directory) }
+        }
+    }
+
+    private fun download(port: Int, pause: LongPredicate, attempt: Attempt): Result {
+        val offset = checkpoint.bytes
         val connection = URL("http://127.0.0.1:$port/viora-download-fixture")
             .openConnection(Proxy.NO_PROXY) as HttpURLConnection
         connection.instanceFollowRedirects = false
@@ -60,7 +107,9 @@ class OfflineRangeFixture(context: Context, private val root: File) {
             val status = connection.responseCode
             // Don't use header getters that silently choose one of multiple values.
             // The fixture contract only supports an identity-encoded, framed response.
-            if (connection.header("Transfer-Encoding") != null ||
+            if (attempt.cancelled) return Result.CANCELLED
+            if (connection.header("Content-Type")?.trimStart()?.startsWith("multipart/", true) == true ||
+                connection.header("Transfer-Encoding") != null ||
                 connection.header("Content-Encoding").let { it != null && !it.equals("identity", true) }) {
                 return Result.RESPONSE
             }
@@ -78,10 +127,12 @@ class OfflineRangeFixture(context: Context, private val root: File) {
 
             val plan = policy(-1, 0)
             if ((plan != FRESH && plan != APPEND) || strong != 1) return Result.RESPONSE
+            if (attempt.cancelled || directoryId() != directory) return Result.CANCELLED
             val out = Os.open(stage.path, OsConstants.O_WRONLY or OsConstants.O_CREAT or
                 OsConstants.O_EXCL or OsConstants.O_NOFOLLOW, 384 /* 0600 */)
             stageCreated = true
             val buf = ByteArray(1024)
+            val base = if (plan == APPEND) offset else 0L
             var count = 0L
             var paused = false
             try {
@@ -99,14 +150,20 @@ class OfflineRangeFixture(context: Context, private val root: File) {
                 }
                 connection.inputStream.use { input ->
                     while (true) {
+                        if (attempt.cancelled) return Result.CANCELLED
                         if (SystemClock.elapsedRealtime() >= deadline) return Result.BODY
-                        val n = input.read(buf)
+                        val n = input.read(buf, 0, buf.size - ((base + count) % buf.size).toInt())
+                        if (attempt.cancelled) return Result.CANCELLED
+                        // Pause may arrive while blocked in read. Never stage that next chunk.
+                        if (attempt.pausing && count > 0 && base + count < TOTAL) {
+                            paused = true
+                            break
+                        }
                         if (n < 0) break
                         if (n == 0 || n > length - count) return Result.BODY
                         write(out, buf, n)
                         count += n
-                        // Only the initial fixture start checkpoints on explicit pause.
-                        if (offset == 0L && count < TOTAL && pause.test(count)) {
+                        if (base + count < TOTAL && (pause.test(base + count) || attempt.pausing)) {
                             paused = true
                             break
                         }
@@ -116,36 +173,32 @@ class OfflineRangeFixture(context: Context, private val root: File) {
             } finally {
                 Os.close(out)
             }
-            if (paused) {
-                Os.rename(stage.path, part.path)
-                return Result.PAUSED
-            }
-            if (policy(count, 1) != COMPLETE) return Result.BODY
-            val intact = withRegular(stage) { fd, observed ->
-                if (observed != TOTAL) return@withRegular false
-                val digest = MessageDigest.getInstance("SHA-256")
-                var read = 0L
-                while (true) {
-                    val n = Os.read(fd, buf, 0, buf.size)
-                    if (n == 0) break
-                    read += n
-                    if (read > TOTAL) return@withRegular false
-                    digest.update(buf, 0, n)
+            if (!paused && policy(count, 1) != COMPLETE) return Result.BODY
+            val received = base + count
+            val hash = digest(stage, received) ?: return Result.INTEGRITY
+            if (!paused && (received != TOTAL || hash != SHA256)) return Result.INTEGRITY
+            if (!matchesPrefix()) return Result.INTEGRITY
+            synchronized(attempt) {
+                if (attempt.cancelled) return Result.CANCELLED
+                if (paused) {
+                    // Don't replace a longer saved prefix on an interrupted fresh 200.
+                    if (received <= offset) return Result.CANCELLED
+                    Os.rename(stage.path, part.path)
+                    checkpoint = Checkpoint(received, hash)
+                    return Result.PAUSED
                 }
-                read == TOTAL && digest.digest().joinToString("") { "%02x".format(it) } == SHA256
+                if (attempt.pausing) return Result.CANCELLED
+                // The row is not eligible until digest, rename and prefix removal all succeed.
+                Os.rename(stage.path, finalFile.path)
+                if (offset != 0L) Os.remove(part.path)
+                checkpoint = Checkpoint(TOTAL, hash)
+                return Result.READY
             }
-            if (!intact) return Result.INTEGRITY
-            // Atomic media publication, then discard the old prefix. Until both steps
-            // finish no completed row is given to OfflineDownloads. A coexisting
-            // part (including after a crash here) fails closed in its verifier.
-            Os.rename(stage.path, finalFile.path)
-            if (offset != 0L) Os.remove(part.path)
-            return Result.READY
         } catch (_: IOException) {
             return Result.BODY
         } finally {
             connection.disconnect()
-            if (stageCreated && size(stage) != null) Os.remove(stage.path)
+            if (stageCreated && directoryId() == directory && size(stage) != null) Os.remove(stage.path)
         }
     }
 
@@ -154,6 +207,19 @@ class OfflineRangeFixture(context: Context, private val root: File) {
         if (values.isEmpty()) return null
         if (values.size != 1) throw IOException("Duplicate Downloads fixture header: $name")
         return values.single()
+    }
+
+    private fun digest(file: File, length: Long): String? = withRegular(file) { fd, observed ->
+        if (observed != length || observed !in 1..TOTAL) return@withRegular null
+        val bytes = ByteArray(observed.toInt())
+        var at = 0
+        while (at < bytes.size) {
+            val n = Os.read(fd, bytes, at, bytes.size - at)
+            if (n <= 0) return@withRegular null
+            at += n
+        }
+        if (Os.read(fd, ByteArray(1), 0, 1) != 0) return@withRegular null
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
     }
 
     private fun size(file: File): Long? {
@@ -186,9 +252,10 @@ class OfflineRangeFixture(context: Context, private val root: File) {
     }
 
     companion object {
-        private const val TOTAL = 2_507L
+        private val writers = mutableSetOf<Pair<Long, Long>>()
+        const val TOTAL = 2_507L
         private const val ETAG = "\"viora-v1\""
-        private const val SHA256 = "16b7614123344644d1f37a71d4b3f3333ae9d950d508c99599e6459ecfaabf54"
+        const val SHA256 = "16b7614123344644d1f37a71d4b3f3333ae9d950d508c99599e6459ecfaabf54"
         private val DECIMAL = Regex("[0-9]{1,19}")
         private val RANGE = Regex("bytes ([0-9]{1,19})-([0-9]{1,19})/([0-9]{1,19})")
         private const val FRESH = 1

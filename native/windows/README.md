@@ -73,6 +73,20 @@ if ($LASTEXITCODE) { throw 'WinUI catalog smoke failed' }
 
 入口只接受带检查逻辑的 Debug 构建，使用临时设置和服务器草稿。通过 WinUI 自动化调用按钮，检查两页合成片库的三行顺序、独立播放器窗口、静音解码帧，以及关闭播放器后焦点回到影片、退出片库后焦点回到入口。每个服务分别验证原生播放器从已保存的 250 ms 续播、由零开始、缺失和超出样片的进度不会写回。合法进度关闭时检查一次写入，并用同账号的新票据验证重新播放。Jellyfin 模拟服务器收到写入但延迟确认，用只读结果核对，不重复发送。帧服务器回调不证明画面已绘制；仍需人工检查可见画面、真实按键和鼠标操作。
 
+#### 下载任务：仅 Debug 自动检查
+
+沿用上面的 Debug 构建和 `$app`，从仓库根目录执行：
+
+```powershell
+dotnet run --file native/windows/tests/VerifyDownloadsFixture.cs -- native/core/target/release/viora_core.dll native/fixtures/media/loopback.mp4 --window $app
+if ($LASTEXITCODE) { throw 'WinUI Downloads smoke failed' }
+```
+
+- `VIORA_WINUI_DOWNLOADS`：独立的离线进程，不启服务。验证文件丢失后不能播放，重新载入后有解码帧且焦点回到下载行。
+- `VIORA_WINUI_TRANSFER`：另一个进程从空临时目录开始，用 WinUI 自动化点击「开始下载 → 暂停 → 继续下载 → 离线播放」。固定回环源在 200 响应的 1024 字节处等待；客户端暂停时取消读取、写入并复查断点。只有显式继续才用强校验标记请求后缀。Rust 校验响应与 EOF，完整样片通过 SHA-256 和文件读回后才能播放。关闭后核对焦点。
+
+不带 `--window $app` 只测传输、并发及文件状态，不证明窗口可用。两种模式均不连接真实服务器或读取原版下载记录；不支持跨进程恢复、后台队列或正式下载。
+
 ## 对照原版：Windows 导航和返回
 
 对照 `lib/app/shell.dart`、`lib/app/app.dart`、`lib/app/input/intents.dart`、`test/focus_navigation_test.dart`。第三条命令只核对布局常量和导航决策，不能证明真实 WinUI 焦点已移动。请在 Windows 上分别用键盘和鼠标验收：

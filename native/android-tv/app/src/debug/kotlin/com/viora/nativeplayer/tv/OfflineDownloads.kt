@@ -23,7 +23,8 @@ import java.util.concurrent.Executors
 
 /**
  * Synthetic Downloads, installed only by instrumentation in this process. No launcher
- * extra, Flutter storage, database, provider credentials or network dependency.
+ * extra, Flutter storage, database or provider credentials. The optional transfer
+ * accepts one in-process loopback test binding; local playback never needs it.
  */
 @androidx.annotation.OptIn(UnstableApi::class)
 internal class OfflineDownloads(private val activity: MainActivity) {
@@ -34,8 +35,17 @@ internal class OfflineDownloads(private val activity: MainActivity) {
         val key: Key, val title: String, val done: Boolean, val received: Long, val total: Long?, val sha256: String,
     )
 
-    private class Fixture(val directory: File, val server: String, val account: String, val rows: List<Record>)
+    private class Fixture(
+        val directory: File, val server: String, val account: String, val rows: List<Record>, val port: Int?,
+    ) {
+        // Accessed on the serial worker only. Retained across navigation, not process death.
+        var transfer: OfflineRangeFixture? = null
+    }
+
+    private class Task(val transport: OfflineRangeFixture, val bytes: Long, val completed: Record?)
     private class Shelf(val tab: Button, val status: TextView, val view: ScrollView, val list: LinearLayout) {
+        var attempt: OfflineRangeFixture.Attempt? = null
+        var reload = false
         var focus: Button? = null
         var launch: Button? = null
         var returning: Button? = null
@@ -47,15 +57,22 @@ internal class OfflineDownloads(private val activity: MainActivity) {
     val available: Boolean get() = fixture != null
 
     @androidx.annotation.VisibleForTesting
-    fun bind(root: File, server: String, account: String, records: List<Record>) {
+    @JvmOverloads
+    fun bind(root: File, server: String, account: String, records: List<Record>, port: Int? = null) {
         check(root.absoluteFile.parentFile == activity.filesDir.absoluteFile && root.name.matches(directoryName))
-        check(server.matches(keyPart) && account.matches(keyPart) && records.size <= 16)
-        fixture = Fixture(root, server, account, records.toList())
+        require(server == taskKey.server && account == taskKey.account && records.size <= 16)
+        if (port != null) {
+            check(port in 1024..65535 && records.size < 16)
+            check(records.none { it.key.item == taskKey.item && it.key.source == taskKey.source })
+        }
+        shelf?.attempt?.cancel()
+        fixture = Fixture(root, server, account, records.toList(), port)
         activity.refreshOfflineDownloads()
     }
 
     @androidx.annotation.VisibleForTesting
     fun unbind() {
+        shelf?.attempt?.cancel()
         fixture = null
         activity.refreshOfflineDownloads()
     }
@@ -84,11 +101,16 @@ internal class OfflineDownloads(private val activity: MainActivity) {
                 false
             }
             val playable = if (coreReady) selected.rows.filter { duplicates[it.key] == 1 && verified(selected, it) != null } else emptyList()
+            val task = if (coreReady && selected.port != null) readTask(selected) else null
             activity.runOnUiThread {
                 if (!current(panel, selected)) return@runOnUiThread
-                for (record in playable) add(panel, selected, record)
+                for (record in playable) add(panel, record.title).also { row ->
+                    row.setOnClickListener { launch(panel, selected, record, row) }
+                }
+                if (task != null) render(panel, selected, add(panel, ""), task)
                 link(panel)
-                status.setText(when {
+                if (task == null) status.setText(when {
+                    selected.port != null -> R.string.offline_download_changed
                     selected.rows.isEmpty() -> R.string.offline_download_empty
                     playable.isEmpty() -> R.string.offline_download_unavailable
                     playable.size != selected.rows.size -> R.string.offline_download_partial
@@ -99,10 +121,10 @@ internal class OfflineDownloads(private val activity: MainActivity) {
         return true
     }
 
-    private fun add(panel: Shelf, selected: Fixture, record: Record) {
-        panel.list.addView(Button(activity).apply {
+    private fun add(panel: Shelf, title: String): Button =
+        Button(activity).apply {
             id = View.generateViewId()
-            text = record.title
+            text = title
             isAllCaps = false
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -111,8 +133,93 @@ internal class OfflineDownloads(private val activity: MainActivity) {
             setOnFocusChangeListener { _, focused ->
                 if (focused) panel.focus = this else if (panel.launch === this) panel.launch = null
             }
-            setOnClickListener { launch(panel, selected, record, this) }
-        })
+        }.also { panel.list.addView(it) }
+
+    // A checkpoint can only come from this binding's accepted rename. Re-verify the
+    // published file with the same offline policy used by the player before offering Play.
+    private fun readTask(selected: Fixture): Task? = try {
+        val transport = selected.transfer ?: OfflineRangeFixture(activity, selected.directory)
+            .also { selected.transfer = it }
+        val total = OfflineRangeFixture.TOTAL
+        if (transport.checkpoint.bytes == total) {
+            val record = Record(taskKey, activity.getString(R.string.offline_task_play), true,
+                total, total, OfflineRangeFixture.SHA256)
+            if (verified(selected, record) == null) null else Task(transport, total, record)
+        } else Task(transport, transport.pausedBytes(), null)
+    } catch (failure: Exception) {
+        android.util.Log.e("VioraTV", "operation=download stage=reopen code=${failure.javaClass.simpleName}")
+        null
+    }
+
+    private fun render(panel: Shelf, selected: Fixture, row: Button, task: Task) {
+        val record = task.completed
+        if (record != null) {
+            row.text = record.title
+            row.setOnClickListener { launch(panel, selected, record, row) }
+            panel.status.setText(if (panel.list.childCount == selected.rows.size + 1)
+                R.string.offline_download_ready else R.string.offline_download_partial)
+            return
+        }
+        val start = task.bytes == 0L
+        row.setText(if (start) R.string.offline_task_start else R.string.offline_task_resume)
+        panel.status.text = if (start) activity.getString(R.string.offline_task_waiting)
+            else activity.getString(R.string.offline_task_paused, task.bytes)
+        row.setOnClickListener {
+            if (!current(panel, selected) || !row.isFocused || !activity.hasWindowFocus() ||
+                panel.attempt != null || panel.launch != null) return@setOnClickListener
+            transfer(panel, selected, row, task)
+        }
+    }
+
+    private fun transfer(panel: Shelf, selected: Fixture, row: Button, task: Task) {
+        val port = selected.port ?: return
+        val attempt = OfflineRangeFixture.Attempt()
+        panel.attempt = attempt
+        fun active() = current(panel, selected) && panel.attempt === attempt
+        row.setText(R.string.offline_task_pause)
+        panel.status.setText(R.string.offline_task_starting)
+        row.setOnClickListener {
+            if (active() && row.isFocused && activity.hasWindowFocus()) {
+                attempt.pause()
+                panel.status.setText(R.string.offline_task_pausing)
+            }
+        }
+        submit {
+            if (attempt.cancelled) return@submit
+            val result = try {
+                task.transport.transfer(port, { bytes ->
+                    activity.runOnUiThread {
+                        if (active() && !attempt.pausing)
+                            panel.status.text = activity.getString(R.string.offline_task_progress, bytes)
+                    }
+                    false
+                }, attempt)
+            } catch (failure: LinkageError) {
+                reportMissingCore(failure)
+                null
+            } catch (failure: Exception) {
+                android.util.Log.e("VioraTV", "operation=download stage=transfer code=${failure.javaClass.simpleName}")
+                null
+            }
+            if (attempt.cancelled) return@submit
+            val next = readTask(selected)
+            activity.runOnUiThread {
+                if (!active()) return@runOnUiThread
+                panel.attempt = null
+                if (next == null) {
+                    panel.tab.requestFocus()
+                    panel.list.removeView(row)
+                    panel.focus = null
+                    link(panel)
+                    panel.status.setText(R.string.offline_download_changed)
+                } else {
+                    render(panel, selected, row, next)
+                    if (result != OfflineRangeFixture.Result.PAUSED && result != OfflineRangeFixture.Result.READY) {
+                        panel.status.text = activity.getString(R.string.offline_task_failed, result?.name ?: "IO")
+                    }
+                }
+            }
+        }
     }
 
     private fun link(panel: Shelf) {
@@ -232,20 +339,34 @@ internal class OfflineDownloads(private val activity: MainActivity) {
 
     fun hide() {
         val panel = shelf ?: return
+        panel.attempt?.cancel()
         shelf = null
         activity.findViewById<LinearLayout>(R.id.home_content).removeView(panel.view)
     }
 
-    fun pause() { shelf?.launch = null }
+    fun pause() {
+        val panel = shelf ?: return
+        panel.launch = null
+        panel.attempt?.let {
+            it.cancel()
+            panel.attempt = null
+            panel.reload = true
+        }
+    }
 
     fun resume() {
         val panel = shelf ?: return
+        if (panel.reload) {
+            activity.refreshOfflineDownloads()
+            return
+        }
         val row = panel.returning ?: return
         panel.returning = null
         if (row.parent === panel.list) row.requestFocus()
     }
 
     fun destroy() {
+        shelf?.attempt?.cancel()
         shelf = null
         fixture = null
         worker?.shutdownNow()
@@ -261,6 +382,7 @@ internal class OfflineDownloads(private val activity: MainActivity) {
 
     companion object {
         // Wire values from viora_offline_status_v1. The C/JNI bridge accepts only known tags.
+        private val taskKey = Key("fixture-server", "fixture-viewer", "second", "captured")
         private const val MATCH = 1
         private const val DONE = 4
         private const val FINAL = 3

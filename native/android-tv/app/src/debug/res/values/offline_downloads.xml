@@ -7,4 +7,14 @@
     <string name="offline_download_partial">Some downloads failed local verification.</string>
     <string name="offline_download_ready">Verified downloads are available offline.</string>
     <string name="offline_download_changed">The download is missing or has changed.</string>
+    <string name="offline_task_start">Start download</string>
+    <string name="offline_task_pause">Pause download</string>
+    <string name="offline_task_resume">Resume download</string>
+    <string name="offline_task_play">Second completed fixture</string>
+    <string name="offline_task_waiting">Test clip · Ready to download</string>
+    <string name="offline_task_starting">Connecting to the local test source…</string>
+    <string name="offline_task_progress">Downloading · %1$d bytes</string>
+    <string name="offline_task_pausing">Saving download progress…</string>
+    <string name="offline_task_paused">Paused · %1$d bytes saved</string>
+    <string name="offline_task_failed">Download stopped (%1$s). Select the task to retry.</string>
 </resources>

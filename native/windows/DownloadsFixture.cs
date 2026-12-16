@@ -21,8 +21,10 @@ internal static class DownloadsFixture
     private const string Source = "second";
     private const int MaxIndexBytes = 1024;
     private static readonly UTF8Encoding Utf8 = new(false, true);
-    internal static string CompletedIndex => string.Join('\n', EmptyIndex, Server, Account, Item, Source,
-        "4", CatalogPreview.FixtureClipLength.ToString(CultureInfo.InvariantCulture),
+    internal static string CompletedIndex => Index("4", CatalogPreview.FixtureClipLength);
+    internal static string PausedIndex(int received) => Index("2", received);
+    private static string Index(string state, int received) => string.Join('\n', EmptyIndex, Server, Account, Item, Source,
+        state, received.ToString(CultureInfo.InvariantCulture),
         CatalogPreview.FixtureClipLength.ToString(CultureInfo.InvariantCulture));
 
     internal enum Outcome
@@ -33,14 +35,14 @@ internal static class DownloadsFixture
     }
 
     internal readonly record struct Snapshot(Outcome Result, byte[]? Clip = null);
-    private enum Observation { Missing, Unavailable, Part, Final }
+    private enum Observation { Missing, Unavailable, Part, Final, Conflict }
 
     [DllImport("viora_core", EntryPoint = "viora_offline_status_v1", ExactSpelling = true,
         CallingConvention = CallingConvention.Cdecl)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
     private static extern int Status(int identity, int saved, long received, long total, int observed, long bytes, int verified);
 
-    internal static Snapshot Read(string directory)
+    internal static Snapshot Read(string directory, string? expectedIndex = null)
     {
         string[] fields;
         try
@@ -50,7 +52,9 @@ internal static class DownloadsFixture
             var bytes = new byte[(int)file.Length];
             file.ReadExactly(bytes);
             if (file.ReadByte() != -1) return new(Outcome.InvalidIndex);
-            fields = Utf8.GetString(bytes).Split('\n');
+            var text = Utf8.GetString(bytes);
+            if (expectedIndex != null && text != expectedIndex) return new(Outcome.InvalidIndex);
+            fields = text.Split('\n');
         }
         catch (Exception error) when (IsMissing(error)) { return new(Outcome.IndexMissing); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or DecoderFallbackException)
@@ -69,6 +73,7 @@ internal static class DownloadsFixture
         // is never an alternate selection or a path, and never causes a media read.
         var matches = fields is [EmptyIndex, Server, Account, Item, Source, _, _, _];
         var (observed, size, clip) = matches ? Observe(directory) : (Observation.Missing, 0L, (byte[]?)null);
+        if (observed == Observation.Conflict) return new(Outcome.Uncommitted);
         try
         {
             var result = (Outcome)Status(matches ? 1 : 0, saved, received, total, (int)observed, size, clip is null ? 0 : 1);
@@ -91,7 +96,12 @@ internal static class DownloadsFixture
             {
                 // A part, even one with the full length, cannot be a committed final.
                 using var part = OpenRegular(path + ".part");
-                return (Observation.Part, part.Length, null);
+                try
+                {
+                    File.GetAttributes(path);
+                    return (Observation.Conflict, 0, null); // do not resume over a final
+                }
+                catch (Exception error) when (IsMissing(error)) { return (Observation.Part, part.Length, null); }
             }
             catch (Exception error) when (IsMissing(error)) { }
 
@@ -110,7 +120,7 @@ internal static class DownloadsFixture
         }
     }
 
-    private static FileStream OpenRegular(string path)
+    internal static FileStream OpenRegular(string path)
     {
         if ((File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
             throw new InvalidDataException("Offline fixture must be a regular file.");

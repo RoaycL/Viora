@@ -14,6 +14,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongPredicate;
@@ -35,7 +36,28 @@ final class OfflineRangeSmoke {
 
     private record Reply(String status, String range, String tag, int length, byte[] body) { }
 
-    static void produceDownload(Context context, Path root, byte[] clip) throws Exception {
+    // Exercise malformed responses on a different identity from the UI transfer.
+    static void verifyTransport(Context context, byte[] clip) throws Exception {
+        var root = Files.createDirectory(context.getFilesDir().toPath().resolve("viora-download-smoke-" + UUID.randomUUID()));
+        try {
+            try (var denied = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+                verifyTransport(context, root, clip, denied.getLocalPort());
+                denied.setSoTimeout(50);
+                try (var unexpected = denied.accept()) {
+                    throw new IllegalStateException("an invalid task contacted the loopback source");
+                } catch (java.net.SocketTimeoutException expected) {
+                    // Both the rival writer and changed-prefix attempts were rejected locally.
+                }
+            }
+        } finally {
+            try (var files = Files.newDirectoryStream(root)) {
+                for (var file : files) Files.delete(file);
+            }
+            Files.delete(root);
+        }
+    }
+
+    private static void verifyTransport(Context context, Path root, byte[] clip, int deniedPort) throws Exception {
         require(clip.length == SIZE, "fixture clip size changed");
         var prefix = Arrays.copyOf(clip, CUT);
         var suffix = Arrays.copyOfRange(clip, CUT, SIZE);
@@ -43,11 +65,19 @@ final class OfflineRangeSmoke {
         var valid = new Reply("206 Partial Content", RANGE, ETAG, suffix.length, suffix);
         var part = root.resolve(MEDIA + ".part");
         var finalPath = root.resolve(MEDIA);
-        require(exchange(new OfflineRangeFixture(context, root.toFile()), false, initial, bytes -> bytes == CUT)
-                == PAUSED, "initial transfer did not pause at the split");
+        var original = new OfflineRangeFixture(context, root.toFile());
+        var rival = new OfflineRangeFixture(context, root.toFile());
+        var abandoned = new OfflineRangeFixture.Attempt();
+        require(exchange(original, 0, initial, bytes -> {
+            require(rival.transfer(deniedPort, NEVER) == OfflineRangeFixture.Result.BUSY, "second writer entered");
+            abandoned.cancel();
+            return true;
+        }, abandoned) == OfflineRangeFixture.Result.CANCELLED, "cancelled writer acknowledged pause");
+        require(!Files.exists(part) && !Files.exists(finalPath), "cancelled writer committed files");
+        require(exchange(original, 0, initial, bytes -> bytes == CUT) == PAUSED, "initial transfer did not pause at the split");
 
         // A new reader rehydrates from disk without a server, then waits for explicit resume.
-        var reopened = new OfflineRangeFixture(context, root.toFile());
+        var reopened = new OfflineRangeFixture(context, root.toFile(), original.getCheckpoint());
         require(reopened.pausedBytes() == CUT, "paused offset was not recovered after reopen");
         requirePaused(part, finalPath, prefix);
 
@@ -56,24 +86,34 @@ final class OfflineRangeSmoke {
         var badReplies = List.of(
                 new Reply("206 Partial Content", "bytes 1023-2506/2507", ETAG, 1484, new byte[0]),
                 new Reply("206 Partial Content", RANGE, "\"another\"", suffix.length, new byte[0]),
+                new Reply("206 Partial Content", RANGE, ETAG + "\r\nContent-Type: multipart/byteranges; boundary=v", suffix.length, suffix),
                 new Reply("416 Range Not Satisfiable", "bytes */2507", ETAG, 0, new byte[0]),
                 new Reply("206 Partial Content", RANGE, ETAG, suffix.length, Arrays.copyOf(suffix, 600)),
                 new Reply("200 OK", null, ETAG, SIZE, corrupt));
-        var expected = List.of(RESPONSE, RESPONSE, RESPONSE, BODY, INTEGRITY);
+        var expected = List.of(RESPONSE, RESPONSE, RESPONSE, RESPONSE, BODY, INTEGRITY);
         for (int i = 0; i < badReplies.size(); i++) {
-            var result = exchange(reopened, true, badReplies.get(i), NEVER);
+            var result = exchange(reopened, CUT, badReplies.get(i), NEVER);
             require(result == expected.get(i), "negative Range case " + i + " returned " + result);
             requirePaused(part, finalPath, prefix);
         }
-        require(exchange(reopened, true, valid, NEVER) == READY, "valid range did not commit");
+        var wrongPrefix = prefix.clone();
+        wrongPrefix[0] ^= 1;
+        Files.write(part, wrongPrefix);
+        require(reopened.transfer(deniedPort, NEVER) == INTEGRITY, "changed prefix started a request");
+        Files.write(part, prefix);
+        require(exchange(reopened, CUT, valid, bytes -> bytes == 2048) == PAUSED, "206 did not pause again");
+        require(reopened.pausedBytes() == 2048 && !Files.exists(finalPath), "206 pause published media");
+        var last = new Reply("206 Partial Content", "bytes 2048-2506/2507", ETAG, SIZE - 2048,
+                Arrays.copyOfRange(clip, 2048, SIZE));
+        require(exchange(reopened, 2048, last, NEVER) == READY, "valid range did not commit");
         require(!Files.exists(part) && Files.size(finalPath) == SIZE, "valid Range left staging or wrong size");
 
         // A complete 200 in reply to a resume must start at byte zero.
         var restartRoot = Files.createDirectory(context.getFilesDir().toPath().resolve("viora-download-smoke-" + UUID.randomUUID()));
         try {
             var restart = new OfflineRangeFixture(context, restartRoot.toFile());
-            require(exchange(restart, false, initial, bytes -> bytes == CUT) == PAUSED, "restart setup did not pause");
-            require(exchange(restart, true, new Reply("200 OK", null, ETAG, SIZE, clip), NEVER) == READY,
+            require(exchange(restart, 0, initial, bytes -> bytes == CUT) == PAUSED, "restart setup did not pause");
+            require(exchange(restart, CUT, new Reply("200 OK", null, ETAG, SIZE, clip), NEVER) == READY,
                     "fresh 200 response was not committed from byte zero");
             require(!Files.exists(restartRoot.resolve(MEDIA + ".part"))
                     && Arrays.equals(Files.readAllBytes(restartRoot.resolve(MEDIA)), Files.readAllBytes(finalPath)),
@@ -94,46 +134,100 @@ final class OfflineRangeSmoke {
         }
     }
 
-    private static OfflineRangeFixture.Result exchange(OfflineRangeFixture transfer, boolean resume, Reply reply,
-                                                       LongPredicate pause) throws Exception {
+    private static OfflineRangeFixture.Result exchange(OfflineRangeFixture transfer, int offset,
+            Reply reply, LongPredicate pause) throws Exception {
+        return exchange(transfer, offset, reply, pause, new OfflineRangeFixture.Attempt());
+    }
+
+    private static OfflineRangeFixture.Result exchange(OfflineRangeFixture transfer, int offset,
+            Reply reply, LongPredicate pause, OfflineRangeFixture.Attempt attempt) throws Exception {
         try (var server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
             server.setSoTimeout(2000);
             var served = new FutureTask<Void>(() -> {
-                try (Socket socket = server.accept()) {
-                    socket.setSoTimeout(1500);
-                    var input = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
-                    require("GET /viora-download-fixture HTTP/1.1".equals(input.readLine()), "unexpected fixture request");
-                    var headers = new HashMap<String, String>();
-                    for (int i = 0; ; i++) {
-                        String line = input.readLine();
-                        require(line != null && i < 24, "incomplete fixture request");
-                        if (line.isEmpty()) break;
-                        int colon = line.indexOf(':');
-                        require(colon > 0 && headers.put(line.substring(0, colon).toLowerCase(java.util.Locale.ROOT),
-                                line.substring(colon + 1).trim()) == null, "ambiguous fixture request");
-                    }
-                    require("identity".equals(headers.get("accept-encoding")) && !headers.containsKey("authorization"),
-                            "fixture request did not isolate its representation and identity");
-                    require(resume
-                            ? "bytes=1024-".equals(headers.get("range")) && ETAG.equals(headers.get("if-range"))
-                            : !headers.containsKey("range") && !headers.containsKey("if-range"),
-                            "unexpected Range or If-Range in fixture request");
-                    var raw = "HTTP/1.1 " + reply.status + "\r\nConnection: close\r\nContent-Length: " + reply.length
-                            + "\r\nETag: " + reply.tag + "\r\n"
-                            + (reply.range == null ? "" : "Content-Range: " + reply.range + "\r\n") + "\r\n";
-                    var output = socket.getOutputStream();
-                    output.write(raw.getBytes(StandardCharsets.US_ASCII));
-                    output.write(reply.body);
-                    output.flush(); // Closing the socket deterministically truncates the specified cases.
-                }
+                serve(server, offset, reply, null);
                 return null;
             });
-            var thread = new Thread(served, "viora-range-loopback");
-            thread.setDaemon(true);
-            thread.start();
-            var result = transfer.transfer(server.getLocalPort(), pause);
+            start(served);
+            var result = transfer.transfer(server.getLocalPort(), pause, attempt);
             served.get(2, TimeUnit.SECONDS);
             return result;
+        }
+    }
+
+    /** The socket serves a real 200, stalling after one chunk until the D-pad action. */
+    static final class Controls implements AutoCloseable {
+        private final ServerSocket server;
+        private final FutureTask<Void> served;
+        private final CountDownLatch gate = new CountDownLatch(1);
+
+        Controls(byte[] clip, boolean resume) throws Exception {
+            server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+            server.setSoTimeout(8000);
+            served = new FutureTask<>(() -> {
+                serve(server, 0, new Reply("200 OK", null, ETAG, SIZE, clip), gate);
+                if (resume) serve(server, CUT, new Reply("206 Partial Content", RANGE, ETAG, SIZE - CUT,
+                        Arrays.copyOfRange(clip, CUT, SIZE)), null);
+                return null;
+            });
+            start(served);
+        }
+
+        int port() { return server.getLocalPort(); }
+        void release() { gate.countDown(); }
+        void verify() throws Exception { served.get(3, TimeUnit.SECONDS); }
+        @Override public void close() throws java.io.IOException {
+            release();
+            server.close();
+        }
+    }
+
+    private static void start(FutureTask<Void> served) {
+        var thread = new Thread(served, "viora-range-loopback");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private static void serve(ServerSocket server, int offset, Reply reply, CountDownLatch gate) throws Exception {
+        try (Socket socket = server.accept()) {
+            socket.setSoTimeout(1500);
+            var input = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
+            require("GET /viora-download-fixture HTTP/1.1".equals(input.readLine()), "unexpected fixture request");
+            var headers = new HashMap<String, String>();
+            for (int i = 0; ; i++) {
+                String line = input.readLine();
+                require(line != null && i < 24, "incomplete fixture request");
+                if (line.isEmpty()) break;
+                int colon = line.indexOf(':');
+                require(colon > 0 && headers.put(line.substring(0, colon).toLowerCase(java.util.Locale.ROOT),
+                        line.substring(colon + 1).trim()) == null, "ambiguous fixture request");
+            }
+            require("identity".equals(headers.get("accept-encoding")) && !headers.containsKey("authorization"),
+                    "fixture request did not isolate its representation and identity");
+            require(offset > 0
+                    ? ("bytes=" + offset + "-").equals(headers.get("range")) && ETAG.equals(headers.get("if-range"))
+                    : !headers.containsKey("range") && !headers.containsKey("if-range"),
+                    "unexpected Range or If-Range in fixture request");
+            var raw = "HTTP/1.1 " + reply.status + "\r\nConnection: close\r\nContent-Length: " + reply.length
+                    + "\r\nETag: " + reply.tag + "\r\n"
+                    + (reply.range == null ? "" : "Content-Range: " + reply.range + "\r\n") + "\r\n";
+            var output = socket.getOutputStream();
+            output.write(raw.getBytes(StandardCharsets.US_ASCII));
+            if (gate == null) {
+                output.write(reply.body);
+                output.flush(); // Closing the socket deterministically truncates malformed cases.
+            } else {
+                output.write(reply.body, 0, CUT);
+                output.flush();
+                require(gate.await(4, TimeUnit.SECONDS), "D-pad control was not pressed");
+                // Release a blocked read only after Pause (or detach). The consumer must
+                // not append this suffix to a paused or cancelled prefix.
+                try {
+                    output.write(reply.body, CUT, SIZE - CUT);
+                    output.flush();
+                } catch (java.io.IOException closedByClient) {
+                    // A paused or detached client may already have closed its socket.
+                }
+            }
         }
     }
 
