@@ -110,8 +110,9 @@ install_apk() {
   printf 'APK install failed: %s (exit %s)\n' "${apk##*/}" "$rc" >&2
   state=$(adb_tv 8 get-state 2>&1) || true
   printf 'ADB state after failed install: %s\n' "$state" >&2
-  if [[ "$state" != device && "$output" != *INSTALL_FAILED_* ]] &&
-     grep -Eq "^(adb: )?(failed to run abb_exec\. Error: |error: )?device (offline|'$serial' not found)$" <<< "$output"; then
+  # Some ADB versions omit the transport reason in install output; get-state is decisive.
+  if [[ "$rc" == 1 && "$output" != *INSTALL_FAILED_* ]] &&
+     grep -Eq "^(adb: )?(error: )?device (offline|'$serial' not found)$" <<< "$state"; then
     fail "emulator disconnected during APK installation before instrumentation" 75
   fi
   adb_tv 8 shell df -h /data >&2 || true
