@@ -328,18 +328,23 @@ class PlaybackActivity : ComponentActivity() {
             video.hideController()
             video.requestFocus()
         } else {
-            cancelPreview()
-            val player = active
-            if (player != null && canReportPreviewStop && error.visibility != View.VISIBLE) {
-                val position = player.currentPosition
-                if (position > 0L && position <= player.duration) {
-                    setResult(RESULT_OK, Intent().putExtra(PREVIEW_STOP_POSITION_MS, position))
-                } else {
-                    Log.w("VioraTV", "preview_stop_skipped positionMs=$position durationMs=${player.duration}")
-                }
-            }
-            finish()
+            finishPlayback()
         }
+    }
+
+    private fun finishPlayback() {
+        if (isFinishing) return
+        cancelPreview()
+        val player = active
+        if (player != null && canReportPreviewStop && error.visibility != View.VISIBLE) {
+            val position = player.currentPosition
+            if (position > 0L && position <= player.duration) {
+                setResult(RESULT_OK, Intent().putExtra(PREVIEW_STOP_POSITION_MS, position))
+            } else {
+                Log.w("VioraTV", "preview_stop_skipped positionMs=$position durationMs=${player.duration}")
+            }
+        }
+        finish()
     }
 
     // Flutter's TV canvas is 1920 wide. Use its low-power panel without sampling video.
@@ -427,6 +432,8 @@ class PlaybackActivity : ComponentActivity() {
                 } else if (player.playWhenReady) player.pause() else player.play()
                 showOnPicture()
             }
+            // Like Flutter mediaStop, exit on the first press even if a seek preview is visible.
+            KeyEvent.KEYCODE_MEDIA_STOP -> if (firstDown) finishPlayback()
             KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_UP -> if (firstDown) {
                 video.controllerShowTimeoutMs = 0
                 video.showController()

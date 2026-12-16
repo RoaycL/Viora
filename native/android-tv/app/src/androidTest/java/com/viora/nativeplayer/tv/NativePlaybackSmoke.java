@@ -65,7 +65,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             verifyShell();
             phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
-            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, network catalog rejected a failed second page and recovered on reopen, network catalog rendered from two pages, native fixture login and movie view binding verified, catalog-issued identity drove playback and stop, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay. Distinct nonzero account bookmarks survived ticket switching. Unknown provider progress allowed playback but preserved the previous bookmark; an explicit zero allowed stop reporting. D-pad reached catalog row 21 without refetch and Back restored library focus. Numpad 5 sought to 50% without starting playback.\n");
+            result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, network catalog rejected a failed second page and recovered on reopen, network catalog rendered from two pages, native fixture login and movie view binding verified, catalog-issued identity drove playback and stop, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay. Distinct nonzero account bookmarks survived ticket switching. Unknown provider progress allowed playback but preserved the previous bookmark; an explicit zero allowed stop reporting. D-pad reached catalog row 21 without refetch and Back restored library focus. Numpad 5 sought to 50% without starting playback. Media Stop discarded a pending seek and preserved the actual position.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception | LinkageError failure) {
@@ -602,7 +602,9 @@ public final class NativePlaybackSmoke extends Instrumentation {
             bitmap.recycle();
 
             phase = "return from playback to selected movie";
-            closeClipAt125Ms(owner, activity, view, fixture);
+            prepareExitAt125Ms(activity, view, fixture);
+            sendBackPress();
+            awaitShell(owner, R.string.preview_catalog_card, R.id.preview_catalog_first);
             awaitStopReport(fixture);
             require(fixture.viewerTicks.get() == 1_250_000L,
                     "catalog-issued identity did not store the Activity exit position");
@@ -643,8 +645,8 @@ public final class NativePlaybackSmoke extends Instrumentation {
         verifyUnavailableResumeDoesNotOverwrite(owner, clip);
     }
 
-    // Seek to a stable positive position and take the same two Back actions as the user.
-    private void closeClipAt125Ms(MainActivity owner, Activity activity, PlayerView view, LoopbackClip fixture)
+    // Seek to a stable positive position, then return focus to the picture.
+    private void prepareExitAt125Ms(Activity activity, PlayerView view, LoopbackClip fixture)
             throws Exception {
         awaitPlaybackControls(activity, view, true);
         sendBackPress();
@@ -655,13 +657,11 @@ public final class NativePlaybackSmoke extends Instrumentation {
             player.seekTo(125);
         });
         awaitPausedPosition(view, 125);
-        // Media3 opens its controls on a paused seek. Close the controls, then close the player.
+        // Media3 opens its controls on a paused seek. Close the controls without closing the player.
         awaitPlaybackControls(activity, view, true, Player.STATE_READY);
         sendBackPress();
         awaitPlaybackControls(activity, view, false, Player.STATE_READY);
         require(fixture.stopRequests.get() == 0, "hiding controls unexpectedly reported a stop");
-        sendBackPress();
-        awaitShell(owner, R.string.preview_catalog_card, R.id.preview_catalog_first);
     }
 
     private void awaitPausedPosition(PlayerView view, long expectedMs) {
@@ -719,7 +719,26 @@ public final class NativePlaybackSmoke extends Instrumentation {
             require(activity.getIntent().getLongExtra(MainActivityKt.PREVIEW_RESUME_TICKS, Long.MIN_VALUE) == expectedTicks,
                     "expected resume result did not reach the debug player");
             fixture.release();
-            closeClipAt125Ms(owner, activity, activity.findViewById(R.id.video), fixture);
+            prepareExitAt125Ms(activity, activity.findViewById(R.id.video), fixture);
+            // One UI turn puts Stop inside the 800 ms seek debounce, not after the actual seek.
+            var ignoredRepeat = new java.util.concurrent.atomic.AtomicBoolean();
+            var handled = new java.util.concurrent.atomic.AtomicBoolean();
+            runOnMainSync(() -> {
+                long t = SystemClock.uptimeMillis();
+                activity.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_5, 0));
+                activity.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_5, 0));
+                var preview = activity.findViewById(R.id.seek_preview);
+                int stop = KeyEvent.KEYCODE_MEDIA_STOP;
+                ignoredRepeat.set(activity.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, stop, 1))
+                        && activity.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_UP, stop, 0))
+                        && !activity.isFinishing() && preview.isShown());
+                boolean down = activity.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, stop, 0));
+                boolean up = activity.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_UP, stop, 0));
+                handled.set(down && up && !preview.isShown());
+            });
+            require(ignoredRepeat.get(), "held Stop changed the preview without a fresh press");
+            require(handled.get(), "Stop did not consume both key events and discard the preview");
+            awaitShell(owner, R.string.preview_catalog_card, R.id.preview_catalog_first);
             require(fixture.requests.get() > streamRequests, "player never read the fixture media");
         } finally {
             fixture.release();
