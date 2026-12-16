@@ -70,7 +70,7 @@ fail() {
   tail -60 "$RUNNER_TEMP/viora-emulator-$variant.log" >&2 || true
   exit "${2:-1}"
 }
-# Only launch failures can be retried; assertions and install errors remain fatal.
+# Only pre-instrumentation emulator loss can be retried. App and install assertions stay fatal.
 timeout 180 adb -s "$serial" wait-for-device || fail "ADB did not find emulator" 75
 for ((i=0; i<90; i++)); do
   [[ $(adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]] && break
@@ -99,14 +99,21 @@ wait_for_package_manager() {
   fail "Package Manager did not become ready"
 }
 install_apk() {
-  local apk=$1 rc
-  if adb_tv 120 install "$apk"; then
+  local apk=$1 rc output state
+  if output=$(adb_tv 120 install "$apk" 2>&1); then
+    printf '%s\n' "$output"
     return 0
   else
     rc=$?
   fi
+  printf '%s\n' "$output" >&2
   printf 'APK install failed: %s (exit %s)\n' "${apk##*/}" "$rc" >&2
-  adb_tv 8 get-state >&2 || true
+  state=$(adb_tv 8 get-state 2>&1) || true
+  printf 'ADB state after failed install: %s\n' "$state" >&2
+  if [[ "$state" != device && "$output" != *INSTALL_FAILED_* ]] &&
+     grep -Eq "^(adb: )?(failed to run abb_exec\. Error: |error: )?device (offline|'$serial' not found)$" <<< "$output"; then
+    fail "emulator disconnected during APK installation before instrumentation" 75
+  fi
   adb_tv 8 shell df -h /data >&2 || true
   adb_tv 8 logcat -d -t 120 -s PackageManager PackageInstaller installd AndroidRuntime >&2 || true
   fail "could not install ${apk##*/}"

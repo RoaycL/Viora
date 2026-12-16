@@ -124,7 +124,11 @@ jobs:
         if: ${{ !cancelled() && steps.tv_artifact.outcome == 'success' }}
         env:
           VIORA_TV_IMAGE: google-tv
-        run: scripts/native/run-tv-frame-ci.sh
+        run: |
+          if scripts/native/run-tv-frame-ci.sh; then exit 0; else status=$?; fi
+          if [[ "$status" != 75 ]]; then exit "$status"; fi
+          echo "::warning::Google TV emulator became unavailable before instrumentation; trying one clean boot"
+          scripts/native/run-tv-frame-ci.sh
   windows:
     runs-on: windows-2025
     timeout-minutes: 20
