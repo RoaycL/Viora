@@ -81,18 +81,21 @@ sealed class ProviderLoopbackFixture : IDisposable
         string json = Valid;
         try
         {
-            if (path.StartsWith("/fixture/probe/", StringComparison.Ordinal))
+            // The interactive shell uses one fixed origin for discovery and subsequent requests.
+            string probePrefix = path.StartsWith("/fixture/login/", StringComparison.Ordinal) &&
+                path.EndsWith("/System/Info/Public", StringComparison.Ordinal) ? "/fixture/login/" : "/fixture/probe/";
+            if (path.StartsWith(probePrefix, StringComparison.Ordinal))
             {
                 bool emby = path.EndsWith("/emby/System/Info/Public", StringComparison.Ordinal);
                 string tail = emby ? "/emby/System/Info/Public" : "/System/Info/Public";
                 if (context.Request.HttpMethod != "GET" || !path.EndsWith(tail, StringComparison.Ordinal) ||
-                    path.Length <= "/fixture/probe/".Length + tail.Length ||
+                    path.Length <= probePrefix.Length + tail.Length ||
                     context.Request.Headers["X-Emby-Token"] is not null || context.Request.Url.Query.Length != 0)
                 {
                     reply.StatusCode = 400;
                     return;
                 }
-                string scenario = path["/fixture/probe/".Length..^tail.Length];
+                string scenario = path[probePrefix.Length..^tail.Length];
                 string? identity = context.Request.Headers[emby ? "X-Emby-Authorization" : "Authorization"];
                 if (identity is null || !identity.StartsWith("MediaBrowser ", StringComparison.Ordinal) ||
                     identity.Contains("Token=", StringComparison.OrdinalIgnoreCase) ||

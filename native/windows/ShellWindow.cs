@@ -36,8 +36,8 @@ internal sealed partial class ShellWindow : Window
     private readonly SeekPreference _seekPreference = SeekPreference.ForPreview();
     private long _seekStepMs = 10_000;
 #if DEBUG
-    private int _catalogEpoch;
-    private bool _catalogOpen;
+    private System.Threading.CancellationTokenSource? _catalogStop;
+    private bool _catalogOpen => _catalogStop is not null;
     private Button? _catalogCard;
 #else
     private const bool _catalogOpen = false;
@@ -134,6 +134,9 @@ internal sealed partial class ShellWindow : Window
         Closed += (_, _) =>
         {
             _exiting = true;
+#if DEBUG
+            CancelPreview();
+#endif
             _timer.Stop();
             _playerWindow?.Close();
         };
@@ -186,8 +189,7 @@ internal sealed partial class ShellWindow : Window
     private void Show(ShellPage page)
     {
 #if DEBUG
-        _catalogEpoch++;
-        _catalogOpen = false;
+        CancelPreview();
 #endif
         _selected = page;
         foreach (var item in _nav)
@@ -389,16 +391,20 @@ internal sealed partial class ShellWindow : Window
     }
 
 #if DEBUG
+    private void CancelPreview()
+    {
+        var previous = _catalogStop;
+        _catalogStop = null;
+        previous?.Cancel();
+        previous?.Dispose();
+    }
+
     private async Task OpenPreviewCatalogAsync()
     {
-        if (_catalogOpen || _selected != ShellPage.Library) return;
-        _catalogOpen = true;
-        int epoch = ++_catalogEpoch;
-        var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "Viora.Native.Windows", "DebugCatalogFixture");
-        var result = await Task.Run(() => CatalogPreview.Read(folder, CatalogPreview.Scope));
-        if (_exiting || epoch != _catalogEpoch || !_catalogOpen || _selected != ShellPage.Library) return;
-
+        if (_catalogOpen || _selected != ShellPage.Library || _exiting) return;
+        _catalogStop = new System.Threading.CancellationTokenSource();
+        var cancel = _catalogStop.Token;
+        var endpoint = Environment.GetEnvironmentVariable("VIORA_DEBUG_PROVIDER");
         _view.Children.Clear();
         _lastContent = null;
         _view.Children.Add(new TextBlock
@@ -411,49 +417,102 @@ internal sealed partial class ShellWindow : Window
         _view.Children.Add(close);
         var notice = new TextBlock
         {
-            Text = result.Status switch
-            {
-                CatalogPreview.State.Missing => "未找到已保存的测试片库。",
-                CatalogPreview.State.Unreadable => "测试片库无法读取，未将其视为空库。",
-                _ when result.Total == 0 => "已确认测试片库为空。",
-                _ => $"已保存 {result.Total} 项测试内容 · 最多展示 20 项。仅指定样片可播放，不记录进度。",
-            },
-            FontFamily = BodyFont, Foreground = Secondary, TextWrapping = TextWrapping.Wrap,
+            Text = "正在读取测试片库…", FontFamily = BodyFont, Foreground = Secondary, TextWrapping = TextWrapping.Wrap,
         };
+        AutomationProperties.SetLiveSetting(notice, AutomationLiveSetting.Polite);
         _view.Children.Add(notice);
-        if (result.Rows.Count > 0)
+        close.Focus(FocusState.Programmatic);
+
+        bool opening = false;
+        var rows = new StackPanel { Spacing = 12 };
+        void AddRow(string title, Func<Task<byte[]>>? load)
         {
-            var rows = new StackPanel { Spacing = 12 };
-            foreach (var row in result.Rows)
+            if (load is null)
             {
-                if (!CatalogPreview.IsSample(row))
-                {
-                    rows.Children.Add(new TextBlock { Text = row.Title, FontFamily = BodyFont, Foreground = Secondary,
-                        TextTrimming = TextTrimming.CharacterEllipsis });
-                    continue;
-                }
-                var play = new Button { Content = $"{row.Title} · 播放内置样片", FontFamily = BodyFont };
-                play.Click += (_, _) =>
-                {
-                    if (_exiting || !_catalogOpen || epoch != _catalogEpoch) return;
-                    try
-                    {
-                        var window = _playerWindow ?? CreatePlayerWindow();
-                        window.Activate();
-                        window.PlayCatalogSample(row);
-                    }
-                    catch (Exception ex) when (ex is not OutOfMemoryException)
-                    {
-                        notice.Text = $"无法打开测试播放器，请重试。 (0x{ex.HResult:X8})";
-                    }
-                };
-                rows.Children.Add(play);
+                rows.Children.Add(new TextBlock { Text = title, FontFamily = BodyFont, Foreground = Secondary,
+                    TextTrimming = TextTrimming.CharacterEllipsis });
+                return;
             }
+            var play = new Button { Content = title, FontFamily = BodyFont };
+            string summary = notice.Text;
+            play.Click += async (_, _) =>
+            {
+                if (opening || cancel.IsCancellationRequested) return;
+                opening = true;
+                notice.Text = "正在读取测试样片…";
+                try
+                {
+                    var bytes = await load();
+                    if (cancel.IsCancellationRequested) return;
+                    notice.Text = summary;
+                    var window = _playerWindow ?? CreatePlayerWindow();
+                    window.Activate();
+                    window.PlayCatalogSample(bytes);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    if (!cancel.IsCancellationRequested)
+                        notice.Text = ex is InvalidDataException && endpoint is not null ? ex.Message :
+                            $"无法打开测试样片，请返回重试。 (0x{ex.HResult:X8})";
+                }
+                finally { opening = false; }
+            };
+            rows.Children.Add(play);
+        }
+
+        try
+        {
+            if (endpoint is not null)
+            {
+                var items = await Task.Run(() => ProviderPreview.LoadAsync(endpoint, cancel), cancel);
+                if (cancel.IsCancellationRequested) return;
+                notice.Text = items.Count == 0 ? "已确认测试片库为空。" :
+                    $"模拟服务器返回 {items.Count} 项 · 最多展示 20 项。仅指定版本可播放，不记录进度。";
+                foreach (var item in System.Linq.Enumerable.Take(items, CatalogPreview.VisibleRows))
+                {
+                    if (ProviderPreview.CanPlay(item))
+                        AddRow($"{item.Name} · 播放样片（版本 2）",
+                            () => Task.Run(() => ProviderPreview.ReadSampleAsync(item, cancel), cancel));
+                    else AddRow(item.Name, null);
+                }
+            }
+            else
+            {
+                var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "Viora.Native.Windows", "DebugCatalogFixture");
+                var result = await Task.Run(() => CatalogPreview.Read(folder, CatalogPreview.Scope), cancel);
+                if (cancel.IsCancellationRequested) return;
+                notice.Text = result.Status switch
+                {
+                    CatalogPreview.State.Missing => "未找到已保存的测试片库。",
+                    CatalogPreview.State.Unreadable => "测试片库无法读取，未将其视为空库。",
+                    _ when result.Total == 0 => "已确认测试片库为空。",
+                    _ => $"已保存 {result.Total} 项测试内容 · 最多展示 20 项。仅指定样片可播放，不记录进度。",
+                };
+                foreach (var row in result.Rows)
+                {
+                    if (!CatalogPreview.IsSample(row)) AddRow(row.Title, null);
+                    else AddRow($"{row.Title} · 播放内置样片", () =>
+                    {
+                        using var clip = typeof(CatalogPreview).Assembly.GetManifestResourceStream("Viora.Debug.Loopback.mp4");
+                        return Task.FromResult(CatalogPreview.ReadSample(row, Environment.GetEnvironmentVariable("VIORA_DEBUG_CATALOG"), clip));
+                    });
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            if (!cancel.IsCancellationRequested)
+                notice.Text = ex is InvalidDataException && endpoint is not null ? ex.Message :
+                    $"测试片库读取失败，请返回重试。 (0x{ex.HResult:X8})";
+            return;
+        }
+        if (rows.Children.Count > 0)
+        {
             var list = new ScrollViewer { Content = rows, MaxHeight = 380 };
-            AutomationProperties.SetName(list, "已保存的测试片库");
+            AutomationProperties.SetName(list, "测试片库");
             _view.Children.Add(list);
         }
-        close.Focus(FocusState.Programmatic);
     }
 
     private void ClosePreviewCatalog()

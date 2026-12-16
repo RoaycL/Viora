@@ -99,18 +99,18 @@ public sealed partial class PlayerWindow : Window
 #if DEBUG
     private Windows.Storage.Streams.IRandomAccessStream? _sampleStream;
 
-    internal void PlayCatalogSample(CatalogPreview.Row row)
+    internal void PlayCatalogSample(byte[] bytes)
     {
         if (_closed || !OpenButton.IsEnabled) return;
         if (_player is not null)
         {
-            Status.Text = "请先关闭当前视频，再播放内置样片。";
+            Status.Text = "请先关闭当前视频，再播放测试样片。";
             return;
         }
         try
         {
-            using var clip = typeof(CatalogPreview).Assembly.GetManifestResourceStream("Viora.Debug.Loopback.mp4");
-            var bytes = CatalogPreview.ReadSample(row, Environment.GetEnvironmentVariable("VIORA_DEBUG_CATALOG"), clip);
+            if (Environment.GetEnvironmentVariable("VIORA_DEBUG_CATALOG") != "1" || !CatalogPreview.IsFixtureClip(bytes))
+                throw new InvalidDataException("Expected a verified debug sample.");
             ResumeNotice.Visibility = Visibility.Collapsed;
             Start(() =>
             {
@@ -121,7 +121,7 @@ public sealed partial class PlayerWindow : Window
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             Log("openSample", "failed", $"0x{ex.HResult:X8}");
-            Status.Text = $"无法打开内置样片，请检查调试构建及测试开关。 (0x{ex.HResult:X8})";
+            Status.Text = $"无法打开测试样片，请检查调试构建及测试开关。 (0x{ex.HResult:X8})";
         }
     }
 #endif

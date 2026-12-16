@@ -37,9 +37,27 @@ dotnet run --file native/windows/tests/VerifyProviderDrafts.cs -- native/core/ta
 
 ### 仍缺的应用内链路
 
-先让 Debug 应用通过现有片库入口添加合成服务器、浏览并播放指定版本，再从应用重开验证退出前的进度；不能由测试直接替窗口取流或执行跳转。正式切换还需真实服务器兼容性、键鼠和界面等价性、数据迁移、签名升级与退回稳定版验收。合成结果不证明实际 WinUI 窗口可见首帧、真机功耗或速度提升。
+Debug 应用已能通过现有测试片库卡片读取合成服务器、浏览并播放指定版本。尚未接入应用内添加地址、真实账号、选库选版本、退出上报或从服务器续播。正式切换还需真实服务器兼容性、键鼠和界面等价性、数据迁移、签名升级与退回稳定版验收。合成结果不证明实际 WinUI 窗口可见首帧、真机功耗或速度提升。
 
 Windows 原生资源库已有「添加服务器」和草稿编辑。新建选择 Emby、Jellyfin、Plex 或飞牛影视，填写显示名称后选择「保存草稿」。编辑和原版一样不更改服务类型。只在原生应用目录持久化类型和名称，重启后可编辑；当前不接入地址、线路、账号、认证、播放、同步或旧版迁移。合成测试使用临时文件；WinUI 窗口仍需实测新建、Esc 取消、从列表进入编辑、同一草稿重启保存。
+
+### Debug 合成服务器验收
+
+在仓库根目录按上文先构建 Rust，再用一个 PowerShell 启动测试服务：
+
+```powershell
+dotnet run --file native/windows/tests/VerifyEmbyPlayback.cs -- native/core/target/release/viora_core.dll native/fixtures/media/loopback.mp4 --serve
+```
+
+在另一个 PowerShell 使用该服务打印的端口（替换 54321），仅对当前进程设置：
+
+```powershell
+$env:VIORA_DEBUG_CATALOG = '1'
+$env:VIORA_DEBUG_PROVIDER = 'emby:54321' # 或 jellyfin:54321
+dotnet run --project native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
+```
+
+进入「资源库 → 服务器片库 · 测试预览」。应用自行发现并登录 127.0.0.1 上的合成服务，读取 films 两页，显示 First / Second / Third。仅 First 可选，播放其 second 版本，校验返回样片摘要后交给原生播放器。退出片库会取消未完成的请求。服务窗口按 Enter 停止后重进片库，应提示失败，不回退到旧快照或内置样片。不设置 `VIORA_DEBUG_PROVIDER` 时仍按原逻辑只读合成 VCS1 快照。Release 不编入该入口。
 
 ## 对照原版：Windows 导航和返回
 

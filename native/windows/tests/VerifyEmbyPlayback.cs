@@ -2,6 +2,8 @@
 #:include EmbyPlaybackFixtureClient.cs
 #:include ProviderLoopbackFixture.cs
 #:include ../ProviderDiscovery.cs
+#:include ../ProviderPreview.cs
+#:include ../CatalogPreview.cs
 #:include ../ProviderPlaybackInfo.cs
 #:property PublishAot=false
 using System.Net;
@@ -9,7 +11,8 @@ using System.Runtime.InteropServices;
 using Viora.WinUI;
 using Client = Viora.WinUI.EmbyPlaybackFixtureClient;
 
-if (args.Length != 2) throw new ArgumentException("Pass the paths to the platform Rust core and synthetic MP4.");
+bool serve = args is [_, _, "--serve"];
+if (args.Length != 2 && !serve) throw new ArgumentException("Pass the paths to the platform Rust core and synthetic MP4, optionally followed by --serve.");
 string library = Path.GetFullPath(args[0]);
 NativeLibrary.SetDllImportResolver(typeof(Client).Assembly, (name, _, _) =>
     name == "viora_core" ? NativeLibrary.Load(library) : IntPtr.Zero);
@@ -19,6 +22,48 @@ Check(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(clip)).Eq
     "16b7614123344644d1f37a71d4b3f3333ae9d950d508c99599e6459ecfaabf54",
     StringComparison.OrdinalIgnoreCase), "Unexpected test clip");
 using var server = new ProviderLoopbackFixture(clip);
+if (serve)
+{
+    Console.WriteLine($"Debug shell: VIORA_DEBUG_CATALOG=1 and VIORA_DEBUG_PROVIDER=emby:{server.BaseUri.Port} or jellyfin:{server.BaseUri.Port}. Press Enter to stop.");
+    Console.ReadLine();
+    return;
+}
+
+foreach (string provider in new[] { "emby", "jellyfin" })
+{
+    var rows = await ProviderPreview.LoadAsync($"{provider}:{server.BaseUri.Port}", default);
+    Check(rows.Select(item => item.Id).SequenceEqual(new[] { "a", "b", "c" }) &&
+        rows.Where(ProviderPreview.CanPlay).Single() == rows[0], "Debug shell did not bind its playable movie");
+    var sample = await ProviderPreview.ReadSampleAsync(rows[0], default);
+    Check(sample.SequenceEqual(clip), "Debug shell received wrong media");
+    await ProviderDiscovery.ListFixtureViewsAsync(rows[0].Library.Owner, TimeSpan.FromSeconds(5), default);
+    try
+    {
+        await ProviderPreview.ReadSampleAsync(rows[0], default);
+        throw new InvalidOperationException("Debug shell accepted an expired catalog row");
+    }
+    catch (InvalidDataException) { }
+}
+foreach (string invalid in new[] { "http://example.invalid/", "emby:0", "emby:65536", "jellyfin:80", "jellyfin:1234/other", "plex:8080" })
+{
+    try
+    {
+        await ProviderPreview.LoadAsync(invalid, default);
+        throw new InvalidOperationException("Debug shell accepted an invalid endpoint");
+    }
+    catch (InvalidDataException) { }
+}
+using (var corrupt = new ProviderLoopbackFixture(new byte[clip.Length]))
+{
+    var rows = await ProviderPreview.LoadAsync($"emby:{corrupt.BaseUri.Port}", default);
+    try
+    {
+        await ProviderPreview.ReadSampleAsync(rows[0], default);
+        throw new InvalidOperationException("Debug shell passed a substituted clip to the player");
+    }
+    catch (InvalidDataException) { }
+}
+Console.WriteLine("Debug shell provider bridge: both catalogs, pinned movie/version and rejection of stale rows and substituted media passed.");
 using var client = new Client(server.BaseUri, "synthetic", TimeSpan.FromSeconds(5));
 using var shortDeadline = new Client(server.BaseUri, "synthetic", TimeSpan.FromMilliseconds(250));
 
