@@ -10,7 +10,7 @@ namespace Viora.WinUI;
 
 internal sealed partial class ShellWindow
 {
-    private readonly ProviderDraftStore _providerDrafts = ProviderDraftStore.ForNative();
+    private readonly ProviderDraftStore _providerDrafts;
     private bool _draftDialogOpen;
 
     private Button AddServerDrafts()

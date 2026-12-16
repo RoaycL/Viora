@@ -98,6 +98,7 @@ public sealed partial class PlayerWindow : Window
 
 #if DEBUG
     private Windows.Storage.Streams.IRandomAccessStream? _sampleStream;
+    internal System.Threading.Tasks.TaskCompletionSource? CatalogSmokeFrame { get; set; }
 
     internal void PlayCatalogSample(byte[] bytes)
     {
@@ -142,6 +143,17 @@ public sealed partial class PlayerWindow : Window
         {
             _source = createSource();
             _player = new MediaPlayer();
+#if DEBUG
+            if (CatalogSmokeFrame is { } frame && _sampleStream is not null)
+            {
+                // Decode a frame from the actual app player. Frame-server mode does NOT paint MediaPlayerElement.
+                _player.IsMuted = true;
+                _player.IsVideoFrameServerEnabled = true;
+                _player.VideoFrameAvailable += (_, _) => frame.TrySetResult();
+                _player.MediaFailed += (_, args) =>
+                    frame.TrySetException(new InvalidOperationException($"Debug app sample failed: {args.Error}."));
+            }
+#endif
             Bind(_player, _progress, video);
             Video.SetMediaPlayer(_player);
             Video.Visibility = Visibility.Visible;

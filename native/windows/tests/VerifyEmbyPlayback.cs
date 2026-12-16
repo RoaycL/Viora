@@ -7,12 +7,16 @@
 #:include ../ProviderPlaybackInfo.cs
 #:property PublishAot=false
 using System.Net;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using Viora.WinUI;
 using Client = Viora.WinUI.EmbyPlaybackFixtureClient;
 
 bool serve = args is [_, _, "--serve"];
-if (args.Length != 2 && !serve) throw new ArgumentException("Pass the paths to the platform Rust core and synthetic MP4, optionally followed by --serve.");
+bool windowSmoke = args is [_, _, "--window", _];
+if (args.Length != 2 && !serve && !windowSmoke)
+    throw new ArgumentException("Pass the Rust core and synthetic MP4 paths, optionally --serve or --window <absolute Debug exe>.");
 string library = Path.GetFullPath(args[0]);
 NativeLibrary.SetDllImportResolver(typeof(Client).Assembly, (name, _, _) =>
     name == "viora_core" ? NativeLibrary.Load(library) : IntPtr.Zero);
@@ -22,6 +26,51 @@ Check(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(clip)).Eq
     "16b7614123344644d1f37a71d4b3f3333ae9d950d508c99599e6459ecfaabf54",
     StringComparison.OrdinalIgnoreCase), "Unexpected test clip");
 using var server = new ProviderLoopbackFixture(clip);
+if (windowSmoke)
+{
+    string app = args[3];
+    if (!Path.IsPathFullyQualified(app) || Path.GetFileName(app) != "Viora.Native.Windows.exe" || !File.Exists(app))
+        throw new ArgumentException("Supply the absolute path to the unpacked Debug Viora app.");
+    // A Release (or stale Debug) build would ignore the smoke flag and open the normal user profile.
+    using (var assembly = new PEReader(File.OpenRead(Path.ChangeExtension(app, ".dll"))))
+    {
+        var metadata = assembly.GetMetadataReader();
+        if (!metadata.MethodDefinitions.Any(id =>
+                metadata.StringComparer.Equals(metadata.GetMethodDefinition(id).Name, "RunCatalogSmoke")))
+            throw new ArgumentException("This app lacks the catalog smoke entry point. Build the current Debug project first.");
+    }
+    foreach (string provider in new[] { "emby", "jellyfin" })
+    {
+        using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(app)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            WorkingDirectory = Path.GetDirectoryName(app)!,
+            Environment =
+            {
+                ["VIORA_DEBUG_CATALOG"] = "1",
+                ["VIORA_DEBUG_PROVIDER"] = $"{provider}:{server.BaseUri.Port}",
+                ["VIORA_DEBUG_CATALOG_SMOKE"] = "1",
+            },
+        }) ?? throw new InvalidOperationException("WinUI process did not launch.");
+        var output = process.StandardOutput.ReadToEndAsync();
+        var errors = process.StandardError.ReadToEndAsync();
+        try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(40)); }
+        catch (TimeoutException)
+        {
+            if (!process.HasExited) process.Kill();
+            throw new TimeoutException($"WinUI {provider} app did not exit after smoke. Interactive desktop/runtime may be unavailable.");
+        }
+        string result = await output;
+        string detail = await errors;
+        Console.WriteLine($"WinUI {provider} [exit={process.ExitCode}]: {result.Trim()}");
+        if (process.ExitCode != 0 || !result.Split('\n').Any(line =>
+                line.TrimEnd('\r') == "VIORA_WINUI_SMOKE: catalog rows, player HWND, decoded frame, and return focus verified."))
+            throw new InvalidOperationException($"WinUI {provider} window smoke failed.\n{detail}");
+    }
+    return;
+}
 if (serve)
 {
     Console.WriteLine($"Debug shell: VIORA_DEBUG_CATALOG=1 and VIORA_DEBUG_PROVIDER=emby:{server.BaseUri.Port} or jellyfin:{server.BaseUri.Port}. Press Enter to stop.");

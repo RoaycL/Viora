@@ -59,6 +59,20 @@ dotnet run --project native/windows/Viora.Native.Windows.csproj -c Debug -p:Plat
 
 进入「资源库 → 服务器片库 · 测试预览」。应用自行发现并登录 127.0.0.1 上的合成服务，读取 films 两页，显示 First / Second / Third。仅 First 可选，播放其 second 版本，校验返回样片摘要后交给原生播放器。退出片库会取消未完成的请求。服务窗口按 Enter 停止后重进片库，应提示失败，不回退到旧快照或内置样片。不设置 `VIORA_DEBUG_PROVIDER` 时仍按原逻辑只读合成 VCS1 快照。Release 不编入该入口。
 
+#### 可选：自动检查 Debug 窗口
+
+在有交互桌面的 Windows 上，从仓库根目录执行。此命令会依次打开、关闭 Emby 和 Jellyfin 两组真实应用窗口，自行启动回环服务，无需先运行 `--serve`。不在无人值守的托管 CI 中要求此检查。
+
+```powershell
+dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
+if ($LASTEXITCODE) { throw 'WinUI Debug build failed' }
+$app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+dotnet run --file native/windows/tests/VerifyEmbyPlayback.cs -- native/core/target/release/viora_core.dll native/fixtures/media/loopback.mp4 --window $app
+if ($LASTEXITCODE) { throw 'WinUI catalog smoke failed' }
+```
+
+入口只接受带检查逻辑的 Debug 构建，使用临时设置和服务器草稿。通过 WinUI 自动化调用按钮，检查两页合成片库的三行顺序、独立播放器窗口、静音解码帧，以及关闭播放器后焦点回到影片、退出片库后焦点回到入口。帧服务器回调不证明画面已绘制；仍需人工检查可见画面、真实按键和鼠标操作。
+
 ## 对照原版：Windows 导航和返回
 
 对照 `lib/app/shell.dart`、`lib/app/app.dart`、`lib/app/input/intents.dart`、`test/focus_navigation_test.dart`。第三条命令只核对布局常量和导航决策，不能证明真实 WinUI 焦点已移动。请在 Windows 上分别用键盘和鼠标验收：

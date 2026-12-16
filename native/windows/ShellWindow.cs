@@ -33,7 +33,7 @@ internal sealed partial class ShellWindow : Window
     private Control? _pageFocus;
     private Control? _lastContent;
     private readonly List<(int Seconds, Button Button)> _steps = [];
-    private readonly SeekPreference _seekPreference = SeekPreference.ForPreview();
+    private readonly SeekPreference _seekPreference;
     private long _seekStepMs = 10_000;
 #if DEBUG
     private System.Threading.CancellationTokenSource? _catalogStop;
@@ -59,8 +59,12 @@ internal sealed partial class ShellWindow : Window
     private static readonly SolidColorBrush Neutral = new(Colors.Transparent);
     private static readonly FontFamily BodyFont = new("ms-appx:///Assets/Fonts/MiSans-400.ttf#MiSans");
 
-    public ShellWindow()
+    public ShellWindow() : this(SeekPreference.ForPreview(), ProviderDraftStore.ForNative()) { }
+
+    internal ShellWindow(SeekPreference seekPreference, ProviderDraftStore providerDrafts)
     {
+        _seekPreference = seekPreference;
+        _providerDrafts = providerDrafts;
         Title = "Viora · 原生预览";
         _root.Background = new SolidColorBrush(Color.FromArgb(255, 7, 8, 11));
         _root.SizeChanged += (_, _) => Layout();
@@ -446,6 +450,7 @@ internal sealed partial class ShellWindow : Window
                     if (cancel.IsCancellationRequested) return;
                     notice.Text = summary;
                     var window = _playerWindow ?? CreatePlayerWindow();
+                    window.CatalogSmokeFrame = _catalogSmokeFrame;
                     window.Activate();
                     window.PlayCatalogSample(bytes);
                 }

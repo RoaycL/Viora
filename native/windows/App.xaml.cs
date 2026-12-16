@@ -10,7 +10,46 @@ public partial class App : Application
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
+#if DEBUG
+        if (System.Environment.GetEnvironmentVariable("VIORA_DEBUG_CATALOG_SMOKE") == "1")
+        {
+            RunCatalogSmoke();
+            return;
+        }
+#endif
         _window = new ShellWindow();
         _window.Activate();
     }
+
+#if DEBUG
+    private async void RunCatalogSmoke()
+    {
+        ShellWindow? shell = null;
+        System.IO.DirectoryInfo? data = null;
+        try
+        {
+            data = System.IO.Directory.CreateTempSubdirectory("viora-winui-smoke-");
+            shell = new ShellWindow(new SeekPreference(System.IO.Path.Combine(data.FullName, "seek")),
+                                    new ProviderDraftStore(System.IO.Path.Combine(data.FullName, "drafts")));
+            _window = shell;
+            shell.Activate();
+            await shell.VerifyCatalogWindowAsync();
+            System.Console.WriteLine("VIORA_WINUI_SMOKE: catalog rows, player HWND, decoded frame, and return focus verified.");
+        }
+        catch (System.Exception error)
+        {
+            System.Console.Error.WriteLine($"VIORA_WINUI_SMOKE failed: {error}");
+            System.Environment.ExitCode = 1;
+        }
+        finally
+        {
+            try { shell?.Close(); }
+            finally
+            {
+                data?.Delete();
+                Exit();
+            }
+        }
+    }
+#endif
 }
