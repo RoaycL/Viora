@@ -36,6 +36,7 @@ class PlaybackActivity : ComponentActivity() {
     private lateinit var error: TextView
     private var active: ExoPlayer? = null
     private var resume: ResumeSession? = null
+    private var canReportPreviewStop = false
     private var lookup: CancellationSignal? = null
     private var prompt: AlertDialog? = null
     private var currentKey: String? = null
@@ -156,6 +157,10 @@ class PlaybackActivity : ComponentActivity() {
                         if (!previewStarted) {
                             previewStarted = true // Seek can trigger another READY callback.
                             val fromMs = RustCore.providerResumeMs(previewTicks, player.duration, player.isCurrentMediaItemSeekable)
+                            // Unknown progress and a genuine zero both play from the start.
+                            // Only a classified bookmark may authorize replacing server progress.
+                            canReportPreviewStop = fromMs >= 0L
+                            if (!canReportPreviewStop) Log.w("VioraTV", "preview_bookmark_unusable playback_only")
                             resume = ResumeSession(fromMs) {}
                             if (fromMs > 0L) player.seekTo(fromMs)
                             video.useController = true
@@ -299,6 +304,7 @@ class PlaybackActivity : ComponentActivity() {
         val player = active
         checkpointNow()
         active = null
+        canReportPreviewStop = false
         lookup?.cancel()
         lookup = null
         prompt?.dismiss()
@@ -324,10 +330,7 @@ class PlaybackActivity : ComponentActivity() {
         } else {
             cancelPreview()
             val player = active
-            if (player != null && resume != null && error.visibility != View.VISIBLE &&
-                (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
-                intent.hasExtra(PREVIEW_RESUME_TICKS)
-            ) {
+            if (player != null && canReportPreviewStop && error.visibility != View.VISIBLE) {
                 val position = player.currentPosition
                 if (position > 0L && position <= player.duration) {
                     setResult(RESULT_OK, Intent().putExtra(PREVIEW_STOP_POSITION_MS, position))
