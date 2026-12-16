@@ -26,6 +26,16 @@ import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
+    @get:JvmName("offlineDownloads")
+    internal val offlineDownloads = OfflineDownloads(this)
+
+    internal fun refreshOfflineDownloads() {
+        if (selection == TvShellPage.DOWNLOADS) {
+            tabs[selection]?.requestFocus()
+            showPage(selection)
+        }
+    }
+
     // In-process test binding only. Never take an endpoint from the exported launcher or snapshot.
     private var previewLibrary: PreviewLibrary? = null
 
@@ -200,6 +210,7 @@ class MainActivity : ComponentActivity() {
         if (page != null && event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
                 (page == TvShellPage.HOME || page == TvShellPage.SETTINGS || page == TvShellPage.LIBRARY ||
+                    (page == TvShellPage.DOWNLOADS && offlineDownloads.available) ||
                     ((page == TvShellPage.HISTORY || page == TvShellPage.FAVORITES) &&
                         previewCatalogEnabled && previewLibrary != null))) {
                 selectTabContent(page)
@@ -284,6 +295,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showPage(page: TvShellPage) {
+        offlineDownloads.hide()
         if (page != TvShellPage.HOME) {
             back.disarmExit()
             exitHint?.cancel()
@@ -310,6 +322,9 @@ class MainActivity : ComponentActivity() {
             TvShellPage.FAVORITES -> previewLibrary?.takeIf { previewCatalogEnabled }?.let(::openFavorites)
                 ?: status.setText(R.string.native_unavailable)
             TvShellPage.HISTORY -> if (history != null) openHistory(history) else status.setText(R.string.native_unavailable)
+            TvShellPage.DOWNLOADS -> if (!offlineDownloads.show(tabs.getValue(page), status)) {
+                status.setText(R.string.native_unavailable)
+            }
             TvShellPage.HOME -> status.setText(R.string.instructions)
             else -> status.setText(R.string.native_unavailable)
         }
@@ -329,6 +344,7 @@ class MainActivity : ComponentActivity() {
             TvShellPage.LIBRARY -> (if (previewCatalogOpen) previewFocus else libraryFocus)?.requestFocus()
             TvShellPage.HISTORY -> previewFocus?.requestFocus()
             TvShellPage.FAVORITES -> favoriteShelf?.focusContent()
+            TvShellPage.DOWNLOADS -> offlineDownloads.focus()
             else -> {}
         }
     }
@@ -842,6 +858,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         main.removeCallbacks(clockTick)
         clockTick.run()
+        offlineDownloads.resume()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -860,12 +877,14 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        offlineDownloads.destroy()
         previewEpoch++
         previewWorker.shutdown() // Allow an already accepted stop to finish.
         super.onDestroy()
     }
 
     override fun onPause() {
+        offlineDownloads.pause()
         previewLaunch = null
         back.reset()
         cancelTabPreview()

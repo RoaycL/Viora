@@ -224,6 +224,10 @@ internal sealed partial class ShellWindow : Window
             ShowLocalLibrary();
         }
 #if DEBUG
+        else if (page == ShellPage.Downloads && DownloadsFixtureDirectory is { } directory)
+        {
+            ShowDownloadsFixture(directory);
+        }
         else if (page == ShellPage.Favorites && ResumeEndpoint() is { } endpoint)
         {
             ShowFavorites(endpoint);

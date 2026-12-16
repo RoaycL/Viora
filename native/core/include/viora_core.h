@@ -12,6 +12,19 @@ int64_t viora_seek_ms_v1(int64_t base_ms, int64_t delta_ms, int64_t duration_ms)
 /* seekable must be 0/1; returns -1 otherwise. Never seek to a negative result. */
 int64_t viora_local_resume_ms_v1(int64_t stored_ms, int64_t duration_ms, int32_t seekable);
 
+/* Offline restart observation, no file I/O. Host checks exact server,
+ * account, item and source (identity: 0 mismatch, 1 match, 2 invalid).
+ * saved: 0 queued, 1 downloading, 2 paused, 3 failed, 4 done.
+ * received >= 0 is authoritative only for done. total: -1 unknown or > 0.
+ * observed: 0 absent or 1 inaccessible (bytes=0), 2 part, 3 final.
+ * verified: 1 only on host-verified final contents, 0 otherwise.
+ * Returns 1 ready (the ONLY playable result), 2 paused, 3 failed;
+ * -1 wrong copy, -2 invalid identity, -3 invalid size, -4 missing,
+ * -5 unavailable, -6 unverified, -7 uncommitted, -8 bad arguments. */
+int32_t viora_offline_status_v1(int32_t identity, int32_t saved, int64_t received,
+                                int64_t total, int32_t observed, int64_t bytes,
+                                int32_t verified);
+
 /* Status: HTTP code, -1 timeout, -2 cancelled or -3 transport. Count -1
  * means invalid body, 0 empty array. Requested index -2 defaults, -1 missing.
  * Returns zero-based index or negative ResolveError (emby_playback.rs). */

@@ -945,3 +945,114 @@ pub unsafe extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_favoritePr
 ) -> i32 {
     unsafe { viora_favorite_primary_from_java(env, rows, primary) }
 }
+
+/// Scalar restart facts only. IDs and verified file handles stay on the host.
+#[no_mangle]
+pub extern "C" fn viora_offline_status_v1(
+    identity: i32,
+    saved: i32,
+    received: i64,
+    total: i64,
+    observed: i32,
+    bytes: i64,
+    verified: i32,
+) -> i32 {
+    use crate::downloads::{reconcile_owned, File, Offline, Saved};
+    let status = match identity {
+        0 => Offline::WrongCopy,
+        2 => Offline::InvalidIdentity,
+        1 => {
+            if received < 0 || bytes < 0 || total < -1 {
+                return -3;
+            }
+            let state = match saved {
+                0 => Saved::Queued,
+                1 => Saved::Downloading,
+                2 => Saved::Paused,
+                3 => Saved::Failed,
+                4 => Saved::Done { received },
+                _ => return -8,
+            };
+            let file = match (observed, verified) {
+                (0, 0) if bytes == 0 => File::Missing,
+                (1, 0) if bytes == 0 => File::Unavailable,
+                (2, 0) => File::Part(bytes),
+                (3, 0 | 1) => File::Final {
+                    bytes,
+                    verified: verified == 1,
+                },
+                _ => return -8,
+            };
+            reconcile_owned(state, (total != -1).then_some(total), file)
+        }
+        _ => return -8,
+    };
+    match status {
+        Offline::Ready { .. } => 1,
+        Offline::Paused { .. } => 2,
+        Offline::Failed { .. } => 3,
+        Offline::WrongCopy => -1,
+        Offline::InvalidIdentity => -2,
+        Offline::InvalidSize => -3,
+        Offline::Missing => -4,
+        Offline::Unavailable => -5,
+        Offline::Unverified => -6,
+        Offline::Uncommitted => -7,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_offlineStatus(
+    _: *mut c_void,
+    _: *mut c_void,
+    identity: i32,
+    saved: i32,
+    received: i64,
+    total: i64,
+    observed: i32,
+    bytes: i64,
+    verified: i32,
+) -> i32 {
+    viora_offline_status_v1(identity, saved, received, total, observed, bytes, verified)
+}
+
+#[cfg(test)]
+mod offline_status_tests {
+    use super::viora_offline_status_v1 as status;
+
+    #[test]
+    fn only_an_exact_verified_final_can_be_ready() {
+        let n = i64::MAX;
+        assert_eq!(status(1, 4, n, n, 3, n, 1), 1);
+        assert_eq!(status(1, 4, n, n, 3, n - 1, 1), -3);
+        assert_eq!(status(1, 4, n, -1, 3, n, 1), -6);
+        assert_eq!(status(1, 4, n, n, 3, n, 0), -6);
+        assert_eq!(status(1, 4, n, n, 2, n, 0), -7);
+        assert_eq!(status(1, 4, n, n, 0, 0, 0), -4);
+        assert_eq!(status(1, 4, n, n, 1, 0, 0), -5);
+        assert_eq!(status(0, 4, n, n, 3, n, 1), -1);
+        assert_eq!(status(2, 4, n, n, 3, n, 1), -2);
+        for saved in 0..=3 {
+            assert_eq!(status(1, saved, n, n, 3, n, 1), -7);
+            assert_eq!(
+                status(1, saved, 0, n, 2, n, 0),
+                if saved == 3 { 3 } else { 2 }
+            );
+        }
+    }
+
+    #[test]
+    fn reject_unknown_or_contradictory_scalar_facts() {
+        for invalid in [-1, 5, i32::MAX] {
+            assert_eq!(status(invalid, 4, 2, 2, 3, 2, 1), -8);
+            assert_eq!(status(1, invalid, 2, 2, 3, 2, 1), -8);
+            assert_eq!(status(1, 4, 2, 2, invalid, 2, 1), -8);
+            assert_eq!(status(1, 4, 2, 2, 3, 2, invalid), -8);
+        }
+        assert_eq!(status(1, 4, 2, 2, 2, 2, 1), -8);
+        assert_eq!(status(1, 4, 2, 2, 0, 2, 0), -8);
+        assert_eq!(status(1, 4, 2, 2, 3, -1, 1), -3);
+        assert_eq!(status(1, 0, -1, -1, 2, 2, 0), -3);
+        assert_eq!(status(1, 4, 2, i64::MIN, 3, 2, 1), -3);
+    }
+}

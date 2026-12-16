@@ -31,6 +31,11 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.List;
+import java.util.UUID;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -41,6 +46,15 @@ import java.util.concurrent.atomic.AtomicReference;
 @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
 public final class NativePlaybackSmoke extends Instrumentation {
     private String handoffPort;
+    private final AtomicReference<Runnable> beforePlaybackCreate = new AtomicReference<>();
+
+    @Override public void callActivityOnCreate(Activity activity, Bundle state) {
+        if (activity instanceof PlaybackActivity) {
+            var change = beforePlaybackCreate.getAndSet(null);
+            if (change != null) change.run();
+        }
+        super.callActivityOnCreate(activity, state);
+    }
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
@@ -65,10 +79,12 @@ public final class NativePlaybackSmoke extends Instrumentation {
             verifyShell();
             phase = "asynchronous catalog preview";
             verifySnapshotLibraryUi();
+            verifyOfflineDownloadsUi();
             result.putString("stream", "\nViora: TV navigation, buffer and seek settings, catalog safety, network catalog rejected a failed second page and recovered on reopen, network catalog rendered from two pages, native fixture login and movie view binding verified, catalog-issued identity drove playback and stop, and Media3 nonblank frame verified. D-pad movie selection and return focus verified. Catalog playback window fetched and applied the 250 ms fixture resume with a fresh same-account ticket. Another account read zero and mismatched ticket was refused. Separate Media3 provider resume settled at 250 ms. Zero, missing, wrong-item and out-of-clip progress did not seek. App exit reported the actual player position; the App negotiated a new fixture playback session on reopen, resumed at the saved position and refused the old stream. Synthetic stop endpoint accepted one matching report and isolated account readback. Lost stop acknowledgment reconciled by readback without replay. Distinct nonzero account bookmarks survived ticket switching. Unknown provider progress allowed playback but preserved the previous bookmark; an explicit zero allowed stop reporting. D-pad reached catalog row 21 without refetch and Back restored library focus. Numpad 5 sought to 50% without starting playback. Media Stop discarded a pending seek and preserved the actual position. Continue Watching read the saved 125 ms without per-item requests and rejected incomplete or foreign feeds.\n"
                     + "History D-pad resumed at 175 ms, saved 125 ms and restored row focus.\n"
                     + "History: Resume first, Recently Played deduped, partial failure preserved, no extra playback requests.\n"
-                    + "Favorites: complete pages grouped in order, failed and foreign pages rejected, D-pad browsing read-only.\n");
+                    + "Favorites: complete pages grouped in order, failed and foreign pages rejected, D-pad browsing read-only.\n"
+                    + "Downloads: exact local media source and nonblank Media3 frame, replacement and malformed metadata refused, D-pad focus restored.\n");
             result.putString("viora_native_smoke", "passed");
             finish(Activity.RESULT_OK, result);
         } catch (Exception | LinkageError failure) {
@@ -385,6 +401,209 @@ public final class NativePlaybackSmoke extends Instrumentation {
             awaitTab(owner, R.string.nav_favorites);
             awaitFavorites(owner, R.string.native_unavailable, 0, -1);
         }
+    }
+
+    private static final String CLIP_HASH =
+            "16b7614123344644d1f37a71d4b3f3333ae9d950d508c99599e6459ecfaabf54";
+
+    private static OfflineDownloads.Record offlineRow(String item, String account, String title, boolean done,
+            long received, Long total, String hash) {
+        return new OfflineDownloads.Record(new OfflineDownloads.Key("fixture-server", account, item, "captured"),
+                title, done, received, total, hash);
+    }
+
+    private void verifyOfflineDownloadsUi() throws Exception {
+        // No catalog-debug flag, URI, token or account is supplied to the launcher.
+        var intent = new Intent(getTargetContext(), MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        var owner = (MainActivity) startActivitySync(intent);
+        try {
+            awaitShell(owner, R.string.title, R.id.open);
+            verifyOfflineDownloads(owner, loadClip());
+        } finally {
+            runOnMainSync(owner::finish);
+        }
+    }
+
+    private void verifyOfflineDownloads(MainActivity owner, byte[] clip) throws Exception {
+        phase = "offline Downloads: reject invalid records and verify actual local files";
+        // Each run owns exactly one private, exclusively created root.
+        var root = Files.createDirectory(getTargetContext().getFilesDir().toPath()
+                .resolve("viora-download-smoke-" + UUID.randomUUID()));
+        var observer = addMonitor(PlaybackActivity.class.getName(), null, false);
+        Instrumentation.ActivityMonitor denied = null;
+        Activity playback = null;
+        try {
+            var first = root.resolve("first.captured.mp4");
+            var second = root.resolve("second.captured.mp4");
+            var corrupt = clip.clone();
+            corrupt[corrupt.length - 1] ^= 1;
+            for (String item : List.of("first", "second", "bad-length", "unknown", "queued", "foreign", "duplicate")) {
+                Files.write(root.resolve(item + ".captured.mp4"), clip, StandardOpenOption.CREATE_NEW);
+            }
+            Files.write(root.resolve("wrong-hash.captured.mp4"), corrupt, StandardOpenOption.CREATE_NEW);
+            Files.write(root.resolve("uncommitted.captured.mp4.part"), clip, StandardOpenOption.CREATE_NEW);
+            Files.createSymbolicLink(root.resolve("link.captured.mp4"), first.getFileName());
+            long size = clip.length;
+            String account = "fixture-viewer";
+            var duplicate = offlineRow("duplicate", account, "Duplicated fixture", true, size, size, CLIP_HASH);
+            var rows = List.of(
+                    offlineRow("first", account, "First completed fixture", true, size, size, CLIP_HASH),
+                    offlineRow("second", account, "Second completed fixture", true, size, size, CLIP_HASH),
+                    offlineRow("missing", account, "Missing final", true, size, size, CLIP_HASH),
+                    offlineRow("bad-length", account, "Inconsistent byte count", true, size - 1, size, CLIP_HASH),
+                    offlineRow("unknown", account, "Unknown total", true, size, null, CLIP_HASH),
+                    offlineRow("queued", account, "Not done", false, size, size, CLIP_HASH),
+                    offlineRow("foreign", "another-account", "Wrong account", true, size, size, CLIP_HASH),
+                    offlineRow("wrong-hash", account, "Changed same-size file", true, size, size, CLIP_HASH),
+                    offlineRow("../first", account, "Traversal", true, size, size, CLIP_HASH),
+                    offlineRow("uncommitted", account, "Only part exists", true, size, size, CLIP_HASH),
+                    offlineRow("link", account, "Symbolic link", true, size, size, CLIP_HASH),
+                    duplicate, duplicate);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+            awaitTab(owner, R.string.title, R.string.nav_home);
+            for (int tab : new int[] { R.string.nav_library, R.string.nav_favorites,
+                    R.string.nav_history, R.string.nav_downloads }) {
+                sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+                awaitTab(owner, tab);
+            }
+            runOnMainSync(() -> owner.offlineDownloads().bind(root.toFile(), "fixture-server", account, rows));
+            var buttonIds = new int[2];
+            awaitDownloadRows(owner, R.string.offline_download_partial,
+                    List.of("First completed fixture", "Second completed fixture"), buttonIds);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(owner, R.string.nav_downloads, buttonIds[0]);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(owner, R.string.nav_downloads, buttonIds[1]);
+
+            phase = "offline Downloads: source stays immutable across the launch";
+            var removed = new java.util.concurrent.atomic.AtomicBoolean();
+            var deletionFinished = new CountDownLatch(1);
+            var mutation = new AtomicReference<IOException>();
+            beforePlaybackCreate.set(() -> {
+                try {
+                    // The UI has admitted the clip, but the player hasn't been created yet.
+                    removed.set(Files.deleteIfExists(second));
+                } catch (IOException e) {
+                    mutation.set(e);
+                } finally {
+                    deletionFinished.countDown();
+                }
+            });
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            playback = waitForMonitorWithTimeout(observer, 5_000);
+            require(playback != null && deletionFinished.await(2, TimeUnit.SECONDS)
+                    && removed.get() && mutation.get() == null, "fixture was not removed before player creation");
+            require(playback.getIntent().getExtras() == null, "offline launch carries extras");
+            verifyOfflineFrame(playback, Uri.fromFile(second.toFile()));
+            var video = (PlayerView) playback.findViewById(R.id.video);
+            // First Back closes player controls; second must return to exactly the selected row.
+            awaitPlaybackControls(playback, video, true);
+            sendBackPress();
+            awaitPlaybackControls(playback, video, false);
+            sendBackPress();
+            awaitShell(owner, R.string.nav_downloads, buttonIds[1]);
+
+            phase = "offline Downloads: a stale or replaced file never launches";
+            denied = addMonitor(PlaybackActivity.class.getName(), null, true);
+            sendBackPress();
+            awaitTab(owner, R.string.nav_downloads);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(owner, R.string.nav_downloads, buttonIds[1]);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            awaitDownloadRows(owner, R.string.offline_download_changed, List.of("First completed fixture"), null);
+            awaitTab(owner, R.string.nav_downloads);
+            Files.write(first, corrupt, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(owner, R.string.nav_downloads, buttonIds[0]);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            awaitDownloadRows(owner, R.string.offline_download_changed, List.of(), null);
+            require(denied.getHits() == 0, "missing or replaced download launched another player");
+            awaitTab(owner, R.string.nav_downloads);
+            sendBackPress();
+            awaitShell(owner, R.string.title, R.id.open);
+        } finally {
+            beforePlaybackCreate.set(null);
+            if (playback != null) runOnMainSync(playback::finish);
+            removeMonitor(observer);
+            if (denied != null) removeMonitor(denied);
+            runOnMainSync(() -> owner.offlineDownloads().unbind());
+            try (var files = Files.newDirectoryStream(root)) {
+                for (Path path : files) Files.deleteIfExists(path);
+            }
+            Files.deleteIfExists(root);
+        }
+    }
+
+    private void awaitDownloadRows(MainActivity owner, int message, List<String> titles, int[] ids) {
+        var ready = new java.util.concurrent.atomic.AtomicBoolean();
+        long deadline = SystemClock.uptimeMillis() + 4_000;
+        do {
+            runOnMainSync(() -> {
+                var status = (TextView) owner.findViewById(R.id.status);
+                var list = (android.widget.LinearLayout) owner.findViewById(R.id.offline_download_list);
+                if (list == null || !list.isShown() || list.getChildCount() != titles.size() ||
+                        !owner.getText(message).toString().contentEquals(status.getText())) return;
+                for (int i = 0; i < titles.size(); i++) {
+                    if (!(list.getChildAt(i) instanceof android.widget.Button row)
+                            || !titles.get(i).contentEquals(row.getText())) return;
+                    if (ids != null) ids[i] = row.getId();
+                }
+                ready.set(true);
+            });
+            if (ready.get()) return;
+            SystemClock.sleep(40);
+        } while (SystemClock.uptimeMillis() < deadline);
+        throw new IllegalStateException("Downloads did not show " + titles + " with " + owner.getText(message));
+    }
+
+    private void verifyOfflineFrame(Activity player, Uri expected) throws Exception {
+        var video = (PlayerView) player.findViewById(R.id.video);
+        var bitmap = Bitmap.createBitmap(64, 36, Bitmap.Config.ARGB_8888);
+        try {
+            var exact = new java.util.concurrent.atomic.AtomicBoolean();
+            var decoded = new java.util.concurrent.atomic.AtomicBoolean();
+            var code = new AtomicInteger(PixelCopy.ERROR_UNKNOWN);
+            long deadline = SystemClock.uptimeMillis() + 5_000;
+            do {
+                var copy = new CountDownLatch(1);
+                runOnMainSync(() -> {
+                    var media = video.getPlayer();
+                    var item = media == null ? null : media.getCurrentMediaItem();
+                    exact.set(item != null && item.localConfiguration != null
+                            && expected.equals(item.localConfiguration.uri));
+                    decoded.set(media != null && media.getPlayerError() == null
+                            && media.getPlaybackState() == Player.STATE_ENDED);
+                    if (exact.get() && decoded.get() && video.getVideoSurfaceView() instanceof SurfaceView surface
+                            && surface.getHolder().getSurface().isValid()) {
+                        PixelCopy.request(surface, bitmap, result -> {
+                            code.set(result);
+                            copy.countDown();
+                        }, new Handler(Looper.getMainLooper()));
+                    } else {
+                        copy.countDown();
+                    }
+                });
+                require(copy.await(2, TimeUnit.SECONDS), "local PixelCopy stalled");
+                if (code.get() == PixelCopy.SUCCESS && coloredPixels(bitmap) >= 30) return;
+                SystemClock.sleep(40);
+            } while (SystemClock.uptimeMillis() < deadline);
+            throw new IllegalStateException("no nonblank offline Media3 frame; exact URI=" + exact.get()
+                    + ", decoded=" + decoded.get() + ", copy=" + code.get());
+        } finally {
+            bitmap.recycle();
+        }
+    }
+
+    private static int coloredPixels(Bitmap bitmap) {
+        int colored = 0;
+        for (int y = 4; y < 32; y++) {
+            for (int x = 4; x < 60; x++) {
+                int pixel = bitmap.getPixel(x, y);
+                int red = (pixel >>> 16) & 255, green = (pixel >>> 8) & 255, blue = pixel & 255;
+                if (Math.max(red, Math.max(green, blue)) - Math.min(red, Math.min(green, blue)) > 30) colored++;
+            }
+        }
+        return colored;
     }
 
     private void awaitFavorites(MainActivity owner, int message, int count, int index) {
@@ -900,16 +1119,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             require(fixture.requests.get() > 0, "fixture stream was not requested");
             require(soughtInApp.await(5, TimeUnit.SECONDS), "catalog Activity did not seek from 0 to 250ms");
             // Do not count a blank/black video surface as a rendered picture.
-            int colored = 0;
-            for (int y = 4; y < 32; y++) {
-                for (int x = 4; x < 60; x++) {
-                    int p = bitmap.getPixel(x, y);
-                    int red = (p >>> 16) & 255, green = (p >>> 8) & 255, blue = p & 255;
-                    if (Math.max(red, Math.max(green, blue)) - Math.min(red, Math.min(green, blue)) > 30)
-                        colored++;
-                }
-            }
-            require(colored >= 30, "rendered frame was blank or grayscale");
+            require(coloredPixels(bitmap) >= 30, "rendered frame was blank or grayscale");
             bitmap.recycle();
 
             phase = "return from playback to selected movie";

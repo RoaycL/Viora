@@ -1,6 +1,7 @@
 //! Native media policy only. No media bytes, network, UI, persistent store or account secrets.
 mod abi;
 pub mod catalog;
+pub mod downloads;
 pub mod emby_playback;
 pub mod emby_requests;
 mod favorites;

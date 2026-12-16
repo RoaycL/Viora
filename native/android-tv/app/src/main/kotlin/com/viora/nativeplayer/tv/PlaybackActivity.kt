@@ -36,6 +36,7 @@ class PlaybackActivity : ComponentActivity() {
     private lateinit var video: PlayerView
     private lateinit var error: TextView
     private var active: ExoPlayer? = null
+    private var offline: OfflinePlayback? = null
     private var resume: ResumeSession? = null
     private var canReportPreviewStop = false
     private var lookup: CancellationSignal? = null
@@ -51,6 +52,7 @@ class PlaybackActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.playback)
+        offline = OfflineDownloads.take(intent.action)
         video = findViewById(R.id.video)
         error = findViewById(R.id.error)
         preview = findViewById(R.id.seek_preview)
@@ -69,7 +71,7 @@ class PlaybackActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        val source = intent.getStringExtra(VIDEO_URI)
+        val source = offline?.uri?.toString() ?: intent.getStringExtra(VIDEO_URI)
         if (source.isNullOrBlank()) {
             fail(getString(R.string.invalid_file))
             return
@@ -82,7 +84,7 @@ class PlaybackActivity : ComponentActivity() {
             return
         }
         val generation = ++playbackGeneration
-        PlaybackSetting.load(filesDir) { choices ->
+        fun start(choices: Map<PlaybackSetting, PlaybackSetting.Choice>) {
             runOnUiThread {
                 if (generation != playbackGeneration || isFinishing || isDestroyed) return@runOnUiThread
                 try {
@@ -93,6 +95,11 @@ class PlaybackActivity : ComponentActivity() {
                     fail(getString(R.string.initialization_error))
                 }
             }
+        }
+        if (offline != null) {
+            start(PlaybackSetting.entries.associateWith { PlaybackSetting.Choice(it.default, true) })
+        } else {
+            PlaybackSetting.load(filesDir, ::start)
         }
     }
 
@@ -137,7 +144,7 @@ class PlaybackActivity : ComponentActivity() {
         video.requestFocus()
         // Only the non-exported player, launched by the in-process debug catalog,
         // accepts synthetic progress. It never writes a file or account bookmark.
-        val previewTicks = if ((applicationInfo.flags and
+        val previewTicks = if (offline == null && (applicationInfo.flags and
             android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 && intent.hasExtra(PREVIEW_RESUME_TICKS)
         ) intent.getLongExtra(PREVIEW_RESUME_TICKS, -1L) else null
         player.addListener(object : Player.Listener {
@@ -154,7 +161,17 @@ class PlaybackActivity : ComponentActivity() {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (active !== player) return
                 when (playbackState) {
-                    Player.STATE_READY -> if (previewTicks != null) {
+                    Player.STATE_READY -> if (offline != null) {
+                        if (!previewStarted) {
+                            previewStarted = true
+                            // The synthetic copy has no Flutter, local or provider bookmark.
+                            resume = ResumeSession(0L) {}
+                            video.useController = true
+                            video.requestFocus()
+                            player.playWhenReady = true
+                            showOnPicture()
+                        }
+                    } else if (previewTicks != null) {
                         if (!previewStarted) {
                             previewStarted = true // Seek can trigger another READY callback.
                             val fromMs = RustCore.providerResumeMs(previewTicks, player.duration, player.isCurrentMediaItemSeekable)
@@ -221,7 +238,9 @@ class PlaybackActivity : ComponentActivity() {
             }
         })
         // Resolve the real duration and seekability before offering a saved position.
-        player.setMediaItem(MediaItem.fromUri(Uri.parse(source)))
+        val sourceSnapshot = offline
+        if (sourceSnapshot != null) player.setMediaSource(sourceSnapshot.source)
+        else player.setMediaItem(MediaItem.fromUri(Uri.parse(source)))
         player.prepare()
     }
 

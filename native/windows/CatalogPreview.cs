@@ -14,6 +14,7 @@ internal static class CatalogPreview
     private const int MaxBytes = 4 * 1024 * 1024;
     private const int MaxRows = 100_000;
     internal const int VisibleRows = 20;
+    internal const int FixtureClipLength = 2507;
     private static readonly UTF8Encoding Unicode = new(false, true);
     internal enum State { Missing, Unreadable, Ready }
     internal readonly record struct Row(string Id, string Title, string Kind);
@@ -24,15 +25,15 @@ internal static class CatalogPreview
 
     internal static byte[] ReadSample(Row row, string? enabled, Stream? clip)
     {
-        if (enabled != "1" || !IsSample(row) || clip is not { CanSeek: true, Length: 2507 })
+        if (enabled != "1" || !IsSample(row) || clip is not { CanSeek: true, Length: FixtureClipLength })
             throw new InvalidDataException("Expected the debug catalog sample.");
-        var bytes = new byte[2507];
+        var bytes = new byte[FixtureClipLength];
         clip.ReadExactly(bytes);
         if (!IsFixtureClip(bytes)) throw new InvalidDataException("Invalid debug clip digest.");
         return bytes;
     }
 
-    internal static bool IsFixtureClip(byte[] bytes) => bytes.Length == 2507 &&
+    internal static bool IsFixtureClip(byte[] bytes) => bytes.Length == FixtureClipLength &&
         Convert.ToHexString(SHA256.HashData(bytes)).Equals(
             "16b7614123344644d1f37a71d4b3f3333ae9d950d508c99599e6459ecfaabf54", StringComparison.OrdinalIgnoreCase);
 

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="offline_download_list" type="id" />
+    <string name="offline_download_loading">Checking local downloads…</string>
+    <string name="offline_download_empty">No completed local downloads.</string>
+    <string name="offline_download_unavailable">No downloads passed local verification.</string>
+    <string name="offline_download_partial">Some downloads failed local verification.</string>
+    <string name="offline_download_ready">Verified downloads are available offline.</string>
+    <string name="offline_download_changed">The download is missing or has changed.</string>
+</resources>
