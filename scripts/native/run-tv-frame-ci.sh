@@ -98,8 +98,38 @@ wait_for_package_manager() {
   printf 'Package Manager probe: %s\n' "${reply:-no response}" >&2
   fail "Package Manager did not become ready"
 }
+adb_disconnected() {
+  local state
+  state=$(adb_tv 8 get-state 2>&1) || true
+  printf 'ADB state after %s: %s\n' "$1" "${state:-no response}" >&2
+  grep -Eq "^(adb: )?(error: )?device (offline|'$serial' not found)$" <<< "$state"
+}
+# Package Manager can be ready while Window Manager is still starting.
+# Only repeat read-only probes on the same boot; exit 255 alone is not a disconnect.
+read_display_metric() {
+  local metric=$1 attempt output rc
+  for attempt in 1 2 3; do
+    rc=0
+    output=$(adb_tv 8 shell wm "$metric" 2>&1) || rc=$?
+    if [[ $rc == 0 ]] && grep -Eq "^Physical $metric: " <<< "$output"; then
+      printf '%s\n' "$output"
+      return 0
+    fi
+    printf 'TV fixture: wm %s (attempt %s, exit %s): %s\n' \
+      "$metric" "$attempt" "$rc" "${output:-no response}" >&2
+    if adb_disconnected "wm $metric"; then
+      fail "emulator disconnected before installation (wm $metric)" 75
+    fi
+    if [[ $attempt == 3 ]]; then break; fi
+    case "$rc:$output" in
+      0:|255:|*:*"Can't find service: window") sleep 2 ;;
+      *) break ;;
+    esac
+  done
+  fail "could not read display $metric"
+}
 install_apk() {
-  local apk=$1 rc output state
+  local apk=$1 rc output
   if output=$(adb_tv 120 install "$apk" 2>&1); then
     printf '%s\n' "$output"
     return 0
@@ -108,11 +138,8 @@ install_apk() {
   fi
   printf '%s\n' "$output" >&2
   printf 'APK install failed: %s (exit %s)\n' "${apk##*/}" "$rc" >&2
-  state=$(adb_tv 8 get-state 2>&1) || true
-  printf 'ADB state after failed install: %s\n' "$state" >&2
   # Some ADB versions omit the transport reason in install output; get-state is decisive.
-  if [[ "$rc" == 1 && "$output" != *INSTALL_FAILED_* ]] &&
-     grep -Eq "^(adb: )?(error: )?device (offline|'$serial' not found)$" <<< "$state"; then
+  if adb_disconnected "failed install" && [[ "$rc" == 1 && "$output" != *INSTALL_FAILED_* ]]; then
     fail "emulator disconnected during APK installation before instrumentation" 75
   fi
   adb_tv 8 shell df -h /data >&2 || true
@@ -121,8 +148,8 @@ install_apk() {
 }
 wait_for_package_manager
 echo "TV fixture: image=$image device=tv_1080p"
-adb_tv 8 shell wm size
-adb_tv 8 shell wm density
+read_display_metric size
+read_display_metric density
 install_apk native/android-tv/app/build/outputs/apk/debug/app-debug.apk
 install_apk native/android-tv/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 display_state() {
