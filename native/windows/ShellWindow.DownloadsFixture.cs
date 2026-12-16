@@ -131,7 +131,7 @@ internal sealed partial class ShellWindow
         Refresh();
     }
 
-    private async Task VerifyDownloadButtonsAsync(Func<string, Func<bool>, Task> waitFor)
+    private async Task VerifyDownloadButtonsAsync(Func<string, Func<bool>, Task> waitFor, bool pauseOnly, bool restored)
     {
         var transfer = DownloadsTransfer!;
         foreach (var (text, phase) in new[]
@@ -139,21 +139,27 @@ internal sealed partial class ShellWindow
             ("开始下载", Phase.Idle), ("暂停", Phase.Downloading), ("继续下载", Phase.Paused),
         })
         {
+            if (restored && phase != Phase.Paused) continue;
             await waitFor(text, () => transfer.Failure != null || _selected == ShellPage.Downloads &&
                 _pageFocus is Button { IsLoaded: true, IsEnabled: true } action && action.Content as string == text &&
                 AutomationProperties.GetAutomationId(action) == "DownloadFixtureAction");
             if (transfer.State != phase || transfer.Failure != null)
                 throw new InvalidDataException($"Unexpected transfer phase before {text}: {transfer.State}.", transfer.Failure);
-            if (phase == Phase.Paused && DownloadsFixture.Read(transfer.Root).Result != DownloadsFixture.Outcome.Paused)
-                throw new InvalidDataException("Pause was not persisted.");
+            if (phase == Phase.Paused)
+            {
+                if (transfer.RequestCount != (restored ? 0 : 1) || transfer.Received != DownloadRangeLoopback.Cut ||
+                    DownloadsFixture.Read(transfer.Root).Result != DownloadsFixture.Outcome.Paused)
+                    throw new InvalidDataException("Lost checkpoint or unexpected automatic request.");
+                if (pauseOnly) return;
+            }
             Invoke((Button)_pageFocus!);
         }
         await waitFor("resume", () => transfer.State is Phase.Completed or Phase.Failed);
-        if (transfer.State != Phase.Completed)
+        if (transfer.State != Phase.Completed || transfer.RequestCount != (restored ? 1 : 2))
             throw new InvalidDataException("Resume did not verify the file.", transfer.Failure);
     }
 
-    internal async Task VerifyDownloadsFixtureAsync(byte[] clip)
+    internal async Task VerifyDownloadsFixtureAsync(byte[] clip, bool pauseOnly, bool restored)
     {
         var budget = Stopwatch.StartNew();
         async Task WaitFor(string stage, Func<bool> ready)
@@ -183,7 +189,8 @@ internal sealed partial class ShellWindow
         Invoke(downloads);
         if (DownloadsTransfer != null)
         {
-            await VerifyDownloadButtonsAsync(WaitFor);
+            await VerifyDownloadButtonsAsync(WaitFor, pauseOnly, restored);
+            if (pauseOnly) return;
         }
         else
         {

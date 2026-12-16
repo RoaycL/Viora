@@ -22,7 +22,9 @@ internal static class DownloadsFixture
     private const int MaxIndexBytes = 1024;
     private static readonly UTF8Encoding Utf8 = new(false, true);
     internal static string CompletedIndex => Index("4", CatalogPreview.FixtureClipLength);
-    internal static string PausedIndex(int received) => Index("2", received);
+    internal const string StrongTag = "\"viora-v1\"";
+    internal static string PausedIndex(int received, Guid session) =>
+        $"{Index("2", received)}\n{StrongTag}\n{session:N}";
     private static string Index(string state, int received) => string.Join('\n', EmptyIndex, Server, Account, Item, Source,
         state, received.ToString(CultureInfo.InvariantCulture),
         CatalogPreview.FixtureClipLength.ToString(CultureInfo.InvariantCulture));
@@ -63,15 +65,20 @@ internal static class DownloadsFixture
         }
 
         if (fields is [EmptyIndex]) return new(Outcome.Empty);
-        if (fields.Length != 8 || fields[0] != EmptyIndex ||
+        if (fields.Length is not (8 or 10) || fields[0] != EmptyIndex ||
             !int.TryParse(fields[5], NumberStyles.None, CultureInfo.InvariantCulture, out var saved) ||
             !long.TryParse(fields[6], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var received) ||
             !long.TryParse(fields[7], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var total))
             return new(Outcome.InvalidIndex);
 
+        // ReadPrefix also checks the exact expected attempt before any network I/O.
+        if (saved == 2 ? fields.Length != 10 || fields[8] != StrongTag ||
+            !Guid.TryParseExact(fields[9], "N", out var session) || session == Guid.Empty : fields.Length != 8)
+            return new(Outcome.InvalidIndex);
+
         // The selected tuple is a single valid app-owned fixture. A mismatched field
         // is never an alternate selection or a path, and never causes a media read.
-        var matches = fields is [EmptyIndex, Server, Account, Item, Source, _, _, _];
+        var matches = fields is [EmptyIndex, Server, Account, Item, Source, ..];
         var (observed, size, clip) = matches ? Observe(directory) : (Observation.Missing, 0L, (byte[]?)null);
         if (observed == Observation.Conflict) return new(Outcome.Uncommitted);
         try

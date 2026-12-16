@@ -17,7 +17,7 @@ namespace Viora.WinUI;
 // Rust decides whether a response may start, append or finish.
 internal sealed partial class DownloadRangeLoopback
 {
-    private const string Tag = "\"viora-v1\"";
+    private const string Tag = DownloadsFixture.StrongTag;
     private const int Total = CatalogPreview.FixtureClipLength;
     private sealed record Reply(int Status, byte[] Body, int Length, string? Range = null,
         string? ETag = Tag, string? ExtraHeader = null);

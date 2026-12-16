@@ -37,10 +37,7 @@ internal class OfflineDownloads(private val activity: MainActivity) {
 
     private class Fixture(
         val directory: File, val server: String, val account: String, val rows: List<Record>, val port: Int?,
-    ) {
-        // Accessed on the serial worker only. Retained across navigation, not process death.
-        var transfer: OfflineRangeFixture? = null
-    }
+    )
 
     private class Task(val transport: OfflineRangeFixture, val bytes: Long, val completed: Record?)
     private class Shelf(val tab: Button, val status: TextView, val view: ScrollView, val list: LinearLayout) {
@@ -61,10 +58,9 @@ internal class OfflineDownloads(private val activity: MainActivity) {
     fun bind(root: File, server: String, account: String, records: List<Record>, port: Int? = null) {
         check(root.absoluteFile.parentFile == activity.filesDir.absoluteFile && root.name.matches(directoryName))
         require(server == taskKey.server && account == taskKey.account && records.size <= 16)
-        if (port != null) {
-            check(port in 1024..65535 && records.size < 16)
-            check(records.none { it.key.item == taskKey.item && it.key.source == taskKey.source })
-        }
+        // The transfer's reserved key is never authorized by a caller-supplied row.
+        require(records.none { it.key == taskKey })
+        if (port != null) check(port in 1024..65535 && records.size < 16)
         shelf?.attempt?.cancel()
         fixture = Fixture(root, server, account, records.toList(), port)
         activity.refreshOfflineDownloads()
@@ -101,7 +97,8 @@ internal class OfflineDownloads(private val activity: MainActivity) {
                 false
             }
             val playable = if (coreReady) selected.rows.filter { duplicates[it.key] == 1 && verified(selected, it) != null } else emptyList()
-            val task = if (coreReady && selected.port != null) readTask(selected) else null
+            val task = if (coreReady && selected.rows.size < 16)
+                readTask(selected) else null
             activity.runOnUiThread {
                 if (!current(panel, selected)) return@runOnUiThread
                 for (record in playable) add(panel, record.title).also { row ->
@@ -135,17 +132,16 @@ internal class OfflineDownloads(private val activity: MainActivity) {
             }
         }.also { panel.list.addView(it) }
 
-    // A checkpoint can only come from this binding's accepted rename. Re-verify the
-    // published file with the same offline policy used by the player before offering Play.
+    // A fresh worker reconstructs the task from the committed files alone. No
+    // localhost port is retained on disk or required to play completed media.
     private fun readTask(selected: Fixture): Task? = try {
-        val transport = selected.transfer ?: OfflineRangeFixture(activity, selected.directory)
-            .also { selected.transfer = it }
+        val transport = OfflineRangeFixture(activity, selected.directory)
         val total = OfflineRangeFixture.TOTAL
-        if (transport.checkpoint.bytes == total) {
+        if (transport.completed) {
             val record = Record(taskKey, activity.getString(R.string.offline_task_play), true,
                 total, total, OfflineRangeFixture.SHA256)
-            if (verified(selected, record) == null) null else Task(transport, total, record)
-        } else Task(transport, transport.pausedBytes(), null)
+            if (verified(selected, record, transport) == null) null else Task(transport, total, record)
+        } else if (selected.port != null) Task(transport, transport.pausedBytes(), null) else null
     } catch (failure: Exception) {
         android.util.Log.e("VioraTV", "operation=download stage=reopen code=${failure.javaClass.simpleName}")
         null
@@ -272,7 +268,7 @@ internal class OfflineDownloads(private val activity: MainActivity) {
 
     private class Verified(val uri: Uri, val bytes: ByteArray)
 
-    private fun verified(fixture: Fixture, record: Record): Verified? {
+    private fun verified(fixture: Fixture, record: Record, restored: OfflineRangeFixture? = null): Verified? {
         val key = record.key
         val total = record.total ?: return null
         if (key.server != fixture.server || key.account != fixture.account ||
@@ -281,6 +277,16 @@ internal class OfflineDownloads(private val activity: MainActivity) {
             !record.sha256.matches(digestFormat)) return null
 
         val file = File(fixture.directory, "${key.item}.${key.source}.mp4")
+        // On a new selection, recheck the transfer receipt before opening the exact
+        // file snapshot. A previously rendered Play button is not an authority.
+        if (key == taskKey) {
+            val task = restored ?: try {
+                OfflineRangeFixture(activity, fixture.directory)
+            } catch (_: Exception) {
+                return null
+            }
+            if (!task.completed) return null
+        }
         return try {
             // Only a direct, instrumentation-created child of internal filesDir is allowed.
             // O_NOFOLLOW refuses final symlinks; O_NONBLOCK avoids blocking before fstat on a FIFO.
@@ -382,7 +388,7 @@ internal class OfflineDownloads(private val activity: MainActivity) {
 
     companion object {
         // Wire values from viora_offline_status_v1. The C/JNI bridge accepts only known tags.
-        private val taskKey = Key("fixture-server", "fixture-viewer", "second", "captured")
+        private val taskKey = OfflineRangeFixture.KEY
         private const val MATCH = 1
         private const val DONE = 4
         private const val FINAL = 3

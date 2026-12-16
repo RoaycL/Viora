@@ -96,7 +96,7 @@ internal sealed partial class DownloadRangeLoopback
             Refuse(task.ResumeAsync);
             await task.PauseAsync();
             Refuse(task.PauseAsync);
-            Check(task.State == Phase.Paused && !task._resume.Task.IsCompleted &&
+            Check(task.State == Phase.Paused && task._worker.IsCompleted &&
                 DownloadsFixture.Read(task.Root).Result == DownloadsFixture.Outcome.Paused &&
                 !File.Exists(task.Media) && File.ReadAllBytes(task.Part).SequenceEqual(task._source[..Cut]),
                 $"pause did not checkpoint the actual prefix: {task.Failure}");
@@ -123,8 +123,8 @@ internal sealed partial class DownloadRangeLoopback
         {
             task => File.Delete(task.Part),
             task => File.WriteAllBytes(task.Part, new byte[Cut]),
-            task => File.WriteAllText(task.Index, DownloadsFixture.PausedIndex(Cut).Replace("fixture-user-id", "other")),
-            task => File.WriteAllText(task.Index, DownloadsFixture.PausedIndex(Cut - 1)),
+            task => File.WriteAllText(task.Index, task.Checkpoint.Replace("fixture-user-id", "other")),
+            task => File.WriteAllText(task.Index, DownloadsFixture.PausedIndex(Cut - 1, task._session)),
             task => File.WriteAllBytes(task.Media, [7]),
         })
         {
@@ -161,5 +161,102 @@ internal sealed partial class DownloadRangeLoopback
                 File.ReadAllBytes(task.Part).SequenceEqual(clip[..Cut]), "late callback published");
         }
         Console.WriteLine("Windows transfer controls: pause, explicit resume, duplicate guard, cancellation and stale files checked.");
+    }
+
+    // A fresh harness-owned directory outlives both child processes. Children may
+    // release the exclusive lease, but can neither create a scope nor clean it up.
+    internal sealed class RestartScope : IDisposable
+    {
+        internal Guid Id { get; } = Guid.NewGuid();
+        internal string Root => RestartRoot(Id);
+        internal RestartScope()
+        {
+            Check(!Directory.Exists(Root), "restart scope already exists");
+            Directory.CreateDirectory(Root);
+            CheckDirectory(Root);
+            WriteNew(Path.Combine(Root, OwnerFile), Id.ToByteArray());
+        }
+
+        public void Dispose()
+        {
+            using (Claim(Id)) DeleteFiles(Root);
+            File.Delete(Path.Combine(Root, OwnerFile));
+            Directory.Delete(Root);
+        }
+    }
+
+    internal static async Task VerifyRestartAsync(byte[] clip)
+    {
+        using var scope = new RestartScope();
+        string index = Path.Combine(scope.Root, DownloadsFixture.IndexFile);
+        string media = Path.Combine(scope.Root, DownloadsFixture.MediaFile);
+        string part = media + ".part";
+        string checkpoint = DownloadsFixture.PausedIndex(Cut, scope.Id);
+
+        async Task RefuseRestore(string reason)
+        {
+            try { await using var duplicate = new DownloadRangeLoopback(clip, scope.Id, restore: true); }
+            catch (Exception error) when (error is InvalidDataException or IOException) { return; }
+            throw new InvalidOperationException("Reopened invalid checkpoint: " + reason);
+        }
+
+        await RefuseRestore("no checkpoint");
+        await using (var before = new DownloadRangeLoopback(clip, scope.Id))
+        {
+            await before.StartAsync();
+            await before.PauseAsync();
+            Check(before.State == Phase.Paused && before.RequestCount == 1, "failed to pause before shutdown");
+            await RefuseRestore("first writer still active");
+        }
+
+        Check(File.ReadAllText(index) == checkpoint && File.ReadAllBytes(part).SequenceEqual(clip[..Cut]),
+            "closing a paused owner lost its checkpoint");
+        foreach (var replacement in new[]
+        {
+            checkpoint.Replace("synthetic-emby", "wrong-server"), checkpoint.Replace("fixture-user-id", "wrong-user"),
+            checkpoint.Replace("\na\n", "\nb\n"), checkpoint.Replace("\nsecond\n", "\nfirst\n"),
+            checkpoint.Replace(Tag, "W/" + Tag), checkpoint.Replace(Tag, "\"viora-v2\""),
+            DownloadsFixture.PausedIndex(Cut, Guid.NewGuid()), DownloadsFixture.PausedIndex(Cut - 1, scope.Id),
+            checkpoint + "\n", DownloadsFixture.CompletedIndex,
+        })
+        {
+            File.WriteAllText(index, replacement);
+            await RefuseRestore("stale or malformed manifest");
+        }
+        File.WriteAllText(index, checkpoint);
+        File.Delete(part);
+        await RefuseRestore("missing prefix");
+        foreach (byte[] invalid in new byte[][] { [], clip[..(Cut - 1)], clip, new byte[Cut] })
+        {
+            File.WriteAllBytes(part, invalid);
+            await RefuseRestore("invalid prefix");
+        }
+        File.WriteAllBytes(part, clip[..Cut]);
+        foreach (string conflict in new[] { media, media + ".new", index + ".new" })
+        {
+            File.WriteAllBytes(conflict, [7]);
+            await RefuseRestore("conflicting final or stale staging");
+            Check(File.ReadAllBytes(conflict).SequenceEqual(new byte[] { 7 }), "altered conflicting file");
+            File.Delete(conflict);
+        }
+
+        await using (var stale = new DownloadRangeLoopback(clip, scope.Id, restore: true))
+        {
+            File.WriteAllBytes(part, new byte[Cut]); // after listing, before the explicit action
+            await stale.ResumeAsync();
+            Check(stale.State == Phase.Failed && stale.RequestCount == 0 && !File.Exists(media), "stale resume sent a GET");
+        }
+        File.WriteAllBytes(part, clip[..Cut]);
+        await using (var after = new DownloadRangeLoopback(clip, scope.Id, restore: true))
+        {
+            await RefuseRestore("second restored writer");
+            Check(after.State == Phase.Paused && after.Received == Cut && after.RequestCount == 0 &&
+                after._worker.IsCompleted && !File.Exists(media), "automatic transfer after restart");
+            await after.ResumeAsync();
+            Check(after.State == Phase.Completed && after.RequestCount == 1 && !File.Exists(part) &&
+                DownloadsFixture.Read(scope.Root).Clip?.SequenceEqual(clip) == true, "explicit restart did not complete");
+        }
+        await RefuseRestore("already committed");
+        Console.WriteLine("Windows restart: exclusive owner, exact validator and prefix, no automatic GET, explicit resume checked.");
     }
 }

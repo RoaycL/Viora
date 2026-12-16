@@ -20,15 +20,12 @@ import java.util.function.LongPredicate
  * One synthetic copy in a caller-created private root, with one synchronous writer.
  * The filename, fixture validator and expected digest are fixed test inputs.
  */
-internal class OfflineRangeFixture @JvmOverloads constructor(
-    context: Context, private val root: File, restored: Checkpoint = Checkpoint(0, ""),
-) {
+internal class OfflineRangeFixture(context: Context, private val root: File) {
     enum class Result { PAUSED, READY, RESPONSE, BODY, INTEGRITY, CANCELLED, BUSY }
 
-    // Keep the exact prefix identity in the synthetic binding, not just a byte count guessed from disk.
-    data class Checkpoint(val bytes: Long, val digest: String)
-    @Volatile var checkpoint = restored
-        private set
+    private data class Checkpoint(val bytes: Long, val digest: String)
+    @Volatile private var checkpoint: Checkpoint
+    val completed get() = checkpoint.bytes == TOTAL
 
     // The UI can abandon a queued or in-flight attempt. A previously accepted rename
     // wins, otherwise cancellation forbids both publication and checkpoint advancement.
@@ -44,6 +41,7 @@ internal class OfflineRangeFixture @JvmOverloads constructor(
     private val part = File(root, "second.captured.mp4.part")
     private val finalFile = File(root, "second.captured.mp4")
 
+    private val receipt = File(root, "second.captured.mp4.checkpoint")
     private val directory: Pair<Long, Long>
 
     init {
@@ -52,6 +50,7 @@ internal class OfflineRangeFixture @JvmOverloads constructor(
             "Expected isolated Downloads fixture root"
         }
         directory = directoryId()
+        checkpoint = checkNotNull(restore()) { "Uncommitted or changed Downloads files" }
     }
 
     private fun directoryId(): Pair<Long, Long> {
@@ -65,11 +64,35 @@ internal class OfflineRangeFixture @JvmOverloads constructor(
         return checkpoint.bytes
     }
 
-    private fun matchesPrefix(): Boolean {
-        val saved = checkpoint
-        if (saved.bytes !in 0L until TOTAL || directoryId() != directory || size(finalFile) != null) return false
-        return if (saved.bytes == 0L) size(part) == null else
-            size(part) == saved.bytes && digest(part, saved.bytes) == saved.digest
+    // The receipt cannot select a path, URL, identity or byte allocation. Derive a
+    // bounded candidate from the files, then compare its exact canonical receipt.
+    // Neither an orphan part nor a complete but uncommitted file grants access.
+    private fun restore(): Checkpoint? {
+        if (directoryId() != directory) return null
+        val partial = size(part)
+        val published = size(finalFile)
+        if (partial == null && published == null) {
+            return if (size(receipt) == null) Checkpoint(0, "") else null
+        }
+        val saved = when {
+            partial != null && partial in 1 until TOTAL && published == null ->
+                Checkpoint(partial, digest(part, partial) ?: return null)
+            partial == null && published == TOTAL && digest(finalFile, TOTAL) == SHA256 ->
+                Checkpoint(TOTAL, SHA256)
+            else -> return null
+        }
+        val expected = encode(saved)
+        return saved.takeIf { receiptMatches(expected) }
+    }
+
+    private fun receiptMatches(expected: ByteArray): Boolean =
+        size(receipt) == expected.size.toLong() && readExact(receipt, expected.size.toLong())?.contentEquals(expected) == true
+
+    private fun matchesPrefix() = !completed && restore() == checkpoint
+
+    private fun encode(saved: Checkpoint): ByteArray = with(KEY) {
+        "v1|${root.name}|$server|$account|$item|$source|$ETAG|$TOTAL|$SHA256|${saved.bytes}|${saved.digest}\n"
+            .toByteArray(Charsets.US_ASCII)
     }
 
     @JvmOverloads
@@ -102,7 +125,9 @@ internal class OfflineRangeFixture @JvmOverloads constructor(
         }
         val deadline = SystemClock.elapsedRealtime() + 5_000
         val stage = File(root, "range-" + UUID.randomUUID() + ".part")
+        val next = File(root, stage.name + ".checkpoint")
         var stageCreated = false
+        var nextCreated = false
         try {
             val status = connection.responseCode
             // Don't use header getters that silently choose one of multiple values.
@@ -137,16 +162,10 @@ internal class OfflineRangeFixture @JvmOverloads constructor(
             var paused = false
             try {
                 // Rejected or interrupted retries never alter the saved prefix.
-                if (plan == APPEND) withRegular(part) { prefix, actual ->
-                    check(offset == actual) { "Downloads fixture prefix changed before resume" }
-                    var remaining = offset
-                    while (remaining != 0L) {
-                        val n = Os.read(prefix, buf, 0, minOf(remaining, buf.size.toLong()).toInt())
-                        check(n > 0) { "Downloads fixture prefix was truncated" }
-                        write(out, buf, n)
-                        remaining -= n
-                    }
-                    check(Os.read(prefix, buf, 0, 1) == 0) { "Downloads fixture prefix grew" }
+                if (plan == APPEND) {
+                    val prefix = readExact(part, offset) ?: return Result.INTEGRITY
+                    if (sha256(prefix) != checkpoint.digest) return Result.INTEGRITY
+                    write(out, prefix, prefix.size)
                 }
                 connection.inputStream.use { input ->
                     while (true) {
@@ -177,28 +196,39 @@ internal class OfflineRangeFixture @JvmOverloads constructor(
             val received = base + count
             val hash = digest(stage, received) ?: return Result.INTEGRITY
             if (!paused && (received != TOTAL || hash != SHA256)) return Result.INTEGRITY
+            // A shorter interrupted 200 must never replace a longer saved prefix.
+            if (paused && received <= offset) return Result.CANCELLED
+            if (directoryId() != directory) return Result.INTEGRITY
+            val saved = Checkpoint(received, hash)
+            val bytes = encode(saved)
+            val index = Os.open(next.path, OsConstants.O_WRONLY or OsConstants.O_CREAT or
+                OsConstants.O_EXCL or OsConstants.O_NOFOLLOW, 384 /* 0600 */)
+            nextCreated = true
+            try {
+                write(index, bytes, bytes.size)
+                Os.fsync(index)
+            } finally {
+                Os.close(index)
+            }
             if (!matchesPrefix()) return Result.INTEGRITY
             synchronized(attempt) {
-                if (attempt.cancelled) return Result.CANCELLED
-                if (paused) {
-                    // Don't replace a longer saved prefix on an interrupted fresh 200.
-                    if (received <= offset) return Result.CANCELLED
-                    Os.rename(stage.path, part.path)
-                    checkpoint = Checkpoint(received, hash)
-                    return Result.PAUSED
-                }
-                if (attempt.pausing) return Result.CANCELLED
-                // The row is not eligible until digest, rename and prefix removal all succeed.
-                Os.rename(stage.path, finalFile.path)
-                if (offset != 0L) Os.remove(part.path)
-                checkpoint = Checkpoint(TOTAL, hash)
-                return Result.READY
+                if (attempt.cancelled || (!paused && attempt.pausing)) return Result.CANCELLED
+                // Commit the receipt last. A crash between renames leaves a mismatched
+                // pair, which restore() refuses rather than guessing the next offset.
+                Os.rename(stage.path, if (paused) part.path else finalFile.path)
+                if (!paused && offset != 0L) Os.remove(part.path)
+                Os.rename(next.path, receipt.path)
+                checkpoint = saved
             }
+            return if (paused) Result.PAUSED else Result.READY
         } catch (_: IOException) {
             return Result.BODY
         } finally {
             connection.disconnect()
-            if (stageCreated && directoryId() == directory && size(stage) != null) Os.remove(stage.path)
+            if (stageCreated && directoryId() == directory) {
+                if (size(stage) != null) Os.remove(stage.path)
+                if (nextCreated && size(next) != null) Os.remove(next.path)
+            }
         }
     }
 
@@ -209,7 +239,12 @@ internal class OfflineRangeFixture @JvmOverloads constructor(
         return values.single()
     }
 
-    private fun digest(file: File, length: Long): String? = withRegular(file) { fd, observed ->
+    private fun digest(file: File, length: Long): String? = readExact(file, length)?.let(::sha256)
+
+    private fun sha256(bytes: ByteArray) =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    private fun readExact(file: File, length: Long): ByteArray? = withRegular(file) { fd, observed ->
         if (observed != length || observed !in 1..TOTAL) return@withRegular null
         val bytes = ByteArray(observed.toInt())
         var at = 0
@@ -219,7 +254,7 @@ internal class OfflineRangeFixture @JvmOverloads constructor(
             at += n
         }
         if (Os.read(fd, ByteArray(1), 0, 1) != 0) return@withRegular null
-        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        bytes
     }
 
     private fun size(file: File): Long? {
@@ -253,6 +288,7 @@ internal class OfflineRangeFixture @JvmOverloads constructor(
 
     companion object {
         private val writers = mutableSetOf<Pair<Long, Long>>()
+        val KEY = OfflineDownloads.Key("fixture-server", "fixture-viewer", "second", "captured")
         const val TOTAL = 2_507L
         private const val ETAG = "\"viora-v1\""
         const val SHA256 = "16b7614123344644d1f37a71d4b3f3333ae9d950d508c99599e6459ecfaabf54"

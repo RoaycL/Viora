@@ -23,6 +23,7 @@ if (args.Length == 2)
 {
     await DownloadRangeLoopback.VerifyAsync(clip);
     await DownloadRangeLoopback.VerifyControlsAsync(clip);
+    await DownloadRangeLoopback.VerifyRestartAsync(clip);
 }
 
 var temp = Directory.CreateTempSubdirectory("viora-winui-downloads-contract-");
@@ -135,10 +136,10 @@ if (args.Length == 4)
     start.Environment.Remove("VIORA_DEBUG_CATALOG_SMOKE");
     start.Environment.Remove("VIORA_DEBUG_PROVIDER");
     start.Environment.Remove("VIORA_DEBUG_EXPECTED_RESUME");
-    // The first process stays completely offline. Only the second starts a pinned local fixture.
-    foreach (var marker in new[] { DownloadsFixture.WindowMarker, DownloadRangeLoopback.WindowMarker })
+    async Task Launch(string marker, params string[] arguments)
     {
-        if (marker == DownloadRangeLoopback.WindowMarker) start.ArgumentList.Add("--viora-download-transfer");
+        start.ArgumentList.Clear();
+        foreach (var argument in arguments) start.ArgumentList.Add(argument);
         using var child = Process.Start(start) ?? throw new InvalidOperationException("WinUI process did not launch.");
         var output = child.StandardOutput.ReadToEndAsync();
         var errors = child.StandardError.ReadToEndAsync();
@@ -154,6 +155,17 @@ if (args.Length == 4)
             $"WinUI Downloads failed (exit {child.ExitCode}): {detail}\n{string.Join('\n', lines)}");
         Console.WriteLine(marker);
     }
+
+    await Launch(DownloadsFixture.WindowMarker);
+    await Launch(DownloadRangeLoopback.WindowMarker, "--viora-download-transfer");
+    using var scope = new DownloadRangeLoopback.RestartScope();
+    var id = scope.Id.ToString("N");
+    await Launch(DownloadRangeLoopback.PauseMarker, "--viora-download-pause", id);
+    Check(DownloadsFixture.Read(scope.Root, DownloadsFixture.PausedIndex(DownloadRangeLoopback.Cut, scope.Id)).Result
+        == Result.Paused && File.ReadAllBytes(Path.Combine(scope.Root, DownloadsFixture.MediaFile + ".part"))
+            .SequenceEqual(clip[..DownloadRangeLoopback.Cut]), "Checkpoint missing after app exit.");
+    await Launch(DownloadRangeLoopback.RestartMarker, "--viora-download-restore", id);
+    Check(DownloadsFixture.Read(scope.Root).Clip?.SequenceEqual(clip) == true, "Restart did not persist exact sample.");
 }
 
 void Expect(Result expected)

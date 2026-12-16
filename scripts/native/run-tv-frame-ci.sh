@@ -198,6 +198,49 @@ fi
 # Keep focus and crash events on passing runs too, to compare both images.
 adb_tv 8 logcat -b events -d -s input_focus am_crash || true
 
+# Use two instrumentation processes with the same app-private synthetic fixture.
+# Activity recreation alone would leave process-local transfer state intact.
+download_restart_fail() {
+  printf 'TV download restart did not pass (%s): %s\n' "$variant" "$1" >&2
+  adb_tv 8 logcat -d -t 300 -s VioraBack VioraTvSmoke AndroidRuntime TestRunner VioraTV >&2 || true
+  exit 1
+}
+download_restart_phase() {
+  local phase=$1 marker=$2 file=$3 rc=0
+  shift 3
+  adb_tv 40 shell am instrument -w -r -e downloadPhase "$phase" "$@" \
+    com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke 2>&1 |
+    tr -d '\r' | tee "$file" || rc=$?
+  if [[ $rc != 0 ]] ||
+     [[ $(grep -Fxc "INSTRUMENTATION_RESULT: $marker=passed" "$file" || true) != 1 ]] ||
+     [[ $(grep -Fxc 'INSTRUMENTATION_CODE: -1' "$file" || true) != 1 ]]; then
+    download_restart_fail "$phase phase (instrumentation exit $rc)"
+  fi
+}
+download_phase_value() {
+  local key=$1 file=$2
+  local -a values=()
+  mapfile -t values < <(sed -n "s/^INSTRUMENTATION_RESULT: ${key}=//p" "$file")
+  if [[ ${#values[@]} == 1 ]]; then printf '%s\n' "${values[0]}"; fi
+}
+download_pause_out="$RUNNER_TEMP/viora-download-pause-$variant.txt"
+download_resume_out="$RUNNER_TEMP/viora-download-resume-$variant.txt"
+download_restart_phase pause viora_download_pause "$download_pause_out"
+download_id=$(download_phase_value viora_download_id "$download_pause_out")
+download_pause_pid=$(download_phase_value viora_download_pid "$download_pause_out")
+if [[ ! $download_id =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ||
+      ! $download_pause_pid =~ ^[1-9][0-9]*$ ]]; then
+  download_restart_fail 'pause did not return exactly one fixture ID and PID'
+fi
+adb_tv 8 shell am force-stop com.viora.nativeplayer.tv ||
+  download_restart_fail 'could not stop the test app'
+download_restart_phase resume viora_download_restart "$download_resume_out" -e downloadId "$download_id"
+download_resume_pid=$(download_phase_value viora_download_pid "$download_resume_out")
+if [[ ! $download_resume_pid =~ ^[1-9][0-9]*$ || $download_pause_pid == "$download_resume_pid" ]]; then
+  download_restart_fail 'resume did not run in a different app process'
+fi
+printf 'TV download restart: pause and explicit resume passed in distinct app processes (%s).\n' "$variant"
+
 # The C# transport and TV instrumentation share one host-side loopback fixture.
 # A failed handoff must never propagate the pre-install reboot signal (75).
 handoff="$RUNNER_TEMP/viora-handoff-$variant.txt"

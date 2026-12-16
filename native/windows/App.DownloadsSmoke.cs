@@ -11,6 +11,7 @@ public partial class App
         ShellWindow? shell = null;
         DirectoryInfo? data = null;
         DownloadRangeLoopback? transfer = null;
+        bool pauseOnly = false, restored = false;
         try
         {
             if (Environment.GetEnvironmentVariable("VIORA_DEBUG_CATALOG") != "1" ||
@@ -24,14 +25,23 @@ public partial class App
             embedded.ReadExactly(clip);
             if (embedded.ReadByte() != -1 || !CatalogPreview.IsFixtureClip(clip))
                 throw new InvalidDataException("Invalid embedded offline fixture.");
-            if (Environment.GetCommandLineArgs() is [_, "--viora-download-transfer"])
+            var args = Environment.GetCommandLineArgs();
+            if (args is [_, "--viora-download-transfer"])
                 transfer = new DownloadRangeLoopback(clip);
-            else
+            else if (args is [_, "--viora-download-pause" or "--viora-download-restore", var id] &&
+                Guid.TryParseExact(id, "N", out var session))
+            {
+                restored = args[1] == "--viora-download-restore";
+                pauseOnly = !restored;
+                transfer = new DownloadRangeLoopback(clip, session, restored);
+            }
+            else if (args.Length == 1)
             {
                 // Separate offline-only run: no listener, no transfer, no provider.
                 File.WriteAllText(Path.Combine(data.FullName, DownloadsFixture.IndexFile), DownloadsFixture.CompletedIndex);
                 File.WriteAllBytes(Path.Combine(data.FullName, DownloadsFixture.MediaFile), clip);
             }
+            else throw new InvalidDataException("Invalid download fixture launch.");
 
             shell = new ShellWindow(new SeekPreference(Path.Combine(data.FullName, "seek")),
                                     new ProviderDraftStore(Path.Combine(data.FullName, "drafts")))
@@ -41,7 +51,7 @@ public partial class App
             };
             _window = shell;
             shell.Activate();
-            await shell.VerifyDownloadsFixtureAsync(clip);
+            await shell.VerifyDownloadsFixtureAsync(clip, pauseOnly, restored);
         }
         catch (Exception error)
         {
@@ -70,7 +80,9 @@ public partial class App
             finally
             {
                 if (Environment.ExitCode == 0)
-                    Console.WriteLine(transfer == null ? DownloadsFixture.WindowMarker : DownloadRangeLoopback.WindowMarker);
+                    Console.WriteLine(pauseOnly ? DownloadRangeLoopback.PauseMarker :
+                        restored ? DownloadRangeLoopback.RestartMarker :
+                        transfer == null ? DownloadsFixture.WindowMarker : DownloadRangeLoopback.WindowMarker);
                 Exit();
             }
         }

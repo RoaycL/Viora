@@ -77,10 +77,28 @@ final class OfflineRangeSmoke {
         require(exchange(original, 0, initial, bytes -> bytes == CUT) == PAUSED, "initial transfer did not pause at the split");
 
         // A new reader rehydrates from disk without a server, then waits for explicit resume.
-        var reopened = new OfflineRangeFixture(context, root.toFile(), original.getCheckpoint());
+        var reopened = new OfflineRangeFixture(context, root.toFile());
         require(reopened.pausedBytes() == CUT, "paused offset was not recovered after reopen");
         requirePaused(part, finalPath, prefix);
 
+        var receipt = root.resolve(MEDIA + ".checkpoint");
+        var saved = Files.readAllBytes(receipt);
+        var canonical = new String(saved, StandardCharsets.US_ASCII);
+        for (var field : List.of("fixture-server", "fixture-viewer", "second", "captured", ETAG, "1024")) {
+            require(canonical.contains("|" + field + "|"), "missing checkpoint field");
+            Files.write(receipt, canonical.replace("|" + field + "|", "|foreign|").getBytes(StandardCharsets.US_ASCII));
+            refuseReopen(context, root);
+            require(reopened.transfer(deniedPort, NEVER) == INTEGRITY, "stale receipt issued a request");
+        }
+        Files.write(receipt, Arrays.copyOf(saved, saved.length - 1));
+        refuseReopen(context, root);
+        Files.delete(receipt);
+        refuseReopen(context, root);
+        Files.write(receipt, saved);
+        Files.write(finalPath, clip);
+        refuseReopen(context, root);
+        require(Arrays.equals(Files.readAllBytes(finalPath), clip), "recovery deleted the completed file");
+        Files.delete(finalPath);
         var corrupt = clip.clone();
         corrupt[corrupt.length - 1] ^= 1;
         var badReplies = List.of(
@@ -99,14 +117,27 @@ final class OfflineRangeSmoke {
         var wrongPrefix = prefix.clone();
         wrongPrefix[0] ^= 1;
         Files.write(part, wrongPrefix);
+        refuseReopen(context, root);
         require(reopened.transfer(deniedPort, NEVER) == INTEGRITY, "changed prefix started a request");
         Files.write(part, prefix);
         require(exchange(reopened, CUT, valid, bytes -> bytes == 2048) == PAUSED, "206 did not pause again");
         require(reopened.pausedBytes() == 2048 && !Files.exists(finalPath), "206 pause published media");
+        var secondReceipt = Files.readAllBytes(receipt);
+        Files.write(receipt, saved); // interrupted second pause: new part with the old receipt
+        refuseReopen(context, root);
+        Files.write(receipt, secondReceipt);
+        reopened = new OfflineRangeFixture(context, root.toFile());
+        require(reopened.pausedBytes() == 2048, "second pause was not persisted");
         var last = new Reply("206 Partial Content", "bytes 2048-2506/2507", ETAG, SIZE - 2048,
                 Arrays.copyOfRange(clip, 2048, SIZE));
         require(exchange(reopened, 2048, last, NEVER) == READY, "valid range did not commit");
         require(!Files.exists(part) && Files.size(finalPath) == SIZE, "valid Range left staging or wrong size");
+
+        var complete = Files.readAllBytes(receipt);
+        Files.write(receipt, secondReceipt); // interrupted commit cannot grant playback
+        refuseReopen(context, root);
+        Files.write(receipt, complete);
+        require(new OfflineRangeFixture(context, root.toFile()).getCompleted(), "completion not recovered");
 
         // A complete 200 in reply to a resume must start at byte zero.
         var restartRoot = Files.createDirectory(context.getFilesDir().toPath().resolve("viora-download-smoke-" + UUID.randomUUID()));
@@ -126,10 +157,19 @@ final class OfflineRangeSmoke {
         }
     }
 
+    private static void refuseReopen(Context context, Path root) {
+        try {
+            new OfflineRangeFixture(context, root.toFile());
+        } catch (IllegalStateException expected) {
+            return;
+        }
+        throw new IllegalStateException("invalid or uncommitted task recovered after restart");
+    }
+
     private static void requirePaused(Path part, Path finalPath, byte[] original) throws Exception {
         require(!Files.exists(finalPath) && Files.size(part) == CUT && Arrays.equals(Files.readAllBytes(part), original),
                 "failed transfer changed the saved prefix or published media");
-        try (var staging = Files.newDirectoryStream(part.getParent(), "range-*.part")) {
+        try (var staging = Files.newDirectoryStream(part.getParent(), "range-*")) {
             require(!staging.iterator().hasNext(), "transfer leaked a staged file");
         }
     }
@@ -160,16 +200,29 @@ final class OfflineRangeSmoke {
         private final FutureTask<Void> served;
         private final CountDownLatch gate = new CountDownLatch(1);
 
-        Controls(byte[] clip, boolean resume) throws Exception {
+        enum Mode { PAUSE_ONLY, START_AND_RESUME, RESUME_ONLY }
+
+        Controls(byte[] clip, Mode mode) throws Exception {
             server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
             server.setSoTimeout(8000);
             served = new FutureTask<>(() -> {
-                serve(server, 0, new Reply("200 OK", null, ETAG, SIZE, clip), gate);
-                if (resume) serve(server, CUT, new Reply("206 Partial Content", RANGE, ETAG, SIZE - CUT,
+                if (mode != Mode.RESUME_ONLY) serve(server, 0, new Reply("200 OK", null, ETAG, SIZE, clip), gate);
+                if (mode != Mode.PAUSE_ONLY) serve(server, CUT, new Reply("206 Partial Content", RANGE, ETAG, SIZE - CUT,
                         Arrays.copyOfRange(clip, CUT, SIZE)), null);
                 return null;
             });
-            start(served);
+            if (mode != Mode.RESUME_ONLY) start(served);
+        }
+
+        void armAfterQuietReopen() throws Exception {
+            // Bound already, but nothing should be queued until the user selects Resume.
+            server.setSoTimeout(120);
+            try (var unexpected = server.accept()) {
+                throw new IllegalStateException("reopening a paused download contacted its source");
+            } catch (java.net.SocketTimeoutException expected) {
+                server.setSoTimeout(8000);
+                start(served);
+            }
         }
 
         int port() { return server.getLocalPort(); }
