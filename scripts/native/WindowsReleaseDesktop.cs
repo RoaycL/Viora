@@ -8,7 +8,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
-public static class WindowsReleaseDesktop
+public static partial class WindowsReleaseDesktop
 {
     [StructLayout(LayoutKind.Sequential)]
     private struct Startup
@@ -120,7 +120,7 @@ public static class WindowsReleaseDesktop
         finally { CloseDesktop(desktop); }
     }
 
-    public sealed class Launch : IDisposable
+    public sealed partial class Launch : IDisposable
     {
         private IntPtr job;
         private readonly SafeWaitHandle nativeProcess;

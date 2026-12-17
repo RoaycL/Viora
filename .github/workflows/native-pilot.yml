@@ -681,3 +681,50 @@ jobs:
           if (@($smoke | Where-Object { $_ -ceq 'viora_winui_debug_local_rate_routed=passed' }).Count -ne 1) {
             throw 'Expected one native playback-rate result with real routed keys and playback-session readback.'
           }
+
+  # Temporary diagnostic on a fresh hosted desktop, separate from the ordinary Release gate.
+  windows-library-stowed:
+    if: >-
+      ${{ github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.draft && github.head_ref == 'native/windows-android-tv' }}
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Select tested .NET SDK
+        run: dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+      - name: Build pinned native Rust library
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Publish and inventory ordinary Release build for isolated diagnosis
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'viora-native'
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows $out --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- $out 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($report -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.signature_verification -cne 'not-verified' -or
+              $stage.exe_file_version -cne '1.0.0.0' -or $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'The diagnostic stage did not match the ordinary Release identities.'
+          }
+          "VIORA_STAGE_TREE_SHA=$($stage.tree_sha256)" >> $env:GITHUB_ENV
+      - name: Observe the exact synthetic Library process around Enter
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyWindowsReleaseUi.ps1 -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario LocalFile -TraceOwnedLibraryStowed
+          exit $LASTEXITCODE

@@ -1,7 +1,8 @@
 ﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{64}\z')][string]$ExpectedStageTree,
-    [ValidateSet('LocalFile', 'SeekImport')][string]$Scenario = 'LocalFile'
+    [ValidateSet('LocalFile', 'SeekImport')][string]$Scenario = 'LocalFile',
+    [switch]$TraceOwnedLibraryStowed
 )
 
 Set-StrictMode -Version Latest
@@ -52,7 +53,13 @@ if ($Scenario -eq 'LocalFile' -and (Test-Path -LiteralPath (Join-Path $known 'Vi
 }
 
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
-Add-Type -Path (Join-Path $PSScriptRoot 'WindowsReleaseDesktop.cs')
+$desktopSource = Join-Path $PSScriptRoot 'WindowsReleaseDesktop.cs'
+if ($TraceOwnedLibraryStowed) {
+    if ($Scenario -ne 'LocalFile') { throw 'Stowed observation is only for the synthetic hosted Library run.' }
+    Add-Type -Path @($desktopSource, (Join-Path $PSScriptRoot 'WindowsReleaseStowed.cs'))
+} else {
+    Add-Type -Path $desktopSource
+}
 if (-not [WindowsReleaseDesktop]::InputDesktopReady()) { throw 'Input desktop is locked or not interactive.' }
 
 function Select-LibraryCrashEvidence([string]$EventXml, [int]$ExpectedPid, [string]$ExpectedExe,
@@ -690,10 +697,27 @@ try {
             Write-LibraryFocusDiagnostic 'focus rejected' $row $list
             throw
         }
-        Write-Host 'Release UI: exact synthetic Library ListItem and native keyboard focus verified; one Enter'
-        [WindowsReleaseDesktop]::ActivateFocusedLibraryItem($shell, $appPid)
-        try { $player = Wait-For 'native player window from Library' 10000 { Get-ExactWindow 'Viora · 本地播放预览' } }
-        catch { Write-OwnedWindowDiagnostic; throw }
+        $observer = $null
+        try {
+            if ($TraceOwnedLibraryStowed) {
+                $observer = $job.ObserveLibraryStowed()
+                if (-not $observer.WaitUntilArmed()) {
+                    throw "Owned Library stowed observer unavailable ($($observer.Status)); no Enter sent."
+                }
+                if (-not (Test-ExactLibraryKeyTarget $sampleName $rowId $listId)) {
+                    throw 'Exact Library ListItem or native keyboard focus changed while arming; no Enter sent.'
+                }
+            }
+            Write-Host 'Release UI: exact synthetic Library ListItem and native keyboard focus verified; one Enter'
+            [WindowsReleaseDesktop]::ActivateFocusedLibraryItem($shell, $appPid)
+            try { $player = Wait-For 'native player window from Library' 10000 { Get-ExactWindow 'Viora · 本地播放预览' } }
+            catch { Write-OwnedWindowDiagnostic; throw }
+        } finally {
+            if ($null -ne $observer) {
+                $observer.Dispose()
+                Write-Host "Release UI: private stowed observation phase=library-enter-to-player status=$($observer.Status) hresult=$($observer.Evidence)"
+            }
+        }
         if ($player -eq $shell) { throw 'Expected the separate native player from Library.' }
         $null = [WindowsReleaseDesktop]::ShowWindow($player, 3)
         $null = [WindowsReleaseDesktop]::SetForegroundWindow($player)
