@@ -10,6 +10,8 @@ import android.os.SystemClock;
 import android.os.ParcelFileDescriptor;
 import android.view.KeyEvent;
 import android.view.View;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.io.File;
@@ -38,7 +40,8 @@ final class SeekImportUiSmoke {
         var automation = ins.getUiAutomation();
         var info = automation.getServiceInfo();
         int oldFlags = info.flags;
-        info.flags |= AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
+        info.flags |= AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
+                | AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
         automation.setServiceInfo(info);
         Activity screen = null;
         try {
@@ -68,23 +71,22 @@ final class SeekImportUiSmoke {
                 return true;
             }, "D-pad did not reach the import action");
 
-            String cancel = app.getString(android.R.string.cancel);
             for (int pass = 1; pass <= 2; pass++) {
                 key(ins, KeyEvent.KEYCODE_DPAD_CENTER);
-                await(() -> focusedAction(ins, "android:id/button2", cancel), "Cancel was not the modal default");
+                awaitAction(ins, host, monitor, DialogInput.CANCEL, "Cancel was not the modal default on pass " + pass);
                 check(!seek.exists(), "preview changed settings before confirmation");
                 key(ins, pass == 1 ? KeyEvent.KEYCODE_DPAD_CENTER : KeyEvent.KEYCODE_BACK);
-                awaitMain(ins, () -> entry.get().hasFocus() && status(host, R.string.seek_import_cancelled),
+                awaitMain(ins, () -> host.hasWindowFocus() && entry.get().hasFocus()
+                                && status(host, R.string.seek_import_cancelled),
                         "cancellation did not restore import action focus");
                 check(!seek.exists() && monitor.getHits() == pass, "cancel created a setting or replayed the picker");
             }
             key(ins, KeyEvent.KEYCODE_DPAD_CENTER);
-            await(() -> focusedAction(ins, "android:id/button2", cancel), "confirm path did not default to Cancel");
+            awaitAction(ins, host, monitor, DialogInput.CANCEL, "confirm path did not default to Cancel");
             key(ins, KeyEvent.KEYCODE_DPAD_RIGHT);
-            await(() -> focusedAction(ins, "android:id/button1", app.getString(R.string.seek_import_apply)),
-                    "D-pad did not explicitly select confirmation");
+            awaitAction(ins, host, monitor, DialogInput.APPLY, "D-pad did not explicitly select confirmation");
             key(ins, KeyEvent.KEYCODE_DPAD_CENTER);
-            awaitMain(ins, () -> entry.get().hasFocus() && status(host, R.string.seek_import_saved)
+            awaitMain(ins, () -> host.hasWindowFocus() && entry.get().hasFocus() && status(host, R.string.seek_import_saved)
                     && row(host, R.id.seek_options).getChildAt(2).isSelected(),
                     "confirmed setting did not select the imported chip or return focus");
             check(new String(Files.readAllBytes(seek.toPath()), StandardCharsets.US_ASCII).equals("15\n") && !subtitles.exists() && !buffer.exists()
@@ -135,13 +137,58 @@ final class SeekImportUiSmoke {
         return host.<TextView>findViewById(R.id.status).getText().toString().equals(host.getString(message));
     }
 
-    private static boolean focusedAction(Instrumentation ins, String id, String label) {
-        var root = ins.getUiAutomation().getRootInActiveWindow();
-        if (root == null) return false;
-        // Some TV themes elide resource IDs from accessibility output.
-        return root.findAccessibilityNodeInfosByViewId(id).stream().anyMatch(node -> node.isFocused())
-                || root.findAccessibilityNodeInfosByText(label).stream().anyMatch(node -> node.isFocused()
-                        && node.isClickable() && node.getText() != null && label.contentEquals(node.getText()));
+    private enum DialogInput { NO_APP_WINDOW, NO_DIALOG, NO_INPUT, OTHER, CANCEL, APPLY }
+
+    private static DialogInput dialogInput(Instrumentation ins) {
+        var app = ins.getTargetContext();
+        String title = app.getString(R.string.seek_import_confirm_title);
+        for (var window : ins.getUiAutomation().getWindows()) {
+            if (window.getType() != AccessibilityWindowInfo.TYPE_APPLICATION || !window.isFocused()) continue;
+            var root = window.getRoot();
+            if (root == null || !app.getPackageName().equals(root.getPackageName())) continue;
+            boolean dialog = root.findAccessibilityNodeInfosByText(title).stream()
+                    .anyMatch(node -> node.isVisibleToUser() && node.getText() != null
+                            && title.contentEquals(node.getText()));
+            if (!dialog) return DialogInput.NO_DIALOG;
+            var input = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            if (input == null || !input.isFocused()) return DialogInput.NO_INPUT;
+            if (!input.isEnabled() || !input.isVisibleToUser() || !input.isClickable())
+                return DialogInput.OTHER;
+            if (button(input, "android:id/button2", app.getString(android.R.string.cancel))) return DialogInput.CANCEL;
+            if (button(input, "android:id/button1", app.getString(R.string.seek_import_apply))) return DialogInput.APPLY;
+            return DialogInput.OTHER;
+        }
+        return DialogInput.NO_APP_WINDOW;
+    }
+
+    private static boolean button(AccessibilityNodeInfo input, String id, String label) {
+        // Input focus, exact label and expected action role; some framework themes omit IDs.
+        String actual = input.getViewIdResourceName();
+        return (actual == null || id.equals(actual)) && input.getText() != null
+                && label.equalsIgnoreCase(input.getText().toString());
+    }
+
+    private static void awaitAction(Instrumentation ins, Activity host, Instrumentation.ActivityMonitor monitor,
+                                    DialogInput expected, String message) throws Exception {
+        var observed = new AtomicReference<DialogInput>();
+        try {
+            await(() -> {
+                observed.set(dialogInput(ins));
+                return observed.get() == expected;
+            }, message);
+        } catch (IllegalStateException failure) {
+            var category = new AtomicReference<>("other");
+            ins.runOnMainSync(() -> {
+                if (status(host, R.string.seek_import_reading)) category.set("reading");
+                else if (status(host, R.string.seek_import_invalid)) category.set("invalid");
+                else if (status(host, R.string.seek_import_unreadable)) category.set("unreadable");
+                else if (status(host, R.string.seek_import_unchanged)) category.set("unchanged");
+                else if (status(host, R.string.seek_import_read_timeout)) category.set("timeout");
+                else if (status(host, R.string.seek_import_cancelled)) category.set("cancelled");
+            });
+            throw new IllegalStateException(message + " [input=" + observed.get() + ", settings="
+                    + category.get() + ", mocked-picker-hits=" + monitor.getHits() + "]", failure);
+        }
     }
 
     private static void awaitMain(Instrumentation ins, BooleanSupplier state, String message) throws Exception {

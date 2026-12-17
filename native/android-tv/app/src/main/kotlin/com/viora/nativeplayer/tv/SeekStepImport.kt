@@ -12,6 +12,7 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.system.OsConstants
+import android.view.ViewTreeObserver
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import java.lang.ref.WeakReference
@@ -141,10 +142,30 @@ internal class SeekStepImport(
             .setPositiveButton(R.string.seek_import_apply) { _, _ -> save(session, attempt) }
             .create()
         session.dialog = dialog
-        dialog.setOnShowListener { dialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus() }
         dialog.setOnCancelListener { cancelPreview(session) }
         dialog.setOnDismissListener { if (!session.confirmed) cancelPreview(session) }
         dialog.show()
+
+        val decor = dialog.window?.decorView ?: run { cancelPreview(session); return }
+        val cancel = dialog.getButton(AlertDialog.BUTTON_NEGATIVE)
+        val apply = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        // OnShow may run before this window gets input focus. Keep Apply out of the
+        // default focus path until the owned window has actually focused Cancel.
+        apply.isEnabled = false
+        cancel.isFocusableInTouchMode = true
+        cancel.requestFocus()
+        val initialFocus = object : ViewTreeObserver.OnWindowFocusChangeListener {
+            override fun onWindowFocusChanged(hasFocus: Boolean) {
+                if (!hasFocus || !current(session) || session.dialog !== dialog || !dialog.isShowing) return
+                if (!cancel.hasFocus()) cancel.requestFocus()
+                if (!cancel.hasFocus()) return
+                decor.viewTreeObserver.removeOnWindowFocusChangeListener(this)
+                // One-shot: subsequent user navigation and window refocus are not overridden.
+                apply.isEnabled = true
+            }
+        }
+        decor.viewTreeObserver.addOnWindowFocusChangeListener(initialFocus)
+        initialFocus.onWindowFocusChanged(decor.hasWindowFocus())
     }
 
     private fun cancelPreview(session: Session) {

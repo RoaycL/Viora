@@ -364,7 +364,7 @@ jobs:
           }
           Write-Output "VIORA_WINUI_STAGE: Release x64 $($stage.exe_file_version), SHA-256 $($stage.tree_sha256); signatures not verified."
           "tree_sha256=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
-      - name: Verify local video playback from the native Windows Release folder
+      - name: Verify offline Library playback from the native Windows Release folder
         id: winui_release_ui
         continue-on-error: true
         if: >-
@@ -383,8 +383,8 @@ jobs:
           powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyWindowsReleaseUi.ps1 -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA |
             Tee-Object -Variable smoke
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (@($smoke | Where-Object { $_ -ceq 'viora_winui_release_local_file=passed' }).Count -ne 1) {
-            throw 'Expected one visible Windows Release playback, pause, seek and return confirmation.'
+          if (@($smoke | Where-Object { $_ -ceq 'viora_winui_release_library_offline=passed' }).Count -ne 1) {
+            throw 'Expected one visible Windows Release Library playback, pause, seek and return confirmation.'
           }
       - name: Verify Windows MediaPlayer frames from both provider fixtures
         timeout-minutes: 5

@@ -65,6 +65,7 @@ public static class WindowsReleaseDesktop
     [DllImport("user32")] private static extern bool GetClientRect(IntPtr hwnd, out Rect bounds);
     [DllImport("user32")] private static extern bool ClientToScreen(IntPtr hwnd, ref Point point);
     [DllImport("user32")] private static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32")] private static extern bool SetCursorPos(int x, int y);
     [DllImport("user32")] private static extern IntPtr GetDC(IntPtr hwnd);
     [DllImport("user32")] private static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
     [DllImport("user32", SetLastError = true)]
@@ -218,9 +219,37 @@ public static class WindowsReleaseDesktop
         SendKey(hwnd, pid, IntPtr.Zero, key);
     }
 
-    public static void OpenFromHome(IntPtr shell, int pid)
+    public static void SubmitPickerFileName(IntPtr picker, int pid, IntPtr owner)
     {
-        SendKey(shell, pid, IntPtr.Zero, 0x4f, 0xa2); // Left Ctrl+O: native Home accelerator.
+        if (owner == IntPtr.Zero) throw new ArgumentException("Expected a verified dialog owner.");
+        SendKey(picker, pid, owner, 0x0d); // Default Open from the proven focused File name edit.
+    }
+
+    public static void ClickLibraryRow(IntPtr shell, int pid, int x, int y)
+    {
+        var point = new Point { X = x, Y = y };
+        if (!Owns(shell, pid) || GetForegroundWindow() != shell || !InputDesktopReady() ||
+            GetAncestor(WindowFromPoint(point), 2) != shell || GetAsyncKeyState(1) < 0)
+            throw new InvalidOperationException("The exact Library row is not in the foreground shell.");
+        foreach (int key in new[] { 0x10, 0x11, 0x12, 0x5b, 0x5c })
+            if (GetAsyncKeyState(key) < 0) throw new InvalidOperationException("Unexpected held key on the isolated desktop.");
+        if (!SetCursorPos(x, y) || GetForegroundWindow() != shell || GetAncestor(WindowFromPoint(point), 2) != shell)
+            throw new InvalidOperationException("The foreground shell lost the exact Library row's pointer location.");
+        var inputs = new[]
+        {
+            new Input { Data = new InputData { Mouse = new MouseData { Flags = 2 } } },
+            new Input { Data = new InputData { Mouse = new MouseData { Flags = 4 } } }
+        };
+        int bytes = Marshal.SizeOf(typeof(Input));
+        if (IntPtr.Size != 8 || bytes != 40) throw new InvalidOperationException("Unexpected pointer ABI.");
+        uint sent = SendInput(2, inputs, bytes);
+        if (sent != 2)
+        {
+            int error = Marshal.GetLastWin32Error();
+            if (sent == 1 && GetForegroundWindow() == shell && GetAncestor(WindowFromPoint(point), 2) == shell)
+                SendInput(1, new[] { inputs[1] }, bytes); // Release only; never issue a second click.
+            throw new Win32Exception(error, "Exact Library row click did not complete; no retry.");
+        }
     }
 
     public static void FocusPickerFileName(IntPtr picker, int pid, IntPtr owner)

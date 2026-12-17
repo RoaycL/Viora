@@ -92,13 +92,13 @@ function Get-Control($Root, $Type, [string]$Name = '', [string]$AutomationId = '
     if ($items.Count -gt 1) { throw 'Ambiguous automation target.' }
     if ($items.Count -eq 1 -and $items[0].Current.IsEnabled -and -not $items[0].Current.IsOffscreen) { return $items[0] }
 }
-function Has-ExactButtonFocus([IntPtr]$Window, $Control, [string]$Identity) {
+function Has-ExactFocus([IntPtr]$Window, $Control, [string]$Identity) {
     $focused = [Windows.Automation.AutomationElement]::FocusedElement
     return $null -ne $focused -and ($focused.GetRuntimeId() -join ',') -ceq $Identity -and
         $Control.Current.HasKeyboardFocus -and $Control.Current.IsEnabled -and
         -not $Control.Current.IsOffscreen -and [WindowsReleaseDesktop]::GetForegroundWindow() -eq $Window
 }
-function Focus-Button([string]$Step, [IntPtr]$Window, $Control, [IntPtr]$DialogOwner = [IntPtr]::Zero) {
+function Focus-Control([string]$Step, [IntPtr]$Window, $Control, [IntPtr]$DialogOwner = [IntPtr]::Zero) {
     if (-not [WindowsReleaseDesktop]::InputTarget($Window, $appPid, $DialogOwner)) {
         throw "Unexpected target ownership: $Step."
     }
@@ -109,31 +109,31 @@ function Focus-Button([string]$Step, [IntPtr]$Window, $Control, [IntPtr]$DialogO
     $runtimeId = $Control.GetRuntimeId() -join ','
     if (-not $runtimeId) { throw "Missing accessibility identity: $Step." }
     try { $Control.SetFocus() }
-    catch { throw "Could not focus scoped button: $Step (HRESULT $($_.Exception.GetBaseException().HResult)). No key sent." }
-    $null = Wait-For "$Step exact button focus" 3000 {
-        Has-ExactButtonFocus $Window $Control $runtimeId
+    catch { throw "Could not focus scoped control: $Step (HRESULT $($_.Exception.GetBaseException().HResult)). No key sent." }
+    $null = Wait-For "$Step exact control focus" 3000 {
+        Has-ExactFocus $Window $Control $runtimeId
     }
-    if (-not (Has-ExactButtonFocus $Window $Control $runtimeId)) { throw "Focus changed before activation: $Step." }
+    if (-not (Has-ExactFocus $Window $Control $runtimeId)) { throw "Focus changed before activation: $Step." }
 }
 function Activate-Button([string]$Step, [IntPtr]$Window, $Control, [IntPtr]$DialogOwner = [IntPtr]::Zero) {
     Write-Host "Release UI: $Step (single focused keyboard activation)"
-    Focus-Button $Step $Window $Control $DialogOwner
+    Focus-Control $Step $Window $Control $DialogOwner
     # Cross-process Invoke returned E_FAIL on the hosted WinUI runner. Use
     # exactly one ordinary key press after focus; never retry an uncertain press.
     [WindowsReleaseDesktop]::ActivateFocusedButton($Window, $appPid, $DialogOwner)
 }
-function Is-PickerDescendant($Entry, [string]$PickerId) {
-    if ($null -eq $Entry -or -not $PickerId) { return $false }
+function Is-UiaDescendant($Entry, [string]$RootId) {
+    if ($null -eq $Entry -or -not $RootId) { return $false }
     $depth = 0
     $walk = [Windows.Automation.TreeWalker]::RawViewWalker
     for ($node = $walk.GetParent($Entry); $null -ne $node; $node = $walk.GetParent($node)) {
-        if (($node.GetRuntimeId() -join ',') -ceq $PickerId) { return $true }
+        if (($node.GetRuntimeId() -join ',') -ceq $RootId) { return $true }
         if (++$depth -ge 14) { break }
     }
     return $false
 }
 function Get-EditableValue($Entry, [string]$PickerId) {
-    if (-not (Is-PickerDescendant $Entry $PickerId)) { return }
+    if (-not (Is-UiaDescendant $Entry $PickerId)) { return }
     $info = $Entry.Current
     if ($info.ControlType -ne [Windows.Automation.ControlType]::Edit -or $info.IsPassword -or
         $info.IsOffscreen -or -not $info.IsEnabled -or
@@ -146,8 +146,7 @@ function Get-EditableValue($Entry, [string]$PickerId) {
 function Write-PickerDiagnostic($Root) {
     # Only types, numeric/allowlisted automation IDs and label categories.
     # Never record edit values, picker paths, filenames, labels or window titles.
-    foreach ($kind in @([Windows.Automation.ControlType]::Edit, [Windows.Automation.ControlType]::ComboBox,
-                       [Windows.Automation.ControlType]::Button, [Windows.Automation.ControlType]::SplitButton)) {
+    foreach ($kind in @([Windows.Automation.ControlType]::Edit, [Windows.Automation.ControlType]::ComboBox)) {
         $condition = [Windows.Automation.PropertyCondition]::new(
             [Windows.Automation.AutomationElement]::ControlTypeProperty, $kind)
         $items = $Root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)
@@ -158,8 +157,6 @@ function Write-PickerDiagnostic($Root) {
             elseif ($id -cnotmatch '\A(?:[0-9]{1,5}|FileNameControlHost|FileNameControl|FileNameTextBox|OpenButton)\z') { $id = 'other' }
             $label = switch -Regex ($target.Name) {
                 '^File name:?$' { 'file-name'; break }
-                '^Open$' { 'open'; break }
-                '^Cancel$' { 'cancel'; break }
                 '(?i)\b(search|address|location)\b' { 'navigation'; break }
                 '^$' { 'empty'; break }
                 default { 'other' }
@@ -171,7 +168,6 @@ function Write-PickerDiagnostic($Root) {
 }
 function Select-OwnedFile([IntPtr]$Owner, [IntPtr[]]$Before, [string]$Path) {
     if (-not [WindowsReleaseDesktop]::Owns($Owner, $appPid)) { throw 'File picker owner is not the verified native app.' }
-    $button = [Windows.Automation.ControlType]::Button
     $picker = Wait-For 'owned Windows file picker' 8000 {
         $candidates = @([WindowsReleaseDesktop]::Windows() | Where-Object {
             $_ -notin $Before -and [WindowsReleaseDesktop]::OwnedDialog($_, $Owner) -and
@@ -188,13 +184,8 @@ function Select-OwnedFile([IntPtr]$Owner, [IntPtr[]]$Before, [string]$Path) {
         [WindowsReleaseDesktop]::GetForegroundWindow() -eq $picker
     }
     Write-PickerDiagnostic $pickerUi
-    $choose = Wait-For 'owned Open button' 5000 {
-        foreach ($kind in @($button, [Windows.Automation.ControlType]::SplitButton)) {
-            foreach ($id in @('1', 'OpenButton')) {
-                if ($openFile = Get-Control $pickerUi $kind 'Open' $id) { return $openFile }
-            }
-        }
-    }
+    $editor = $null
+    $route = 'label'
     $value = $null
     foreach ($label in @('File name:', 'File name')) {
         # Exact label even if different Windows releases expose different automation IDs.
@@ -204,35 +195,75 @@ function Select-OwnedFile([IntPtr]$Owner, [IntPtr[]]$Before, [string]$Path) {
             if ($combo) { $name = Get-Control $combo ([Windows.Automation.ControlType]::Edit) }
         }
         $value = Get-EditableValue $name $pickerId
-        if ($value) { break }
+        if ($value) { $editor = $name; break }
     }
-    if (-not $value) {
+    if (-not $editor) {
         # One English File name mnemonic, no typed path or generic edit fallback.
         # Require a newly focused edit within this exact modal's UIA tree.
         $prior = [Windows.Automation.AutomationElement]::FocusedElement
         $priorId = if ($null -ne $prior) { $prior.GetRuntimeId() -join ',' } else { '' }
         Write-Host 'Release UI: resolve File name using the owned picker mnemonic'
         [WindowsReleaseDesktop]::FocusPickerFileName($picker, $appPid, $Owner)
-        $value = Wait-For 'newly focused owned File name edit after its mnemonic' 4000 {
+        $route = 'mnemonic'
+        $editor = Wait-For 'newly focused owned File name edit after its mnemonic' 4000 {
             if (-not [WindowsReleaseDesktop]::InputTarget($picker, $appPid, $Owner) -or
                 [WindowsReleaseDesktop]::GetForegroundWindow() -ne $picker) { return }
             $entry = [Windows.Automation.AutomationElement]::FocusedElement
             if ($null -ne $entry -and ($entry.GetRuntimeId() -join ',') -ne $priorId -and $entry.Current.HasKeyboardFocus) {
-                Get-EditableValue $entry $pickerId
+                if (Get-EditableValue $entry $pickerId) { $entry }
             }
         }
+    } else {
+        Focus-Control 'owned File name edit' $picker $editor $Owner
     }
-    if (-not [WindowsReleaseDesktop]::InputTarget($picker, $appPid, $Owner) -or
-        [WindowsReleaseDesktop]::GetForegroundWindow() -ne $picker) {
-        throw 'The verified file picker lost foreground before the synthetic value update.'
+    $id = $editor.GetRuntimeId() -join ','
+    $value = Get-EditableValue $editor $pickerId
+    if (-not $id -or -not $value -or -not (Has-ExactFocus $picker $editor $id) -or
+        -not [WindowsReleaseDesktop]::InputTarget($picker, $appPid, $Owner)) {
+        throw 'The verified writable edit lost identity, ownership or focus before the synthetic value update.'
     }
     try { $value.SetValue($Path) }
     catch { throw "Could not set the synthetic path in the scoped picker (HRESULT $($_.Exception.GetBaseException().HResult))." }
-    if ($value.Current.Value -cne $Path -or -not [WindowsReleaseDesktop]::OwnedDialog($picker, $Owner)) {
-        throw 'Synthetic path was not confirmed in the owned picker.'
+    if ($value.Current.Value -cne $Path -or -not (Has-ExactFocus $picker $editor $id) -or
+        -not [WindowsReleaseDesktop]::InputTarget($picker, $appPid, $Owner)) {
+        throw 'Synthetic value or exact editor focus did not match before submit.'
     }
-    Activate-Button 'accept synthetic path in owned picker' $picker $choose $Owner
-    $null = Wait-For 'file picker dismissed' 8000 { $picker -notin [WindowsReleaseDesktop]::Windows() }
+    Write-Host "Release UI: owned picker writable Edit ($route) readback verified; submit one Enter"
+    [WindowsReleaseDesktop]::SubmitPickerFileName($picker, $appPid, $Owner)
+    $null = Wait-For 'owned picker dismissed after single verified Enter' 8000 {
+        $picker -notin [WindowsReleaseDesktop]::Windows()
+    }
+}
+function Get-LocalLibraryRow([string]$FixtureName) {
+    $list = Get-Control $shellUi ([Windows.Automation.ControlType]::List) '本地视频'
+    if (-not $list) { return }
+    $rowType = [Windows.Automation.ControlType]::ListItem
+    $row = Get-Control $list $rowType $FixtureName
+    if ($row) { return $row }
+    # Some WinUI projections name only the TextBlock, not its ListViewItem.
+    $label = Get-Control $list ([Windows.Automation.ControlType]::Text) $FixtureName
+    if (-not $label) { return }
+    $walk = [Windows.Automation.TreeWalker]::RawViewWalker
+    $listId = $list.GetRuntimeId() -join ','
+    $depth = 0
+    for ($item = $walk.GetParent($label); $null -ne $item; $item = $walk.GetParent($item)) {
+        if (++$depth -gt 14 -or ($item.GetRuntimeId() -join ',') -ceq $listId) { return }
+        if ($item.Current.ControlType -eq $rowType -and (Is-UiaDescendant $item $listId) -and
+            $item.Current.IsEnabled -and -not $item.Current.IsOffscreen) { return $item }
+    }
+}
+function Write-OwnedWindowDiagnostic {
+    $kinds = @([WindowsReleaseDesktop]::Windows() | Where-Object {
+        [WindowsReleaseDesktop]::Owns($_, $appPid)
+    } | Select-Object -First 8 | ForEach-Object {
+        switch -CaseSensitive ([WindowsReleaseDesktop]::Title($_)) {
+            'Viora · 原生预览' { 'shell'; break }
+            'Viora · 本地播放预览' { 'local-player'; break }
+            '' { 'untitled'; break }
+            default { 'other'; break }
+        }
+    })
+    Write-Host "Release UI: owned visible windows [$(($kinds -join ', '))]"
 }
 function Wait-Color([char]$Color, [int]$Time) {
     $null = Wait-For "decoded visible $Color chapter" $Time { [WindowsReleaseDesktop]::Color($player, $appPid, $Color) }
@@ -330,12 +361,12 @@ try {
             Write-Host 'Release UI: verify untouched default Cancel then press Enter'
             $cancel = Wait-For 'Cancel owns default dialog focus without test intervention' 3000 {
                 $candidate = Get-Control $shellUi $button '取消'
-                if ($candidate -and (Has-ExactButtonFocus $shell $candidate ($candidate.GetRuntimeId() -join ','))) {
+                if ($candidate -and (Has-ExactFocus $shell $candidate ($candidate.GetRuntimeId() -join ','))) {
                     $candidate
                 }
             }
             $cancelId = $cancel.GetRuntimeId() -join ','
-            if (-not $cancelId -or -not (Has-ExactButtonFocus $shell $cancel $cancelId)) {
+            if (-not $cancelId -or -not (Has-ExactFocus $shell $cancel $cancelId)) {
                 throw 'Default Cancel focus changed before Enter.'
             }
             [WindowsReleaseDesktop]::SeekImportEnter($shell, $appPid)
@@ -379,15 +410,30 @@ try {
         $shell = Wait-For 'ordinary Release shell' 20000 { Get-ExactWindow 'Viora · 原生预览' }
         $shellUi = [Windows.Automation.AutomationElement]::FromHandle($shell)
         $button = [Windows.Automation.ControlType]::Button
-        $open = Wait-For 'Home Open Video button' 5000 { Get-Control $shellUi $button '打开视频' }
+        Write-Host 'Release UI: Library offline playback; Home Open Video/Ctrl+O is outside this gate'
+        $library = Wait-For 'native Library tab' 5000 { Get-Control $shellUi $button '资源库' }
+        Activate-Button 'native Library tab' $shell $library
+        $add = Wait-For 'native Library Add Local Video' 5000 { Get-Control $shellUi $button '添加本地视频' }
         $initial = [WindowsReleaseDesktop]::Windows()
-        Focus-Button 'Home Open Video' $shell $open
-        Write-Host 'Release UI: Home Ctrl+O accelerator (one key chord)'
-        [WindowsReleaseDesktop]::OpenFromHome($shell, $appPid)
-        Write-Host 'Release UI: wait for player and owner-bound system picker'
-        $player = Wait-For 'native player window' 10000 { Get-ExactWindow 'Viora · 本地播放预览' }
-        if ($player -eq $shell) { throw 'Expected the separate native player.' }
-        Select-OwnedFile $player $initial $sample
+        Activate-Button 'native Library Add Local Video' $shell $add
+        Select-OwnedFile $shell $initial $sample
+        $sampleName = [IO.Path]::GetFileName($sample)
+        $row = Wait-For 'exact synthetic video row in Library' 6000 { Get-LocalLibraryRow $sampleName }
+        $rowId = $row.GetRuntimeId() -join ','
+        if (-not $rowId -or [WindowsReleaseDesktop]::GetForegroundWindow() -ne $shell) {
+            throw 'The exact synthetic Library row is not in the foreground shell.'
+        }
+        $point = $row.GetClickablePoint()
+        $x = [int][Math]::Floor($point.X)
+        $y = [int][Math]::Floor($point.Y)
+        $hit = [Windows.Automation.AutomationElement]::FromPoint([Windows.Point]::new($x, $y))
+        if ($null -eq $hit -or (($hit.GetRuntimeId() -join ',') -cne $rowId -and
+            -not (Is-UiaDescendant $hit $rowId))) { throw 'The exact Library row does not own its clickable point.' }
+        Write-Host 'Release UI: exact synthetic Library row confirmed; one visible owned row click'
+        [WindowsReleaseDesktop]::ClickLibraryRow($shell, $appPid, $x, $y)
+        try { $player = Wait-For 'native player window from Library' 10000 { Get-ExactWindow 'Viora · 本地播放预览' } }
+        catch { Write-OwnedWindowDiagnostic; throw }
+        if ($player -eq $shell) { throw 'Expected the separate native player from Library.' }
         $null = [WindowsReleaseDesktop]::ShowWindow($player, 3)
         $null = [WindowsReleaseDesktop]::SetForegroundWindow($player)
         Write-Host 'Release UI: verify visible playback chapters'
@@ -406,12 +452,12 @@ try {
         $null = Wait-For 'player returned to file prompt' 5000 {
             Get-Control $playerUi ([Windows.Automation.ControlType]::Text) '已关闭。按 Ctrl + O 重新选择视频。'
         }
-        Write-Host 'Release UI: close owned player and return to Home'
+        Write-Host 'Release UI: close owned player and return to the same Library row'
         if (-not [WindowsReleaseDesktop]::Close($player, $appPid)) { throw 'Could not close owned player.' }
-        $null = Wait-For 'return to same Home window' 5000 {
+        $null = Wait-For 'return to same Library window and synthetic row' 5000 {
             $player -notin [WindowsReleaseDesktop]::Windows() -and
             [WindowsReleaseDesktop]::GetForegroundWindow() -eq $shell -and
-            ($null -ne (Get-Control $shellUi $button '打开视频'))
+            ($null -ne (Get-LocalLibraryRow $sampleName))
         }
         if (-not [WindowsReleaseDesktop]::Close($shell, $appPid) -or -not $job.Process.WaitForExit(6000) -or $job.Process.ExitCode -ne 0) {
             throw 'The Release app did not exit normally.'
@@ -424,4 +470,4 @@ try {
     Remove-Item -LiteralPath $scratch -Recurse -Force
 }
 if ($Scenario -eq 'SeekImport') { Write-Output 'viora_winui_release_seek_import=passed' }
-else { Write-Output 'viora_winui_release_local_file=passed' }
+else { Write-Output 'viora_winui_release_library_offline=passed' }
