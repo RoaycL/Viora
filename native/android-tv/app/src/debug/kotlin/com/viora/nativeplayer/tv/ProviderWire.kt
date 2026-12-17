@@ -39,6 +39,20 @@ internal object ProviderPaths {
             return url
         }
 
+        fun fixtureProgress(user: String, item: ByteArray): HttpUrl {
+            val target = FixtureProgressNative.target(provider, prefix, user.toByteArray(), item)
+                ?.decodeToString() ?: reject(Problem.INPUT)
+            val split = target.indexOf('?')
+            if (split < 0 || '#' in target) reject(Problem.MALFORMED)
+            val path = target.substring(0, split)
+            val query = target.substring(split + 1)
+            val fields = if (provider == 1) "UserData,UserDataPlayCount,UserDataLastPlayedDate" else "UserData"
+            if (query != "Fields=$fields") reject(Problem.MALFORMED)
+            val result = origin.newBuilder().encodedPath(path).encodedQuery(query).build()
+            if (result.encodedPath != path || result.encodedQuery != query) reject(Problem.MALFORMED)
+            return result
+        }
+
         fun catalogItems(user: String, library: String, offset: Int): HttpUrl {
             val written = catalogItemsTarget(provider, prefix, user.toByteArray(), library.toByteArray(), offset)
                 ?: reject(Problem.MALFORMED)
@@ -68,6 +82,26 @@ internal object ProviderPaths {
             return origin.newBuilder().encodedPath(path).build()
         }
     }
+}
+
+// The existing test/Debug shim is linked separately from the Release Rust library.
+private object FixtureProgressNative {
+    private external fun progressTarget(provider: Int, prefix: ByteArray, user: ByteArray, item: ByteArray): ByteArray?
+
+    fun target(provider: Int, prefix: ByteArray, user: ByteArray, item: ByteArray): ByteArray? =
+        try {
+            VerifiedRepresentationNative.requireBridge()
+            progressTarget(provider, prefix, user, item)
+        } catch (_: LinkageError) {
+            reject(Problem.UNAVAILABLE)
+        }
+}
+
+/** Account + item evidence only; none of these values grants seek authority. */
+internal sealed interface ObservedProgress {
+    data object Unavailable : ObservedProgress
+    data object ExplicitStart : ObservedProgress
+    data class PositiveTicks(val ticks: Long) : ObservedProgress
 }
 
 /** Stable categories only. Never include a throwable, URL, identity or server text. */
@@ -253,6 +287,50 @@ internal object ProviderWire {
         return digits.toInt()
     }
 
+    fun progress(bytes: ByteArray, server: String, user: String, item: String, source: String): ObservedProgress =
+        decode(bytes) { json ->
+            val scope = Scope(server, user, item, source)
+            var ticks: Long? = null
+            var rowPlayed: Boolean? = null
+            var dataPlayed: Boolean? = null
+            // Error/ErrorCode are invalid response-schema keys in either
+            // object, even when the provider presents an empty/null value.
+            json.fields { name ->
+                when (val key = name.lowercase(Locale.ROOT)) {
+                    "id" -> match(json.id() == item)
+                    "played" -> rowPlayed = json.bool()
+                    "userdata" -> if (json.peek() == JsonToken.NULL) {
+                        json.nextNull()
+                    } else {
+                        json.fields { dataName ->
+                            when (val dataKey = dataName.lowercase(Locale.ROOT)) {
+                                "playbackpositionticks" -> ticks = json.explicitProgressTicks()
+                                "played" -> dataPlayed = json.bool()
+                                // UserData.Id isn't the media item's ID.
+                                else -> json.inspectField(dataKey, scope, 3)
+                            }
+                        }
+                    }
+                    else -> json.inspectField(key, scope, 2)
+                }
+            }
+            require(rowPlayed == null || dataPlayed == null || rowPlayed == dataPlayed)
+            val value = ticks ?: return@decode ObservedProgress.Unavailable
+            require((rowPlayed != true && dataPlayed != true) || value == 0L)
+            if (value == 0L) ObservedProgress.ExplicitStart else ObservedProgress.PositiveTicks(value)
+        }
+
+    private fun JsonReader.explicitProgressTicks(): Long? {
+        if (peek() == JsonToken.NULL) {
+            nextNull()
+            return null
+        }
+        require(peek() == JsonToken.NUMBER)
+        val raw = nextString()
+        require(raw.length in 1..19 && raw.all { it in '0'..'9' })
+        return checkNotNull(raw.toLongOrNull())
+    }
+
     fun playbackPayload(user: String): ByteArray {
         val out = ByteArrayOutputStream()
         JsonWriter(out.writer(Charsets.UTF_8)).use {
@@ -305,7 +383,7 @@ internal object ProviderWire {
             rows
         }
 
-    private class Scope(val server: String, val user: String, val item: String?)
+    private class Scope(val server: String, val user: String, val item: String?, val source: String? = null)
     class Source(val id: String, val name: String?, val direct: Boolean)
 
     private val barriers = setOf(
@@ -382,6 +460,7 @@ internal object ProviderWire {
             "serverid" -> match(id() == scope.server)
             "userid" -> match(id() == scope.user)
             "itemid" -> id().also { if (scope.item != null) match(it == scope.item) }
+            "mediasourceid" -> if (scope.source != null) match(id() == scope.source) else inspect(scope, depth)
             "errorcode", "error" -> when (peek()) {
                 JsonToken.NULL -> nextNull()
                 JsonToken.STRING -> if (text().isNotEmpty()) reject(Problem.REJECTED) else Unit

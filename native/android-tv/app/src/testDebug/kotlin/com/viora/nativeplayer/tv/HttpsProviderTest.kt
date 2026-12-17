@@ -15,6 +15,7 @@ import java.security.cert.X509Certificate
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.zip.GZIPInputStream
 import javax.net.ssl.KeyManagerFactory
@@ -79,7 +80,7 @@ class HttpsProviderTest {
 
     private class Reply(val body: String, val code: Int = 200, val chunked: Boolean = false, val slow: Boolean = false)
 
-    private class Server(keys: KeyStore = good) : AutoCloseable {
+    private class Server(keys: KeyStore = good, concurrent: Boolean = false) : AutoCloseable {
         val calls = CopyOnWriteArrayList<String>()
         val headers = CopyOnWriteArrayList<Map<String, List<String>>>()
         val bodies = CopyOnWriteArrayList<String>()
@@ -92,6 +93,7 @@ class HttpsProviderTest {
             })
         }
         private val server = HttpsServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        private val executor = if (concurrent) Executors.newFixedThreadPool(4) else null
         val base = "https://127.0.0.1:" + server.address.port
         private val local = HttpsProvider.Loopback(server.address.port, keys.getCertificate("host") as X509Certificate)
         fun client(ms: Long = 5_000, verified: Boolean = false) =
@@ -103,6 +105,7 @@ class HttpsProviderTest {
             val ssl = SSLContext.getInstance("TLS")
             ssl.init(factory.keyManagers, null, null)
             server.httpsConfigurator = HttpsConfigurator(ssl)
+            if (executor != null) server.executor = executor
             server.createContext("/") { exchange ->
                 exchange.use {
                     val path = it.requestURI.toASCIIString()
@@ -122,7 +125,7 @@ class HttpsProviderTest {
                     if (reply.code == 503) it.responseHeaders.set("Retry-After", "0")
                     if (reply.code == 401) it.responseHeaders.set("WWW-Authenticate", "Basic realm=\"test\"")
                     try {
-                        it.sendResponseHeaders(reply.code, if (reply.chunked) 0L else bytes.size.toLong())
+                        it.sendResponseHeaders(reply.code, if (reply.code == 204) -1 else if (reply.chunked) 0L else bytes.size.toLong())
                         val out = it.responseBody
                         if (!reply.slow) out.write(bytes) else for (byte in bytes) {
                             out.write(byte.toInt())
@@ -136,7 +139,10 @@ class HttpsProviderTest {
             }
             server.start()
         }
-        override fun close() = server.stop(0)
+        override fun close() {
+            server.stop(0)
+            executor?.shutdownNow()
+        }
     }
 
     private fun fails(problem: Problem, action: () -> Unit) {
@@ -766,8 +772,8 @@ class HttpsProviderTest {
             assertEquals(1, host.calls.count { "/stream.mp4?" in it })
         } }
 
-    private fun catalogFixture(host: Server, provider: Int = 1): (String) -> Reply {
-        val prefix = "/fixture" + if (provider == 1) "/emby" else ""
+    private fun catalogFixture(host: Server, provider: Int = 1, mount: String = "/fixture"): (String) -> Reply {
+        val prefix = mount + if (provider == 1) "/emby" else ""
         val responder: (String) -> Reply = { path ->
             when {
                 path == "$prefix/System/Info/Public" -> Reply(INFO.replace("s1", "fixture-server-tv")
@@ -817,6 +823,226 @@ class HttpsProviderTest {
 
     private fun catalogSession(host: Server, api: HttpsProvider, provider: Int = 1): HttpsProvider.Session =
         api.login(api.discover(host.base + "/fixture", provider), "fixture-user-tv", "fixture-password-tv".toCharArray())
+
+    private fun progressPath(provider: Int, account: String = "fixture-user-tv", mount: String = "/fixture"): String =
+        mount + (if (provider == 1) "/emby" else "") + "/Users/$account/Items/film-tv?Fields=" +
+            if (provider == 1) "UserData,UserDataPlayCount,UserDataLastPlayedDate" else "UserData"
+
+    private fun catalogProgressReceipt(
+        host: Server, api: HttpsProvider, provider: Int = 1, account: String = "fixture-user-tv",
+        mount: String = "/fixture",
+    ): HttpsProvider.PlaybackReceipt {
+        val found = api.discover(host.base + mount, provider)
+        val signedIn = api.login(found, account, "fixture-password-tv".toCharArray())
+        val rows = api.catalogItems(api.catalogViews(signedIn).single())
+        check(rows.first().title == rows.last().title)
+        val sources = api.catalogSources(rows.last())
+        check(sources.map { it.title } == listOf("备用", "标准"))
+        return api.catalogPlayback(sources.last())
+    }
+
+    @Test fun oneProgressGetUsesExactAuthenticatedCatalogReceiptForBothProviders() {
+        for (provider in 1..2) Server().use { host -> host.client().use { api ->
+            val mount = "/site%20tv"
+            val normal = catalogFixture(host, provider, mount)
+            val expected = progressPath(provider, mount = mount)
+            host.respond = { path ->
+                if (path != expected) normal(path)
+                else Reply("""{"Id":"film-tv","ItemId":"film-tv","UserId":"fixture-user-tv","ServerId":"fixture-server-tv","MediaSourceId":"clip-tv","UserData":{"Id":"watch-row","PlaybackPositionTicks":2509999,"Played":false},"Path":"/trap"}""")
+            }
+            val key = catalogProgressReceipt(host, api, provider, mount = mount)
+            val before = host.calls.size
+            fails(Problem.STALE) { api.observeFixtureProgress(HttpsProvider.PlaybackReceipt()) }
+            assertEquals(before, host.calls.size)
+            assertEquals(ObservedProgress.PositiveTicks(2_509_999L), api.observeFixtureProgress(key))
+            assertEquals("GET $expected", host.calls.last())
+            assertEquals("", host.bodies.last())
+            val headers = host.headers.last()
+            val auth = if (provider == 1) "X-Emby-Authorization" else "Authorization"
+            assertTrue(headers[auth]!!.single().endsWith("""Token="fixture-tv-token""""))
+            if (provider == 1) assertEquals("fixture-tv-token", headers["X-Emby-Token"]!!.single())
+            else assertNull(headers["X-Emby-Token"])
+            assertEquals("identity", headers["Accept-Encoding"]!!.single())
+            val cache = headers["Cache-Control"]!!.single()
+            assertTrue("no-cache" in cache && "no-store" in cache)
+            assertNull(headers["Cookie"])
+            assertNull(headers["Range"])
+            assertNull(headers["If-Range"])
+            assertEquals(before + 1, host.calls.size)
+            assertTrue(api.hasPlaybackReceipt(key))
+            fails(Problem.STALE) { api.observeFixtureProgress(key) }
+            assertEquals(before + 1, host.calls.size)
+            assertTrue(host.calls.none { "/stream.mp4?" in it || "/Sessions/" in it || "/trap" in it })
+        } }
+    }
+
+    @Test fun progressTlsDistinguishesUnknownExplicitZeroAndRawPositiveTicks() = Server().use { host ->
+        host.client().use { api ->
+            val normal = catalogFixture(host)
+            var body = ""
+            host.respond = { if (it == progressPath(1)) Reply(body) else normal(it) }
+            for ((value, observation) in listOf(
+                "{}" to ObservedProgress.Unavailable,
+                """{"UserData":null}""" to ObservedProgress.Unavailable,
+                """{"UserData":{"PlaybackPositionTicks":null}}""" to ObservedProgress.Unavailable,
+                """{"UserData":{"PlaybackPositionTicks":0,"Played":true}}""" to ObservedProgress.ExplicitStart,
+                """{"UserData":{"PlaybackPositionTicks":9999}}""" to ObservedProgress.PositiveTicks(9_999L),
+                """{"UserData":{"PlaybackPositionTicks":9223372036854775807}}""" to ObservedProgress.PositiveTicks(Long.MAX_VALUE),
+            )) {
+                body = value
+                val ready = catalogProgressReceipt(host, api)
+                assertEquals(observation, api.observeFixtureProgress(ready))
+                assertTrue(api.hasPlaybackReceipt(ready))
+            }
+            assertEquals(6, host.calls.count { it == "GET " + progressPath(1) })
+        }
+    }
+
+    @Test fun progressRejectsBadCompletenessAndNeverReplaysOrFollowsAuthFailures() = Server().use { host ->
+        host.client().use { api ->
+            val normal = catalogFixture(host)
+            var injected = Reply("{}")
+            host.respond = { if (it == progressPath(1)) injected else normal(it) }
+            for ((reply, problem) in listOf(
+                Reply("{}", 307) to Problem.REDIRECT,
+                Reply("", 204) to Problem.UNAVAILABLE,
+                Reply("{}", 401) to Problem.REJECTED,
+                Reply("{}", 503) to Problem.UNAVAILABLE,  // includes Retry-After: 0
+                Reply("""{"UserData":{"PlaybackPositionTicks":0,"MediaSourceId":"clip-other"}}""") to Problem.WRONG_IDENTITY,
+                Reply("""{"UserData":{"PlaybackPositionTicks":0,"playbackpositionticks":1}}""") to Problem.MALFORMED,
+                Reply("""{"UserData":{"PlaybackPositionTicks":0,"errorCODE":null}}""") to Problem.MALFORMED,
+                Reply("""{"Played":false,"UserData":{"Played":true,"PlaybackPositionTicks":0}}""") to Problem.MALFORMED,
+                Reply("x".repeat(65_537), chunked = true) to Problem.TOO_LARGE,
+            )) {
+                injected = reply
+                val ready = catalogProgressReceipt(host, api)
+                val before = host.calls.size
+                fails(problem) { api.observeFixtureProgress(ready) }
+                assertTrue(!api.hasPlaybackReceipt(ready))
+                fails(Problem.STALE) { api.observeFixtureProgress(ready) }
+                assertEquals(listOf("GET " + progressPath(1)), host.calls.drop(before))
+            }
+            assertTrue(host.calls.none { "/trap" in it || "/Sessions/" in it || "/stream.mp4?" in it })
+        }
+    }
+
+    @Test fun progressNeverUsesDirectMetadataOrUnverifiedTlsAsCatalogAuthority() {
+        Server().use { host -> host.client().use { api ->
+            val direct = rangeScope(host, api)
+            val before = host.calls.size
+            fails(Problem.STALE) { api.observeFixtureProgress(direct) }
+            assertEquals(before, host.calls.size)
+            assertTrue(api.hasPlaybackReceipt(direct))
+        } }
+        Server(mismatch).use { host -> host.client().use { api ->
+            fails(Problem.TLS) { catalogProgressReceipt(host, api) }
+            assertTrue(host.calls.isEmpty())
+        } }
+    }
+
+    @Test fun progressLateSuccessAndAuthFailureCannotReachFreshSameAccountAfterAtoBtoA() {
+        for (status in listOf(200, 401)) Server(concurrent = true).use { host -> host.client().use { api ->
+            val a = "fixture-user-tv"
+            val b = "fixture-user-tv-2"
+            val original = catalogFixture(host)
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val oldSettled = CountDownLatch(1)
+            val aCount = java.util.concurrent.atomic.AtomicInteger()
+            val currentAccount = java.util.concurrent.atomic.AtomicReference(a)
+            host.respond = { path ->
+                when (path) {
+                    progressPath(1, a) -> if (aCount.incrementAndGet() == 1) {
+                        entered.countDown()
+                        try {
+                            check(release.await(12, SECONDS))
+                            Reply("""{"Id":"film-tv","UserData":{"PlaybackPositionTicks":0}}""", status)
+                        } finally {
+                            oldSettled.countDown()
+                        }
+                    } else Reply("""{"Id":"film-tv","UserId":"fixture-user-tv","UserData":{"PlaybackPositionTicks":70000}}""")
+                    progressPath(1, b) -> Reply("""{"Id":"film-tv","UserId":"fixture-user-tv-2","UserData":{"PlaybackPositionTicks":80000}}""")
+                    else -> {
+                        val plain = original(path.replace("/$b/", "/$a/"))
+                        if (currentAccount.get() == a) plain
+                        else Reply(plain.body.replace(a, b).replace("fixture-tv-token", "fixture-tv-token-2"), plain.code)
+                    }
+                }
+            }
+            val oldA = catalogProgressReceipt(host, api, account = a)
+            val pending = CompletableFuture.runAsync {
+                fails(Problem.STALE) { api.observeFixtureProgress(oldA) }
+            }
+            try {
+                assertTrue(entered.await(5, SECONDS))
+                fails(Problem.STALE) { api.observeFixtureProgress(oldA) }
+                currentAccount.set(b)
+                val readyB = catalogProgressReceipt(host, api, account = b)
+                assertEquals(ObservedProgress.PositiveTicks(80_000L), api.observeFixtureProgress(readyB))
+                currentAccount.set(a)
+                val freshA = catalogProgressReceipt(host, api, account = a)
+                assertTrue(freshA !== oldA)
+                release.countDown()
+                assertTrue(oldSettled.await(5, SECONDS))
+                pending.get(5, SECONDS)
+                assertTrue(api.hasPlaybackReceipt(freshA))
+                fails(Problem.STALE) { api.observeFixtureProgress(oldA) }
+                fails(Problem.STALE) { api.observeFixtureProgress(readyB) }
+                assertEquals(ObservedProgress.PositiveTicks(70_000L), api.observeFixtureProgress(freshA))
+                assertTrue(api.hasPlaybackReceipt(freshA))
+                assertEquals(listOf("GET " + progressPath(1, a), "GET " + progressPath(1, b), "GET " + progressPath(1, a)),
+                    host.calls.filter { "/Items/film-tv?Fields=" in it })
+            } finally {
+                release.countDown()
+            }
+        } }
+    }
+
+    @Test fun progressRetirementReturnsToCatalogButCannotReuseTheOldReceipt() =
+        Server(concurrent = true).use { host -> host.client().use { api ->
+            val normal = catalogFixture(host)
+            val original = api.catalogItems(api.catalogViews(catalogSession(host, api)).single()).last()
+            val receipt = api.catalogPlayback(api.catalogSources(original).last())
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val requests = java.util.concurrent.atomic.AtomicInteger()
+            host.respond = { path ->
+                if (path != progressPath(1)) normal(path)
+                else if (requests.incrementAndGet() == 1) {
+                    entered.countDown()
+                    check(release.await(8, SECONDS))
+                    Reply("""{"UserData":{"PlaybackPositionTicks":0}}""")
+                } else Reply("{}")
+            }
+            val pending = CompletableFuture.runAsync {
+                fails(Problem.STALE) { api.observeFixtureProgress(receipt) }
+            }
+            try {
+                assertTrue(entered.await(5, SECONDS))
+                api.finishCatalogPlayback(receipt)
+                val replacement = api.catalogPlayback(api.catalogSources(original).last())
+                release.countDown()
+                pending.get(5, SECONDS)
+                fails(Problem.STALE) { api.observeFixtureProgress(receipt) }
+                assertEquals(ObservedProgress.Unavailable, api.observeFixtureProgress(replacement))
+                assertTrue(api.hasPlaybackReceipt(replacement))
+                assertEquals(2, requests.get())
+            } finally {
+                release.countDown()
+            }
+        } }
+
+    @Test fun delayedProgressBodyTimesOutWithoutAnObservationOrRetry() =
+        Server().use { host -> host.client(ms = 1_500).use { api ->
+            val normal = catalogFixture(host)
+            val receipt = catalogProgressReceipt(host, api)
+            host.respond = { if (it != progressPath(1)) normal(it) else
+                Reply(" ".repeat(80) + """{"UserData":{"PlaybackPositionTicks":0}}""", slow = true) }
+            val before = host.calls.size
+            fails(Problem.TIMED_OUT) { api.observeFixtureProgress(receipt) }
+            fails(Problem.STALE) { api.observeFixtureProgress(receipt) }
+            assertEquals(listOf("GET " + progressPath(1)), host.calls.drop(before))
+        } }
 
     @Test fun catalogPublishesCompletePagesAndOnlyOffersAccountSnapshotOwnedSelections() {
         for (provider in 1..2) Server().use { host ->

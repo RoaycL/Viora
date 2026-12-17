@@ -1,6 +1,6 @@
 //! Synthetic host values only. Exercise the public API, no network or tokens.
 use viora_core::catalog::next_page;
-use viora_core::emby_playback::{PlaybackInfo, ResolveError, Response, Version};
+use viora_core::emby_playback::{classify_status, PlaybackInfo, ResolveError, Response, Version};
 use viora_core::emby_requests::{Auth, Endpoint, Error, Method};
 use viora_core::progress::{PendingStops, StopReadback};
 use viora_core::provider_config::{Provider, ProviderRouteV1};
@@ -73,6 +73,63 @@ fn probe_login_and_catalog_keep_the_selected_origin_and_header_policy() {
         assert_eq!(target.matches("&Limit=").count(), 1);
         assert!(target.ends_with("&MaxOfficialRating=PG-13"));
         assert_eq!(target.contains("UserDataLastPlayedDate"), name == "emby");
+    }
+}
+
+#[test]
+fn fresh_progress_only_reads_the_authenticated_account_and_exact_item() {
+    for (provider, prefix, base, auth, fields) in [
+        (
+            "emby",
+            "/NAS/eMBy///",
+            "/NAS/eMBy",
+            Auth::EmbyApi,
+            "UserData,UserDataPlayCount,UserDataLastPlayedDate",
+        ),
+        (
+            "jellyfin",
+            "/家 TV/",
+            "/%E5%AE%B6%20TV",
+            Auth::JellyfinApi,
+            "UserData",
+        ),
+    ] {
+        let endpoint = Endpoint::new(&route(provider), "library", "lan", prefix).unwrap();
+        let account = endpoint.account(SCOPE, "who&+").unwrap();
+        let progress = account.progress("film?#").unwrap();
+        let wire = progress.check(&account).unwrap();
+        assert_eq!(
+            wire.target,
+            format!("{base}/Users/who%26%2B/Items/film%3F%23?Fields={fields}")
+        );
+        assert_eq!(wire.auth, auth);
+        assert!(matches!(wire.method, Method::Get));
+
+        let different = endpoint.account(SCOPE, "other").unwrap();
+        assert_eq!(progress.check(&different).err(), Some(Error::StaleOwner));
+        let reentered = endpoint.account(SCOPE, "who&+").unwrap();
+        assert_eq!(progress.check(&reentered).err(), Some(Error::StaleOwner));
+        let fresh = reentered.progress("film?#").unwrap();
+        assert_eq!(fresh.check(&reentered).unwrap().target, wire.target);
+    }
+}
+
+#[test]
+fn progress_transport_errors_are_not_successful_zero() {
+    assert_eq!(classify_status(200), Ok(()));
+    for (status, failure) in [
+        (-1, ResolveError::Timeout),
+        (-2, ResolveError::Cancelled),
+        (-3, ResolveError::Transport),
+        (204, ResolveError::InvalidResponse),
+        (206, ResolveError::InvalidResponse),
+        (302, ResolveError::InvalidResponse),
+        (403, ResolveError::AuthRejected),
+        (404, ResolveError::ItemUnavailable),
+        (429, ResolveError::RateLimited),
+        (503, ResolveError::ServerError),
+    ] {
+        assert_eq!(classify_status(status), Err(failure));
     }
 }
 

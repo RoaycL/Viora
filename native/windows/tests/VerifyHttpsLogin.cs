@@ -8,6 +8,8 @@
 #:include ../HttpsProvider.cs
 #:include ../HttpsProvider.PlaybackInfo.cs
 #:include ../HttpsProvider.Range.cs
+#:include ../HttpsProvider.Progress.cs
+#:include HttpsProgressCases.cs
 #:include ../HttpsProvider.Catalog.cs
 #:include HttpsCatalogCases.cs
 #:include ../HttpsFixtureLaunch.cs
@@ -221,5 +223,6 @@ if (args.Length > 1)
     await HttpsCursorCases.Run();
 }
 await HttpsCatalogCases.Run(server, alternate, root);
+await HttpsProgressCases.Run(server, alternate, root, leaf, badLeaf);
 HttpsFixtureWindowCases.LaunchContract(server, root);
 if (verifyWindow) await HttpsFixtureWindowCases.Run(server, root, args[3], args[1]);

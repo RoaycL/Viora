@@ -85,6 +85,7 @@ jobs:
           [[ $(grep -Fxc 'viora_https_range=passed' "$log" || true) == 1 ]]
           [[ $(grep -Fxc 'viora_https_cursor=passed' "$log" || true) == 1 ]]
           [[ $(grep -Fxc 'viora_https_catalog=passed' "$log" || true) == 1 ]]
+          [[ $(grep -Fxc 'viora_https_progress=passed' "$log" || true) == 1 ]]
           [[ $(grep -Fxc 'viora_https_winui_launch_contract=passed' "$log" || true) == 1 ]]
   android-tv:
     runs-on: ubuntu-24.04
@@ -165,6 +166,27 @@ jobs:
               or any(suite.get(field) != '0' for field in ('failures', 'errors', 'skipped'))):
               raise SystemExit('Expected all synthetic TV HTTPS login cases to execute and pass.')
           print(f'VIORA_TV_HTTPS_LOGIN: {len(cases)} synthetic TLS cases passed.')
+          progress_required = {
+              'oneProgressGetUsesExactAuthenticatedCatalogReceiptForBothProviders',
+              'progressTlsDistinguishesUnknownExplicitZeroAndRawPositiveTicks',
+              'progressRejectsBadCompletenessAndNeverReplaysOrFollowsAuthFailures',
+              'progressNeverUsesDirectMetadataOrUnverifiedTlsAsCatalogAuthority',
+              'progressLateSuccessAndAuthFailureCannotReachFreshSameAccountAfterAtoBtoA',
+              'progressRetirementReturnsToCatalogButCannotReuseTheOldReceipt',
+              'delayedProgressBodyTimesOutWithoutAnObservationOrRetry',
+          }
+          wire = ET.parse(report.with_name('TEST-com.viora.nativeplayer.tv.ProviderProgressWireTest.xml')).getroot()
+          if (not progress_required.issubset({case.get('name') for case in cases})
+              or wire.get('name') != 'com.viora.nativeplayer.tv.ProviderProgressWireTest'
+              or {case.get('name') for case in wire.findall('testcase')} != {
+                  'rejectsAnythingButAnUnsignedRawDecimalI64TokenOrMissingValue',
+                  'rejectsContradictoryRootAndNestedIdentitiesWithoutLastOneWins',
+                  'errorKeysAndContradictoryCompletionCannotBecomeZeroOrUnavailable',
+              }
+              or wire.get('tests') != '3' or len(wire.findall('testcase')) != 3
+              or any(wire.get(k) != '0' for k in ('failures', 'errors', 'skipped'))):
+              raise SystemExit('Expected read-only TV HTTPS progress and ownership tests to pass.')
+          print('VIORA_TV_HTTPS_PROGRESS: exact read-only target, wire values, timeout and stale ownership verified.')
           slot = ET.parse(report.with_name('TEST-com.viora.nativeplayer.tv.FixtureActionSlotTest.xml')).getroot()
           slot_cases = slot.findall('testcase')
           if (slot.get('name') != 'com.viora.nativeplayer.tv.FixtureActionSlotTest'
@@ -431,6 +453,9 @@ jobs:
           }
           if (@($smoke | Where-Object { $_ -ceq 'viora_https_catalog=passed' }).Count -ne 1) {
             throw 'Expected one synthetic Windows TLS typed catalog confirmation.'
+          }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_https_progress=passed' }).Count -ne 1) {
+            throw 'Expected one synthetic Windows TLS read-only progress confirmation.'
           }
           if (@($smoke | Where-Object { $_ -ceq 'viora_https_winui_launch_contract=passed' }).Count -ne 1) {
             throw 'Expected one isolated Windows HTTPS fixture launch confirmation.'

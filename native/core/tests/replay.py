@@ -149,6 +149,47 @@ def check_media_lease(dll):
                                 equal(new, old)
 
 
+def check_provider_resume(dll):
+    route = dll.viora_progress_target_v1
+    route.argtypes = ([c.c_int32] + [c.c_char_p, c.c_uint32] * 3
+                      + [c.POINTER(c.c_uint8), c.c_uint32])
+    route.restype = c.c_int32
+    for provider, prefix, root, fields in [
+        (1, b"", b"/emby", b"UserData,UserDataPlayCount,UserDataLastPlayedDate"),
+        (1, b"/NAS/eMbY/", b"/NAS/eMbY", b"UserData,UserDataPlayCount,UserDataLastPlayedDate"),
+        (2, b"/my tv", b"/my%20tv", b"UserData"),
+    ]:
+        user, item = b"who&+", "影?#".encode()
+        args = (provider, prefix, len(prefix), user, len(user), item, len(item))
+        want = root + b"/Users/who%26%2B/Items/%E5%BD%B1%3F%23?Fields=" + fields
+        n = len(want)
+        sentinel = b"\xaa" * (n + 1)
+        out = (c.c_uint8 * (n + 1)).from_buffer_copy(sentinel)
+        if route(*args, None, n) != -2 or route(*args, out, n - 1) != -2 or bytes(out) != sentinel:
+            raise ValueError("Provider resume target short output failed closed")
+        for invalid in (b"../another", b"%2f", b"x\x00y", b"\xff", b"x" * 257):
+            for malformed in ((*args[:3], invalid, len(invalid), *args[5:]),
+                              (*args[:5], invalid, len(invalid))):
+                if route(*malformed, out, n) != -1 or bytes(out) != sentinel:
+                    raise ValueError("Provider resume target accepted an invalid scope")
+        if route(*args, out, n) != n or bytes(out) != want + sentinel[n:]:
+            raise ValueError("Provider resume GET target differs from its contract")
+
+    decide = dll.viora_provider_resume_ms_v1
+    decide.argtypes, decide.restype = [I64, I64, c.c_int32], I64
+    vectors = json.loads((CORE.parent / "fixtures/provider-resume-read-v1.json").read_text("utf-8"))
+    # Host JSON/transport/generation failures never call the scalar. Raw wire
+    # vectors are for host integration. This replay tests only validated ticks.
+    for case in vectors["cases"]:
+        if "ticks" in case:
+            actual = decide(case["ticks"], case["durationMs"], int(case["seekable"]))
+            if actual != case["milliseconds"]:
+                raise ValueError("Provider resume scalar: " + case["name"])
+    for ticks, duration, flag in [(-1, 500, 1), (-1 << 63, 500, 1), (0, 500, 2), (10_000, 500, -1)]:
+        if decide(ticks, duration, flag) != -1:
+            raise ValueError("Provider resume scalar accepted invalid arguments")
+
+
 def check_abi(binary, vectors):
     dll = c.CDLL(str(binary.resolve(strict=True)))
     dll.viora_abi_version.argtypes = []
@@ -157,6 +198,7 @@ def check_abi(binary, vectors):
         raise ValueError("ABI mismatch, expected v1")
     check_search(dll.viora_search_snapshot_v1)
     check_playback_targets(dll)
+    check_provider_resume(dll)
     check_media_lease(dll)
     seek = dll.viora_seek_ms_v1
     seek.argtypes, seek.restype = [I64, I64, I64], I64

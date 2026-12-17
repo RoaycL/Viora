@@ -36,6 +36,7 @@ static class Certificates
 sealed partial class Fixture : IAsyncDisposable
 {
     private readonly WebApplication _app;
+    private X509Certificate2 _leaf;
     private readonly ConcurrentQueue<Func<HttpContext, Task>> _steps = new();
     private int _unexpected;
     private Func<HttpContext, Task>? _fallback;
@@ -49,15 +50,19 @@ sealed partial class Fixture : IAsyncDisposable
     internal string Origin => _app.Urls.Single();
     internal int Port => new Uri(Origin).Port;
 
+    internal void SetCertificate(X509Certificate2 leaf) => Volatile.Write(ref _leaf, leaf);
+
     internal Fixture(X509Certificate2 leaf)
     {
+        _leaf = leaf;
         var builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions());
         builder.WebHost.UseKestrel(k =>
         {
             // The known-header fast path may give the selector an empty name.
             // Preserve the synthetic obs-text byte instead of emitting '?'.
             k.ResponseHeaderEncodingSelector = static _ => Encoding.Latin1;
-            k.Listen(IPAddress.Loopback, 0, c => c.UseHttps(leaf));
+            k.Listen(IPAddress.Loopback, 0, c => c.UseHttps(tls =>
+                tls.ServerCertificateSelector = (_, _) => Volatile.Read(ref _leaf)));
         });
         _app = builder.Build();
         _app.Run(async ctx =>
@@ -77,7 +82,7 @@ sealed partial class Fixture : IAsyncDisposable
 
     internal void Expect(int provider, string path, string body, string? token = null, int status = 200,
         string? location = null, bool chunked = false, byte[]? raw = null, Func<HttpContext, Task>? hold = null,
-        string? postBody = null)
+        string? postBody = null, Func<HttpContext, Task>? beforeReply = null)
     {
         _steps.Enqueue(async ctx =>
         {
@@ -98,6 +103,7 @@ sealed partial class Fixture : IAsyncDisposable
                 Unexpected(ctx);
                 return;
             }
+            if (beforeReply is not null) await beforeReply(ctx);
             ctx.Response.StatusCode = status;
             ctx.Response.ContentType = "application/json; charset=utf-8";
             ctx.Response.Headers.SetCookie = "must-not-replay=1; Secure; Path=/";

@@ -20,6 +20,7 @@
     <Compile Include="../../HttpsProvider.cs" Link="HttpsProvider.cs" />
     <Compile Include="../../HttpsProvider.PlaybackInfo.cs" Link="HttpsProvider.PlaybackInfo.cs" />
     <Compile Include="../../HttpsProvider.Range.cs" Link="HttpsProvider.Range.cs" />
+    <Compile Include="../../HttpsProvider.Progress.cs" Link="HttpsProvider.Progress.cs" />
     <Compile Include="../../HttpsProvider.Catalog.cs" Link="HttpsProvider.Catalog.cs" />
     <Compile Include="../HttpsFixture.cs" Link="HttpsFixture.cs" />
     <Compile Include="../HttpsRangeCases.cs" Link="HttpsRangeCases.cs" />

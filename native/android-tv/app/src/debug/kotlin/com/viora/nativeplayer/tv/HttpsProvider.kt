@@ -19,6 +19,7 @@ import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 import okhttp3.Authenticator
 import okhttp3.Call
+import okhttp3.CacheControl
 import okhttp3.Callback
 import okhttp3.ConnectionPool
 import okhttp3.CookieJar
@@ -76,7 +77,12 @@ internal class HttpsProvider(
         val returnTo: CatalogItemsState? = null,
         val key: PlaybackReceipt = PlaybackReceipt(),
         val representation: FixtureVerifiedMediaRange.Representation? = null,
-    )
+        val progressObserved: Boolean = false,
+    ) {
+        fun afterProgress() = ReadyReceipt(route, item, source, token, returnTo, key, representation, true)
+        fun withRepresentation(media: FixtureVerifiedMediaRange.Representation) =
+            ReadyReceipt(route, item, source, token, returnTo, key, media, progressObserved)
+    }
 
     // States: a new attempt, its in-flight call, a verified selection or an
     // active account. A late response may never replace a newer selection.
@@ -306,6 +312,31 @@ internal class HttpsProvider(
         }.key
     }
 
+    /**
+     * One read-only observation of the exact catalog selection; numeric evidence
+     * never enters a player or a cache. The ReadyReceipt's owner is private and
+     * success consumes only the observation, not the selected media lease.
+     */
+    fun observeFixtureProgress(key: PlaybackReceipt): ObservedProgress {
+        if (fixture == null) reject(Problem.ENDPOINT)
+        val ready = checkedReceipt(key)
+        val owner = ready.returnTo?.owner?.active ?: reject(Problem.STALE)
+        if (ready.progressObserved) reject(Problem.STALE)
+        val route = owner.verified.route
+        val user = owner.login.user
+        val req = request(route, route.fixtureProgress(user, ready.item), ready.token ?: reject(Problem.STALE))
+            .cacheControl(CacheControl.Builder().noCache().noStore().build()).get().build()
+        return perform(ready, client.newCall(req), { reply ->
+            val bytes = read(reply, 65_536)
+            try {
+                if (reply.headers("Content-Encoding").size > 1) reject(Problem.MALFORMED)
+                ProviderWire.progress(bytes, owner.verified.server, user, ready.item.decodeToString(), ready.source)
+            } finally {
+                bytes.fill(0)
+            }
+        }, { ready.afterProgress() })
+    }
+
     // The one-byte probe is not a DataSource read. Do not return its payload,
     // tag, or a second authority handle. Only the current receipt is upgraded.
     fun captureFixtureRepresentation(key: PlaybackReceipt) {
@@ -323,9 +354,7 @@ internal class HttpsProvider(
             val accepted = readVerified(response, null, 0, 0)
             accepted.bytes.fill(0)
             accepted.media
-        }, { media ->
-            ReadyReceipt(ready.route, ready.item, ready.source, ready.token, ready.returnTo, key, media)
-        })
+        }, ready::withRepresentation)
     }
 
     // The generation's opaque receipt must still be current, never an old
