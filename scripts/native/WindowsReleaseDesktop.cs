@@ -6,6 +6,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 public static class WindowsReleaseDesktop
 {
@@ -50,6 +51,10 @@ public static class WindowsReleaseDesktop
     private static extern bool CloseHandle(IntPtr h);
     [DllImport("kernel32")]
     private static extern bool TerminateProcess(IntPtr h, int code);
+    [DllImport("kernel32", SetLastError = true)]
+    private static extern uint WaitForSingleObject(SafeWaitHandle process, uint milliseconds);
+    [DllImport("kernel32", SetLastError = true)]
+    private static extern bool GetExitCodeProcess(SafeWaitHandle process, out uint code);
     [DllImport("kernel32", SetLastError = true)]
     private static extern IntPtr CreateJobObject(IntPtr attrs, IntPtr name);
     [DllImport("kernel32", SetLastError = true)]
@@ -118,6 +123,7 @@ public static class WindowsReleaseDesktop
     public sealed class Launch : IDisposable
     {
         private IntPtr job;
+        private readonly SafeWaitHandle nativeProcess;
         private System.Threading.Timer watchdog;
         public Process Process { get; private set; }
 
@@ -159,6 +165,10 @@ public static class WindowsReleaseDesktop
                 if (!AssignProcessToJobObject(job, child.Process)) throw new Win32Exception();
                 Process = System.Diagnostics.Process.GetProcessById(child.Pid);
                 if (ResumeThread(child.Thread) == uint.MaxValue) throw new Win32Exception();
+                // Keep the original full-access handle even after the owned process exits;
+                // neither a new PID lookup nor the managed Process adapter proves the exit code.
+                nativeProcess = new SafeWaitHandle(child.Process, true);
+                child.Process = IntPtr.Zero;
                 // Bound the owned app even when an out-of-process UIA call is hung.
                 watchdog = new System.Threading.Timer(_ => CloseJob(), null, 120000, System.Threading.Timeout.Infinite);
             }
@@ -183,11 +193,37 @@ public static class WindowsReleaseDesktop
             if (handle != IntPtr.Zero) CloseHandle(handle);
         }
 
+        public int? NativeExitCode(int milliseconds)
+        {
+            if (milliseconds < 0 || milliseconds > 6000) throw new ArgumentOutOfRangeException("milliseconds");
+            var handle = nativeProcess;
+            if (handle == null || handle.IsClosed || handle.IsInvalid)
+                throw new InvalidOperationException("Missing owned process exit handle.");
+            uint result = WaitForSingleObject(handle, (uint)milliseconds);
+            if (result == 258) return null; // WAIT_TIMEOUT: do not fabricate a code.
+            if (result == uint.MaxValue) throw new Win32Exception(Marshal.GetLastWin32Error(), "Owned process wait failed.");
+            if (result != 0) throw new InvalidOperationException("Unexpected owned process wait result: " + result);
+
+            uint code;
+            if (!GetExitCodeProcess(handle, out code))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Reading owned process exit status failed.");
+            if (code == 259) throw new InvalidOperationException("Signaled process reported STILL_ACTIVE.");
+            return unchecked((int)code); // Preserve the exact NTSTATUS bits when formatting.
+        }
+
         public void Dispose()
         {
             if (watchdog != null) { watchdog.Dispose(); watchdog = null; }
             CloseJob();
-            if (Process != null) { Process.WaitForExit(3000); Process.Dispose(); Process = null; }
+            try
+            {
+                if (Process != null) Process.WaitForExit(3000);
+            }
+            finally
+            {
+                if (Process != null) { Process.Dispose(); Process = null; }
+                if (nativeProcess != null) nativeProcess.Dispose();
+            }
         }
     }
 
@@ -463,6 +499,22 @@ public static class WindowsReleaseDesktop
     {
         if (!PickerTarget(picker, pid, owner)) throw new InvalidOperationException("Expected an exact owned picker.");
         SendKey(picker, pid, owner, 0x0d); // Default Open from the proven focused File name edit.
+    }
+
+    public static bool OwnsLibraryKeyboard(IntPtr shell, int pid)
+    {
+        int thread = ThreadFor(shell, pid);
+        if (thread == 0 || GetForegroundWindow() != shell || !InputDesktopReady()) return false;
+        var gui = new GuiThread { Size = Marshal.SizeOf(typeof(GuiThread)) };
+        return GetGUIThreadInfo(thread, ref gui) && Owns(gui.Focus, pid) &&
+            (gui.Focus == shell || IsChild(shell, gui.Focus));
+    }
+
+    public static void ActivateFocusedLibraryItem(IntPtr shell, int pid)
+    {
+        if (!OwnsLibraryKeyboard(shell, pid))
+            throw new InvalidOperationException("The verified Library shell lost native keyboard focus; no Enter sent.");
+        SendKey(shell, pid, IntPtr.Zero, 0x0d);
     }
 
     private static bool LibraryClip(double[] row, double[] list, double[] shell, out Rect clip)

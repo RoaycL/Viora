@@ -304,21 +304,62 @@ function Get-PhysicalBounds($Element) {
     $r = $Element.Current.BoundingRectangle
     return ,([double[]]@($r.Left, $r.Top, $r.Right, $r.Bottom))
 }
-function Test-ExactLibraryHit([string]$RowId, [int]$X, [int]$Y) {
-    if (-not $RowId -or -not [WindowsReleaseDesktop]::OwnsLibraryPoint($shell, $appPid, $X, $Y)) { return $false }
-    $hit = [Windows.Automation.AutomationElement]::FromPoint([Windows.Point]::new($X, $Y))
-    return $null -ne $hit -and $hit.Current.ProcessId -eq $appPid -and -not $hit.Current.IsOffscreen -and
-        (($hit.GetRuntimeId() -join ',') -ceq $RowId -or (Is-UiaDescendant $hit $RowId))
+function Is-ExactLibraryRow($Row, [string]$RowId, $List, [string]$ListId) {
+    if (-not $Row -or -not $RowId -or -not $List -or -not $ListId) { return $false }
+    $rowInfo = $Row.Current
+    $listInfo = $List.Current
+    return $rowInfo.ProcessId -eq $appPid -and $listInfo.ProcessId -eq $appPid -and
+        $listInfo.ControlType -eq [Windows.Automation.ControlType]::List -and
+        $rowInfo.ControlType -eq [Windows.Automation.ControlType]::ListItem -and
+        $listInfo.IsEnabled -and -not $listInfo.IsOffscreen -and
+        $rowInfo.IsEnabled -and $rowInfo.IsKeyboardFocusable -and -not $rowInfo.IsOffscreen -and
+        ($List.GetRuntimeId() -join ',') -ceq $ListId -and
+        ($Row.GetRuntimeId() -join ',') -ceq $RowId -and (Is-UiaDescendant $Row $ListId)
 }
-function Find-ExactLibraryPoint([string]$File, [string]$RowId) {
-    if ([WindowsReleaseDesktop]::GetForegroundWindow() -ne $shell) { return }
-    $row = Get-LocalLibraryRow $File
+function Test-ExactLibraryKeyTarget([string]$File, [string]$RowId, [string]$ListId) {
+    if (-not [WindowsReleaseDesktop]::OwnsLibraryKeyboard($shell, $appPid)) { return $false }
+    $current = Get-LocalLibraryRow $File
     $list = Get-Control $shellUi ([Windows.Automation.ControlType]::List) '本地视频'
-    if (-not $row -or -not $list -or ($row.GetRuntimeId() -join ',') -cne $RowId) { return }
-    $points = [WindowsReleaseDesktop]::LibraryRowCandidates((Get-PhysicalBounds $row), (Get-PhysicalBounds $list), (Get-PhysicalBounds $shellUi))
-    for ($i = 0; $i -lt $points.Length; $i += 2) {
-        $x = $points[$i]; $y = $points[$i + 1]
-        if (Test-ExactLibraryHit $RowId $x $y) { return [pscustomobject]@{ X = $x; Y = $y } }
+    if (-not (Is-ExactLibraryRow $current $RowId $list $ListId) -or -not $current.Current.HasKeyboardFocus) { return $false }
+    $focused = [Windows.Automation.AutomationElement]::FocusedElement
+    # Enter's original XAML source must be the ListViewItem, not its TextBlock
+    # or an adjacent button. Require exact runtime ID from Microsoft's UIA focus readback.
+    return $null -ne $focused -and $focused.Current.ProcessId -eq $appPid -and
+        $focused.Current.ControlType -eq [Windows.Automation.ControlType]::ListItem -and
+        $focused.Current.IsEnabled -and -not $focused.Current.IsOffscreen -and $focused.Current.HasKeyboardFocus -and
+        ($focused.GetRuntimeId() -join ',') -ceq $RowId -and (Is-UiaDescendant $focused $ListId)
+}
+function Write-LibraryFocusDiagnostic([string]$Phase, $Row, $List) {
+    if (-not [WindowsReleaseDesktop]::Owns($shell, $appPid) -or [WindowsReleaseDesktop]::GetForegroundWindow() -ne $shell) {
+        Write-Host "Release UI: Library $Phase foreground-owner=false"
+        return
+    }
+    $native = [WindowsReleaseDesktop]::OwnsLibraryKeyboard($shell, $appPid)
+    try {
+        if ($null -eq $Row -or $null -eq $List -or $Row.Current.ProcessId -ne $appPid -or $List.Current.ProcessId -ne $appPid) {
+            Write-Host "Release UI: Library $Phase native-focus=$native owned-row=false"
+            return
+        }
+        $kind = 'not-owned'
+        $focus = [Windows.Automation.AutomationElement]::FocusedElement
+        if ($null -ne $focus -and $focus.Current.ProcessId -eq $appPid -and
+            (Is-UiaDescendant $focus ($shellUi.GetRuntimeId() -join ','))) {
+            switch ($focus.Current.ControlType) {
+                ([Windows.Automation.ControlType]::ListItem) { $kind = 'list-item'; break }
+                ([Windows.Automation.ControlType]::List) { $kind = 'list'; break }
+                ([Windows.Automation.ControlType]::Button) { $kind = 'button'; break }
+                ([Windows.Automation.ControlType]::Text) { $kind = 'text'; break }
+                default { $kind = 'other' }
+            }
+        }
+        $clip = [WindowsReleaseDesktop]::LibraryRowCandidates((Get-PhysicalBounds $Row), (Get-PhysicalBounds $List), (Get-PhysicalBounds $shellUi))
+        $rowInfo = $Row.Current
+        # Report booleans and fixed type categories only, never labels, IDs or coordinates.
+        Write-Host ("Release UI: Library $Phase native-focus=$native row-focusable=$($rowInfo.IsKeyboardFocusable)" +
+            " row-enabled=$($rowInfo.IsEnabled) row-offscreen=$($rowInfo.IsOffscreen) row-has-focus=$($rowInfo.HasKeyboardFocus)" +
+            " clip-has-pixels=$($clip.Length -gt 0) uia-focus-kind=$kind")
+    } catch {
+        Write-Host "Release UI: Library $Phase native-focus=$native UIA observation unavailable"
     }
 }
 function Write-OwnedWindowDiagnostic {
@@ -399,7 +440,8 @@ function Assert-SavedSeek([string[]]$Roots) {
     }
 }
 
-function Format-SeekImportExit([int]$ExitCode) {
+function Format-NativeShellExit($ExitCode) {
+    if ($ExitCode -isnot [int] -or $ExitCode -eq 259) { throw 'Missing or invalid native shell exit status.' }
     $hex = '0x{0:X8}' -f $ExitCode
     $kind = switch -CaseSensitive ($hex) {
         '0x00000000' { 'zero'; break }
@@ -413,34 +455,35 @@ function Format-SeekImportExit([int]$ExitCode) {
     return "$ExitCode ($hex, $kind)"
 }
 
-function Close-FirstSeekImportShell([Diagnostics.Stopwatch]$LaunchAge) {
-    $app = $job.Process
+function Close-NativeShell([ValidateSet('First SeekImport shell','Reopened SeekImport shell','Library shell')][string]$Label, [Diagnostics.Stopwatch]$LaunchAge) {
     $owned = [WindowsReleaseDesktop]::Owns($shell, $appPid)
     $foreground = [WindowsReleaseDesktop]::GetForegroundWindow() -eq $shell
     $state = "owned=$owned; foreground=$foreground"
-    if ($app.HasExited) {
-        throw "First SeekImport shell exited before WM_CLOSE: $(Format-SeekImportExit $app.ExitCode); $state."
+    $code = $job.NativeExitCode(0)
+    if ($null -ne $code) {
+        throw "$label exited before WM_CLOSE: $(Format-NativeShellExit $code); $state."
     }
-    if (-not $owned) { throw "First SeekImport shell HWND is no longer process-owned; $state. No close sent." }
+    if (-not $owned) { throw "$label HWND is no longer process-owned; $state. No close sent." }
     # Keep the observed exit strictly before Launch's 120s kill-on-close watchdog.
-    if ($LaunchAge.ElapsedMilliseconds -ge 114000) { throw 'First SeekImport shell has no safe close budget before its watchdog.' }
+    if ($LaunchAge.ElapsedMilliseconds -ge 114000) { throw "$label has no safe close budget before its watchdog." }
     $closeAge = [Diagnostics.Stopwatch]::StartNew()
     if (-not [WindowsReleaseDesktop]::Close($shell, $appPid)) {
         $afterOwned = [WindowsReleaseDesktop]::Owns($shell, $appPid)
-        $exit = if ($app.HasExited) { Format-SeekImportExit $app.ExitCode } else { 'still running' }
-        throw "First SeekImport shell WM_CLOSE was not posted; $state; ownedAfter=$afterOwned; process=$exit."
+        $code = $job.NativeExitCode(0)
+        $exit = if ($null -ne $code) { Format-NativeShellExit $code } else { 'still running' }
+        throw "$label WM_CLOSE was not posted; $state; ownedAfter=$afterOwned; process=$exit."
     }
-    if (-not $app.WaitForExit(6000)) {
+    $code = $job.NativeExitCode(6000)
+    if ($null -eq $code) {
         $afterOwned = [WindowsReleaseDesktop]::Owns($shell, $appPid)
-        throw "First SeekImport shell accepted WM_CLOSE but did not exit within 6000 ms; $state; ownedAfter=$afterOwned."
+        throw "$label accepted WM_CLOSE but did not exit within 6000 ms; $state; ownedAfter=$afterOwned."
     }
-    $code = $app.ExitCode
-    $exit = Format-SeekImportExit $code
+    $exit = Format-NativeShellExit $code
     if ($code -ne 0) {
-        throw "First SeekImport shell exited after WM_CLOSE with $exit in $($closeAge.ElapsedMilliseconds) ms; $state."
+        throw "$label exited after WM_CLOSE with $exit in $($closeAge.ElapsedMilliseconds) ms; $state."
     }
-    if ($LaunchAge.ElapsedMilliseconds -ge 120000) { throw 'First SeekImport exit cannot be distinguished from watchdog cleanup.' }
-    Write-Host "Release UI: first SeekImport shell exited normally with $exit after WM_CLOSE in $($closeAge.ElapsedMilliseconds) ms."
+    if ($LaunchAge.ElapsedMilliseconds -ge 120000) { throw "$label exit cannot be distinguished from watchdog cleanup." }
+    Write-Host "Release UI: $label exited normally with native status $exit after WM_CLOSE in $($closeAge.ElapsedMilliseconds) ms."
 }
 
 $scratch = Join-Path $env:RUNNER_TEMP ("viora-release-ui-" + [Guid]::NewGuid().ToString('N'))
@@ -499,10 +542,11 @@ try {
             }
             Wait-SelectedStep 15
             Assert-SavedSeek $roots
-            Close-FirstSeekImportShell $launchAge
+            Close-NativeShell 'First SeekImport shell' $launchAge
             $job.Dispose()
             $job = $null
 
+            $launchAge = [Diagnostics.Stopwatch]::StartNew()
             $job = [WindowsReleaseDesktop+Launch]::new($exe, $stage, $scratch)
             $appPid = $job.Process.Id
             $shell = Wait-For 'new native SeekImport process after exit' 20000 { Get-ExactWindow 'Viora · 原生预览' }
@@ -511,13 +555,13 @@ try {
             Open-SeekSettings
             Wait-SelectedStep 15
             Assert-SavedSeek $roots
-            if (-not [WindowsReleaseDesktop]::Close($shell, $appPid) -or -not $job.Process.WaitForExit(6000) -or
-                $job.Process.ExitCode -ne 0) { throw 'Reopened SeekImport shell did not exit normally.' }
+            Close-NativeShell 'Reopened SeekImport shell' $launchAge
         } catch {
             throw "SeekImport UI: $($_.Exception.Message)"
         }
     } else {
         [IO.File]::WriteAllBytes($sample, $clip)
+        $launchAge = [Diagnostics.Stopwatch]::StartNew()
         $job = [WindowsReleaseDesktop+Launch]::new((Join-Path $stage 'Viora.Native.Windows.exe'), $stage, $scratch)
         $appPid = $job.Process.Id
         $shell = Wait-For 'ordinary Release shell' 20000 { Get-ExactWindow 'Viora · 原生预览' }
@@ -532,28 +576,30 @@ try {
         Select-OwnedFile $shell $initial $sample
         $sampleName = [IO.Path]::GetFileName($sample)
         $row = Wait-For 'exact synthetic video row in Library' 6000 { Get-LocalLibraryRow $sampleName }
+        $list = Wait-For 'visible native local video list' 3000 { Get-Control $shellUi ([Windows.Automation.ControlType]::List) '本地视频' }
         $rowId = $row.GetRuntimeId() -join ','
-        if (-not $rowId -or [WindowsReleaseDesktop]::GetForegroundWindow() -ne $shell) {
-            throw 'The exact synthetic Library row is not in the foreground shell.'
+        $listId = $list.GetRuntimeId() -join ','
+        Write-LibraryFocusDiagnostic 'before focus' $row $list
+        if ([WindowsReleaseDesktop]::GetForegroundWindow() -ne $shell -or
+            -not (Is-ExactLibraryRow $row $rowId $list $listId)) {
+            throw 'The exact synthetic ListItem cannot be focused in the owned Library; no Enter sent.'
         }
-        # The ListItem UIA provider may not supply a clickable point. Discover a
-        # visible point from its clipped rectangle but never click by geometry alone.
-        $point = Wait-For 'visible exact Library row hit in the owned shell' 4000 {
-            Find-ExactLibraryPoint $sampleName $rowId
+        # WinUI routes Enter from a focused ListViewItem to ItemClick when
+        # IsItemClickEnabled=true. Use only this normal keyboard route, not pointer fallback.
+        try {
+            Focus-Control 'exact synthetic Library ListItem' $shell $row
+            $null = Wait-For 'same exact focused Library ListItem and native shell focus' 3000 {
+                Test-ExactLibraryKeyTarget $sampleName $rowId $listId
+            }
+            if (-not (Test-ExactLibraryKeyTarget $sampleName $rowId $listId)) {
+                throw 'Exact Library ListItem or native keyboard focus changed before Enter.'
+            }
+        } catch {
+            Write-LibraryFocusDiagnostic 'focus rejected' $row $list
+            throw
         }
-        [WindowsReleaseDesktop]::PointAtLibraryRow($shell, $appPid, $point.X, $point.Y)
-        # A real pointer move can change rail layout. Reacquire and hit-test the
-        # exact original row again before sending one click, never retry the click.
-        $null = Wait-For 'same Library row under the pointer after move' 2500 {
-            $after = Get-LocalLibraryRow $sampleName
-            $list = Get-Control $shellUi ([Windows.Automation.ControlType]::List) '本地视频'
-            $after -and $list -and ($after.GetRuntimeId() -join ',') -ceq $rowId -and
-                [WindowsReleaseDesktop]::IsWithinLibraryClip($point.X, $point.Y,
-                    (Get-PhysicalBounds $after), (Get-PhysicalBounds $list), (Get-PhysicalBounds $shellUi)) -and
-                (Test-ExactLibraryHit $rowId $point.X $point.Y)
-        }
-        Write-Host 'Release UI: exact synthetic Library row hit reverified after moving pointer; one click'
-        [WindowsReleaseDesktop]::ClickLibraryRow($shell, $appPid, $point.X, $point.Y)
+        Write-Host 'Release UI: exact synthetic Library ListItem and native keyboard focus verified; one Enter'
+        [WindowsReleaseDesktop]::ActivateFocusedLibraryItem($shell, $appPid)
         try { $player = Wait-For 'native player window from Library' 10000 { Get-ExactWindow 'Viora · 本地播放预览' } }
         catch { Write-OwnedWindowDiagnostic; throw }
         if ($player -eq $shell) { throw 'Expected the separate native player from Library.' }
@@ -582,9 +628,7 @@ try {
             [WindowsReleaseDesktop]::GetForegroundWindow() -eq $shell -and
             ($null -ne (Get-LocalLibraryRow $sampleName))
         }
-        if (-not [WindowsReleaseDesktop]::Close($shell, $appPid) -or -not $job.Process.WaitForExit(6000) -or $job.Process.ExitCode -ne 0) {
-            throw 'The Release app did not exit normally.'
-        }
+        Close-NativeShell 'Library shell' $launchAge
     }
 } finally {
     # CI must also give the step a hard timeout: UIA polling cannot interrupt an
