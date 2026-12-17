@@ -38,6 +38,10 @@ PUBLIC = PREFIX + "/System/Info/Public"
 LOGIN = PREFIX + "/Users/AuthenticateByName"
 METADATA = PREFIX + "/Items/film-tv/PlaybackInfo?UserId=fixture-user-tv&IsPlayback=false&AutoOpenLiveStream=false"
 STREAM = PREFIX + "/Videos/film-tv/stream.mp4?Static=true&MediaSourceId=clip-tv"
+CAPTION = PREFIX + "/Videos/film-tv/clip-tv/Subtitles/2/Stream.vtt"
+CAPTION_MODES = ("valid", "malformed")
+CAPTION_VALID = b"WEBVTT\n\n00:00:00.000 --> 00:00:07.000\nTV provider caption\n\n"
+CAPTION_BAD = CAPTION_VALID + b"STYLE\n::cue { color: red; }\n\n"
 SEEK = "/fixture/test/seek"
 IDENTITY = 'MediaBrowser Client="Viora", Device="TV", DeviceId="fixture-tv-decoder", Version="1"'
 TOKEN = "fixture-tv-token"
@@ -424,8 +428,10 @@ def merge_span(spans, first, last):
 
 
 class CatalogPlaybackHost(CatalogHost):
-    def __init__(self, context, device_port, sample, verified=False, handler=None):
+    def __init__(self, context, device_port, sample, verified=False, handler=None, caption=None):
         super().__init__(context, device_port, "playback", sample, handler or CatalogPlaybackRequest, verified)
+        self.caption = caption
+        self.captions = 0
         self.metadata = 0
         self.media_ranges = 0
         self.fresh_bytes = 0
@@ -435,11 +441,24 @@ class CatalogPlaybackHost(CatalogHost):
         report = super().summary(stopped)
         report.update(metadata=self.metadata, media_ranges=self.media_ranges, fresh_bytes=self.fresh_bytes)
         report["passed"] = report["passed"] and self.metadata == 1 and self.fresh_bytes > 0
+        if self.caption:
+            report.update(caption=self.caption, captions=self.captions)
+            report["passed"] = report["passed"] and self.captions == 1
         return self.verified_summary(report)
 
 
 class CatalogPlaybackRequest(CatalogRequest):
     def dispatch(self):
+        if self.path == CAPTION and self.server.caption:
+            state = self.server
+            if (self.command != "GET" or state.metadata != 1 or state.probes != 1 or state.captions
+                    or state.media_ranges or not self.valid_envelope() or not self.authorized(TOKEN, "text/vtt")
+                    or not self.single("Connection", "close") or not self.single("Content-Length", None)
+                    or any(self.headers.get_all(h) for h in ("Range", "If-Range"))):
+                return self.send_error(400)
+            state.captions = 1
+            data = CAPTION_VALID if state.caption == "valid" else CAPTION_BAD
+            return self.reply(200, data, (("Content-Type", "text/vtt; charset=utf-8"),))
         if self.path not in (METADATA, STREAM):
             return super().dispatch()
         state = self.server
@@ -559,7 +578,10 @@ def main():
                         help="catalog scenario; omit to use the decoder fixture")
     parser.add_argument("--verified", action="store_true", help="one negotiated representation probe before decode")
     parser.add_argument("--resume", choices=RESUME_MODES, help="separate read-only catalog resume scenario")
+    parser.add_argument("--caption", choices=CAPTION_MODES, help="separate optional catalog WebVTT scenario")
     args = parser.parse_args()
+    if args.caption is not None and (args.catalog != "playback" or not args.verified or args.resume is not None):
+        parser.error(None)
     if args.resume is not None and (args.catalog != "playback" or not args.verified):
         parser.error(None)
     if args.verified and args.catalog not in (None, "playback"):
@@ -582,7 +604,7 @@ def main():
         if args.resume is not None:
             host = ResumePlaybackHost(context, args.device_port, sample, args.resume)
         elif args.catalog == "playback":
-            host = CatalogPlaybackHost(context, args.device_port, sample, args.verified)
+            host = CatalogPlaybackHost(context, args.device_port, sample, args.verified, caption=args.caption)
         elif args.catalog:
             host = CatalogHost(context, args.device_port, args.catalog)
         else:

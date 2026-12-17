@@ -17,7 +17,7 @@ import tv_https_fixture as fixture
 
 @unittest.skipUnless(sys.platform == "linux" and shutil.which("openssl"), "Linux OpenSSL fixture")
 class HttpsFixtureTests(unittest.TestCase):
-    def launch(self, timeout=10, catalog=None, verified=False, resume=None):
+    def launch(self, timeout=10, catalog=None, verified=False, resume=None, caption=None):
         # The test mimics an alternate device authority without any device dependency.
         script = Path(fixture.__file__)
         args = [sys.executable, "-B", script, "--timeout", str(timeout), "--device-port", "17432"]
@@ -27,6 +27,8 @@ class HttpsFixtureTests(unittest.TestCase):
             args.append("--verified")
         if resume:
             args.extend(("--resume", resume))
+        if caption:
+            args.extend(("--caption", caption))
         self.server = subprocess.Popen(
             args,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -420,6 +422,40 @@ class HttpsFixtureTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual((report["progress"], report["media_ranges"], report["probes"], report["rejected"]),
                          (1, 0, 0, 4))
+        self.assertFalse(report["passed"])
+
+    def caption(self, path=fixture.CAPTION):
+        return self.exchange("GET", path, **self.auth, Accept="text/vtt", Connection="close")
+
+    def test_optional_catalog_caption_keeps_verified_mp4_in_both_fixture_modes(self):
+        for mode, expected in (("valid", fixture.CAPTION_VALID), ("malformed", fixture.CAPTION_BAD)):
+            with self.subTest(mode=mode):
+                self.launch(catalog="playback", verified=True, caption=mode)
+                self.playback_pages()
+                self.assert_versions()
+                self.assertEqual(self.verified_probe()[0], 206)
+                status, fields, payload = self.caption()
+                self.assertEqual((status, fields["Content-Type"], payload), (200, "text/vtt; charset=utf-8", expected))
+                self.assertEqual(self.media(0, 31, **{"If-Range": fixture.VERIFIED_ETAG})[0], 206)
+                code, report = self.finish()
+                self.assertEqual(code, 0)
+                self.assertEqual((report["caption"], report["captions"], report["media_ranges"], report["rejected"]),
+                                 (mode, 1, 1, 0))
+                self.assertTrue(report["passed"])
+
+    def test_catalog_caption_rejects_wrong_version_and_repeat_without_changing_mp4(self):
+        self.launch(catalog="playback", verified=True, caption="valid")
+        self.playback_pages()
+        self.assert_versions()
+        self.assertEqual(self.caption()[0], 400)
+        self.assertEqual(self.verified_probe()[0], 206)
+        self.assertEqual(self.caption(fixture.CAPTION.replace("clip-tv", "clip-other"))[0], 400)
+        self.assertEqual(self.caption()[0], 200)
+        self.assertEqual(self.caption()[0], 400)
+        self.assertEqual(self.media(0, 31, **{"If-Range": fixture.VERIFIED_ETAG})[0], 206)
+        code, report = self.finish()
+        self.assertEqual(code, 1)
+        self.assertEqual((report["captions"], report["media_ranges"], report["rejected"]), (1, 1, 3))
         self.assertFalse(report["passed"])
 
     def test_catalog_playback_requires_exact_selected_range_and_counts_unique_bytes(self):

@@ -80,7 +80,7 @@ class HttpsProviderTest {
 
     private class Reply(
         val body: String, val code: Int = 200, val chunked: Boolean = false, val slow: Boolean = false,
-        val finished: CountDownLatch? = null,
+        val finished: CountDownLatch? = null, val contentType: String = "application/json",
     )
 
     private class Server(keys: KeyStore = good, concurrent: Boolean = false) : AutoCloseable {
@@ -99,8 +99,8 @@ class HttpsProviderTest {
         private val executor = if (concurrent) Executors.newFixedThreadPool(4) else null
         val base = "https://127.0.0.1:" + server.address.port
         private val local = HttpsProvider.Loopback(server.address.port, keys.getCertificate("host") as X509Certificate)
-        fun client(ms: Long = 5_000, verified: Boolean = false) =
-            HttpsProvider("synthetic", ms, HttpsProvider.Loopback(local.port, local.anchor, verified))
+        fun client(ms: Long = 5_000, verified: Boolean = false, caption: Boolean = false) =
+            HttpsProvider("synthetic", ms, HttpsProvider.Loopback(local.port, local.anchor, verified, caption))
 
         init {
             val factory = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
@@ -122,7 +122,7 @@ class HttpsProviderTest {
                     }
                     val reply = respond(path)
                     val bytes = reply.body.toByteArray()
-                    it.responseHeaders.set("Content-Type", "application/json")
+                    it.responseHeaders.set("Content-Type", reply.contentType)
                     it.responseHeaders.set("Set-Cookie", "server_cookie=never_send; Path=/")
                     if (reply.code in 300..399) it.responseHeaders.set("Location", "$base/trap")
                     if (reply.code == 503) it.responseHeaders.set("Retry-After", "0")
@@ -895,7 +895,7 @@ class HttpsProviderTest {
 
     private fun catalogProgressReceipt(
         host: Server, api: HttpsProvider, provider: Int = 1, account: String = "fixture-user-tv",
-        mount: String = "/fixture",
+        mount: String = "/fixture", selected: Int = 1,
     ): HttpsProvider.PlaybackReceipt {
         val found = api.discover(host.base + mount, provider)
         val signedIn = api.login(found, account, "fixture-password-tv".toCharArray())
@@ -903,8 +903,65 @@ class HttpsProviderTest {
         check(rows.first().title == rows.last().title)
         val sources = api.catalogSources(rows.last())
         check(sources.map { it.title } == listOf("备用", "标准"))
-        return api.catalogPlayback(sources.last())
+        return api.catalogPlayback(sources[selected])
     }
+
+    @Test fun optionalCatalogCaptionFailureKeepsItsExactVerifiedMediaReceipt() {
+        val cases = listOf(
+            Reply("WEBVTT\n\n00:00:00.000 --> 00:00:07.000\nfirst\n\nSTYLE\ninvalid\n\n",
+                contentType = "text/vtt; charset=utf-8"),
+            Reply("", code = 401, contentType = "text/vtt; charset=utf-8"),
+            Reply("", code = 302, contentType = "text/vtt; charset=utf-8"),
+            Reply("", code = 503, contentType = "text/vtt; charset=utf-8"),
+        )
+        for (denied in cases) Server().use { host -> host.client(verified = true, caption = true).use { api ->
+            val catalog = catalogFixture(host)
+            host.respond = { path -> if (path == FixtureCatalogCaption.PATH) denied else catalog(path) }
+            host.rangeResponse = { request ->
+                val (first, last) = request.requestHeaders.getFirst("Range").removePrefix("bytes=").split('-').map(String::toInt)
+                negotiatedReply(request, first, last, fixtureMedia)
+            }
+            val key = catalogProgressReceipt(host, api)
+            val before = host.calls.size
+            assertNull(api.readFixtureCaption(key)) // No probe or authentication exchange for caption yet.
+            assertEquals(before, host.calls.size)
+            api.captureFixtureRepresentation(key)
+            assertTrue(api.hasFixtureCaption(key))
+            assertNull(api.readFixtureCaption(key))
+            val index = host.calls.indexOf("GET " + FixtureCatalogCaption.PATH)
+            assertTrue(index >= 0)
+            assertEquals("fixture-tv-token", host.headers[index]["X-Emby-Token"]!!.single())
+            assertEquals("text/vtt", host.headers[index]["Accept"]!!.single())
+            assertNull(host.headers[index]["Range"])
+            assertNull(host.headers[index]["Cookie"])
+            assertTrue(!api.hasFixtureCaption(key))
+            assertNull(api.readFixtureCaption(key))
+            assertTrue(api.hasPlaybackReceipt(key))
+            assertArrayEquals(fixtureMedia.copyOfRange(0, 32), api.readFixtureRange(key, 0, 31))
+            assertEquals(1, host.calls.count { it == "GET " + FixtureCatalogCaption.PATH })
+            assertTrue(host.calls.none { it.endsWith("/trap") })
+        } }
+    }
+
+    @Test fun optionalCatalogCaptionCannotFollowWrongVersionOrRevokedOwner() =
+        Server().use { host -> host.client(verified = true, caption = true).use { api ->
+            catalogFixture(host)
+            host.rangeResponse = { request ->
+                val (first, last) = request.requestHeaders.getFirst("Range").removePrefix("bytes=").split('-').map(String::toInt)
+                negotiatedReply(request, first, last, fixtureMedia)
+            }
+            val wrong = catalogProgressReceipt(host, api, selected = 0)
+            api.captureFixtureRepresentation(wrong)
+            assertTrue(!api.hasFixtureCaption(wrong))
+            assertNull(api.readFixtureCaption(wrong))
+            assertArrayEquals(fixtureMedia.copyOfRange(0, 32), api.readFixtureRange(wrong, 0, 31))
+            val selected = catalogProgressReceipt(host, api)
+            api.captureFixtureRepresentation(selected)
+            api.revokeFixtureReceipt(selected)
+            assertNull(api.readFixtureCaption(selected))
+            assertNull(api.readFixtureCaption(wrong))
+            assertTrue(host.calls.none { it.endsWith(FixtureCatalogCaption.PATH) })
+        } }
 
     @Test fun oneProgressGetUsesExactAuthenticatedCatalogReceiptForBothProviders() {
         for (provider in 1..2) Server().use { host -> host.client().use { api ->
