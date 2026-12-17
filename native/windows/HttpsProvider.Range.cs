@@ -81,6 +81,18 @@ internal static partial class ProviderDiscovery
             }
         }
 
+        // Recheck authorization while the decoder-facing buffer is published, not
+        // only when its last network read finished.
+        internal void PublishMediaBytes(Account account, PlaybackReceipt receipt, CancellationToken cancel, Action publish)
+        {
+            lock (_gate)
+            {
+                RequirePlayback(account, receipt);
+                cancel.ThrowIfCancellationRequested();
+                publish();
+            }
+        }
+
         private async Task<byte[]> ReceiveRangeAsync(Uri target, long first, long last, string token, CancellationToken cancel)
         {
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancel);

@@ -49,6 +49,9 @@ public final class NativePlaybackSmoke extends Instrumentation {
     private String subtitlePhase;
     private String audioPhase;
     private String searchPhase;
+    private String httpsPhase;
+    private String httpsPort;
+    private String httpsCert;
     private String downloadPhase;
     private String downloadId;
     private final AtomicReference<Runnable> beforePlaybackCreate = new AtomicReference<>();
@@ -79,6 +82,12 @@ public final class NativePlaybackSmoke extends Instrumentation {
             downloadPhase = arguments.getString("downloadPhase", "");
             downloadId = arguments.getString("downloadId");
         }
+        if (arguments != null && (arguments.containsKey("httpsDecodePhase") ||
+                arguments.containsKey("vioraHttpsPort") || arguments.containsKey("vioraHttpsCert"))) {
+            httpsPhase = arguments.getString("httpsDecodePhase", "");
+            httpsPort = arguments.getString("vioraHttpsPort", "");
+            httpsCert = arguments.getString("vioraHttpsCert", "");
+        }
         start();
     }
 
@@ -87,6 +96,17 @@ public final class NativePlaybackSmoke extends Instrumentation {
     @Override public void onStart() {
         var result = new Bundle();
         try {
+            if (httpsPort != null) {
+                phase = "synthetic HTTPS decoder and seek";
+                require("verify".equals(httpsPhase) && searchPhase == null && audioPhase == null &&
+                        subtitlePhase == null && downloadPhase == null && handoffPort == null,
+                        "expected an isolated HTTPS probe");
+                HttpsDecodeSmoke.run(this, httpsPort, httpsCert);
+                result.putString("viora_https_decode", "passed");
+                result.putString("viora_https_seek", "passed");
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             if (searchPhase != null) {
                 phase = "loaded catalog search";
                 require("verify".equals(searchPhase) && audioPhase == null && subtitlePhase == null &&

@@ -617,4 +617,52 @@ class HttpsProviderTest {
         fails(Problem.STALE) { api.readFixtureRange(receipt, 300_201, 300_211) }
         assertEquals(1, host.calls.count { "/stream.mp4?" in it })
     }
+    @Test fun cancellingOneFixtureOpenPreservesTheReceiptForASubsequentRead() = Server().use { host ->
+        val api = host.client()
+        val receipt = rangeScope(host, api)
+        val firstOpen = HttpsProvider.FixtureRead()
+        val nextOpen = HttpsProvider.FixtureRead()
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        host.rangeResponse = {
+            if (it.requestHeaders.getFirst("Range") == "bytes=300201-300211") {
+                entered.countDown()
+                resume.await(4, SECONDS)
+                rangeReply(it, 300_201, 300_211)
+            } else rangeReply(it, 699_201, 699_211)
+        }
+        val pending = CompletableFuture.runAsync {
+            fails(Problem.STALE) { api.readFixtureRange(receipt, 300_201, 300_211, firstOpen) }
+        }
+        try {
+            assertTrue(entered.await(4, SECONDS))
+            api.cancelFixtureRead(nextOpen)
+            assertTrue(!pending.isDone)
+            api.cancelFixtureRead(firstOpen)
+            pending.get(5, SECONDS)
+            assertTrue(api.hasPlaybackReceipt(receipt))
+        } finally {
+            resume.countDown()
+        }
+        val bytes = api.readFixtureRange(receipt, 699_201, 699_211, HttpsProvider.FixtureRead())
+        assertArrayEquals(fixtureMedia.copyOfRange(699_201, 699_212), bytes)
+        api.revokeFixtureReceipt(receipt)
+        fails(Problem.STALE) { api.readFixtureRange(receipt, 699_201, 699_211) }
+        assertEquals(2, host.calls.count { "/stream.mp4?" in it })
+    }
+
+    @Test fun retiringAnOldFixtureOwnerCannotRevokeTheNewReceipt() = Server().use { host ->
+        val api = host.client()
+        val old = rangeScope(host, api)
+        val latest = rangeScope(host, api)
+        api.revokeFixtureReceipt(old)
+        assertTrue(api.hasPlaybackReceipt(latest))
+        val cancelled = HttpsProvider.FixtureRead()
+        api.cancelFixtureRead(cancelled)
+        val before = host.calls.size
+        fails(Problem.STALE) { api.readFixtureRange(latest, 0, 9, cancelled) }
+        assertEquals(before, host.calls.size)
+        assertTrue(api.hasPlaybackReceipt(latest))
+    }
+
 }

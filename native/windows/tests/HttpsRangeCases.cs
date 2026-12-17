@@ -30,7 +30,7 @@ internal static class HttpsRangeCases
         if (!ok) throw new InvalidOperationException("Synthetic HTTPS Range verification failed.");
     }
 
-    private static byte[] Sample(string path)
+    internal static byte[] Sample(string path)
     {
         using var file = File.OpenRead(path);
         var b64 = new byte[96 * 1024 + 1];

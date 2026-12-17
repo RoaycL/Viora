@@ -45,6 +45,11 @@ internal class HttpsProvider(
     class Discovery
     class Session
     class PlaybackReceipt
+    class FixtureRead {
+        internal val cancelled = AtomicBoolean()
+    }
+
+    private class Flight(val call: Call, val expected: Any, val read: FixtureRead?)
 
     private class Verified(val route: ProviderPaths.Route, val server: String, val key: Discovery = Discovery())
     private class Active(val verified: Verified, val login: ProviderWire.Login, val key: Session = Session()) {
@@ -103,7 +108,7 @@ internal class HttpsProvider(
 
     fun discover(base: String, provider: Int): Discovery {
         val attempt = Any()
-        (state.getAndSet(attempt) as? Call)?.cancel()
+        (state.getAndSet(attempt) as? Flight)?.call?.cancel()
         val route = route(base, provider)
         val verified = exchange(attempt, request(route, route.publicInfo()).build(), 32_768) {
             Verified(route, ProviderWire.server(it, provider))
@@ -160,7 +165,7 @@ internal class HttpsProvider(
     // Ordinary metadata probes (without an injected Loopback) cannot read bytes.
     fun hasPlaybackReceipt(key: PlaybackReceipt): Boolean = (state.get() as? ReadyReceipt)?.key === key
 
-    fun readFixtureRange(key: PlaybackReceipt, first: Long, last: Long): ByteArray {
+    fun readFixtureRange(key: PlaybackReceipt, first: Long, last: Long, read: FixtureRead? = null): ByteArray {
         val client = rangeClient ?: reject(Problem.ENDPOINT)
         val ready = state.get() as? ReadyReceipt ?: reject(Problem.STALE)
         if (ready.key !== key) reject(Problem.STALE)
@@ -172,11 +177,31 @@ internal class HttpsProvider(
             .header("Range", "bytes=$first-$last")
             .header("If-Range", FixtureMediaRange.ETAG)
             .build()
-        return perform(ready, client.newCall(request), { FixtureMediaRange.read(it, first, last) }, { ready })
+        return perform(ready, client.newCall(request), { FixtureMediaRange.read(it, first, last) }, { ready }, read)
+    }
+
+    // The DataSource closes individual opens on seek. Cancellation retires
+    // only their read, not the receipt which authorizes a later open.
+    fun cancelFixtureRead(key: FixtureRead) {
+        key.cancelled.set(true)
+        val running = state.get() as? Flight ?: return
+        if (running.read === key) running.call.cancel()
+    }
+
+    fun revokeFixtureReceipt(key: PlaybackReceipt) {
+        while (true) {
+            val current = state.get()
+            val bound = ((current as? Flight)?.expected ?: current) as? ReadyReceipt ?: return
+            if (bound.key !== key) return
+            if (state.compareAndSet(current, null)) {
+                (current as? Flight)?.call?.cancel()
+                return
+            }
+        }
     }
 
     override fun close() {
-        (state.getAndSet(null) as? Call)?.cancel()
+        (state.getAndSet(null) as? Flight)?.call?.cancel()
     }
 
     private fun route(base: String, provider: Int): ProviderPaths.Route {
@@ -222,10 +247,13 @@ internal class HttpsProvider(
     }
 
     private fun <T : Any> perform(
-        expected: Any, call: Call, receive: (Response) -> T, publish: (T) -> Any?,
+        expected: Any, call: Call, receive: (Response) -> T, publish: (T) -> Any?, read: FixtureRead? = null,
     ): T {
-        if (!state.compareAndSet(expected, call)) reject(Problem.STALE)
+        if (read?.cancelled?.get() == true) reject(Problem.STALE)
+        val flight = Flight(call, expected, read)
+        if (!state.compareAndSet(expected, flight)) reject(Problem.STALE)
         try {
+            if (read?.cancelled?.get() == true) reject(Problem.STALE)
             // Bound the caller even if the platform resolver blocks past callTimeout.
             val pending = CompletableFuture<T>()
             call.enqueue(object : Callback {
@@ -239,11 +267,15 @@ internal class HttpsProvider(
                 }
             })
             val result = pending.get(timeoutMs, TimeUnit.MILLISECONDS)
-            if (!state.compareAndSet(call, publish(result))) reject(Problem.STALE)
+            if (read?.cancelled?.get() == true) reject(Problem.STALE)
+            if (!state.compareAndSet(flight, publish(result))) reject(Problem.STALE)
+            if (read?.cancelled?.get() == true) reject(Problem.STALE)
             return result
         } catch (error: Exception) {
-            if (!state.compareAndSet(call, null)) reject(Problem.STALE)
+            val reopening = read?.cancelled?.get() == true
+            if (!state.compareAndSet(flight, if (reopening) expected else null)) reject(Problem.STALE)
             call.cancel()
+            if (reopening) reject(Problem.STALE)
             when (val cause = if (error is ExecutionException) error.cause else error) {
                 is ProviderFailure -> throw cause
                 is SSLException -> reject(Problem.TLS)

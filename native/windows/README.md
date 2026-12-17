@@ -74,6 +74,14 @@ dotnet run --file native/windows/tests/VerifyHttpsLogin.cs -- native/core/target
 
 附加参数 `native/fixtures/https-range-sample.mp4.gz.b64` 可运行 `viora_https_range=passed` 验收。它使用当前选择的一次有效元数据回执，只向同一合成服务器请求有界 MP4 区间。验证响应头和固定总长、ETag 及完整响应体后才返回字节；不跟随重定向，不退回整片下载。测试还比对多个不相邻区间和片尾到固定样片；不执行播放，不连接真实设备。
 
+有 Windows 媒体组件的 CI 主机另可运行原生解码探针：
+
+```powershell
+dotnet run --project native/windows/tests/FrameProbe/FrameProbe.csproj -- native/core/target/release/viora_core.dll --https-range-decoder native/fixtures/https-range-sample.mp4.gz.b64
+```
+
+`viora_https_decoder=passed` 要求 Windows MediaPlayer 解出非空帧、跳转到 6.25 秒附近、再次解出非空帧，并且跳转后首次读取目标附近尚未取过的字节。如果解码器提前读完这段，不算验证通过。探针只保留单次读取的数据，无整片缓存，无真实服务器和播放记录写入；不显示 WinUI 窗口或验证扬声器。无 Windows 的主机只运行读取与取消测试，不能确认原生解码。
+
 ### 仍缺的应用内链路
 
 Debug 应用已能通过现有测试片库卡片读取合成服务器、浏览并播放指定版本。调试链路支持从模拟服务读断点、关闭窗口时上报有效进度、重开后续播。正式链路仍未接入真实服务器地址、账户登录、选库选版本或服务器断点同步。正式切换还需真实服务器兼容性、键鼠和界面等价性、数据迁移、签名升级与退回稳定版验收。合成结果不证明实际 WinUI 窗口可见首帧、真机功耗或速度提升。

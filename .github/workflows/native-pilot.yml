@@ -83,6 +83,7 @@ jobs:
           [[ $(grep -Fxc 'viora_https_login=passed' "$log" || true) == 1 ]]
           [[ $(grep -Fxc 'viora_https_playback_info=passed' "$log" || true) == 1 ]]
           [[ $(grep -Fxc 'viora_https_range=passed' "$log" || true) == 1 ]]
+          [[ $(grep -Fxc 'viora_https_cursor=passed' "$log" || true) == 1 ]]
   android-tv:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -146,9 +147,11 @@ jobs:
               'fixtureRangeNeverFallsBackOrReplaysOnAmbiguousHeadersAndTransport',
               'fixtureRangeRejectsInvalidIntervalsWrongOwnerAndRetiredGenerationsWithoutARequest',
               'fixtureRangeClaimIsExclusiveAndClosePreventsLatePublication',
+              'cancellingOneFixtureOpenPreservesTheReceiptForASubsequentRead',
+              'retiringAnOldFixtureOwnerCannotRevokeTheNewReceipt',
           }
           if (suite.get('name') != 'com.viora.nativeplayer.tv.HttpsProviderTest'
-              or int(suite.get('tests', '0')) != len(cases) or len(cases) < 17
+              or int(suite.get('tests', '0')) != len(cases) or len(cases) < 19
               or not required.issubset({case.get('name') for case in cases})
               or any(suite.get(field) != '0' for field in ('failures', 'errors', 'skipped'))):
               raise SystemExit('Expected all synthetic TV HTTPS login cases to execute and pass.')
@@ -364,4 +367,18 @@ jobs:
           }
           if (@($smoke | Where-Object { $_ -ceq 'viora_https_range=passed' }).Count -ne 1) {
             throw 'Expected one synthetic Windows TLS byte-range confirmation.'
+          }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_https_cursor=passed' }).Count -ne 1) {
+            throw 'Expected one synthetic Windows TLS media cursor confirmation.'
+          }
+      - name: Verify Windows native decoder reads and seeks over synthetic HTTPS
+        if: ${{ !cancelled() && steps.winui_debug.outcome == 'success' }}
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          dotnet run --project native/windows/tests/FrameProbe/FrameProbe.csproj -- native/core/target/release/viora_core.dll --https-range-decoder native/fixtures/https-range-sample.mp4.gz.b64 |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_https_decoder=passed' }).Count -ne 1) {
+            throw 'Expected one decoded Windows frame and fresh HTTPS seek confirmation.'
           }

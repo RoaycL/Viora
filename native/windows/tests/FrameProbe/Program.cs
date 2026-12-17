@@ -10,11 +10,21 @@ using Windows.Media.Playback;
 using Windows.Storage;
 using Windows.System;
 
-if (args.Length != 2) throw new ArgumentException("Pass the Rust core DLL and synthetic loopback MP4.");
+bool httpsDecoder = args is [_, "--https-range-decoder", _];
+if (args.Length != 2 && !httpsDecoder) throw new ArgumentException("Pass Rust core DLL and a synthetic fixture.");
 var corePath = Path.GetFullPath(args[0]);
 var core = NativeLibrary.Load(corePath);
 NativeLibrary.SetDllImportResolver(typeof(ProviderDiscovery).Assembly, (name, _, _) =>
     name == "viora_core" ? core : IntPtr.Zero);
+if (httpsDecoder)
+{
+#if DEBUG
+    await HttpsDecoderProbe.Run(Path.GetFullPath(args[2]));
+    return;
+#else
+    throw new InvalidOperationException("The synthetic HTTPS decoder probe requires a Debug build.");
+#endif
+}
 var path = Path.GetFullPath(args[1]);
 if (new FileInfo(path).Length != 2507) throw new InvalidDataException("Invalid fixture length.");
 var bytes = await File.ReadAllBytesAsync(path);

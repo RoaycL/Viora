@@ -15,4 +15,13 @@
     <Compile Include="../../ProviderPlaybackInfo.cs" Link="ProviderPlaybackInfo.cs" />
     <Compile Include="../ProviderLoopbackFixture.cs" Link="ProviderLoopbackFixture.cs" />
   </ItemGroup>
+  <ItemGroup Condition="'$(Configuration)' == 'Debug'">
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <Compile Include="../../HttpsProvider.cs" Link="HttpsProvider.cs" />
+    <Compile Include="../../HttpsProvider.PlaybackInfo.cs" Link="HttpsProvider.PlaybackInfo.cs" />
+    <Compile Include="../../HttpsProvider.Range.cs" Link="HttpsProvider.Range.cs" />
+    <Compile Include="../HttpsFixture.cs" Link="HttpsFixture.cs" />
+    <Compile Include="../HttpsRangeCases.cs" Link="HttpsRangeCases.cs" />
+    <Compile Include="../HttpsMediaCursor.cs" Link="HttpsMediaCursor.cs" />
+  </ItemGroup>
 </Project>

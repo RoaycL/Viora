@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""One Debug TV emulator session against synthetic HTTPS. Linux CI only."""
+from __future__ import annotations
+
+import argparse
+import base64
+import gzip
+import hashlib
+import http.server
+import io
+import json
+from pathlib import Path
+import re
+import signal
+import ssl
+import subprocess
+import sys
+import tempfile
+import zlib
+
+LOOPBACK = "127.0.0.1"
+FIXTURE = Path(__file__).resolve().parents[2] / "native/fixtures/https-range-sample.mp4.gz.b64"
+TOTAL = 847_742
+DIGEST = "89b0337447d4cc322e6bc0debf18370a2856cbaa79fddab2ae4415c8b6dcb005"
+ENCODED_LIMIT = 96 * 1024
+MAX_RANGES = 96
+SEEK_FLOOR = 650_000
+ETAG = '"viora-media-v1"'
+PREFIX = "/fixture/emby"
+PUBLIC = PREFIX + "/System/Info/Public"
+LOGIN = PREFIX + "/Users/AuthenticateByName"
+METADATA = PREFIX + "/Items/film-tv/PlaybackInfo?UserId=fixture-user-tv&IsPlayback=false&AutoOpenLiveStream=false"
+STREAM = PREFIX + "/Videos/film-tv/stream.mp4?Static=true&MediaSourceId=clip-tv"
+SEEK = "/fixture/test/seek"
+IDENTITY = 'MediaBrowser Client="Viora", Device="TV", DeviceId="fixture-tv-decoder", Version="1"'
+TOKEN = "fixture-tv-token"
+SERVER_ID = "fixture-server-tv"
+USER = "fixture-user-tv"
+RANGE = re.compile(r"bytes=(0|[1-9][0-9]{0,5})-(0|[1-9][0-9]{0,5})")
+
+
+def load_sample(path):
+    with path.open("rb") as file:
+        data = file.read(ENCODED_LIMIT + 1)
+    if len(data) > ENCODED_LIMIT:
+        raise ValueError("encoded fixture too large")
+    packed = base64.b64decode(b"".join(data.split()), validate=True)
+    with gzip.GzipFile(fileobj=io.BytesIO(packed)) as source:
+        sample = source.read(TOTAL + 1)
+    if len(sample) != TOTAL or hashlib.sha256(sample).hexdigest() != DIGEST:
+        raise ValueError("fixture digest or size mismatch")
+    return sample
+
+
+def fixture_tls(directory):
+    def openssl(*args):
+        subprocess.run(["openssl", *args], cwd=directory, timeout=8, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+            "-days", "1", "-subj", "/CN=Viora synthetic TV root",
+            "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+            "-addext", "keyUsage=critical,keyCertSign",
+            "-keyout", "root.key", "-out", "root.pem")
+    openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+            "-subj", "/CN=Viora synthetic TV server", "-keyout", "leaf.key", "-out", "leaf.csr")
+    (directory / "leaf.ext").write_text(
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+        "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n", encoding="ascii")
+    openssl("x509", "-req", "-in", "leaf.csr", "-CA", "root.pem", "-CAkey", "root.key",
+            "-set_serial", "2", "-days", "1", "-extfile", "leaf.ext", "-out", "leaf.pem")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(directory / "leaf.pem", directory / "leaf.key")
+    cert = ssl.PEM_cert_to_DER_cert((directory / "root.pem").read_text(encoding="ascii"))
+    return context, base64.b64encode(cert).decode("ascii")
+
+
+class Host(http.server.HTTPServer):
+    allow_reuse_address = False
+    timeout = 0.2
+
+    def __init__(self, context, sample, device_port):
+        super().__init__((LOOPBACK, 0), Request)
+        self.context = context
+        self.sample = sample
+        self.authority = f"{LOOPBACK}:{device_port or self.server_port}"
+        self.phase = 0
+        self.before = []
+        self.marker = False
+        self.after = 0
+        self.seek_offset = None
+        self.rejected = 0
+
+    def get_request(self):
+        conn, address = super().get_request()
+        try:
+            conn.settimeout(3)
+            return self.context.wrap_socket(conn, server_side=True), address
+        except BaseException:
+            conn.close()
+            raise
+
+    def handle_error(self, request, client_address):
+        self.reject()
+
+    def reject(self):
+        self.rejected = min(self.rejected + 1, MAX_RANGES)
+
+    def summary(self, stopped):
+        return {"passed": stopped and self.phase == 3 and self.marker
+                and self.seek_offset is not None and not self.rejected,
+                "metadata_complete": self.phase == 3, "seek_marked": self.marker,
+                "pre_seek_ranges": len(self.before), "post_seek_ranges": self.after,
+                "seek_offset": self.seek_offset, "rejected": self.rejected}
+
+
+class Request(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass  # Never log headers, request targets or bodies.
+
+    def send_error(self, code, *args, **kwargs):
+        self.server.reject()
+        self.reply(code)
+
+    def handle_expect_100(self):
+        self.send_error(417)
+        return False
+
+    def do_GET(self):
+        self.dispatch()
+
+    def do_POST(self):
+        self.dispatch()
+
+    def single(self, name, expected):
+        values = self.headers.get_all(name)
+        return values == (None if expected is None else [expected])
+
+    def exact_body(self, body):
+        if not body:
+            return self.single("Content-Length", None) or self.single("Content-Length", "0")
+        return (self.single("Content-Type", "application/json; charset=utf-8")
+                and self.single("Content-Length", str(len(body))) and self.rfile.read(len(body)) == body)
+
+    def reply(self, code, body=b"", fields=()):
+        self.close_connection = True
+        self.send_response_only(code)
+        self.send_header("Connection", "close")
+        if code != 204:
+            self.send_header("Content-Length", str(len(body)))
+        for name, value in fields:
+            self.send_header(name, value)
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def payload(self, data):
+        self.reply(200, json.dumps(data, separators=(",", ":")).encode(), (
+            ("Content-Type", "application/json; charset=utf-8"),
+            ("Set-Cookie", "fixture-only=1; Secure; Path=/"),
+        ))
+
+    def dispatch(self):
+        state = self.server
+        if (self.requestline != f"{self.command} {self.path} HTTP/1.1"
+                or not self.single("Host", state.authority)
+                or any(self.headers.get_all(h) for h in ("Authorization", "Cookie", "Transfer-Encoding"))):
+            return self.send_error(400)
+
+        if self.path == SEEK and self.command == "POST":
+            if (state.phase != 3 or not state.before or state.marker or not self.exact_body(b"")
+                    or any(self.headers.get_all(h) for h in ("X-Emby-Authorization", "X-Emby-Token", "Range"))):
+                return self.send_error(400)
+            self.reply(204)
+            state.marker = True
+            return
+
+        token = TOKEN if self.path in (METADATA, STREAM) else None
+        auth = IDENTITY if token is None else f'{IDENTITY}, Token="{token}"'
+        if not (self.single("X-Emby-Authorization", auth) and self.single("X-Emby-Token", token)
+                and self.single("Accept-Encoding", "identity")
+                and self.single("Accept", "video/mp4" if self.path == STREAM else "application/json")):
+            return self.send_error(400)
+        if self.path == STREAM and self.command == "GET" and state.phase == 3:
+            self.stream()
+            return
+        if not (self.single("Range", None) and self.single("If-Range", None)):
+            return self.send_error(400)
+
+        step = self.command, self.path, state.phase
+        if step == ("GET", PUBLIC, 0) and self.exact_body(b""):
+            self.payload({"ProductName": "Emby Server", "Id": SERVER_ID})
+        elif step == ("POST", LOGIN, 1) and self.exact_body(b'{"Username":"fixture-user-tv","Pw":"fixture-password-tv"}'):
+            self.payload({"ServerId": SERVER_ID, "User": {"Id": USER, "Name": USER}, "AccessToken": TOKEN})
+        elif step == ("POST", METADATA, 2) and self.exact_body(b'{"UserId":"fixture-user-tv"}'):
+            self.payload({"ServerId": SERVER_ID, "UserId": USER, "ItemId": "film-tv",
+                          "PlaySessionId": "fixture-session-tv", "MediaSources": [{
+                              "Id": "clip-tv", "Container": "mp4", "Protocol": "File", "SupportsDirectPlay": True,
+                              "MediaStreams": [{"Type": "Video", "Codec": "h264", "IsExternal": False},
+                                               {"Type": "Audio", "Codec": "aac", "IsExternal": False}],
+                          }]})
+        else:
+            return self.send_error(400)
+        state.phase += 1
+
+    def stream(self):
+        state = self.server
+        value = self.headers.get_all("Range") or []
+        match = RANGE.fullmatch(value[0]) if len(value) == 1 else None
+        if (not match or not self.single("If-Range", ETAG) or not self.single("Connection", "close")
+                or not self.exact_body(b"") or len(state.before) + state.after >= MAX_RANGES):
+            return self.send_error(400)
+        first, last = map(int, match.groups())
+        if not (0 <= first <= last < TOTAL and last - first < 65_536):
+            return self.send_error(416)
+        if not state.before and first != 0:
+            return self.send_error(400)
+        self.reply(206, state.sample[first:last + 1], (
+            ("Content-Range", f"bytes {first}-{last}/{TOTAL}"), ("ETag", ETAG), ("Content-Type", "video/mp4"),
+        ))
+        if not state.marker:
+            state.before.append((first, last))
+        else:
+            state.after += 1
+            if (state.seek_offset is None and first >= SEEK_FLOOR
+                    and all(not (a <= first <= b) for a, b in state.before)):
+                state.seek_offset = first
+
+
+class Deadline(BaseException):
+    pass
+
+
+def deadline(*_):
+    raise Deadline()
+
+
+class Arguments(argparse.ArgumentParser):
+    def error(self, _):
+        super().error("expected timeout 1–180 and optional device port 1–65535")
+
+
+def main():
+    parser = Arguments(description=__doc__)
+    parser.add_argument("--device-port", type=int, help="original ADB reverse port, default same as the chosen host port")
+    parser.add_argument("--timeout", type=int, default=120, help="service deadline in seconds, 1–180 (default 120)")
+    args = parser.parse_args()
+    if not 1 <= args.timeout <= 180 or args.device_port is not None and not 1 <= args.device_port <= 65535:
+        parser.error(None)
+    stopped = False
+
+    def stop(*_):
+        nonlocal stopped
+        stopped = True
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGALRM, deadline)
+    try:
+        with tempfile.TemporaryDirectory(prefix="viora-tv-https-") as directory:
+            context, cert = fixture_tls(Path(directory))
+            sample = load_sample(FIXTURE)
+        with Host(context, sample, args.device_port) as server:
+            try:
+                signal.setitimer(signal.ITIMER_REAL, args.timeout)
+                print(json.dumps({"port": server.server_port, "cert": cert}), flush=True)
+                while not stopped:
+                    server.handle_request()
+            except Deadline:
+                stopped = False
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+            report = server.summary(stopped)
+            print(json.dumps(report, separators=(",", ":")), flush=True)
+            return 0 if report["passed"] else 1
+    except (OSError, EOFError, ValueError, zlib.error, subprocess.SubprocessError):
+        print("TV synthetic HTTPS host setup failed.", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

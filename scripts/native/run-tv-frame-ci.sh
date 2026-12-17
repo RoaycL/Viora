@@ -301,3 +301,86 @@ if [[ $handoff_rc != 0 ]] ||
   echo "Provider handoff did not pass ($variant, command exit $handoff_rc)" >&2
   exit 1
 fi
+
+# The isolated host independently witnesses fresh bytes after the seek.
+verify_https_decoder() (
+  trap - EXIT
+  local work host_pid= media_port= cert= mapped=false
+  work=$(mktemp -d "$RUNNER_TEMP/viora-https-$variant.XXXXXX") || exit 1
+  clean_https() {
+    local status=$?
+    trap - EXIT
+    if [[ $mapped == true ]]; then
+      adb_tv 5 reverse --remove "tcp:$media_port" >/dev/null || status=1
+    fi
+    if [[ -n $host_pid ]]; then
+      kill -TERM "$host_pid" 2>/dev/null || true
+      wait "$host_pid" || true
+    fi
+    exit "$status"
+  }
+  trap clean_https EXIT
+  python3 -u -B scripts/native/tv_https_fixture.py --timeout 120 \
+    >"$work/host.jsonl" 2>"$work/host.err" &
+  host_pid=$!
+  for ((i=0; i<50; i++)); do
+    [[ -s "$work/host.jsonl" ]] && break
+    kill -0 "$host_pid" 2>/dev/null || break
+    sleep 0.2
+  done
+  if ! read -r media_port cert < <(python3 - "$work/host.jsonl" <<'PY'
+import base64
+import json
+import sys
+
+with open(sys.argv[1], encoding='ascii') as report:
+    ready = json.loads(report.readline(12_000))
+port, cert = ready['port'], ready['cert']
+assert type(port) is int and 1 <= port <= 65535
+assert type(cert) is str and 0 < len(cert) <= 8192
+assert base64.b64encode(base64.b64decode(cert, validate=True)).decode('ascii') == cert
+print(port, cert)
+PY
+  ); then
+    echo "TV HTTPS fixture did not become ready ($variant)." >&2
+    cat "$work/host.err" >&2
+    exit 1
+  fi
+  adb_tv 5 reverse --no-rebind "tcp:$media_port" "tcp:$media_port" || exit 1
+  mapped=true
+  local rc=0 host_rc=0
+  adb_tv 75 shell am instrument -w -r -e httpsDecodePhase verify \
+    -e vioraHttpsPort "$media_port" -e vioraHttpsCert "$cert" \
+    com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke 2>&1 |
+    tr -d '\r' | tee "$work/instrument.txt" || rc=$?
+  # TERM asks the fixture to publish its verdict; its own deadline bounds wait.
+  kill -TERM "$host_pid" 2>/dev/null || true
+  wait "$host_pid" || host_rc=$?
+  host_pid=
+  if ((rc != 0 || host_rc != 0)) ||
+     [[ $(grep -Fxc 'INSTRUMENTATION_RESULT: viora_https_decode=passed' "$work/instrument.txt" || true) != 1 ]] ||
+     [[ $(grep -Fxc 'INSTRUMENTATION_RESULT: viora_https_seek=passed' "$work/instrument.txt" || true) != 1 ]] ||
+     [[ $(grep -Fxc 'INSTRUMENTATION_CODE: -1' "$work/instrument.txt" || true) != 1 ]]; then
+    echo "TV HTTPS fixture decode/seek failed ($variant, instrumentation $rc, host $host_rc)." >&2
+    cat "$work/host.err" >&2
+    sed -n '2p' "$work/host.jsonl" >&2
+    adb_tv 8 logcat -d -t 200 -s VioraTvSmoke AndroidRuntime TestRunner VioraTV MediaCodec ExoPlayerImpl >&2 || true
+    exit 1
+  fi
+  python3 - "$work/host.jsonl" <<'PY' || exit 1
+import json
+import sys
+
+with open(sys.argv[1], encoding='ascii') as report:
+    report.readline(12_000)
+    summary = json.loads(report.readline(2048))
+    assert not report.read(1)
+assert all(summary[k] is True for k in ('passed', 'metadata_complete', 'seek_marked'))
+assert all(type(summary[k]) is int for k in ('pre_seek_ranges', 'post_seek_ranges', 'seek_offset', 'rejected'))
+assert 0 < summary['pre_seek_ranges'] and 0 < summary['post_seek_ranges']
+assert 650_000 <= summary['seek_offset'] < 847_742 and summary['rejected'] == 0
+print('VIORA_TV_HTTPS_HOST: fresh authenticated bytes after seek verified.')
+PY
+  printf 'TV HTTPS media: native video frames before and after seek passed (%s).\n' "$variant"
+)
+verify_https_decoder || exit 1

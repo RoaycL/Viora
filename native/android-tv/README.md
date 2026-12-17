@@ -28,6 +28,8 @@ PlaybackInfo 使用共享 Rust 规划器，明确指定 `IsPlayback=false` 和 `
 
 仅在注入合成环回 TLS 端点后，回执才允许读取这一份测试 MP4 的区间。区间请求使用同一 HTTPS 来源、选定影片及版本，锁定总长、强 ETag 和单次 64 KiB 上限；只有通过全部响应头和响应体检查的 `206` 才返回字节。不重试、不跟随重定向、不回退到整文件。不能同时读取两个区间，也不能用被替换或关闭的回执继续读取。JVM 测试使用 `native/fixtures/https-range-sample.mp4.gz.b64` 核对精确字节；资源不加入 app 或 instrumentation APK。
 
+独立仪表测试阶段 `httpsDecodePhase=verify` 通过 `adb reverse` 使用宿主合成服务器（`vioraHttpsPort`、临时证书的公共 DER Base64 `vioraHttpsCert`），不修改 Android 信任设置。Media3 只能看到惰性地址；打开和 seek 通过绑定的回执获取区间，取消单次读不会作废回执。每次打开最多留存一个待消费的 32 KiB 缓冲，关闭立即丢弃，不用播放器缓存、重试或任何默认网络源。测试要求首帧非空、6.5 秒的实际 seek 与新帧，以及新打开的区间独立读到 seek 前未请求的高偏移字节。该阶段不接入应用入口、真实服务器或播放历史。
+
 只在 Debug 引入 OkHttp 4.12.0（隔离进程级 Cookie/认证器，限制重放与总时限）和 Gson 2.11.0（JVM 与 TV 用同一严格流式解析器，防止重复字段被覆盖）。当前验收不代表完成真机登录、片库加载或可播放。
 
 ## 电视验收
