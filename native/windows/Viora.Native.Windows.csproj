@@ -37,9 +37,9 @@
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.2" />
   </ItemGroup>
-  <!-- WinUI 2.7.2's CopyGeneratedXaml participates in Build, not the unpackaged
-       SDK publish list. Reuse its compiler-generated inputs, not source XAML or bin globs. -->
-  <Target Name="IncludeGeneratedWinUIXbfInPublish"
+  <!-- Some WinUI 2.7.2 resources are built but absent from the unpackaged SDK
+       publish list. Reuse compiler-generated inputs, not source XAML or bin globs. -->
+  <Target Name="IncludeGeneratedWinUIResourcesInPublish"
           AfterTargets="ComputeResolvedFilesToPublishList"
           DependsOnTargets="Prep_ComputeProcessXamlFiles"
           Condition="'$(WindowsPackageType)' == 'None' and '$(DesignTimeBuild)' != 'true'">
@@ -53,14 +53,30 @@
     <AssignTargetPath Files="@(_VioraGeneratedXbf)" RootFolder="$(XamlGeneratedOutputPath)">
       <Output TaskParameter="AssignedFiles" ItemName="_VioraPublishXbfWithTargetPath" />
     </AssignTargetPath>
+    <!-- The unpackaged SDK writes one project PRI, not a framework or satellite PRI.
+         A no-build publish can reconstruct its canonical path without regenerating it. -->
+    <PropertyGroup>
+      <_VioraProjectPriName>$(TargetName).pri</_VioraProjectPriName>
+      <_VioraSdkPriRooted Condition="'$(ProjectPriFullPath)' != ''">$([System.IO.Path]::IsPathRooted('$(ProjectPriFullPath)'))</_VioraSdkPriRooted>
+      <_VioraSdkPriName Condition="'$(ProjectPriFullPath)' != ''">$([System.IO.Path]::GetFileName('$(ProjectPriFullPath)'))</_VioraSdkPriName>
+      <_VioraProjectPriPath Condition="'$(_VioraSdkPriRooted)' == 'True' and '$(_VioraSdkPriName)' == '$(_VioraProjectPriName)'">$(ProjectPriFullPath)</_VioraProjectPriPath>
+      <_VioraProjectPriPath Condition="'$(_VioraProjectPriPath)' == '' and '$(TargetDir)' != ''">$([System.IO.Path]::Combine('$(TargetDir)', '$(_VioraProjectPriName)'))</_VioraProjectPriPath>
+    </PropertyGroup>
+    <Error Condition="'$(_VioraProjectPriPath)' == '' or !Exists('$(_VioraProjectPriPath)')"
+           Text="The generated WinUI project PRI is missing. Build the same configuration and runtime before publishing." />
     <ItemGroup>
-      <_VioraPublishXbf Include="@(_VioraPublishXbfWithTargetPath)" KeepDuplicates="false">
+      <_VioraPublishResource Include="@(_VioraPublishXbfWithTargetPath)" KeepDuplicates="false">
         <RelativePath>%(_VioraPublishXbfWithTargetPath.TargetPath)</RelativePath>
         <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
         <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-      </_VioraPublishXbf>
-      <_VioraPublishXbf Remove="@(ResolvedFileToPublish)" MatchOnMetadata="RelativePath" MatchOnMetadataOptions="PathLike" />
-      <ResolvedFileToPublish Include="@(_VioraPublishXbf)" />
+      </_VioraPublishResource>
+      <_VioraPublishResource Include="$(_VioraProjectPriPath)">
+        <RelativePath>$(_VioraProjectPriName)</RelativePath>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+        <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+      </_VioraPublishResource>
+      <_VioraPublishResource Remove="@(ResolvedFileToPublish)" MatchOnMetadata="RelativePath" MatchOnMetadataOptions="PathLike" />
+      <ResolvedFileToPublish Include="@(_VioraPublishResource)" />
     </ItemGroup>
   </Target>
   <Target Name="RejectPublishOfLocalPlayerCrashDiagnostic" BeforeTargets="PrepareForPublish"

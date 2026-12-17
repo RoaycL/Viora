@@ -15,6 +15,7 @@ FLUTTER_FILES = frozenset({
 })
 VIORA_WINDOWS_EXE = "Viora.Native.Windows.exe"
 WINDOWS_XBF = ("App.xbf", "PlayerWindow.xbf")
+VIORA_WINDOWS_PRI = "Viora.Native.Windows.pri"
 TV_RUST_ABIS = ("arm64-v8a", "armeabi-v7a", "x86_64")
 DEX_NAME = re.compile(r"classes(?:[2-9]|[1-9][0-9]+)?\.dex\Z")
 
@@ -32,9 +33,9 @@ def windows_name_parts(name: str) -> set[str]:
     return {part.partition(":")[0].rstrip(" .").casefold() for part in relative.split("/")}
 
 
-def check_windows_xbf(entries: list[tuple[str, int]], exe_name: str) -> list[str]:
+def check_windows_stage(entries: list[tuple[str, int]], required: tuple[str, ...]) -> list[str]:
     errors = []
-    for expected in (exe_name, *WINDOWS_XBF):
+    for expected in required:
         aliases = [(name, size) for name, size in entries
                    if expected.casefold() in windows_name_parts(name)]
         if len(aliases) != 1 or aliases[0][0] != expected or aliases[0][1] <= 0:
@@ -52,7 +53,10 @@ def check_artifact(path: Path, platform: str, exe_name: str, *, require_rust: bo
     canonical_stage = is_dir and platform == "windows" and exe_name.casefold() == VIORA_WINDOWS_EXE.casefold()
     strict_winui = canonical_stage or require_winui_xbf
     root_exe = VIORA_WINDOWS_EXE if canonical_stage else exe_name
-    reserved = {name.casefold() for name in (root_exe, *WINDOWS_XBF)} if strict_winui else set()
+    required = (root_exe, *WINDOWS_XBF) if strict_winui else ()
+    if strict_winui and root_exe.casefold() == VIORA_WINDOWS_EXE.casefold():
+        required += (VIORA_WINDOWS_PRI,)
+    reserved = {name.casefold() for name in required}
     entries: list[tuple[str, int]] = []
     if is_dir:
         if platform != "windows":
@@ -93,7 +97,7 @@ def check_artifact(path: Path, platform: str, exe_name: str, *, require_rust: bo
     ):
         errors.append("Native Windows output must not contain the stable installer's Viora.exe.")
     if strict_winui:
-        errors.extend(check_windows_xbf(entries, root_exe))
+        errors.extend(check_windows_stage(entries, required))
     if require_rust and platform == "android-tv":
         for abi in TV_RUST_ABIS:
             if f"lib/{abi}/libviora_core.so" not in real_names:
@@ -112,7 +116,8 @@ def main() -> int:
     parser.add_argument("--windows-exe", default=VIORA_WINDOWS_EXE, metavar="BASENAME")
     parser.add_argument("--require-rust", action="store_true")
     parser.add_argument("--require-winui-xbf", action="store_true",
-                        help="Require the canonical unpackaged WinUI layout, also when checking an archive.")
+                        help="Require the canonical unpackaged WinUI layout (including the Viora project PRI), "
+                             "also when checking an archive.")
     options = parser.parse_args()
     if PurePosixPath(options.windows_exe).name != options.windows_exe or "\\" in options.windows_exe:
         parser.error("--windows-exe accepts only an executable file name, not a path")

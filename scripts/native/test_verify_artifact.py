@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo
 
-from verify_artifact import VIORA_WINDOWS_EXE, WINDOWS_XBF, check_artifact
+from verify_artifact import VIORA_WINDOWS_EXE, VIORA_WINDOWS_PRI, WINDOWS_XBF, check_artifact
 
 
 class PackagingTests(unittest.TestCase):
@@ -36,8 +36,8 @@ class PackagingTests(unittest.TestCase):
         app = self.root / "app"
         app.mkdir()
         (app / exe).write_bytes(b"test")
-        for xbf in WINDOWS_XBF:
-            (app / xbf).write_bytes(b"test")
+        for name in (*WINDOWS_XBF, VIORA_WINDOWS_PRI):
+            (app / name).write_bytes(b"test")
         self.assertEqual(check_artifact(app, "windows", exe), [])
         (app / "Flutter_Windows.DLL").touch()
         self.assertIn("Flutter runtime marker", check_artifact(app, "windows", exe)[0])
@@ -49,7 +49,7 @@ class PackagingTests(unittest.TestCase):
         app.mkdir()
         (app / VIORA_WINDOWS_EXE).write_bytes(b"exe")
         (app / "viora_core.dll").write_bytes(b"rust")
-        (app / "resources.pri").write_bytes(b"pri")  # PRI is not a stand-in for XBFs.
+        (app / VIORA_WINDOWS_PRI).write_bytes(b"pri")  # PRI is not a stand-in for XBFs.
         errors = check_artifact(app, "windows", VIORA_WINDOWS_EXE, require_rust=True)
         self.assertEqual(len(errors), 2)
         for xbf in WINDOWS_XBF:
@@ -65,8 +65,51 @@ class PackagingTests(unittest.TestCase):
         (app / "backup" / "APP.XBF").write_bytes(b"wrong")
         self.assertIn("App.xbf", check_artifact(app, "windows", VIORA_WINDOWS_EXE)[0])
 
+    def test_native_windows_rejects_the_xbf_complete_release_missing_its_project_pri(self):
+        # The prior guard accepted this hosted Publish shape; its shell could not open.
+        app = self.root / "publish"
+        app.mkdir()
+        members = {VIORA_WINDOWS_EXE: b"exe", "viora_core.dll": b"rust",
+                   "resources.pri": b"unrelated-index", **dict.fromkeys(WINDOWS_XBF, b"xbf")}
+        for name, data in members.items():
+            (app / name).write_bytes(data)
+
+        def check():
+            return check_artifact(app, "windows", VIORA_WINDOWS_EXE, require_rust=True)
+
+        expected = [f"WinUI stage must contain exactly one nonempty root file {VIORA_WINDOWS_PRI!r}, with no aliases."]
+        self.assertEqual(check(), expected)
+        pri = app / VIORA_WINDOWS_PRI
+        pri.touch()
+        self.assertEqual(check(), expected)
+        pri.unlink()
+        pri.mkdir()
+        self.assertEqual(check(), expected)
+        pri.rmdir()
+        nested = app / "backup"
+        nested.mkdir()
+        (nested / VIORA_WINDOWS_PRI.lower()).write_bytes(b"nested")
+        self.assertEqual(check(), expected)
+        pri.write_bytes(b"project-index")
+        self.assertEqual(check(), expected)  # A real root file does not excuse the duplicate.
+        (nested / VIORA_WINDOWS_PRI.lower()).unlink()
+        self.assertEqual(check(), [])
+
+        for suffix in ("zip", "msix"):
+            with self.subTest(suffix=suffix):
+                cases = (
+                    (members, expected),
+                    ({**members, VIORA_WINDOWS_PRI: b"project-index"}, []),
+                    ({**members, VIORA_WINDOWS_PRI: b"project-index",
+                      f"backup/{VIORA_WINDOWS_PRI.lower()}": b"duplicate"}, expected),
+                )
+                for entries, errors in cases:
+                    archive = self.zip(f"pri-stage.{suffix}", entries)
+                    self.assertEqual(check_artifact(archive, "windows", VIORA_WINDOWS_EXE,
+                                                    require_rust=True, require_winui_xbf=True), errors)
+
     def test_winui_archives_need_exact_root_members_when_requested(self):
-        stage = {VIORA_WINDOWS_EXE: b"exe", "App.xbf": b"app", "PlayerWindow.xbf": b"player"}
+        stage = {VIORA_WINDOWS_EXE: b"exe", VIORA_WINDOWS_PRI: b"pri", **dict.fromkeys(WINDOWS_XBF, b"xbf")}
         for suffix in ("zip", "msix"):
             with self.subTest(suffix=suffix):
                 valid = self.zip(f"stage.{suffix}", stage)
@@ -91,7 +134,7 @@ class PackagingTests(unittest.TestCase):
                     conflicting, "windows", VIORA_WINDOWS_EXE, require_winui_xbf=True)[0])
 
     def test_winui_archives_reject_duplicate_members_and_symlink_placeholders(self):
-        stage = {VIORA_WINDOWS_EXE: b"exe", "App.xbf": b"app", "PlayerWindow.xbf": b"player"}
+        stage = {VIORA_WINDOWS_EXE: b"exe", VIORA_WINDOWS_PRI: b"pri", **dict.fromkeys(WINDOWS_XBF, b"xbf")}
         duplicate = self.zip("same-name.zip", stage)
         with ZipFile(duplicate, "a") as output:
             with self.assertWarns(UserWarning):
@@ -114,6 +157,9 @@ class PackagingTests(unittest.TestCase):
         app.mkdir()
         (app / "Other.exe").write_bytes(b"exe")
         self.assertEqual(check_artifact(app, "windows", "Other.exe"), [])
+        for xbf in WINDOWS_XBF:
+            (app / xbf).write_bytes(b"xbf")
+        self.assertEqual(check_artifact(app, "windows", "Other.exe", require_winui_xbf=True), [])
 
     def test_windows_rejects_mixed_native_and_stable_output(self):
         exe = "Viora.Native.Windows.exe"
