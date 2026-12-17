@@ -257,3 +257,16 @@ SSL_CERT_FILE="$scratch/trust.pem" SSL_CERT_DIR="$scratch/empty" \
 
 此检查覆盖默认 Linux TLS 验证、真实 IPv4 回环请求和模拟身份/片库范围，不证明 Windows
 Schannel、实际媒体服务兼容性或日常 Release 可用性。
+
+同一显式 Debug 开关会编译独立的 `NativeHttpsFixtureWindow` 与会话协调器，但目前没有启动入口，
+不会出现在首页、设置或既有合成播放窗口。组件不提供网址或凭据输入；将来只能由独立测试宿主注入
+已知的回环会话和预期的模拟服务身份。验证请求只有非机密客户端标识，不发送密码、令牌、Cookie，
+也不发登录 POST。验证完成后展示规范地址和服务类型，只有另一次明确操作才发出固定合成账号的登录。
+登录可能在测试服务端产生临时会话；窗口只读第一个有效片库的第一页，不重试、不回退到其他片库，
+不播放、不写入收藏或进度。关闭或 Esc 取消请求并撤销本地会话，之后不再展示迟到的结果。
+普通 Debug 及任意 Release 均不编译该组件。
+
+用 `dotnet run --file native/windows/tests/VerifyNativeHttpsFixtureCoordinator.cs` 可在支持
+.NET 10 的环境运行状态回归。这里用会延后完成的内存模拟调用验证顺序、所有权和关闭行为，
+不启动 WinUI 窗口，也不证明 Windows TLS、真实登录、物理键盘或片库画面。本窗口未接入现有
+可自带证书的解码验证，也不新增对系统证书或私钥的信任设置。

@@ -116,6 +116,7 @@ internal sealed class NativeHttpsSession : IDisposable
 
     // May be displayed locally before the user authorizes POST, never logged.
     internal string EffectiveBase => _route.EffectiveBase;
+    internal NativeHttpsProvider Provider => _route.Provider;
 
     internal async Task<Discovery> DiscoverAsync(CancellationToken cancel = default)
     {

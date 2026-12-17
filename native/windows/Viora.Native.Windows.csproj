@@ -25,7 +25,7 @@
              Condition="'$(Configuration)' != 'Release' or '$(VioraCiLocalPlayerStages)' != 'true'" />
     <Content Include="$(VioraRustDll)" Link="viora_core.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Compile Remove="tests/**/*.cs" />
-    <Compile Remove="NativeHttpsRoute.cs;NativeHttpsSession.cs"
+    <Compile Remove="NativeHttpsRoute.cs;NativeHttpsSession.cs;NativeHttpsFixtureCoordinator.cs;NativeHttpsFixtureWindow.cs"
              Condition="'$(Configuration)' != 'Debug' or '$(VioraNativeHttpsFixture)' != 'true'" />
     <Compile Remove="CatalogPreview.cs;ProviderPreview.cs;CatalogSearch.cs;DownloadsFixture.cs;DownloadRangeLoopback.cs;DownloadsTask.cs" Condition="'$(Configuration)' != 'Debug'" />
     <EmbeddedResource Condition="'$(Configuration)' == 'Debug'" Include="../fixtures/media/loopback.mp4"
