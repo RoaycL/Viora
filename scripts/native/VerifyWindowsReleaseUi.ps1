@@ -4,7 +4,8 @@ param(
     [ValidateSet('LocalFile', 'SeekImport', 'HomeButton', 'HomeShortcut')][string]$Scenario = 'LocalFile',
     [switch]$PlayHomeFixture,
     [switch]$TraceOwnedLibraryStowed,
-    [switch]$TraceOwnedLibraryStages
+    [switch]$TraceOwnedLibraryStages,
+    [switch]$TestPreviewFallback
 )
 
 Set-StrictMode -Version Latest
@@ -21,6 +22,11 @@ if (Get-Process -Name 'Viora.Native.Windows' -ErrorAction SilentlyContinue) { th
 
 $homeScenario = $Scenario -in @('HomeButton', 'HomeShortcut')
 if ($PlayHomeFixture -and -not $homeScenario) { throw 'Synthetic Home playback requires an explicit Home scenario.' }
+if ($TestPreviewFallback -and ($Scenario -ne 'SeekImport' -or $TraceOwnedLibraryStages -or $TraceOwnedLibraryStowed -or
+    $env:GITHUB_JOB -cne 'windows-preview-fallback' -or $env:GITHUB_EVENT_NAME -cne 'pull_request' -or
+    $env:GITHUB_HEAD_REF -cne 'native/windows-android-tv')) {
+    throw 'Preview fallback is only for the independent same-repository hosted Settings scenario.'
+}
 
 if ($TraceOwnedLibraryStages -and ($Scenario -ne 'LocalFile' -or $TraceOwnedLibraryStowed -or
     $env:GITHUB_JOB -cne 'windows-library-stages' -or $env:GITHUB_EVENT_NAME -cne 'pull_request' -or
@@ -738,6 +744,15 @@ function Read-OwnedLibraryStages([string]$ScratchRoot, [int]$ExpectedPid) {
     $rows
 }
 
+function Invoke-PreviewFallbackEvidence([ValidateSet('prepare', 'reject', 'verify')][string]$Phase) {
+    $roaming = [Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData)
+    $helper = Join-Path $PSScriptRoot 'verify_windows_preview_fallback.py'
+    $result = @(& python -B $helper $Phase $stage $scratch $known $roaming $ExpectedStageTree)
+    if ($LASTEXITCODE -ne 0 -or $result.Count -ne 1 -or $result[0] -cne "viora_preview_fallback_stage=$Phase") {
+        throw "The owned preview fallback $Phase check did not produce exactly one verified result."
+    }
+}
+
 $scratch = Join-Path $env:RUNNER_TEMP ("viora-release-ui-" + [Guid]::NewGuid().ToString('N'))
 $null = New-Item -Path $scratch -ItemType Directory
 $sample = Join-Path $scratch 'Viora offline synthetic chapters.mp4'
@@ -752,6 +767,12 @@ try {
             $roots = @((Join-Path $scratch 'Local\Viora.NativePreview'), (Join-Path $known 'Viora.NativePreview'))
             foreach ($root in $roots) {
                 if (Test-Path -LiteralPath $root) { throw 'The disposable runner seek profile is not fresh.' }
+            }
+            if ($TestPreviewFallback) {
+                if (Get-Process -Name 'Viora' -ErrorAction SilentlyContinue) {
+                    throw 'Expected no running stable process in the dedicated fallback profile.'
+                }
+                Invoke-PreviewFallbackEvidence 'prepare'
             }
             $plan = Join-Path $scratch 'Synthetic seek step 15.json'
             [IO.File]::WriteAllText($plan, '{"dryRun":true,"windows":{"seek-step-v1":15,"subtitle-v1":2},"android-tv":{"native_seek_step_v1":15,"native_subtitle_v1":2,"native_buffer_mib_v1":256},"skipped":{"otherConfigFields":0,"otherPlaybackFields":0}}')
@@ -800,6 +821,16 @@ try {
             $job.Dispose()
             $job = $null
 
+            if ($TestPreviewFallback) {
+                if (Get-Process -Name 'Viora.Native.Windows' -ErrorAction SilentlyContinue) {
+                    throw 'The accepted preview has not exited before rejecting the bad stage.'
+                }
+                Invoke-PreviewFallbackEvidence 'reject'
+                if (Get-Process -Name 'Viora.Native.Windows' -ErrorAction SilentlyContinue) {
+                    throw 'Expected no preview process from the rejected stage.'
+                }
+            }
+
             $launchAge = [Diagnostics.Stopwatch]::StartNew()
             $job = [WindowsReleaseDesktop+Launch]::new($exe, $stage, $scratch)
             $appPid = $job.Process.Id
@@ -810,6 +841,7 @@ try {
             Wait-SelectedStep 15
             Assert-SavedSeek $roots
             Close-NativeShell 'Reopened SeekImport shell' $launchAge
+            if ($TestPreviewFallback) { Invoke-PreviewFallbackEvidence 'verify' }
         } catch {
             throw "SeekImport UI: $($_.Exception.Message)"
         }
@@ -1012,7 +1044,10 @@ try {
     }
     Remove-Item -LiteralPath $scratch -Recurse -Force
 }
-if ($Scenario -eq 'SeekImport') { Write-Output 'viora_winui_release_seek_import=passed' }
+if ($Scenario -eq 'SeekImport') {
+    if ($TestPreviewFallback) { Write-Output 'viora_winui_preview_last_good_fallback=passed' }
+    Write-Output 'viora_winui_release_seek_import=passed'
+}
 elseif ($homeScenario) {
     $entry = if ($Scenario -eq 'HomeButton') { 'button' } else { 'shortcut' }
     $result = if ($PlayHomeFixture) { 'playback' } else { 'cancel' }

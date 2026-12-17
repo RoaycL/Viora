@@ -779,3 +779,74 @@ jobs:
           if ($homeResults.Count -ne 1 -or $homeResults[0] -cne $env:VIORA_HOME_MARKER) {
             throw 'Expected exactly one mode-specific native Home playback result and normal exit.'
           }
+
+  # Private fixture only: do not launch the rejected stage or run any installer.
+  windows-preview-fallback:
+    name: WinUI Release preview last-good fallback
+    if: >-
+      ${{ github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+      github.event.pull_request.number == 97 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.draft && github.head_ref == 'native/windows-android-tv' }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Select tested .NET SDK on the hosted runner
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows') {
+            throw 'Preview fallback requires a fresh GitHub-hosted Windows runner.'
+          }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build pinned native Rust library
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Independently preflight the last-good Release stage
+        id: preview_fallback_stage
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'viora-native'
+          if (Test-Path -LiteralPath $out) { throw 'The last-good preview stage must be fresh.' }
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows $out --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- $out 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($report -join "`n") | ConvertFrom-Json -ErrorAction Stop
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.exe_file_version -cne '1.0.0.0' -or $stage.entry_point -cne 'Viora.Native.Windows.exe' -or
+              $stage.signature_verification -cne 'not-verified' -or $stage.tree_sha256 -cnotmatch '\A[0-9a-f]{64}\z') {
+            throw 'The fallback smoke did not independently verify the last-good Release x64 stage.'
+          }
+          Write-Output "VIORA_WINUI_FALLBACK_STAGE: Release x64 $($stage.exe_file_version), SHA-256 $($stage.tree_sha256); signatures not verified."
+          "tree_sha256=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
+      - name: Verify failed preview admission and genuine last-good Settings reopen
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          VIORA_STAGE_TREE_SHA: ${{ steps.preview_fallback_stage.outputs.tree_sha256 }}
+        run: |
+          if ($env:VIORA_STAGE_TREE_SHA -cnotmatch '\A[0-9a-f]{64}\z') {
+            throw 'The last-good Release stage identity was not independently verified.'
+          }
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyWindowsReleaseUi.ps1 -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario SeekImport -TestPreviewFallback |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $expected = @('viora_winui_preview_last_good_fallback=passed', 'viora_winui_release_seek_import=passed')
+          foreach ($marker in $expected) {
+            if (@($smoke | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+              throw "Expected exactly one $marker result from the real fallback and Settings flow."
+            }
+          }
