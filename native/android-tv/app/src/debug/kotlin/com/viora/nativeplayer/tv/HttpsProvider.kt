@@ -44,6 +44,7 @@ internal class HttpsProvider(
 ) : AutoCloseable {
     class Loopback @JvmOverloads constructor(
         val port: Int, val anchor: X509Certificate, val verifiedMedia: Boolean = false,
+        val catalogCaption: Boolean = false,
     )
     class Discovery
     class Session
@@ -52,6 +53,7 @@ internal class HttpsProvider(
     class Version internal constructor(val title: String)
     class PlaybackReceipt {
         internal val lease = FixtureReceiptLease()
+        internal val captionAttempted = AtomicBoolean()
     }
     class FixtureRead {
         internal val cancelled = AtomicBoolean()
@@ -357,6 +359,55 @@ internal class HttpsProvider(
         }, ready::withRepresentation)
     }
 
+    // Only the captured owned fixture version may offer this fixed caption.
+    fun hasFixtureCaption(key: PlaybackReceipt): Boolean =
+        (state.get() as? ReadyReceipt)?.let { it.key === key && !key.captionAttempted.get() && captionAllowed(it) } ?: false
+
+    private fun captionAllowed(ready: ReadyReceipt): Boolean =
+        fixture?.catalogCaption == true && fixture.verifiedMedia && ready.representation != null &&
+            ready.returnTo?.owner?.active?.let { it.login.user == "fixture-user-tv" &&
+                it.verified.server == "fixture-server-tv" } == true &&
+            ready.route.provider == 1 && ready.route.prefix.contentEquals("/fixture".encodeToByteArray()) &&
+            ready.item.contentEquals("film-tv".encodeToByteArray()) && ready.source == "clip-tv" && ready.token != null
+
+    fun readFixtureCaption(key: PlaybackReceipt): FixtureCatalogCaption? {
+        val ready = (state.get() as? ReadyReceipt)?.takeIf { it.key === key && captionAllowed(it) } ?: return null
+        val client = rangeClient ?: return null
+        if (!key.captionAttempted.compareAndSet(false, true)) return null
+        val target = ready.route.origin.newBuilder().encodedPath(FixtureCatalogCaption.PATH).build()
+        val call = client.newCall(request(ready.route, target, checkNotNull(ready.token))
+            .header("Accept", "text/vtt").header("Connection", "close").get().build())
+        val flight = Flight(call, ready, null)
+        if (!state.compareAndSet(ready, flight)) return null
+        // A failed optional caption must not retire intact MP4. Only the still-
+        // current Flight may restore its exact receipt; revoke/new owner always wins.
+        val bytes = try {
+            awaitResponse(call, timeoutMs) { reply ->
+                if (reply.headers("Content-Type") != listOf("text/vtt; charset=utf-8") ||
+                    reply.headers("Content-Encoding").size > 1 || reply.header("Transfer-Encoding") != null)
+                    reject(Problem.MALFORMED)
+                read(reply, FixtureCatalogCaption.MAX_BYTES)
+            }
+        } catch (_: InterruptedException) {
+            call.cancel()
+            Thread.currentThread().interrupt()
+            null
+        } catch (_: Exception) {
+            call.cancel()
+            null
+        }
+        if (!state.compareAndSet(flight, ready)) {
+            bytes?.fill(0)
+            return null
+        }
+        bytes ?: return null
+        return try {
+            FixtureCatalogCaption.validate(key, bytes)?.takeIf { state.get() === ready && !Thread.currentThread().isInterrupted }
+        } finally {
+            bytes.fill(0)
+        }
+    }
+
     // The generation's opaque receipt must still be current, never an old
     // account or a released version. Length is public to the inert source;
     // only this transport can see the representation's actual strong tag.
@@ -521,18 +572,7 @@ internal class HttpsProvider(
         try {
             if (read?.cancelled?.get() == true) reject(Problem.STALE)
             // Bound the caller even if the platform resolver blocks past callTimeout.
-            val pending = CompletableFuture<T>()
-            call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) { pending.completeExceptionally(e) }
-                override fun onResponse(call: Call, response: Response) {
-                    try {
-                        pending.complete(response.use(receive))
-                    } catch (error: Exception) {
-                        pending.completeExceptionally(error)
-                    }
-                }
-            })
-            val result = pending.get(waitMs, TimeUnit.MILLISECONDS)
+            val result = awaitResponse(call, waitMs, receive)
             if (read?.cancelled?.get() == true) reject(Problem.STALE)
             if (!state.compareAndSet(flight, publish(result))) reject(Problem.STALE)
             if (read?.cancelled?.get() == true) reject(Problem.STALE)
@@ -562,6 +602,21 @@ internal class HttpsProvider(
                 else -> reject(Problem.UNAVAILABLE)
             }
         }
+    }
+
+    private fun <T : Any> awaitResponse(call: Call, waitMs: Long, receive: (Response) -> T): T {
+        val pending = CompletableFuture<T>()
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) { pending.completeExceptionally(e) }
+            override fun onResponse(call: Call, response: Response) {
+                try {
+                    pending.complete(response.use(receive))
+                } catch (error: Exception) {
+                    pending.completeExceptionally(error)
+                }
+            }
+        })
+        return pending.get(waitMs, TimeUnit.MILLISECONDS)
     }
 
     private fun read(response: Response, limit: Int): ByteArray {

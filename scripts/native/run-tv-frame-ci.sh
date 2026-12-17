@@ -184,6 +184,97 @@ adb -s "$serial" shell input keyevent KEYCODE_WAKEUP
 adb -s "$serial" shell svc power stayon true
 # Match Android CTS: dismiss the non-secure keyguard on this fresh CI emulator explicitly.
 adb -s "$serial" shell wm dismiss-keyguard
+if [[ ${VIORA_TV_CATALOG_CAPTION_CONTROL:-0} == 1 ]]; then
+  if [[ ${GITHUB_REPOSITORY:-} != RoaycL/Viora ||
+        ${GITHUB_REF:-} != refs/heads/native/tv-catalog-caption-control ||
+        ${GITHUB_EVENT_NAME:-} != push || ${RUNNER_ENVIRONMENT:-} != github-hosted ]]; then
+    fail "catalog caption controls require their exact isolated hosted branch"
+  fi
+  caption_case() (
+    trap - EXIT
+    local mode=$1 work host_pid= media_port= cert= mapped=false
+    work=$(mktemp -d "$RUNNER_TEMP/viora-catalog-caption-$variant-$mode.XXXXXX")
+    clean_caption() {
+      local status=$?
+      trap - EXIT
+      if [[ $mapped == true ]]; then
+        adb_tv 5 reverse --remove "tcp:$media_port" >/dev/null || status=1
+      fi
+      if [[ -n $host_pid ]]; then
+        kill -TERM "$host_pid" 2>/dev/null || true
+        wait "$host_pid" || true
+      fi
+      exit "$status"
+    }
+    trap clean_caption EXIT
+    python3 -u -B scripts/native/tv_https_fixture.py --timeout 120 \
+      --catalog playback --verified --caption "$mode" > "$work/host.jsonl" 2> "$work/host.err" &
+    host_pid=$!
+    for ((i=0; i<50; i++)); do
+      [[ -s "$work/host.jsonl" ]] && break
+      kill -0 "$host_pid" 2>/dev/null || break
+      sleep 0.2
+    done
+    if ! read -r media_port cert < <(python3 - "$work/host.jsonl" <<'PY'
+import base64
+import json
+import sys
+
+with open(sys.argv[1], encoding='ascii') as report:
+    ready = json.loads(report.readline(12_000))
+port, cert = ready['port'], ready['cert']
+assert type(port) is int and 1024 <= port <= 65535
+assert type(cert) is str and 0 < len(cert) <= 8192
+assert base64.b64encode(base64.b64decode(cert, validate=True)).decode('ascii') == cert
+print(port, cert)
+PY
+    ); then
+      echo "Owned caption test server couldn't start ($variant $mode)" >&2
+      exit 1
+    fi
+    adb_tv 5 reverse --no-rebind "tcp:$media_port" "tcp:$media_port"
+    mapped=true
+    local rc=0 host_rc=0
+    adb_tv 90 shell am instrument --user 0 -w -r -e httpsCaptionPhase "$mode" \
+      -e vioraVerifiedLease 1 -e vioraHttpsPort "$media_port" -e vioraHttpsCert "$cert" \
+      com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke \
+      2>&1 | tr -d '\r' | tee "$work/instrument.txt" || rc=$?
+    kill -TERM "$host_pid" 2>/dev/null || true
+    wait "$host_pid" || host_rc=$?
+    host_pid=
+    if (( rc != 0 || host_rc != 0 )); then
+      echo "Owned catalog caption failed ($variant $mode, Android $rc, host $host_rc)" >&2
+      sed -n '2p' "$work/host.jsonl" >&2
+      exit 1
+    fi
+    for expected in "viora_https_catalog_caption=$mode" 'viora_https_catalog_caption_video=passed' 'viora_https_catalog_focus=passed'; do
+      [[ $(grep -Fxc "INSTRUMENTATION_RESULT: $expected" "$work/instrument.txt" || true) == 1 ]] || exit 1
+    done
+    [[ $(grep -Fxc 'INSTRUMENTATION_CODE: -1' "$work/instrument.txt" || true) == 1 &&
+       $(grep -c '^INSTRUMENTATION_CODE:' "$work/instrument.txt" || true) == 1 &&
+       $(grep -Fxc 'INSTRUMENTATION_RESULT: viora_native_smoke=failed' "$work/instrument.txt" || true) == 0 ]] || exit 1
+    python3 - "$work/host.jsonl" "$mode" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="ascii") as report:
+    report.readline(12_000)
+    summary = json.loads(report.readline(2048))
+    assert not report.read(1)
+assert summary["passed"] is True and summary["verified"] is True
+assert summary["catalog"] == "playback" and summary["caption"] == sys.argv[2]
+for key, value in {"rejected": 0, "views": 1, "pages": 2, "rows": 3, "terminal_status": 200,
+                   "metadata": 1, "probes": 1, "captions": 1, "representation_size": 847_766}.items():
+    assert type(summary[key]) is int and summary[key] == value
+ranges, fresh = summary["media_ranges"], summary["fresh_bytes"]
+assert type(ranges) is int and type(fresh) is int and 1 <= ranges <= fresh <= 847_766
+print(f"VIORA_TV_HTTPS_CATALOG_CAPTION_HOST: {sys.argv[2]} exact version and verified MP4 bytes passed.")
+PY
+  )
+  caption_case valid || exit 1
+  caption_case malformed || exit 1
+  exit 0
+fi
 # The test must own activity creation. Attaching to a pre-launched app kept
 # window focus on Android TV 36 but produced no runner output before timeout.
 out="$RUNNER_TEMP/viora-instrumentation-$variant.txt"

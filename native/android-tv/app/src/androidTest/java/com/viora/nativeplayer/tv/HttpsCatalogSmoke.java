@@ -9,6 +9,7 @@ import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
 
+import androidx.media3.common.C;
 import androidx.media3.common.Player;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.ui.PlayerView;
@@ -21,8 +22,19 @@ import java.util.function.BooleanSupplier;
 @androidx.annotation.OptIn(markerClass = UnstableApi.class)
 final class HttpsCatalogSmoke {
     static void run(Instrumentation ins, String port, String cert, boolean verified) throws Exception {
+        run(ins, port, cert, verified, null);
+    }
+
+    static void runCaption(Instrumentation ins, String port, String cert, boolean valid) throws Exception {
+        run(ins, port, cert, true, valid);
+    }
+
+    private static void run(Instrumentation ins, String port, String cert, boolean verified,
+                            Boolean validCaption) throws Exception {
         var host = HttpsDecodeSmoke.fixtureHost(port, cert);
-        String action = FixtureCatalogActivity.prepareFixtureLaunch(host.port(), host.anchor(), verified);
+        String action = validCaption == null
+                ? FixtureCatalogActivity.prepareFixtureLaunch(host.port(), host.anchor(), verified)
+                : FixtureCatalogActivity.prepareFixtureCaptionLaunch(host.port(), host.anchor());
         Activity shelf = ins.startActivitySync(new Intent(ins.getTargetContext(), FixtureCatalogActivity.class)
                 .setAction(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
         var playback = new AtomicReference<Activity>();
@@ -54,6 +66,15 @@ final class HttpsCatalogSmoke {
             await(ins, () -> focusedSlot(shelf, 1, 2) && text(shelf.getCurrentFocus()).equals("标准"),
                     "could not focus the selected fixture version");
             ins.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            if (validCaption != null) {
+                await(ins, () -> focusedSlot(shelf, 0, 2) && text(shelf.getCurrentFocus()).equals("不加载外挂字幕"),
+                        "caption choice did not default to no external subtitle");
+                check(monitor.getHits() == 0, "subtitle choice auto-opened the player");
+                ins.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+                await(ins, () -> focusedSlot(shelf, 1, 2) && text(shelf.getCurrentFocus()).equals("加载试验外挂字幕"),
+                        "could not select the exact scoped catalog caption");
+                ins.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            }
             Activity watching = ins.waitForMonitorWithTimeout(monitor, 12_000L);
             check(watching instanceof PlaybackActivity, "did not launch the ordinary native player");
             playback.set(watching);
@@ -71,6 +92,9 @@ final class HttpsCatalogSmoke {
                         && FixtureMediaSource.URI.equals(media.localConfiguration.uri)
                         && player.getCurrentPosition() > 0L;
             }, "catalog player did not advance on the exact inert fixture source");
+            if (validCaption != null) await(ins, () -> captionState(watching, view, validCaption),
+                    validCaption ? "verified catalog VTT did not render its exact live cue" :
+                            "invalid catalog VTT attached or prevented ordinary MP4 playback");
             HttpsDecodeSmoke.verifyPixels(ins, view);
 
             // Keep the normal player Back policy: first dismiss its OSD, then exit.
@@ -90,6 +114,28 @@ final class HttpsCatalogSmoke {
                 if (!shelf.isFinishing()) shelf.finish();
             });
         }
+    }
+
+    private static boolean captionState(Activity watching, PlayerView view, boolean valid) {
+        var player = view.getPlayer();
+        if (player == null || player.getPlayerError() != null || !player.isPlaying() ||
+                !watching.hasWindowFocus() || player.getCurrentPosition() <= 10 || player.getCurrentPosition() >= 7_000) return false;
+        var item = player.getCurrentMediaItem();
+        if (item == null || item.localConfiguration == null || !FixtureMediaSource.URI.equals(item.localConfiguration.uri)) return false;
+        var configs = item.localConfiguration.subtitleConfigurations;
+        if (!valid) return configs.isEmpty() && !player.getCurrentTracks().containsType(C.TRACK_TYPE_TEXT)
+                && player.getCurrentCues().cues.isEmpty();
+        if (configs.size() != 1 || !"fixture-catalog-en".equals(configs.get(0).id)) return false;
+        int selected = 0;
+        for (var group : player.getCurrentTracks().getGroups()) {
+            if (group.getType() != C.TRACK_TYPE_TEXT) continue;
+            for (int i = 0; i < group.length; i++) if (group.isTrackSelected(i)) {
+                if (!"1:fixture-catalog-en".equals(group.getTrackFormat(i).id)) return false;
+                selected++;
+            }
+        }
+        return selected == 1 && player.getCurrentCues().cues.stream().anyMatch(
+                cue -> cue.text != null && "TV provider caption".contentEquals(cue.text));
     }
 
     static LinearLayout list(Activity shelf) {

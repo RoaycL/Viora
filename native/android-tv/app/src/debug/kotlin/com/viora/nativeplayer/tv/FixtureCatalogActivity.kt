@@ -7,6 +7,7 @@ import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.addCallback
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,10 +19,12 @@ import java.util.concurrent.Executors
 internal object FixtureCatalogPlayback {
     private val pending = FixtureActionSlot("com.viora.fixture.play.", OfflinePlayback::closeScoped)
 
-    fun offer(owner: Any, provider: HttpsProvider, receipt: HttpsProvider.PlaybackReceipt): String {
+    fun offer(owner: Any, provider: HttpsProvider, receipt: HttpsProvider.PlaybackReceipt,
+        caption: FixtureCatalogCaption? = null,
+    ): String {
         val transport = FixtureMediaSource(provider, receipt)
         return try {
-            pending.offer(owner, OfflinePlayback(FixtureMediaSource.URI, transport.mediaSource()) {
+            pending.offer(owner, OfflinePlayback(FixtureMediaSource.URI, transport.mediaSource(caption)) {
                 provider.finishCatalogPlayback(receipt)
                 transport.close()
             })
@@ -38,7 +41,9 @@ internal object FixtureCatalogPlayback {
 /** An opt-in Debug fixture only. Uses the same TV shell layout and player. */
 @androidx.annotation.OptIn(UnstableApi::class)
 class FixtureCatalogActivity : ComponentActivity() {
-    private class OptIn(val port: Int, val ca: X509Certificate, val verifiedMedia: Boolean, val resume: Boolean)
+    private class OptIn(
+        val port: Int, val ca: X509Certificate, val verifiedMedia: Boolean, val resume: Boolean, val caption: Boolean,
+    )
     companion object {
         private val launcher = FixtureActionSlot<OptIn>("com.viora.fixture.catalog.")
 
@@ -51,20 +56,27 @@ class FixtureCatalogActivity : ComponentActivity() {
         @JvmStatic fun prepareFixtureResumeLaunch(port: Int, ca: X509Certificate): String =
             prepareLaunch(port, ca, verifiedMedia = true, resume = true)
 
-        private fun prepareLaunch(port: Int, ca: X509Certificate, verifiedMedia: Boolean, resume: Boolean): String {
+        @JvmStatic fun prepareFixtureCaptionLaunch(port: Int, ca: X509Certificate): String =
+            prepareLaunch(port, ca, verifiedMedia = true, resume = false, caption = true)
+
+        private fun prepareLaunch(port: Int, ca: X509Certificate, verifiedMedia: Boolean, resume: Boolean,
+            caption: Boolean = false,
+        ): String {
             require(port in 1_024..65_535 && ca.basicConstraints >= 0 && ca.encoded.size <= 4_096)
             ca.checkValidity()
-            return launcher.offer(launcher, OptIn(port, ca, verifiedMedia, resume))
+            return launcher.offer(launcher, OptIn(port, ca, verifiedMedia, resume, caption))
         }
     }
 
-    private enum class Page { VIEWS, ITEMS, VERSIONS, RESUME }
+    private enum class Page { VIEWS, ITEMS, VERSIONS, RESUME, CAPTION }
     private class Row(val title: String, val key: Any, val select: () -> Unit)
 
     private val worker = Executors.newSingleThreadExecutor { task -> Thread(task, "viora-fixture-catalog") }
     private var provider: HttpsProvider? = null
     private var verifiedMedia = false
     private var resume = false
+    private var offerCaption = false
+    private var captionReceipt: HttpsProvider.PlaybackReceipt? = null
     private var resumeReceipt: HttpsProvider.PlaybackReceipt? = null
     private lateinit var list: LinearLayout
     private lateinit var title: TextView
@@ -82,6 +94,7 @@ class FixtureCatalogActivity : ComponentActivity() {
         FixtureCatalogPlayback.cancel(this)
         FixtureResumeLaunch.cancel(this)
         resumeReceipt = null
+        captionReceipt = null
         if (!isFinishing && !isDestroyed && provider != null) renderItems()
     }
 
@@ -108,6 +121,11 @@ class FixtureCatalogActivity : ComponentActivity() {
                 Page.VIEWS -> finish()
                 Page.ITEMS -> renderViews()
                 Page.VERSIONS -> renderItems()
+                Page.CAPTION -> {
+                    captionReceipt?.let { provider?.finishCatalogPlayback(it) }
+                    captionReceipt = null
+                    renderItems()
+                }
                 Page.RESUME -> {
                     resumeReceipt?.let { provider?.finishCatalogPlayback(it) }
                     resumeReceipt = null
@@ -117,8 +135,9 @@ class FixtureCatalogActivity : ComponentActivity() {
         }
         verifiedMedia = launch.verifiedMedia
         resume = launch.resume
+        offerCaption = launch.caption
         val bound = HttpsProvider("fixture-tv-decoder",
-            fixture = HttpsProvider.Loopback(launch.port, launch.ca, launch.verifiedMedia))
+            fixture = HttpsProvider.Loopback(launch.port, launch.ca, launch.verifiedMedia, launch.caption))
         provider = bound
         read({
             val discovered = bound.discover("https://127.0.0.1:${launch.port}/fixture", 1)
@@ -173,21 +192,49 @@ class FixtureCatalogActivity : ComponentActivity() {
                 read({
                     bound.catalogPlayback(choice).also { if (capture) bound.captureFixtureRepresentation(it) }
                 }) { receipt ->
-                    try {
-                        val action = FixtureCatalogPlayback.offer(this, bound, receipt)
-                        // No duplicate activation while Android opens/returns the player.
-                        busy = true
-                        player.launch(Intent(this, PlaybackActivity::class.java).setAction(action))
-                    } catch (_: RuntimeException) {
-                        busy = false
-                        FixtureCatalogPlayback.cancel(this)
-                        bound.finishCatalogPlayback(receipt)
-                        renderItems()
-                        status.text = "无法启动试验播放器"
-                    }
+                    if (offerCaption && bound.hasFixtureCaption(receipt)) renderCaptionChoice(bound, receipt)
+                    else launchCatalogPlayer(bound, receipt, null)
                 }
             }
         }, null)
+    }
+
+    private fun renderCaptionChoice(bound: HttpsProvider, receipt: HttpsProvider.PlaybackReceipt) {
+        captionReceipt = receipt
+        page = Page.CAPTION
+        val skip = Any()
+        display("试验外挂字幕", listOf(
+            Row("不加载外挂字幕", skip) {
+                if (captionReceipt === receipt && page == Page.CAPTION) launchCatalogPlayer(bound, receipt, null)
+            },
+            Row("加载试验外挂字幕", Any()) {
+                if (captionReceipt === receipt && page == Page.CAPTION) read({ CaptionTry(bound.readFixtureCaption(receipt)) }) {
+                    if (captionReceipt !== receipt || page != Page.CAPTION) return@read
+                    if (it.caption == null) Toast.makeText(this, "试验外挂字幕不可用，继续播放视频", Toast.LENGTH_SHORT).show()
+                    launchCatalogPlayer(bound, receipt, it.caption)
+                }
+            },
+        ), skip)
+    }
+
+    private class CaptionTry(val caption: FixtureCatalogCaption?)
+
+    private fun launchCatalogPlayer(bound: HttpsProvider, receipt: HttpsProvider.PlaybackReceipt,
+        caption: FixtureCatalogCaption?,
+    ) {
+        captionReceipt = null
+        try {
+            val action = FixtureCatalogPlayback.offer(this, bound, receipt, caption)
+            // No duplicate activation while Android opens/returns the player.
+            busy = true
+            player.launch(Intent(this, PlaybackActivity::class.java).setAction(action))
+        } catch (_: RuntimeException) {
+            busy = false
+            FixtureCatalogPlayback.cancel(this)
+            bound.finishCatalogPlayback(receipt)
+            renderItems()
+            status.text = "无法启动试验播放器"
+        }
     }
 
     private sealed interface ResumeDecision {

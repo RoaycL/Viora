@@ -11,6 +11,7 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DataSpec
 import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
@@ -56,16 +57,23 @@ internal class FixtureMediaSource(
         throw IllegalStateException("Synthetic media receipt unavailable: " + failure.problem.name)
     }
 
-    fun mediaSource(): MediaSource = ProgressiveMediaSource.Factory(this)
-        .setContinueLoadingCheckIntervalBytes(WINDOW_BYTES.toInt())
-        .setLoadErrorHandlingPolicy(object : DefaultLoadErrorHandlingPolicy(0) {
-            override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo) = C.TIME_UNSET
-            override fun getFallbackSelectionFor(
-                fallbackOptions: LoadErrorHandlingPolicy.FallbackOptions,
-                loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo,
-            ): LoadErrorHandlingPolicy.FallbackSelection? = null
-        })
-        .createMediaSource(MediaItem.Builder().setUri(URI).setMimeType(MimeTypes.VIDEO_MP4).build())
+    @JvmOverloads
+    fun mediaSource(caption: FixtureCatalogCaption? = null): MediaSource {
+        val owned = caption?.takeIf { it.matches(receipt) }
+        val item = MediaItem.Builder().setUri(URI).setMimeType(MimeTypes.VIDEO_MP4)
+            .setSubtitleConfigurations(owned?.let { listOf(it.configuration) }.orEmpty()).build()
+        val media = ProgressiveMediaSource.Factory(this)
+            .setContinueLoadingCheckIntervalBytes(WINDOW_BYTES.toInt())
+            .setLoadErrorHandlingPolicy(object : DefaultLoadErrorHandlingPolicy(0) {
+                override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo) = C.TIME_UNSET
+                override fun getFallbackSelectionFor(
+                    fallbackOptions: LoadErrorHandlingPolicy.FallbackOptions,
+                    loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo,
+                ): LoadErrorHandlingPolicy.FallbackSelection? = null
+            })
+            .createMediaSource(item)
+        return if (owned == null) media else MergingMediaSource(media, owned.mediaSource())
+    }
 
     override fun createDataSource(): DataSource = Source()
 
