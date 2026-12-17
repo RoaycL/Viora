@@ -78,7 +78,10 @@ class HttpsProviderTest {
         }
     }
 
-    private class Reply(val body: String, val code: Int = 200, val chunked: Boolean = false, val slow: Boolean = false)
+    private class Reply(
+        val body: String, val code: Int = 200, val chunked: Boolean = false, val slow: Boolean = false,
+        val finished: CountDownLatch? = null,
+    )
 
     private class Server(keys: KeyStore = good, concurrent: Boolean = false) : AutoCloseable {
         val calls = CopyOnWriteArrayList<String>()
@@ -134,6 +137,8 @@ class HttpsProviderTest {
                         }
                     } catch (_: IOException) {
                         // A deadline, redirect or size rejection may close the socket.
+                    } finally {
+                        reply.finished?.countDown()
                     }
                 }
             }
@@ -1139,6 +1144,179 @@ class HttpsProviderTest {
             assertTrue(host.calls.single { "/PlaybackInfo?" in it }.startsWith("POST $prefix/Items/film-tv/PlaybackInfo?"))
             assertTrue(host.calls.none { "/stream.mp4?" in it })
         }
+    }
+
+    @Test fun catalogFirstPageUsesOneProbeAndOnlyTheExactOwnedViewForBothProviders() {
+        for (provider in 1..2) Server().use { host -> host.client().use { api ->
+            val emby = provider == 1
+            val prefix = "/native%20preview" + if (emby) "/emby" else ""
+            val user = "user%20%2B%E7%8C%AB"
+            val publicInfo = "$prefix/System/Info/Public"
+            val login = "$prefix/Users/AuthenticateByName"
+            val views = "$prefix/Users/$user/Views"
+            val fields = "UserData" + if (emby) ",UserDataPlayCount,UserDataLastPlayedDate" else ""
+            val firstPage = "$prefix/Users/$user/Items?ParentId=clips%20%2B%E7%8C%AB" +
+                "&Recursive=true&IncludeItemTypes=Movie,Series&StartIndex=0&Limit=100&EnableTotalRecordCount=true" +
+                "&SortBy=DateCreated,SortName&SortOrder=Descending" +
+                "&Fields=ProductionYear,PremiereDate,ProviderIds,Overview,Genres,CommunityRating," +
+                "OfficialRating,DateCreated,ChildCount,OriginalTitle,CriticRating,$fields" +
+                "&EnableImageTypes=Primary,Backdrop,Thumb,Logo&ImageTypeLimit=1"
+            host.respond = { path ->
+                when (path) {
+                    publicInfo -> Reply(if (emby) INFO else INFO.replace("Emby", "Jellyfin"))
+                    login -> Reply("""{"User":{"Id":"user +猫","Name":"alice"},"AccessToken":"ticket.T1"}""")
+                    // The server need not echo UserId, ServerId or ParentId to identify the authenticated response.
+                    views -> Reply("""{"StartIndex":0,"TotalRecordCount":2,"Items":[{"Id":"not-chosen","Name":"同名"},{"Id":"clips +猫","Name":"同名"}]}""")
+                    firstPage -> Reply("""{"StartIndex":0,"TotalRecordCount":1,"Items":[{"Id":"selected","Name":"仅选中片库","Type":"Movie"}]}""")
+                    else -> Reply("unexpected route", 404)
+                }
+            }
+            val probe = api.discover(host.base + "$prefix/", provider)
+            val password = "fixture-secret".toCharArray()
+            val account = api.login(probe, "alice", password)
+            assertTrue(password.all { it == '\u0000' })
+            val sameLabel = api.catalogViews(account)
+            assertEquals(listOf("同名", "同名"), sameLabel.map { it.title })
+            fails(Problem.STALE) { api.login(probe, "alice", charArrayOf()) }
+            fails(Problem.STALE) { api.catalogViews(account) }
+            fails(Problem.STALE) { api.catalogItems(HttpsProvider.View("同名")) }
+            assertEquals(listOf("仅选中片库"), api.catalogItems(sameLabel.last()).map { it.title })
+
+            assertEquals(listOf("GET $publicInfo", "POST $login", "GET $views", "GET $firstPage"), host.calls)
+            assertEquals(listOf("", """{"Username":"alice","Pw":"fixture-secret"}""", "", ""), host.bodies)
+            val identity = "MediaBrowser Client=\"Viora\", Device=\"TV\", DeviceId=\"synthetic\", Version=\"1\""
+            host.headers.forEachIndexed { index, headers ->
+                val signed = index >= 2
+                val auth = if (emby) "X-Emby-Authorization" else "Authorization"
+                val absent = if (emby) "Authorization" else "X-Emby-Authorization"
+                assertEquals(listOf(identity + if (signed) ", Token=\"ticket.T1\"" else ""), headers[auth])
+                assertEquals(if (emby && signed) listOf("ticket.T1") else null, headers["X-Emby-Token"])
+                assertNull(headers[absent])
+                assertNull(headers["Cookie"])
+            }
+        } }
+    }
+
+    @Test fun catalogViewsRejectsMalformedAndForeignRowsWithoutGrantingAnyItemsAccess() =
+        Server().use { host -> host.client().use { api ->
+            val normal = catalogFixture(host)
+            val entry = """{"Id":"films","Name":"同名"}"""
+            val valid = """{"StartIndex":0,"TotalRecordCount":2,"Items":[$entry,{"Id":"other","Name":"同名"}]}"""
+            for ((body, problem) in listOf(
+                valid.replace("\"Id\":\"other\"", "\"Id\":\"other\",\"UserId\":\"foreign\"") to Problem.WRONG_IDENTITY,
+                valid.replace("\"Id\":\"other\"", "\"Id\":\"other\",\"ServerId\":\"wrong\"") to Problem.WRONG_IDENTITY,
+                valid.replace("\"Id\":\"other\"", "\"Id\":\"other\",\"ItemId\":\"wrong\"") to Problem.WRONG_IDENTITY,
+                valid.replace("\"Id\":\"other\"", "\"Id\":\"films\"") to Problem.MALFORMED,
+                valid.replace("\"Id\":\"other\"", "\"Id\":\"other\",\"id\":\"other\"") to Problem.MALFORMED,
+                valid.replace("\"StartIndex\":0", "\"StartIndex\":1") to Problem.MALFORMED,
+                valid.replace("\"TotalRecordCount\":2", "\"TotalRecordCount\":3") to Problem.MALFORMED,
+            )) {
+                host.respond = { path -> if (path.endsWith("/Views")) Reply(body) else normal(path) }
+                val account = catalogSession(host, api)
+                val before = host.calls.size
+                fails(problem) { api.catalogViews(account) }
+                fails(Problem.STALE) { api.catalogViews(account) }
+                fails(Problem.STALE) { api.catalogItems(HttpsProvider.View("同名")) }
+                assertEquals(listOf("GET /fixture/emby/Users/fixture-user-tv/Views"), host.calls.drop(before))
+            }
+            assertTrue(host.calls.none { "/Items" in it })
+        } }
+
+    @Test fun lateLoginSuccessAnd401CannotChangeAFreshSameAccountAfterEndpointSwitch() {
+        verifySupersededCatalog(waitForLogin = true)
+    }
+
+    @Test fun lateFirstPageSuccessAnd401CannotChangeAFreshSameAccountAfterEndpointSwitch() {
+        verifySupersededCatalog(waitForLogin = false)
+    }
+
+    private fun verifySupersededCatalog(waitForLogin: Boolean) {
+        for (status in listOf(200, 401)) Server(concurrent = true).use { host -> host.client().use { api ->
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val oldResponseAttempted = CountDownLatch(1)
+            val aLogins = java.util.concurrent.atomic.AtomicInteger()
+            val aPages = java.util.concurrent.atomic.AtomicInteger()
+            val a = "viewer-a"
+            val b = "viewer-b"
+            val viewTitle = "同名片库"
+            val aItems = "/a/emby/Users/$a/Items?"
+            val bItems = "/b/emby/Users/$b/Items?"
+            val aLogin = "/a/emby/Users/AuthenticateByName"
+
+            fun login(user: String, ticket: String) =
+                """{"User":{"Id":"$user","Name":"$user"},"AccessToken":"$ticket"}"""
+            fun page(title: String) =
+                """{"StartIndex":0,"TotalRecordCount":1,"Items":[{"Id":"film","Name":"$title","Type":"Movie"}]}"""
+            fun hold(body: String): Reply {
+                entered.countDown()
+                check(release.await(12, SECONDS))
+                return Reply(body, status, finished = oldResponseAttempted)
+            }
+            host.respond = { path ->
+                when {
+                    path == "/a/emby/System/Info/Public" || path == "/b/emby/System/Info/Public" -> Reply(INFO)
+                    path == aLogin -> if (aLogins.incrementAndGet() == 1) {
+                        val old = login(a, "lease.a.old")
+                        if (waitForLogin) hold(old) else Reply(old)
+                    } else Reply(login(a, "lease.a.current"))
+                    path == "/b/emby/Users/AuthenticateByName" -> Reply(login(b, "lease.b.current"))
+                    path == "/a/emby/Users/$a/Views" || path == "/b/emby/Users/$b/Views" ->
+                        Reply("""{"StartIndex":0,"TotalRecordCount":1,"Items":[{"Id":"shared-films","Name":"$viewTitle"}]}""")
+                    path.startsWith(aItems) -> if (aPages.incrementAndGet() == 1 && !waitForLogin) {
+                        hold(page("旧片库"))
+                    } else Reply(page("新片库"))
+                    path.startsWith(bItems) -> Reply(page("另一个账号"))
+                    else -> Reply("unexpected route", 404)
+                }
+            }
+
+            val oldProbe = api.discover(host.base + "/a", 1)
+            val oldView = if (waitForLogin) null else api.catalogViews(api.login(oldProbe, a, charArrayOf())).single()
+            val oldPassword = "fixture".toCharArray()
+            val pending = CompletableFuture.runAsync {
+                fails(Problem.STALE) {
+                    if (waitForLogin) api.login(oldProbe, a, oldPassword)
+                    else api.catalogItems(checkNotNull(oldView))
+                }
+            }
+            try {
+                assertTrue(entered.await(5, SECONDS))
+                fails(Problem.STALE) { api.login(oldProbe, a, charArrayOf()) }
+                val viewB = api.catalogViews(api.login(api.discover(host.base + "/b", 1), b, charArrayOf())).single()
+                assertEquals(listOf("另一个账号"), api.catalogItems(viewB).map { it.title })
+                val viewA = api.catalogViews(api.login(api.discover(host.base + "/a", 1), a, charArrayOf())).single()
+                assertEquals(viewTitle, viewA.title)
+                assertEquals(viewA.title, viewB.title)
+                if (oldView != null) assertEquals(viewA.title, oldView.title)
+                val before = host.calls.size
+                if (oldView != null) fails(Problem.STALE) { api.catalogItems(oldView) }
+                fails(Problem.STALE) { api.catalogItems(viewB) }
+                assertEquals(before, host.calls.size)
+
+                release.countDown()
+                assertTrue(oldResponseAttempted.await(5, SECONDS))
+                pending.get(5, SECONDS)
+                if (waitForLogin) assertTrue(oldPassword.all { it == '\u0000' })
+                assertEquals(listOf("新片库"), api.catalogItems(viewA).map { it.title })
+                api.close()
+                fails(Problem.STALE) { api.catalogItems(viewA) }
+
+                val firstPages = host.calls.withIndex().filter { "/Items?" in it.value }
+                val expected = (if (waitForLogin) emptyList() else listOf(aItems to "lease.a.old")) +
+                    listOf(bItems to "lease.b.current", aItems to "lease.a.current")
+                assertEquals(expected.size, firstPages.size)
+                firstPages.zip(expected).forEach { (entry, wanted) ->
+                    assertTrue(entry.value.startsWith("GET ${wanted.first}ParentId=shared-films"))
+                    assertTrue("&StartIndex=0&" in entry.value)
+                    assertEquals(listOf(wanted.second), host.headers[entry.index]["X-Emby-Token"])
+                }
+                assertEquals(3, host.calls.count { it.startsWith("POST ") })
+                assertTrue(host.calls.none { "/PlaybackInfo" in it || "/stream.mp4" in it || "/trap" in it })
+            } finally {
+                release.countDown()
+            }
+        } }
     }
 
     @Test fun catalogTreatsExplicitEmptyAsSuccessAndNeverMasksUnfinishedPages() = Server().use { host ->
