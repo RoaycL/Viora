@@ -37,6 +37,7 @@ class PlaybackActivity : ComponentActivity() {
     private lateinit var error: TextView
     private var active: ExoPlayer? = null
     private var offline: OfflinePlayback? = null
+    private var scopedMedia = false
     private var resume: ResumeSession? = null
     private var canReportPreviewStop = false
     private var lookup: CancellationSignal? = null
@@ -53,6 +54,7 @@ class PlaybackActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.playback)
         offline = OfflineDownloads.take(intent.action)
+        scopedMedia = offline?.scoped == true
         video = findViewById(R.id.video)
         error = findViewById(R.id.error)
         preview = findViewById(R.id.seek_preview)
@@ -300,6 +302,7 @@ class PlaybackActivity : ComponentActivity() {
     }
 
     private fun fail(message: String) {
+        closeScopedPlayback()
         releasePlayer()
         video.visibility = View.GONE
         error.text = message
@@ -308,6 +311,7 @@ class PlaybackActivity : ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        if (scopedMedia) return
         checkpointNow()
         outState.putString("resumeKey", currentKey)
         outState.putLong("positionMs", positionMs)
@@ -325,8 +329,15 @@ class PlaybackActivity : ComponentActivity() {
 
     override fun onStop() {
         ++playbackGeneration
+        closeScopedPlayback()
         releasePlayer()
         super.onStop()
+    }
+
+    private fun closeScopedPlayback() {
+        val playable = offline?.takeIf { it.scoped } ?: return
+        offline = null
+        playable.closeScoped()
     }
 
     private fun releasePlayer() {
@@ -363,6 +374,12 @@ class PlaybackActivity : ComponentActivity() {
 
     private fun finishPlayback() {
         if (isFinishing) return
+        if (scopedMedia) {
+            closeScopedPlayback()
+            releasePlayer()
+            finish()
+            return
+        }
         cancelPreview()
         val player = active
         if (player != null && canReportPreviewStop && error.visibility != View.VISIBLE) {

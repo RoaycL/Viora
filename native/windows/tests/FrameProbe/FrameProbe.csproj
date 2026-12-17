@@ -23,6 +23,7 @@
     <Compile Include="../../HttpsProvider.Catalog.cs" Link="HttpsProvider.Catalog.cs" />
     <Compile Include="../HttpsFixture.cs" Link="HttpsFixture.cs" />
     <Compile Include="../HttpsRangeCases.cs" Link="HttpsRangeCases.cs" />
-    <Compile Include="../HttpsMediaCursor.cs" Link="HttpsMediaCursor.cs" />
+    <Compile Include="../../WinRangeStream.cs" Link="WinRangeStream.cs" />
+    <Compile Include="../../HttpsMediaCursor.cs" Link="HttpsMediaCursor.cs" />
   </ItemGroup>
 </Project>

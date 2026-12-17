@@ -50,6 +50,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
     private String audioPhase;
     private String searchPhase;
     private String httpsPhase;
+    private String httpsCatalogPhase;
     private String httpsPort;
     private String httpsCert;
     private String downloadPhase;
@@ -82,9 +83,10 @@ public final class NativePlaybackSmoke extends Instrumentation {
             downloadPhase = arguments.getString("downloadPhase", "");
             downloadId = arguments.getString("downloadId");
         }
-        if (arguments != null && (arguments.containsKey("httpsDecodePhase") ||
+        if (arguments != null && (arguments.containsKey("httpsDecodePhase") || arguments.containsKey("httpsCatalogPhase") ||
                 arguments.containsKey("vioraHttpsPort") || arguments.containsKey("vioraHttpsCert"))) {
             httpsPhase = arguments.getString("httpsDecodePhase", "");
+            httpsCatalogPhase = arguments.getString("httpsCatalogPhase", "");
             httpsPort = arguments.getString("vioraHttpsPort", "");
             httpsCert = arguments.getString("vioraHttpsCert", "");
         }
@@ -97,13 +99,22 @@ public final class NativePlaybackSmoke extends Instrumentation {
         var result = new Bundle();
         try {
             if (httpsPort != null) {
-                phase = "synthetic HTTPS decoder and seek";
-                require("verify".equals(httpsPhase) && searchPhase == null && audioPhase == null &&
+                boolean decoder = "verify".equals(httpsPhase) && httpsCatalogPhase.isEmpty();
+                boolean catalog = "verify".equals(httpsCatalogPhase) && httpsPhase.isEmpty();
+                require((decoder || catalog) && searchPhase == null && audioPhase == null &&
                         subtitlePhase == null && downloadPhase == null && handoffPort == null,
                         "expected an isolated HTTPS probe");
-                HttpsDecodeSmoke.run(this, httpsPort, httpsCert);
-                result.putString("viora_https_decode", "passed");
-                result.putString("viora_https_seek", "passed");
+                if (catalog) {
+                    phase = "synthetic HTTPS catalog, explicit version and Back focus";
+                    HttpsCatalogSmoke.run(this, httpsPort, httpsCert);
+                    result.putString("viora_https_catalog_playback", "passed");
+                    result.putString("viora_https_catalog_focus", "passed");
+                } else {
+                    phase = "synthetic HTTPS decoder and seek";
+                    HttpsDecodeSmoke.run(this, httpsPort, httpsCert);
+                    result.putString("viora_https_decode", "passed");
+                    result.putString("viora_https_seek", "passed");
+                }
                 finish(Activity.RESULT_OK, result);
                 return;
             }

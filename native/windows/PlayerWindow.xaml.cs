@@ -69,6 +69,9 @@ public sealed partial class PlayerWindow : Window
 
     internal async System.Threading.Tasks.Task ChooseFileAsync(string? selectedPath = null, LocalHistory.Video? replay = null)
     {
+#if DEBUG
+        if (_httpsFixtureWindow) return;
+#endif
         if (!OpenButton.IsEnabled || _closed) return;
         CancelPreview();
         OpenButton.IsEnabled = false;
@@ -107,6 +110,24 @@ public sealed partial class PlayerWindow : Window
 
 #if DEBUG
     private Windows.Storage.Streams.IRandomAccessStream? _sampleStream;
+    private HttpsFixtureSource? _httpsFixtureSource;
+    private bool _httpsFixtureWindow;
+
+    internal void PlayHttpsFixture(HttpsFixtureSource source)
+    {
+        if (_closed || _player is not null || _httpsFixtureWindow)
+            throw new InvalidOperationException("Expected a new synthetic player window.");
+        _httpsFixtureWindow = true;
+        Title = "Viora · 合成样片";
+        OpenButton.Visibility = Visibility.Collapsed;
+        CloseButton.Content = "返回片库";
+        // No bookmark, local history, chooser access or Stop ticket.
+        Start(() =>
+        {
+            _httpsFixtureSource = source;
+            return source.Open();
+        }, bookmark: null, startMs: 0);
+    }
     private long _sampleResumeTicks;
     private bool _searchSample;
     private const string SampleResumeUnavailable = "无法确认测试服务器进度，已从头播放；不会写入进度。";
@@ -165,7 +186,7 @@ public sealed partial class PlayerWindow : Window
             _source = createSource();
             _player = new MediaPlayer();
 #if DEBUG
-            if (CatalogSmokeFrame is { } frame && _sampleStream is not null)
+            if (CatalogSmokeFrame is { } frame && (_sampleStream is not null || _httpsFixtureSource is not null))
             {
                 // Decode a frame from the actual app player. Frame-server mode does NOT paint MediaPlayerElement.
                 _player.IsMuted = true;
@@ -372,6 +393,9 @@ public sealed partial class PlayerWindow : Window
             }
 #endif
             Stop(ended: true);
+#if DEBUG
+            if (_httpsFixtureWindow) { Status.Text = "测试样片已播放完毕。按 Esc 返回片库。"; return; }
+#endif
             Status.Text = "播放完毕。按 Ctrl + O 重新选择视频。";
         });
         void Tick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args) =>
@@ -511,7 +535,11 @@ public sealed partial class PlayerWindow : Window
         if (_asking || _closed || e.Handled) return;
         bool repeat = e.KeyStatus.WasKeyDown;
         var key = e.Key;
-        if ((key is VirtualKey.Escape or VirtualKey.Back) && (_player != null || !OpenButton.IsEnabled))
+        if ((key is VirtualKey.Escape or VirtualKey.Back) && (_player != null || !OpenButton.IsEnabled
+#if DEBUG
+            || _httpsFixtureWindow
+#endif
+            ))
         {
             e.Handled = true;
             HandleWindowKey(key, repeat);
@@ -609,6 +637,7 @@ public sealed partial class PlayerWindow : Window
     {
         ++_request;
 #if DEBUG
+        if (_httpsFixtureWindow) { Close(); return; }
         if (_searchSample && OpenButton.IsEnabled)
         {
             Close(); // Dedicated search player: OnClosed reports once and returns to the selected row.
@@ -626,7 +655,7 @@ public sealed partial class PlayerWindow : Window
         _closed = true;
         ++_request;
 #if DEBUG
-        ReportSampleClose();
+        if (!_httpsFixtureWindow) ReportSampleClose();
 #endif
         Stop();
         Release("drainBookmarks", () => _writes.GetAwaiter().GetResult());
@@ -636,6 +665,11 @@ public sealed partial class PlayerWindow : Window
     {
         CancelPreview();
         _seekTimer = null;
+#if DEBUG
+        var media = _httpsFixtureSource;
+        _httpsFixtureSource = null;
+        if (media is not null) Release("revokeFixtureRange", media.Dispose);
+#endif
         var player = _player;
         if (_progress is { } state)
         {

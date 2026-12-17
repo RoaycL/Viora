@@ -11,6 +11,12 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
 #if DEBUG
+        var arguments = System.Environment.GetCommandLineArgs();
+        if (HttpsFixtureLaunch.Requested(arguments))
+        {
+            RunHttpsFixtureWindow(arguments);
+            return;
+        }
         if (System.Environment.GetEnvironmentVariable("VIORA_DEBUG_AUDIO_SMOKE") == "1")
         {
             RunAudioSmoke();
@@ -38,6 +44,42 @@ public partial class App : Application
     }
 
 #if DEBUG
+    private async void RunHttpsFixtureWindow(string[] arguments)
+    {
+        HttpsFixtureWindow? fixture = null;
+        System.Security.Cryptography.X509Certificates.X509Certificate2? root = null;
+        bool finish = true;
+        try
+        {
+            var launch = HttpsFixtureLaunch.Parse(arguments);
+            root = launch.LoadRoot();
+            fixture = new HttpsFixtureWindow(launch, root);
+            root = null; // The window owns this process-only root.
+            _window = fixture;
+            fixture.Activate();
+            await fixture.LoadAsync();
+            if (!launch.Smoke) { finish = false; return; }
+            await fixture.VerifyAsync();
+            System.Console.WriteLine("viora_https_winui_window=passed");
+        }
+        catch (System.OperationCanceledException) when (fixture is { IsFixtureClosed: true }) { }
+        catch (System.Exception error)
+        {
+            string stage = error is System.TimeoutException ? error.Message : error.GetType().Name;
+            System.Console.Error.WriteLine($"Synthetic HTTPS window failed: {stage}");
+            System.Environment.ExitCode = 1;
+        }
+        finally
+        {
+            root?.Dispose();
+            if (finish)
+            {
+                if (fixture is { IsFixtureClosed: false }) fixture.Close();
+                Exit();
+            }
+        }
+    }
+
     private async void RunCatalogSmoke(string? search)
     {
         ShellWindow? shell = null;

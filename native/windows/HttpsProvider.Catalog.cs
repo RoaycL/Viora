@@ -40,6 +40,13 @@ internal static partial class ProviderDiscovery
             internal string Kind { get; } = kind;
         }
 
+        internal sealed class CatalogVersion(CatalogEntry item)
+        {
+            internal CatalogEntry Item { get; } = item;
+            internal string Label => "标准 · 测试版本";
+        }
+
+        private CatalogVersion? _catalogVersion;
         private object? _catalogViews;
         private object? _catalogItems;
 
@@ -47,6 +54,7 @@ internal static partial class ProviderDiscovery
         {
             _catalogViews = null;
             _catalogItems = null;
+            _catalogVersion = null;
         }
 
         private void RequireCatalog(Account account, object attempt, bool views = false)
@@ -82,6 +90,7 @@ internal static partial class ProviderDiscovery
                 cancel.ThrowIfCancellationRequested();
                 _catalogViews = attempt;
                 _catalogItems = null;
+                _catalogVersion = null;
                 _playback = null;
                 token = _token!;
                 pending = RequestAsync(account.Views, cancel, token, catalogBudget: new CatalogBudget());
@@ -122,6 +131,7 @@ internal static partial class ProviderDiscovery
                 RequireView(account, view);
                 cancel.ThrowIfCancellationRequested();
                 _catalogItems = attempt;
+                _catalogVersion = null;
                 _playback = null;
             }
 
@@ -193,20 +203,41 @@ internal static partial class ProviderDiscovery
             }
         }
 
-        // A fixture campaign has one supported movie and one exact version. Do
-        // not infer it from a title, the first source, or UI-supplied strings.
-        // The returned receipt still has to pass the normal TLS media checks.
-        internal Task<PlaybackReceipt> OpenCatalogPlaybackAsync(Account account, CatalogEntry item, CancellationToken cancel = default)
+        // The known fixture version is offered locally. Only an explicit
+        // choice of this exact current handle can request playback metadata.
+        internal CatalogVersion OfferCatalogVersion(Account account, CatalogEntry item)
         {
             lock (_gate)
             {
                 RequireCurrent(account);
                 if (_catalogItems is not HashSet<CatalogEntry> items || !items.Contains(item))
                     throw new Failure(Reason.Stale);
+                _catalogVersion = null;
+                _playback = null;
                 if (account.ServerId != "fixture-server-tv" || account.UserId != "fixture-user-tv" || item.View.Id != "films" ||
                     item.Id != "film-tv" || item.Kind != "Movie")
                     throw new Failure(Reason.UnsupportedSource);
-                return InspectPlaybackAsync(account, item.Id, "clip-tv", cancel);
+                return _catalogVersion = new CatalogVersion(item);
+            }
+        }
+
+        internal Task<PlaybackReceipt> OpenCatalogPlaybackAsync(Account account, CatalogVersion version, CancellationToken cancel = default)
+        {
+            lock (_gate)
+            {
+                RequireCurrent(account);
+                if (version is null || !ReferenceEquals(_catalogVersion, version)) throw new Failure(Reason.Stale);
+                return InspectPlaybackAsync(account, version.Item.Id, "clip-tv", cancel);
+            }
+        }
+
+        internal void DismissCatalogVersion(Account account, CatalogVersion version)
+        {
+            lock (_gate)
+            {
+                if (!ReferenceEquals(_current, account) || !ReferenceEquals(_catalogVersion, version)) return;
+                _catalogVersion = null;
+                _playback = null;
             }
         }
 

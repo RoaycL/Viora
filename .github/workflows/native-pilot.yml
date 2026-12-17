@@ -85,6 +85,7 @@ jobs:
           [[ $(grep -Fxc 'viora_https_range=passed' "$log" || true) == 1 ]]
           [[ $(grep -Fxc 'viora_https_cursor=passed' "$log" || true) == 1 ]]
           [[ $(grep -Fxc 'viora_https_catalog=passed' "$log" || true) == 1 ]]
+          [[ $(grep -Fxc 'viora_https_winui_launch_contract=passed' "$log" || true) == 1 ]]
   android-tv:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -155,13 +156,26 @@ jobs:
               'catalogRejectsReplayedAndContradictoryPagesAndCapsRowsAndRounds',
               'catalogNewViewerGenerationRevokesPreviousAccountAndSnapshotHandles',
               'catalogSupersessionCancelsOldPageWithoutPublishingIntoNewView',
+              'replacingReceiptWipesAPartiallyConsumedReadWindowBeforePublishingAnotherOwner',
+              'catalogBackRetiresBytesAndAllowsOnlyCurrentItemsToBeSelectedAgain',
           }
           if (suite.get('name') != 'com.viora.nativeplayer.tv.HttpsProviderTest'
-              or int(suite.get('tests', '0')) != len(cases) or len(cases) < 24
+              or int(suite.get('tests', '0')) != len(cases) or len(cases) < 26
               or not required.issubset({case.get('name') for case in cases})
               or any(suite.get(field) != '0' for field in ('failures', 'errors', 'skipped'))):
               raise SystemExit('Expected all synthetic TV HTTPS login cases to execute and pass.')
           print(f'VIORA_TV_HTTPS_LOGIN: {len(cases)} synthetic TLS cases passed.')
+          slot = ET.parse(report.with_name('TEST-com.viora.nativeplayer.tv.FixtureActionSlotTest.xml')).getroot()
+          slot_cases = slot.findall('testcase')
+          if (slot.get('name') != 'com.viora.nativeplayer.tv.FixtureActionSlotTest'
+              or slot.get('tests') != '2' or len(slot_cases) != 2
+              or {case.get('name') for case in slot_cases} != {
+                  'aPrivateActionIsExactOneUseAndCanOnlyBeCancelledByItsOwner',
+                  'returnsToTheActualItemEvenWhenTwoLabelsLookIdentical',
+              }
+              or any(slot.get(field) != '0' for field in ('failures', 'errors', 'skipped'))):
+              raise SystemExit('Expected both synthetic TV token and focus ownership tests to execute and pass.')
+          print('VIORA_TV_HTTPS_CATALOG_OWNERSHIP: token and focus ownership tests passed.')
           PY
       - name: Confirm exact Media3 extractor hint coverage
         run: |
@@ -395,6 +409,9 @@ jobs:
           if (@($smoke | Where-Object { $_ -ceq 'viora_https_catalog=passed' }).Count -ne 1) {
             throw 'Expected one synthetic Windows TLS typed catalog confirmation.'
           }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_https_winui_launch_contract=passed' }).Count -ne 1) {
+            throw 'Expected one isolated Windows HTTPS fixture launch confirmation.'
+          }
       - name: Verify Windows native decoder reads and seeks over synthetic HTTPS
         if: ${{ !cancelled() && steps.winui_debug.outcome == 'success' }}
         timeout-minutes: 5
@@ -405,4 +422,29 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (@($smoke | Where-Object { $_ -ceq 'viora_https_decoder=passed' }).Count -ne 1) {
             throw 'Expected one decoded Windows frame and fresh HTTPS seek confirmation.'
+          }
+      - name: Verify Windows HTTPS fixture catalog to native player and return focus
+        if: >-
+          ${{ !cancelled() && steps.winui_debug.outcome == 'success' &&
+          github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'native/windows-android-tv' }}
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          if ((Get-Process -Id $PID).SessionId -le 0 -or -not [Environment]::UserInteractive) {
+            throw 'The Windows HTTPS catalog check requires an interactive Windows desktop.'
+          }
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifyHttpsLogin.cs -- native/core/target/release/viora_core.dll native/fixtures/https-range-sample.mp4.gz.b64 --window $app |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($provider in @('emby', 'jellyfin')) {
+            $marker = "viora_https_winui_window_${provider}=passed"
+            if (@($smoke | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+              throw "Expected one native Windows HTTPS catalog/player result for $provider."
+            }
           }

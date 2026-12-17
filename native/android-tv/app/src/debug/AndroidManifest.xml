@@ -2,5 +2,6 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <application android:networkSecurityConfig="@xml/fixture_network">
         <activity android:name=".HttpsDecodeFixtureActivity" android:exported="false" />
+        <activity android:name=".FixtureCatalogActivity" android:exported="false" />
     </application>
 </manifest>

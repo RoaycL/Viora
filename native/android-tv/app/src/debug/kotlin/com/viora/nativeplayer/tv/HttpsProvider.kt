@@ -47,7 +47,9 @@ internal class HttpsProvider(
     class View internal constructor(val title: String)
     class Item internal constructor(val title: String, val kind: String)
     class Version internal constructor(val title: String)
-    class PlaybackReceipt
+    class PlaybackReceipt {
+        internal val lease = FixtureReceiptLease()
+    }
     class FixtureRead {
         internal val cancelled = AtomicBoolean()
     }
@@ -69,6 +71,7 @@ internal class HttpsProvider(
         val item: ByteArray,
         val source: String,
         val token: String?,
+        val returnTo: CatalogItemsState? = null,
         val key: PlaybackReceipt = PlaybackReceipt(),
     )
 
@@ -116,7 +119,7 @@ internal class HttpsProvider(
 
     fun discover(base: String, provider: Int): Discovery {
         val attempt = Any()
-        (state.getAndSet(attempt) as? Flight)?.call?.cancel()
+        (replaceAndRetire(attempt) as? Flight)?.call?.cancel()
         val route = route(base, provider)
         val verified = exchange(attempt, request(route, route.publicInfo()).build(), 32_768) {
             Verified(route, ProviderWire.server(it, provider))
@@ -263,7 +266,7 @@ internal class HttpsProvider(
         val source = current.entries[version] ?: reject(Problem.STALE)
         val active = current.items.owner.active
         val receipt = ReadyReceipt(active.verified.route, ProviderWire.selection(current.item), source,
-            active.login.token.takeIf { rangeClient != null })
+            active.login.token.takeIf { rangeClient != null }, returnTo = current.items)
         if (!state.compareAndSet(current, receipt)) reject(Problem.STALE)
         return receipt.key
     }
@@ -327,12 +330,18 @@ internal class HttpsProvider(
         if (running.read === key) running.call.cancel()
     }
 
-    fun revokeFixtureReceipt(key: PlaybackReceipt) {
+    fun revokeFixtureReceipt(key: PlaybackReceipt) = finishReceipt(key, returnToCatalog = false)
+
+    fun finishCatalogPlayback(key: PlaybackReceipt) = finishReceipt(key, returnToCatalog = true)
+
+    private fun finishReceipt(key: PlaybackReceipt, returnToCatalog: Boolean) {
         while (true) {
             val current = state.get()
-            val bound = ((current as? Flight)?.expected ?: current) as? ReadyReceipt ?: return
+            val bound = boundReceipt(current) ?: return
             if (bound.key !== key) return
-            if (state.compareAndSet(current, null)) {
+            // Only the still-current receipt may return to its item rows.
+            // Never restore a previous version choice or one-use Session.
+            if (retireAndSet(current, bound.returnTo.takeIf { returnToCatalog })) {
                 (current as? Flight)?.call?.cancel()
                 return
             }
@@ -340,7 +349,24 @@ internal class HttpsProvider(
     }
 
     override fun close() {
-        (state.getAndSet(null) as? Flight)?.call?.cancel()
+        (replaceAndRetire(null) as? Flight)?.call?.cancel()
+    }
+
+    private fun boundReceipt(current: Any?): ReadyReceipt? =
+        ((current as? Flight)?.expected ?: current) as? ReadyReceipt
+
+    private fun retireAndSet(prior: Any?, next: Any?): Boolean {
+        val lease = boundReceipt(prior)?.key?.lease ?: return state.compareAndSet(prior, next)
+        // The CAS and revocation share the publication lock with every
+        // buffered-byte transfer, even if the window was partly consumed.
+        return lease.retireIf { state.compareAndSet(prior, next) }
+    }
+
+    private fun replaceAndRetire(next: Any?): Any? {
+        while (true) {
+            val prior = state.get()
+            if (retireAndSet(prior, next)) return prior
+        }
     }
 
     private fun route(base: String, provider: Int): ProviderPaths.Route {
@@ -413,7 +439,8 @@ internal class HttpsProvider(
             return result
         } catch (error: Exception) {
             val reopening = read?.cancelled?.get() == true
-            if (!state.compareAndSet(flight, if (reopening) expected else null)) reject(Problem.STALE)
+            val cleared = if (reopening) state.compareAndSet(flight, expected) else retireAndSet(flight, null)
+            if (!cleared) reject(Problem.STALE)
             call.cancel()
             if (reopening) reject(Problem.STALE)
             when (val cause = if (error is ExecutionException) error.cause else error) {

@@ -25,6 +25,7 @@ TOTAL = 847_742
 DIGEST = "89b0337447d4cc322e6bc0debf18370a2856cbaa79fddab2ae4415c8b6dcb005"
 ENCODED_LIMIT = 96 * 1024
 MAX_RANGES = 96
+CATALOG_WINDOW = 32_768
 SEEK_FLOOR = 650_000
 ETAG = '"viora-media-v1"'
 PREFIX = "/fixture/emby"
@@ -37,7 +38,7 @@ IDENTITY = 'MediaBrowser Client="Viora", Device="TV", DeviceId="fixture-tv-decod
 TOKEN = "fixture-tv-token"
 SERVER_ID = "fixture-server-tv"
 USER = "fixture-user-tv"
-CATALOG_MODES = ("multi", "empty", "failure")
+CATALOG_MODES = ("multi", "empty", "failure", "playback")
 VIEWS = PREFIX + f"/Users/{USER}/Views"
 RANGE = re.compile(r"bytes=(0|[1-9][0-9]{0,5})-(0|[1-9][0-9]{0,5})")
 
@@ -52,6 +53,20 @@ def catalog_items(offset):
             "OfficialRating,DateCreated,ChildCount,OriginalTitle,CriticRating,"
             "UserData,UserDataPlayCount,UserDataLastPlayedDate"
             "&EnableImageTypes=Primary,Backdrop,Thumb,Logo&ImageTypeLimit=1")
+
+
+def source(identifier, name=None):
+    result = {"Id": identifier, "Container": "mp4", "Protocol": "File", "SupportsDirectPlay": True,
+              "MediaStreams": [{"Type": "Video", "Codec": "h264", "IsExternal": False},
+                               {"Type": "Audio", "Codec": "aac", "IsExternal": False}]}
+    if name is not None:
+        result["Name"] = name
+    return result
+
+
+def metadata(*sources):
+    return {"ServerId": SERVER_ID, "UserId": USER, "ItemId": "film-tv",
+            "PlaySessionId": "fixture-session-tv", "MediaSources": list(sources)}
 
 
 def load_sample(path):
@@ -263,31 +278,36 @@ class Request(http.server.BaseHTTPRequestHandler):
         elif step == ("POST", LOGIN, 1) and self.exact_body(b'{"Username":"fixture-user-tv","Pw":"fixture-password-tv"}'):
             self.payload({"ServerId": SERVER_ID, "User": {"Id": USER, "Name": USER}, "AccessToken": TOKEN})
         elif step == ("POST", METADATA, 2) and self.exact_body(b'{"UserId":"fixture-user-tv"}'):
-            self.payload({"ServerId": SERVER_ID, "UserId": USER, "ItemId": "film-tv",
-                          "PlaySessionId": "fixture-session-tv", "MediaSources": [{
-                              "Id": "clip-tv", "Container": "mp4", "Protocol": "File", "SupportsDirectPlay": True,
-                              "MediaStreams": [{"Type": "Video", "Codec": "h264", "IsExternal": False},
-                                               {"Type": "Audio", "Codec": "aac", "IsExternal": False}],
-                          }]})
+            self.payload(metadata(source("clip-tv")))
         else:
             return self.send_error(400)
         state.phase += 1
 
-    def stream(self):
-        state = self.server
+    def range_bounds(self, max_bytes, consumed):
         value = self.headers.get_all("Range") or []
         match = RANGE.fullmatch(value[0]) if len(value) == 1 else None
         if (not match or not self.single("If-Range", ETAG) or not self.single("Connection", "close")
-                or not self.exact_body(b"") or len(state.before) + state.after >= MAX_RANGES):
+                or not self.exact_body(b"") or consumed >= MAX_RANGES):
             return self.send_error(400)
         first, last = map(int, match.groups())
-        if not (0 <= first <= last < TOTAL and last - first < 65_536):
+        if not (0 <= first <= last < TOTAL and last - first < max_bytes):
             return self.send_error(416)
-        if not state.before and first != 0:
-            return self.send_error(400)
-        self.reply(206, state.sample[first:last + 1], (
+        return first, last
+
+    def reply_range(self, first, last):
+        self.reply(206, self.server.sample[first:last + 1], (
             ("Content-Range", f"bytes {first}-{last}/{TOTAL}"), ("ETag", ETAG), ("Content-Type", "video/mp4"),
         ))
+
+    def stream(self):
+        state = self.server
+        bounds = self.range_bounds(65_536, len(state.before) + state.after)
+        if bounds is None:
+            return
+        first, last = bounds
+        if not state.before and first != 0:
+            return self.send_error(400)
+        self.reply_range(first, last)
         if not state.marker:
             state.before.append((first, last))
         else:
@@ -298,8 +318,8 @@ class Request(http.server.BaseHTTPRequestHandler):
 
 
 class CatalogHost(Host):
-    def __init__(self, context, device_port, mode):
-        super().__init__(context, None, device_port, CatalogRequest)
+    def __init__(self, context, device_port, mode, sample=None, handler=None):
+        super().__init__(context, sample, device_port, CatalogRequest if handler is None else handler)
         self.mode = mode
         self.targets = [VIEWS, catalog_items(0)]
         if mode != "empty":
@@ -351,6 +371,67 @@ class CatalogRequest(Request):
             state.terminal_status = status
 
 
+def merge_span(spans, first, last):
+    """Return sorted, nonoverlapping inclusive intervals; callers track at most MAX_RANGES."""
+    merged = []
+    for a, b in sorted([*spans, (first, last)]):
+        if not merged or a > merged[-1][1] + 1:
+            merged.append((a, b))
+        else:
+            merged[-1] = merged[-1][0], max(merged[-1][1], b)
+    return merged
+
+
+class CatalogPlaybackHost(CatalogHost):
+    def __init__(self, context, device_port, sample):
+        super().__init__(context, device_port, "playback", sample, CatalogPlaybackRequest)
+        self.metadata = 0
+        self.media_ranges = 0
+        self.fresh_bytes = 0
+        self.spans = []
+
+    def summary(self, stopped):
+        report = super().summary(stopped)
+        report.update(metadata=self.metadata, media_ranges=self.media_ranges, fresh_bytes=self.fresh_bytes)
+        report["passed"] = report["passed"] and self.metadata == 1 and self.fresh_bytes > 0
+        return report
+
+
+class CatalogPlaybackRequest(CatalogRequest):
+    def dispatch(self):
+        if self.path not in (METADATA, STREAM):
+            return super().dispatch()
+        state = self.server
+        if (state.accepted != len(state.targets) or not self.valid_envelope()
+                or not self.authorized(TOKEN, "application/json" if self.path == METADATA else "video/mp4")):
+            return self.send_error(400)
+
+        if self.path == METADATA:
+            if (self.command != "POST" or state.metadata
+                    or any(self.headers.get_all(h) for h in ("Range", "If-Range"))
+                    or not self.exact_body(b'{"UserId":"fixture-user-tv"}')):
+                return self.send_error(400)
+            self.payload(metadata(source("clip-other", "备用"), source("clip-tv", "标准")))
+            state.metadata = 1
+            return
+        if self.command != "GET" or state.metadata != 1:
+            return self.send_error(400)
+        bounds = self.range_bounds(CATALOG_WINDOW, state.media_ranges)
+        if bounds is None:
+            return
+        first, last = bounds
+        if not state.media_ranges and first != 0:
+            return self.send_error(400)
+        merged = merge_span(state.spans, first, last)
+        unique = sum(b - a + 1 for a, b in merged)
+        if unique <= state.fresh_bytes:
+            return self.send_error(400)
+        self.reply_range(first, last)
+        state.media_ranges += 1
+        state.spans = merged
+        state.fresh_bytes = unique
+
+
 class Deadline(BaseException):
     pass
 
@@ -361,7 +442,7 @@ def deadline(*_):
 
 class Arguments(argparse.ArgumentParser):
     def error(self, _):
-        super().error("expected timeout 1–180, device port 1–65535 or catalog multi/empty/failure")
+        super().error("expected timeout 1–180, device port 1–65535 or catalog multi/empty/failure/playback")
 
 
 def main():
@@ -369,7 +450,7 @@ def main():
     parser.add_argument("--device-port", type=int, help="original ADB reverse port, default same as the chosen host port")
     parser.add_argument("--timeout", type=int, default=120, help="service deadline in seconds, 1–180 (default 120)")
     parser.add_argument("--catalog", choices=CATALOG_MODES,
-                        help="read-only catalog scenario; omit to use the decoder fixture")
+                        help="catalog scenario; omit to use the decoder fixture")
     args = parser.parse_args()
     if not 1 <= args.timeout <= 180 or args.device_port is not None and not 1 <= args.device_port <= 65535:
         parser.error(None)
@@ -385,9 +466,13 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix="viora-tv-https-") as directory:
             context, cert = fixture_tls(Path(directory))
-            sample = None if args.catalog else load_sample(FIXTURE)
-        host = CatalogHost(context, args.device_port, args.catalog) if args.catalog else Host(
-            context, sample, args.device_port)
+            sample = load_sample(FIXTURE) if args.catalog in (None, "playback") else None
+        if args.catalog == "playback":
+            host = CatalogPlaybackHost(context, args.device_port, sample)
+        elif args.catalog:
+            host = CatalogHost(context, args.device_port, args.catalog)
+        else:
+            host = Host(context, sample, args.device_port)
         with host as server:
             try:
                 signal.setitimer(signal.ITIMER_REAL, args.timeout)

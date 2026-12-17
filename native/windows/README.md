@@ -84,6 +84,16 @@ dotnet run --project native/windows/tests/FrameProbe/FrameProbe.csproj -- native
 
 无窗口 HTTPS 探针另输出 `viora_https_catalog=passed`。Windows 仅验证合成片库：先查询当前账号的片库，再按 Rust 给出的分页逐页读取，只有整批校验成功才交付列表；账号、片库或刷新代次变化后，旧条目不能再发起请求。合成样片验证明确版本，不按标题或首个版本选取。未接入 WinUI、真实账号或 Release。
 
+### 可选：合成 HTTPS WinUI 窗口
+
+只在独立的 Windows 交互式 CI 会话中，加 `--window` 验证 Debug 窗口：
+
+```powershell
+dotnet run --file native/windows/tests/VerifyHttpsLogin.cs -- native/core/target/release/viora_core.dll native/fixtures/https-range-sample.mp4.gz.b64 --window $debugExe
+```
+
+测试启动专用窗口，不创建正常大厅或读取用户偏好。先明确选择版本，才会查询播放元数据并交给现有播放器。返回后焦点落回原条目，旧读取失效，不写播放记录。双服务通过时分别输出 `viora_https_winui_window_emby=passed` 和 `viora_https_winui_window_jellyfin=passed`。验证范围是独立窗口、原生帧回调和认证的区间读取，不证明屏幕像素或音频。正常启动不启用此测试入口，Release 不包含它。
+
 ### 仍缺的应用内链路
 
 Debug 应用已能通过现有测试片库卡片读取合成服务器、浏览并播放指定版本。调试链路支持从模拟服务读断点、关闭窗口时上报有效进度、重开后续播。正式链路仍未接入真实服务器地址、账户登录、选库选版本或服务器断点同步。正式切换还需真实服务器兼容性、键鼠和界面等价性、数据迁移、签名升级与退回稳定版验收。合成结果不证明实际 WinUI 窗口可见首帧、真机功耗或速度提升。

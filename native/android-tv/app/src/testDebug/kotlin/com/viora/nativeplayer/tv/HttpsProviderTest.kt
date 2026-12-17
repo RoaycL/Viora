@@ -869,4 +869,54 @@ class HttpsProviderTest {
         assertEquals(3, host.calls.count { "/Items?" in it })
         assertTrue(host.calls.none { "/PlaybackInfo?" in it || "/stream.mp4?" in it })
     }
+    @Test fun replacingReceiptWipesAPartiallyConsumedReadWindowBeforePublishingAnotherOwner() = Server().use { host ->
+        val api = host.client()
+        val retired = rangeScope(host, api)
+        val reader = Any()
+        assertTrue(retired.lease.begin(reader))
+        assertTrue(!retired.lease.begin(Any()))
+        val payload = ByteArray(32_768) { 77 }
+        val consumed = ByteArray(11)
+        retired.lease.use(reader) {
+            it.install(payload)
+            assertEquals(consumed.size, it.copy(consumed, 0, consumed.size))
+        }
+        assertTrue(consumed.all { it == 77.toByte() } && payload.any { it != 0.toByte() })
+        val current = rangeScope(host, api)
+        val untouched = ByteArray(4) { 11 }
+        assertNull(retired.lease.use(reader) { it.copy(untouched, 0, untouched.size) })
+        assertTrue(payload.all { it == 0.toByte() })
+        assertTrue(untouched.all { it == 11.toByte() })
+        assertTrue(!retired.lease.begin(Any()))
+        api.revokeFixtureReceipt(retired)
+        assertTrue(api.hasPlaybackReceipt(current))
+    }
+
+    @Test fun catalogBackRetiresBytesAndAllowsOnlyCurrentItemsToBeSelectedAgain() = Server().use { host ->
+        catalogFixture(host)
+        val api = host.client()
+        val items = api.catalogItems(api.catalogViews(catalogSession(host, api)).single())
+        val picked = items.last()
+        val versions = api.catalogSources(picked)
+        val playback = api.catalogPlayback(versions.last())
+        val open = Any()
+        assertTrue(playback.lease.begin(open))
+        val pending = byteArrayOf(1, 2, 3, 4)
+        playback.lease.use(open) {
+            it.install(pending)
+            assertEquals(1, it.copy(ByteArray(1), 0, 1))
+        }
+        api.finishCatalogPlayback(playback)
+        assertTrue(pending.all { it == 0.toByte() })
+        assertNull(playback.lease.use(open) { it.hasBytes })
+        fails(Problem.STALE) { api.catalogPlayback(versions.last()) }
+        assertEquals(listOf("备用", "标准"), api.catalogSources(picked).map { it.title })
+
+        val currentView = api.catalogViews(catalogSession(host, api)).single()
+        api.finishCatalogPlayback(playback)
+        fails(Problem.STALE) { api.catalogSources(picked) }
+        assertEquals(3, api.catalogItems(currentView).size)
+        assertTrue(host.calls.none { "/stream.mp4?" in it })
+    }
+
 }

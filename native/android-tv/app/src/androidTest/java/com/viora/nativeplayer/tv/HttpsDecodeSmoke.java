@@ -13,17 +13,13 @@ import android.view.PixelCopy;
 import android.view.SurfaceView;
 
 import androidx.media3.common.C;
-import androidx.media3.common.MediaItem;
-import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DataSpec;
+import androidx.media3.datasource.DataSourceException;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.ExoPlayer;
-import androidx.media3.exoplayer.source.ProgressiveMediaSource;
-import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
-import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy;
 import androidx.media3.ui.PlayerView;
 
 import java.io.ByteArrayInputStream;
@@ -95,7 +91,9 @@ final class HttpsDecodeSmoke {
         synchronized boolean distant() { return distant; }
     }
 
-    static void run(Instrumentation ins, String portArg, String certArg) throws Exception {
+    record FixtureHost(int port, X509Certificate anchor) {}
+
+    static FixtureHost fixtureHost(String portArg, String certArg) throws Exception {
         check(portArg != null && portArg.matches("[0-9]{1,5}") && certArg != null
                 && certArg.length() <= 4_096 && certArg.matches("[A-Za-z0-9+/=]+"), "invalid HTTPS fixture arguments");
         int port = Integer.parseInt(portArg);
@@ -105,6 +103,13 @@ final class HttpsDecodeSmoke {
                 .generateCertificate(new ByteArrayInputStream(der));
         check(Arrays.equals(der, anchor.getEncoded()), "expected exactly one public fixture certificate");
 
+        return new FixtureHost(port, anchor);
+    }
+
+    static void run(Instrumentation ins, String portArg, String certArg) throws Exception {
+        var host = fixtureHost(portArg, certArg);
+        int port = host.port();
+        var anchor = host.anchor();
         String origin = "https://127.0.0.1:" + port;
         var provider = new HttpsProvider("fixture-tv-decoder", 7_000L, new HttpsProvider.Loopback(port, anchor));
         try {
@@ -154,6 +159,18 @@ final class HttpsDecodeSmoke {
                 } finally {
                     source.close();
                 }
+            }
+            long bound = source.open(new DataSpec.Builder().setUri(FixtureMediaSource.URI)
+                    .setPosition(FixtureMediaRange.TOTAL).setLength(17).build());
+            check(bound == 17 && source.read(one, 0, 1) == C.RESULT_END_OF_INPUT,
+                    "bounded DataSource open didn't report request length and EOF");
+            source.close();
+            try {
+                source.open(new DataSpec.Builder().setUri(FixtureMediaSource.URI)
+                        .setPosition(FixtureMediaRange.TOTAL + 1).build());
+                throw new IllegalStateException("DataSource admitted a position past EOF");
+            } catch (IOException expected) {
+                check(DataSourceException.isCausedByPositionOutOfRange(expected), "wrong DataSource position error");
             }
         } finally {
             source.close();
@@ -209,20 +226,7 @@ final class HttpsDecodeSmoke {
                 exo.setVideoFrameMetadataListener((pts, release, format, extra) -> {
                     if (seeking.get() && pts >= (SEEK_MS - 100L) * 1_000L) postSeekPts.set(pts);
                 });
-                var noRetry = new DefaultLoadErrorHandlingPolicy(0) {
-                    @Override public long getRetryDelayMsFor(LoadErrorHandlingPolicy.LoadErrorInfo info) {
-                        return C.TIME_UNSET;
-                    }
-                    @Override public LoadErrorHandlingPolicy.FallbackSelection getFallbackSelectionFor(
-                            LoadErrorHandlingPolicy.FallbackOptions options, LoadErrorHandlingPolicy.LoadErrorInfo info) {
-                        return null;
-                    }
-                };
-                var factory = new ProgressiveMediaSource.Factory(source)
-                        .setContinueLoadingCheckIntervalBytes(32 * 1024)
-                        .setLoadErrorHandlingPolicy(noRetry);
-                var media = new MediaItem.Builder().setUri(FixtureMediaSource.URI).setMimeType(MimeTypes.VIDEO_MP4).build();
-                exo.setMediaSource(factory.createMediaSource(media));
+                exo.setMediaSource(source.mediaSource());
                 exo.setPlayWhenReady(false);
                 exo.prepare();
             });
@@ -286,7 +290,7 @@ final class HttpsDecodeSmoke {
         return failure.getErrorCodeName() + (cause == null ? "" : "/" + cause.getClass().getSimpleName());
     }
 
-    private static void verifyPixels(Instrumentation ins, PlayerView video) throws Exception {
+    static void verifyPixels(Instrumentation ins, PlayerView video) throws Exception {
         long deadline = SystemClock.elapsedRealtime() + 5_000L;
         do {
             var image = Bitmap.createBitmap(64, 36, Bitmap.Config.ARGB_8888);

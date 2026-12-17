@@ -400,7 +400,7 @@ internal class OfflineDownloads(private val activity: MainActivity) {
         private var pending: Pending? = null
 
         fun take(action: String?): OfflinePlayback? {
-            val entry = pending?.takeIf { it.token == action } ?: return null
+            val entry = pending?.takeIf { it.token == action } ?: return FixtureCatalogPlayback.take(action)
             pending = null
             return entry.playback
         }

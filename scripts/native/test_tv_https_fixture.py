@@ -27,7 +27,7 @@ class HttpsFixtureTests(unittest.TestCase):
             args,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        self.addCleanup(self.cleanup)
+        self.addCleanup(self.cleanup, self.server)
         self.assertTrue(select.select([self.server.stdout], [], [], 15)[0], "host ready deadline")
         ready = json.loads(self.server.stdout.readline())
         self.port = ready["port"]
@@ -36,10 +36,11 @@ class HttpsFixtureTests(unittest.TestCase):
         self.headers = {"Host": "127.0.0.1:17432"}
         self.auth = {"Accept-Encoding": "identity", "X-Emby-Authorization": fixture.IDENTITY}
 
-    def cleanup(self):
-        if self.server.poll() is None:
-            self.server.kill()
-        self.server.communicate(timeout=5)
+    @staticmethod
+    def cleanup(server):
+        if server.poll() is None:
+            server.kill()
+        server.communicate(timeout=5)
 
     def finish(self, terminate=True, expected_alerts=None):
         if terminate:
@@ -283,6 +284,87 @@ class HttpsFixtureTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertFalse(summary["passed"])
         self.assertIsNone(summary["terminal_status"])
+
+
+    def playback_pages(self):
+        self.views()
+        self.assert_page(0, 3, [("film-decoy-a", "夜航"), ("film-decoy-b", "星图")])
+        self.assert_page(2, 3, [("film-tv", "夜航")])
+
+    def source_options(self, path=fixture.METADATA, body=b'{"UserId":"fixture-user-tv"}'):
+        return self.exchange("POST", path, body, **self.auth, Accept="application/json",
+                             **{"Content-Type": "application/json; charset=utf-8"})
+
+    def assert_versions(self):
+        status, _, body = self.source_options()
+        self.assertEqual(status, 200)
+        metadata = json.loads(body)
+        self.assertEqual({k: metadata[k] for k in ("ServerId", "UserId", "ItemId", "PlaySessionId")}, {
+            "ServerId": "fixture-server-tv", "UserId": "fixture-user-tv",
+            "ItemId": "film-tv", "PlaySessionId": "fixture-session-tv",
+        })
+        self.assertEqual(
+            [(s["Id"], s["Name"], s["Container"], s["Protocol"], s["SupportsDirectPlay"])
+             for s in metadata["MediaSources"]],
+            [("clip-other", "备用", "mp4", "File", True), ("clip-tv", "标准", "mp4", "File", True)],
+        )
+        for source in metadata["MediaSources"]:
+            self.assertEqual([(s["Type"], s["Codec"], s["IsExternal"]) for s in source["MediaStreams"]],
+                             [("Video", "h264", False), ("Audio", "aac", False)])
+
+    def assert_playback_summary(self, *, passed, metadata, ranges, fresh, rejected):
+        code, report = self.finish()
+        self.assertEqual(code, int(not passed))
+        self.assertEqual(report, {"passed": passed, "catalog": "playback", "views": 1, "pages": 2,
+                                  "rows": 3, "terminal_status": 200, "rejected": rejected,
+                                  "metadata": metadata, "media_ranges": ranges, "fresh_bytes": fresh})
+
+    def test_catalog_playback_requires_exact_selected_range_and_counts_unique_bytes(self):
+        self.launch(catalog="playback")
+        self.playback_pages()
+        self.assert_versions()
+        sample = fixture.load_sample(fixture.FIXTURE)
+        for first, last in [(0, 32_767), (30_000, 40_000), (45_000, 45_001)]:
+            self.assert_span(sample, first, last)
+        self.assert_playback_summary(passed=True, metadata=1, ranges=3, fresh=40_003, rejected=0)
+
+    def test_catalog_playback_rejects_early_cross_scope_and_replayed_requests(self):
+        self.launch(catalog="playback")
+        self.views()
+        self.assertEqual(self.source_options()[0], 400)
+        self.assert_page(0, 3, [("film-decoy-a", "夜航"), ("film-decoy-b", "星图")])
+        self.assertEqual(self.source_options()[0], 400)
+        self.assertEqual(self.media(0, 31)[0], 400)
+        self.assert_page(2, 3, [("film-tv", "夜航")])
+        self.assertEqual(self.media(0, 31)[0], 400)
+        self.assertEqual(self.source_options(fixture.METADATA.replace(
+            "/film-tv/", "/film-decoy-a/"))[0], 400)
+        self.assertEqual(self.source_options(fixture.METADATA.replace(
+            "AutoOpenLiveStream=false", "AutoOpenLiveStream=true"))[0], 400)
+        self.assertEqual(self.source_options(body=b'{"UserId":"wrong-account"}')[0], 400)
+        self.assert_versions()
+        self.assertEqual(self.source_options()[0], 400)
+        self.assertEqual(self.media(0, 31, fixture.STREAM.replace("clip-tv", "clip-other"))[0], 400)
+        self.assertEqual(self.media(0, 31, fixture.STREAM.replace("/film-tv/", "/film-decoy-a/"))[0], 400)
+        self.assertEqual(self.media(0, 31, **{"X-Emby-Token": "wrong"})[0], 400)
+        self.assertEqual(self.media(0, 32_768)[0], 416)
+        self.assertEqual(self.media(32_768, 32_799)[0], 400)
+        self.assertEqual(self.media(0, 32_767)[0], 206)
+        self.assertEqual(self.media(0, 32_767)[0], 400)
+        self.assertEqual(self.media(8, 31)[0], 400)
+        self.assertEqual(self.exchange("POST", fixture.SEEK)[0], 400)
+        self.assertEqual(self.exchange("POST", fixture.PREFIX + "/Sessions/Playing/Stopped")[0], 400)
+        self.assert_playback_summary(passed=False, metadata=1, ranges=1, fresh=32_768, rejected=17)
+
+    def test_catalog_playback_does_not_pass_with_only_browse_or_metadata(self):
+        for sent_metadata in (False, True):
+            with self.subTest(sent_metadata=sent_metadata):
+                self.launch(catalog="playback")
+                self.playback_pages()
+                if sent_metadata:
+                    self.assert_versions()
+                self.assert_playback_summary(passed=False, metadata=int(sent_metadata), ranges=0,
+                                             fresh=0, rejected=0)
 
 
 if __name__ == "__main__":

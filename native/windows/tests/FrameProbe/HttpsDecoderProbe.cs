@@ -1,6 +1,5 @@
 #if DEBUG
 using System;
-using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Security.Cryptography;
@@ -8,8 +7,6 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
-using Microsoft.AspNetCore.Http;
-using Microsoft.AspNetCore.Http.Features;
 using Viora.WinUI;
 using Windows.Foundation;
 using Windows.Graphics.Imaging;
@@ -61,37 +58,8 @@ internal static class HttpsDecoderProbe
         var receipt = await client.InspectPlaybackAsync(account, item, version);
 
         int validWire = 0;
-        server.SetFallback(async ctx =>
-        {
-            var r = ctx.Request;
-            string identity = "MediaBrowser Client=\"Viora\", Device=\"Native Fixture\", DeviceId=\"viora-loopback\", Version=\"1\"";
-            if (provider == 2) identity += $", Token=\"{token}\"";
-            string range = r.Headers.Range.ToString();
-            var bounds = range.StartsWith("bytes=", StringComparison.Ordinal) ? range[6..].Split('-') : [];
-            if (ctx.Features.Get<IHttpRequestFeature>()?.RawTarget != prefix + "/Videos/movie/stream.mp4?Static=true&MediaSourceId=picked" ||
-                r.Host.Value != $"127.0.0.1:{server.Port}" || r.Method != "GET" || r.Protocol != "HTTP/1.1" ||
-                r.ContentLength is > 0 || r.Headers.ContainsKey("Cookie") ||
-                r.Headers[provider == 1 ? "X-Emby-Authorization" : "Authorization"] != identity ||
-                r.Headers.ContainsKey(provider == 1 ? "Authorization" : "X-Emby-Authorization") ||
-                (provider == 1 ? r.Headers["X-Emby-Token"] != token : r.Headers.ContainsKey("X-Emby-Token")) ||
-                r.Headers.IfRange != Client.FixtureMediaETag || r.Headers.Connection != "close" ||
-                r.Headers.AcceptEncoding != "identity" || r.Headers.Accept != "video/mp4" || bounds.Length != 2 ||
-                !int.TryParse(bounds[0], NumberStyles.None, CultureInfo.InvariantCulture, out int first) ||
-                !int.TryParse(bounds[1], NumberStyles.None, CultureInfo.InvariantCulture, out int last) ||
-                first < 0 || last < first || last >= sample.Length || last - first >= HttpsMediaCursorGroup.Cursor.ChunkLimit)
-            {
-                server.Unexpected(ctx);
-                return;
-            }
-            Interlocked.Increment(ref validWire);
-            var reply = ctx.Response;
-            reply.StatusCode = 206;
-            reply.ContentLength = last - first + 1;
-            reply.ContentType = "video/mp4";
-            reply.Headers.ETag = Client.FixtureMediaETag;
-            reply.Headers.ContentRange = FormattableString.Invariant($"bytes {first}-{last}/{sample.Length}");
-            await reply.Body.WriteAsync(sample.AsMemory(first, last - first + 1), ctx.RequestAborted);
-        });
+        server.ServeVerifiedRanges(provider, prefix + "/Videos/movie/stream.mp4?Static=true&MediaSourceId=picked",
+            token, sample, (_, _) => Interlocked.Increment(ref validWire));
 
         using var reader = new HttpsMediaCursorGroup(Client.FixtureMediaSize, async (first, last, cancel) =>
         {

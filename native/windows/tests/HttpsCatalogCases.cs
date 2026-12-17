@@ -36,6 +36,24 @@ internal static class HttpsCatalogCases
         (provider == 1 ? ",UserDataPlayCount,UserDataLastPlayedDate" : "") +
         "&EnableImageTypes=Primary,Backdrop,Thumb,Logo&ImageTypeLimit=1";
 
+    internal static void ExpectWindow(Fixture server, int provider, string prefix, string token)
+    {
+        string product = provider == 1 ? "Emby Server" : "Jellyfin Server";
+        server.Expect(provider, prefix + "/System/Info/Public", JsonSerializer.Serialize(new { Id = Server, ProductName = product }));
+        server.Expect(provider, prefix + "/Users/AuthenticateByName",
+            JsonSerializer.Serialize(new { ServerId = Server, User = new { Id = MainUser }, AccessToken = token }));
+        server.Expect(provider, prefix + $"/Users/{MainUser}/Views", ViewReply(), token);
+        server.Expect(provider, Items(provider, prefix, 0), Page(0, 3, First), token);
+        server.Expect(provider, Items(provider, prefix, 2), Page(2, 3, Last), token);
+        server.Expect(provider, prefix + "/Items/film-tv/PlaybackInfo?UserId=fixture-user-tv&IsPlayback=false&AutoOpenLiveStream=false",
+            """
+            {"PlaySessionId":"fixture-session-tv","ItemId":"film-tv","MediaSources":[
+              {"Id":"clip-other","Container":"mp4","Protocol":"Http","SupportsDirectPlay":false},
+              {"Id":"clip-tv","Container":"mp4","Protocol":"File","SupportsDirectPlay":true,
+               "MediaStreams":[{"Type":"Video","Codec":"h264"},{"Type":"Audio","Codec":"aac"}]}]}
+            """, token, postBody: """{"UserId":"fixture-user-tv"}""");
+    }
+
     internal static async Task Run(Fixture server, Fixture alternate, X509Certificate2 root)
     {
         string token = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
@@ -95,19 +113,25 @@ internal static class HttpsCatalogCases
             string firstChoice = mediaSource.Replace("clip-tv", "clip-other");
             string Metadata(string sources) =>
                 $$"""{"PlaySessionId":"fixture-session-tv","ItemId":"film-tv","UserId":"fixture-user-tv","MediaSources":[{{sources}}]}""";
-            await Reject(() => client.OpenCatalogPlaybackAsync(account, rows[0]), Reason.UnsupportedSource);
-            await Reject(() => client.OpenCatalogPlaybackAsync(account,
-                new Client.CatalogEntry(view, "film-tv", "夜航", "Movie")), Reason.Stale);
+            await Reject(() => Task.FromResult(client.OfferCatalogVersion(account, rows[0])), Reason.UnsupportedSource);
+            await Reject(() => Task.FromResult(client.OfferCatalogVersion(account,
+                new Client.CatalogEntry(view, "film-tv", "夜航", "Movie"))), Reason.Stale);
+            var version = client.OfferCatalogVersion(account, rows[2]);
+            server.Verify(); // Offering a version is a local operation.
+            await Reject(() => client.OpenCatalogPlaybackAsync(account, new Client.CatalogVersion(rows[2])), Reason.Stale);
             server.Expect(provider, prefix + metadataPath, Metadata(firstChoice), token, postBody: """{"UserId":"fixture-user-tv"}""");
-            await Reject(() => client.OpenCatalogPlaybackAsync(account, rows[2]), Reason.SourceUnavailable);
+            await Reject(() => client.OpenCatalogPlaybackAsync(account, version), Reason.SourceUnavailable);
             server.Expect(provider, prefix + metadataPath, Metadata(firstChoice + "," + mediaSource), token,
                 postBody: """{"UserId":"fixture-user-tv"}""");
-            var playback = await client.OpenCatalogPlaybackAsync(account, rows[2]);
+            var playback = await client.OpenCatalogPlaybackAsync(account, version);
             Check(playback.Matches("film-tv", "clip-tv", "fixture-session-tv") && client.OwnsPlayback(account, playback));
+            client.DismissCatalogVersion(account, version);
+            Check(!client.OwnsPlayback(account, playback));
+            await Reject(() => Task.Run(() => client.PublishMediaBytes(account, playback, default, () => Check(false))), Reason.Stale);
             var newer = await Show(client, account, provider, prefix);
             Check(!ReferenceEquals(view, newer) && !client.OwnsPlayback(account, playback));
             await Reject(() => client.ListCatalogItemsAsync(account, view), Reason.Stale);
-            await Reject(() => client.OpenCatalogPlaybackAsync(account, rows[2]), Reason.Stale);
+            await Reject(() => client.OpenCatalogPlaybackAsync(account, version), Reason.Stale);
             server.Verify();
             alternate.Verify();
         }
@@ -220,8 +244,8 @@ internal static class HttpsCatalogCases
         await Reject(() => api.ListCatalogItemsAsync(second, library), Reason.Stale);
         server.Expect(2, Items(2, p, 0, "fixture-other"), Page(0, 1, Last, "fixture-other"), secondaryToken);
         var otherRow = (await api.ListCatalogItemsAsync(second, secondLibrary)).Single();
-        await Reject(() => api.OpenCatalogPlaybackAsync(second, otherRow), Reason.UnsupportedSource);
-        await Reject(() => api.OpenCatalogPlaybackAsync(second, previous), Reason.Stale);
+        await Reject(() => Task.FromResult(api.OfferCatalogVersion(second, otherRow)), Reason.UnsupportedSource);
+        await Reject(() => Task.FromResult(api.OfferCatalogVersion(second, previous)), Reason.Stale);
 
         server.Expect(2, p + "/Users/fixture-other/Views", ViewReply(user: "wrong"), secondaryToken);
         await Reject(() => api.ListCatalogViewsAsync(second), Reason.InvalidResponse);

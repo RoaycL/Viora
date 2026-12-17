@@ -2,9 +2,10 @@
 using System;
 using System.IO;
 using System.Runtime.InteropServices.WindowsRuntime;
-using Viora.WinUI;
 using Windows.Foundation;
 using Windows.Storage.Streams;
+
+namespace Viora.WinUI;
 
 // Keep the projected object separate from the core cursor. Native decoder clones
 // have independent positions and cancellation, yet still share one media owner.

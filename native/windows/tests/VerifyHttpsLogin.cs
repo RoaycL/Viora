@@ -10,9 +10,11 @@
 #:include ../HttpsProvider.Range.cs
 #:include ../HttpsProvider.Catalog.cs
 #:include HttpsCatalogCases.cs
+#:include ../HttpsFixtureLaunch.cs
+#:include HttpsFixtureWindowCases.cs
 #:include HttpsRangeCases.cs
 #:include HttpsFixture.cs
-#:include HttpsMediaCursor.cs
+#:include ../HttpsMediaCursor.cs
 #:include HttpsCursorCases.cs
 #:include HttpsPlaybackCases.cs
 using System.Runtime.InteropServices;
@@ -23,8 +25,9 @@ using System.Text.Json;
 using Client = Viora.WinUI.ProviderDiscovery.HttpsProvider;
 using Reason = Viora.WinUI.ProviderDiscovery.HttpsProvider.Reason;
 
-if (args.Length is not (1 or 2) || Path.GetFileName(args[0]) != (OperatingSystem.IsWindows() ? "viora_core.dll" : "libviora_core.so"))
-    throw new ArgumentException("Pass the platform Rust library path and optionally the frozen synthetic Range fixture.");
+bool verifyWindow = args is [_, _, "--window", _];
+if ((!verifyWindow && args.Length is not (1 or 2)) || Path.GetFileName(args[0]) != (OperatingSystem.IsWindows() ? "viora_core.dll" : "libviora_core.so"))
+    throw new ArgumentException("Pass the Rust library, optional frozen Range fixture, and optional --window <Debug WinUI exe>.");
 var native = NativeLibrary.Load(Path.GetFullPath(args[0]));
 NativeLibrary.SetDllImportResolver(typeof(Client).Assembly, (name, _, _) =>
     name == "viora_core" ? native : IntPtr.Zero);
@@ -212,9 +215,11 @@ server.Verify();
 alternate.Verify();
 Console.WriteLine("viora_https_login=passed");
 await HttpsPlaybackCases.Run(server, alternate, root, login, token);
-if (args.Length == 2)
+if (args.Length > 1)
 {
     await HttpsRangeCases.Run(server, alternate, root, login, token, args[1]);
     await HttpsCursorCases.Run();
 }
 await HttpsCatalogCases.Run(server, alternate, root);
+HttpsFixtureWindowCases.LaunchContract(server, root);
+if (verifyWindow) await HttpsFixtureWindowCases.Run(server, root, args[3], args[1]);

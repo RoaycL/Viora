@@ -166,6 +166,42 @@ internal static class HttpsRangeCases
 
 sealed partial class Fixture
 {
+    // Dynamic decoder reads are still constrained to the exact fixture route.
+    internal void ServeVerifiedRanges(int provider, string target, string token, byte[] sample, Action<int, int> accepted)
+    {
+        SetFallback(async ctx =>
+        {
+            var r = ctx.Request;
+            string identity = "MediaBrowser Client=\"Viora\", Device=\"Native Fixture\", DeviceId=\"viora-loopback\", Version=\"1\"";
+            if (provider == 2) identity += $", Token=\"{token}\"";
+            string range = r.Headers.Range.ToString();
+            var bounds = range.StartsWith("bytes=", StringComparison.Ordinal) ? range[6..].Split('-') : [];
+            if (ctx.Features.Get<IHttpRequestFeature>()?.RawTarget != target ||
+                r.Host.Value != $"127.0.0.1:{Port}" || r.Method != "GET" || r.Protocol != "HTTP/1.1" ||
+                r.ContentLength is > 0 || r.Headers.ContainsKey("Cookie") ||
+                r.Headers[provider == 1 ? "X-Emby-Authorization" : "Authorization"] != identity ||
+                r.Headers.ContainsKey(provider == 1 ? "Authorization" : "X-Emby-Authorization") ||
+                (provider == 1 ? r.Headers["X-Emby-Token"] != token : r.Headers.ContainsKey("X-Emby-Token")) ||
+                r.Headers.IfRange != Client.FixtureMediaETag || r.Headers.Connection != "close" ||
+                r.Headers.AcceptEncoding != "identity" || r.Headers.Accept != "video/mp4" || bounds.Length != 2 ||
+                !int.TryParse(bounds[0], NumberStyles.None, CultureInfo.InvariantCulture, out int first) ||
+                !int.TryParse(bounds[1], NumberStyles.None, CultureInfo.InvariantCulture, out int last) ||
+                first < 0 || last < first || last >= sample.Length || last - first >= 64 * 1024)
+            {
+                Unexpected(ctx);
+                return;
+            }
+            accepted(first, last);
+            var reply = ctx.Response;
+            reply.StatusCode = 206;
+            reply.ContentLength = last - first + 1;
+            reply.ContentType = "video/mp4";
+            reply.Headers.ETag = Client.FixtureMediaETag;
+            reply.Headers.ContentRange = FormattableString.Invariant($"bytes {first}-{last}/{sample.Length}");
+            await reply.Body.WriteAsync(sample.AsMemory(first, last - first + 1), ctx.RequestAborted);
+        });
+    }
+
     internal void ExpectRange(int provider, string target, string token, int first, int last, byte[] sample,
         string kind = "valid", string? location = null, Func<HttpContext, Task>? hold = null)
     {

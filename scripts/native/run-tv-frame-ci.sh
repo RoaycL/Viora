@@ -302,11 +302,30 @@ if [[ $handoff_rc != 0 ]] ||
   exit 1
 fi
 
-# The isolated host independently witnesses fresh bytes after the seek.
-verify_https_decoder() (
+# Separate modes: a true native seek, then catalog selection and focus.
+# The host independently witnesses authenticated bytes in each phase.
+verify_https_phase() (
   trap - EXIT
-  local work host_pid= media_port= cert= mapped=false
-  work=$(mktemp -d "$RUNNER_TEMP/viora-https-$variant.XXXXXX") || exit 1
+  local mode=$1 work host_pid= media_port= cert= mapped=false
+  local phase deadline first second
+  local -a host_args=()
+  case "$mode" in
+    decode)
+      phase=httpsDecodePhase
+      deadline=75
+      first=viora_https_decode=passed
+      second=viora_https_seek=passed
+      ;;
+    catalog)
+      phase=httpsCatalogPhase
+      deadline=90
+      first=viora_https_catalog_playback=passed
+      second=viora_https_catalog_focus=passed
+      host_args=(--catalog playback)
+      ;;
+    *) exit 1 ;;
+  esac
+  work=$(mktemp -d "$RUNNER_TEMP/viora-https-$mode-$variant.XXXXXX") || exit 1
   clean_https() {
     local status=$?
     trap - EXIT
@@ -320,7 +339,7 @@ verify_https_decoder() (
     exit "$status"
   }
   trap clean_https EXIT
-  python3 -u -B scripts/native/tv_https_fixture.py --timeout 120 \
+  python3 -u -B scripts/native/tv_https_fixture.py --timeout 120 "${host_args[@]}" \
     >"$work/host.jsonl" 2>"$work/host.err" &
   host_pid=$!
   for ((i=0; i<50; i++)); do
@@ -360,7 +379,7 @@ PY
     printf 'TV HTTPS fixture clock offset unavailable (%s).\n' "$variant"
   fi
   local rc=0 host_rc=0
-  adb_tv 75 shell am instrument -w -r -e httpsDecodePhase verify \
+  adb_tv "$deadline" shell am instrument -w -r -e "$phase" verify \
     -e vioraHttpsPort "$media_port" -e vioraHttpsCert "$cert" \
     com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke 2>&1 |
     tr -d '\r' | tee "$work/instrument.txt" || rc=$?
@@ -369,16 +388,16 @@ PY
   wait "$host_pid" || host_rc=$?
   host_pid=
   if ((rc != 0 || host_rc != 0)) ||
-     [[ $(grep -Fxc 'INSTRUMENTATION_RESULT: viora_https_decode=passed' "$work/instrument.txt" || true) != 1 ]] ||
-     [[ $(grep -Fxc 'INSTRUMENTATION_RESULT: viora_https_seek=passed' "$work/instrument.txt" || true) != 1 ]] ||
+     [[ $(grep -Fxc "INSTRUMENTATION_RESULT: $first" "$work/instrument.txt" || true) != 1 ]] ||
+     [[ $(grep -Fxc "INSTRUMENTATION_RESULT: $second" "$work/instrument.txt" || true) != 1 ]] ||
      [[ $(grep -Fxc 'INSTRUMENTATION_CODE: -1' "$work/instrument.txt" || true) != 1 ]]; then
-    echo "TV HTTPS fixture decode/seek failed ($variant, instrumentation $rc, host $host_rc)." >&2
+    echo "TV HTTPS fixture $mode failed ($variant, instrumentation $rc, host $host_rc)." >&2
     cat "$work/host.err" >&2
     sed -n '2p' "$work/host.jsonl" >&2
     adb_tv 8 logcat -d -t 200 -s VioraTvSmoke AndroidRuntime TestRunner VioraTV MediaCodec ExoPlayerImpl >&2 || true
     exit 1
   fi
-  python3 - "$work/host.jsonl" <<'PY' || exit 1
+  python3 - "$work/host.jsonl" "$mode" <<'PY' || exit 1
 import json
 import sys
 
@@ -386,12 +405,29 @@ with open(sys.argv[1], encoding='ascii') as report:
     report.readline(12_000)
     summary = json.loads(report.readline(2048))
     assert not report.read(1)
-assert all(summary[k] is True for k in ('passed', 'metadata_complete', 'seek_marked'))
-assert all(type(summary[k]) is int for k in ('pre_seek_ranges', 'post_seek_ranges', 'seek_offset', 'rejected'))
-assert 0 < summary['pre_seek_ranges'] and 0 < summary['post_seek_ranges']
-assert 650_000 <= summary['seek_offset'] < 847_742 and summary['rejected'] == 0
-print('VIORA_TV_HTTPS_HOST: fresh authenticated bytes after seek verified.')
+assert summary['passed'] is True
+assert type(summary['rejected']) is int and summary['rejected'] == 0
+if sys.argv[2] == 'decode':
+    assert summary['metadata_complete'] is True and summary['seek_marked'] is True
+    assert all(type(summary[k]) is int for k in ('pre_seek_ranges', 'post_seek_ranges', 'seek_offset'))
+    assert 0 < summary['pre_seek_ranges'] and 0 < summary['post_seek_ranges']
+    assert 650_000 <= summary['seek_offset'] < 847_742
+    print('VIORA_TV_HTTPS_HOST: fresh authenticated bytes after seek verified.')
+elif sys.argv[2] == 'catalog':
+    expected = {'views': 1, 'pages': 2, 'rows': 3, 'terminal_status': 200, 'metadata': 1}
+    assert summary['catalog'] == 'playback'
+    assert all(type(summary[k]) is int and summary[k] == v for k, v in expected.items())
+    ranges, fresh = summary['media_ranges'], summary['fresh_bytes']
+    assert type(ranges) is int and type(fresh) is int and 1 <= ranges <= fresh <= 847_742
+    print('VIORA_TV_HTTPS_CATALOG_HOST: complete browsing, exact version and fresh authenticated bytes verified.')
+else:
+    raise SystemExit('Unknown TV HTTPS phase')
 PY
-  printf 'TV HTTPS media: native video frames before and after seek passed (%s).\n' "$variant"
+  if [[ $mode == decode ]]; then
+    printf 'TV HTTPS media: native video frames before and after seek passed (%s).\n' "$variant"
+  else
+    printf 'TV HTTPS catalog: explicit version, native frame, and return focus passed (%s).\n' "$variant"
+  fi
 )
-verify_https_decoder || exit 1
+verify_https_phase decode || exit 1
+verify_https_phase catalog || exit 1

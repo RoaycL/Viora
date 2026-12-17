@@ -1,0 +1,276 @@
+#if DEBUG
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
+using Microsoft.UI.Xaml.Automation.Provider;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Client = Viora.WinUI.ProviderDiscovery.HttpsProvider;
+
+namespace Viora.WinUI;
+
+// Intentionally separate from the normal ShellWindow and preference stores:
+// the window exists only when a test host explicitly injects its ephemeral CA.
+internal sealed class HttpsFixtureWindow : Window
+{
+    private readonly HttpsFixtureLaunch _launch;
+    private readonly X509Certificate2 _root;
+    private readonly Client _client;
+    private readonly StackPanel _main = new() { Padding = new Thickness(16), Spacing = 10 };
+    private readonly StackPanel _rows = new() { Spacing = 8 };
+    private readonly StackPanel _versions = new() { Spacing = 8 };
+    private readonly TextBlock _status = new() { Text = "正在加载合成片库…" };
+    private readonly List<Button> _viewButtons = [], _itemButtons = [];
+    private readonly CancellationTokenSource _lifetime = new();
+    private CancellationTokenSource? _pending;
+    private Client.Account? _account;
+    private IReadOnlyList<Client.CatalogView>? _views;
+    private Client.CatalogVersion? _version;
+    private PlayerWindow? _player;
+    private HttpsFixtureSource? _source;
+    private Button? _versionButton;
+    private TaskCompletionSource? _frame;
+    private bool _closed;
+    private int _metadataRequests;
+    internal bool IsFixtureClosed => _closed;
+
+    internal HttpsFixtureWindow(HttpsFixtureLaunch launch, X509Certificate2 root)
+    {
+        _launch = launch;
+        _root = root;
+        _client = new Client(launch.Base, launch.Provider, launch.Port, root);
+        Title = "Viora · HTTPS 合成片库";
+        _main.Children.Add(new TextBlock { Text = "测试片库 · 只读", FontSize = 24 });
+        _main.Children.Add(_status);
+        _main.Children.Add(_rows);
+        _main.Children.Add(_versions);
+        Content = new ScrollViewer { Content = _main };
+        Closed += (_, _) =>
+        {
+            _closed = true;
+            _lifetime.Cancel();
+            _source?.Dispose();
+            try { _player?.Close(); }
+            finally
+            {
+                _pending?.Dispose();
+                _lifetime.Dispose();
+                _client.Dispose();
+                _root.Dispose();
+            }
+        };
+    }
+
+    internal async Task LoadAsync()
+    {
+        if (_closed) return;
+        var probe = await _client.DiscoverAsync(_lifetime.Token);
+        if (_closed) return;
+        var account = _account = await _client.LoginAsync(probe, _lifetime.Token);
+        if (_closed) return;
+        _views = await _client.ListCatalogViewsAsync(account, _lifetime.Token);
+        if (!_closed) ShowViews();
+    }
+
+    private void ShowViews()
+    {
+        if (_views is null || _closed) return;
+        _rows.Children.Clear();
+        _versions.Children.Clear();
+        _viewButtons.Clear();
+        _itemButtons.Clear();
+        foreach (var view in _views)
+        {
+            var button = new Button { Content = view.Label };
+            AutomationProperties.SetAutomationId(button, $"HttpsView-{_viewButtons.Count}");
+            button.Click += async (_, _) => await OpenViewAsync(view);
+            _viewButtons.Add(button);
+            _rows.Children.Add(button);
+        }
+        _status.Text = _viewButtons.Count == 0 ? "没有片库。" : "选择合成片库。";
+        FocusLater(_viewButtons.FirstOrDefault());
+    }
+
+    private CancellationToken Begin()
+    {
+        _pending?.Cancel();
+        _pending?.Dispose();
+        _pending = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        return _pending.Token;
+    }
+
+    private bool IsActive(CancellationToken token) => !_closed && !token.IsCancellationRequested && _pending?.Token == token;
+
+    private async Task OpenViewAsync(Client.CatalogView view)
+    {
+        if (_closed || _player is not null || _account is not { } account) return;
+        var token = Begin();
+        _rows.Children.Clear();
+        _itemButtons.Clear();
+        ClearVersion(account);
+        _status.Text = "正在读取完整片库…";
+        try
+        {
+            var entries = await _client.ListCatalogItemsAsync(account, view, token);
+            if (!IsActive(token)) return;
+            foreach (var entry in entries)
+            {
+                var item = new Button { Content = entry.Label };
+                AutomationProperties.SetAutomationId(item, $"HttpsItem-{_itemButtons.Count}");
+                item.Click += (_, _) => OfferVersion(account, entry, item);
+                _itemButtons.Add(item);
+                _rows.Children.Add(item);
+            }
+            _status.Text = entries.Count == 0 ? "片库为空。" : "选择影片，再选择要播放的版本。";
+            FocusLater(_itemButtons.FirstOrDefault());
+        }
+        catch (OperationCanceledException) when (!IsActive(token)) { }
+        catch (Client.Failure failure)
+        {
+            if (IsActive(token)) _status.Text = $"片库读取失败（{failure.Code}）。";
+        }
+        if (IsActive(token))
+        {
+            var back = new Button { Content = "返回片库" };
+            back.Click += (_, _) => { if (_player is null) { Begin(); ClearVersion(account); ShowViews(); } };
+            _rows.Children.Add(back);
+        }
+    }
+
+    private void OfferVersion(Client.Account account, Client.CatalogEntry entry, Button selected)
+    {
+        if (_closed || _player is not null) return;
+        Begin();
+        ClearVersion(account);
+        try
+        {
+            var version = _version = _client.OfferCatalogVersion(account, entry);
+            var choice = _versionButton = new Button { Content = version.Label };
+            AutomationProperties.SetAutomationId(choice, "HttpsVersion");
+            choice.Click += async (_, _) => await PlayAsync(account, version, selected, choice);
+            _versions.Children.Add(choice);
+            _status.Text = "选择标准版本才会打开播放器。";
+            FocusLater(choice);
+        }
+        catch (Client.Failure error)
+        {
+            _status.Text = error.Code == Client.Reason.UnsupportedSource ? "此影片没有合成样片。" : "影片已过期，请重新打开片库。";
+        }
+    }
+
+    private async Task PlayAsync(Client.Account account, Client.CatalogVersion version, Button selected, Button choice)
+    {
+        if (_closed || _player is not null || !ReferenceEquals(_version, version) || !choice.IsEnabled) return;
+        choice.IsEnabled = false;
+        var token = Begin();
+        _status.Text = "正在验证确切版本…";
+        try
+        {
+            _metadataRequests++;
+            var receipt = await _client.OpenCatalogPlaybackAsync(account, version, token);
+            if (!IsActive(token) || !ReferenceEquals(_version, version)) return;
+            var frame = _launch.Smoke ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+            var player = new PlayerWindow(static () => SeekPreference.Default * 1000L) { CatalogSmokeFrame = frame };
+            var lease = _source = new HttpsFixtureSource(_client, account, receipt);
+            _frame = frame;
+            _player = player;
+            player.Closed += (_, _) =>
+            {
+                lease.Dispose();
+                if (!ReferenceEquals(_player, player)) return;
+                _player = null;
+                _source = null;
+                if (_closed) return;
+                ClearVersion(account);
+                _status.Text = "已返回所选影片。";
+                Activate();
+                FocusLater(selected);
+            };
+            player.Activate();
+            try { player.PlayHttpsFixture(lease); }
+            catch
+            {
+                lease.Dispose();
+                player.Close();
+                throw;
+            }
+        }
+        catch (OperationCanceledException) when (!IsActive(token)) { }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            if (IsActive(token))
+            {
+                _status.Text = error is Client.Failure failure
+                    ? $"无法打开测试版本（{failure.Code}）。" : "无法打开测试播放器。";
+                choice.IsEnabled = true;
+            }
+            _frame?.TrySetException(new InvalidOperationException("The fixture player did not open."));
+        }
+    }
+
+    private void ClearVersion(Client.Account account)
+    {
+        if (_version is { } version) _client.DismissCatalogVersion(account, version);
+        _version = null;
+        _versionButton = null;
+        _versions.Children.Clear();
+    }
+
+    private void FocusLater(Button? control)
+    {
+        if (control is null) return;
+        var token = _pending?.Token;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_closed && _player is null && control.IsLoaded && _pending?.Token == token)
+                control.Focus(FocusState.Programmatic);
+        });
+    }
+
+    internal async Task VerifyAsync()
+    {
+        static void Click(Button element) =>
+            ((IInvokeProvider)new ButtonAutomationPeer(element).GetPattern(PatternInterface.Invoke)).Invoke();
+        var end = System.Diagnostics.Stopwatch.StartNew();
+        async Task Until(string stage, Func<bool> ready)
+        {
+            while (!ready())
+            {
+                if (end.Elapsed > TimeSpan.FromSeconds(25)) throw new TimeoutException(stage);
+                await Task.Delay(40);
+            }
+        }
+        static IntPtr Hwnd(Window window) => WinRT.Interop.WindowNative.GetWindowHandle(window);
+        await Until("fixture catalog window", () => Hwnd(this) != IntPtr.Zero && AppWindow.IsVisible &&
+            _main.XamlRoot is { IsHostVisible: true } && _viewButtons.Count == 1 && _viewButtons[0].IsLoaded);
+        Click(_viewButtons[0]);
+        await Until("complete fixture catalog", () => _itemButtons.Count == 3 && _itemButtons.All(button => button.IsLoaded));
+        if (_itemButtons[0].Content as string != "夜航" || _itemButtons[2].Content as string != "夜航")
+            throw new InvalidOperationException("Expected two distinct rows with the same title.");
+        Click(_itemButtons[0]);
+        await Until("same-title decoy rejection", () => _status.Text == "此影片没有合成样片。");
+        if (_versionButton is not null || _player is not null || _metadataRequests != 0)
+            throw new InvalidOperationException("A same-title decoy was allowed to open.");
+        var selected = _itemButtons[2];
+        Click(selected);
+        await Until("explicit version offer", () => _versionButton is { IsLoaded: true });
+        if (_player is not null || _metadataRequests != 0) throw new InvalidOperationException("Browsing started playback.");
+        Click(_versionButton!);
+        await Until("distinct fixture player window", () => _player is { } player && Hwnd(player) != IntPtr.Zero &&
+            Hwnd(player) != Hwnd(this) && player.AppWindow.IsVisible && _frame is not null);
+        var playing = _player!;
+        await _frame!.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        playing.CatalogSmokeCloseFile();
+        await Until("exact item focus after Back", () => _player is null &&
+            ReferenceEquals(FocusManager.GetFocusedElement(_main.XamlRoot), selected));
+        if (playing.CatalogStopReport is not null || _metadataRequests != 1)
+            throw new InvalidOperationException("Unexpected fixture playback write or source request.");
+    }
+}
+#endif
