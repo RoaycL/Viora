@@ -34,6 +34,8 @@ internal class ProviderDraftStore(
         data object Unavailable : Read
     }
 
+    enum class Move(val offset: Int) { EARLIER(-1), LATER(1) }
+
     sealed interface Mutation {
         data class Saved(val snapshot: Read.Snapshot, val focus: UUID?) : Mutation
         data object Stale : Mutation
@@ -65,6 +67,15 @@ internal class ProviderDraftStore(
             val value = normalize(prior.provider, label) ?: return@update Mutation.InvalidLabel
             if (value == prior.label) return@update Mutation.Saved(snapshot, key)
             rows[index] = prior.copy(label = value)
+            publish(rows, key)
+        }
+
+    fun move(snapshot: Read.Snapshot, key: UUID, direction: Move): Mutation =
+        update(snapshot) { rows ->
+            val index = rows.indexOfFirst { it.key == key }
+            val target = index + direction.offset
+            if (index !in rows.indices || target !in rows.indices) return@update Mutation.Stale
+            Collections.swap(rows, index, target)
             publish(rows, key)
         }
 

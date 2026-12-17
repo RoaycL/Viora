@@ -3,6 +3,7 @@ package com.viora.nativeplayer.tv
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.UUID
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -52,6 +53,60 @@ class ProviderDraftStoreTest {
         assertEquals(emptyList<ProviderDraft>(), view(store(dir)).rows)
         assertEquals("15\n", keep.readText())
         assertEquals(setOf(ProviderDraftStore.NAME, keep.name), dir.list()!!.toSet())
+    }
+
+    @Test fun moveSwapsOnlyAdjacentUuidsAndKeepsExactFocusAndDurableOrder() = temp { dir ->
+        var writes = 0
+        val store = store(dir) { part, file -> writes++; move(part, file) }
+        val first = saved(store.add(view(store), DraftProvider.EMBY, "同名"))
+        val second = saved(store.add(first.snapshot, DraftProvider.EMBY, "同名"))
+        val third = saved(store.add(second.snapshot, DraftProvider.EMBY, "同名"))
+        val original = third.snapshot.rows
+        val selected = second.focus!!
+        val earlier = saved(store.move(third.snapshot, selected, ProviderDraftStore.Move.EARLIER))
+        assertEquals(selected, earlier.focus)
+        assertEquals(listOf(original[1], original[0], original[2]), earlier.snapshot.rows)
+        assertEquals(4, writes)
+        val reopened = store(dir)
+        assertEquals(earlier.snapshot.rows, view(reopened).rows)
+        val later = saved(store.move(view(reopened), selected, ProviderDraftStore.Move.LATER))
+        assertEquals(selected, later.focus)
+        assertEquals(original, later.snapshot.rows)
+        assertEquals(5, writes)
+        // Same order, names and UUIDs is not permission to reuse an old menu snapshot.
+        assertEquals(ProviderDraftStore.Mutation.Stale,
+            store.move(third.snapshot, selected, ProviderDraftStore.Move.EARLIER))
+        assertEquals(5, writes)
+        assertEquals(original, view(reopened).rows)
+    }
+
+    @Test fun impossibleStaleAndFailedMovesDoNotReplaceTheExistingFile() = temp { dir ->
+        var writes = 0
+        val store = store(dir) { part, file -> writes++; move(part, file) }
+        val missing = view(store)
+        val first = saved(store.add(missing, DraftProvider.EMBY, "同名"))
+        val second = saved(store.add(first.snapshot, DraftProvider.EMBY, "同名"))
+        val firstKey = first.focus!!
+        val secondKey = second.focus!!
+        val selected = second.snapshot
+        val path = File(dir, ProviderDraftStore.NAME)
+        val before = path.readBytes()
+        for ((snapshot, id, direction) in listOf(
+            Triple(missing, firstKey, ProviderDraftStore.Move.LATER),
+            Triple(first.snapshot, firstKey, ProviderDraftStore.Move.LATER),
+            Triple(selected, firstKey, ProviderDraftStore.Move.EARLIER),
+            Triple(selected, secondKey, ProviderDraftStore.Move.LATER),
+            Triple(selected, UUID.randomUUID(), ProviderDraftStore.Move.LATER),
+        )) {
+            assertEquals(ProviderDraftStore.Mutation.Stale, store.move(snapshot, id, direction))
+        }
+        assertEquals(2, writes)
+        assertArrayEquals(before, path.readBytes())
+        val unavailable = store(dir) { _, _ -> throw java.io.IOException("synthetic rename failure") }
+        assertEquals(ProviderDraftStore.Mutation.Unavailable,
+            unavailable.move(view(unavailable), firstKey, ProviderDraftStore.Move.LATER))
+        assertArrayEquals(before, path.readBytes())
+        assertEquals(listOf(ProviderDraftStore.NAME), dir.list()!!.toList())
     }
 
     @Test fun capAndUtf8BoundsCannotModifyASavedDraft() = temp { dir ->

@@ -98,6 +98,8 @@ final class ProviderDraftUiSmoke {
             String removeTitle = app.getString(R.string.provider_draft_remove_title);
             String remove = app.getString(R.string.provider_draft_remove);
             String rename = app.getString(R.string.provider_draft_rename);
+            String earlier = app.getString(R.string.provider_draft_move_earlier);
+            String later = app.getString(R.string.provider_draft_move_later);
             String cancel = app.getString(android.R.string.cancel);
 
             key(DOWN);
@@ -126,10 +128,48 @@ final class ProviderDraftUiSmoke {
             var secondKey = both.get(1).getKey();
             check(!firstKey.equals(secondKey), "identical names share identity");
             byte[] beforeCancel = draftBytes(file);
+            var beforeMoveCancel = reader.read();
+
+            key(OK);
+            await(() -> shown(earlier) && !shown(later), "last draft offered an out-of-bounds move");
+            selectTop(rename);
+            key(DOWN);
+            await(() -> selected(earlier, 0), "earlier move was not reachable by native D-pad");
+            key(KeyEvent.KEYCODE_BACK);
+            await(() -> shown(title) && selected(twin, 1), "move cancellation did not restore the original row");
+            check(Arrays.equals(beforeCancel, draftBytes(file))
+                    && beforeMoveCancel.equals(reader.read()) && drafts(reader).equals(both),
+                    "canceling the move menu replaced the draft revision or bytes");
+
+            key(OK);
+            selectTop(rename);
+            key(DOWN);
+            await(() -> selected(earlier, 0), "earlier move lost focus");
+            key(OK);
+            await(() -> shown(title) && selected(twin, 0), "earlier move did not refocus the moved UUID");
+            check(drafts(reader).equals(List.of(both.get(1), both.get(0))), "earlier move swapped the wrong UUIDs");
+
+            key(KeyEvent.KEYCODE_BACK);
+            awaitFocus(activity, R.id.provider_drafts_entry);
+            key(OK);
+            await(() -> shown(title) && selected(add, 0) && count(twin) == 2, "reopen lost reordered drafts");
+            key(DOWN);
+            await(() -> selected(twin, 0), "could not focus the first reordered draft");
+            check(drafts(reader).equals(List.of(both.get(1), both.get(0))), "reopen discarded the persisted order");
+            key(OK);
+            await(() -> shown(later) && !shown(earlier), "first draft offered an out-of-bounds move");
+            selectTop(rename);
+            key(DOWN);
+            await(() -> selected(later, 0), "later move was not reachable by native D-pad");
+            key(OK);
+            await(() -> shown(title) && selected(twin, 1), "later move did not refocus the moved UUID");
+            check(drafts(reader).equals(both), "later move swapped the wrong UUIDs");
 
             key(OK); // Second identical row, never decided by title or a store lookup.
             await(() -> shown(rename) && shown(remove), "second draft actions did not open");
             selectTop(rename);
+            key(DOWN);
+            await(() -> selected(earlier, 0), "could not navigate past the earlier action");
             key(DOWN);
             await(() -> selected(remove, 0), "delete action not focusable");
             key(OK);
@@ -169,6 +209,8 @@ final class ProviderDraftUiSmoke {
             check(drafts(reader).equals(both), "recreating duplicate labels changed identity");
             key(OK);
             selectTop(rename);
+            key(DOWN);
+            await(() -> selected(earlier, 0), "could not navigate past the earlier action");
             key(DOWN);
             await(() -> selected(remove, 0), "could not focus delete for second duplicate");
             key(OK);

@@ -125,15 +125,35 @@ internal class ProviderDraftsPanel(
     }
 
     private fun actions(snapshot: ProviderDraftStore.Read.Snapshot, selected: ProviderDraft) {
+        val index = snapshot.rows.indexOfFirst { it.key == selected.key }
+        if (index < 0) return
+        val entries = buildList {
+            add(R.string.provider_draft_rename)
+            if (index > 0) add(R.string.provider_draft_move_earlier)
+            if (index < snapshot.rows.lastIndex) add(R.string.provider_draft_move_later)
+            add(R.string.provider_draft_remove)
+        }
         val next = AlertDialog.Builder(host)
             .setTitle(row(selected))
-            .setItems(arrayOf(host.getString(R.string.provider_draft_rename), host.getString(R.string.provider_draft_remove))) {
-                _, action ->
-                if (action == 0) editor(snapshot, selected.provider, selected)
-                else confirmRemoval(snapshot, selected)
+            .setItems(entries.map { host.getString(it) }.toTypedArray()) { source, action ->
+                if (dialog !== source || running || launcher == null || !visibleInLibrary() ||
+                    host.isFinishing || host.isDestroyed) return@setItems
+                when (entries.getOrNull(action)) {
+                    R.string.provider_draft_rename -> editor(snapshot, selected.provider, selected)
+                    R.string.provider_draft_move_earlier -> move(snapshot, selected.key, ProviderDraftStore.Move.EARLIER)
+                    R.string.provider_draft_move_later -> move(snapshot, selected.key, ProviderDraftStore.Move.LATER)
+                    R.string.provider_draft_remove -> confirmRemoval(snapshot, selected)
+                    else -> Unit
+                }
             }
             .setNegativeButton(android.R.string.cancel, null).create()
         show(next) { showList(snapshot, selected.key) }
+    }
+
+    private fun move(snapshot: ProviderDraftStore.Read.Snapshot, key: UUID, direction: ProviderDraftStore.Move) {
+        // Suppress the action menu's cancel callback while its explicit move is committed.
+        closeDialog()
+        run({ store.move(snapshot, key, direction) }) { changed(it, key) }
     }
 
     private fun editor(snapshot: ProviderDraftStore.Read.Snapshot, provider: DraftProvider, prior: ProviderDraft?) {
