@@ -37,6 +37,32 @@
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.2" />
   </ItemGroup>
+  <!-- WinUI 2.7.2's CopyGeneratedXaml participates in Build, not the unpackaged
+       SDK publish list. Reuse its compiler-generated inputs, not source XAML or bin globs. -->
+  <Target Name="IncludeGeneratedWinUIXbfInPublish"
+          AfterTargets="ComputeResolvedFilesToPublishList"
+          DependsOnTargets="Prep_ComputeProcessXamlFiles"
+          Condition="'$(WindowsPackageType)' == 'None' and '$(DesignTimeBuild)' != 'true'">
+    <ItemGroup>
+      <_VioraGeneratedXbf Include="@(GeneratedXamlSrc)" Condition="'%(GeneratedXamlSrc.Extension)' == '.xbf'" />
+    </ItemGroup>
+    <Error Condition="'@(_VioraGeneratedXbf)' == ''"
+           Text="No generated WinUI XBF resources found for publishing the native application." />
+    <Error Condition="!Exists('%(_VioraGeneratedXbf.FullPath)')"
+           Text="A generated WinUI XBF is missing. Build the same configuration and runtime before publishing." />
+    <AssignTargetPath Files="@(_VioraGeneratedXbf)" RootFolder="$(XamlGeneratedOutputPath)">
+      <Output TaskParameter="AssignedFiles" ItemName="_VioraPublishXbfWithTargetPath" />
+    </AssignTargetPath>
+    <ItemGroup>
+      <_VioraPublishXbf Include="@(_VioraPublishXbfWithTargetPath)" KeepDuplicates="false">
+        <RelativePath>%(_VioraPublishXbfWithTargetPath.TargetPath)</RelativePath>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+        <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+      </_VioraPublishXbf>
+      <_VioraPublishXbf Remove="@(ResolvedFileToPublish)" MatchOnMetadata="RelativePath" MatchOnMetadataOptions="PathLike" />
+      <ResolvedFileToPublish Include="@(_VioraPublishXbf)" />
+    </ItemGroup>
+  </Target>
   <Target Name="RejectPublishOfLocalPlayerCrashDiagnostic" BeforeTargets="PrepareForPublish"
           Condition="'$(VioraCiLocalPlayerStages)' == 'true'">
     <Error Text="The disposable CI local-player crash diagnostic cannot be published." />
