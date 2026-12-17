@@ -18,6 +18,7 @@ internal object ProviderPaths {
 
     private external fun playbackMetadataTarget(provider: Int, prefix: ByteArray, user: ByteArray, item: ByteArray): ByteArray?
     private external fun directMp4Path(provider: Int, prefix: ByteArray, item: ByteArray): ByteArray?
+    private external fun catalogItemsTarget(provider: Int, prefix: ByteArray, user: ByteArray, library: ByteArray, offset: Int): ByteArray?
     private val metadataQuery = Regex("""UserId=(?:[A-Za-z0-9_.~-]|%[0-9A-F]{2})+&IsPlayback=false&AutoOpenLiveStream=false""")
 
     class Route(val provider: Int, val origin: HttpUrl, val prefix: ByteArray) {
@@ -36,6 +37,20 @@ internal object ProviderPaths {
             val url = origin.newBuilder().encodedPath(path).encodedQuery(query).build()
             if (url.encodedPath != path || url.encodedQuery != query) reject(Problem.MALFORMED)
             return url
+        }
+
+        fun catalogItems(user: String, library: String, offset: Int): HttpUrl {
+            val written = catalogItemsTarget(provider, prefix, user.toByteArray(), library.toByteArray(), offset)
+                ?: reject(Problem.MALFORMED)
+            val target = written.decodeToString()
+            val split = target.indexOf('?')
+            if (split < 0 || target.indexOf('?', split + 1) >= 0 || '#' in target) reject(Problem.MALFORMED)
+            val path = target.substring(0, split)
+            val query = target.substring(split + 1)
+            if (!path.endsWith("/Items")) reject(Problem.MALFORMED)
+            val result = origin.newBuilder().encodedPath(path).encodedQuery(query).build()
+            if (result.encodedPath != path || result.encodedQuery != query) reject(Problem.MALFORMED)
+            return result
         }
 
         fun fixtureMedia(item: ByteArray, source: String): HttpUrl {
@@ -155,6 +170,89 @@ internal object ProviderWire {
     }
 
 
+
+    class CatalogPage(val total: Int, val rows: List<CatalogRefresh.Row>)
+
+    fun catalogViews(bytes: ByteArray, server: String, user: String): List<CatalogRefresh.Row> {
+        val page = catalogRows(bytes, server, user, parent = null, offset = 0)
+        if (page.total != page.rows.size) reject(Problem.MALFORMED)
+        return page.rows
+    }
+
+    fun catalogItems(bytes: ByteArray, server: String, user: String, parent: String, offset: Int): CatalogPage =
+        catalogRows(bytes, server, user, parent, offset)
+
+    private fun catalogRows(bytes: ByteArray, server: String, user: String, parent: String?, offset: Int) =
+        decode(bytes) { json ->
+            val scope = Scope(server, user, null)
+            var total: Int? = null
+            var start: Int? = null
+            var rows: List<CatalogRefresh.Row>? = null
+            val ids = HashSet<String>()
+            json.fields(allowErrorFields = true) { name ->
+                when (val key = name.lowercase(Locale.ROOT)) {
+                    "totalrecordcount" -> total = json.nonnegativeNumber()
+                    "startindex" -> start = json.nonnegativeNumber()
+                    "items" -> {
+                        val page = ArrayList<CatalogRefresh.Row>()
+                        json.beginArray()
+                        while (json.hasNext()) {
+                            require(page.size < 100)
+                            val row = json.catalogRow(scope, parent)
+                            require(ids.add(row.id))
+                            page.add(row)
+                        }
+                        json.endArray()
+                        rows = page
+                    }
+                    else -> json.catalogField(key, scope, parent, 2)
+                }
+            }
+            require(start == offset && total != null && rows != null)
+            CatalogPage(checkNotNull(total), checkNotNull(rows))
+        }
+
+    private fun JsonReader.catalogField(key: String, scope: Scope, parent: String?, depth: Int) {
+        if (key == "parentid" && parent != null) match(id() == parent)
+        else inspectField(key, scope, depth)
+    }
+
+    private fun JsonReader.catalogRow(scope: Scope, parent: String?): CatalogRefresh.Row {
+        var id: String? = null
+        var name: String? = null
+        var rowType: String? = null
+        var assertedId: String? = null
+        fields(allowErrorFields = true) { nameKey ->
+            when (val key = nameKey.lowercase(Locale.ROOT)) {
+                "id" -> id = id()
+                "name" -> name = label()
+                "type" -> rowType = text()
+                "itemid" -> assertedId = id()
+                else -> catalogField(key, scope, parent, 4)
+            }
+        }
+        val row = CatalogRefresh.Row(checkNotNull(id), checkNotNull(name),
+            if (parent == null) "View" else checkNotNull(rowType))
+        match(assertedId == null || assertedId == row.id)
+        if (parent != null) {
+            require(row.type == "Movie" || row.type == "Series")
+            // Items must remain valid path segments when used for metadata.
+            require(row.id != "." && row.id != ".." && row.id.none { it in "/\\%" })
+        }
+        return row
+    }
+
+    private fun JsonReader.label() = text().also {
+        require(it.length in 1..1024 && it.isNotBlank() && !it.any(Char::isISOControl))
+    }
+
+    private fun JsonReader.nonnegativeNumber(): Int {
+        require(peek() == JsonToken.NUMBER)
+        val digits = nextString()
+        require(digits.all { it in '0'..'9' })
+        return digits.toInt()
+    }
+
     fun playbackPayload(user: String): ByteArray {
         val out = ByteArrayOutputStream()
         JsonWriter(out.writer(Charsets.UTF_8)).use {
@@ -170,40 +268,45 @@ internal object ProviderWire {
 
     // Validate all sources and the complete JSON before accepting the exact
     // requested one. A safe sibling source never substitutes for the selection.
-    fun playback(bytes: ByteArray, server: String, user: String, item: String, requested: String) = decode(bytes) { json ->
-        val scope = Scope(server, user, item)
-        var session = false
-        var sources = false
-        val ids = HashSet<String>()
-        var exact = -1
-        var direct = false
-        json.fields(allowErrorFields = true) { name ->
-            when (val key = name.lowercase(Locale.ROOT)) {
-                "playsessionid" -> { json.id(); session = true }
-                "mediasources" -> {
-                    sources = true
-                    json.beginArray()
-                    while (json.hasNext()) {
-                        require(ids.size < 32)
-                        val source = json.source(scope)
-                        if (source.id == requested) {
-                            exact = ids.size
-                            direct = source.direct
-                        }
-                        require(ids.add(source.id))
-                    }
-                    json.endArray()
-                }
-                else -> json.inspectField(key, scope, 2)
-            }
-        }
-        require(sources && session)
-        if (RustCore.embySelect(200, 0, ids.size, exact) != exact || exact < 0) reject(Problem.NO_SELECTION)
-        if (!direct) reject(Problem.NOT_DIRECT)
+    fun playback(bytes: ByteArray, server: String, user: String, item: String, requested: String) {
+        val rows = playbackSources(bytes, server, user, item)
+        val exact = rows.indexOfFirst { it.id == requested }
+        if (RustCore.embySelect(200, 0, rows.size, exact) != exact || exact < 0) reject(Problem.NO_SELECTION)
+        if (!rows[exact].direct) reject(Problem.NOT_DIRECT)
     }
 
-    private class Scope(val server: String, val user: String, val item: String)
-    private class Source(val id: String, val direct: Boolean)
+    // Decoder metadata, never transport authority. Only the owner actor may
+    // bind a version ID into a version handle after publishing the complete set.
+    fun playbackSources(bytes: ByteArray, server: String, user: String, item: String): List<Source> =
+        decode(bytes) { json ->
+            val scope = Scope(server, user, item)
+            var session = false
+            var sources = false
+            val ids = HashSet<String>()
+            val rows = ArrayList<Source>()
+            json.fields(allowErrorFields = true) { name ->
+                when (val key = name.lowercase(Locale.ROOT)) {
+                    "playsessionid" -> { json.id(); session = true }
+                    "mediasources" -> {
+                        sources = true
+                        json.beginArray()
+                        while (json.hasNext()) {
+                            require(rows.size < 32)
+                            val row = json.source(scope)
+                            require(ids.add(row.id))
+                            rows.add(row)
+                        }
+                        json.endArray()
+                    }
+                    else -> json.inspectField(key, scope, 2)
+                }
+            }
+            require(sources && session)
+            rows
+        }
+
+    private class Scope(val server: String, val user: String, val item: String?)
+    class Source(val id: String, val name: String?, val direct: Boolean)
 
     private val barriers = setOf(
         "isremote", "isexternal", "islivestream", "isinfinitestream", "requiresopening", "requiresclosing",
@@ -217,6 +320,7 @@ internal object ProviderWire {
 
     private fun JsonReader.source(scope: Scope): Source {
         var id: String? = null
+        var sourceLabel: String? = null
         var file = false
         var mp4 = false
         var supported = false
@@ -226,6 +330,7 @@ internal object ProviderWire {
         fields(allowErrorFields = true) { name ->
             when (val key = name.lowercase(Locale.ROOT)) {
                 "id" -> id = id()
+                "name" -> if (peek() == JsonToken.NULL) nextNull() else { sourceLabel = label() }
                 "protocol" -> file = text().isWireTag("File")
                 "container" -> mp4 = text().isWireTag("mp4")
                 "supportsdirectplay" -> supported = bool()
@@ -247,7 +352,7 @@ internal object ProviderWire {
                 else -> inspectField(key, scope, 4)
             }
         }
-        return Source(checkNotNull(id), file && mp4 && supported && !blocked && hasVideo && hasAudio)
+        return Source(checkNotNull(id), sourceLabel, file && mp4 && supported && !blocked && hasVideo && hasAudio)
     }
 
     // Only internal H.264 video + AAC audio are in this rehearsal subset.
@@ -276,7 +381,7 @@ internal object ProviderWire {
         when (key) {
             "serverid" -> match(id() == scope.server)
             "userid" -> match(id() == scope.user)
-            "itemid" -> match(id() == scope.item)
+            "itemid" -> id().also { if (scope.item != null) match(it == scope.item) }
             "errorcode", "error" -> when (peek()) {
                 JsonToken.NULL -> nextNull()
                 JsonToken.STRING -> if (text().isNotEmpty()) reject(Problem.REJECTED) else Unit

@@ -125,6 +125,7 @@ internal static partial class ProviderDiscovery
                 _current = attempt;
                 _token = null;
                 _playback = null;
+                ClearCatalog();
                 request = RequestAsync(_public, cancel);
             }
             using var reply = await request;
@@ -158,7 +159,7 @@ internal static partial class ProviderDiscovery
             if (!ValidToken(token) || !root.TryGetProperty("User", out var user) || user.ValueKind != JsonValueKind.Object)
                 throw new Failure(Reason.InvalidResponse);
             string id = Id(user);
-            if (id == token || id == "fixture-password" ||
+            if (!InertId(id, token) ||
                 (user.TryGetProperty("Name", out _) && Text(user, "Name") != "fixture-user"))
                 throw new Failure(Reason.InvalidResponse);
             CheckScope(root, probe.ServerId, id);
@@ -211,7 +212,7 @@ internal static partial class ProviderDiscovery
         }
 
         private async Task<T> ReadAccountReply<T>(Task<T> request, Account account,
-            object? playbackAttempt = null)
+            object? playbackAttempt = null, Action? require = null)
         {
             try { return await request; }
             catch (Failure ex)
@@ -220,11 +221,13 @@ internal static partial class ProviderDiscovery
                 lock (_gate)
                 {
                     if (playbackAttempt is not null) RequirePlayback(account, playbackAttempt);
+                    require?.Invoke();
                     if (ex.Code == Reason.Unauthorized && ReferenceEquals(account, _current))
                     {
                         _current = null;
                         _token = null;
                         _playback = null;
+                        ClearCatalog();
                     }
                 }
                 throw;
@@ -269,12 +272,12 @@ internal static partial class ProviderDiscovery
         }
 
         private async Task<JsonDocument> RequestAsync(Uri target, CancellationToken cancel, string? token = null,
-            string? metadataBody = null)
+            string? metadataBody = null, CatalogBudget? catalogBudget = null)
         {
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancel);
             budget.CancelAfter(TimeSpan.FromSeconds(5));
             bool metadata = metadataBody is not null;
-            int maxResponse = metadata ? MaxMetadataBytes : MaxResponse;
+            int maxResponse = metadata ? MaxMetadataBytes : catalogBudget?.NextLimit ?? MaxResponse;
             using var request = NewRequest(metadata || target == _login ? HttpMethod.Post : HttpMethod.Get, target, token);
             if (metadata || target == _login)
                 request.Content = new StringContent(metadataBody ?? """{"Username":"fixture-user","Pw":"fixture-password"}""",
@@ -304,7 +307,10 @@ internal static partial class ProviderDiscovery
                     MaxDepth = metadata ? 32 : 16, AllowDuplicateProperties = false,
                 });
                 if (json.RootElement.ValueKind == JsonValueKind.Object && !json.RootElement.TryGetProperty("ErrorCode", out _))
+                {
+                    catalogBudget?.Receive(n);
                     return json;
+                }
                 json.Dispose();
                 throw new Failure(Reason.InvalidResponse);
             }
@@ -328,6 +334,7 @@ internal static partial class ProviderDiscovery
                 _current = null;
                 _token = null;
                 _playback = null;
+                ClearCatalog();
             }
             _http.Dispose();
         }

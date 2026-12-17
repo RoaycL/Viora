@@ -17,11 +17,14 @@ import tv_https_fixture as fixture
 
 @unittest.skipUnless(sys.platform == "linux" and shutil.which("openssl"), "Linux OpenSSL fixture")
 class HttpsFixtureTests(unittest.TestCase):
-    def launch(self, timeout=10):
+    def launch(self, timeout=10, catalog=None):
         # The test mimics an alternate device authority without any device dependency.
         script = Path(fixture.__file__)
+        args = [sys.executable, "-B", script, "--timeout", str(timeout), "--device-port", "17432"]
+        if catalog is not None:
+            args.extend(("--catalog", catalog))
         self.server = subprocess.Popen(
-            [sys.executable, "-B", script, "--timeout", str(timeout), "--device-port", "17432"],
+            args,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         self.addCleanup(self.cleanup)
@@ -60,7 +63,7 @@ class HttpsFixtureTests(unittest.TestCase):
         finally:
             connection.close()
 
-    def metadata(self):
+    def login(self):
         api = {"Accept": "application/json", **self.auth}
         self.assertEqual(self.exchange("GET", fixture.PUBLIC, **api)[0], 200)
         post = {**api, "Content-Type": "application/json; charset=utf-8"}
@@ -70,8 +73,12 @@ class HttpsFixtureTests(unittest.TestCase):
         token = json.loads(body)["AccessToken"]
         self.auth["X-Emby-Token"] = token
         self.auth["X-Emby-Authorization"] += f', Token="{token}"'
+
+    def metadata(self):
+        self.login()
         self.assertEqual(self.exchange("POST", fixture.METADATA, b'{"UserId":"fixture-user-tv"}',
-                                       **(post | self.auth))[0], 200)
+                                       **self.auth, Accept="application/json",
+                                       **{"Content-Type": "application/json; charset=utf-8"})[0], 200)
 
     def media(self, first, last, path=fixture.STREAM, **extra):
         headers = {**self.auth, "Accept": "video/mp4", "Connection": "close",
@@ -192,6 +199,90 @@ class HttpsFixtureTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertFalse(report["passed"])
         self.assertIsNone(report["seek_offset"])
+
+
+    def catalog_get(self, path, **headers):
+        return self.exchange("GET", path, **({"Accept": "application/json", **self.auth} | headers))
+
+    def views(self):
+        self.login()
+        status, _, body = self.catalog_get(fixture.VIEWS)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {
+            "ServerId": "fixture-server-tv", "UserId": "fixture-user-tv", "StartIndex": 0, "TotalRecordCount": 1,
+            "Items": [{"ServerId": "fixture-server-tv", "UserId": "fixture-user-tv",
+                       "Id": "films", "Name": "测试电影"}],
+        })
+
+    def assert_page(self, offset, total, expected):
+        status, _, body = self.catalog_get(fixture.catalog_items(offset))
+        self.assertEqual(status, 200)
+        scope = {"ServerId": "fixture-server-tv", "UserId": "fixture-user-tv", "ParentId": "films"}
+        self.assertEqual(json.loads(body), {
+            **scope, "StartIndex": offset, "TotalRecordCount": total,
+            "Items": [{**scope, "Id": identifier, "Name": title, "Type": "Movie"} for identifier, title in expected],
+        })
+
+    def assert_catalog_summary(self, mode, pages, rows, status, rejected=0):
+        code, summary = self.finish()
+        self.assertEqual(code, int(rejected > 0))
+        self.assertEqual(summary, {"passed": not rejected, "catalog": mode, "views": 1, "pages": pages,
+                                   "rows": rows, "terminal_status": status, "rejected": rejected})
+
+    def test_catalog_returns_bound_rows_and_distinct_ids_for_same_title(self):
+        self.launch(catalog="multi")
+        self.views()
+        self.assert_page(0, 3, [("film-decoy-a", "夜航"), ("film-decoy-b", "星图")])
+        self.assert_page(2, 3, [("film-tv", "夜航")])
+        self.assert_catalog_summary("multi", 2, 3, 200)
+
+    def test_catalog_delivers_confirmed_empty_without_followup(self):
+        self.launch(catalog="empty")
+        self.views()
+        self.assert_page(0, 0, [])
+        self.assert_catalog_summary("empty", 1, 0, 200)
+
+    def test_catalog_preserves_http_failure_not_empty_body_success(self):
+        self.launch(catalog="failure")
+        self.views()
+        self.assert_page(0, 3, [("film-decoy-a", "夜航"), ("film-decoy-b", "星图")])
+        status, _, body = self.catalog_get(fixture.catalog_items(2))
+        self.assertEqual((status, body), (503, b""))
+        self.assert_catalog_summary("failure", 2, 2, 503)
+
+    def test_catalog_rejects_wrong_account_headers_cursor_and_all_playback(self):
+        self.launch(catalog="multi")
+        self.views()
+        target = fixture.catalog_items(0)
+        for request in [
+            lambda: self.catalog_get(fixture.catalog_items(2)),
+            lambda: self.catalog_get(target.replace("/fixture-user-tv/", "/wrong-account/")),
+            lambda: self.catalog_get(target.replace("ParentId=films", "ParentId=wrong-view")),
+            lambda: self.catalog_get(target.replace("Limit=100", "Limit=99")),
+            lambda: self.catalog_get(target + "&api_key=do-not-echo"),
+            lambda: self.catalog_get(target, **{"X-Emby-Token": "wrong"}),
+            lambda: self.catalog_get(target, **{"Range": "bytes=0-15"}),
+            lambda: self.exchange("POST", fixture.METADATA, b'{"UserId":"fixture-user-tv"}',
+                                  **self.auth, Accept="application/json",
+                                  **{"Content-Type": "application/json; charset=utf-8"}),
+            lambda: self.exchange("POST", fixture.SEEK),
+            lambda: self.media(0, 15),
+        ]:
+            status, _, body = request()
+            self.assertEqual((status, body), (400, b""))
+        self.assert_page(0, 3, [("film-decoy-a", "夜航"), ("film-decoy-b", "星图")])
+        self.assert_page(2, 3, [("film-tv", "夜航")])
+        self.assertEqual(self.catalog_get(target)[0], 400)
+        self.assert_catalog_summary("multi", 2, 3, 200, rejected=11)
+
+    def test_catalog_incomplete_is_not_reported_as_passing(self):
+        self.launch(catalog="multi")
+        self.views()
+        self.assert_page(0, 3, [("film-decoy-a", "夜航"), ("film-decoy-b", "星图")])
+        code, summary = self.finish()
+        self.assertEqual(code, 1)
+        self.assertFalse(summary["passed"])
+        self.assertIsNone(summary["terminal_status"])
 
 
 if __name__ == "__main__":

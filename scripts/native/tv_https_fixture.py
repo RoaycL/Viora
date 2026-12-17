@@ -37,7 +37,21 @@ IDENTITY = 'MediaBrowser Client="Viora", Device="TV", DeviceId="fixture-tv-decod
 TOKEN = "fixture-tv-token"
 SERVER_ID = "fixture-server-tv"
 USER = "fixture-user-tv"
+CATALOG_MODES = ("multi", "empty", "failure")
+VIEWS = PREFIX + f"/Users/{USER}/Views"
 RANGE = re.compile(r"bytes=(0|[1-9][0-9]{0,5})-(0|[1-9][0-9]{0,5})")
+
+
+def catalog_items(offset):
+    # Mirror the Emby query built by Rust's viora_items_target_v1. A wrong
+    # scope, parameter order, cursor, limit or unsupported rating fails closed.
+    return (f"{PREFIX}/Users/{USER}/Items?ParentId=films&Recursive=true&IncludeItemTypes=Movie,Series"
+            f"&StartIndex={offset}&Limit=100&EnableTotalRecordCount=true"
+            "&SortBy=DateCreated,SortName&SortOrder=Descending"
+            "&Fields=ProductionYear,PremiereDate,ProviderIds,Overview,Genres,CommunityRating,"
+            "OfficialRating,DateCreated,ChildCount,OriginalTitle,CriticRating,"
+            "UserData,UserDataPlayCount,UserDataLastPlayedDate"
+            "&EnableImageTypes=Primary,Backdrop,Thumb,Logo&ImageTypeLimit=1")
 
 
 def load_sample(path):
@@ -122,8 +136,8 @@ class Host(http.server.HTTPServer):
     allow_reuse_address = False
     timeout = 0.2
 
-    def __init__(self, context, sample, device_port):
-        super().__init__((LOOPBACK, 0), Request)
+    def __init__(self, context, sample, device_port, handler=None):
+        super().__init__((LOOPBACK, 0), Request if handler is None else handler)
         self.context = context
         self.sample = sample
         self.authority = f"{LOOPBACK}:{device_port or self.server_port}"
@@ -211,11 +225,19 @@ class Request(http.server.BaseHTTPRequestHandler):
             ("Set-Cookie", "fixture-only=1; Secure; Path=/"),
         ))
 
+    def valid_envelope(self):
+        return (self.requestline == f"{self.command} {self.path} HTTP/1.1"
+                and self.single("Host", self.server.authority)
+                and not any(self.headers.get_all(h) for h in ("Authorization", "Cookie", "Transfer-Encoding")))
+
+    def authorized(self, token, accept):
+        auth = IDENTITY if token is None else f'{IDENTITY}, Token="{token}"'
+        return (self.single("X-Emby-Authorization", auth) and self.single("X-Emby-Token", token)
+                and self.single("Accept-Encoding", "identity") and self.single("Accept", accept))
+
     def dispatch(self):
         state = self.server
-        if (self.requestline != f"{self.command} {self.path} HTTP/1.1"
-                or not self.single("Host", state.authority)
-                or any(self.headers.get_all(h) for h in ("Authorization", "Cookie", "Transfer-Encoding"))):
+        if not self.valid_envelope():
             return self.send_error(400)
 
         if self.path == SEEK and self.command == "POST":
@@ -227,10 +249,7 @@ class Request(http.server.BaseHTTPRequestHandler):
             return
 
         token = TOKEN if self.path in (METADATA, STREAM) else None
-        auth = IDENTITY if token is None else f'{IDENTITY}, Token="{token}"'
-        if not (self.single("X-Emby-Authorization", auth) and self.single("X-Emby-Token", token)
-                and self.single("Accept-Encoding", "identity")
-                and self.single("Accept", "video/mp4" if self.path == STREAM else "application/json")):
+        if not self.authorized(token, "video/mp4" if self.path == STREAM else "application/json"):
             return self.send_error(400)
         if self.path == STREAM and self.command == "GET" and state.phase == 3:
             self.stream()
@@ -278,6 +297,60 @@ class Request(http.server.BaseHTTPRequestHandler):
                 state.seek_offset = first
 
 
+class CatalogHost(Host):
+    def __init__(self, context, device_port, mode):
+        super().__init__(context, None, device_port, CatalogRequest)
+        self.mode = mode
+        self.targets = [VIEWS, catalog_items(0)]
+        if mode != "empty":
+            self.targets.append(catalog_items(2))
+        self.accepted = 0
+        self.rows = 0
+        self.terminal_status = None
+
+    def summary(self, stopped):
+        return {"passed": stopped and self.accepted == len(self.targets) and not self.rejected,
+                "catalog": self.mode, "views": int(self.accepted > 0),
+                "pages": max(0, self.accepted - 1), "rows": self.rows,
+                "terminal_status": self.terminal_status, "rejected": self.rejected}
+
+
+class CatalogRequest(Request):
+    def dispatch(self):
+        if self.path in (PUBLIC, LOGIN):
+            return super().dispatch()
+        state = self.server
+        index = state.accepted
+        if (state.phase != 2 or index >= len(state.targets) or self.path != state.targets[index]
+                or self.command != "GET" or not self.valid_envelope()
+                or not self.authorized(TOKEN, "application/json") or not self.exact_body(b"")
+                or any(self.headers.get_all(h) for h in ("Range", "If-Range"))):
+            return self.send_error(400)
+
+        scope = {"ServerId": SERVER_ID, "UserId": USER}
+        status = 200
+        count = 0
+        if index == 0:
+            self.payload({**scope, "StartIndex": 0, "TotalRecordCount": 1,
+                          "Items": [{**scope, "Id": "films", "Name": "测试电影"}]})
+        elif state.mode == "failure" and index == 2:
+            status = 503
+            self.reply(status)
+        else:
+            scope["ParentId"] = "films"
+            empty = state.mode == "empty"
+            choices = [] if empty else (
+                [("film-decoy-a", "夜航"), ("film-decoy-b", "星图")] if index == 1 else [("film-tv", "夜航")]
+            )
+            count = len(choices)
+            self.payload({**scope, "StartIndex": 0 if index == 1 else 2, "TotalRecordCount": 0 if empty else 3,
+                          "Items": [{**scope, "Id": item, "Name": title, "Type": "Movie"} for item, title in choices]})
+        state.accepted += 1
+        state.rows += count
+        if state.accepted == len(state.targets):
+            state.terminal_status = status
+
+
 class Deadline(BaseException):
     pass
 
@@ -288,13 +361,15 @@ def deadline(*_):
 
 class Arguments(argparse.ArgumentParser):
     def error(self, _):
-        super().error("expected timeout 1–180 and optional device port 1–65535")
+        super().error("expected timeout 1–180, device port 1–65535 or catalog multi/empty/failure")
 
 
 def main():
     parser = Arguments(description=__doc__)
     parser.add_argument("--device-port", type=int, help="original ADB reverse port, default same as the chosen host port")
     parser.add_argument("--timeout", type=int, default=120, help="service deadline in seconds, 1–180 (default 120)")
+    parser.add_argument("--catalog", choices=CATALOG_MODES,
+                        help="read-only catalog scenario; omit to use the decoder fixture")
     args = parser.parse_args()
     if not 1 <= args.timeout <= 180 or args.device_port is not None and not 1 <= args.device_port <= 65535:
         parser.error(None)
@@ -310,8 +385,10 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix="viora-tv-https-") as directory:
             context, cert = fixture_tls(Path(directory))
-            sample = load_sample(FIXTURE)
-        with Host(context, sample, args.device_port) as server:
+            sample = None if args.catalog else load_sample(FIXTURE)
+        host = CatalogHost(context, args.device_port, args.catalog) if args.catalog else Host(
+            context, sample, args.device_port)
+        with host as server:
             try:
                 signal.setitimer(signal.ITIMER_REAL, args.timeout)
                 print(json.dumps({"port": server.server_port, "cert": cert}), flush=True)

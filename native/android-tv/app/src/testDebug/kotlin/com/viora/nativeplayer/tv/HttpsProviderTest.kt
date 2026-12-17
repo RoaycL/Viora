@@ -5,6 +5,7 @@ import com.sun.net.httpserver.HttpsConfigurator
 import com.sun.net.httpserver.HttpsServer
 import java.io.IOException
 import java.net.InetSocketAddress
+import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.KeyStore
@@ -665,4 +666,207 @@ class HttpsProviderTest {
         assertTrue(api.hasPlaybackReceipt(latest))
     }
 
+
+    private fun catalogFixture(host: Server, provider: Int = 1): (String) -> Reply {
+        val prefix = "/fixture" + if (provider == 1) "/emby" else ""
+        val responder: (String) -> Reply = { path ->
+            when {
+                path == "$prefix/System/Info/Public" -> Reply(INFO.replace("s1", "fixture-server-tv")
+                    .replace("Emby", if (provider == 1) "Emby" else "Jellyfin"))
+                path == "$prefix/Users/AuthenticateByName" -> Reply(
+                    """{"ServerId":"fixture-server-tv","User":{"Id":"fixture-user-tv","Name":"fixture-user-tv"},"AccessToken":"fixture-tv-token"}""")
+                path == "$prefix/Users/fixture-user-tv/Views" -> catalogViewsReply()
+                path.startsWith("$prefix/Users/fixture-user-tv/Items?") -> {
+                    val offset = URI(path).query.split("&").first { it.startsWith("StartIndex=") }.substringAfter("=").toInt()
+                    catalogItemReply(offset)
+                }
+                path.startsWith("$prefix/Items/film-tv/PlaybackInfo?") -> {
+                    val alt = SOURCE.replace("clip-1", "clip-other").replaceFirst("{", """{"Name":"备用",""")
+                    val main = SOURCE.replace("clip-1", "clip-tv").replaceFirst("{", """{"Name":"标准",""")
+                    Reply("""{"ServerId":"fixture-server-tv","UserId":"fixture-user-tv","ItemId":"film-tv","PlaySessionId":"fixture-session-tv","MediaSources":[$alt,$main]}""")
+                }
+                else -> Reply("unexpected fixture route", 404)
+            }
+        }
+        host.respond = responder
+        return responder
+    }
+
+    private fun catalogViewsReply(secondary: Boolean = false): Reply {
+        val rows = """{"Id":"films","Name":"测试电影"}""" + if (secondary) """,{"Id":"new","Name":"另一个"}""" else ""
+        return Reply("""{"Items":[$rows],"ServerId":"fixture-server-tv","UserId":"fixture-user-tv","StartIndex":0,"TotalRecordCount":${if (secondary) 2 else 1}}""")
+    }
+
+    private fun catalogItemReply(offset: Int, parent: String = "films", mode: String = ""): Reply {
+        val rows = when {
+            mode == "empty" -> ""
+            mode == "one-per-page" -> """{"Id":"film-$offset","Name":"夜航","Type":"Movie","ParentId":"$parent"}"""
+            offset == 0 -> """{"Id":"film-decoy-a","Name":"夜航","Type":"Movie","ParentId":"$parent"},{"Id":"film-decoy-b","Name":"星图","Type":"Movie"}"""
+            else -> """{"Id":"${if (mode == "duplicate-id") "film-decoy-a" else "film-tv"}","Name":"夜航","Type":"Movie","ParentId":"${if (mode == "foreign-parent") "outside" else parent}"}"""
+        }
+        val total = when (mode) {
+            "empty" -> 0
+            "other-total" -> 4
+            "overbound" -> 1_001
+            "one-per-page" -> 21
+            else -> 3
+        }
+        val start = if (mode == "repeat-offset") 0 else offset
+        val user = if (mode == "wrong-user") "foreign-user" else "fixture-user-tv"
+        return Reply("""{"Items":[$rows],"ServerId":"fixture-server-tv","UserId":"$user","StartIndex":$start,"TotalRecordCount":$total}""")
+    }
+
+    private fun catalogSession(host: Server, api: HttpsProvider, provider: Int = 1): HttpsProvider.Session =
+        api.login(api.discover(host.base + "/fixture", provider), "fixture-user-tv", "fixture-password-tv".toCharArray())
+
+    @Test fun catalogPublishesCompletePagesAndOnlyOffersAccountSnapshotOwnedSelections() {
+        for (provider in 1..2) Server().use { host ->
+            val api = host.client()
+            catalogFixture(host, provider)
+            val session = catalogSession(host, api, provider)
+            val views = api.catalogViews(session)
+            assertEquals(listOf("测试电影"), views.map { it.title })
+            fails(Problem.STALE) { api.catalogViews(session) }
+            fails(Problem.STALE) { api.viewCount(session) }
+            fails(Problem.STALE) { api.catalogItems(HttpsProvider.View("测试电影")) }
+            val items = api.catalogItems(views.single())
+            assertEquals(listOf("夜航", "星图", "夜航"), items.map { it.title })
+            assertEquals(listOf("Movie", "Movie", "Movie"), items.map { it.kind })
+            val pages = host.calls.filter { "/Items?" in it }
+            val prefix = "/fixture" + if (provider == 1) "/emby" else ""
+            assertEquals(2, pages.size)
+            pages.forEachIndexed { index, call ->
+                assertTrue(call.startsWith("GET $prefix/Users/fixture-user-tv/Items?"))
+                assertTrue("ParentId=films&Recursive=true&IncludeItemTypes=Movie,Series&StartIndex=${index * 2}&Limit=100&EnableTotalRecordCount=true" in call)
+                assertTrue(("UserDataPlayCount" in call) == (provider == 1))
+                assertTrue("fixture-tv-token" !in call)
+            }
+            fails(Problem.STALE) { api.catalogSources(HttpsProvider.Item("夜航", "Movie")) }
+            val replaced = api.catalogItems(views.single())
+            fails(Problem.STALE) { api.catalogSources(items.last()) }
+            val choices = api.catalogSources(replaced.last())
+            assertEquals(listOf("备用", "标准"), choices.map { it.title })
+            fails(Problem.STALE) { api.catalogPlayback(HttpsProvider.Version("标准")) }
+            val using = api.catalogPlayback(choices.last())
+            assertTrue(api.hasPlaybackReceipt(using))
+            fails(Problem.STALE) { api.catalogPlayback(choices.first()) }
+            assertEquals(1, host.calls.count { "/PlaybackInfo?" in it })
+            assertTrue(host.calls.single { "/PlaybackInfo?" in it }.startsWith("POST $prefix/Items/film-tv/PlaybackInfo?"))
+            assertTrue(host.calls.none { "/stream.mp4?" in it })
+        }
+    }
+
+    @Test fun catalogTreatsExplicitEmptyAsSuccessAndNeverMasksUnfinishedPages() = Server().use { host ->
+        val original = catalogFixture(host)
+        val api = host.client()
+        host.respond = { if ("/Items?" in it) catalogItemReply(0, mode = "empty") else original(it) }
+        var view = api.catalogViews(catalogSession(host, api)).single()
+        assertEquals(emptyList<HttpsProvider.Item>(), api.catalogItems(view))
+
+        host.respond = { path ->
+            when {
+                "StartIndex=2" in path -> Reply("not a successful empty page", 503)
+                else -> original(path)
+            }
+        }
+        view = api.catalogViews(catalogSession(host, api)).single()
+        val before = host.calls.size
+        fails(Problem.UNAVAILABLE) { api.catalogItems(view) }
+        assertEquals(2, host.calls.size - before)
+        fails(Problem.STALE) { api.catalogItems(view) }
+        assertEquals(2, host.calls.size - before)
+        assertTrue(host.calls.none { "/PlaybackInfo?" in it })
+    }
+
+    @Test fun catalogRejectsReplayedAndContradictoryPagesAndCapsRowsAndRounds() = Server().use { host ->
+        val original = catalogFixture(host)
+        val api = host.client()
+        for ((mode, reason) in listOf(
+            "duplicate-id" to Problem.MALFORMED, "repeat-offset" to Problem.MALFORMED,
+            "other-total" to Problem.MALFORMED, "wrong-user" to Problem.WRONG_IDENTITY,
+            "foreign-parent" to Problem.WRONG_IDENTITY,
+        )) {
+            host.respond = { if ("StartIndex=2" in it) catalogItemReply(2, mode = mode) else original(it) }
+            val view = api.catalogViews(catalogSession(host, api)).single()
+            val before = host.calls.size
+            fails(reason) { api.catalogItems(view) }
+            fails(Problem.STALE) { api.catalogItems(view) }
+            assertEquals(2, host.calls.size - before)
+        }
+        for ((mode, limit) in listOf("overbound" to 1, "one-per-page" to 20, "wire-cap" to 9)) {
+            host.respond = {
+                if ("/Items?" !in it) original(it) else {
+                    val offset = it.substringAfter("StartIndex=").substringBefore("&").toInt()
+                    if (mode == "wire-cap") {
+                        val page = catalogItemReply(offset, mode = "one-per-page")
+                        Reply(page.body.dropLast(1) + ""","FixedPadding":"${"a".repeat(246_000)}"}""")
+                    } else catalogItemReply(offset, mode = mode)
+                }
+            }
+            val view = api.catalogViews(catalogSession(host, api)).single()
+            val before = host.calls.size
+            fails(Problem.TOO_LARGE) { api.catalogItems(view) }
+            assertEquals(limit, host.calls.size - before)
+        }
+    }
+
+    @Test fun catalogNewViewerGenerationRevokesPreviousAccountAndSnapshotHandles() = Server().use { host ->
+        val original = catalogFixture(host)
+        val owner = host.client()
+        val other = host.client()
+        val view = owner.catalogViews(catalogSession(host, owner)).single()
+        val item = owner.catalogItems(view).last()
+        val otherView = other.catalogViews(catalogSession(host, other)).single()
+        val before = host.calls.size
+        fails(Problem.STALE) { other.catalogItems(view) }
+        fails(Problem.STALE) { owner.catalogItems(otherView) }
+        assertEquals(before, host.calls.size)
+        host.respond = { path ->
+            val previous = original(path.replace("fixture-user-tv-2", "fixture-user-tv"))
+            Reply(previous.body.replace("fixture-user-tv", "fixture-user-tv-2")
+                .replace("fixture-tv-token", "fixture-tv-token-2"), previous.code)
+        }
+        val discovered = owner.discover(host.base + "/fixture", 1)
+        val account = owner.login(discovered, "fixture-user-tv-2", "fixture-password-tv".toCharArray())
+        val current = owner.catalogViews(account).single()
+        val after = host.calls.size
+        fails(Problem.STALE) { owner.catalogItems(view) }
+        fails(Problem.STALE) { owner.catalogSources(item) }
+        assertEquals(after, host.calls.size)
+        assertEquals(3, owner.catalogItems(current).size)
+        assertTrue(host.calls.last().startsWith("GET /fixture/emby/Users/fixture-user-tv-2/Items?"))
+        assertEquals(listOf("fixture-tv-token-2"), host.headers.last()["X-Emby-Token"])
+    }
+
+    @Test fun catalogSupersessionCancelsOldPageWithoutPublishingIntoNewView() = Server().use { host ->
+        val api = host.client()
+        val original = catalogFixture(host)
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        host.respond = { path ->
+            when {
+                path.endsWith("/Views") -> catalogViewsReply(secondary = true)
+                "ParentId=films" in path && "StartIndex=2" in path -> {
+                    entered.countDown()
+                    resume.await(4, SECONDS)
+                    catalogItemReply(2)
+                }
+                "ParentId=new" in path -> catalogItemReply(0, parent = "new", mode = "empty")
+                else -> original(path)
+            }
+        }
+        val views = api.catalogViews(catalogSession(host, api))
+        val old = CompletableFuture.runAsync { fails(Problem.STALE) { api.catalogItems(views.first()) } }
+        lateinit var newer: CompletableFuture<List<HttpsProvider.Item>>
+        try {
+            assertTrue(entered.await(3, SECONDS))
+            newer = CompletableFuture.supplyAsync { api.catalogItems(views.last()) }
+            old.get(5, SECONDS) // newer valid view must claim state before old response can be published
+        } finally {
+            resume.countDown()
+        }
+        assertEquals(emptyList<HttpsProvider.Item>(), newer.get(5, SECONDS))
+        assertEquals(3, host.calls.count { "/Items?" in it })
+        assertTrue(host.calls.none { "/PlaybackInfo?" in it || "/stream.mp4?" in it })
+    }
 }

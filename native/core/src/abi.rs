@@ -1155,6 +1155,14 @@ pub unsafe extern "C" fn viora_favorite_primary_v1(
 
 #[cfg(all(feature = "favorite-jni", target_os = "android"))]
 extern "C" {
+    fn viora_catalog_items_from_java(
+        env: *mut c_void,
+        provider: i32,
+        prefix: *mut c_void,
+        user: *mut c_void,
+        library: *mut c_void,
+        offset: i32,
+    ) -> *mut c_void;
     fn viora_direct_mp4_from_java(
         env: *mut c_void,
         provider: i32,
@@ -1281,6 +1289,22 @@ pub extern "C" fn viora_media_range_status_v1(
         received,
         clean_eof,
     )
+}
+
+#[cfg(all(feature = "favorite-jni", target_os = "android"))]
+/// # Safety
+/// The VM supplies its current JNI environment and valid Java byte arrays.
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_viora_nativeplayer_tv_ProviderPaths_catalogItemsTarget(
+    env: *mut c_void,
+    _: *mut c_void,
+    provider: i32,
+    prefix: *mut c_void,
+    user: *mut c_void,
+    library: *mut c_void,
+    offset: i32,
+) -> *mut c_void {
+    unsafe { viora_catalog_items_from_java(env, provider, prefix, user, library, offset) }
 }
 
 /// Scalar transfer facts only. No result grants permission to play a file.

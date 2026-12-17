@@ -84,6 +84,7 @@ jobs:
           [[ $(grep -Fxc 'viora_https_playback_info=passed' "$log" || true) == 1 ]]
           [[ $(grep -Fxc 'viora_https_range=passed' "$log" || true) == 1 ]]
           [[ $(grep -Fxc 'viora_https_cursor=passed' "$log" || true) == 1 ]]
+          [[ $(grep -Fxc 'viora_https_catalog=passed' "$log" || true) == 1 ]]
   android-tv:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -149,9 +150,14 @@ jobs:
               'fixtureRangeClaimIsExclusiveAndClosePreventsLatePublication',
               'cancellingOneFixtureOpenPreservesTheReceiptForASubsequentRead',
               'retiringAnOldFixtureOwnerCannotRevokeTheNewReceipt',
+              'catalogPublishesCompletePagesAndOnlyOffersAccountSnapshotOwnedSelections',
+              'catalogTreatsExplicitEmptyAsSuccessAndNeverMasksUnfinishedPages',
+              'catalogRejectsReplayedAndContradictoryPagesAndCapsRowsAndRounds',
+              'catalogNewViewerGenerationRevokesPreviousAccountAndSnapshotHandles',
+              'catalogSupersessionCancelsOldPageWithoutPublishingIntoNewView',
           }
           if (suite.get('name') != 'com.viora.nativeplayer.tv.HttpsProviderTest'
-              or int(suite.get('tests', '0')) != len(cases) or len(cases) < 19
+              or int(suite.get('tests', '0')) != len(cases) or len(cases) < 24
               or not required.issubset({case.get('name') for case in cases})
               or any(suite.get(field) != '0' for field in ('failures', 'errors', 'skipped'))):
               raise SystemExit('Expected all synthetic TV HTTPS login cases to execute and pass.')
@@ -385,6 +391,9 @@ jobs:
           }
           if (@($smoke | Where-Object { $_ -ceq 'viora_https_cursor=passed' }).Count -ne 1) {
             throw 'Expected one synthetic Windows TLS media cursor confirmation.'
+          }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_https_catalog=passed' }).Count -ne 1) {
+            throw 'Expected one synthetic Windows TLS typed catalog confirmation.'
           }
       - name: Verify Windows native decoder reads and seeks over synthetic HTTPS
         if: ${{ !cancelled() && steps.winui_debug.outcome == 'success' }}

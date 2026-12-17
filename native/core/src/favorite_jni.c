@@ -151,6 +151,31 @@ jbyteArray viora_direct_mp4_from_java(JNIEnv *env, jint provider, jbyteArray pre
     return target_to_java(env, out, sizeof out, size);
 }
 
+jbyteArray viora_catalog_items_from_java(JNIEnv *env, jint provider, jbyteArray prefix,
+                                         jbyteArray user, jbyteArray library, jint offset) {
+    if (env == NULL || prefix == NULL || user == NULL || library == NULL)
+        return NULL;
+    jsize n = (*env)->GetArrayLength(env, prefix);
+    jsize m = (*env)->GetArrayLength(env, user);
+    jsize k = (*env)->GetArrayLength(env, library);
+    if (n > 2048 || m <= 0 || m > 256 || k <= 0 || k > 256)
+        return NULL;
+    uint8_t path[2048], account[256], id[256], out[8704];
+    if (n > 0)
+        (*env)->GetByteArrayRegion(env, prefix, 0, n, (jbyte *)path);
+    if ((*env)->ExceptionCheck(env))
+        return NULL;
+    (*env)->GetByteArrayRegion(env, user, 0, m, (jbyte *)account);
+    if ((*env)->ExceptionCheck(env))
+        return NULL;
+    (*env)->GetByteArrayRegion(env, library, 0, k, (jbyte *)id);
+    if ((*env)->ExceptionCheck(env))
+        return NULL;
+    int32_t size = viora_items_target_v1(
+        provider, path, (uint32_t)n, account, (uint32_t)m, id, (uint32_t)k, offset, out, sizeof out);
+    return target_to_java(env, out, sizeof out, size);
+}
+
 #ifndef __ANDROID__
 // JVM tests link the same array bridge to the host Rust C ABI. On Android,
 // the cdylib exports this name via Rust instead (its linker export list).
@@ -170,5 +195,11 @@ JNIEXPORT jbyteArray JNICALL Java_com_viora_nativeplayer_tv_ProviderPaths_direct
     JNIEnv *env, jobject self, jint provider, jbyteArray prefix, jbyteArray item) {
     (void)self;
     return viora_direct_mp4_from_java(env, provider, prefix, item);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_com_viora_nativeplayer_tv_ProviderPaths_catalogItemsTarget(
+    JNIEnv *env, jobject self, jint provider, jbyteArray prefix, jbyteArray user, jbyteArray library, jint offset) {
+    (void)self;
+    return viora_catalog_items_from_java(env, provider, prefix, user, library, offset);
 }
 #endif

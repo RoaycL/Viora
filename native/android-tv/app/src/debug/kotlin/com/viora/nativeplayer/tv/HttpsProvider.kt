@@ -44,6 +44,9 @@ internal class HttpsProvider(
     class Loopback(val port: Int, val anchor: X509Certificate)
     class Discovery
     class Session
+    class View internal constructor(val title: String)
+    class Item internal constructor(val title: String, val kind: String)
+    class Version internal constructor(val title: String)
     class PlaybackReceipt
     class FixtureRead {
         internal val cancelled = AtomicBoolean()
@@ -55,6 +58,11 @@ internal class HttpsProvider(
     private class Active(val verified: Verified, val login: ProviderWire.Login, val key: Session = Session()) {
         val views = verified.route.views(login.user) // validate the scoped target before issuing the handle
     }
+
+    private class CatalogViewsState(val active: Active, val entries: Map<View, String>)
+    private class CatalogQuery(val owner: CatalogViewsState, val items: CatalogItemsState?)
+    private class CatalogItemsState(val owner: CatalogViewsState, val entries: Map<Item, String>)
+    private class CatalogSourcesState(val items: CatalogItemsState, val item: String, val entries: Map<Version, String>)
 
     private class ReadyReceipt(
         val route: ProviderPaths.Route,
@@ -145,6 +153,137 @@ internal class HttpsProvider(
             ProviderWire.views(it, active.verified.server, user)
         }
     }
+
+
+    /** A successful empty list is distinct from a rejected/stale request. */
+    fun catalogViews(key: Session): List<View> {
+        if (fixture == null) reject(Problem.ENDPOINT)
+        val active = state.get() as? Active ?: reject(Problem.STALE)
+        if (active.key !== key) reject(Problem.STALE)
+        val verified = active.verified
+        val root = exchange(active, request(verified.route, active.views, active.login.token).build(), 262_144, retain = true) {
+            val rows = ProviderWire.catalogViews(it, verified.server, active.login.user)
+            CatalogViewsState(active, rows.associate { row -> View(row.title) to row.id })
+        }
+        return immutable(root.entries.keys)
+    }
+
+    fun catalogItems(view: View): List<Item> {
+        val current = state.get()
+        val owner = catalogOwner(current) ?: reject(Problem.STALE)
+        val parent = owner.entries[view] ?: reject(Problem.STALE)
+        val query = CatalogQuery(owner, null)
+        claimCatalog(current, query)
+        val active = owner.active
+        val verified = active.verified
+        val worker = CatalogRefresh()
+        var next = worker.start("in-memory-verified-catalog")
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        var pages = 0
+        var stagedBytes = 0
+        var wireBytes = 0
+        try {
+            while (true) {
+                val remaining = deadline - System.nanoTime()
+                if (remaining <= 0) reject(Problem.TIMED_OUT)
+                val wireBudget = minOf(262_144, 2_097_152 - wireBytes)
+                if (++pages > 20 || wireBudget == 0) reject(Problem.TOO_LARGE)
+                val offset = next.offset
+                val target = verified.route.catalogItems(active.login.user, parent, offset)
+                val req = request(verified.route, target, active.login.token).build()
+                val (page, received) = perform(query, client.newCall(req), { reply ->
+                    val data = read(reply, wireBudget)
+                    try { ProviderWire.catalogItems(data, verified.server, active.login.user, parent, offset) to data.size }
+                    finally { data.fill(0) }
+                }, { query }, waitMs = TimeUnit.NANOSECONDS.toMillis(remaining).coerceAtLeast(1))
+                wireBytes += received
+                if (page.total > 1000) reject(Problem.TOO_LARGE)
+                for (row in page.rows) {
+                    val size = CatalogSnapshotStore.encodedRowBytes(row)
+                    if (size < 0) reject(Problem.MALFORMED)
+                    stagedBytes += size
+                    if (stagedBytes > 262_144) reject(Problem.TOO_LARGE)
+                }
+                when (val result = worker.accept(next, CatalogRefresh.Page(200, page.total, page.rows))) {
+                    is CatalogRefresh.Result.More -> next = result.request
+                    is CatalogRefresh.Result.Published -> {
+                        val items = CatalogItemsState(owner, result.rows.associate { row ->
+                            Item(row.title, row.type) to row.id
+                        })
+                        if (!state.compareAndSet(query, items)) reject(Problem.STALE)
+                        return immutable(items.entries.keys)
+                    }
+                    is CatalogRefresh.Result.Rejected -> reject(Problem.MALFORMED)
+                    CatalogRefresh.Result.Stale -> reject(Problem.STALE)
+                }
+            }
+        } finally {
+            state.compareAndSet(query, null)
+        }
+    }
+
+    /** Metadata-only: one exact, current item, and no automatic opening. */
+    fun catalogSources(item: Item): List<Version> {
+        val current = state.get()
+        val loaded = when (val stage = (current as? Flight)?.expected ?: current) {
+            is CatalogItemsState -> stage
+            is CatalogSourcesState -> stage.items
+            is CatalogQuery -> stage.items
+            else -> null
+        } ?: reject(Problem.STALE)
+        val itemId = loaded.entries[item] ?: reject(Problem.STALE)
+        if (item.kind != "Movie") reject(Problem.NO_SELECTION)
+        val query = CatalogQuery(loaded.owner, loaded)
+        claimCatalog(current, query)
+        val active = loaded.owner.active
+        val verified = active.verified
+        try {
+            val target = verified.route.playbackMetadata(active.login.user, ProviderWire.selection(itemId))
+            val req = request(verified.route, target, active.login.token)
+                .post(jsonPost(ProviderWire.playbackPayload(active.login.user))).build()
+            val result = exchange(query, req, 262_144, retain = true) {
+                val choices = ProviderWire.playbackSources(it, verified.server, active.login.user, itemId)
+                val versions = LinkedHashMap<Version, String>()
+                choices.forEachIndexed { index, picked ->
+                    if (picked.direct && RustCore.embySelect(200, 0, choices.size, index) == index) {
+                        versions[Version(picked.name ?: "版本 ${index + 1}")] = picked.id
+                    }
+                }
+                CatalogSourcesState(loaded, itemId, versions)
+            }
+            return immutable(result.entries.keys)
+        } finally {
+            state.compareAndSet(query, null)
+        }
+    }
+
+    /** User explicitly picks one opaque version from the current offered list. */
+    fun catalogPlayback(version: Version): PlaybackReceipt {
+        val current = state.get() as? CatalogSourcesState ?: reject(Problem.STALE)
+        val source = current.entries[version] ?: reject(Problem.STALE)
+        val active = current.items.owner.active
+        val receipt = ReadyReceipt(active.verified.route, ProviderWire.selection(current.item), source,
+            active.login.token.takeIf { rangeClient != null })
+        if (!state.compareAndSet(current, receipt)) reject(Problem.STALE)
+        return receipt.key
+    }
+
+    private fun catalogOwner(state: Any?): CatalogViewsState? =
+        when (val stage = (state as? Flight)?.expected ?: state) {
+            is CatalogViewsState -> stage
+            is CatalogItemsState -> stage.owner
+            is CatalogSourcesState -> stage.items.owner
+            is CatalogQuery -> stage.owner
+            else -> null
+        }
+
+    private fun claimCatalog(current: Any?, query: CatalogQuery) {
+        if (!state.compareAndSet(current, query)) reject(Problem.STALE)
+        (current as? Flight)?.call?.cancel()
+    }
+
+    private fun <T> immutable(values: Collection<T>): List<T> =
+        java.util.Collections.unmodifiableList(ArrayList(values))
 
     fun playbackInfo(key: Session, item: String, version: String): PlaybackReceipt {
         val active = state.get() as? Active ?: reject(Problem.STALE)
@@ -248,6 +387,7 @@ internal class HttpsProvider(
 
     private fun <T : Any> perform(
         expected: Any, call: Call, receive: (Response) -> T, publish: (T) -> Any?, read: FixtureRead? = null,
+        waitMs: Long = timeoutMs,
     ): T {
         if (read?.cancelled?.get() == true) reject(Problem.STALE)
         val flight = Flight(call, expected, read)
@@ -266,7 +406,7 @@ internal class HttpsProvider(
                     }
                 }
             })
-            val result = pending.get(timeoutMs, TimeUnit.MILLISECONDS)
+            val result = pending.get(waitMs, TimeUnit.MILLISECONDS)
             if (read?.cancelled?.get() == true) reject(Problem.STALE)
             if (!state.compareAndSet(flight, publish(result))) reject(Problem.STALE)
             if (read?.cancelled?.get() == true) reject(Problem.STALE)

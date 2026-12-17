@@ -8,6 +8,8 @@
 #:include ../HttpsProvider.cs
 #:include ../HttpsProvider.PlaybackInfo.cs
 #:include ../HttpsProvider.Range.cs
+#:include ../HttpsProvider.Catalog.cs
+#:include HttpsCatalogCases.cs
 #:include HttpsRangeCases.cs
 #:include HttpsFixture.cs
 #:include HttpsMediaCursor.cs
@@ -215,3 +217,4 @@ if (args.Length == 2)
     await HttpsRangeCases.Run(server, alternate, root, login, token, args[1]);
     await HttpsCursorCases.Run();
 }
+await HttpsCatalogCases.Run(server, alternate, root);
