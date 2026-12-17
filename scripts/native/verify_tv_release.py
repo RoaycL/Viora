@@ -23,7 +23,8 @@ V1_SIGNATURE = re.compile(r"META-INF/(?:[^/]+\.(?:SF|RSA|DSA|EC)|SIG-[^/]+)\Z", 
 PACKAGE_PREFIX = b"Lcom/viora/nativeplayer/tv/"
 DEBUG_CLASS = re.compile(re.escape(PACKAGE_PREFIX) + (
     rb"(?:Fixture[^;$\x00]*|HttpsDecodeFixtureActivity|HttpsProvider(?:Kt)?|OfflineRangeFixture|"
-    rb"ProviderWire(?:Kt)?|ProviderPaths|ProviderFailure|ObservedProgress|VerifiedRepresentationNative)[$;]"
+    rb"ProviderWire(?:Kt)?|ProviderPaths|ProviderFailure|ObservedProgress|VerifiedRepresentationNative|"
+    rb"SeekImportUiSmoke|SeekPlanTestProvider)[$;]"
 ))
 DEBUG_DEX = (b"com.viora.fixture.catalog.", b"com.viora.fixture.play.", b"viora-download-fixture",
              b"libviora_verified_fixture.so", b"Lokhttp3/", b"Lcom/google/gson/",

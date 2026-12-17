@@ -504,3 +504,23 @@ verify_https_phase catalog verified || exit 1
 for scenario in continue from-start zero unknown outside unauthorized; do
   verify_https_phase resume verified "$scenario" || exit 1
 done
+
+# The prior synthetic scenarios may have written preview settings. Reset only the
+# app installed above on this script's fresh, serial-scoped disposable CI emulator.
+if [[ $(adb_tv 20 shell pm clear --user 0 com.viora.nativeplayer.tv | tr -d '\r') != 'Success' ]]; then
+  echo "Could not reset the isolated TV settings fixture ($variant)." >&2
+  exit 1
+fi
+import_out="$RUNNER_TEMP/viora-seek-import-$variant.txt"
+import_rc=0
+adb_tv 90 shell am instrument -w -r -e seekImportUiPhase verify \
+  com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke 2>&1 |
+  tr -d '\r' | tee "$import_out" || import_rc=$?
+if ((import_rc != 0)) ||
+   [[ $(grep -Fxc 'INSTRUMENTATION_RESULT: viora_seek_import_ui=passed' "$import_out" || true) != 1 ]] ||
+   [[ $(grep -Fxc 'INSTRUMENTATION_RESULT: viora_seek_import_picker=mocked' "$import_out" || true) != 1 ]] ||
+   [[ $(grep -Fxc 'INSTRUMENTATION_CODE: -1' "$import_out" || true) != 1 ]]; then
+  echo "TV seek import did not confirm cancel, apply and return focus with an injected document ($variant)." >&2
+  exit 1
+fi
+printf 'TV seek import: cancel, confirmed save and focus passed with mocked picker (%s).\n' "$variant"

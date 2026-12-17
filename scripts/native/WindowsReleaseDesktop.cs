@@ -196,6 +196,16 @@ public static class WindowsReleaseDesktop
         keybd_event(key, 0, 2, IntPtr.Zero);
     }
 
+    // The seek-import smoke first verifies that the visible Cancel button owns
+    // keyboard focus. Do not generalize this to arbitrary keys/windows.
+    public static void SeekImportEnter(IntPtr shell, int pid)
+    {
+        if (!Owns(shell, pid) || GetForegroundWindow() != shell || !InputDesktopReady())
+            throw new InvalidOperationException("The verified import shell does not own keyboard focus.");
+        keybd_event(0x0d, 0, 0, IntPtr.Zero);
+        keybd_event(0x0d, 0, 2, IntPtr.Zero);
+    }
+
     // Nine scalar pixels, no screenshots. Each position must belong to hwnd.
     public static bool Color(IntPtr hwnd, int pid, char wanted)
     {

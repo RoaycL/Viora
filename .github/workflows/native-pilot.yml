@@ -610,3 +610,23 @@ jobs:
         if: ${{ !cancelled() && steps.winui_release_ui.outcome == 'failure' }}
         shell: pwsh
         run: throw 'The Windows Release offline playback smoke did not produce complete visual and input evidence.'
+      - name: Verify Windows Release seek import review, cancel and reopen
+        if: >-
+          ${{ !cancelled() && steps.winui_release_stage.outcome == 'success' &&
+          github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'native/windows-android-tv' }}
+        env:
+          VIORA_STAGE_TREE_SHA: ${{ steps.winui_release_stage.outputs.tree_sha256 }}
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          if ($env:VIORA_STAGE_TREE_SHA -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'Release stage identity was not independently verified.'
+          }
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyWindowsReleaseUi.ps1 -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario SeekImport |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_winui_release_seek_import=passed' }).Count -ne 1) {
+            throw 'Expected one native Windows Release confirmation of default cancel, deliberate import and reopen.'
+          }

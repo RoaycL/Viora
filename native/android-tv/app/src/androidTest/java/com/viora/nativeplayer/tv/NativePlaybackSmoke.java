@@ -49,6 +49,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
     private String subtitlePhase;
     private String audioPhase;
     private String searchPhase;
+    private String seekImportUiPhase;
     private String httpsPhase;
     private String httpsCatalogPhase;
     private String httpsResumePhase;
@@ -69,6 +70,9 @@ public final class NativePlaybackSmoke extends Instrumentation {
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
+        if (arguments != null && arguments.containsKey("seekImportUiPhase")) {
+            seekImportUiPhase = arguments.getString("seekImportUiPhase", "");
+        }
         if (arguments != null && arguments.containsKey("handoffPort")) {
             handoffPort = arguments.getString("handoffPort", "");
         }
@@ -103,6 +107,17 @@ public final class NativePlaybackSmoke extends Instrumentation {
     @Override public void onStart() {
         var result = new Bundle();
         try {
+            if (seekImportUiPhase != null) {
+                phase = "seek import via mocked local document chooser";
+                require("verify".equals(seekImportUiPhase) && httpsPort == null && handoffPort == null &&
+                        searchPhase == null && audioPhase == null && subtitlePhase == null && downloadPhase == null,
+                        "expected an isolated seek import UI probe");
+                SeekImportUiSmoke.run(this);
+                result.putString("viora_seek_import_ui", "passed");
+                result.putString("viora_seek_import_picker", "mocked");
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             if (httpsPort != null) {
                 boolean decoder = "verify".equals(httpsPhase) && httpsCatalogPhase.isEmpty();
                 boolean catalog = "verify".equals(httpsCatalogPhase) && httpsPhase.isEmpty();
