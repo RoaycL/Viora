@@ -10,16 +10,32 @@ import java.nio.ByteBuffer
 import java.util.Locale
 import okhttp3.HttpUrl
 
-/** No network authority here: public/login/Views are paths, never absolute URLs. */
+/** No network authority here: provider planners return only origin-relative targets. */
 internal object ProviderPaths {
     init { RustCore.checkAbi() }
 
     private external fun target(provider: Int, step: Int, prefix: ByteArray, user: ByteArray?): ByteArray?
 
+    private external fun playbackMetadataTarget(provider: Int, prefix: ByteArray, user: ByteArray, item: ByteArray): ByteArray?
+    private val metadataQuery = Regex("""UserId=(?:[A-Za-z0-9_.~-]|%[0-9A-F]{2})+&IsPlayback=false&AutoOpenLiveStream=false""")
+
     class Route(val provider: Int, val origin: HttpUrl, val prefix: ByteArray) {
         fun publicInfo() = url(0)
         fun login() = url(1)
         fun views(user: String) = url(2, user)
+
+        fun playbackMetadata(user: String, item: ByteArray): HttpUrl {
+            val planned = playbackMetadataTarget(provider, prefix, user.toByteArray(), item)?.decodeToString()
+                ?: reject(Problem.INPUT)
+            val split = planned.indexOf('?')
+            if (split < 0) reject(Problem.MALFORMED)
+            val path = planned.substring(0, split)
+            val query = planned.substring(split + 1)
+            if (!path.endsWith("/PlaybackInfo") || !metadataQuery.matches(query)) reject(Problem.MALFORMED)
+            val url = origin.newBuilder().encodedPath(path).encodedQuery(query).build()
+            if (url.encodedPath != path || url.encodedQuery != query) reject(Problem.MALFORMED)
+            return url
+        }
 
         private fun url(step: Int, user: String? = null): HttpUrl {
             val path = target(provider, step, prefix, user?.toByteArray())?.decodeToString()
@@ -32,7 +48,7 @@ internal object ProviderPaths {
 /** Stable categories only. Never include a throwable, URL, identity or server text. */
 internal enum class Problem {
     ENDPOINT, INPUT, STALE, WRONG_PROVIDER, WRONG_IDENTITY, REJECTED, REDIRECT,
-    MALFORMED, TOO_LARGE, TIMED_OUT, TLS, UNAVAILABLE,
+    MALFORMED, TOO_LARGE, TIMED_OUT, TLS, UNAVAILABLE, NO_SELECTION, NOT_DIRECT,
 }
 
 internal class ProviderFailure(val problem: Problem) : Exception(problem.name)
@@ -128,6 +144,192 @@ internal object ProviderWire {
         ids.size
     }
 
+
+    fun playbackPayload(user: String): ByteArray {
+        val out = ByteArrayOutputStream()
+        JsonWriter(out.writer(Charsets.UTF_8)).use {
+            it.beginObject().name("UserId").value(user).endObject()
+        }
+        return out.toByteArray()
+    }
+
+    fun selection(value: String): ByteArray {
+        if (value.length > 256 || !validId(value)) reject(Problem.INPUT)
+        return value.toByteArray()
+    }
+
+    // Validate all sources and the complete JSON before accepting the exact
+    // requested one. A safe sibling source never substitutes for the selection.
+    fun playback(bytes: ByteArray, server: String, user: String, item: String, requested: String) = decode(bytes) { json ->
+        val scope = Scope(server, user, item)
+        var session = false
+        var sources = false
+        val ids = HashSet<String>()
+        var exact = -1
+        var direct = false
+        json.fields(allowErrorFields = true) { name ->
+            when (val key = name.lowercase(Locale.ROOT)) {
+                "playsessionid" -> { json.id(); session = true }
+                "mediasources" -> {
+                    sources = true
+                    json.beginArray()
+                    while (json.hasNext()) {
+                        require(ids.size < 32)
+                        val source = json.source(scope)
+                        if (source.id == requested) {
+                            exact = ids.size
+                            direct = source.direct
+                        }
+                        require(ids.add(source.id))
+                    }
+                    json.endArray()
+                }
+                else -> json.inspectField(key, scope, 2)
+            }
+        }
+        require(sources && session)
+        if (RustCore.embySelect(200, 0, ids.size, exact) != exact || exact < 0) reject(Problem.NO_SELECTION)
+        if (!direct) reject(Problem.NOT_DIRECT)
+    }
+
+    private class Scope(val server: String, val user: String, val item: String)
+    private class Source(val id: String, val direct: Boolean)
+
+    private val barriers = setOf(
+        "isremote", "isexternal", "islivestream", "isinfinitestream", "requiresopening", "requiresclosing",
+        "requireslooping", "requiresprobing",
+    )
+    private val credentials = setOf(
+        "opentoken", "livestreamid", "token", "accesstoken", "apikey", "api_key", "authorization",
+        "x-emby-token", "x-emby-authorization", "headers", "httpheaders", "requiredhttpheaders",
+        "requiredheaders", "cookie", "cookies",
+    )
+
+    private fun JsonReader.source(scope: Scope): Source {
+        var id: String? = null
+        var file = false
+        var mp4 = false
+        var supported = false
+        var blocked = false
+        var hasVideo = false
+        var hasAudio = false
+        fields(allowErrorFields = true) { name ->
+            when (val key = name.lowercase(Locale.ROOT)) {
+                "id" -> id = id()
+                "protocol" -> file = text().isWireTag("File")
+                "container" -> mp4 = text().isWireTag("mp4")
+                "supportsdirectplay" -> supported = bool()
+                in barriers -> if (bool()) blocked = true
+                in credentials -> if (!emptyCredential(scope, 4)) blocked = true
+                "mediastreams" -> {
+                    beginArray()
+                    var count = 0
+                    while (hasNext()) {
+                        require(++count <= 64)
+                        when (stream(scope)) {
+                            1 -> hasVideo = true
+                            2 -> hasAudio = true
+                            -1 -> blocked = true
+                        }
+                    }
+                    endArray()
+                }
+                else -> inspectField(key, scope, 4)
+            }
+        }
+        return Source(checkNotNull(id), file && mp4 && supported && !blocked && hasVideo && hasAudio)
+    }
+
+    // Only internal H.264 video + AAC audio are in this rehearsal subset.
+    // Other video/audio versions are not known safe; inert subtitle metadata is OK.
+    private fun JsonReader.stream(scope: Scope): Int {
+        var type: String? = null
+        var codec: String? = null
+        var external = false
+        fields(allowErrorFields = true) { name ->
+            when (val key = name.lowercase(Locale.ROOT)) {
+                "type" -> type = text()
+                "codec" -> codec = text()
+                "isexternal" -> external = bool()
+                else -> inspectField(key, scope, 6)
+            }
+        }
+        return when {
+            type.isWireTag("Video") -> if (!external && codec.isWireTag("h264")) 1 else -1
+            type.isWireTag("Audio") -> if (!external && codec.isWireTag("aac")) 2 else -1
+            type.isWireTag("Subtitle") -> 0
+            else -> -1
+        }
+    }
+
+    private fun JsonReader.inspectField(key: String, scope: Scope, depth: Int) {
+        when (key) {
+            "serverid" -> match(id() == scope.server)
+            "userid" -> match(id() == scope.user)
+            "itemid" -> match(id() == scope.item)
+            "errorcode", "error" -> when (peek()) {
+                JsonToken.NULL -> nextNull()
+                JsonToken.STRING -> if (text().isNotEmpty()) reject(Problem.REJECTED) else Unit
+                else -> reject(Problem.REJECTED)
+            }
+            in credentials -> if (!emptyCredential(scope, depth)) reject(Problem.NOT_DIRECT)
+            in barriers -> if (bool()) reject(Problem.NOT_DIRECT)
+            // An arbitrary response path, direct/transcode URL or device hint
+            // cannot grant network authority. Parse it, don't dereference it.
+            else -> inspect(scope, depth)
+        }
+    }
+
+    private fun JsonReader.inspect(scope: Scope, depth: Int) {
+        when (peek()) {
+            JsonToken.BEGIN_OBJECT -> {
+                require(depth <= 32)
+                fields(allowErrorFields = true) { inspectField(it.lowercase(Locale.ROOT), scope, depth + 1) }
+            }
+            JsonToken.BEGIN_ARRAY -> {
+                require(depth <= 32)
+                beginArray()
+                while (hasNext()) inspect(scope, depth + 1)
+                endArray()
+            }
+            JsonToken.STRING -> text()
+            // Skip a fully parsed scalar, not an object with unknown depth/duplicate keys.
+            JsonToken.NUMBER, JsonToken.BOOLEAN, JsonToken.NULL -> skipValue()
+            else -> reject(Problem.MALFORMED)
+        }
+    }
+
+    private fun JsonReader.emptyCredential(scope: Scope, depth: Int): Boolean = when (peek()) {
+        JsonToken.NULL -> { nextNull(); true }
+        JsonToken.STRING -> text().isEmpty()
+        JsonToken.BEGIN_ARRAY -> {
+            require(depth <= 32)
+            beginArray()
+            val empty = !hasNext()
+            while (hasNext()) inspect(scope, depth + 1)
+            endArray()
+            empty
+        }
+        JsonToken.BEGIN_OBJECT -> {
+            require(depth <= 32)
+            var empty = true
+            fields(allowErrorFields = true) {
+                empty = false
+                inspectField(it.lowercase(Locale.ROOT), scope, depth + 1)
+            }
+            empty
+        }
+        else -> { inspect(scope, depth); false }
+    }
+
+    private fun String?.isWireTag(expected: String): Boolean =
+        this != null && length == expected.length && all { it.code < 128 } && equals(expected, true)
+
+    private fun JsonReader.bool(): Boolean {
+        require(peek() == JsonToken.BOOLEAN)
+        return nextBoolean()
+    }
+
     private fun JsonReader.scope(key: String, server: String, asserted: MutableSet<String>) {
         when (key) {
             "ServerId" -> match(id() == server)
@@ -140,22 +342,23 @@ internal object ProviderWire {
 
     private fun validText(text: String) = Charsets.UTF_8.newEncoder().canEncode(text)
 
-    private fun JsonReader.id() = text().also {
-        require(it.isNotBlank() && it == it.trim() && it.toByteArray().size <= 256 && !it.any(Char::isISOControl))
-    }
+    private fun validId(id: String) = id.length <= 256 && id.isNotBlank() && id == id.trim() &&
+        validText(id) && id.toByteArray().size <= 256 && !id.any(Char::isISOControl)
+
+    private fun JsonReader.id() = text().also { require(validId(it)) }
 
     private fun JsonReader.text(): String {
         require(peek() == JsonToken.STRING)
         return nextString().also { require(validText(it)) }
     }
 
-    private inline fun JsonReader.fields(consume: (String) -> Unit) {
+    private inline fun JsonReader.fields(allowErrorFields: Boolean = false, consume: (String) -> Unit) {
         val seen = mutableSetOf<String>()
         beginObject()
         while (hasNext()) {
             val key = nextName()
             require(key.length <= 256 && seen.add(key.lowercase(Locale.ROOT)))
-            require(!key.equals("ErrorCode", true) && !key.equals("Error", true))
+            require(allowErrorFields || (!key.equals("ErrorCode", true) && !key.equals("Error", true)))
             consume(key)
         }
         endObject()

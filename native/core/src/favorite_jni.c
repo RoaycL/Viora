@@ -62,6 +62,15 @@ int32_t viora_pick_subtitle_from_java(JNIEnv *env, jint pref, jbyteArray rows) {
     return result;
 }
 
+static jbyteArray target_to_java(JNIEnv *env, const uint8_t *out, uint32_t capacity, int32_t size) {
+    if (size <= 0 || (uint32_t)size > capacity)
+        return NULL;
+    jbyteArray result = (*env)->NewByteArray(env, size);
+    if (result)
+        (*env)->SetByteArrayRegion(env, result, 0, size, (const jbyte *)out);
+    return result;
+}
+
 // Only the decoded reverse-proxy prefix and, for Views, the current opaque
 // account ID cross JNI. No host, credentials, server response, or token.
 jbyteArray viora_provider_target_from_java(JNIEnv *env, jint provider, jint step,
@@ -95,12 +104,32 @@ jbyteArray viora_provider_target_from_java(JNIEnv *env, jint provider, jint step
         default:
             return NULL;
     }
-    if (size <= 0 || (uint32_t)size > sizeof out)
+    return target_to_java(env, out, sizeof out, size);
+}
+
+jbyteArray viora_playback_metadata_from_java(JNIEnv *env, jint provider, jbyteArray prefix,
+                                             jbyteArray account, jbyteArray item) {
+    if (env == NULL || prefix == NULL || account == NULL || item == NULL)
         return NULL;
-    jbyteArray result = (*env)->NewByteArray(env, size);
-    if (result)
-        (*env)->SetByteArrayRegion(env, result, 0, size, (const jbyte *)out);
-    return result;
+    jsize n = (*env)->GetArrayLength(env, prefix);
+    jsize m = (*env)->GetArrayLength(env, account);
+    jsize k = (*env)->GetArrayLength(env, item);
+    if (n > 2048 || m <= 0 || m > 256 || k <= 0 || k > 256)
+        return NULL;
+    uint8_t path[2048], user[256], id[256], out[7936]; // percent-encoded prefix, two IDs and fixed suffix
+    if (n > 0)
+        (*env)->GetByteArrayRegion(env, prefix, 0, n, (jbyte *)path);
+    if ((*env)->ExceptionCheck(env))
+        return NULL;
+    (*env)->GetByteArrayRegion(env, account, 0, m, (jbyte *)user);
+    if ((*env)->ExceptionCheck(env))
+        return NULL;
+    (*env)->GetByteArrayRegion(env, item, 0, k, (jbyte *)id);
+    if ((*env)->ExceptionCheck(env))
+        return NULL;
+    int32_t size = viora_playback_metadata_target_v1(
+        provider, path, (uint32_t)n, user, (uint32_t)m, id, (uint32_t)k, out, sizeof out);
+    return target_to_java(env, out, sizeof out, size);
 }
 
 #ifndef __ANDROID__
@@ -110,5 +139,11 @@ JNIEXPORT jbyteArray JNICALL Java_com_viora_nativeplayer_tv_ProviderPaths_target
     JNIEnv *env, jobject self, jint provider, jint step, jbyteArray prefix, jbyteArray account) {
     (void)self;
     return viora_provider_target_from_java(env, provider, step, prefix, account);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_com_viora_nativeplayer_tv_ProviderPaths_playbackMetadataTarget(
+    JNIEnv *env, jobject self, jint provider, jbyteArray prefix, jbyteArray account, jbyteArray item) {
+    (void)self;
+    return viora_playback_metadata_from_java(env, provider, prefix, account, item);
 }
 #endif

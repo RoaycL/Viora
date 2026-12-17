@@ -26,6 +26,7 @@ class HttpsProviderTest {
         private const val INFO = """{"ProductName":"Emby Server","Id":"s1"}"""
         private const val LOGIN = """{"ServerId":"s1","User":{"Id":"user +猫","Name":"alice"},"AccessToken":"ticket.T1"}"""
         private const val VIEWS = """{"UserId":"user +猫","TotalRecordCount":1,"Items":[{"Id":"movies","ServerId":"s1"}]}"""
+        private const val SOURCE = """{"Id":"clip-1","Protocol":"File","Container":"mp4","SupportsDirectPlay":true,"MediaStreams":[{"Type":"Video","Codec":"h264","IsExternal":false},{"Type":"Audio","Codec":"aac","IsExternal":false}]}"""
         private val good by lazy { certificate("ip:127.0.0.1") }
         private val mismatch by lazy { certificate("dns:wrong.invalid") }
 
@@ -284,5 +285,161 @@ class HttpsProviderTest {
         val start = System.nanoTime()
         fails(Problem.TIMED_OUT) { api.discover(host.base, 1) }
         assertTrue(System.nanoTime() - start < SECONDS.toNanos(2))
+    }
+
+    private fun playbackServer(host: Server, respondToPlayback: (String) -> Reply) {
+        val normal = host.respond
+        host.respond = { path -> if ("/PlaybackInfo?" in path) respondToPlayback(path) else normal(path) }
+    }
+
+    private fun signIn(host: Server, api: HttpsProvider, provider: Int = 1) =
+        api.login(api.discover(host.base + "/site%20tv", provider), "alice", charArrayOf())
+
+    private fun playback(source: String = SOURCE, extra: String = "") =
+        """{"ServerId":"s1","UserId":"user +猫","ItemId":"film +猫","PlaySessionId":"session1","MediaSources":[$source]$extra}"""
+
+    @Test fun playbackPostsOnlyMetadataForExactItemAndVersionAndNeverUsesReplyUrls() {
+        for (provider in 1..2) Server().use { host ->
+            if (provider == 2) {
+                val normal = host.respond
+                host.respond = { if (it.endsWith("/Public")) Reply(INFO.replace("Emby", "Jellyfin")) else normal(it) }
+            }
+            playbackServer(host) {
+                // The first source is deliberately unsupported. The selected
+                // second source's URL and opaque path are untrusted and inert.
+                Reply(playback(SOURCE.replace("clip-1", "bad").replace("mp4", "webm") + "," +
+                    SOURCE.replace("clip-1", "clip-2").dropLast(1) +
+                    ""","Path":"https://outside.invalid/stream?api_key=decoy","DirectStreamUrl":"${host.base}/trap"}"""))
+            }
+            val api = host.client()
+            val key = signIn(host, api, provider)
+            val receipt = api.playbackInfo(key, "film +猫", "clip-2")
+            assertTrue(api.hasPlaybackReceipt(receipt))
+            assertTrue(!api.hasPlaybackReceipt(HttpsProvider.PlaybackReceipt()))
+            val prefix = "/site%20tv" + if (provider == 1) "/emby" else ""
+            assertEquals(listOf(
+                "GET $prefix/System/Info/Public", "POST $prefix/Users/AuthenticateByName",
+                "POST $prefix/Items/film%20%2B%E7%8C%AB/PlaybackInfo?UserId=user%20%2B%E7%8C%AB&IsPlayback=false&AutoOpenLiveStream=false",
+            ), host.calls)
+            assertEquals("""{"UserId":"user +猫"}""", host.bodies.last())
+            assertTrue(host.headers.last()[if (provider == 1) "X-Emby-Authorization" else "Authorization"]!!.single()
+                .endsWith("""Token="ticket.T1""""))
+            assertNull(host.headers.last()["Cookie"])
+            fails(Problem.STALE) { api.playbackInfo(key, "film +猫", "clip-2") }
+            fails(Problem.STALE) { api.viewCount(key) }
+            api.discover(host.base, provider)
+            assertTrue(!api.hasPlaybackReceipt(receipt))
+            assertEquals(4, host.calls.size)
+        }
+    }
+
+    @Test fun playbackRejectsWrongScopesDuplicateKeysMissingSessionAndInvalidDepth() = Server().use { host ->
+        val api = host.client()
+        var reply = playback()
+        playbackServer(host) { Reply(reply) }
+        val nesting = "[".repeat(32) + "0" + "]".repeat(32)
+        for ((bad, expected) in listOf(
+            playback().replace("\"s1\"", "\"s2\"") to Problem.WRONG_IDENTITY,
+            playback().replace("\"user +猫\"", "\"other\"") to Problem.WRONG_IDENTITY,
+            playback().replace("\"film +猫\"", "\"other-film\"") to Problem.WRONG_IDENTITY,
+            playback(SOURCE.dropLast(1) + ""","ItemId":"other"}""") to Problem.WRONG_IDENTITY,
+            playback(SOURCE.replace(""""IsExternal":false""", """"IsExternal":false,"ServerId":"s2"""")) to Problem.WRONG_IDENTITY,
+            playback(extra = ""","Meta":{"ItemId":"other"}""") to Problem.WRONG_IDENTITY,
+            playback(extra = ""","userID":"other"""") to Problem.MALFORMED,
+            playback(extra = ""","Unknown":{"Path":"a","Path":"b"}""") to Problem.MALFORMED,
+            playback(SOURCE + "," + SOURCE) to Problem.MALFORMED,
+            playback(extra = ""","ErrorCode":"Denied"""") to Problem.REJECTED,
+            playback().replace(""""PlaySessionId":"session1",""", "") to Problem.MALFORMED,
+            playback().replace("session1", "猫".repeat(86)) to Problem.MALFORMED,
+            playback().replace("session1", "\\ud800") to Problem.MALFORMED,
+            playback(extra = ""","Meta":$nesting""") to Problem.MALFORMED,
+            playback((1..33).joinToString(",") { SOURCE.replace("clip-1", "clip-$it") }) to Problem.MALFORMED,
+            playback().replace(""""MediaStreams":[""", """"MediaStreams":[""" +
+                (1..63).joinToString(",") { """{"Type":"Subtitle"}""" } + ",") to Problem.MALFORMED,
+            playback() + "{}" to Problem.MALFORMED,
+        )) {
+            reply = bad
+            val key = signIn(host, api)
+            fails(expected) { api.playbackInfo(key, "film +猫", "clip-1") }
+            fails(Problem.STALE) { api.playbackInfo(key, "film +猫", "clip-1") }
+        }
+        assertEquals(17, host.calls.count { "PlaybackInfo?" in it })
+    }
+
+    @Test fun playbackRejectsMissingChoiceUnsafeDirectProfilesAndNonemptyAuth() = Server().use { host ->
+        val api = host.client()
+        var reply = playback()
+        playbackServer(host) { Reply(reply) }
+        for ((bad, expected) in listOf(
+            playback("") to Problem.NO_SELECTION,
+            playback(SOURCE.replace("clip-1", "clip-other")) to Problem.NO_SELECTION,
+            playback(SOURCE.replace("mp4", "mp4,mov") + "," + SOURCE.replace("clip-1", "safe")) to Problem.NOT_DIRECT,
+            playback(SOURCE.replace("File", "Http")) to Problem.NOT_DIRECT,
+            playback(SOURCE.replace("File", "Fıle")) to Problem.NOT_DIRECT,
+            playback(SOURCE.replace("true", "false")) to Problem.NOT_DIRECT,
+            playback(SOURCE.replace("false", "true")) to Problem.NOT_DIRECT,
+            playback(SOURCE.replace("h264", "hevc")) to Problem.NOT_DIRECT,
+            playback(SOURCE.replace("aac", "ac3")) to Problem.NOT_DIRECT,
+            playback(SOURCE.dropLast(1) + ""","IsRemote":true}""") to Problem.NOT_DIRECT,
+            playback(SOURCE.dropLast(1) + ""","RequiresOpening":true}""") to Problem.NOT_DIRECT,
+            playback(SOURCE.dropLast(1) + ""","RequiresClosing":true}""") to Problem.NOT_DIRECT,
+            playback(SOURCE.dropLast(1) + ""","RequiresLooping":true}""") to Problem.NOT_DIRECT,
+            playback(SOURCE.dropLast(1) + ""","LiveStreamId":"id"}""") to Problem.NOT_DIRECT,
+            playback(SOURCE.dropLast(1) + ""","OpenToken":"secret"}""") to Problem.NOT_DIRECT,
+            playback(SOURCE.dropLast(1) + ""","RequiredHttpHeaders":{"Cookie":"other"}}""") to Problem.NOT_DIRECT,
+            playback(SOURCE.replace("false", "\"false\"")) to Problem.MALFORMED,
+        )) {
+            reply = bad
+            val key = signIn(host, api)
+            fails(expected) { api.playbackInfo(key, "film +猫", "clip-1") }
+        }
+        assertTrue(host.calls.all { it.contains("/Public") || it.contains("/AuthenticateByName") || it.contains("/PlaybackInfo?") })
+        reply = playback(SOURCE.replace(""","IsExternal":false""", ""), ""","ErrorCode":null""")
+        assertTrue(api.hasPlaybackReceipt(api.playbackInfo(signIn(host, api), "film +猫", "clip-1")))
+    }
+
+    @Test fun playbackNeverReplaysOnRedirectOrRetryAndReadsOnlyBoundedBytes() = Server().use { host ->
+        val api = host.client()
+        var reply = Reply(playback())
+        playbackServer(host) { reply }
+        for ((next, problem) in listOf(
+            Reply(playback(), 307) to Problem.REDIRECT,
+            Reply(playback(), 401) to Problem.REJECTED,
+            Reply(playback(), 503) to Problem.UNAVAILABLE,
+            Reply("x".repeat(262_145)) to Problem.TOO_LARGE,
+            Reply("x".repeat(262_145), chunked = true) to Problem.TOO_LARGE,
+        )) {
+            reply = next
+            val key = signIn(host, api)
+            val before = host.calls.size
+            fails(problem) { api.playbackInfo(key, "film +猫", "clip-1") }
+            assertEquals(1, host.calls.size - before)
+            assertTrue(host.calls.last().contains("/PlaybackInfo?"))
+        }
+    }
+
+    @Test fun playbackIsCancelledAndCannotPublishAfterAnotherGeneration() = Server().use { host ->
+        val api = host.client()
+        val key = signIn(host, api)
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        playbackServer(host) {
+            entered.countDown()
+            resume.await(4, SECONDS)
+            Reply(playback())
+        }
+        val pending = CompletableFuture.runAsync {
+            fails(Problem.STALE) { api.playbackInfo(key, "film +猫", "clip-1") }
+        }
+        try {
+            assertTrue(entered.await(4, SECONDS))
+            fails(Problem.STALE) { api.viewCount(key) }
+            api.close()
+        } finally {
+            resume.countDown()
+        }
+        pending.get(5, SECONDS)
+        fails(Problem.STALE) { api.playbackInfo(key, "film +猫", "clip-1") }
+        assertEquals(1, host.calls.count { "PlaybackInfo?" in it })
     }
 }

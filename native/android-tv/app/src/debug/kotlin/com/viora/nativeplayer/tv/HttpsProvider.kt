@@ -32,7 +32,7 @@ import okio.BufferedSink
 /**
  * Debug only. No Intent/UI, persistence or playback entry. Blocking API for worker
  * threads. A probe supersedes all previous selections, even at the same URL.
- * The two opaque handles carry no token; a Views read consumes the session.
+ * Opaque handles carry no token; one Views read or one metadata POST consumes the session.
  */
 internal class HttpsProvider(
     deviceId: String,
@@ -42,6 +42,7 @@ internal class HttpsProvider(
     class Loopback(val port: Int, val anchor: X509Certificate)
     class Discovery
     class Session
+    class PlaybackReceipt
 
     private class Verified(val route: ProviderPaths.Route, val server: String, val key: Discovery = Discovery())
     private class Active(val verified: Verified, val login: ProviderWire.Login, val key: Session = Session()) {
@@ -104,12 +105,7 @@ internal class HttpsProvider(
             val route = verified.route
             val bytes = ProviderWire.loginPayload(username, password)
             payload = bytes
-            val post = object : RequestBody() {
-                override fun contentType() = "application/json; charset=utf-8".toMediaType()
-                override fun contentLength() = bytes.size.toLong()
-                override fun isOneShot() = true
-                override fun writeTo(sink: BufferedSink) { sink.write(bytes) }
-            }
+            val post = jsonPost(bytes)
             return exchange(attempt, request(route, route.login()).post(post).build(), 65_536) {
                 Active(verified, ProviderWire.account(it, verified.server, username))
             }.key
@@ -129,6 +125,25 @@ internal class HttpsProvider(
             ProviderWire.views(it, active.verified.server, user)
         }
     }
+
+    fun playbackInfo(key: Session, item: String, version: String): PlaybackReceipt {
+        val active = state.get() as? Active ?: reject(Problem.STALE)
+        if (active.key !== key) reject(Problem.STALE)
+        val route = active.verified.route
+        val user = active.login.user
+        val selectedItem = ProviderWire.selection(item)
+        ProviderWire.selection(version)
+        val target = route.playbackMetadata(user, selectedItem)
+        val post = jsonPost(ProviderWire.playbackPayload(user))
+        return exchange(active, request(route, target, active.login.token).post(post).build(), 262_144, retain = true) {
+            ProviderWire.playback(it, active.verified.server, user, item, version)
+            PlaybackReceipt()
+        }
+    }
+
+    // A receipt records this generation's successful metadata verification; it
+    // contains no URL, token, PlaySessionId, or method that can start a stream.
+    fun hasPlaybackReceipt(key: PlaybackReceipt): Boolean = state.get() === key
 
     override fun close() {
         (state.getAndSet(null) as? Call)?.cancel()
@@ -151,6 +166,13 @@ internal class HttpsProvider(
         }
     }
 
+    private fun jsonPost(bytes: ByteArray) = object : RequestBody() {
+        override fun contentType() = "application/json; charset=utf-8".toMediaType()
+        override fun contentLength() = bytes.size.toLong()
+        override fun isOneShot() = true
+        override fun writeTo(sink: BufferedSink) { sink.write(bytes) }
+    }
+
     private fun request(route: ProviderPaths.Route, url: HttpUrl, token: String? = null): Request.Builder {
         val builder = Request.Builder().url(url).tag(AtomicBoolean::class.java, AtomicBoolean())
             .header("Accept", "application/json").header("Accept-Encoding", "identity")
@@ -162,7 +184,7 @@ internal class HttpsProvider(
         return builder
     }
 
-    private fun <T : Any> exchange(expected: Any, request: Request, limit: Int, decode: (ByteArray) -> T): T {
+    private fun <T : Any> exchange(expected: Any, request: Request, limit: Int, retain: Boolean = expected !is Active, decode: (ByteArray) -> T): T {
         val call = client.newCall(request)
         if (!state.compareAndSet(expected, call)) reject(Problem.STALE)
         try {
@@ -180,7 +202,7 @@ internal class HttpsProvider(
             })
             val bytes = pending.get(timeoutMs, TimeUnit.MILLISECONDS)
             val result = try { decode(bytes) } finally { bytes.fill(0) }
-            if (!state.compareAndSet(call, if (expected is Active) null else result)) reject(Problem.STALE)
+            if (!state.compareAndSet(call, if (retain) result else null)) reject(Problem.STALE)
             return result
         } catch (error: Exception) {
             if (!state.compareAndSet(call, null)) reject(Problem.STALE)

@@ -113,6 +113,13 @@ int32_t viora_playback_info_target_v1(int32_t provider, const uint8_t *prefix,
                                       uint32_t user_len, const uint8_t *item,
                                       uint32_t item_len, uint8_t *target, uint32_t capacity);
 
+/* Same spans and status as playback_info. Metadata-only POST, IsPlayback
+ * and AutoOpenLiveStream both false. Only the host handles auth and body. */
+int32_t viora_playback_metadata_target_v1(int32_t provider, const uint8_t *prefix,
+                                          uint32_t prefix_len, const uint8_t *user,
+                                          uint32_t user_len, const uint8_t *item,
+                                          uint32_t item_len, uint8_t *target, uint32_t capacity);
+
 /* Fixture-only MP4 target; all four UTF-8 IDs are required (1–256 bytes). */
 int32_t viora_fixture_stream_target_v1(int32_t provider, const uint8_t *prefix,
                                         uint32_t prefix_len, const uint8_t *user,

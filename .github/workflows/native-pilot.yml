@@ -81,6 +81,7 @@ jobs:
           log="$RUNNER_TEMP/viora-linux-https-login.log"
           dotnet run --file native/windows/tests/VerifyHttpsLogin.cs -- native/core/target/release/libviora_core.so | tee "$log"
           [[ $(grep -Fxc 'viora_https_login=passed' "$log" || true) == 1 ]]
+          [[ $(grep -Fxc 'viora_https_playback_info=passed' "$log" || true) == 1 ]]
   android-tv:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -140,7 +141,7 @@ jobs:
           suite = ET.parse(report).getroot()
           cases = suite.findall('testcase')
           if (suite.get('name') != 'com.viora.nativeplayer.tv.HttpsProviderTest'
-              or int(suite.get('tests', '0')) != len(cases) or len(cases) < 8
+              or int(suite.get('tests', '0')) != len(cases) or len(cases) < 13
               or any(suite.get(field) != '0' for field in ('failures', 'errors', 'skipped'))):
               raise SystemExit('Expected all synthetic TV HTTPS login cases to execute and pass.')
           print(f'VIORA_TV_HTTPS_LOGIN: {len(cases)} synthetic TLS cases passed.')
@@ -349,4 +350,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (@($smoke | Where-Object { $_ -ceq 'viora_https_login=passed' }).Count -ne 1) {
             throw 'Expected one synthetic Windows TLS login confirmation.'
+          }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_https_playback_info=passed' }).Count -ne 1) {
+            throw 'Expected one synthetic Windows TLS playback metadata confirmation.'
           }

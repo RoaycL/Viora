@@ -303,13 +303,27 @@ impl<'a> Account<'a> {
         item: &'a str,
         requested: Option<&'a str>,
     ) -> Result<Plan<'a, Self>, Error> {
+        self.playback_request(item, requested, true)
+    }
+
+    /// Return only the path, never a plan that could be consumed by resolve().
+    pub(crate) fn playback_metadata_target(&'a self, item: &'a str) -> Result<String, Error> {
+        Ok(self.playback_request(item, None, false)?.wire.target)
+    }
+
+    fn playback_request(
+        &'a self,
+        item: &'a str,
+        requested: Option<&'a str>,
+        playback: bool,
+    ) -> Result<Plan<'a, Self>, Error> {
         segment(item)?;
         if let Some(id) = requested {
             valid_id(id)?;
         }
         Ok(self.api(
             &format!(
-                "/Items/{}/PlaybackInfo?UserId={}&IsPlayback=true&AutoOpenLiveStream=true",
+                "/Items/{}/PlaybackInfo?UserId={}&IsPlayback={playback}&AutoOpenLiveStream={playback}",
                 encode(item),
                 encode(self.user)
             ),

@@ -6,6 +6,8 @@
 #:include ../ProviderPlaybackInfo.cs
 #:include ../SeekPosition.cs
 #:include ../HttpsProvider.cs
+#:include ../HttpsProvider.PlaybackInfo.cs
+#:include HttpsPlaybackCases.cs
 using System.Collections.Concurrent;
 using System.Net;
 using Microsoft.AspNetCore.Http.Features;
@@ -205,6 +207,7 @@ await Reject(() => api.DiscoverAsync(), Reason.Stale);
 server.Verify();
 alternate.Verify();
 Console.WriteLine("viora_https_login=passed");
+await HttpsPlaybackCases.Run(server, alternate, root, login, token);
 
 static class Certificates
 {
@@ -259,12 +262,15 @@ sealed class Fixture : IAsyncDisposable
     internal Task Start() => _app.StartAsync();
 
     internal void Expect(int provider, string path, string body, string? token = null, int status = 200,
-        string? location = null, bool chunked = false, byte[]? raw = null, Func<HttpContext, Task>? hold = null)
+        string? location = null, bool chunked = false, byte[]? raw = null, Func<HttpContext, Task>? hold = null,
+        string? postBody = null)
     {
         _steps.Enqueue(async ctx =>
         {
             var r = ctx.Request;
-            bool post = path.EndsWith("/AuthenticateByName", StringComparison.Ordinal);
+            if (path.EndsWith("/AuthenticateByName", StringComparison.Ordinal))
+                postBody = """{"Username":"fixture-user","Pw":"fixture-password"}""";
+            bool post = postBody is not null;
             string identity = "MediaBrowser Client=\"Viora\", Device=\"Native Fixture\", DeviceId=\"viora-loopback\", Version=\"1\"";
             if (provider == 2 && token is not null) identity += $", Token=\"{token}\"";
             if (ctx.Features.Get<IHttpRequestFeature>()?.RawTarget != path || r.Host.Value != $"127.0.0.1:{Port}" ||
@@ -272,7 +278,7 @@ sealed class Fixture : IAsyncDisposable
                 r.Headers[provider == 1 ? "X-Emby-Authorization" : "Authorization"] != identity ||
                 r.Headers.ContainsKey(provider == 1 ? "Authorization" : "X-Emby-Authorization") ||
                 (provider == 1 && token is not null ? r.Headers["X-Emby-Token"] != token : r.Headers.ContainsKey("X-Emby-Token")) ||
-                (post ? await new StreamReader(r.Body).ReadToEndAsync() != """{"Username":"fixture-user","Pw":"fixture-password"}"""
+                (post ? await new StreamReader(r.Body).ReadToEndAsync() != postBody
                       : r.ContentLength is > 0))
             {
                 Interlocked.Increment(ref _unexpected);

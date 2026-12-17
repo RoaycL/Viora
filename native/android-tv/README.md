@@ -22,7 +22,9 @@ adb shell am start -n com.viora.nativeplayer.tv/.MainActivity
 
 `HttpsProviderTest` 在 Linux 上随 `:app:testDebugUnitTest` 运行，另需系统 `cc` 和完整 JDK（含 `keytool`、JNI 头文件）。其他宿主跳过这一组，CI 必须完整执行。Gradle 自动将 TV 使用的数组桥接代码与上面的宿主 Rust 库链接；宿主桥不打入 APK。测试只绑定 `127.0.0.1` 的临时端口，运行时生成一次性证书，不修改系统信任、主机名校验或应用权限。
 
-`HttpsProvider` 在工作线程上依次执行指定 HTTPS 地址的公开信息查询、一次性登录和一次本账号的 Views 计数。重新探测或关闭会使旧句柄失效。它不连到现有 HTTP 演示、播放器、真实账号存储或 Release。只有最后一次请求带令牌：TV 按原 Dart 请求组合器在 Emby 的 `X-Emby-Authorization` 和 `X-Emby-Token` 同传，Jellyfin 仅用 `Authorization`。Windows 合成探测的 Emby 令牌只在独立头，两者仍需授权后的兼容性验收。
+`HttpsProvider` 在工作线程上对指定 HTTPS 地址执行公开信息查询和一次性登录。在同一个会话内只能运行一次本账号 Views 计数，或提交一次 PlaybackInfo 元数据请求。重新探测或关闭会使旧句柄失效。它不连到现有 HTTP 演示、播放器、真实账号存储或 Release。只有最后一次请求带令牌：TV 按原 Dart 请求组合器在 Emby 的 `X-Emby-Authorization` 和 `X-Emby-Token` 同传，Jellyfin 仅用 `Authorization`。Windows 合成探测的 Emby 令牌只在独立头，两者仍需授权后的兼容性验收。
+
+PlaybackInfo 使用共享 Rust 规划器，明确指定 `IsPlayback=false` 和 `AutoOpenLiveStream=false`。回执只证明指定账号、影片及版本的元数据通过了验证（限本地 File 协议、可直放的 MP4/H.264/AAC），不包含或授权打开流、字幕、重定向地址，不创建播放进度或停止事件。重新探测或关闭连接后，旧回执无效。
 
 只在 Debug 引入 OkHttp 4.12.0（隔离进程级 Cookie/认证器，限制重放与总时限）和 Gson 2.11.0（JVM 与 TV 用同一严格流式解析器，防止重复字段被覆盖）。当前验收不代表完成真机登录、片库加载或可播放。
 

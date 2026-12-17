@@ -37,6 +37,35 @@ def check_search(search):
         raise ValueError("search ABI ranking, count or index encoding mismatch")
 
 
+def check_playback_targets(dll):
+    # Same ABI and escaping, deliberately different server-side side effects.
+    for fn, flags in [
+        (dll.viora_playback_metadata_target_v1, b"&IsPlayback=false&AutoOpenLiveStream=false"),
+        (dll.viora_playback_info_target_v1, b"&IsPlayback=true&AutoOpenLiveStream=true"),
+    ]:
+        fn.argtypes = ([c.c_int32] + [c.c_char_p, c.c_uint32] * 3
+                       + [c.POINTER(c.c_uint8), c.c_uint32])
+        fn.restype = c.c_int32
+        for provider, prefix, root in [
+            (1, None, b"/emby"), (1, b"/tv/eMbY/", b"/tv/eMbY"),
+            (2, b"/my tv/", b"/my%20tv"),
+        ]:
+            args = (provider, prefix, len(prefix or b""), b"u&+", 3, "影?#".encode(), 5)
+            expected = root + b"/Items/%E5%BD%B1%3F%23/PlaybackInfo?UserId=u%26%2B" + flags
+            n = len(expected)
+            sentinel = b"\xaa" * (n + 1)
+            out = (c.c_uint8 * len(sentinel)).from_buffer_copy(sentinel)
+            if fn(*args, None, n) != -2 or fn(*args, out, n - 1) != -2 or bytes(out) != sentinel:
+                raise ValueError("PlaybackInfo missing or short output span mishandled")
+            for index in (1, 3, 5):
+                invalid = list(args)
+                invalid[index:index + 2] = [None, 1]
+                if fn(*invalid, out, n) != -1 or bytes(out) != sentinel:
+                    raise ValueError("PlaybackInfo missing input span mishandled")
+            if fn(*args, out, n) != n or bytes(out) != expected + sentinel[n:]:
+                raise ValueError("PlaybackInfo request path, mode or length mismatch")
+
+
 def check_abi(binary, vectors):
     dll = c.CDLL(str(binary.resolve(strict=True)))
     dll.viora_abi_version.argtypes = []
@@ -44,6 +73,7 @@ def check_abi(binary, vectors):
     if dll.viora_abi_version() != 1:
         raise ValueError("ABI mismatch, expected v1")
     check_search(dll.viora_search_snapshot_v1)
+    check_playback_targets(dll)
     seek = dll.viora_seek_ms_v1
     seek.argtypes, seek.restype = [I64, I64, I64], I64
     resume = dll.viora_local_resume_ms_v1

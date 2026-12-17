@@ -17,12 +17,12 @@ internal static partial class ProviderDiscovery
 {
     // A separate HTTPS pilot, not a new mode of the cleartext preview. Only an assigned
     // loopback listener and an ephemeral fixture CA are accepted; there is no account input.
-    internal sealed class HttpsProvider : IDisposable
+    internal sealed partial class HttpsProvider : IDisposable
     {
         internal enum Reason
         {
             InvalidEndpoint, InvalidResponse, WrongProvider, Unauthorized, Untrusted,
-            Redirect, TimedOut, Unavailable, Stale,
+            Redirect, TimedOut, Unavailable, Stale, SourceUnavailable, UnsupportedSource,
         }
 
         internal sealed class Failure(Reason reason) : Exception($"HTTPS provider: {reason}")
@@ -124,6 +124,7 @@ internal static partial class ProviderDiscovery
                 if (_closed) throw new Failure(Reason.Stale);
                 _current = attempt;
                 _token = null;
+                _playback = null;
                 request = RequestAsync(_public, cancel);
             }
             using var reply = await request;
@@ -182,7 +183,7 @@ internal static partial class ProviderDiscovery
                 RequireCurrent(account);
                 request = RequestAsync(account.Views, cancel, _token);
             }
-            using var reply = await ReadViewsReply(request, account);
+            using var reply = await ReadAccountReply(request, account);
             var root = reply.RootElement;
             CheckScope(root, account.ServerId, account.UserId);
             if (!root.TryGetProperty("Items", out var rows) || rows.ValueKind != JsonValueKind.Array ||
@@ -209,14 +210,23 @@ internal static partial class ProviderDiscovery
             }
         }
 
-        private async Task<JsonDocument> ReadViewsReply(Task<JsonDocument> request, Account account)
+        private async Task<JsonDocument> ReadAccountReply(Task<JsonDocument> request, Account account,
+            object? playbackAttempt = null)
         {
             try { return await request; }
-            catch (Failure ex) when (ex.Code == Reason.Unauthorized)
+            catch (Failure ex)
             {
                 // A late rejection of an old account must not sign out a newer one.
                 lock (_gate)
-                    if (ReferenceEquals(account, _current)) { _current = null; _token = null; }
+                {
+                    if (playbackAttempt is not null) RequirePlayback(account, playbackAttempt);
+                    if (ex.Code == Reason.Unauthorized && ReferenceEquals(account, _current))
+                    {
+                        _current = null;
+                        _token = null;
+                        _playback = null;
+                    }
+                }
                 throw;
             }
         }
@@ -244,14 +254,17 @@ internal static partial class ProviderDiscovery
                 throw new Failure(Reason.InvalidResponse);
         }
 
-        private async Task<JsonDocument> RequestAsync(Uri target, CancellationToken cancel, string? token = null)
+        private async Task<JsonDocument> RequestAsync(Uri target, CancellationToken cancel, string? token = null,
+            string? metadataBody = null)
         {
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancel);
             budget.CancelAfter(TimeSpan.FromSeconds(5));
-            using var request = new HttpRequestMessage(target == _login ? HttpMethod.Post : HttpMethod.Get, target);
+            bool metadata = metadataBody is not null;
+            int maxResponse = metadata ? MaxMetadataBytes : MaxResponse;
+            using var request = new HttpRequestMessage(metadata || target == _login ? HttpMethod.Post : HttpMethod.Get, target);
             request.Headers.ConnectionClose = true;
-            if (target == _login)
-                request.Content = new StringContent("""{"Username":"fixture-user","Pw":"fixture-password"}""",
+            if (metadata || target == _login)
+                request.Content = new StringContent(metadataBody ?? """{"Username":"fixture-user","Pw":"fixture-password"}""",
                     Encoding.UTF8, "application/json");
             string identity = Identity;
             if (token is not null)
@@ -268,21 +281,21 @@ internal static partial class ProviderDiscovery
                 if (status is >= 300 and < 400) throw new Failure(Reason.Redirect);
                 if (status is 408 or 429 or >= 500) throw new Failure(Reason.Unavailable);
                 var headers = reply.Content.Headers;
-                if (reply.StatusCode != HttpStatusCode.OK || headers.ContentLength > MaxResponse ||
+                if (reply.StatusCode != HttpStatusCode.OK || headers.ContentLength > maxResponse ||
                     !string.Equals(headers.ContentType?.MediaType, "application/json", StringComparison.OrdinalIgnoreCase) ||
                     (headers.ContentType?.CharSet is string charset &&
                         !charset.Trim('"').Equals("utf-8", StringComparison.OrdinalIgnoreCase)))
                     throw new Failure(Reason.InvalidResponse);
                 using var stream = await reply.Content.ReadAsStreamAsync(budget.Token);
-                var bytes = new byte[MaxResponse + 1];
+                var bytes = new byte[maxResponse + 1];
                 int n = await stream.ReadAtLeastAsync(bytes, bytes.Length, false, budget.Token);
                 budget.Token.ThrowIfCancellationRequested();
-                if (n > MaxResponse || (headers.ContentLength is long expected && expected != n) ||
+                if (n > maxResponse || (headers.ContentLength is long expected && expected != n) ||
                     !System.Text.Unicode.Utf8.IsValid(bytes.AsSpan(0, n)))
                     throw new Failure(Reason.InvalidResponse);
                 var json = JsonDocument.Parse(bytes.AsMemory(0, n), new JsonDocumentOptions
                 {
-                    MaxDepth = 16, AllowDuplicateProperties = false,
+                    MaxDepth = metadata ? 32 : 16, AllowDuplicateProperties = false,
                 });
                 if (json.RootElement.ValueKind == JsonValueKind.Object && !json.RootElement.TryGetProperty("ErrorCode", out _))
                     return json;
@@ -308,6 +321,7 @@ internal static partial class ProviderDiscovery
                 _closed = true;
                 _current = null;
                 _token = null;
+                _playback = null;
             }
             _http.Dispose();
         }

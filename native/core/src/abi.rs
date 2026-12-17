@@ -484,6 +484,43 @@ pub unsafe extern "C" fn viora_playback_info_target_v1(
     }
 }
 
+/// Copies only the metadata POST target, without requesting playback or
+/// opening live streams. The host binds credentials and the UserId body.
+///
+/// # Safety
+/// Non-null input and output spans must be valid for the supplied lengths.
+/// Inputs must be readable and output must be writable during the call.
+#[no_mangle]
+pub unsafe extern "C" fn viora_playback_metadata_target_v1(
+    provider: i32,
+    prefix: *const u8,
+    prefix_len: u32,
+    user: *const u8,
+    user_len: u32,
+    item: *const u8,
+    item_len: u32,
+    target: *mut u8,
+    capacity: u32,
+) -> i32 {
+    // SAFETY: both input spans are readable for the duration of this call.
+    let (Some(user_id), Some(item_id)) =
+        (unsafe { (provider_id(user, user_len), provider_id(item, item_len)) })
+    else {
+        return -1;
+    };
+    // SAFETY: forwards caller-owned prefix and target spans unchanged.
+    unsafe {
+        copy_provider_target(
+            provider,
+            prefix,
+            prefix_len,
+            target,
+            capacity,
+            ProviderTarget::PlaybackMetadata(user_id, item_id),
+        )
+    }
+}
+
 /// Copies the synthetic direct-play MP4 path using the selected source and
 /// required playback session. Authentication never crosses this ABI.
 ///
@@ -605,6 +642,7 @@ enum ProviderTarget<'a> {
     Views(&'a str),
     Items(&'a str, &'a str, i32),
     PlaybackInfo(&'a str, &'a str),
+    PlaybackMetadata(&'a str, &'a str),
     Progress(&'a str, &'a str),
     Stopped,
     FixtureStream(&'a str, &'a str, &'a str, &'a str),
@@ -665,6 +703,12 @@ unsafe fn copy_provider_target(
                     .check(&account)
                     .map(|wire| wire.target.clone())
             }),
+        ProviderTarget::PlaybackMetadata(user, item) => endpoint
+            .account(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                user,
+            )
+            .and_then(|account| account.playback_metadata_target(item)),
         ProviderTarget::PlaybackInfo(user, item) => endpoint
             .account(
                 "0000000000000000000000000000000000000000000000000000000000000000",
@@ -755,6 +799,56 @@ mod discovery_test {
             b"/p/emby/Items/film%3F1/PlaybackInfo?UserId=who%26me&IsPlayback=true&AutoOpenLiveStream=true"
         );
         assert_eq!(out[n], 0xAA);
+    }
+
+    #[test]
+    fn metadata_target_bounds_are_utf8_bytes_and_invalid_inputs_never_write() {
+        fn call(provider: i32, prefix: &[u8], user: &[u8], item: &[u8], out: &mut [u8]) -> i32 {
+            // SAFETY: every span is derived from a live slice, with disjoint output.
+            unsafe {
+                super::viora_playback_metadata_target_v1(
+                    provider,
+                    prefix.as_ptr(),
+                    prefix.len() as u32,
+                    user.as_ptr(),
+                    user.len() as u32,
+                    item.as_ptr(),
+                    item.len() as u32,
+                    out.as_mut_ptr(),
+                    out.len() as u32,
+                )
+            }
+        }
+
+        let prefix = format!("/{}", "x".repeat(255)).repeat(8);
+        let id = "é".repeat(128);
+        let mut out = [0xAA; 8192];
+        for bad in [
+            b"".as_slice(),
+            b"../x",
+            b"%2F",
+            b".",
+            b"a\0b",
+            b"\xff",
+            &[b'x'; 257],
+        ] {
+            assert_eq!(call(1, b"", bad, b"item", &mut out), -1);
+            assert_eq!(call(2, b"", b"user", bad, &mut out), -1);
+        }
+        for bad in ["//host", "/?query", "/%2E", &format!("{prefix}/")] {
+            assert_eq!(call(1, bad.as_bytes(), b"u", b"i", &mut out), -1);
+        }
+        assert_eq!(call(3, b"", b"u", b"i", &mut out), -1);
+        assert!(out.iter().all(|&b| b == 0xAA));
+
+        let encoded = "%C3%A9".repeat(128);
+        let expected = format!(
+            "{prefix}/emby/Items/{encoded}/PlaybackInfo?UserId={encoded}&IsPlayback=false&AutoOpenLiveStream=false"
+        );
+        let n = call(1, prefix.as_bytes(), id.as_bytes(), id.as_bytes(), &mut out);
+        assert_eq!(n as usize, expected.len());
+        assert!(out.starts_with(expected.as_bytes()));
+        assert_eq!(out[expected.len()], 0xAA);
     }
 
     #[test]
@@ -976,6 +1070,13 @@ pub unsafe extern "C" fn viora_favorite_primary_v1(
 
 #[cfg(all(feature = "favorite-jni", target_os = "android"))]
 extern "C" {
+    fn viora_playback_metadata_from_java(
+        env: *mut c_void,
+        provider: i32,
+        prefix: *mut c_void,
+        account: *mut c_void,
+        item: *mut c_void,
+    ) -> *mut c_void;
     fn viora_provider_target_from_java(
         env: *mut c_void,
         provider: i32,
@@ -1048,6 +1149,21 @@ pub unsafe extern "system" fn Java_com_viora_nativeplayer_tv_ProviderPaths_targe
     account: *mut c_void,
 ) -> *mut c_void {
     unsafe { viora_provider_target_from_java(env, provider, step, prefix, account) }
+}
+
+#[cfg(all(feature = "favorite-jni", target_os = "android"))]
+/// # Safety
+/// The VM supplies its current JNI environment and valid Java byte arrays.
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_viora_nativeplayer_tv_ProviderPaths_playbackMetadataTarget(
+    env: *mut c_void,
+    _: *mut c_void,
+    provider: i32,
+    prefix: *mut c_void,
+    account: *mut c_void,
+    item: *mut c_void,
+) -> *mut c_void {
+    unsafe { viora_playback_metadata_from_java(env, provider, prefix, account, item) }
 }
 
 /// Scalar transfer facts only. No result grants permission to play a file.
