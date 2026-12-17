@@ -19,6 +19,7 @@ internal sealed partial class ShellWindow
     private CancellationTokenSource? _favoriteStop;
     private GridView? _favorites;
     private ContentDialog? _favoriteDetail;
+    private ProviderDiscovery.Result? _favoriteLoadResult;
 
     private void ShowFavorites(string endpoint)
     {
@@ -32,23 +33,17 @@ internal sealed partial class ShellWindow
         AutomationProperties.SetName(grid, "收藏 · 模拟 Emby（只读）");
         grid.ContainerContentChanging += (_, args) =>
         {
-            if (args.InRecycleQueue || args.Item is not ProviderDiscovery.FavoriteItem item ||
-                args.ItemContainer is not GridViewItem container) return;
+            if (args.InRecycleQueue || args.Item is not ProviderDiscovery.FavoriteItem item) return;
             var card = FavoriteCard(item, ShellLayout.Scale(_root.ActualWidth));
-            var action = new Button { Content = card, Padding = new Thickness(0), BorderThickness = new Thickness(0),
-                Background = Neutral, HorizontalContentAlignment = HorizontalAlignment.Left };
-            var label = $"{AutomationProperties.GetName(card)}，查看测试收藏详情";
-            AutomationProperties.SetName(action, label);
-            AutomationProperties.SetName(container, label);
-            action.Click += async (_, _) => await ActivateAsync(item, container, action);
-            container.Content = action;
+            args.ItemContainer.Content = card;
+            AutomationProperties.SetName(args.ItemContainer, $"{AutomationProperties.GetName(card)}，查看测试收藏详情");
             args.Handled = true;
         };
         grid.ItemClick += async (_, args) =>
         {
             if (args.ClickedItem is ProviderDiscovery.FavoriteItem item &&
-                grid.ContainerFromItem(item) is GridViewItem { Content: Button action } container)
-                await ActivateAsync(item, container, action);
+                grid.ContainerFromItem(item) is GridViewItem container)
+                await ActivateAsync(item, container);
         };
         _pageFocus = refresh;
         _view.Children.Add(refresh);
@@ -56,12 +51,12 @@ internal sealed partial class ShellWindow
         _view.Children.Add(grid);
         _favorites = grid;
 
-        async Task ActivateAsync(ProviderDiscovery.FavoriteItem item, GridViewItem container, Button action)
+        async Task ActivateAsync(ProviderDiscovery.FavoriteItem item, GridViewItem container)
         {
             int clickedGeneration = generation;
             bool Live() => Current() && clickedGeneration == generation && !loading &&
-                ResumeEndpoint() == endpoint && action.IsLoaded && action.IsEnabled &&
-                ReferenceEquals(container.Content, action) && ReferenceEquals(grid.ItemFromContainer(container), item);
+                ResumeEndpoint() == endpoint && container.IsLoaded && container.IsEnabled &&
+                container.Content is StackPanel && ReferenceEquals(grid.ItemFromContainer(container), item);
             if (_draftDialogOpen || _favoriteDetail is not null || !Live() || grid.XamlRoot is not { } root) return;
 
             // This is a view of the already-bound test row, not a playback or provider capability.
@@ -89,14 +84,14 @@ internal sealed partial class ShellWindow
                 _favoriteDetail = null;
                 if (Live())
                 {
-                    _lastContent = action;
-                    if (!action.Focus(FocusState.Programmatic))
+                    _lastContent = container;
+                    if (!container.Focus(FocusState.Programmatic))
                     {
                         var prior = FocusManager.GetFocusedElement(root);
                         DispatcherQueue.TryEnqueue(() =>
                         {
                             if (Live() && _favoriteDetail is null && ReferenceEquals(prior, FocusManager.GetFocusedElement(root)))
-                                action.Focus(FocusState.Programmatic);
+                                container.Focus(FocusState.Programmatic);
                         });
                     }
                 }
@@ -111,11 +106,13 @@ internal sealed partial class ShellWindow
             _favoriteStop?.Dispose();
             _favoriteStop = new CancellationTokenSource();
             var cancel = _favoriteStop.Token;
+            _favoriteLoadResult = null;
             notice.Text = "加载中…";
             try
             {
                 var feed = await Task.Run(() => ProviderPreview.LoadFavoritesAsync(endpoint, cancel), cancel);
                 if (cancel.IsCancellationRequested || !Current() || requested != generation) return;
+                _favoriteLoadResult = feed.Result;
                 if (ResumeEndpoint() != endpoint || feed.Result == ProviderDiscovery.Result.Rejected)
                     throw new UnauthorizedAccessException();
                 if (feed.Items is not { } rows)
@@ -134,6 +131,12 @@ internal sealed partial class ShellWindow
             {
                 if (cancel.IsCancellationRequested || !Current() || requested != generation) return;
                 grid.ItemsSource = null;
+                _favoriteLoadResult = error switch
+                {
+                    UnauthorizedAccessException => ProviderDiscovery.Result.Rejected,
+                    InvalidDataException => ProviderDiscovery.Result.InvalidResponse,
+                    _ => ProviderDiscovery.Result.Unavailable,
+                };
                 if (error is UnauthorizedAccessException) _searchCatalog = null;
                 notice.Text = error is UnauthorizedAccessException ? "模拟账号已失效，请重新进入收藏。" :
                     error is InvalidDataException ? error.Message : $"无法读取收藏。 (0x{error.HResult:X8})";

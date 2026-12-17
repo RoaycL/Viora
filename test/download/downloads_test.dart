@@ -90,7 +90,18 @@ void main() {
     Downloads.instance.debugReset();
   });
   tearDown(() async {
-    Downloads.instance.debugReset();
+    final downloads = Downloads.instance;
+    // 测试失败时也要停止尚未完成的任务，避免队列在清理期间继续。
+    for (final entry in downloads.entries) {
+      if (entry.state == DownloadState.queued || entry.state == DownloadState.downloading) {
+        downloads.pause(entry);
+      }
+    }
+    // done 先于索引落盘；等任务完成最后的写入，再取消延迟保存并排空写入队列。
+    await downloads.debugIdle;
+    downloads.debugReset();
+    await downloads.debugFlush();
+    Downloads.debugDir = null;
     await dir.delete(recursive: true);
   });
 

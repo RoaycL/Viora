@@ -622,6 +622,9 @@ function Close-NativeShell([ValidateSet('First SeekImport shell','Reopened SeekI
     if (-not $owned) { throw "$label HWND is no longer process-owned; $state. No close sent." }
     # Keep the observed exit strictly before Launch's 120s kill-on-close watchdog.
     if ($LaunchAge.ElapsedMilliseconds -ge 114000) { throw "$label has no safe close budget before its watchdog." }
+    $closeProbeCaptured = $false
+    try { $job.CaptureCloseGuiThread($shell); $closeProbeCaptured = $true }
+    catch { } # Evidence only; a probe error cannot change the existing exit gate.
     $closeAge = [Diagnostics.Stopwatch]::StartNew()
     if (-not [WindowsReleaseDesktop]::Close($shell, $appPid)) {
         $afterOwned = [WindowsReleaseDesktop]::Owns($shell, $appPid)
@@ -632,7 +635,12 @@ function Close-NativeShell([ValidateSet('First SeekImport shell','Reopened SeekI
     $code = $job.NativeExitCode(6000)
     if ($null -eq $code) {
         $afterOwned = [WindowsReleaseDesktop]::Owns($shell, $appPid)
-        throw "$label accepted WM_CLOSE but did not exit within 6000 ms; $state; ownedAfter=$afterOwned."
+        $guiThread = 'unavailable:thread-capture-error'
+        if ($closeProbeCaptured) {
+            try { $guiThread = $job.ObserveCloseGuiThread() }
+            catch { $guiThread = 'unavailable:thread-observation-error' }
+        }
+        throw "$label accepted WM_CLOSE but did not exit within 6000 ms; $state; ownedAfter=$afterOwned; closeGuiThread=$guiThread."
     }
     $exit = Format-NativeShellExit $code
     if ($code -ne 0) {

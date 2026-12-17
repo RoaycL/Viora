@@ -179,9 +179,17 @@ internal sealed partial class ShellWindow
                     _selected == ShellPage.History && ReferenceEquals(movie, FocusManager.GetFocusedElement(_root.XamlRoot)));
                 Console.WriteLine($"VIORA_WINUI_HISTORY: {resumed} ms; focus returned to the selected movie.");
                 Invoke(_nav.Single(page => page.Page == ShellPage.Favorites).Button);
-                await WaitFor("read-only favorite grid", () => _selected == ShellPage.Favorites &&
-                    _favorites is { IsLoaded: true, Items.Count: 2 } grid &&
-                    grid.ContainerFromIndex(0) is GridViewItem { Content: Button { IsLoaded: true } });
+                string FavoriteState(int index)
+                {
+                    var grid = _favorites;
+                    var container = grid?.ContainerFromIndex(index) as GridViewItem;
+                    return $"page={_selected}; result={_favoriteLoadResult}; grid-loaded={grid?.IsLoaded}; rows={grid?.Items.Count}; " +
+                        $"grid-size={grid?.ActualWidth:0}x{grid?.ActualHeight:0}; item-loaded={container?.IsLoaded}; " +
+                        $"item-size={container?.ActualWidth:0}x{container?.ActualHeight:0}; " +
+                        $"visual={container?.Content?.GetType().Name ?? "none"}.";
+                }
+                await WaitFor("loaded read-only favorite grid with two rows", () => _selected == ShellPage.Favorites &&
+                    _favorites is { IsLoaded: true, Items.Count: 2 }, () => FavoriteState(0));
                 if (!_favorites!.IsItemClickEnabled || _favorites.SelectionMode != ListViewSelectionMode.None ||
                     _favorites.Items[0] is not ProviderDiscovery.FavoriteItem { Id: "fav1" } ||
                     _favorites.Items[1] is not ProviderDiscovery.FavoriteItem { Id: "fav3" } ||
@@ -195,21 +203,28 @@ internal sealed partial class ShellWindow
                     var favorite = favorites.Items[index];
                     favorites.ScrollIntoView(favorite);
                     await WaitFor("visible, realized favorite card", () =>
-                        favorites.ContainerFromIndex(index) is GridViewItem { Content: Button { IsLoaded: true } });
-                    var action = (Button)((GridViewItem)favorites.ContainerFromIndex(index)).Content;
-                    if (!action.Focus(FocusState.Keyboard))
-                        throw new InvalidOperationException("Favorite card did not accept keyboard focus.");
-                    Invoke(action);
+                        favorites.ContainerFromIndex(index) is GridViewItem { IsLoaded: true, IsEnabled: true,
+                            ActualWidth: > 0, ActualHeight: > 0, Content: StackPanel }, () => FavoriteState(index));
+                    var action = (GridViewItem)favorites.ContainerFromIndex(index);
+                    if (!ReferenceEquals(favorites.ItemFromContainer(action), favorite) || !action.Focus(FocusState.Keyboard))
+                        throw new InvalidOperationException("Exact favorite card did not accept keyboard focus.");
+                    await WaitFor("exact native favorite card keyboard focus", () =>
+                        ReferenceEquals(action, FocusManager.GetFocusedElement(_root.XamlRoot)), () => FavoriteState(index));
+                    // WinUI's stock ListViewBase item peer routes Invoke to ItemClick when enabled.
+                    var peer = FrameworkElementAutomationPeer.CreatePeerForElement(action) ?? new GridViewItemAutomationPeer(action);
+                    if (peer.GetPattern(PatternInterface.Invoke) is not IInvokeProvider activate)
+                        throw new InvalidOperationException("The favorite grid item did not expose its native Invoke pattern.");
+                    activate.Invoke();
                     await WaitFor("open exact selected favorite detail", () => _favoriteDetail is { IsLoaded: true } dialog &&
                         ReferenceEquals(dialog.Tag, favorite) && dialog.Title as string == title &&
                         dialog.Content is TextBlock text && text.Text.StartsWith(caption + "\n", StringComparison.Ordinal) &&
-                        dialog.CloseButtonText == "返回" && _playerWindow is null);
+                        dialog.CloseButtonText == "返回" && _playerWindow is null, () => FavoriteState(index));
                     // Close the native dialog itself; this is not a synthetic focus assignment to the card.
                     _favoriteDetail!.Hide();
                     await WaitFor("back to exact favorite card", () => _favoriteDetail is null &&
                         _selected == ShellPage.Favorites && ReferenceEquals(_favorites, favorites) &&
                         ReferenceEquals(action, FocusManager.GetFocusedElement(_root.XamlRoot)) &&
-                        _playerWindow is null);
+                        _playerWindow is null, () => FavoriteState(index));
                 }
                 Console.WriteLine("VIORA_WINUI_FAVORITES_DETAIL: exact movie and series, native dismissal and original card focus verified.");
             }

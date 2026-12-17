@@ -443,14 +443,26 @@ public final class NativePlaybackSmoke extends Instrumentation {
             awaitTab(owner, R.string.nav_search);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
             awaitShell(owner, R.string.nav_search, R.id.search_query);
-            phase = "explicit TV search reaches page two without another login";
+            phase = "the focused editor leaves virtual gamepad Y to Android's Back fallback";
             setQuery(owner, "ＭＯＶＩＥ　２１", false);
             awaitSearch(owner, R.string.search_prompt, 0);
-            sendGamepadSearchKey(); // The current text editor keeps its normal key route.
+            var editor = new AtomicReference<TextView>();
+            runOnMainSync(() -> editor.set((TextView) owner.getCurrentFocus()));
+            // Android 36's Virtual.kcm (the injected device ID below) maps unhandled
+            // BUTTON_Y to Back. If the shortcut consumes this press, Back cannot run.
+            sendGamepadSearchKey();
+            awaitTab(owner, R.string.nav_search);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
             awaitShell(owner, R.string.nav_search, R.id.search_query);
-            runOnMainSync(() -> require("ＭＯＶＩＥ　２１".contentEquals(
-                    ((TextView) owner.getCurrentFocus()).getText()), "gamepad key changed the editor query"));
+            runOnMainSync(() -> require(editor.get() == owner.getCurrentFocus() &&
+                    "ＭＯＶＩＥ　２１".contentEquals(editor.get().getText()),
+                    "virtual gamepad Back replaced the editor or changed its query"));
             assertSearchTraffic(fixture, 1);
+
+            phase = "explicit TV search reaches page two without another login";
+            // The normal editor checks start with a known caret after leaving and reentering it.
+            setQuery(owner, "ＭＯＶＩＥ　２１", false);
+            awaitSearch(owner, R.string.search_prompt, 0);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);
             var caret = new AtomicInteger(-1);
             runOnMainSync(() -> caret.set(((android.widget.EditText) owner.findViewById(R.id.search_query))

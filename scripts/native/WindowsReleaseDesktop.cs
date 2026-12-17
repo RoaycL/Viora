@@ -55,6 +55,12 @@ public static partial class WindowsReleaseDesktop
     private static extern uint WaitForSingleObject(SafeWaitHandle process, uint milliseconds);
     [DllImport("kernel32", SetLastError = true)]
     private static extern bool GetExitCodeProcess(SafeWaitHandle process, out uint code);
+    [DllImport("kernel32")]
+    private static extern uint GetProcessId(SafeWaitHandle process);
+    [DllImport("kernel32")]
+    private static extern uint GetProcessIdOfThread(SafeWaitHandle thread);
+    [DllImport("kernel32", SetLastError = true)]
+    private static extern SafeWaitHandle OpenThread(uint access, bool inherit, uint threadId);
     [DllImport("kernel32", SetLastError = true)]
     private static extern IntPtr CreateJobObject(IntPtr attrs, IntPtr name);
     [DllImport("kernel32", SetLastError = true)]
@@ -124,6 +130,8 @@ public static partial class WindowsReleaseDesktop
     {
         private IntPtr job;
         private readonly SafeWaitHandle nativeProcess;
+        private SafeWaitHandle closeGuiThread;
+        private string closeGuiDiagnostic;
         private System.Threading.Timer watchdog;
         public Process Process { get; private set; }
 
@@ -215,6 +223,45 @@ public static partial class WindowsReleaseDesktop
             return unchecked((int)code); // Preserve the exact NTSTATUS bits when formatting.
         }
 
+        public void CaptureCloseGuiThread(IntPtr hwnd)
+        {
+            if (closeGuiDiagnostic != null) return; // One observation per owned launch.
+            closeGuiDiagnostic = "unavailable:window-not-owned";
+            if (nativeProcess == null || nativeProcess.IsClosed || nativeProcess.IsInvalid || hwnd == IntPtr.Zero)
+                return;
+
+            uint processId = GetProcessId(nativeProcess);
+            int windowOwner;
+            int threadId = GetWindowThreadProcessId(hwnd, out windowOwner);
+            if (processId == 0 || threadId == 0 || unchecked((uint)windowOwner) != processId) return;
+
+            closeGuiDiagnostic = "unavailable:thread-open-failed";
+            const uint SynchronizeAndQueryLimited = 0x00100800;
+            var thread = OpenThread(SynchronizeAndQueryLimited, false, unchecked((uint)threadId));
+            if (thread == null) return;
+            try
+            {
+                if (thread.IsInvalid) return;
+                closeGuiDiagnostic = "unavailable:thread-ownership-changed";
+                int recheckedOwner;
+                int recheckedThread = GetWindowThreadProcessId(hwnd, out recheckedOwner);
+                if (!MatchesCloseGuiThread(processId, threadId, GetProcessIdOfThread(thread), recheckedThread, recheckedOwner))
+                    return;
+                closeGuiThread = thread;
+                closeGuiDiagnostic = "unavailable:thread-handle-closed";
+                thread = null; // Retain the original GUI thread handle beyond HWND destruction.
+            }
+            finally { if (thread != null) thread.Dispose(); }
+        }
+
+        public string ObserveCloseGuiThread()
+        {
+            var thread = closeGuiThread;
+            if (thread == null || thread.IsClosed || thread.IsInvalid)
+                return closeGuiDiagnostic ?? "unavailable:not-captured";
+            return ClassifyCloseGuiWait(WaitForSingleObject(thread, 0));
+        }
+
         public void Dispose()
         {
             if (watchdog != null) { watchdog.Dispose(); watchdog = null; }
@@ -226,8 +273,27 @@ public static partial class WindowsReleaseDesktop
             finally
             {
                 if (Process != null) { Process.Dispose(); Process = null; }
+                if (closeGuiThread != null) closeGuiThread.Dispose();
                 if (nativeProcess != null) nativeProcess.Dispose();
             }
+        }
+    }
+
+    internal static bool MatchesCloseGuiThread(uint processId, int expectedThread, uint actualThreadOwner,
+        int actualWindowThread, int actualWindowOwner)
+    {
+        return processId != 0 && expectedThread != 0 && expectedThread == actualWindowThread &&
+            actualThreadOwner == processId && unchecked((uint)actualWindowOwner) == processId;
+    }
+
+    internal static string ClassifyCloseGuiWait(uint result)
+    {
+        switch (result)
+        {
+            case 0: return "exited";
+            case 258: return "still-running";
+            case uint.MaxValue: return "unavailable:thread-wait-failed";
+            default: return "unavailable:unexpected-thread-wait";
         }
     }
 
