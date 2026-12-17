@@ -62,6 +62,15 @@ jobs:
         if: runner.os == 'Linux'
         with:
           dotnet-version: '10.0.405'
+      - name: Verify a synthetic migration plan against the Windows native store (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          input="$RUNNER_TEMP/viora-synthetic-legacy-playback.json"
+          plan="$RUNNER_TEMP/viora-synthetic-playback-plan.json"
+          printf '%s\n' '{"version":1,"playback":{"seekStepSeconds":15,"bufferMb":256}}' >"$input"
+          python3 -B scripts/native/plan_legacy_playback.py "$input" >"$plan"
+          dotnet run --file native/windows/tests/VerifySeekImport.cs -- native/core/target/release/libviora_core.so "$plan"
       - name: Verify provider transport against loopback (Linux)
         if: runner.os == 'Linux'
         run: dotnet run --file native/windows/tests/VerifyEmbyPlayback.cs -- native/core/target/release/libviora_core.so native/fixtures/media/loopback.mp4
@@ -241,6 +250,30 @@ jobs:
       - name: Verify Android package contents
         id: tv_artifact
         run: python3 -B scripts/native/verify_artifact.py android-tv native/android-tv/app/build/outputs/apk/debug/app-debug.apk --require-rust
+      - name: Confirm native TV seek import uses bounded, atomic writes
+        run: |
+          python3 -B - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          name = 'com.viora.nativeplayer.tv.SeekStepImportTest'
+          reports = Path('native/android-tv/app/build/test-results/testDebugUnitTest')
+          suite = ET.parse(reports / f'TEST-{name}.xml').getroot()
+          cases = suite.findall('testcase')
+          required = {
+              'acceptsOnlyMatchingCanonicalSeekNumbersAndValidKnownIgnoredFields',
+              'rejectsUnknownSchemaDuplicateEscapesAndOversizeWithoutGoodPrefixParsing',
+              'atomicConfirmChangesOnlySeekAndReReadsTheNewValue',
+              'cancelledPreviewAndQueuedConfirmationNeverPublish',
+              'oldPreviewCannotOverwriteABAChangeMaterializedDefaultOrCorruption',
+              'atomicWriterMustReallyPublishAndRereadBeforeReportingSuccess',
+          }
+          if (suite.get('name') != name or int(suite.get('tests', '0')) != len(cases)
+              or not required.issubset({case.get('name') for case in cases})
+              or any(suite.get(k) != '0' for k in ('failures', 'errors', 'skipped'))):
+              raise SystemExit('Expected all bounded TV seek-import cases to execute and pass.')
+          print('VIORA_TV_SEEK_IMPORT: review, cancel, race and atomic read-back verified.')
+          PY
       - name: Verify first nonblank frame in Android TV emulator
         run: |
           if scripts/native/run-tv-frame-ci.sh; then exit 0; else status=$?; fi
@@ -294,6 +327,8 @@ jobs:
         run: cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
       - name: Check seek rules through the Rust bridge
         run: dotnet run --file native/windows/tests/VerifySeek.cs -- native/fixtures/playback-contract-v1.json native/core/target/release/viora_core.dll
+      - name: Verify the native Windows seek import and atomic store
+        run: dotnet run --file native/windows/tests/VerifySeekImport.cs -- native/core/target/release/viora_core.dll
       - name: Check Windows bookmark handling
         run: dotnet run --file native/windows/tests/VerifyResume.cs
       - name: Check Windows shell layout tokens
@@ -315,6 +350,7 @@ jobs:
           python -B scripts/native/verify_artifact.py windows "$env:RUNNER_TEMP/viora-native" --require-rust
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Inspect the actual native Windows preview stage without installing
+        id: winui_release_stage
         shell: pwsh
         run: |
           # 1.0.0.0 is the current SDK-default assembly version of the native preview.
@@ -327,6 +363,29 @@ jobs:
             throw 'The preview preflight did not verify the expected Windows Release identities.'
           }
           Write-Output "VIORA_WINUI_STAGE: Release x64 $($stage.exe_file_version), SHA-256 $($stage.tree_sha256); signatures not verified."
+          "tree_sha256=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
+      - name: Verify local video playback from the native Windows Release folder
+        id: winui_release_ui
+        continue-on-error: true
+        if: >-
+          ${{ !cancelled() && steps.winui_release_stage.outcome == 'success' &&
+          github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'native/windows-android-tv' }}
+        env:
+          VIORA_STAGE_TREE_SHA: ${{ steps.winui_release_stage.outputs.tree_sha256 }}
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          if ($env:VIORA_STAGE_TREE_SHA -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'Release stage identity was not independently verified.'
+          }
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyWindowsReleaseUi.ps1 -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_winui_release_local_file=passed' }).Count -ne 1) {
+            throw 'Expected one visible Windows Release playback, pause, seek and return confirmation.'
+          }
       - name: Verify Windows MediaPlayer frames from both provider fixtures
         timeout-minutes: 5
         env:
@@ -547,3 +606,7 @@ jobs:
               throw "Expected one native Windows HTTPS resume result for $case."
             }
           }
+      - name: Enforce the independent Windows Release playback result
+        if: ${{ !cancelled() && steps.winui_release_ui.outcome == 'failure' }}
+        shell: pwsh
+        run: throw 'The Windows Release offline playback smoke did not produce complete visual and input evidence.'

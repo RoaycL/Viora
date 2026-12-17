@@ -217,6 +217,7 @@ internal sealed partial class ShellWindow : Window
         _steps.Clear();
         _subtitles.Clear();
         _preferenceNotice = null;
+        _seekImportButton = null;
         _view.Children.Add(new TextBlock { Text = ShellLayout.Label(page), FontFamily = BodyFont, Foreground = White, FontSize = 40 });
         _pageFocus = null;
         if (page == ShellPage.Home)
@@ -295,6 +296,7 @@ internal sealed partial class ShellWindow : Window
         _preferenceNotice.Text = _writingPreference ? "正在保存设置…" :
             readable ? hint : "部分预览设置无法读取，已使用默认值。";
         _view.Children.Add(_preferenceNotice);
+        AddSeekImport();
         RefreshChoices();
 
         void AddChoices(string label, List<(int Value, Button Button)> row, (int Value, string Text)[] options)
@@ -371,6 +373,7 @@ internal sealed partial class ShellWindow : Window
         }
         Refresh(_subtitles, (int)_subtitleChoice);
         Refresh(_steps, (int)(_seekStepMs / 1000));
+        if (_seekImportButton is { } importButton) importButton.IsEnabled = !_writingPreference;
     }
 
     private void ShowLocalLibrary()

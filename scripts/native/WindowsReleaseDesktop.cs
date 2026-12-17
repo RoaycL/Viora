@@ -1,0 +1,226 @@
+// Inbox .NET Framework helper for the GitHub-hosted Windows UI smoke only.
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class WindowsReleaseDesktop
+{
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Startup
+    {
+        public int Size;
+        public IntPtr Reserved, Desktop, Title;
+        public int X, Y, Width, Height, XChars, YChars, Fill, Flags;
+        public short Show, Bytes;
+        public IntPtr Data, Input, Output, Error;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Child { public IntPtr Process, Thread; public int Pid, Tid; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Point { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect { public int Left, Top, Right, Bottom; }
+    private delegate bool Enumerate(IntPtr hwnd, IntPtr unused);
+    [DllImport("kernel32", SetLastError = true)]
+    private static extern uint ResumeThread(IntPtr t);
+    [DllImport("kernel32")]
+    private static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32")]
+    private static extern bool TerminateProcess(IntPtr h, int code);
+    [DllImport("kernel32", SetLastError = true)]
+    private static extern IntPtr CreateJobObject(IntPtr attrs, IntPtr name);
+    [DllImport("kernel32", SetLastError = true)]
+    private static extern bool SetInformationJobObject(IntPtr job, int kind, IntPtr data, int len);
+    [DllImport("kernel32", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcess(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit,
+        int flags, IntPtr env, string cwd, ref Startup si, out Child child);
+    [DllImport("user32")] private static extern bool EnumWindows(Enumerate read, IntPtr arg);
+    [DllImport("user32")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32")] private static extern IntPtr GetWindow(IntPtr hwnd, int command);
+    [DllImport("user32")] private static extern IntPtr GetAncestor(IntPtr hwnd, int flags);
+    [DllImport("user32")] private static extern int GetWindowThreadProcessId(IntPtr hwnd, out int pid);
+    [DllImport("user32", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int capacity);
+    [DllImport("user32")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32")] public static extern bool ShowWindow(IntPtr hwnd, int command);
+    [DllImport("user32")] private static extern bool GetClientRect(IntPtr hwnd, out Rect bounds);
+    [DllImport("user32")] private static extern bool ClientToScreen(IntPtr hwnd, ref Point point);
+    [DllImport("user32")] private static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32")] private static extern IntPtr GetDC(IntPtr hwnd);
+    [DllImport("user32")] private static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
+    [DllImport("user32")] private static extern void keybd_event(byte key, byte scan, int flags, IntPtr extra);
+    [DllImport("gdi32")] private static extern uint GetPixel(IntPtr dc, int x, int y);
+    [DllImport("user32")] private static extern IntPtr OpenInputDesktop(int flags, bool inherit, int access);
+    [DllImport("user32")] private static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32", CharSet = CharSet.Unicode)]
+    private static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder value, int len, out int needed);
+    [DllImport("user32")] private static extern bool PostMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam);
+
+    public static bool InputDesktopReady()
+    {
+        IntPtr desktop = OpenInputDesktop(0, false, 0x0001); // DESKTOP_READOBJECTS; never switch.
+        if (desktop == IntPtr.Zero) return false;
+        try
+        {
+            var name = new StringBuilder(64);
+            int length;
+            return GetUserObjectInformation(desktop, 2, name, 128, out length) && name.ToString() == "Default";
+        }
+        finally { CloseDesktop(desktop); }
+    }
+
+    public sealed class Launch : IDisposable
+    {
+        private IntPtr job;
+        private System.Threading.Timer watchdog;
+        public Process Process { get; private set; }
+
+        public Launch(string app, string stage, string profile)
+        {
+            if (IntPtr.Size != 8) throw new InvalidOperationException("The Windows Release smoke requires x64.");
+            var env = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            // Narrow process-only environment; no GitHub token, settings, or test flags.
+            foreach (string key in new[] { "SystemRoot", "SystemDrive", "windir", "PATH", "PATHEXT",
+                     "COMSPEC", "USERNAME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "ALLUSERSPROFILE", "ProgramData",
+                     "ProgramFiles", "ProgramFiles(x86)", "CommonProgramFiles", "CommonProgramFiles(x86)" })
+            {
+                string val = Environment.GetEnvironmentVariable(key);
+                if (val != null) env[key] = val;
+            }
+            env["APPDATA"] = Directory.CreateDirectory(Path.Combine(profile, "Roaming")).FullName;
+            env["LOCALAPPDATA"] = Directory.CreateDirectory(Path.Combine(profile, "Local")).FullName;
+            env["TEMP"] = env["TMP"] = Directory.CreateDirectory(Path.Combine(profile, "Temp")).FullName;
+            var block = new StringBuilder();
+            foreach (var pair in env) block.Append(pair.Key).Append('=').Append(pair.Value).Append('\0');
+            block.Append('\0');
+            IntPtr vars = IntPtr.Zero, limits = IntPtr.Zero;
+            Child child = new Child();
+            try
+            {
+                // Own the process tree before the app executes. The only job handle
+                // closes on watchdog/CI termination, killing any app descendants.
+                job = CreateJobObject(IntPtr.Zero, IntPtr.Zero);
+                if (job == IntPtr.Zero) throw new Win32Exception();
+                limits = Marshal.AllocHGlobal(144); // x64 JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+                Marshal.Copy(new byte[144], 0, limits, 144);
+                Marshal.WriteInt32(limits, 16, 0x2000); // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                if (!SetInformationJobObject(job, 9, limits, 144)) throw new Win32Exception();
+                vars = Marshal.StringToHGlobalUni(block.ToString());
+                var start = new Startup { Size = Marshal.SizeOf(typeof(Startup)) };
+                if (!CreateProcess(app, new StringBuilder("\"" + app + "\""), IntPtr.Zero, IntPtr.Zero,
+                    false, 0x404, vars, stage, ref start, out child)) // suspended + Unicode env
+                    throw new Win32Exception();
+                if (!AssignProcessToJobObject(job, child.Process)) throw new Win32Exception();
+                Process = System.Diagnostics.Process.GetProcessById(child.Pid);
+                if (ResumeThread(child.Thread) == uint.MaxValue) throw new Win32Exception();
+                // Bound the owned app even when an out-of-process UIA call is hung.
+                watchdog = new System.Threading.Timer(_ => CloseJob(), null, 120000, System.Threading.Timeout.Infinite);
+            }
+            catch
+            {
+                if (child.Process != IntPtr.Zero) TerminateProcess(child.Process, 1);
+                Dispose();
+                throw;
+            }
+            finally
+            {
+                if (child.Process != IntPtr.Zero) CloseHandle(child.Process);
+                if (child.Thread != IntPtr.Zero) CloseHandle(child.Thread);
+                if (vars != IntPtr.Zero) Marshal.FreeHGlobal(vars);
+                if (limits != IntPtr.Zero) Marshal.FreeHGlobal(limits);
+            }
+        }
+
+        private void CloseJob()
+        {
+            IntPtr handle = System.Threading.Interlocked.Exchange(ref job, IntPtr.Zero);
+            if (handle != IntPtr.Zero) CloseHandle(handle);
+        }
+
+        public void Dispose()
+        {
+            if (watchdog != null) { watchdog.Dispose(); watchdog = null; }
+            CloseJob();
+            if (Process != null) { Process.WaitForExit(3000); Process.Dispose(); Process = null; }
+        }
+    }
+
+    public static IntPtr[] Windows()
+    {
+        var result = new List<IntPtr>();
+        EnumWindows((h, _) => { if (IsWindowVisible(h)) result.Add(h); return true; }, IntPtr.Zero);
+        return result.ToArray();
+    }
+
+    public static string Title(IntPtr hwnd)
+    {
+        var title = new StringBuilder(256);
+        GetWindowText(hwnd, title, title.Capacity);
+        return title.ToString();
+    }
+
+    public static bool Owns(IntPtr hwnd, int pid)
+    {
+        int id;
+        return hwnd != IntPtr.Zero && GetWindowThreadProcessId(hwnd, out id) != 0 && id == pid;
+    }
+
+    public static bool OwnedDialog(IntPtr hwnd, IntPtr owner)
+    {
+        for (int i = 0; i < 8 && hwnd != IntPtr.Zero; i++)
+        {
+            hwnd = GetWindow(hwnd, 4); // GW_OWNER, not a guessed title on another process.
+            if (hwnd == owner) return true;
+        }
+        return false;
+    }
+
+    public static bool Close(IntPtr hwnd, int pid)
+    {
+        return Owns(hwnd, pid) && PostMessage(hwnd, 0x10, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
+    }
+
+    public static void Key(IntPtr hwnd, int pid, byte key)
+    {
+        if (!Owns(hwnd, pid) || GetForegroundWindow() != hwnd || !InputDesktopReady())
+            throw new InvalidOperationException("The assigned player does not own keyboard focus.");
+        if (key != 0x4b && key != 0x38) throw new ArgumentOutOfRangeException("key");
+        keybd_event(key, 0, 0, IntPtr.Zero);
+        keybd_event(key, 0, 2, IntPtr.Zero);
+    }
+
+    // Nine scalar pixels, no screenshots. Each position must belong to hwnd.
+    public static bool Color(IntPtr hwnd, int pid, char wanted)
+    {
+        Rect rect;
+        if (!Owns(hwnd, pid) || GetForegroundWindow() != hwnd || !GetClientRect(hwnd, out rect) ||
+            rect.Right - rect.Left < 320 || rect.Bottom - rect.Top < 240) return false;
+        IntPtr dc = GetDC(IntPtr.Zero);
+        if (dc == IntPtr.Zero) return false;
+        try
+        {
+            int hits = 0;
+            foreach (int x in new[] { 38, 50, 62 })
+            foreach (int y in new[] { 38, 50, 62 })
+            {
+                var point = new Point { X = (rect.Right - rect.Left) * x / 100, Y = (rect.Bottom - rect.Top) * y / 100 };
+                if (!ClientToScreen(hwnd, ref point) || GetAncestor(WindowFromPoint(point), 2) != hwnd) return false;
+                uint c = GetPixel(dc, point.X, point.Y);
+                if (c == uint.MaxValue) return false;
+                uint red = c & 255, green = (c >> 8) & 255, blue = (c >> 16) & 255;
+                if ((wanted == 'B' && red < 45 && green < 50 && blue > 175) ||
+                    (wanted == 'G' && red < 45 && green > 160 && blue < 70) ||
+                    (wanted == 'R' && red > 175 && green < 80 && blue < 60)) hits++;
+            }
+            return hits >= 8;
+        }
+        finally { ReleaseDC(IntPtr.Zero, dc); }
+    }
+}

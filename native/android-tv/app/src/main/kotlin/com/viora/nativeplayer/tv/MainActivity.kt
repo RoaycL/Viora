@@ -104,6 +104,11 @@ class MainActivity : ComponentActivity() {
     private var rememberedContent = R.id.open
     private var settingsStatus = R.string.playback_setting_loading
     private var settingsFocus: Button? = null
+    private var paintImportedSeek: ((Int) -> Unit)? = null
+    private val seekImport = SeekStepImport(this, { selection == TvShellPage.SETTINGS }, { message ->
+        settingsStatus = message
+        if (selection == TvShellPage.SETTINGS) status.setText(message)
+    }, { seconds -> paintImportedSeek?.invoke(seconds) })
     private val library = LocalVideoLibrary<Uri>()
     private var libraryPickerBusy = false
     private var libraryMessage = R.string.local_library_scope
@@ -299,6 +304,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showPage(page: TvShellPage) {
+        if (page != TvShellPage.SETTINGS) seekImport.leaveSettings()
         offlineDownloads.hide()
         catalogSearch.hide()
         if (page != TvShellPage.HOME) {
@@ -824,6 +830,7 @@ class MainActivity : ComponentActivity() {
             panel.addView(row)
             val buttons = mutableListOf<Button>()
             var lastRequested = choices.getValue(setting).takeIf { it.readable }?.value
+            var seekWrites = 0
             for (value in setting.options) {
                 val chip = Button(this).apply {
                     id = View.generateViewId()
@@ -842,11 +849,17 @@ class MainActivity : ComponentActivity() {
                     minWidth = 0
                     minimumWidth = 0
                     setOnClickListener {
-                        if (value == lastRequested) return@setOnClickListener
+                        val seek = setting == PlaybackSetting.SEEK_SECONDS
+                        if ((seek && seekImport.busy) || value == lastRequested) return@setOnClickListener
                         lastRequested = value
+                        if (seek) seekWrites++
                         setting.save(filesDir, value) { ok ->
                             runOnUiThread {
                                 if (isDestroyed || isFinishing) return@runOnUiThread
+                                if (seek) {
+                                    seekWrites--
+                                    if (ok && seekWrites == 0) lastRequested = value
+                                }
                                 // Keep current focus even if Back or another arrow won the race with fsync.
                                 if (ok) {
                                     unreadable.remove(setting)
@@ -862,8 +875,26 @@ class MainActivity : ComponentActivity() {
                     marginEnd = px(14)
                 })
             }
+            if (setting == PlaybackSetting.SEEK_SECONDS) paintImportedSeek = { seconds ->
+                if (seekWrites == 0) lastRequested = seconds
+                unreadable.remove(setting)
+                buttons.forEachIndexed { i, button -> button.isSelected = setting.options[i] == seconds }
+                updateStatus()
+            }
             buttons
-        }
+        } + listOf(listOf(Button(this).apply {
+            id = View.generateViewId()
+            setText(R.string.seek_import_open)
+            isAllCaps = false
+            setTextColor(getColorStateList(R.color.setting_choice))
+            setBackgroundResource(R.drawable.setting_choice)
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, 20 * scale)
+            setPadding(px(30), 0, px(30), 0)
+            setOnClickListener { seekImport.choose() }
+            panel.addView(this, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, px(54)).apply {
+                topMargin = px(16)
+            })
+        }))
         // Enter the selected chip. Remember the actual focus separately from the saved choice.
         settingsFocus = rows.first().first { it.isSelected }
         rows.forEachIndexed { i, row ->
@@ -872,8 +903,9 @@ class MainActivity : ComponentActivity() {
             row.forEachIndexed { j, chip ->
                 chip.nextFocusLeftId = row.getOrNull(j - 1)?.id ?: chip.id
                 chip.nextFocusRightId = row.getOrNull(j + 1)?.id ?: chip.id
-                chip.nextFocusUpId = above?.first { it.isSelected }?.id ?: tabs.getValue(TvShellPage.SETTINGS).id
-                chip.nextFocusDownId = below?.first { it.isSelected }?.id ?: chip.id
+                chip.nextFocusUpId = (above?.firstOrNull { it.isSelected } ?: above?.firstOrNull())?.id
+                    ?: tabs.getValue(TvShellPage.SETTINGS).id
+                chip.nextFocusDownId = (below?.firstOrNull { it.isSelected } ?: below?.firstOrNull())?.id ?: chip.id
                 chip.setOnFocusChangeListener { _, focus ->
                     val zoom = if (focus) 1.05f else 1f
                     chip.animate().scaleX(zoom).scaleY(zoom).setDuration(120).start()
@@ -930,6 +962,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        seekImport.destroy()
         offlineDownloads.destroy()
         catalogSearch.replace(null)
         previewEpoch++
@@ -938,6 +971,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        seekImport.leaveSettings()
         offlineDownloads.pause()
         previewLaunch = null
         back.reset()

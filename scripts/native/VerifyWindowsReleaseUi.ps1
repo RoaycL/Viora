@@ -1,0 +1,180 @@
+﻿[CmdletBinding()]
+param([Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{64}\z')][string]$ExpectedStageTree)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion.Major -ne 5 -or
+    $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+    $env:RUNNER_OS -cne 'Windows' -or $env:GITHUB_REPOSITORY -cne 'RoaycL/Viora' -or
+    -not [Environment]::UserInteractive -or [Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0 -or
+    -not [Globalization.CultureInfo]::CurrentUICulture.Name.StartsWith('en-') -or
+    $env:RUNNER_TEMP -notmatch '^[A-Za-z]:\\') {
+    throw 'Release UI verification requires the disposable English interactive Windows GitHub-hosted runner.'
+}
+if (Get-Process -Name 'Viora.Native.Windows' -ErrorAction SilentlyContinue) { throw 'Expected no other native Viora process.' }
+
+$stage = Join-Path $env:RUNNER_TEMP 'viora-native'
+# The caller has already run this inventory and verified the Release stage.
+$verify = Join-Path $PSScriptRoot 'VerifyWindowsStage.cs'
+$report = & dotnet run --no-restore --file $verify -- $stage '1.0.0.0'
+if ($LASTEXITCODE -ne 0) { throw 'Independent Windows stage preflight failed.' }
+$stageInfo = ($report -join [Environment]::NewLine) | ConvertFrom-Json
+if ($stageInfo.configuration -cne 'Release' -or $stageInfo.architecture -cne 'win-x64' -or
+    $stageInfo.entry_point -cne 'Viora.Native.Windows.exe' -or $stageInfo.tree_sha256 -cne $ExpectedStageTree) {
+    throw 'The expected Release x64 stage and exact tree SHA-256 did not match.'
+}
+
+$repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+$asset = Join-Path $repo 'native\fixtures\windows-release-ui.mp4.b64'
+if ((Get-Item -LiteralPath $asset).Length -gt 24576) { throw 'Unexpected synthetic fixture length.' }
+$clip = [Convert]::FromBase64String([IO.File]::ReadAllText($asset))
+$sha = [Security.Cryptography.SHA256]::Create()
+try { $hash = [BitConverter]::ToString($sha.ComputeHash($clip)).Replace('-', '') }
+finally { $sha.Dispose() }
+if ($clip.Length -ne 16029 -or $hash -cne 'BCEE013714D5084FC8BCF41A654E66E982D1C25259C563D651D8C7E8CE1C6C87') {
+    throw 'Synthetic fixture SHA-256 did not match.'
+}
+$known = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+$profile = [IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\')
+if (-not $known.StartsWith("$profile\", [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Expected the disposable runner LocalAppData profile.'
+}
+# Known folders can ignore environment overrides. Require an unused native-only
+# profile root; never rename, read, remove, or reuse existing user state.
+if (Test-Path -LiteralPath (Join-Path $known 'Viora.Native.Windows')) { throw 'The runner Viora preview profile is not fresh.' }
+
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+Add-Type -Path (Join-Path $PSScriptRoot 'WindowsReleaseDesktop.cs')
+if (-not [WindowsReleaseDesktop]::InputDesktopReady()) { throw 'Input desktop is locked or not interactive.' }
+
+function Wait-For([string]$Step, [int]$Ms, [scriptblock]$Read) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ($job.Process.HasExited) { throw "App exited during $Step." }
+        try {
+            $result = & $Read
+            if ($result) { return $result }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {
+            # A closed picker/player may invalidate one sample.
+        }
+        Start-Sleep -Milliseconds 80
+    } while ($watch.ElapsedMilliseconds -lt $Ms)
+    throw "Timed out: $Step."
+}
+function Get-ExactWindow([string]$Title) {
+    $match = @([WindowsReleaseDesktop]::Windows() | Where-Object {
+        [WindowsReleaseDesktop]::Owns($_, $appPid) -and [WindowsReleaseDesktop]::Title($_) -ceq $Title
+    })
+    if ($match.Count -gt 1) { throw 'Ambiguous app window.' }
+    if ($match.Count -eq 1) { return $match[0] }
+}
+function Get-Control($Root, $Type, [string]$Name = '', [string]$AutomationId = '') {
+    $props = @(
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, $Type)
+    )
+    if ($Name) {
+        $props += [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $Name)
+    }
+    if ($AutomationId) {
+        $props += [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty, $AutomationId)
+    }
+    $condition = $props[0]
+    if ($props.Count -gt 1) { $condition = [Windows.Automation.AndCondition]::new([Windows.Automation.Condition[]]$props) }
+    $items = $Root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)
+    if ($items.Count -gt 1) { throw 'Ambiguous automation target.' }
+    if ($items.Count -eq 1 -and $items[0].Current.IsEnabled -and -not $items[0].Current.IsOffscreen) { return $items[0] }
+}
+function Invoke-Button($Control) {
+    $Control.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+function Wait-Color([char]$Color, [int]$Time) {
+    $null = Wait-For "decoded visible $Color chapter" $Time { [WindowsReleaseDesktop]::Color($player, $appPid, $Color) }
+}
+function Assert-Stationary([char]$Color, [int]$Ms) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while ($watch.ElapsedMilliseconds -lt $Ms) {
+        if (-not [WindowsReleaseDesktop]::Color($player, $appPid, $Color)) {
+            throw "Paused $Color chapter changed or lost foreground."
+        }
+        Start-Sleep -Milliseconds 90
+    }
+}
+
+$scratch = Join-Path $env:RUNNER_TEMP ("viora-release-ui-" + [Guid]::NewGuid().ToString('N'))
+$null = New-Item -Path $scratch -ItemType Directory
+$sample = Join-Path $scratch 'Viora offline synthetic chapters.mp4'
+$job = $null
+try {
+    [IO.File]::WriteAllBytes($sample, $clip)
+    $job = [WindowsReleaseDesktop+Launch]::new((Join-Path $stage 'Viora.Native.Windows.exe'), $stage, $scratch)
+    $appPid = $job.Process.Id
+    $shell = Wait-For 'ordinary Release shell' 20000 { Get-ExactWindow 'Viora · 原生预览' }
+    $shellUi = [Windows.Automation.AutomationElement]::FromHandle($shell)
+    $button = [Windows.Automation.ControlType]::Button
+    $open = Wait-For 'Home Open Video button' 5000 { Get-Control $shellUi $button '打开视频' }
+    $initial = [WindowsReleaseDesktop]::Windows()
+    Invoke-Button $open
+    $player = Wait-For 'native player window' 10000 { Get-ExactWindow 'Viora · 本地播放预览' }
+    if ($player -eq $shell) { throw 'Expected the separate native player.' }
+    $picker = Wait-For 'owned Windows file picker' 8000 {
+        $candidates = @([WindowsReleaseDesktop]::Windows() | Where-Object {
+            $_ -notin $initial -and [WindowsReleaseDesktop]::OwnedDialog($_, $player) -and
+            [WindowsReleaseDesktop]::Title($_) -cin @('Open', 'Open a file', 'Select a file')
+        })
+        if ($candidates.Count -gt 1) { throw 'Ambiguous owned file picker.' }
+        if ($candidates.Count -eq 1) { $candidates[0] }
+    }
+    $pickerUi = [Windows.Automation.AutomationElement]::FromHandle($picker)
+    $name = Wait-For 'owned File name editor' 5000 {
+        $edit = [Windows.Automation.ControlType]::Edit
+        foreach ($id in @('1148', '1152', '1001')) {
+            $named = Get-Control $pickerUi $edit 'File name:' $id
+            if ($named) { return $named }
+        }
+        # Standard file dialogs can put the editable field inside the named
+        # File name combo; admit only its unique edit, not a search/path editor.
+        $combo = Get-Control $pickerUi ([Windows.Automation.ControlType]::ComboBox) 'File name:' '1148'
+        if ($combo) { Get-Control $combo $edit }
+    }
+    $choose = Wait-For 'owned Open button' 5000 {
+        if ($openFile = Get-Control $pickerUi $button 'Open' '1') { return $openFile }
+        Get-Control $pickerUi ([Windows.Automation.ControlType]::SplitButton) 'Open' '1'
+    }
+    $value = $name.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+    $value.SetValue($sample)
+    if ($value.Current.Value -cne $sample -or -not [WindowsReleaseDesktop]::OwnedDialog($picker, $player)) {
+        throw 'Synthetic path was not confirmed in the owned picker.'
+    }
+    Invoke-Button $choose
+    $null = Wait-For 'file picker dismissed' 8000 { $picker -notin [WindowsReleaseDesktop]::Windows() }
+    $null = [WindowsReleaseDesktop]::ShowWindow($player, 3)
+    $null = [WindowsReleaseDesktop]::SetForegroundWindow($player)
+    Wait-Color 'B' 8000
+    Wait-Color 'G' 4000
+    [WindowsReleaseDesktop]::Key($player, $appPid, 0x4b) # K: actual Release pause.
+    Assert-Stationary 'G' 3450 # Green is only 3 seconds at natural playback.
+    [WindowsReleaseDesktop]::Key($player, $appPid, 0x38) # 8: seek to 80% (11.2s).
+    Wait-Color 'R' 5000
+    Assert-Stationary 'R' 2250 # Red is only 2 seconds, seek must remain paused.
+    $playerUi = [Windows.Automation.AutomationElement]::FromHandle($player)
+    $close = Wait-For 'Close Video control enabled' 3000 { Get-Control $playerUi $button '关闭视频' }
+    Invoke-Button $close
+    $null = Wait-For 'player returned to file prompt' 5000 {
+        Get-Control $playerUi ([Windows.Automation.ControlType]::Text) '已关闭。按 Ctrl + O 重新选择视频。'
+    }
+    if (-not [WindowsReleaseDesktop]::Close($player, $appPid)) { throw 'Could not close owned player.' }
+    $null = Wait-For 'return to same Home window' 5000 {
+        $player -notin [WindowsReleaseDesktop]::Windows() -and
+        [WindowsReleaseDesktop]::GetForegroundWindow() -eq $shell -and
+        ($null -ne (Get-Control $shellUi $button '打开视频'))
+    }
+    if (-not [WindowsReleaseDesktop]::Close($shell, $appPid) -or -not $job.Process.WaitForExit(6000) -or $job.Process.ExitCode -ne 0) {
+        throw 'The Release app did not exit normally.'
+    }
+} finally {
+    # CI must also give the step a hard timeout: UIA polling cannot interrupt an
+    # in-flight COM call. The OS job then kills only the owned process tree.
+    if ($null -ne $job) { $job.Dispose() }
+    Remove-Item -LiteralPath $scratch -Recurse -Force
+}
+Write-Output 'viora_winui_release_local_file=passed'

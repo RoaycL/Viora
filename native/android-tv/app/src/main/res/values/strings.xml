@@ -93,4 +93,17 @@
     <string name="history_count">继续观看 %1$d · 最近看过 %2$d · 仅绑定的续播样片可播放。</string>
     <string name="history_played">最近看过 · %1$s</string>
     <string name="history_position">%1$s · %2$d%%</string>
+    <string name="seek_import_open">导入跳转步长</string>
+    <string name="seek_import_no_picker">系统没有可用的本地文件选择器。</string>
+    <string name="seek_import_reading">正在读取本地导入预览文件…</string>
+    <string name="seek_import_read_timeout">读取超时或文件提供方未响应。请重选本机的 JSON 预览文件。</string>
+    <string name="seek_import_invalid">未找到有效的跳转步长。请选择由迁移预览工具生成、大小不超过 4 KiB 的 JSON 文件。</string>
+    <string name="seek_import_unreadable">无法确认当前跳转步长，未导入。</string>
+    <string name="seek_import_unchanged">当前跳转步长已是所选值，无需导入。</string>
+    <string name="seek_import_confirm_title">导入跳转步长？</string>
+    <string name="seek_import_confirm_message">将跳转步长从 %1$d 秒改为 %2$d 秒。字幕、缓冲和其他设置不变。</string>
+    <string name="seek_import_apply">确认导入</string>
+    <string name="seek_import_saved">跳转步长已导入。</string>
+    <string name="seek_import_stale">当前跳转步长已变化，未导入。请重新选择文件并确认。</string>
+    <string name="seek_import_cancelled">已取消导入。</string>
 </resources>
