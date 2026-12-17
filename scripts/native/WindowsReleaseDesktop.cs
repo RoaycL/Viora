@@ -499,6 +499,21 @@ public static partial class WindowsReleaseDesktop
         SendKey(hwnd, pid, IntPtr.Zero, key);
     }
 
+    public static void OpenHomeShortcut(IntPtr shell, int pid)
+    {
+        if (!OwnsLibraryKeyboard(shell, pid) || Title(shell) != "Viora · 原生预览")
+            throw new InvalidOperationException("The verified Home shell lost native keyboard focus; no shortcut sent.");
+        SendKey(shell, pid, IntPtr.Zero, 0x4f, 0x11); // Ordinary Ctrl+O only.
+    }
+
+    public static void CancelHomePicker(IntPtr picker, int pid, IntPtr player)
+    {
+        if (!PickerTarget(picker, pid, player) || PickerClass(picker) != "dialog" ||
+            Title(player) != "Viora · 本地播放预览")
+            throw new InvalidOperationException("Expected the exact system picker owned by the Home player; no Escape sent.");
+        SendKey(picker, pid, player, 0x1b); // One Escape without writing a path.
+    }
+
     public static void SubmitPickerFileName(IntPtr picker, int pid, IntPtr owner)
     {
         if (!PickerTarget(picker, pid, owner)) throw new InvalidOperationException("Expected an exact owned picker.");

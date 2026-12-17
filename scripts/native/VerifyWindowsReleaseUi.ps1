@@ -1,7 +1,8 @@
 ﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{64}\z')][string]$ExpectedStageTree,
-    [ValidateSet('LocalFile', 'SeekImport')][string]$Scenario = 'LocalFile',
+    [ValidateSet('LocalFile', 'SeekImport', 'HomeButton', 'HomeShortcut')][string]$Scenario = 'LocalFile',
+    [switch]$PlayHomeFixture,
     [switch]$TraceOwnedLibraryStowed,
     [switch]$TraceOwnedLibraryStages
 )
@@ -17,6 +18,9 @@ if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion.Major 
     throw 'Release UI verification requires the disposable English interactive Windows GitHub-hosted runner.'
 }
 if (Get-Process -Name 'Viora.Native.Windows' -ErrorAction SilentlyContinue) { throw 'Expected no other native Viora process.' }
+
+$homeScenario = $Scenario -in @('HomeButton', 'HomeShortcut')
+if ($PlayHomeFixture -and -not $homeScenario) { throw 'Synthetic Home playback requires an explicit Home scenario.' }
 
 if ($TraceOwnedLibraryStages -and ($Scenario -ne 'LocalFile' -or $TraceOwnedLibraryStowed -or
     $env:GITHUB_JOB -cne 'windows-library-stages' -or $env:GITHUB_EVENT_NAME -cne 'pull_request' -or
@@ -37,7 +41,7 @@ if ($stageInfo.configuration -cne 'Release' -or $stageInfo.architecture -cne 'wi
 }
 
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
-if ($Scenario -eq 'LocalFile') {
+if ($Scenario -eq 'LocalFile' -or $PlayHomeFixture) {
     $asset = Join-Path $repo 'native\fixtures\windows-release-ui.mp4.b64'
     if ((Get-Item -LiteralPath $asset).Length -gt 24576) { throw 'Unexpected synthetic fixture length.' }
     $clip = [Convert]::FromBase64String([IO.File]::ReadAllText($asset))
@@ -163,6 +167,9 @@ function Wait-For([string]$Step, [int]$Ms, [scriptblock]$Read) {
                 if ($exitCode -ne 0) { Write-LibraryCrashEvidence $appPid $libraryExe $libraryLaunchUtc }
                 throw "App exited during $Step with native status $status (launch age $($launchAge.ElapsedMilliseconds) ms)."
             }
+        } elseif ($homeScenario) {
+            $exitCode = $job.NativeExitCode(0)
+            if ($null -ne $exitCode) { throw "Home app exited during $Step with native status $(Format-NativeShellExit $exitCode)." }
         } elseif ($job.Process.HasExited) { throw "App exited during $Step." }
         try {
             $result = & $Read
@@ -318,7 +325,7 @@ function Get-UniqueFileNameEditor($Root, [string]$RootId) {
         }
     }
 }
-function Select-OwnedFile([IntPtr]$Owner, [IntPtr[]]$Before, [string]$Path) {
+function Get-OwnedFilePicker([IntPtr]$Owner, [IntPtr[]]$Before) {
     if (-not [WindowsReleaseDesktop]::Owns($Owner, $appPid)) { throw 'File picker owner is not the verified native app.' }
     $picker = Wait-For 'owned Windows file picker' 8000 {
         $candidates = @([WindowsReleaseDesktop]::Windows() | Where-Object {
@@ -334,6 +341,10 @@ function Select-OwnedFile([IntPtr]$Owner, [IntPtr[]]$Before, [string]$Path) {
         Write-Host "Release UI: picker native $([WindowsReleaseDesktop]::PickerNativeFingerprint($picker, $appPid, $Owner))"
         throw 'Picker cannot be mapped to the expected owner, process and foreground.'
     }
+    return $picker
+}
+function Select-OwnedFile([IntPtr]$Owner, [IntPtr[]]$Before, [string]$Path) {
+    $picker = Get-OwnedFilePicker $Owner $Before
     Write-Host 'Release UI: owner/PID-bound picker found; resolve independently labelled file name control'
     $pickerUi = [Windows.Automation.AutomationElement]::FromHandle($picker)
     $pickerId = $pickerUi.GetRuntimeId() -join ','
@@ -560,7 +571,7 @@ function Format-NativeShellExit($ExitCode) {
     return "$ExitCode ($hex, $kind)"
 }
 
-function Close-NativeShell([ValidateSet('First SeekImport shell','Reopened SeekImport shell','Library shell')][string]$Label, [Diagnostics.Stopwatch]$LaunchAge) {
+function Close-NativeShell([ValidateSet('First SeekImport shell','Reopened SeekImport shell','Library shell','Home shell')][string]$Label, [Diagnostics.Stopwatch]$LaunchAge) {
     $owned = [WindowsReleaseDesktop]::Owns($shell, $appPid)
     $foreground = [WindowsReleaseDesktop]::GetForegroundWindow() -eq $shell
     $state = "owned=$owned; foreground=$foreground"
@@ -589,6 +600,26 @@ function Close-NativeShell([ValidateSet('First SeekImport shell','Reopened SeekI
     }
     if ($LaunchAge.ElapsedMilliseconds -ge 120000) { throw "$label exit cannot be distinguished from watchdog cleanup." }
     Write-Host "Release UI: $label exited normally with native status $exit after WM_CLOSE in $($closeAge.ElapsedMilliseconds) ms."
+}
+
+function Has-EmptyHomePlayer($Root, [int]$ExpectedPid) {
+    $button = [Windows.Automation.ControlType]::Button
+    $text = [Windows.Automation.ControlType]::Text
+    if (-not (Get-Control $Root $button '打开视频') -or
+        -not (Get-Control $Root $text '按 Ctrl + O 选择本地视频') -or
+        -not (Get-Control $Root $text '选择文件后将使用 Windows 系统解码器播放。')) { return $false }
+    $condition = [Windows.Automation.AndCondition]::new([Windows.Automation.Condition[]]@(
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, $button),
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, '关闭视频')
+    ))
+    $close = $Root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)
+    return $close.Count -eq 1 -and $close[0].Current.ProcessId -eq $ExpectedPid -and
+        -not $close[0].Current.IsEnabled -and -not $close[0].Current.IsOffscreen
+}
+function Assert-UnwrittenHomeProfile([string[]]$Roots, [string]$Context) {
+    foreach ($root in $Roots) {
+        if (Test-Path -LiteralPath $root) { throw "Home player created a Viora app-data root $Context." }
+    }
 }
 
 # Only the known disposable child trace is eligible, and only complete fixed tokens leave this reader.
@@ -714,6 +745,78 @@ try {
         } catch {
             throw "SeekImport UI: $($_.Exception.Message)"
         }
+    } elseif ($homeScenario) {
+        # App code can consult Windows known folders rather than LOCALAPPDATA.
+        # Inspect only the exact Viora roots on the isolated hosted runner.
+        $homeRoots = @(
+            (Join-Path $scratch 'Local\Viora.Native.Windows'), (Join-Path $scratch 'Local\Viora.NativePreview'),
+            (Join-Path $known 'Viora.Native.Windows'), (Join-Path $known 'Viora.NativePreview')
+        )
+        Assert-UnwrittenHomeProfile $homeRoots 'before the test'
+        if ($PlayHomeFixture) { [IO.File]::WriteAllBytes($sample, $clip) }
+        $exe = Join-Path $stage 'Viora.Native.Windows.exe'
+        $launchAge = [Diagnostics.Stopwatch]::StartNew()
+        $job = [WindowsReleaseDesktop+Launch]::new($exe, $stage, $scratch)
+        $appPid = $job.Process.Id
+        $shell = Wait-For 'ordinary Release Home shell' 20000 { Get-ExactWindow 'Viora · 原生预览' }
+        $shellUi = [Windows.Automation.AutomationElement]::FromHandle($shell)
+        $button = [Windows.Automation.ControlType]::Button
+        $open = Wait-For 'localized Home Open Video button' 5000 { Get-Control $shellUi $button '打开视频' }
+        if ($open.Current.ProcessId -ne $appPid -or (Get-ExactWindow 'Viora · 本地播放预览')) {
+            throw 'Expected the owned Home button and no existing local player before input.'
+        }
+        $initial = [WindowsReleaseDesktop]::Windows()
+        if ($Scenario -eq 'HomeButton') {
+            Focus-Control 'localized Home Open Video' $shell $open
+            if (-not [WindowsReleaseDesktop]::OwnsLibraryKeyboard($shell, $appPid)) {
+                throw 'The Home shell lost native keyboard focus; no Space sent.'
+            }
+            Write-Host 'Release Home UI: one Space on the exact focused Open Video button'
+            [WindowsReleaseDesktop]::ActivateFocusedButton($shell, $appPid, [IntPtr]::Zero)
+        } else {
+            $homeNav = Wait-For 'localized Home navigation button' 3000 { Get-Control $shellUi $button '首页' }
+            if ($homeNav.Current.ProcessId -ne $appPid) { throw 'Home navigation is not process-owned.' }
+            Focus-Control 'Home navigation before shortcut' $shell $homeNav
+            Write-Host 'Release Home UI: one Ctrl+O from the exact owned Home shell'
+            [WindowsReleaseDesktop]::OpenHomeShortcut($shell, $appPid)
+        }
+        try {
+            $player = Wait-For 'separate native player window opened from Home' 10000 { Get-ExactWindow 'Viora · 本地播放预览' }
+        } catch { Write-OwnedWindowDiagnostic; throw }
+        if ($player -eq $shell -or $player -in $initial) { throw 'Expected a newly opened native Home player window.' }
+
+        if ($PlayHomeFixture) {
+            Select-OwnedFile $player $initial $sample
+            $null = [WindowsReleaseDesktop]::ShowWindow($player, 3)
+            $null = [WindowsReleaseDesktop]::SetForegroundWindow($player)
+            Wait-Color 'B' 8000
+            Write-Host 'Release Home UI: decoded visible synthetic blue chapter'
+        } else {
+            $picker = Get-OwnedFilePicker $player $initial
+            Write-Host 'Release Home UI: exact player-owned system picker; one Escape and no file selection'
+            [WindowsReleaseDesktop]::CancelHomePicker($picker, $appPid, $player)
+            $null = Wait-For 'owner-bound Home picker dismissed without selection' 8000 {
+                $picker -notin [WindowsReleaseDesktop]::Windows() -and
+                [WindowsReleaseDesktop]::GetForegroundWindow() -eq $player
+            }
+            $playerUi = [Windows.Automation.AutomationElement]::FromHandle($player)
+            $null = Wait-For 'Home player unchanged empty prompt after Cancel' 4000 {
+                Has-EmptyHomePlayer $playerUi $appPid
+            }
+            Assert-UnwrittenHomeProfile $homeRoots 'after Cancel'
+        }
+        if ([WindowsReleaseDesktop]::GetForegroundWindow() -ne $player -or
+            -not [WindowsReleaseDesktop]::Close($player, $appPid)) {
+            throw 'Could not close the exact owned foreground Home player.'
+        }
+        $null = Wait-For 'same original Home shell and Open Video button' 6000 {
+            $player -notin [WindowsReleaseDesktop]::Windows() -and
+            [WindowsReleaseDesktop]::GetForegroundWindow() -eq $shell -and
+            [WindowsReleaseDesktop]::Owns($shell, $appPid) -and
+            ($null -ne (Get-Control $shellUi $button '打开视频'))
+        }
+        Close-NativeShell 'Home shell' $launchAge
+        if (-not $PlayHomeFixture) { Assert-UnwrittenHomeProfile $homeRoots 'after normal Home exit' }
     } else {
         [IO.File]::WriteAllBytes($sample, $clip)
         $libraryExe = Join-Path $stage 'Viora.Native.Windows.exe'
@@ -835,6 +938,11 @@ try {
     Remove-Item -LiteralPath $scratch -Recurse -Force
 }
 if ($Scenario -eq 'SeekImport') { Write-Output 'viora_winui_release_seek_import=passed' }
+elseif ($homeScenario) {
+    $entry = if ($Scenario -eq 'HomeButton') { 'button' } else { 'shortcut' }
+    $result = if ($PlayHomeFixture) { 'playback' } else { 'cancel' }
+    Write-Output "viora_winui_release_home_${entry}_${result}=passed"
+}
 elseif ($TraceOwnedLibraryStages) {
     if (-not $traceRecorded) { throw 'Expected the exact owned Library entry marker after the diagnostic run.' }
     Write-Output 'viora_winui_library_stage_diagnostic=completed'
