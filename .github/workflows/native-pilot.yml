@@ -291,12 +291,14 @@ jobs:
               'staleExactRowAndAbaCannotModifyADifferentDraft',
               'successfulPublicationMustBeRereadAndFailedRenameKeepsPriorFile',
               'sharedRustDraftContractRunsThroughTvJni',
+              'moveSwapsOnlyAdjacentUuidsAndKeepsExactFocusAndDurableOrder',
+              'impossibleStaleAndFailedMovesDoNotReplaceTheExistingFile',
           }
-          if (suite.tag != 'testsuite' or suite.get('name') != name or suite.get('tests') != '6'
-              or len(cases) != 6 or {case.get('name') for case in cases} != required
+          if (suite.tag != 'testsuite' or suite.get('name') != name or suite.get('tests') != str(len(required))
+              or len(cases) != len(required) or {case.get('name') for case in cases} != required
               or any(suite.get(key) != '0' for key in ('failures', 'errors', 'skipped'))
               or any(case.find(field) is not None for case in cases for field in ('failure', 'error', 'skipped'))):
-              raise SystemExit('Expected all six isolated TV provider draft store cases to pass.')
+              raise SystemExit('Expected all isolated TV provider draft store cases to pass.')
           print('VIORA_TV_PROVIDER_DRAFT_STORE: bounded local storage, exact identity and atomic read-back verified.')
           PYTHON
       - name: Verify first nonblank frame in Android TV emulator
