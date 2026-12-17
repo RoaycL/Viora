@@ -539,9 +539,28 @@ function Wait-LibraryFirstBlue {
 function Wait-HomeFixtureFrames([IntPtr]$Window, [int]$ExpectedPid) {
     # The first blue chapter is only 2s. If the runner misses it or the
     # following green, accept another known forward pair, never a timer alone.
-    $first = Wait-For 'first owned Home fixture chapter' 10000 {
-        if ([WindowsReleaseDesktop]::Color($Window, $ExpectedPid, 'B')) { 'blue' }
-        elseif ([WindowsReleaseDesktop]::Color($Window, $ExpectedPid, 'G')) { 'green' }
+    # Classify the existing captures separately: Blue is read first and
+    # Green runs only when Blue did not match. Neither probe reads pixels.
+    $blueProbe = $null
+    $greenProbe = $null
+    try {
+        $blueProbe = [WindowsReleaseDesktop+ColorFailureProbe]::new()
+        $greenProbe = [WindowsReleaseDesktop+ColorFailureProbe]::new()
+    } catch {}
+    try {
+        $first = Wait-For 'first owned Home fixture chapter' 10000 {
+            if ([WindowsReleaseDesktop]::Color($Window, $ExpectedPid, 'B', $blueProbe)) { 'blue' }
+            elseif ([WindowsReleaseDesktop]::Color($Window, $ExpectedPid, 'G', $greenProbe)) { 'green' }
+        }
+    } catch {
+        if ($_.Exception.Message -ceq 'Timed out: first owned Home fixture chapter.') {
+            try {
+                $blueBins = if ($null -eq $blueProbe) { 'unavailable' } else { $blueProbe.Summary() }
+                $greenBins = if ($null -eq $greenProbe) { 'unavailable' } else { $greenProbe.Summary() }
+                Write-Host "Release UI: Home first-chapter probe B-attempts=[$blueBins] G-attempts=[$greenBins]"
+            } catch {}
+        }
+        throw # Preserve the original failure and do not sample again.
     }
     $second = Wait-For 'distinct next owned Home fixture chapter' 10000 {
         if ($first -eq 'blue') {
