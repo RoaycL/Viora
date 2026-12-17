@@ -2,6 +2,7 @@ package com.viora.nativeplayer.tv;
 
 import android.app.Activity;
 import android.app.Instrumentation;
+import android.os.Handler;
 import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.KeyCharacterMap;
@@ -27,7 +28,9 @@ import java.security.MessageDigest;
 import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 /** Disposable TV emulator only. Observe Media3 selection and decoder output, not audible sound. */
@@ -58,7 +61,7 @@ final class AudioSwitchSmoke {
         return clip;
     }
 
-    void verify(boolean switchTrack) throws Exception {
+    void verify(boolean switchTrack, StringBuilder boundaryTrace) throws Exception {
         runner.runOnMainSync(() -> {
             // Do not let slow emulator input turn this into an end-of-clip test.
             video.getPlayer().setRepeatMode(Player.REPEAT_MODE_ONE);
@@ -76,7 +79,7 @@ final class AudioSwitchSmoke {
         awaitAudio("en", false);
         if (!switchTrack) return;
         verifyShortcutTrackPolicy();
-        verifyKeyboardShortcut();
+        verifyKeyboardShortcut(boundaryTrace);
 
         // Enter the controls from the picture. Neither force focus nor call performClick.
         for (int i = 0; i < 4 && !ui(this::onGear); i++) press(KeyEvent.KEYCODE_DPAD_DOWN);
@@ -134,14 +137,34 @@ final class AudioSwitchSmoke {
         }
     }
 
-    private void verifyKeyboardShortcut() throws Exception {
+    private void verifyKeyboardShortcut(StringBuilder boundaryTrace) throws Exception {
         var player = (ExoPlayer) ui(video::getPlayer);
         long deadline = SystemClock.uptimeMillis() + 4_000;
         while (ui(player::getCurrentPosition) < 250 && SystemClock.uptimeMillis() < deadline) {
             SystemClock.sleep(30);
         }
         runner.runOnMainSync(player::pause);
-        long pausedAt = ui(player::getCurrentPosition);
+        final long pausedAt;
+        if (boundaryTrace == null) {
+            pausedAt = ui(player::getCurrentPosition);
+        } else {
+            var pauseAcknowledged = new CountDownLatch(1);
+            long immediatePause = ui(() -> {
+                // Sample in the original next UI turn, before posting our bookkeeping fence.
+                long immediate = player.getCurrentPosition();
+                boundaryTrace.append("pauseRequestedMs=").append(boundedFixturePosition(immediate));
+                postPlaybackBoundary(player, pauseAcknowledged);
+                return immediate;
+            });
+            awaitPlaybackBoundary(pauseAcknowledged, "pause");
+            pausedAt = ui(() -> {
+                long position = player.getCurrentPosition();
+                boundaryTrace.append("; pauseAckMs=").append(boundedFixturePosition(position))
+                        .append(" pauseAckDeltaMs=").append(boundedDrift(position - immediatePause));
+                captureBoundary(boundaryTrace, "pauseAck", player, position);
+                return position;
+            });
+        }
         if (pausedAt < 250 || !ui(video::isFocused) || !ui(owner::hasWindowFocus)) {
             throw new IllegalStateException("A test needs the focused TV picture at a nonzero paused position");
         }
@@ -164,6 +187,7 @@ final class AudioSwitchSmoke {
             throw new IllegalStateException("A repeat, release, modifier, fallback or non-keyboard input changed audio");
         }
         var beforeA = new AtomicReference<>("unavailable");
+        var pairProcessed = boundaryTrace == null ? null : new CountDownLatch(1);
         if (!ui(() -> {
             // Two separate presses, no player callback or main-loop turn between them.
             long first = SystemClock.uptimeMillis() - 1;
@@ -176,20 +200,73 @@ final class AudioSwitchSmoke {
             boolean accepted = acceptedFirst && acceptedSecond && firstJapanese && "en".equals(requestedAudio(player)) &&
                     pausedPicture(player, pausedAt);
             if (accepted) beforeA.set(describeAudio(player, pausedAt));
+            if (pairProcessed != null) {
+                boundaryTrace.append("; pairKeys=").append(acceptedFirst).append('/').append(acceptedSecond)
+                        .append(" firstJa=").append(firstJapanese);
+                captureBoundary(boundaryTrace, "pairImmediate", player, pausedAt);
+                if (accepted) postPlaybackBoundary(player, pairProcessed);
+            }
             return accepted;
         })) throw new IllegalStateException("Two fresh A presses did not cycle en to ja to en in one UI turn");
+        if (pairProcessed != null) {
+            awaitPlaybackBoundary(pairProcessed, "pair");
+            if (!ui(() -> {
+                captureBoundary(boundaryTrace, "pairProcessed", player, pausedAt);
+                return pausedPicture(player, pausedAt) && "en".equals(requestedAudio(player));
+            })) throw new IllegalStateException("Processed A pair changed the settled paused picture or lost English");
+        }
         pressKeyboardA();
+        var injectedProcessed = boundaryTrace == null ? null : new CountDownLatch(1);
         String failed = ui(() -> {
             String reason = injectedAProblem(player, pausedAt);
+            if (injectedProcessed != null) {
+                captureBoundary(boundaryTrace, "injectedImmediate", player, pausedAt);
+                postPlaybackBoundary(player, injectedProcessed);
+            }
             return reason == null ? null : "After injected A: " + reason +
                     "; before=" + beforeA.get() + "; after=" + describeAudio(player, pausedAt);
         });
+        String processedFailure = null;
+        if (injectedProcessed != null) {
+            awaitPlaybackBoundary(injectedProcessed, "injected A");
+            processedFailure = ui(() -> {
+                captureBoundary(boundaryTrace, "injectedProcessed", player, pausedAt);
+                return injectedAProblem(player, pausedAt);
+            });
+        }
         if (failed != null) throw new IllegalStateException(failed);
+        if (processedFailure != null) throw new IllegalStateException("Processed injected A: " + processedFailure);
         runner.runOnMainSync(player::play);
         awaitAudio("ja", true, false);
         pressKeyboardA();
         awaitAudio("en", true, false);
         if (!ui(video::isFocused)) throw new IllegalStateException("A moved focus off the picture");
+    }
+
+    // The no-op runs after commands already posted to Media3's playback looper. Its
+    // prior UI acknowledgements are posted before the next UI sample. This is a queue
+    // boundary, not a claim that a renderer has finished all asynchronous work.
+    private static void postPlaybackBoundary(ExoPlayer player, CountDownLatch completed) {
+        var looper = player.getPlaybackLooper();
+        if (looper == android.os.Looper.myLooper() || !new Handler(looper).post(completed::countDown)) {
+            throw new IllegalStateException("Media3 playback boundary could not be posted");
+        }
+    }
+
+    private static void awaitPlaybackBoundary(CountDownLatch completed, String phase) throws InterruptedException {
+        if (!completed.await(1, TimeUnit.SECONDS)) {
+            throw new IllegalStateException("Media3 playback boundary timed out: " + phase);
+        }
+    }
+
+    private void captureBoundary(StringBuilder trace, String name, ExoPlayer player, long pausedAt) {
+        String state = describeAudio(player, pausedAt);
+        trace.append("; ").append(name).append('[').append(state).append(']');
+        if ("unavailable".equals(state)) throw new IllegalStateException("Unobserved Media3 state: " + name);
+    }
+
+    private static long boundedFixturePosition(long position) {
+        return Math.max(-1, Math.min(10_001, position));
     }
 
     // The original pausedPicture predicate and expected Japanese selection, in the same order.

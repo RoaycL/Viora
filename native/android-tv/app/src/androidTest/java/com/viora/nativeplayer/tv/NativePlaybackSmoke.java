@@ -227,10 +227,22 @@ public final class NativePlaybackSmoke extends Instrumentation {
             }
             if (audioPhase != null) {
                 phase = "Media3 audio selection";
-                require("verify".equals(audioPhase) && subtitlePhase == null &&
+                boolean boundary = "verify-boundary".equals(audioPhase);
+                require(("verify".equals(audioPhase) || boundary) && subtitlePhase == null &&
                         downloadPhase == null && handoffPort == null, "expected an isolated audio probe");
-                verifyAudioSwitch();
-                result.putString("viora_audio_switch", "passed");
+                var boundaryTrace = boundary ? new StringBuilder() : null;
+                try {
+                    verifyAudioSwitch(boundaryTrace);
+                } catch (Exception failure) {
+                    if (boundaryTrace == null) throw failure;
+                    throw new IllegalStateException(failure.getMessage() + "; boundary: " + boundaryTrace, failure);
+                }
+                if (boundary) {
+                    result.putString("viora_audio_boundary", "passed");
+                    result.putString("viora_audio_boundary_trace", boundaryTrace.toString());
+                } else {
+                    result.putString("viora_audio_switch", "passed");
+                }
                 finish(Activity.RESULT_OK, result);
                 return;
             }
@@ -1464,7 +1476,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
         }
     }
 
-    private void verifyAudioSwitch() throws Exception {
+    private void verifyAudioSwitch(StringBuilder boundaryTrace) throws Exception {
         var media = Files.createTempFile(getTargetContext().getFilesDir().toPath(), "viora-audio-", ".mp4");
         try {
             try (var encoded = getContext().getAssets().open("audio-switch.mp4.b64")) {
@@ -1480,7 +1492,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                     var view = (PlayerView) playback.findViewById(R.id.video);
                     awaitPlaybackControls(playback, view, true, Player.STATE_READY);
                     var audio = new AudioSwitchSmoke(this, playback, view);
-                    audio.verify(first);
+                    audio.verify(first, first ? boundaryTrace : null);
                     sendBackPress();
                     awaitPlaybackControls(playback, view, false, Player.STATE_READY);
                     sendBackPress();
