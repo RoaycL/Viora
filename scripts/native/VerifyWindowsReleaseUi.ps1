@@ -640,7 +640,16 @@ function Close-NativeShell([ValidateSet('First SeekImport shell','Reopened SeekI
             try { $guiThread = $job.ObserveCloseGuiThread() }
             catch { $guiThread = 'unavailable:thread-observation-error' }
         }
-        throw "$label accepted WM_CLOSE but did not exit within 6000 ms; $state; ownedAfter=$afterOwned; closeGuiThread=$guiThread."
+        $windowEvidence = ''
+        if ($TestPreviewFallback -and $label -ceq 'First SeekImport shell') {
+            $guiWindows = 'unavailable:thread-not-running'
+            if ($guiThread -ceq 'still-running') {
+                try { $guiWindows = $job.ObserveCloseGuiWindows() }
+                catch { $guiWindows = 'unavailable:window-observation-error' }
+            }
+            $windowEvidence = "; closeGuiWindows=$guiWindows"
+        }
+        throw "$label accepted WM_CLOSE but did not exit within 6000 ms; $state; ownedAfter=$afterOwned; closeGuiThread=$guiThread$windowEvidence."
     }
     $exit = Format-NativeShellExit $code
     if ($code -ne 0) {

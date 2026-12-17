@@ -59,6 +59,8 @@ public static partial class WindowsReleaseDesktop
     private static extern uint GetProcessId(SafeWaitHandle process);
     [DllImport("kernel32")]
     private static extern uint GetProcessIdOfThread(SafeWaitHandle thread);
+    [DllImport("kernel32")]
+    private static extern uint GetThreadId(SafeWaitHandle thread);
     [DllImport("kernel32", SetLastError = true)]
     private static extern SafeWaitHandle OpenThread(uint access, bool inherit, uint threadId);
     [DllImport("kernel32", SetLastError = true)]
@@ -71,6 +73,7 @@ public static partial class WindowsReleaseDesktop
     private static extern bool CreateProcess(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit,
         int flags, IntPtr env, string cwd, ref Startup si, out Child child);
     [DllImport("user32")] private static extern bool EnumWindows(Enumerate read, IntPtr arg);
+    [DllImport("user32")] private static extern bool EnumThreadWindows(uint thread, Enumerate read, IntPtr arg);
     [DllImport("user32")] private static extern bool EnumChildWindows(IntPtr parent, Enumerate read, IntPtr arg);
     [DllImport("user32")] private static extern bool GetGUIThreadInfo(int thread, ref GuiThread info);
     [DllImport("user32")] private static extern int GetDlgCtrlID(IntPtr hwnd);
@@ -262,6 +265,73 @@ public static partial class WindowsReleaseDesktop
             return ClassifyCloseGuiWait(WaitForSingleObject(thread, 0));
         }
 
+        // Failure evidence only. Never inspect desktop-wide windows or fetch text.
+        public string ObserveCloseGuiWindows()
+        {
+            var thread = closeGuiThread;
+            if (thread == null || thread.IsClosed || thread.IsInvalid ||
+                nativeProcess == null || nativeProcess.IsClosed || nativeProcess.IsInvalid)
+                return "unavailable:no-owned-thread";
+            uint pid = GetProcessId(nativeProcess);
+            uint tid = GetThreadId(thread);
+            if (!CloseThreadIsLive(thread, pid, tid)) return "unavailable:thread-no-longer-owned";
+
+            var summary = new CloseWindowSummary();
+            var age = Stopwatch.StartNew();
+            int visited = 0;
+            bool capped = false, changed = false, fault = false;
+            var name = new StringBuilder(64);
+            bool ended = EnumThreadWindows(tid, (hwnd, _) =>
+            {
+                try
+                {
+                    if (visited >= CloseWindowSummary.Limit || age.ElapsedMilliseconds >= 50)
+                    {
+                        capped = true;
+                        return false;
+                    }
+                    visited++;
+                    if (!OwnsCloseWindow(hwnd, pid, tid))
+                    {
+                        changed = true;
+                        return true;
+                    }
+                    name.Length = 0;
+                    var kind = ClassifyCloseWindow(GetClassName(hwnd, name, name.Capacity) > 0 ? name.ToString() : null);
+                    bool shown = IsWindowVisible(hwnd);
+                    if (OwnsCloseWindow(hwnd, pid, tid)) summary.Add(shown, kind);
+                    else changed = true;
+                    return true;
+                }
+                catch (Exception)
+                {
+                    fault = true;
+                    return false; // Do not unwind managed exceptions into User32.
+                }
+            }, IntPtr.Zero);
+
+            if (!CloseThreadIsLive(thread, pid, tid)) return "unavailable:thread-no-longer-owned";
+            if (fault) return "unavailable:window-sample-error";
+            if (capped || age.ElapsedMilliseconds >= 50) return summary.Describe("capped");
+            if (changed) return summary.Describe("changing");
+            if (visited == 0) return summary.Describe("none-reported");
+            return ended ? summary.Describe("sampled") : "unavailable:enumeration-stopped";
+        }
+
+        private bool CloseThreadIsLive(SafeWaitHandle thread, uint pid, uint tid)
+        {
+            return pid != 0 && tid != 0 && GetProcessIdOfThread(thread) == pid &&
+                GetThreadId(thread) == tid && WaitForSingleObject(thread, 0) == 258 &&
+                WaitForSingleObject(nativeProcess, 0) == 258;
+        }
+
+        private static bool OwnsCloseWindow(IntPtr hwnd, uint pid, uint tid)
+        {
+            int owner;
+            int thread = GetWindowThreadProcessId(hwnd, out owner);
+            return hwnd != IntPtr.Zero && thread != 0 && unchecked((uint)thread) == tid && unchecked((uint)owner) == pid;
+        }
+
         public void Dispose()
         {
             if (watchdog != null) { watchdog.Dispose(); watchdog = null; }
@@ -294,6 +364,47 @@ public static partial class WindowsReleaseDesktop
             case 258: return "still-running";
             case uint.MaxValue: return "unavailable:thread-wait-failed";
             default: return "unavailable:unexpected-thread-wait";
+        }
+    }
+
+    internal enum CloseWindowKind { Shell, Dialog, Ole, Other, Unknown }
+
+    internal static CloseWindowKind ClassifyCloseWindow(string name)
+    {
+        switch (name)
+        {
+            case "WinUIDesktopWin32WindowClass": return CloseWindowKind.Shell;
+            case "#32770": return CloseWindowKind.Dialog;
+            case "OleMainThreadWndClass": case "OleDdeWndClass": return CloseWindowKind.Ole;
+            case null: case "": return CloseWindowKind.Unknown;
+            default: return CloseWindowKind.Other;
+        }
+    }
+
+    internal sealed class CloseWindowSummary
+    {
+        internal const int Limit = 8;
+        private int shown, hidden, shell, dialog, ole, other, unknown;
+
+        internal void Add(bool visible, CloseWindowKind kind)
+        {
+            if (shown + hidden >= Limit) return;
+            if (visible) shown++; else hidden++;
+            switch (kind)
+            {
+                case CloseWindowKind.Shell: shell++; break;
+                case CloseWindowKind.Dialog: dialog++; break;
+                case CloseWindowKind.Ole: ole++; break;
+                case CloseWindowKind.Other: other++; break;
+                default: unknown++; break;
+            }
+        }
+
+        internal string Describe(string state)
+        {
+            return string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                "{0}:shown={1},hidden={2},shell={3},dialog={4},ole={5},other={6},unknown={7}",
+                state, shown, hidden, shell, dialog, ole, other, unknown);
         }
     }
 
