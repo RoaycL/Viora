@@ -31,7 +31,7 @@
 
 `python3 scripts/native/verify_artifact.py android-tv <native.apk>` 或
 `python3 scripts/native/verify_artifact.py windows <app-directory-or-zip> --windows-exe Viora.Native.Windows.exe`
-会在预期原生入口缺失、产物为空或存在已知 Flutter 引擎及资源标记时失败。此检查基于文件列表，不替代签名、安装、功能和真机验证。
+会在预期原生入口缺失、产物为空或存在已知 Flutter 引擎及资源标记时失败。Windows 原生 Viora 应用目录还必须在根目录包含非空的 App.xbf 和 PlayerWindow.xbf，不能用改名或嵌套副本替代。检查采用同一目录结构的 ZIP 或 MSIX 时，可以加上 `--require-winui-xbf`。此检查基于文件列表，不替代签名、安装、功能和真机验证。
 
 ### 本地文件冒烟
 

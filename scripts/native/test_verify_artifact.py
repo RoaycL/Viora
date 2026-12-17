@@ -1,9 +1,10 @@
+import stat
 import tempfile
 import unittest
 from pathlib import Path
-from zipfile import ZipFile
+from zipfile import ZipFile, ZipInfo
 
-from verify_artifact import check_artifact
+from verify_artifact import VIORA_WINDOWS_EXE, WINDOWS_XBF, check_artifact
 
 
 class PackagingTests(unittest.TestCase):
@@ -35,11 +36,84 @@ class PackagingTests(unittest.TestCase):
         app = self.root / "app"
         app.mkdir()
         (app / exe).write_bytes(b"test")
+        for xbf in WINDOWS_XBF:
+            (app / xbf).write_bytes(b"test")
         self.assertEqual(check_artifact(app, "windows", exe), [])
         (app / "Flutter_Windows.DLL").touch()
         self.assertIn("Flutter runtime marker", check_artifact(app, "windows", exe)[0])
         incomplete = self.zip("legacy.zip", {"release/viora.exe": b"test"})
         self.assertIn(exe, check_artifact(incomplete, "windows", exe)[0])
+
+    def test_native_windows_directory_rejects_publish_missing_or_empty_xbf(self):
+        app = self.root / "published"
+        app.mkdir()
+        (app / VIORA_WINDOWS_EXE).write_bytes(b"exe")
+        (app / "viora_core.dll").write_bytes(b"rust")
+        (app / "resources.pri").write_bytes(b"pri")  # PRI is not a stand-in for XBFs.
+        errors = check_artifact(app, "windows", VIORA_WINDOWS_EXE, require_rust=True)
+        self.assertEqual(len(errors), 2)
+        for xbf in WINDOWS_XBF:
+            self.assertTrue(any(xbf in error for error in errors))
+        (app / "App.xbf").write_bytes(b"app")
+        (app / "PlayerWindow.xbf").touch()
+        errors = check_artifact(app, "windows", VIORA_WINDOWS_EXE, require_rust=True)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("PlayerWindow.xbf", errors[0])
+        (app / "PlayerWindow.xbf").write_bytes(b"player")
+        self.assertEqual(check_artifact(app, "windows", VIORA_WINDOWS_EXE, require_rust=True), [])
+        (app / "backup").mkdir()
+        (app / "backup" / "APP.XBF").write_bytes(b"wrong")
+        self.assertIn("App.xbf", check_artifact(app, "windows", VIORA_WINDOWS_EXE)[0])
+
+    def test_winui_archives_need_exact_root_members_when_requested(self):
+        stage = {VIORA_WINDOWS_EXE: b"exe", "App.xbf": b"app", "PlayerWindow.xbf": b"player"}
+        for suffix in ("zip", "msix"):
+            with self.subTest(suffix=suffix):
+                valid = self.zip(f"stage.{suffix}", stage)
+                self.assertEqual(check_artifact(valid, "windows", VIORA_WINDOWS_EXE, require_winui_xbf=True), [])
+        nested_exe = self.zip("nested-exe.zip", {**stage, f"backup/{VIORA_WINDOWS_EXE}": b"wrong"})
+        self.assertIn(VIORA_WINDOWS_EXE, check_artifact(
+            nested_exe, "windows", VIORA_WINDOWS_EXE, require_winui_xbf=True)[0])
+        without_app = {k: v for k, v in stage.items() if k != "App.xbf"}
+        for alias in ("app.xbf", "assets/App.xbf", "./App.xbf", "/App.xbf",
+                      r"nested\App.xbf", "App.xbf.", "App.xbf:alternate", "C:App.xbf"):
+            with self.subTest(alias=alias):
+                replacement = self.zip("replacement.zip", {**without_app, alias: b"wrong"})
+                self.assertIn("App.xbf", check_artifact(
+                    replacement, "windows", VIORA_WINDOWS_EXE, require_winui_xbf=True)[0])
+                duplicate = self.zip("duplicate.zip", {**stage, alias: b"wrong"})
+                self.assertIn("App.xbf", check_artifact(
+                    duplicate, "windows", VIORA_WINDOWS_EXE, require_winui_xbf=True)[0])
+        for alias in ("App.xbf/", "APp.XBF/child"):
+            with self.subTest(alias=alias):
+                conflicting = self.zip("directory.zip", {**stage, alias: b""})
+                self.assertIn("App.xbf", check_artifact(
+                    conflicting, "windows", VIORA_WINDOWS_EXE, require_winui_xbf=True)[0])
+
+    def test_winui_archives_reject_duplicate_members_and_symlink_placeholders(self):
+        stage = {VIORA_WINDOWS_EXE: b"exe", "App.xbf": b"app", "PlayerWindow.xbf": b"player"}
+        duplicate = self.zip("same-name.zip", stage)
+        with ZipFile(duplicate, "a") as output:
+            with self.assertWarns(UserWarning):
+                output.writestr("App.xbf", b"second App XBF")
+        self.assertIn("App.xbf", check_artifact(
+            duplicate, "windows", VIORA_WINDOWS_EXE, require_winui_xbf=True)[0])
+        link = ZipInfo("App.xbf")
+        link.create_system = 3
+        link.external_attr = (stat.S_IFLNK | 0o777) << 16
+        archive = self.zip("link.zip", {k: v for k, v in stage.items() if k != "App.xbf"})
+        with ZipFile(archive, "a") as output:
+            output.writestr(link, b"not-the-app.xbf")
+        self.assertIn("App.xbf", check_artifact(
+            archive, "windows", VIORA_WINDOWS_EXE, require_winui_xbf=True)[0])
+
+    def test_legacy_archive_and_custom_exe_remain_generic_without_opt_in(self):
+        archive = self.zip("legacy-layout.zip", {f"folder/{VIORA_WINDOWS_EXE}": b"exe"})
+        self.assertEqual(check_artifact(archive, "windows", VIORA_WINDOWS_EXE), [])
+        app = self.root / "other"
+        app.mkdir()
+        (app / "Other.exe").write_bytes(b"exe")
+        self.assertEqual(check_artifact(app, "windows", "Other.exe"), [])
 
     def test_windows_rejects_mixed_native_and_stable_output(self):
         exe = "Viora.Native.Windows.exe"

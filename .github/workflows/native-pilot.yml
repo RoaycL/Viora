@@ -779,7 +779,8 @@ jobs:
                      'Viora.Native.Windows.runtimeconfig.json','Viora.Native.Windows.runtimeconfig.dev.json',
                      'Viora.Native.Windows.exe.manifest','app.manifest','viora_core.dll','coreclr.dll','hostfxr.dll',
                      'hostpolicy.dll','Microsoft.UI.Xaml.dll','Microsoft.WindowsAppRuntime.dll','WinRT.Runtime.dll',
-                     'resources.pri','App.xbf','PlayerWindow.xbf','Assets/Fonts/MiSans-400.ttf','Assets/Fonts/MiSans-700.ttf')
+                     'resources.pri','Viora.Native.Windows.pri','Microsoft.UI.Xaml.Controls.pri',
+                     'App.xbf','PlayerWindow.xbf','Assets/Fonts/MiSans-400.ttf','Assets/Fonts/MiSans-700.ttf')
           $added = 0
           $removed = 0
           $changed = 0
