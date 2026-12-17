@@ -44,7 +44,13 @@ public sealed partial class PlayerWindow : Window
         _getSeekStepMs = getSeekStepMs;
         _getSubtitleChoice = getSubtitleChoice;
         _remember = remember;
+#if VIORA_CI_LOCAL_PLAYER_STAGES
+        LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.XamlInitializeEnter);
+#endif
         InitializeComponent();
+#if VIORA_CI_LOCAL_PLAYER_STAGES
+        LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.XamlInitializeReturn);
+#endif
         try { SeekPosition.CheckAbi(); }
         catch (Exception failure) when (failure is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
         {
@@ -60,25 +66,45 @@ public sealed partial class PlayerWindow : Window
             new PointerEventHandler((_, _) => CancelPreview()), true);
     }
 
+#if VIORA_CI_LOCAL_PLAYER_STAGES
+    private bool _initialSurfaceLayoutTraced;
+#endif
+
     private void OnSurfaceSizeChanged(object sender, SizeChangedEventArgs args)
     {
+#if VIORA_CI_LOCAL_PLAYER_STAGES
+        bool initialLayout = !_initialSurfaceLayoutTraced;
+        _initialSurfaceLayoutTraced = true;
+        if (initialLayout) LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.FirstSurfaceLayoutEnter);
+#endif
         // app.dart: Windows uses a 2240-wide canvas, minimum scale 0.6.
         PreviewScale.ScaleX = PreviewScale.ScaleY = Math.Max(.6, args.NewSize.Width / 2240);
+#if VIORA_CI_LOCAL_PLAYER_STAGES
+        if (initialLayout) LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.FirstSurfaceLayoutReturn);
+#endif
     }
 
     private async void OpenFile(object sender, RoutedEventArgs args) => await ChooseFileAsync();
 
-    internal Task OpenFromShellAsync(string? selectedPath, LocalHistory.Video? replay) =>
-        ShellLocalOpen.DispatchAsync(
+    internal Task OpenFromShellAsync(string? selectedPath, LocalHistory.Video? replay)
+    {
+#if VIORA_CI_LOCAL_PLAYER_STAGES
+        LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.DispatchEnter);
+#endif
+        return ShellLocalOpen.DispatchAsync(
             canChoose: !_closed && OpenButton.IsEnabled,
             hasMedia: _player is not null || _source is not null,
             explicitSelection: selectedPath is not null || replay is not null,
             choose: () => ChooseFileAsync(selectedPath, replay));
+    }
 
     internal async Task ChooseFileAsync(string? selectedPath = null, LocalHistory.Video? replay = null)
     {
 #if DEBUG
         if (_httpsFixtureWindow) return;
+#endif
+#if VIORA_CI_LOCAL_PLAYER_STAGES
+        LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.ChooseFileEnter);
 #endif
         if (!OpenButton.IsEnabled || _closed) return;
         CancelPreview();
@@ -96,7 +122,13 @@ public sealed partial class PlayerWindow : Window
             if (selectedPath is null || request != _request) return;
 
             // Do not replace the playing file on picker cancellation or a failed lookup.
+#if VIORA_CI_LOCAL_PLAYER_STAGES
+            LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.StorageFileEnter);
+#endif
             var file = await StorageFile.GetFileFromPathAsync(selectedPath);
+#if VIORA_CI_LOCAL_PLAYER_STAGES
+            LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.StorageFileReturn);
+#endif
             if (request == _request) await ChooseStart(file, request, replay);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -108,6 +140,9 @@ public sealed partial class PlayerWindow : Window
                 FileNotFoundException => "文件已移动或删除，请重新选择。",
                 _ => "无法打开文件，请检查文件是否可读及 Windows 媒体组件是否可用。"
             };
+#if VIORA_CI_LOCAL_PLAYER_STAGES
+            LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.ChooseFileFailure);
+#endif
             Status.Text = $"{reason} (0x{ex.HResult:X8})";
         }
         finally

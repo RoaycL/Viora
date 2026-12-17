@@ -150,6 +150,9 @@ internal sealed partial class ShellWindow : Window
             _playerWindow?.Close();
         };
         Show(ShellPage.Home);
+#if VIORA_CI_LOCAL_PLAYER_STAGES
+        LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.ShellReady);
+#endif
     }
 
     private void AddPage(Panel parent, ShellPage page, Symbol glyph)
@@ -407,7 +410,16 @@ internal sealed partial class ShellWindow : Window
             list.ItemClick += (_, args) =>
             {
                 int index = list.Items.IndexOf(args.ClickedItem);
-                if (index >= 0 && index < _library.Paths.Count) OpenPlayer(_library.Paths[index]);
+                if (index >= 0 && index < _library.Paths.Count)
+                {
+#if VIORA_CI_LOCAL_PLAYER_STAGES
+                    LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.LibraryItemClickEnter);
+#endif
+                    OpenPlayer(_library.Paths[index]);
+#if VIORA_CI_LOCAL_PLAYER_STAGES
+                    LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.LibraryItemClickReturn);
+#endif
+                }
             };
             _view.Children.Add(list);
         }
@@ -662,14 +674,33 @@ internal sealed partial class ShellWindow : Window
     private void OpenPlayer(string? path = null, LocalHistory.Video? replay = null)
     {
         var window = _playerWindow ?? CreatePlayerWindow();
+#if VIORA_CI_LOCAL_PLAYER_STAGES
+        LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.ActivateEnter);
+#endif
         window.Activate();
+#if VIORA_CI_LOCAL_PLAYER_STAGES
+        LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.ActivateReturn);
+#endif
         // Check readiness on delivery, not before another queued open can start.
-        window.DispatcherQueue.TryEnqueue(async () => await window.OpenFromShellAsync(path, replay));
+#if VIORA_CI_LOCAL_PLAYER_STAGES
+        bool queued =
+#endif
+            window.DispatcherQueue.TryEnqueue(async () => await window.OpenFromShellAsync(path, replay));
+#if VIORA_CI_LOCAL_PLAYER_STAGES
+        LocalPlayerCrashStages.Mark(queued ? LocalPlayerCrashStages.Stage.DispatchAccepted :
+            LocalPlayerCrashStages.Stage.DispatchRejected);
+#endif
     }
 
     private PlayerWindow CreatePlayerWindow()
     {
+#if VIORA_CI_LOCAL_PLAYER_STAGES
+        LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.WindowCreateEnter);
+#endif
         var window = new PlayerWindow(() => _seekStepMs, Remember, () => _subtitleChoice);
+#if VIORA_CI_LOCAL_PLAYER_STAGES
+        LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.WindowCreateReturn);
+#endif
         _playerWindow = window;
         window.Closed += (_, _) =>
         {

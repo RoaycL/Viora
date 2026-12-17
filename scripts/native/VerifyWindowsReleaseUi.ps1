@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{64}\z')][string]$ExpectedStageTree,
     [ValidateSet('LocalFile', 'SeekImport')][string]$Scenario = 'LocalFile',
-    [switch]$TraceOwnedLibraryStowed
+    [switch]$TraceOwnedLibraryStowed,
+    [switch]$TraceOwnedLibraryStages
 )
 
 Set-StrictMode -Version Latest
@@ -17,7 +18,14 @@ if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion.Major 
 }
 if (Get-Process -Name 'Viora.Native.Windows' -ErrorAction SilentlyContinue) { throw 'Expected no other native Viora process.' }
 
-$stage = Join-Path $env:RUNNER_TEMP 'viora-native'
+if ($TraceOwnedLibraryStages -and ($Scenario -ne 'LocalFile' -or $TraceOwnedLibraryStowed -or
+    $env:GITHUB_JOB -cne 'windows-library-stages' -or $env:GITHUB_EVENT_NAME -cne 'pull_request' -or
+    $env:GITHUB_HEAD_REF -cne 'native/windows-android-tv')) {
+    throw 'Stage observation is only for the isolated same-repo draft Library diagnostic job.'
+}
+
+$stageName = if ($TraceOwnedLibraryStages) { 'viora-native-diagnostic' } else { 'viora-native' }
+$stage = Join-Path $env:RUNNER_TEMP $stageName
 # The caller has already run this inventory and verified the Release stage.
 $verify = Join-Path $PSScriptRoot 'VerifyWindowsStage.cs'
 $report = & dotnet run --no-restore --file $verify -- $stage '1.0.0.0'
@@ -583,10 +591,60 @@ function Close-NativeShell([ValidateSet('First SeekImport shell','Reopened SeekI
     Write-Host "Release UI: $label exited normally with native status $exit after WM_CLOSE in $($closeAge.ElapsedMilliseconds) ms."
 }
 
+# Only the known disposable child trace is eligible, and only complete fixed tokens leave this reader.
+function Read-OwnedLibraryStages([string]$ScratchRoot, [int]$ExpectedPid) {
+    if ($ExpectedPid -le 0 -or [IO.Path]::GetFileName($ScratchRoot) -cnotmatch '\Aviora-release-ui-[0-9a-f]{32}\z') {
+        throw 'Unexpected local-player trace identity.'
+    }
+    $reparse = [IO.FileAttributes]::ReparsePoint
+    $dir = Join-Path $ScratchRoot 'Temp'
+    $path = Join-Path $dir "viora-ci-local-player-stages-$ExpectedPid.log"
+    foreach ($parent in @($ScratchRoot, $dir)) {
+        $entry = Get-Item -LiteralPath $parent -Force
+        if (-not $entry.PSIsContainer -or ($entry.Attributes -band $reparse)) {
+            throw 'Unexpected local-player trace parent.'
+        }
+    }
+    $file = Get-Item -LiteralPath $path -Force
+    if ($file.PSIsContainer -or ($file.Attributes -band $reparse)) { throw 'Unexpected local-player trace file.' }
+    $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        $length = $stream.Length
+        if ($length -le 0 -or $length -gt 1024) { throw 'Unexpected local-player trace size.' }
+        $bytes = [byte[]]::new([int]$length)
+        $read = 0
+        while ($read -lt $bytes.Length) {
+            $part = $stream.Read($bytes, $read, $bytes.Length - $read)
+            if ($part -le 0) { throw 'Incomplete local-player trace.' }
+            $read += $part
+        }
+    } finally {
+        $stream.Dispose()
+    }
+    $payload = [Text.Encoding]::ASCII.GetString($bytes)
+    if (-not $payload.EndsWith("`n", [StringComparison]::Ordinal)) { throw 'Incomplete local-player stage token.' }
+    $rows = $payload.Substring(0, $payload.Length - 1).Split([char]10)
+    $known = @('ShellReady', 'LibraryItemClickEnter', 'WindowCreateEnter', 'XamlInitializeEnter',
+        'XamlInitializeReturn', 'FirstSurfaceLayoutEnter', 'FirstSurfaceLayoutReturn', 'WindowCreateReturn',
+        'ActivateEnter', 'ActivateReturn', 'DispatchAccepted', 'DispatchRejected', 'LibraryItemClickReturn',
+        'DispatchEnter', 'ChooseFileEnter', 'StorageFileEnter', 'StorageFileReturn', 'StartLocalMediaEnter',
+        'StartLocalMediaReturn', 'ChooseFileFailure')
+    if ($rows.Length -gt 32 -or $rows[0] -cne 'ShellReady' -or
+        @($rows | Where-Object { $_ -ceq 'ShellReady' }).Count -ne 1) {
+        throw 'Malformed local-player stage trace.'
+    }
+    foreach ($row in $rows) {
+        if ($known -cnotcontains $row) { throw 'Unknown local-player stage token.' }
+    }
+    $rows
+}
+
 $scratch = Join-Path $env:RUNNER_TEMP ("viora-release-ui-" + [Guid]::NewGuid().ToString('N'))
 $null = New-Item -Path $scratch -ItemType Directory
 $sample = Join-Path $scratch 'Viora offline synthetic chapters.mp4'
 $job = $null
+$tracePid = 0
+$traceRecorded = $false
 try {
     if ($Scenario -eq 'SeekImport') {
         try {
@@ -661,9 +719,23 @@ try {
         $libraryExe = Join-Path $stage 'Viora.Native.Windows.exe'
         $libraryLaunchUtc = [DateTime]::UtcNow
         $launchAge = [Diagnostics.Stopwatch]::StartNew()
-        $job = [WindowsReleaseDesktop+Launch]::new($libraryExe, $stage, $scratch)
+        if ($TraceOwnedLibraryStages) {
+            $job = [WindowsReleaseDesktop+Launch]::new($libraryExe, $stage, $scratch, $true)
+            $tracePid = $job.Process.Id
+        } else {
+            $job = [WindowsReleaseDesktop+Launch]::new($libraryExe, $stage, $scratch)
+        }
         $appPid = $job.Process.Id
-        $shell = Wait-For 'ordinary Release shell' 20000 { Get-ExactWindow 'Viora · 原生预览' }
+        $shellLabel = if ($TraceOwnedLibraryStages) { 'diagnostic Release configuration shell' } else { 'ordinary Release shell' }
+        $shell = Wait-For $shellLabel 20000 { Get-ExactWindow 'Viora · 原生预览' }
+        if ($TraceOwnedLibraryStages) {
+            $startupStages = @()
+            try { $startupStages = @(Read-OwnedLibraryStages $scratch $tracePid) } catch {}
+            if ($startupStages.Count -ne 1 -or $startupStages[0] -cne 'ShellReady') {
+                throw 'Expected the exact owned local-player ShellReady trace; no Library input sent.'
+            }
+            Write-Host 'Release UI: isolated diagnostic child stage channel verified'
+        }
         $shellUi = [Windows.Automation.AutomationElement]::FromHandle($shell)
         $button = [Windows.Automation.ControlType]::Button
         Write-Host 'Release UI: Library offline playback; Home Open Video/Ctrl+O is outside this gate'
@@ -750,7 +822,21 @@ try {
     # CI must also give the step a hard timeout: UIA polling cannot interrupt an
     # in-flight COM call. The OS job then kills only the owned process tree.
     if ($null -ne $job) { $job.Dispose() }
+    if ($TraceOwnedLibraryStages -and $tracePid -gt 0) {
+        try {
+            $stages = @(Read-OwnedLibraryStages $scratch $tracePid)
+            $traceRecorded = $stages -ccontains 'LibraryItemClickEnter'
+            Write-Host "Release UI: owned local-player stage trace count=$($stages.Count) [$($stages -join ',')]"
+        } catch {
+            # Never replace the original crash/error with a path or malformed trace.
+            Write-Host 'Release UI: owned local-player stage trace unavailable or rejected'
+        }
+    }
     Remove-Item -LiteralPath $scratch -Recurse -Force
 }
 if ($Scenario -eq 'SeekImport') { Write-Output 'viora_winui_release_seek_import=passed' }
+elseif ($TraceOwnedLibraryStages) {
+    if (-not $traceRecorded) { throw 'Expected the exact owned Library entry marker after the diagnostic run.' }
+    Write-Output 'viora_winui_library_stage_diagnostic=completed'
+}
 else { Write-Output 'viora_winui_release_library_offline=passed' }

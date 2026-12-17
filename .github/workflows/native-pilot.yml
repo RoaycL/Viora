@@ -683,7 +683,7 @@ jobs:
           }
 
   # Temporary diagnostic on a fresh hosted desktop, separate from the ordinary Release gate.
-  windows-library-stowed:
+  windows-library-stages:
     if: >-
       ${{ github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
@@ -705,11 +705,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Publish and inventory ordinary Release build for isolated diagnosis
+      - name: Build and inventory the disposable Release-configuration diagnostic
         shell: pwsh
         run: |
-          $out = Join-Path $env:RUNNER_TEMP 'viora-native'
-          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $out
+          $out = Join-Path $env:RUNNER_TEMP 'viora-native-diagnostic'
+          dotnet build native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -p:VioraCiLocalPlayerStages=true -r win-x64 --self-contained true -o $out
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B scripts/native/verify_artifact.py windows $out --require-rust
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -722,9 +722,9 @@ jobs:
             throw 'The diagnostic stage did not match the ordinary Release identities.'
           }
           "VIORA_STAGE_TREE_SHA=$($stage.tree_sha256)" >> $env:GITHUB_ENV
-      - name: Observe the exact synthetic Library process around Enter
+      - name: Trace the exact synthetic Library launch phases across Enter
         shell: pwsh
         timeout-minutes: 4
         run: |
-          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyWindowsReleaseUi.ps1 -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario LocalFile -TraceOwnedLibraryStowed
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyWindowsReleaseUi.ps1 -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario LocalFile -TraceOwnedLibraryStages
           exit $LASTEXITCODE

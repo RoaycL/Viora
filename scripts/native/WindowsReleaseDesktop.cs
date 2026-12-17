@@ -127,11 +127,13 @@ public static partial class WindowsReleaseDesktop
         private System.Threading.Timer watchdog;
         public Process Process { get; private set; }
 
-        public Launch(string app, string stage, string profile)
+        public Launch(string app, string stage, string profile) : this(app, stage, profile, false) { }
+
+        public Launch(string app, string stage, string profile, bool traceLibraryStages)
         {
             if (IntPtr.Size != 8) throw new InvalidOperationException("The Windows Release smoke requires x64.");
             var env = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            // Narrow process-only environment; no GitHub token, settings, or test flags.
+            // Narrow process-only environment; no GitHub token or inherited test flags.
             foreach (string key in new[] { "SystemRoot", "SystemDrive", "windir", "PATH", "PATHEXT",
                      "COMSPEC", "USERNAME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "ALLUSERSPROFILE", "ProgramData",
                      "ProgramFiles", "ProgramFiles(x86)", "CommonProgramFiles", "CommonProgramFiles(x86)" })
@@ -142,6 +144,8 @@ public static partial class WindowsReleaseDesktop
             env["APPDATA"] = Directory.CreateDirectory(Path.Combine(profile, "Roaming")).FullName;
             env["LOCALAPPDATA"] = Directory.CreateDirectory(Path.Combine(profile, "Local")).FullName;
             env["TEMP"] = env["TMP"] = Directory.CreateDirectory(Path.Combine(profile, "Temp")).FullName;
+            if (traceLibraryStages)
+                env["VIORA_CI_LOCAL_PLAYER_TRACE"] = "1";
             var block = new StringBuilder();
             foreach (var pair in env) block.Append(pair.Key).Append('=').Append(pair.Value).Append('\0');
             block.Append('\0');

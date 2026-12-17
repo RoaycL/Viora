@@ -90,7 +90,13 @@ public sealed partial class PlayerWindow
         }
         ResumeNotice.Visibility = Visibility.Collapsed;
         if (warning != null) Notice(warning);
+#if VIORA_CI_LOCAL_PLAYER_STAGES
+        LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.StartLocalMediaEnter);
+#endif
         Start(() => MediaSource.CreateFromStorageFile(file), bookmark, stored, video, localSubtitles: true);
+#if VIORA_CI_LOCAL_PLAYER_STAGES
+        LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.StartLocalMediaReturn);
+#endif
     }
 
     private void Notice(string text)
