@@ -73,6 +73,9 @@ val buildProviderTestBridge by tasks.registering(Exec::class) {
 tasks.withType<Test>().matching { it.name == "testDebugUnitTest" }.configureEach {
     if (System.getProperty("os.name").startsWith("Linux", ignoreCase = true)) {
         dependsOn(buildProviderTestBridge)
+        val rangeFixture = layout.projectDirectory.file("../../fixtures/https-range-sample.mp4.gz.b64")
+        inputs.file(rangeFixture)
+        systemProperty("viora.range.fixture", rangeFixture.asFile.absolutePath)
         systemProperty("viora.paths.bridge", layout.buildDirectory.file("viora-rust/host/libviora_paths.so").get().asFile.absolutePath)
     }
 }

@@ -521,6 +521,38 @@ pub unsafe extern "C" fn viora_playback_metadata_target_v1(
     }
 }
 
+/// Copies an origin-relative MP4 path only. The host binds the selected
+/// source, account and transport to the same trusted metadata receipt.
+///
+/// # Safety
+/// Non-null inputs must be readable and the output writable for their lengths.
+#[no_mangle]
+pub unsafe extern "C" fn viora_direct_mp4_path_v1(
+    provider: i32,
+    prefix: *const u8,
+    prefix_len: u32,
+    item: *const u8,
+    item_len: u32,
+    target: *mut u8,
+    capacity: u32,
+) -> i32 {
+    // SAFETY: caller supplies a readable item span for the duration of the call.
+    let Some(item) = (unsafe { provider_id(item, item_len) }) else {
+        return -1;
+    };
+    // SAFETY: forwards the caller's prefix and target spans unchanged.
+    unsafe {
+        copy_provider_target(
+            provider,
+            prefix,
+            prefix_len,
+            target,
+            capacity,
+            ProviderTarget::DirectMp4(item),
+        )
+    }
+}
+
 /// Copies the synthetic direct-play MP4 path using the selected source and
 /// required playback session. Authentication never crosses this ABI.
 ///
@@ -643,6 +675,7 @@ enum ProviderTarget<'a> {
     Items(&'a str, &'a str, i32),
     PlaybackInfo(&'a str, &'a str),
     PlaybackMetadata(&'a str, &'a str),
+    DirectMp4(&'a str),
     Progress(&'a str, &'a str),
     Stopped,
     FixtureStream(&'a str, &'a str, &'a str, &'a str),
@@ -683,6 +716,7 @@ unsafe fn copy_provider_target(
         return -1;
     };
     let path = match operation {
+        ProviderTarget::DirectMp4(item) => endpoint.direct_mp4_path(item),
         ProviderTarget::Stopped => Ok(endpoint.stopped_target()),
         ProviderTarget::Discovery => endpoint
             .public_info()
@@ -770,6 +804,57 @@ mod discovery_test {
         viora_items_target_v1, viora_login_target_v1, viora_public_info_target_v1,
         viora_views_target_v1,
     };
+
+    #[test]
+    fn direct_mp4_is_a_single_encoded_item_path_without_query_or_session() {
+        fn path(provider: i32, prefix: &[u8], item: &[u8], out: &mut [u8]) -> i32 {
+            // SAFETY: all spans are backed by live slices with disjoint output.
+            unsafe {
+                super::viora_direct_mp4_path_v1(
+                    provider,
+                    prefix.as_ptr(),
+                    prefix.len() as u32,
+                    item.as_ptr(),
+                    item.len() as u32,
+                    out.as_mut_ptr(),
+                    out.len() as u32,
+                )
+            }
+        }
+        for (provider, prefix, base) in [
+            (1, "", "/emby"),
+            (1, "/x y/Emby/", "/x%20y/Emby"),
+            (2, "/影/", "/%E5%BD%B1"),
+            (2, "", ""),
+        ] {
+            let expected = format!("{base}/Videos/%C3%A9%3F%23%26%3D~2/stream.mp4");
+            let mut out = vec![0xAA; expected.len() + 1];
+            let item = "é?#&=~2".as_bytes();
+            let call = |out: &mut [u8]| path(provider, prefix.as_bytes(), item, out);
+            assert_eq!(call(&mut out[..expected.len() - 1]), -2);
+            assert!(out.iter().all(|&b| b == 0xAA));
+            assert_eq!(call(&mut out[..expected.len()]), expected.len() as i32);
+            assert!(out.starts_with(expected.as_bytes()));
+            assert_eq!(out[expected.len()], 0xAA);
+        }
+        let mut out = [0xAA; 1024];
+        for bad in [
+            b"".as_slice(),
+            b".",
+            b"..",
+            b"a/b",
+            b"a\\b",
+            b"%2F",
+            b"\xff",
+            b"a\0",
+            &[b'x'; 257],
+        ] {
+            assert_eq!(path(1, b"", bad, &mut out), -1);
+        }
+        assert_eq!(path(2, b"//elsewhere", b"id", &mut out), -1);
+        assert_eq!(path(3, b"", b"id", &mut out), -1);
+        assert!(out.iter().all(|&b| b == 0xAA));
+    }
 
     #[test]
     fn playback_target_keeps_item_and_user_separate() {
@@ -1070,6 +1155,12 @@ pub unsafe extern "C" fn viora_favorite_primary_v1(
 
 #[cfg(all(feature = "favorite-jni", target_os = "android"))]
 extern "C" {
+    fn viora_direct_mp4_from_java(
+        env: *mut c_void,
+        provider: i32,
+        prefix: *mut c_void,
+        item: *mut c_void,
+    ) -> *mut c_void;
     fn viora_playback_metadata_from_java(
         env: *mut c_void,
         provider: i32,
@@ -1166,6 +1257,32 @@ pub unsafe extern "system" fn Java_com_viora_nativeplayer_tv_ProviderPaths_playb
     unsafe { viora_playback_metadata_from_java(env, provider, prefix, account, item) }
 }
 
+/// One bounded synthetic media read, never a download restart or append.
+#[no_mangle]
+pub extern "C" fn viora_media_range_status_v1(
+    status: i32,
+    want_first: i64,
+    want_last: i64,
+    expected_total: i64,
+    got_first: i64,
+    got_last: i64,
+    got_total: i64,
+    content_length: i64,
+    strong_match: i32,
+    received: i64,
+    clean_eof: i32,
+) -> i32 {
+    crate::download_range::media_status(
+        status,
+        (want_first, want_last, expected_total),
+        (got_first, got_last, got_total),
+        content_length,
+        strong_match,
+        received,
+        clean_eof,
+    )
+}
+
 /// Scalar transfer facts only. No result grants permission to play a file.
 #[no_mangle]
 pub extern "C" fn viora_range_status_v1(
@@ -1228,6 +1345,52 @@ pub extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_rangeStatus(
         strong_match,
         received,
         complete,
+    )
+}
+
+#[cfg(all(feature = "favorite-jni", target_os = "android"))]
+/// # Safety
+/// The VM supplies its current JNI environment and valid Java byte arrays.
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_viora_nativeplayer_tv_ProviderPaths_directMp4Path(
+    env: *mut c_void,
+    _: *mut c_void,
+    provider: i32,
+    prefix: *mut c_void,
+    item: *mut c_void,
+) -> *mut c_void {
+    unsafe { viora_direct_mp4_from_java(env, provider, prefix, item) }
+}
+
+// Scalar only: the host owns origins, headers and response bytes.
+#[no_mangle]
+pub extern "system" fn Java_com_viora_nativeplayer_tv_FixtureMediaRange_mediaRangeStatus(
+    _: *mut c_void,
+    _: *mut c_void,
+    status: i32,
+    want_first: i64,
+    want_last: i64,
+    expected_total: i64,
+    got_first: i64,
+    got_last: i64,
+    got_total: i64,
+    content_length: i64,
+    strong_match: i32,
+    received: i64,
+    clean_eof: i32,
+) -> i32 {
+    viora_media_range_status_v1(
+        status,
+        want_first,
+        want_last,
+        expected_total,
+        got_first,
+        got_last,
+        got_total,
+        content_length,
+        strong_match,
+        received,
+        clean_eof,
     )
 }
 

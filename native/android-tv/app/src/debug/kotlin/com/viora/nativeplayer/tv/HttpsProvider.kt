@@ -20,10 +20,12 @@ import javax.net.ssl.X509TrustManager
 import okhttp3.Authenticator
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.ConnectionPool
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.Response
@@ -49,10 +51,19 @@ internal class HttpsProvider(
         val views = verified.route.views(login.user) // validate the scoped target before issuing the handle
     }
 
+    private class ReadyReceipt(
+        val route: ProviderPaths.Route,
+        val item: ByteArray,
+        val source: String,
+        val token: String?,
+        val key: PlaybackReceipt = PlaybackReceipt(),
+    )
+
     // States: a new attempt, its in-flight call, a verified selection or an
     // active account. A late response may never replace a newer selection.
     private val state = AtomicReference<Any?>()
     private val identity: String
+    private val rangeClient: OkHttpClient?
     private val client: OkHttpClient
 
     init {
@@ -84,6 +95,10 @@ internal class HttpsProvider(
             builder.sslSocketFactory(tls.socketFactory, manager) // retain default hostname checks
         }
         client = builder.build()
+        rangeClient = if (fixture == null) null else client.newBuilder()
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
+            .build()
     }
 
     fun discover(base: String, provider: Int): Discovery {
@@ -137,13 +152,28 @@ internal class HttpsProvider(
         val post = jsonPost(ProviderWire.playbackPayload(user))
         return exchange(active, request(route, target, active.login.token).post(post).build(), 262_144, retain = true) {
             ProviderWire.playback(it, active.verified.server, user, item, version)
-            PlaybackReceipt()
-        }
+            ReadyReceipt(route, selectedItem, version, active.login.token.takeIf { rangeClient != null })
+        }.key
     }
 
-    // A receipt records this generation's successful metadata verification; it
-    // contains no URL, token, PlaySessionId, or method that can start a stream.
-    fun hasPlaybackReceipt(key: PlaybackReceipt): Boolean = state.get() === key
+    // Only the generation's opaque receipt can claim the private ready state.
+    // Ordinary metadata probes (without an injected Loopback) cannot read bytes.
+    fun hasPlaybackReceipt(key: PlaybackReceipt): Boolean = (state.get() as? ReadyReceipt)?.key === key
+
+    fun readFixtureRange(key: PlaybackReceipt, first: Long, last: Long): ByteArray {
+        val client = rangeClient ?: reject(Problem.ENDPOINT)
+        val ready = state.get() as? ReadyReceipt ?: reject(Problem.STALE)
+        if (ready.key !== key) reject(Problem.STALE)
+        FixtureMediaRange.validate(first, last)
+        val target = ready.route.fixtureMedia(ready.item, ready.source)
+        val request = request(ready.route, target, ready.token ?: reject(Problem.STALE))
+            .header("Accept", "video/mp4")
+            .header("Connection", "close")
+            .header("Range", "bytes=$first-$last")
+            .header("If-Range", FixtureMediaRange.ETAG)
+            .build()
+        return perform(ready, client.newCall(request), { FixtureMediaRange.read(it, first, last) }, { ready })
+    }
 
     override fun close() {
         (state.getAndSet(null) as? Call)?.cancel()
@@ -185,24 +215,31 @@ internal class HttpsProvider(
     }
 
     private fun <T : Any> exchange(expected: Any, request: Request, limit: Int, retain: Boolean = expected !is Active, decode: (ByteArray) -> T): T {
-        val call = client.newCall(request)
+        return perform(expected, client.newCall(request), { reply ->
+            val bytes = read(reply, limit)
+            try { decode(bytes) } finally { bytes.fill(0) }
+        }, { if (retain) it else null })
+    }
+
+    private fun <T : Any> perform(
+        expected: Any, call: Call, receive: (Response) -> T, publish: (T) -> Any?,
+    ): T {
         if (!state.compareAndSet(expected, call)) reject(Problem.STALE)
         try {
             // Bound the caller even if the platform resolver blocks past callTimeout.
-            val pending = CompletableFuture<ByteArray>()
+            val pending = CompletableFuture<T>()
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) { pending.completeExceptionally(e) }
                 override fun onResponse(call: Call, response: Response) {
                     try {
-                        pending.complete(response.use { read(it, limit) })
+                        pending.complete(response.use(receive))
                     } catch (error: Exception) {
                         pending.completeExceptionally(error)
                     }
                 }
             })
-            val bytes = pending.get(timeoutMs, TimeUnit.MILLISECONDS)
-            val result = try { decode(bytes) } finally { bytes.fill(0) }
-            if (!state.compareAndSet(call, if (retain) result else null)) reject(Problem.STALE)
+            val result = pending.get(timeoutMs, TimeUnit.MILLISECONDS)
+            if (!state.compareAndSet(call, publish(result))) reject(Problem.STALE)
             return result
         } catch (error: Exception) {
             if (!state.compareAndSet(call, null)) reject(Problem.STALE)

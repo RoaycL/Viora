@@ -31,6 +31,23 @@ int32_t viora_range_status_v1(int32_t status, int64_t partial, int64_t expected_
                              int64_t content_length, int32_t strong_match,
                              int64_t received, int32_t complete);
 
+/* One synthetic HTTPS MP4 read, NOT a download. Host pins the same origin,
+ * authorization, source, total (256 KiB < total <= 2 MiB) and strong ETag.
+ * No redirects, retries, Transfer-Encoding, multipart or duplicate/coalesced
+ * headers. Require video/mp4, absent or identity Content-Encoding and single
+ * Content-Range (bytes, inclusive), Content-Length and ETag. strong_match=1
+ * only for the exact pinned quoted strong ETag, 0 otherwise. Status as above.
+ * Preflight with received=-1 and clean_eof=0: 1 permits reading at most the
+ * requested span (1..65536 bytes). Recheck identical headers with actual
+ * byte count and clean_eof=1 only on clean HTTP EOF, 0 on interruption.
+ * 2 = exact 206 response only; host still checks digest and current owner.
+ * Negative ResolveError (-9 includes 200/redirect or malformed range),
+ * -12 validator mismatch, -13 incomplete/overlong body, -14 HTTP 416. */
+int32_t viora_media_range_status_v1(int32_t status, int64_t want_first, int64_t want_last,
+                                   int64_t expected_total, int64_t got_first, int64_t got_last,
+                                   int64_t got_total, int64_t content_length, int32_t strong_match,
+                                   int64_t received, int32_t clean_eof);
+
 /* Offline restart observation, no file I/O. Host checks exact server,
  * account, item and source (identity: 0 mismatch, 1 match, 2 invalid).
  * saved: 0 queued, 1 downloading, 2 paused, 3 failed, 4 done.
@@ -119,6 +136,13 @@ int32_t viora_playback_metadata_target_v1(int32_t provider, const uint8_t *prefi
                                           uint32_t prefix_len, const uint8_t *user,
                                           uint32_t user_len, const uint8_t *item,
                                           uint32_t item_len, uint8_t *target, uint32_t capacity);
+
+/* Same span and error contract; decoded prefix and UTF-8 item (1–256 bytes).
+ * Returns only /.../Videos/{encoded item}/stream.mp4. No query, origin,
+ * credentials or session. Host must bind to the selected metadata receipt. */
+int32_t viora_direct_mp4_path_v1(int32_t provider, const uint8_t *prefix,
+                                 uint32_t prefix_len, const uint8_t *item,
+                                 uint32_t item_len, uint8_t *target, uint32_t capacity);
 
 /* Fixture-only MP4 target; all four UTF-8 IDs are required (1–256 bytes). */
 int32_t viora_fixture_stream_target_v1(int32_t provider, const uint8_t *prefix,

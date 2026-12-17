@@ -1,11 +1,52 @@
-//! One known-length download. The host checks the ownership, generation and
-//! committed prefix; this does not replace restart reconciliation in downloads.
+//! Known-length HTTP ranges. Downloads may restart; isolated media reads must
+//! match exactly. The host checks ownership, generation and header integrity.
 use crate::emby_playback::{classify_status, ResolveError};
 
 const INVALID: i32 = ResolveError::InvalidResponse as i32;
 const VALIDATOR_MISMATCH: i32 = -12;
 const INCOMPLETE_BODY: i32 = -13;
 const UNSATISFIABLE: i32 = -14;
+
+/// One inclusive slice of a pinned synthetic MP4. Header preflight (1)
+/// permits a bounded read, not delivery. Only a complete response returns 2.
+pub(crate) fn media_status(
+    status: i32,
+    wanted: (i64, i64, i64),
+    got: (i64, i64, i64),
+    content_length: i64,
+    strong_match: i32,
+    received: i64,
+    clean_eof: i32,
+) -> i32 {
+    match status {
+        206 => (),
+        416 => return UNSATISFIABLE,
+        // Even a successful 200 is not a selected range.
+        other => return classify_status(other).map_or_else(|err| err as i32, |_| INVALID),
+    }
+    let (first, last, total) = wanted;
+    if total <= 256 * 1024
+        || total > 2 * 1024 * 1024
+        || first < 0
+        || last >= total
+        || got != wanted
+        || !(1..=64 * 1024).contains(&content_length)
+        || first.checked_add(content_length - 1) != Some(last)
+    {
+        return INVALID;
+    }
+    match strong_match {
+        1 => (),
+        0 => return VALIDATOR_MISMATCH,
+        _ => return INVALID,
+    }
+    match (received, clean_eof) {
+        (-1, 0) => 1,
+        (n, 1) if n == content_length => 2,
+        (0.., 0 | 1) => INCOMPLETE_BODY,
+        _ => INVALID,
+    }
+}
 
 #[repr(i32)]
 pub(crate) enum Decision {
@@ -66,7 +107,83 @@ impl Response {
 
 #[cfg(test)]
 mod tests {
-    use crate::abi::viora_range_status_v1 as status;
+    use crate::abi::{viora_media_range_status_v1 as media, viora_range_status_v1 as status};
+
+    #[test]
+    fn media_accepts_exact_first_interior_and_final_slices_only() {
+        for total in [262_145, 2_097_152] {
+            for (first, len) in [
+                (0, 1),
+                (0, 65536),
+                (15, 8),
+                (total - 65536, 65536),
+                (total - 1, 1),
+            ] {
+                let last = first + len - 1;
+                let read = |a, b, size, declared, actual, eof| {
+                    media(
+                        206, first, last, total, a, b, size, declared, 1, actual, eof,
+                    )
+                };
+                assert_eq!(read(first, last, total, len, -1, 0), 1);
+                assert_eq!(read(first, last, total, len, len, 1), 2);
+                for (received, eof) in [(-1, 0), (len, 1)] {
+                    assert_eq!(read(first + 1, last + 1, total, len, received, eof), -9);
+                    assert_eq!(read(first, last + 1, total, len, received, eof), -9);
+                    assert_eq!(read(first, last, total - 1, len, received, eof), -9);
+                    assert_eq!(read(first, last, total, len - 1, received, eof), -9);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn media_cannot_fall_back_or_verify_a_short_overlong_or_interrupted_body() {
+        let read = |code, matched, bytes, eof| {
+            media(code, 0, 7, 300000, 0, 7, 300000, 8, matched, bytes, eof)
+        };
+        for (bytes, eof) in [(-1, 0), (8, 1)] {
+            for (code, expected) in [
+                (200, -9),
+                (302, -9),
+                (401, -5),
+                (416, -14),
+                (503, -8),
+                (-1, -2),
+                (-2, -3),
+                (-3, -4),
+            ] {
+                assert_eq!(read(code, 1, bytes, eof), expected);
+            }
+            assert_eq!(read(206, 0, bytes, eof), -12);
+            assert_eq!(read(206, 2, bytes, eof), -9);
+        }
+        for (bytes, eof) in [(0, 1), (7, 1), (9, 1), (8, 0), (i64::MAX, 1)] {
+            assert_eq!(read(206, 1, bytes, eof), -13);
+        }
+        for (bytes, eof) in [(-1, 1), (-2, 0), (8, 2)] {
+            assert_eq!(read(206, 1, bytes, eof), -9);
+        }
+    }
+
+    #[test]
+    fn media_rejects_invalid_requests_even_if_the_server_echoes_them() {
+        for (first, last, total, len) in [
+            (0, 0, 262144, 1),
+            (0, 0, 2097153, 1),
+            (0, 65536, 300000, 65537),
+            (-1, 0, 300000, 2),
+            (7, 6, 300000, 0),
+            (300000, 300000, 300000, 1),
+            (i64::MAX, i64::MIN, 300000, 2),
+            (0, 0, 300000, i64::MIN),
+        ] {
+            assert_eq!(
+                media(206, first, last, total, first, last, total, len, 1, -1, 0),
+                -9
+            );
+        }
+    }
 
     #[test]
     fn only_a_strongly_bound_exact_suffix_can_extend_the_prefix() {

@@ -22,7 +22,7 @@ internal static partial class ProviderDiscovery
         internal enum Reason
         {
             InvalidEndpoint, InvalidResponse, WrongProvider, Unauthorized, Untrusted,
-            Redirect, TimedOut, Unavailable, Stale, SourceUnavailable, UnsupportedSource,
+            Redirect, TimedOut, Unavailable, Stale, SourceUnavailable, UnsupportedSource, Busy,
         }
 
         internal sealed class Failure(Reason reason) : Exception($"HTTPS provider: {reason}")
@@ -210,7 +210,7 @@ internal static partial class ProviderDiscovery
             }
         }
 
-        private async Task<JsonDocument> ReadAccountReply(Task<JsonDocument> request, Account account,
+        private async Task<T> ReadAccountReply<T>(Task<T> request, Account account,
             object? playbackAttempt = null)
         {
             try { return await request; }
@@ -254,18 +254,10 @@ internal static partial class ProviderDiscovery
                 throw new Failure(Reason.InvalidResponse);
         }
 
-        private async Task<JsonDocument> RequestAsync(Uri target, CancellationToken cancel, string? token = null,
-            string? metadataBody = null)
+        private HttpRequestMessage NewRequest(HttpMethod method, Uri target, string? token)
         {
-            using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-            budget.CancelAfter(TimeSpan.FromSeconds(5));
-            bool metadata = metadataBody is not null;
-            int maxResponse = metadata ? MaxMetadataBytes : MaxResponse;
-            using var request = new HttpRequestMessage(metadata || target == _login ? HttpMethod.Post : HttpMethod.Get, target);
+            var request = new HttpRequestMessage(method, target);
             request.Headers.ConnectionClose = true;
-            if (metadata || target == _login)
-                request.Content = new StringContent(metadataBody ?? """{"Username":"fixture-user","Pw":"fixture-password"}""",
-                    Encoding.UTF8, "application/json");
             string identity = Identity;
             if (token is not null)
             {
@@ -273,6 +265,20 @@ internal static partial class ProviderDiscovery
                 else identity += $", Token=\"{token}\"";
             }
             request.Headers.Add(_provider == 1 ? "X-Emby-Authorization" : "Authorization", identity);
+            return request;
+        }
+
+        private async Task<JsonDocument> RequestAsync(Uri target, CancellationToken cancel, string? token = null,
+            string? metadataBody = null)
+        {
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+            budget.CancelAfter(TimeSpan.FromSeconds(5));
+            bool metadata = metadataBody is not null;
+            int maxResponse = metadata ? MaxMetadataBytes : MaxResponse;
+            using var request = NewRequest(metadata || target == _login ? HttpMethod.Post : HttpMethod.Get, target, token);
+            if (metadata || target == _login)
+                request.Content = new StringContent(metadataBody ?? """{"Username":"fixture-user","Pw":"fixture-password"}""",
+                    Encoding.UTF8, "application/json");
             try
             {
                 using var reply = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, budget.Token);

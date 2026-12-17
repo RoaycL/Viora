@@ -1,18 +1,24 @@
 package com.viora.nativeplayer.tv
 
+import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpsConfigurator
 import com.sun.net.httpserver.HttpsServer
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.nio.file.Files
+import java.nio.file.Path
 import java.security.KeyStore
+import java.security.MessageDigest
+import java.util.Base64
 import java.security.cert.X509Certificate
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
+import java.util.zip.GZIPInputStream
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -30,9 +36,21 @@ class HttpsProviderTest {
         private val good by lazy { certificate("ip:127.0.0.1") }
         private val mismatch by lazy { certificate("dns:wrong.invalid") }
 
+        private val fixtureMedia by lazy {
+            val path = Path.of(checkNotNull(System.getProperty("viora.range.fixture")))
+            check(Files.size(path) in 1L..90_000L)
+            val bytes = Files.newInputStream(path).use { encoded ->
+                GZIPInputStream(Base64.getMimeDecoder().wrap(encoded)).use { it.readNBytes(847_743) }
+            }
+            check(bytes.size == 847_742)
+            val digest = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+            check(digest == "89b0337447d4cc322e6bc0debf18370a2856cbaa79fddab2ae4415c8b6dcb005")
+            bytes
+        }
+
         @BeforeClass @JvmStatic fun loadHostPaths() {
             org.junit.Assume.assumeTrue("The TV host JNI suite requires Linux",
-                System.getProperty("os.name").startsWith("Linux", ignoreCase = true))
+                System.getProperty("os.name")?.startsWith("Linux", ignoreCase = true) == true)
             System.load(checkNotNull(System.getProperty("viora.paths.bridge")))
         }
 
@@ -63,6 +81,7 @@ class HttpsProviderTest {
         val calls = CopyOnWriteArrayList<String>()
         val headers = CopyOnWriteArrayList<Map<String, List<String>>>()
         val bodies = CopyOnWriteArrayList<String>()
+        @Volatile var rangeResponse: ((HttpExchange) -> Unit)? = null
         @Volatile var respond: (String) -> Reply = { path ->
             Reply(when {
                 path.endsWith("/Public") -> INFO
@@ -87,6 +106,11 @@ class HttpsProviderTest {
                     calls.add(it.requestMethod + " " + path)
                     headers.add(it.requestHeaders)
                     bodies.add(it.requestBody.bufferedReader().readText())
+                    val binary = rangeResponse
+                    if (binary != null && "/stream.mp4?" in path) {
+                        binary(it)
+                        return@use
+                    }
                     val reply = respond(path)
                     val bytes = reply.body.toByteArray()
                     it.responseHeaders.set("Content-Type", "application/json")
@@ -441,5 +465,156 @@ class HttpsProviderTest {
         pending.get(5, SECONDS)
         fails(Problem.STALE) { api.playbackInfo(key, "film +猫", "clip-1") }
         assertEquals(1, host.calls.count { "PlaybackInfo?" in it })
+    }
+
+    private fun rangeScope(host: Server, api: HttpsProvider, provider: Int = 1): HttpsProvider.PlaybackReceipt {
+        val normal = host.respond
+        host.respond = { path ->
+            when {
+                provider == 2 && path.endsWith("/Public") -> Reply(INFO.replace("Emby", "Jellyfin"))
+                "/PlaybackInfo?" in path -> Reply(playback(SOURCE.replace("clip-1", "cut +猫").dropLast(1) +
+                    ""","DirectStreamUrl":"${host.base}/trap?api_key=decoy","Path":"https://outside.invalid/trap"}"""))
+                else -> normal(path)
+            }
+        }
+        return api.playbackInfo(signIn(host, api, provider), "film +猫", "cut +猫")
+    }
+
+    private fun rangeReply(
+        exchange: HttpExchange, first: Int, last: Int, status: Int = 206, mode: String = "",
+    ) {
+        val headers = exchange.responseHeaders
+        headers.set("Connection", "close")
+        headers.set("Content-Type", if (mode == "mime") "multipart/byteranges; boundary=x" else "video/mp4")
+        if (mode == "gzip") headers.set("Content-Encoding", "gzip")
+        if (mode == "duplicate-encoding") {
+            headers.add("Content-Encoding", "identity")
+            headers.add("Content-Encoding", "identity")
+        }
+        headers.set("ETag", when (mode) {
+            "weak" -> "W/" + FixtureMediaRange.ETAG
+            "changed" -> "\"viora-media-v2\""
+            else -> FixtureMediaRange.ETAG
+        })
+        if (mode == "duplicate-etag") headers.add("ETag", FixtureMediaRange.ETAG)
+        val range = "bytes ${if (mode == "offset") first + 1 else first}-$last/${if (mode == "total") 847_741 else 847_742}"
+        if (mode != "missing-range") headers.set("Content-Range", range)
+        if (mode == "duplicate-range") headers.add("Content-Range", range)
+        if (status in 300..399) headers.set("Location", "/trap")
+        if (status == 503) headers.set("Retry-After", "0")
+        val expected = last - first + 1
+        val declared = if (mode == "length") expected + 1 else expected
+        try {
+            exchange.sendResponseHeaders(status, if (mode == "chunked") 0 else declared.toLong())
+            if (mode == "short") exchange.responseBody.write(fixtureMedia, first, expected - 1)
+            else exchange.responseBody.write(fixtureMedia, first, expected)
+        } catch (_: IOException) {
+            // Consumer may already have rejected the response framing.
+        }
+    }
+
+    @Test fun fixtureRangeReturnsExactDisjointAndTailBytesOnlyAfterMetadataForBothProviders() {
+        for (provider in 1..2) Server().use { host ->
+            val api = host.client()
+            host.rangeResponse = { request ->
+                val rangeHeader = checkNotNull(request.requestHeaders.getFirst("Range"))
+                val interval = rangeHeader.removePrefix("bytes=").split("-").map(String::toInt)
+                rangeReply(request, interval[0], interval[1])
+            }
+            val receipt = rangeScope(host, api, provider)
+            val intervals = listOf(300_001 to 365_536, 695_001 to 695_042, 847_635 to 847_741)
+            for ((first, last) in intervals) {
+                val received = api.readFixtureRange(receipt, first.toLong(), last.toLong())
+                assertArrayEquals(fixtureMedia.copyOfRange(first, last + 1), received)
+                assertTrue(api.hasPlaybackReceipt(receipt))
+            }
+            val rangeMethods = host.calls.drop(3)
+            val prefix = "/site%20tv" + if (provider == 1) "/emby" else ""
+            assertEquals(List(3) {
+                "GET $prefix/Videos/film%20%2B%E7%8C%AB/stream.mp4?Static=true&MediaSourceId=cut%20%2B%E7%8C%AB"
+            }, rangeMethods)
+            val auth = if (provider == 1) "X-Emby-Authorization" else "Authorization"
+            host.headers.drop(3).forEachIndexed { i, headers ->
+                val (first, last) = intervals[i]
+                assertEquals("bytes=$first-$last", headers["Range"]?.single())
+                assertEquals(FixtureMediaRange.ETAG, headers["If-Range"]?.single())
+                assertEquals("close", headers["Connection"]?.single())
+                assertEquals("video/mp4", headers["Accept"]?.single())
+                assertEquals("identity", headers["Accept-Encoding"]?.single())
+                assertTrue(headers[auth]?.single()?.endsWith("""Token="ticket.T1"""") == true)
+                assertNull(headers["Cookie"])
+            }
+            assertEquals(listOf("", "", ""), host.bodies.drop(3))
+        }
+    }
+
+    @Test fun fixtureRangeNeverFallsBackOrReplaysOnAmbiguousHeadersAndTransport() = Server().use { host ->
+        val api = host.client()
+        val first = 300_101
+        val last = 300_612
+        for ((status, reason) in listOf(
+            200 to Problem.MALFORMED, 416 to Problem.MALFORMED, 307 to Problem.REDIRECT,
+            401 to Problem.REJECTED, 503 to Problem.UNAVAILABLE,
+        )) {
+            host.rangeResponse = { rangeReply(it, first, last, status) }
+            val receipt = rangeScope(host, api)
+            val before = host.calls.size
+            fails(reason) { api.readFixtureRange(receipt, first.toLong(), last.toLong()) }
+            assertEquals(1, host.calls.size - before)
+            fails(Problem.STALE) { api.readFixtureRange(receipt, first.toLong(), last.toLong()) }
+        }
+        for (mode in listOf("mime", "gzip", "duplicate-encoding", "weak", "changed", "duplicate-etag",
+            "offset", "total", "missing-range", "duplicate-range", "length", "chunked", "short")) {
+            host.rangeResponse = { rangeReply(it, first, last, mode = mode) }
+            val receipt = rangeScope(host, api)
+            val before = host.calls.size
+            fails(Problem.MALFORMED) { api.readFixtureRange(receipt, first.toLong(), last.toLong()) }
+            assertEquals(1, host.calls.size - before)
+            assertTrue(!api.hasPlaybackReceipt(receipt))
+        }
+        assertTrue(host.calls.none { "/trap" in it })
+    }
+
+    @Test fun fixtureRangeRejectsInvalidIntervalsWrongOwnerAndRetiredGenerationsWithoutARequest() = Server().use { host ->
+        val api = host.client()
+        val other = host.client()
+        val older = rangeScope(host, api)
+        val before = host.calls.size
+        for ((first, last) in listOf(-1L to 0L, 200L to 199L, 0L to Long.MAX_VALUE, 0L to 65_536L, 0L to 847_742L)) {
+            fails(Problem.INPUT) { api.readFixtureRange(older, first, last) }
+        }
+        fails(Problem.STALE) { other.readFixtureRange(older, 10, 20) }
+        fails(Problem.STALE) { api.readFixtureRange(HttpsProvider.PlaybackReceipt(), 10, 20) }
+        assertEquals(before, host.calls.size)
+        val newer = rangeScope(host, api)
+        assertTrue(api.hasPlaybackReceipt(newer))
+        fails(Problem.STALE) { api.readFixtureRange(older, 10, 20) }
+        assertEquals(before + 3, host.calls.size)
+    }
+
+    @Test fun fixtureRangeClaimIsExclusiveAndClosePreventsLatePublication() = Server().use { host ->
+        val api = host.client()
+        val receipt = rangeScope(host, api)
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        host.rangeResponse = {
+            entered.countDown()
+            resume.await(4, SECONDS)
+            rangeReply(it, 300_201, 300_211)
+        }
+        val pending = CompletableFuture.runAsync {
+            fails(Problem.STALE) { api.readFixtureRange(receipt, 300_201, 300_211) }
+        }
+        try {
+            assertTrue(entered.await(4, SECONDS))
+            fails(Problem.STALE) { api.readFixtureRange(receipt, 300_601, 300_611) }
+            api.close()
+        } finally {
+            resume.countDown()
+        }
+        pending.get(5, SECONDS)
+        assertTrue(!api.hasPlaybackReceipt(receipt))
+        fails(Problem.STALE) { api.readFixtureRange(receipt, 300_201, 300_211) }
+        assertEquals(1, host.calls.count { "/stream.mp4?" in it })
     }
 }

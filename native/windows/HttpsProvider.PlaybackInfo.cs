@@ -23,6 +23,8 @@ internal static partial class ProviderDiscovery
         // Deliberately no URI, transport, authorization, or raw provider JSON on this receipt.
         internal sealed class PlaybackReceipt(string item, string source, string session)
         {
+            internal (string Item, string Source) Selection => (item, source);
+
             internal bool Matches(string selectedItem, string selectedSource, string selectedSession) =>
                 item == selectedItem && source == selectedSource && session == selectedSession;
         }
@@ -80,7 +82,7 @@ internal static partial class ProviderDiscovery
         private void RequirePlayback(Account account, object attempt)
         {
             RequireCurrent(account);
-            if (!ReferenceEquals(_playback, attempt)) throw new Failure(Reason.Stale);
+            if (attempt is null || !ReferenceEquals(_playback, attempt)) throw new Failure(Reason.Stale);
         }
 
         internal bool OwnsPlayback(Account account, PlaybackReceipt receipt)

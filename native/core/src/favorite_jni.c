@@ -132,6 +132,25 @@ jbyteArray viora_playback_metadata_from_java(JNIEnv *env, jint provider, jbyteAr
     return target_to_java(env, out, sizeof out, size);
 }
 
+jbyteArray viora_direct_mp4_from_java(JNIEnv *env, jint provider, jbyteArray prefix, jbyteArray item) {
+    if (env == NULL || prefix == NULL || item == NULL)
+        return NULL;
+    jsize n = (*env)->GetArrayLength(env, prefix);
+    jsize k = (*env)->GetArrayLength(env, item);
+    if (n > 2048 || k <= 0 || k > 256)
+        return NULL;
+    uint8_t path[2048], id[256], out[7168];
+    if (n > 0)
+        (*env)->GetByteArrayRegion(env, prefix, 0, n, (jbyte *)path);
+    if ((*env)->ExceptionCheck(env))
+        return NULL;
+    (*env)->GetByteArrayRegion(env, item, 0, k, (jbyte *)id);
+    if ((*env)->ExceptionCheck(env))
+        return NULL;
+    int32_t size = viora_direct_mp4_path_v1(provider, path, (uint32_t)n, id, (uint32_t)k, out, sizeof out);
+    return target_to_java(env, out, sizeof out, size);
+}
+
 #ifndef __ANDROID__
 // JVM tests link the same array bridge to the host Rust C ABI. On Android,
 // the cdylib exports this name via Rust instead (its linker export list).
@@ -145,5 +164,11 @@ JNIEXPORT jbyteArray JNICALL Java_com_viora_nativeplayer_tv_ProviderPaths_playba
     JNIEnv *env, jobject self, jint provider, jbyteArray prefix, jbyteArray account, jbyteArray item) {
     (void)self;
     return viora_playback_metadata_from_java(env, provider, prefix, account, item);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_com_viora_nativeplayer_tv_ProviderPaths_directMp4Path(
+    JNIEnv *env, jobject self, jint provider, jbyteArray prefix, jbyteArray item) {
+    (void)self;
+    return viora_direct_mp4_from_java(env, provider, prefix, item);
 }
 #endif

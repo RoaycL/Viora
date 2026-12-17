@@ -26,6 +26,8 @@ adb shell am start -n com.viora.nativeplayer.tv/.MainActivity
 
 PlaybackInfo 使用共享 Rust 规划器，明确指定 `IsPlayback=false` 和 `AutoOpenLiveStream=false`。回执只证明指定账号、影片及版本的元数据通过了验证（限本地 File 协议、可直放的 MP4/H.264/AAC），不包含或授权打开流、字幕、重定向地址，不创建播放进度或停止事件。重新探测或关闭连接后，旧回执无效。
 
+仅在注入合成环回 TLS 端点后，回执才允许读取这一份测试 MP4 的区间。区间请求使用同一 HTTPS 来源、选定影片及版本，锁定总长、强 ETag 和单次 64 KiB 上限；只有通过全部响应头和响应体检查的 `206` 才返回字节。不重试、不跟随重定向、不回退到整文件。不能同时读取两个区间，也不能用被替换或关闭的回执继续读取。JVM 测试使用 `native/fixtures/https-range-sample.mp4.gz.b64` 核对精确字节；资源不加入 app 或 instrumentation APK。
+
 只在 Debug 引入 OkHttp 4.12.0（隔离进程级 Cookie/认证器，限制重放与总时限）和 Gson 2.11.0（JVM 与 TV 用同一严格流式解析器，防止重复字段被覆盖）。当前验收不代表完成真机登录、片库加载或可播放。
 
 ## 电视验收

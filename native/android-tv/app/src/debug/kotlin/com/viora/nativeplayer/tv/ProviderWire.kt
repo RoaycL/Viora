@@ -17,6 +17,7 @@ internal object ProviderPaths {
     private external fun target(provider: Int, step: Int, prefix: ByteArray, user: ByteArray?): ByteArray?
 
     private external fun playbackMetadataTarget(provider: Int, prefix: ByteArray, user: ByteArray, item: ByteArray): ByteArray?
+    private external fun directMp4Path(provider: Int, prefix: ByteArray, item: ByteArray): ByteArray?
     private val metadataQuery = Regex("""UserId=(?:[A-Za-z0-9_.~-]|%[0-9A-F]{2})+&IsPlayback=false&AutoOpenLiveStream=false""")
 
     class Route(val provider: Int, val origin: HttpUrl, val prefix: ByteArray) {
@@ -35,6 +36,15 @@ internal object ProviderPaths {
             val url = origin.newBuilder().encodedPath(path).encodedQuery(query).build()
             if (url.encodedPath != path || url.encodedQuery != query) reject(Problem.MALFORMED)
             return url
+        }
+
+        fun fixtureMedia(item: ByteArray, source: String): HttpUrl {
+            val path = directMp4Path(provider, prefix, item)?.decodeToString() ?: reject(Problem.INPUT)
+            if (!path.endsWith("/stream.mp4") || '?' in path || '#' in path) reject(Problem.MALFORMED)
+            val result = origin.newBuilder().encodedPath(path)
+                .addQueryParameter("Static", "true").addQueryParameter("MediaSourceId", source).build()
+            if (result.encodedPath != path) reject(Problem.MALFORMED)
+            return result
         }
 
         private fun url(step: Int, user: String? = null): HttpUrl {

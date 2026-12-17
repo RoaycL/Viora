@@ -141,6 +141,17 @@ impl<'a> Endpoint<'a> {
         format!("{}{}", self.prefix, STOPPED_PATH)
     }
 
+    /// Path only. Neither the selected source nor the host's credentials
+    /// belong to this endpoint, and no playback session is created here.
+    pub(crate) fn direct_mp4_path(&self, item: &str) -> Result<String, Error> {
+        segment(item)?;
+        Ok(format!(
+            "{}/Videos/{}/stream.mp4",
+            self.prefix,
+            encode(item)
+        ))
+    }
+
     fn before_login(&self, path: &str, method: Method<'static>) -> Plan<'_, Self> {
         Plan {
             owner: self,

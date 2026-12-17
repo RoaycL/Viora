@@ -7,6 +7,8 @@
 #:include ../SeekPosition.cs
 #:include ../HttpsProvider.cs
 #:include ../HttpsProvider.PlaybackInfo.cs
+#:include ../HttpsProvider.Range.cs
+#:include HttpsRangeCases.cs
 #:include HttpsPlaybackCases.cs
 using System.Collections.Concurrent;
 using System.Net;
@@ -19,8 +21,8 @@ using System.Text.Json;
 using Client = Viora.WinUI.ProviderDiscovery.HttpsProvider;
 using Reason = Viora.WinUI.ProviderDiscovery.HttpsProvider.Reason;
 
-if (args.Length != 1 || Path.GetFileName(args[0]) != (OperatingSystem.IsWindows() ? "viora_core.dll" : "libviora_core.so"))
-    throw new ArgumentException("Pass only the platform Rust library path.");
+if (args.Length is not (1 or 2) || Path.GetFileName(args[0]) != (OperatingSystem.IsWindows() ? "viora_core.dll" : "libviora_core.so"))
+    throw new ArgumentException("Pass the platform Rust library path and optionally the frozen synthetic Range fixture.");
 var native = NativeLibrary.Load(Path.GetFullPath(args[0]));
 NativeLibrary.SetDllImportResolver(typeof(Client).Assembly, (name, _, _) =>
     name == "viora_core" ? native : IntPtr.Zero);
@@ -208,6 +210,7 @@ server.Verify();
 alternate.Verify();
 Console.WriteLine("viora_https_login=passed");
 await HttpsPlaybackCases.Run(server, alternate, root, login, token);
+if (args.Length == 2) await HttpsRangeCases.Run(server, alternate, root, login, token, args[1]);
 
 static class Certificates
 {
@@ -234,7 +237,7 @@ static class Certificates
     }
 }
 
-sealed class Fixture : IAsyncDisposable
+sealed partial class Fixture : IAsyncDisposable
 {
     private readonly WebApplication _app;
     private readonly ConcurrentQueue<Func<HttpContext, Task>> _steps = new();
