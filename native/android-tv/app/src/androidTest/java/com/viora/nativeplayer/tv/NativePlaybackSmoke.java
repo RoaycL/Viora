@@ -49,6 +49,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
     private String handoffPort;
     private String subtitlePhase;
     private String subtitleShortcutPhase;
+    private String validatedWebVttPhase;
     private String audioPhase;
     private String searchPhase;
     private String seekImportUiPhase;
@@ -92,6 +93,9 @@ public final class NativePlaybackSmoke extends Instrumentation {
         if (arguments != null && arguments.containsKey("audioPhase")) {
             audioPhase = arguments.getString("audioPhase", "");
         }
+        if (arguments != null && arguments.containsKey("validatedWebVttPhase")) {
+            validatedWebVttPhase = arguments.getString("validatedWebVttPhase", "");
+        }
         if (arguments != null && arguments.containsKey("subtitleShortcutPhase")) {
             subtitleShortcutPhase = arguments.getString("subtitleShortcutPhase", "");
         }
@@ -120,6 +124,22 @@ public final class NativePlaybackSmoke extends Instrumentation {
     @Override public void onStart() {
         var result = new Bundle();
         try {
+            if (validatedWebVttPhase != null) {
+                phase = "explicit validated WebVTT snapshot and actual C/K keys";
+                require("verify".equals(validatedWebVttPhase) && subtitleShortcutPhase == null &&
+                        readOnlyLibraryUiPhase == null && providerDraftUiPhase == null &&
+                        seekImportUiPhase == null && httpsPort == null && handoffPort == null &&
+                        searchPhase == null && audioPhase == null && subtitlePhase == null &&
+                        downloadPhase == null, "expected an isolated validated WebVTT probe");
+                try (var encoded = getContext().getAssets().open("audio-switch.mp4.b64")) {
+                    ValidatedWebVttSmoke.run(this, AudioSwitchSmoke.decode(encoded.readAllBytes()));
+                }
+                result.putString("viora_validated_webvtt_contract", "passed");
+                result.putString("viora_validated_webvtt_snapshot", "deleted_and_replayed");
+                result.putString("viora_validated_webvtt", "passed");
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             if (subtitleShortcutPhase != null) {
                 phase = "Media3 keyboard C and actual subtitle cues";
                 require("verify".equals(subtitleShortcutPhase) && readOnlyLibraryUiPhase == null &&

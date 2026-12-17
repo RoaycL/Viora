@@ -184,6 +184,35 @@ adb -s "$serial" shell input keyevent KEYCODE_WAKEUP
 adb -s "$serial" shell svc power stayon true
 # Match Android CTS: dismiss the non-secure keyguard on this fresh CI emulator explicitly.
 adb -s "$serial" shell wm dismiss-keyguard
+if [[ ${VIORA_TV_VALIDATED_WEBVTT_CONTROL:-0} == 1 ]]; then
+  if [[ ${GITHUB_REPOSITORY:-} != RoaycL/Viora ||
+        ${GITHUB_REF:-} != refs/heads/native/tv-validated-webvtt-control ||
+        ${GITHUB_EVENT_NAME:-} != push || ${RUNNER_ENVIRONMENT:-} != github-hosted ]]; then
+    fail "duration control requires its exact isolated hosted branch"
+  fi
+  duration_control() {
+    local key=$1 marker=$2 output
+    output="$RUNNER_TEMP/viora-duration-$variant-$key.txt"
+    if ! adb_tv 120 shell am instrument --user 0 -w -r -e "$key" verify \
+         com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke > "$output" 2>&1; then
+      cat "$output"
+      fail "duration control instrumentation did not complete"
+    fi
+    tr -d '\r' < "$output" | tee "$output.clean"
+    [[ $(grep -Fxc "INSTRUMENTATION_RESULT: $marker=passed" "$output.clean" || true) == 1 &&
+       $(grep -Fxc 'INSTRUMENTATION_CODE: -1' "$output.clean" || true) == 1 &&
+       $(grep -c '^INSTRUMENTATION_CODE:' "$output.clean" || true) == 1 &&
+       $(grep -c '^INSTRUMENTATION_RESULT: viora_native_smoke=failed$' "$output.clean" || true) == 0 ]] ||
+      fail "duration control did not provide its exact success marker"
+  }
+  duration_control validatedWebVttPhase viora_validated_webvtt
+  proof="$RUNNER_TEMP/viora-duration-$variant-validatedWebVttPhase.txt.clean"
+  for record in 'viora_validated_webvtt_contract=passed' 'viora_validated_webvtt_snapshot=deleted_and_replayed'; do
+    [[ $(grep -Fxc "INSTRUMENTATION_RESULT: $record" "$proof" || true) == 1 ]] ||
+      fail "validated WebVTT did not provide its exact contract/snapshot evidence"
+  done
+  exit 0
+fi
 # The test must own activity creation. Attaching to a pre-launched app kept
 # window focus on Android TV 36 but produced no runner output before timeout.
 out="$RUNNER_TEMP/viora-instrumentation-$variant.txt"
