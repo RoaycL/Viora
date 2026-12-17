@@ -15,6 +15,7 @@ import android.view.SurfaceView;
 import androidx.media3.common.C;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MimeTypes;
+import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DataSpec;
@@ -134,6 +135,26 @@ final class HttpsDecodeSmoke {
             var one = new byte[1];
             check(count == 0L && source.read(one, 0, 0) == 0 &&
                     source.read(one, 0, 1) == C.RESULT_END_OF_INPUT, "wrong synthetic DataSource EOF");
+            source.close();
+            long icy = source.open(new DataSpec.Builder().setUri(FixtureMediaSource.URI)
+                    .setPosition(FixtureMediaRange.TOTAL).setFlags(6)
+                    .setHttpRequestHeaders(Map.of("Icy-MetaData", "1")).build());
+            check(icy == 0L && source.read(one, 0, 1) == C.RESULT_END_OF_INPUT,
+                    "inert source rejected the exact pinned extractor hint");
+            source.close();
+            for (var bad : List.of(Map.of("Icy-MetaData", "0"),
+                    Map.of("Icy-MetaData", "1", "If-Range", FixtureMediaRange.ETAG),
+                    Map.of("Authorization", "not-forwarded"))) {
+                try {
+                    source.open(new DataSpec.Builder().setUri(FixtureMediaSource.URI)
+                            .setPosition(FixtureMediaRange.TOTAL).setHttpRequestHeaders(bad).build());
+                    throw new IllegalStateException("unapproved DataSpec headers were accepted");
+                } catch (IOException expected) {
+                    check(source.getUri() == null, "unapproved DataSpec headers left a source open");
+                } finally {
+                    source.close();
+                }
+            }
         } finally {
             source.close();
         }
@@ -148,7 +169,9 @@ final class HttpsDecodeSmoke {
         var player = new AtomicReference<ExoPlayer>();
         var video = new AtomicReference<PlayerView>();
         var seeks = new AtomicInteger();
-        var firstFrame = new CountDownLatch(1);
+        var firstFrameOrError = new CountDownLatch(1);
+        var firstFrame = new AtomicBoolean();
+        var playbackError = new AtomicReference<String>();
         var postSeekPts = new AtomicLong(-1);
         var seeking = new AtomicBoolean();
         var framesAtSeek = new AtomicInteger();
@@ -170,7 +193,14 @@ final class HttpsDecodeSmoke {
                 view.setUseController(false);
                 view.setPlayer(exo);
                 exo.addListener(new Player.Listener() {
-                    @Override public void onRenderedFirstFrame() { firstFrame.countDown(); }
+                    @Override public void onRenderedFirstFrame() {
+                        firstFrame.set(true);
+                        firstFrameOrError.countDown();
+                    }
+                    @Override public void onPlayerError(PlaybackException failure) {
+                        playbackError.compareAndSet(null, sanitizedFailure(failure));
+                        firstFrameOrError.countDown();
+                    }
                     @Override public void onPositionDiscontinuity(Player.PositionInfo from, Player.PositionInfo to, int reason) {
                         if (reason == Player.DISCONTINUITY_REASON_SEEK && seeking.get() &&
                                 from.positionMs < 1_000 && Math.abs(to.positionMs - SEEK_MS) <= 50) seeks.incrementAndGet();
@@ -196,7 +226,9 @@ final class HttpsDecodeSmoke {
                 exo.setPlayWhenReady(false);
                 exo.prepare();
             });
-            check(firstFrame.await(20, TimeUnit.SECONDS), "HTTPS Media3 did not render its first frame");
+            boolean firstEvent = firstFrameOrError.await(20, TimeUnit.SECONDS);
+            check(playbackError.get() == null, "HTTPS Media3 failed before first frame: " + playbackError.get());
+            check(firstEvent && firstFrame.get(), "HTTPS Media3 did not render its first frame");
             verifyPixels(ins, video.get());
             ins.runOnMainSync(() -> {
                 ExoPlayer exo = player.get();
@@ -221,7 +253,7 @@ final class HttpsDecodeSmoke {
             do {
                 ins.runOnMainSync(() -> {
                     ExoPlayer exo = player.get();
-                    check(exo.getPlayerError() == null, "HTTPS Media3 reported a playback error");
+                    check(playbackError.get() == null, "HTTPS Media3 failed after seek: " + playbackError.get());
                     var counters = exo.getVideoDecoderCounters();
                     if (counters != null) counters.ensureUpdated();
                     advanced.set(seeks.get() == 1 && postSeekPts.get() >= (SEEK_MS - 100L) * 1_000L &&
@@ -242,6 +274,16 @@ final class HttpsDecodeSmoke {
                 activity.finish();
             });
         }
+    }
+
+    private static String sanitizedFailure(PlaybackException failure) {
+        // Neither provider text nor arbitrary exception messages are emitted.
+        var cause = failure.getCause();
+        if (cause != null && "Synthetic media extractor headers rejected".equals(cause.getMessage()))
+            return failure.getErrorCodeName() + "/fixture_extractor_headers";
+        if (cause != null && "Synthetic media open rejected".equals(cause.getMessage()))
+            return failure.getErrorCodeName() + "/fixture_open";
+        return failure.getErrorCodeName() + (cause == null ? "" : "/" + cause.getClass().getSimpleName());
     }
 
     private static void verifyPixels(Instrumentation ins, PlayerView video) throws Exception {

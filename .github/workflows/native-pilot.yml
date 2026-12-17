@@ -157,6 +157,21 @@ jobs:
               raise SystemExit('Expected all synthetic TV HTTPS login cases to execute and pass.')
           print(f'VIORA_TV_HTTPS_LOGIN: {len(cases)} synthetic TLS cases passed.')
           PY
+      - name: Confirm exact Media3 extractor hint coverage
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          name = 'com.viora.nativeplayer.tv.FixtureExtractorHeadersTest'
+          path = f'native/android-tv/app/build/test-results/testDebugUnitTest/TEST-{name}.xml'
+          suite = ET.parse(path).getroot()
+          tests = [case.get('name') for case in suite.findall('testcase')]
+          if (suite.get('name') != name or suite.get('tests') != '1'
+              or tests != ['permitsOnlyThePinnedMedia3IcyHintAndNoCallerHeaders']
+              or any(suite.get(k) != '0' for k in ('failures', 'errors', 'skipped'))):
+              raise SystemExit('The expected Media3 synthetic adapter header test did not pass.')
+          print('VIORA_TV_HTTPS_DATA_SPEC: exact extractor hint and rejection cases passed.')
+          PY
       - name: Verify Android package contents
         id: tv_artifact
         run: python3 -B scripts/native/verify_artifact.py android-tv native/android-tv/app/build/outputs/apk/debug/app-debug.apk --require-rust

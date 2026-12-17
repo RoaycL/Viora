@@ -72,9 +72,10 @@ internal class FixtureMediaSource(
         override fun open(dataSpec: DataSpec): Long = synchronized(state) {
             if (open != null || terminal.get() || dataSpec.uri != URI ||
                 dataSpec.httpMethod != DataSpec.HTTP_METHOD_GET || dataSpec.httpBody != null ||
-                dataSpec.httpRequestHeaders.isNotEmpty() ||
                 dataSpec.position !in 0L..FixtureMediaRange.TOTAL)
                 throw IOException("Synthetic media open rejected")
+            if (!fixtureAllowsExtractorHeaders(dataSpec.httpRequestHeaders))
+                throw IOException("Synthetic media extractor headers rejected")
             val available = FixtureMediaRange.TOTAL - dataSpec.position
             val count = if (dataSpec.length == C.LENGTH_UNSET.toLong()) available
                 else minOf(dataSpec.length, available)
