@@ -11,7 +11,21 @@
 
 本地运行 `python3 -B -m unittest discover -s scripts/native`；CI 的制品检查只能验证文件和已知 Flutter 标记，不能代替实际签名、安装、数据迁移或窗口验收。完全替换 Flutter 仍须通过[迁移与发布边界](../docs/22-native-migration.md)和[界面交互验收](../docs/native-ui-parity.md)。
 
-### TV 预览升级前核对两个 APK 的元数据
+### TV 预览升级：直接验证两份 APK（推荐）
+
+使用可信 Android SDK Build Tools（已验证 36.0.0）与 JDK。旧包取自已安装预览的归档，证书 SHA-256 从独立可信的签名记录取得，**不要从候选包反推期望值**。多签名时对每个证书重复传入 `--signer-sha256`。
+
+```sh
+python3 -B scripts/native/verify_tv_apks.py installed.apk candidate.apk \
+  --build-tools "$ANDROID_HOME/build-tools/36.0.0" \
+  --signer-sha256 "$TRUSTED_PREVIEW_CERT_SHA256"
+```
+
+工具对每个 APK 的同一份临时快照计算 SHA-256、调用 `apksigner verify` 验签并匹配证书集合、用 `aapt2` 核对预览包名、TV 独占入口和版本号。两包都检查 Flutter 标记；早期预览没有 Rust，只有候选包强制检查三种 ABI 的 Rust 动态库及 ELF 头。候选版本号必须严格递增。默认拒绝可调试包及常见 Android Debug 证书；仅本地演练可加 `--allow-debug`，仍须匹配指定指纹。
+
+成功才向标准输出写一份 JSON，保留它与对应提交，安装前核对摘要。失败时检查退出码和标准错误。预检不连接设备，不证明正式证书归属、设备实际安装版本、可运行性或升级回滚成功。不支持拆分 APK 和换证书。
+
+### 仅比较已记录的 TV 预览元数据（不验签）
 
 分别为已安装版本和候选 APK 创建一份 UTF-8 JSON。从各自的 APK 读取 `application_id` 和整数 `version_code`，确认 `apksigner verify --print-certs` 成功后，将所有签名证书的 SHA-256 指纹（无冒号）填入 `signer_sha256`。结构示例（合成数据）：
 

@@ -35,13 +35,18 @@ def read_preview(path: Path) -> tuple[int, frozenset[str]]:
     if not isinstance(record, dict) or record.keys() != {"application_id", "version_code", "signer_sha256"}:
         raise ValueError("Metadata must contain exactly application_id, version_code and signer_sha256.")
 
-    if record["application_id"] != PREVIEW_APPLICATION_ID:
+    return preview_version(record["application_id"], record["version_code"]), signer_set(record["signer_sha256"])
+
+
+def preview_version(app_id: object, code: object) -> int:
+    if app_id != PREVIEW_APPLICATION_ID:
         raise ValueError(f"Expected the preview application ID {PREVIEW_APPLICATION_ID}, not a stable or other package.")
-    code = record["version_code"]
     if type(code) is not int or not 1 <= code <= MAX_VERSION_CODE:
         raise ValueError(f"version_code must be an integer from 1 to {MAX_VERSION_CODE}.")
+    return code
 
-    signers = record["signer_sha256"]
+
+def signer_set(signers: object) -> frozenset[str]:
     if not isinstance(signers, list) or not signers or any(
         not isinstance(signer, str) or SHA256.fullmatch(signer) is None for signer in signers
     ):
@@ -49,7 +54,16 @@ def read_preview(path: Path) -> tuple[int, frozenset[str]]:
     normalized = frozenset(signer.lower() for signer in signers)
     if len(normalized) != len(signers):
         raise ValueError("signer_sha256 contains a duplicate fingerprint.")
-    return code, normalized
+    return normalized
+
+
+def check_upgrade(installed: tuple[int, frozenset[str]], candidate: tuple[int, frozenset[str]]) -> None:
+    old_version, old_signers = installed
+    new_version, new_signers = candidate
+    if new_signers != old_signers:
+        raise ValueError("Candidate preview signer set differs from the installed preview; use the same signer set.")
+    if new_version <= old_version:
+        raise ValueError(f"Candidate preview version code {new_version} must be greater than {old_version}.")
 
 
 def main() -> int:
@@ -68,14 +82,12 @@ def main() -> int:
             print(f"{label}: {error}", file=sys.stderr)
             return 1
 
-    (old_version, old_signers), (new_version, new_signers) = records
-    if new_signers != old_signers:
-        print("Candidate preview signer set differs from the installed preview; use the same signer set.", file=sys.stderr)
+    try:
+        check_upgrade(*records)
+    except ValueError as error:
+        print(error, file=sys.stderr)
         return 1
-    if new_version <= old_version:
-        print(f"Candidate preview version code {new_version} must be greater than {old_version}.", file=sys.stderr)
-        return 1
-    print(f"Recorded TV preview metadata is compatible: version code {old_version} -> {new_version}.")
+    print(f"Recorded TV preview metadata is compatible: version code {records[0][0]} -> {records[1][0]}.")
     print("This does not verify APK signatures or perform an upgrade.")
     return 0
 

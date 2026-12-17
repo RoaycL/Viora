@@ -202,6 +202,24 @@ internal static class ProviderDiscovery
         return true;
     }
 
+    // Providers may omit scope and offset, but an explicit contradiction cannot describe
+    // this page, even if all IDs are distinct and the reported total still adds up.
+    private static bool Scoped(JsonElement obj, FixtureSession account) => !obj.TryGetProperty("UserId", out _) ||
+        (TryText(obj, "UserId", out var user) && user == account.UserId);
+
+    private static bool PageMatches(JsonElement root, FixtureSession account, int offset) =>
+        Scoped(root, account) && (!root.TryGetProperty("StartIndex", out _) ||
+            (TryUnique(root, "StartIndex", out var start) && start.ValueKind == JsonValueKind.Number &&
+                start.TryGetInt32(out int actual) && actual == offset));
+
+    private static bool CatalogRowMatches(JsonElement row, FixtureSession account)
+    {
+        if (row.ValueKind != JsonValueKind.Object || !Scoped(row, account)) return false;
+        if (!row.TryGetProperty("UserData", out _)) return true;
+        if (!TryUnique(row, "UserData", out var data)) return false;
+        return data.ValueKind == JsonValueKind.Null || (data.ValueKind == JsonValueKind.Object && Scoped(data, account));
+    }
+
     internal static async Task<(Result Result, IReadOnlyList<LibraryView>? Views)> ListFixtureViewsAsync(
         FixtureSession session, TimeSpan deadline, CancellationToken cancel)
     {
@@ -212,8 +230,8 @@ internal static class ProviderDiscovery
         using var reply = json;
         if (reply is null) return (result, null);
         var root = reply.RootElement;
-        if (!TryUnique(root, "Items", out var items) || items.ValueKind != JsonValueKind.Array ||
-            items.GetArrayLength() > 256)
+        if (!PageMatches(root, session, 0) || !TryUnique(root, "Items", out var items) ||
+            items.ValueKind != JsonValueKind.Array || items.GetArrayLength() > 256)
             return (Result.InvalidResponse, null);
         if (root.TryGetProperty("TotalRecordCount", out _) &&
             (!TryUnique(root, "TotalRecordCount", out var count) || count.ValueKind != JsonValueKind.Number ||
@@ -223,7 +241,7 @@ internal static class ProviderDiscovery
         var views = new List<LibraryView>(items.GetArrayLength());
         foreach (var item in items.EnumerateArray())
         {
-            if (item.ValueKind != JsonValueKind.Object || !TryText(item, "Id", out var id) ||
+            if (!CatalogRowMatches(item, session) || !TryText(item, "Id", out var id) ||
                 !TryText(item, "Name", out var name) || !seen.Add(id))
                 return (Result.InvalidResponse, null);
             views.Add(new LibraryView(id, name, session, revision));
@@ -255,7 +273,8 @@ internal static class ProviderDiscovery
                 if (reply is null) return (result, null);
 
                 var root = reply.RootElement;
-                if (!TryUnique(root, "TotalRecordCount", out var count) || count.ValueKind != JsonValueKind.Number ||
+                if (!PageMatches(root, session, offset) ||
+                    !TryUnique(root, "TotalRecordCount", out var count) || count.ValueKind != JsonValueKind.Number ||
                     !count.TryGetInt32(out int total) || !TryUnique(root, "Items", out var items) ||
                     items.ValueKind != JsonValueKind.Array)
                     return (Result.InvalidResponse, null);
@@ -263,7 +282,7 @@ internal static class ProviderDiscovery
                 if (next < 0) return (Result.InvalidResponse, null);
                 foreach (var row in items.EnumerateArray())
                 {
-                    if (row.ValueKind != JsonValueKind.Object || !TryText(row, "Id", out var id) ||
+                    if (!CatalogRowMatches(row, session) || !TryText(row, "Id", out var id) ||
                         !TryText(row, "Name", out var name) || !TryText(row, "Type", out var type) ||
                         type is not ("Movie" or "Series") || !seen.Add(id))
                         return (Result.InvalidResponse, null);
@@ -292,9 +311,6 @@ internal static class ProviderDiscovery
 
     internal readonly record struct PlayedItem(string Id, string Name, string? SeriesName, int? Year);
 
-    private static bool Scoped(JsonElement obj, FixtureSession account) => !obj.TryGetProperty("UserId", out _) ||
-        (TryText(obj, "UserId", out var user) && user == account.UserId);
-
     private static bool HistoryPage(JsonElement root, FixtureSession account, Operation operation, out JsonElement items)
     {
         int total = TryUnique(root, "TotalRecordCount", out var value) && value.ValueKind == JsonValueKind.Number &&
@@ -302,7 +318,7 @@ internal static class ProviderDiscovery
         int count = TryUnique(root, "Items", out items) && items.ValueKind == JsonValueKind.Array
             ? items.GetArrayLength() : -1;
         // The raw count is bounded before deduplication. Neither feed is an exhaustive catalog.
-        return Scoped(root, account) && (operation == Operation.ResumeFeed
+        return PageMatches(root, account, 0) && (operation == Operation.ResumeFeed
             ? ResumeFeedShape(200, total, count) == 0
             : count <= 60 && CatalogPage(200, 0, -1, total, count) >= 0);
     }
@@ -481,13 +497,10 @@ internal static class ProviderDiscovery
                 using var reply = json;
                 if (reply is null) return (result, null);
                 var root = reply.RootElement;
-                if (!Scoped(root, session) ||
+                if (!PageMatches(root, session, offset) ||
                     !TryUnique(root, "TotalRecordCount", out var count) || count.ValueKind != JsonValueKind.Number ||
                     !count.TryGetInt32(out int total) || total > 1000 || !TryUnique(root, "Items", out var items) ||
                     items.ValueKind != JsonValueKind.Array) return (Result.InvalidResponse, null);
-                if (root.TryGetProperty("StartIndex", out _) &&
-                    (!TryUnique(root, "StartIndex", out var start) || start.ValueKind != JsonValueKind.Number ||
-                     !start.TryGetInt32(out int actual) || actual != offset)) return (Result.InvalidResponse, null);
                 int next = CatalogPage(200, offset, expected, total, items.GetArrayLength());
                 if (next < 0) return (Result.InvalidResponse, null);
                 foreach (var row in items.EnumerateArray())
@@ -646,8 +659,8 @@ internal static class ProviderDiscovery
         if (!session.OwnsView(playback.Library)) return (Result.StaleSelection, null);
         if (reply is null) return (result, null);
         var row = reply.RootElement;
-        if (!TryText(row, "Id", out var id) || id != playback.Item ||
-            !TryUnique(row, "UserData", out var data) || data.ValueKind != JsonValueKind.Object ||
+        if (!Scoped(row, session) || !TryText(row, "Id", out var id) || id != playback.Item ||
+            !TryUnique(row, "UserData", out var data) || data.ValueKind != JsonValueKind.Object || !Scoped(data, session) ||
             !TryUnique(data, "PlaybackPositionTicks", out var ticks) || ticks.ValueKind != JsonValueKind.Number ||
             !ticks.TryGetInt64(out long value) || value < 0)
             return (Result.InvalidResponse, null);
@@ -902,16 +915,13 @@ internal static class ProviderDiscovery
         try
         {
             using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, budget.Token);
+            if ((int)response.StatusCode is 408 or 429 or >= 500) return (Result.Unavailable, null);
             int maxResponse = operation == Operation.Items ? MaxItemsResponse : MaxResponse;
 #if DEBUG
             if (operation is Operation.PlayedFeed or Operation.FavoriteFeed) maxResponse = MaxItemsResponse;
-            if (operation is Operation.ResumeFeed or Operation.PlayedFeed or Operation.FavoriteFeed or Operation.SignIn)
-            {
-                if ((int)response.StatusCode is 408 or 429 or >= 500) return (Result.Unavailable, null);
-                if (operation != Operation.SignIn &&
-                    response.StatusCode is not (HttpStatusCode.OK or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden))
-                    return (Result.InvalidResponse, null);
-            }
+            if ((operation is Operation.ResumeFeed or Operation.PlayedFeed or Operation.FavoriteFeed) &&
+                response.StatusCode is not (HttpStatusCode.OK or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden))
+                return (Result.InvalidResponse, null);
 #endif
             if (response.StatusCode != HttpStatusCode.OK) return (Result.Rejected, null);
             long? declared = response.Content.Headers.ContentLength;
@@ -927,7 +937,9 @@ internal static class ProviderDiscovery
                 read += count;
             }
             budget.Token.ThrowIfCancellationRequested();
-            if (read > maxResponse || (declared is long expectedLength && read != expectedLength))
+            // JsonDocument decodes strings lazily, so also check bytes in fields we do not project.
+            if (read > maxResponse || (declared is long expectedLength && read != expectedLength) ||
+                !System.Text.Unicode.Utf8.IsValid(body.AsSpan(0, read)))
                 return (Result.InvalidResponse, null);
             var json = JsonDocument.Parse(body.AsMemory(0, read));
             if (json.RootElement.ValueKind != JsonValueKind.Object ||

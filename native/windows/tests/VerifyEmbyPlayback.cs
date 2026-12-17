@@ -550,6 +550,7 @@ async Task<IReadOnlyList<ProviderDiscovery.ResumeItem>?> FeedAsync(ProviderDisco
         Page(1, Row(1).Replace("Name", "Missing")), Page(1, Row(1).Replace("item-1", new string('a', 129))),
         Page(1, Row(1).Replace("\"Played\"", "\"UserId\":\"fixture-other-id\",\"Played\"")),
         """{"TotalRecordCount":0,"Items":[],"UserId":"fixture-other-id"}""",
+        """{"TotalRecordCount":0,"Items":[],"StartIndex":1}""",
         Page(1, Row(1).Replace("2500000", "null")), Page(1, Row(1).Replace("2500000", "1,\"PlaybackPositionTicks\":2500000")),
         Page(1, Row(1, -1)), Page(1, Row(1, 9_999)), Page(1, Row(1, 5_000_000)), Page(1, Row(1, long.MaxValue)),
         Page(0) + new string(' ', 32 * 1024),
@@ -570,6 +571,9 @@ foreach (var (provider, scenario, result) in new[]
     (2, "views-empty", ProviderDiscovery.Result.Identified),
     (2, "views-duplicate", ProviderDiscovery.Result.InvalidResponse),
     (2, "views-count", ProviderDiscovery.Result.InvalidResponse),
+    (2, "views-foreign", ProviderDiscovery.Result.InvalidResponse),
+    (2, "views-foreign-row", ProviderDiscovery.Result.InvalidResponse),
+    (2, "views-busy", ProviderDiscovery.Result.Unavailable),
     (2, "views-denied", ProviderDiscovery.Result.Rejected),
     (2, "views-redirect", ProviderDiscovery.Result.Rejected),
 })
@@ -598,7 +602,12 @@ foreach (var (provider, scenario, expected, retry) in new[]
     (2, "items-wide-over-limit", ProviderDiscovery.Result.InvalidResponse, false),
     (2, "items-wide-over-limit-chunked", ProviderDiscovery.Result.InvalidResponse, false),
     (2, "items-wide-too-many", ProviderDiscovery.Result.InvalidResponse, false),
-    (2, "items-wide-retry", ProviderDiscovery.Result.Rejected, true),
+    (1, "items-wide-wrong-start-emby", ProviderDiscovery.Result.InvalidResponse, false),
+    (2, "items-wide-foreign", ProviderDiscovery.Result.InvalidResponse, false),
+    (2, "items-wide-foreign-row", ProviderDiscovery.Result.InvalidResponse, false),
+    (2, "items-wide-foreign-data", ProviderDiscovery.Result.InvalidResponse, false),
+    (2, "items-wide-bad-utf8", ProviderDiscovery.Result.InvalidResponse, false),
+    (2, "items-wide-retry", ProviderDiscovery.Result.Unavailable, true),
 })
 {
     var login = await ProviderDiscovery.SignInFixtureAsync(LoginOrigin(scenario), provider, timeout, default);
@@ -640,6 +649,7 @@ foreach (var (provider, scenario, result) in new[]
     (2, "items-empty", ProviderDiscovery.Result.Identified),
     (2, "items-changing", ProviderDiscovery.Result.InvalidResponse),
     (2, "items-duplicate", ProviderDiscovery.Result.InvalidResponse),
+    (2, "items-duplicate-start", ProviderDiscovery.Result.InvalidResponse),
     (2, "items-denied", ProviderDiscovery.Result.Rejected),
     (2, "items-slow", ProviderDiscovery.Result.TimedOut),
     (2, "play-denied", ProviderDiscovery.Result.Identified),
@@ -651,6 +661,8 @@ foreach (var (provider, scenario, result) in new[]
     (2, "stream-slow", ProviderDiscovery.Result.Identified),
     (2, "stream-stale", ProviderDiscovery.Result.Identified),
     (2, "stop-denied", ProviderDiscovery.Result.Identified),
+    (2, "progress-foreign", ProviderDiscovery.Result.Identified),
+    (2, "progress-foreign-data", ProviderDiscovery.Result.Identified),
     (2, "progress-missing", ProviderDiscovery.Result.Identified),
     (2, "progress-wrong-item", ProviderDiscovery.Result.Identified),
     (2, "progress-duplicate", ProviderDiscovery.Result.Identified),

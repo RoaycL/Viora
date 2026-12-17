@@ -103,7 +103,8 @@ sealed class ProviderLoopbackFixture : IDisposable
         _ => ticks == _expectedStopTicks,
     };
 
-    private static bool IsEmbyLoginScenario(string scenario) => scenario is "valid-emby" or "items-wide-emby";
+    private static bool IsEmbyLoginScenario(string scenario) =>
+        scenario is "valid-emby" or "items-wide-emby" or "items-wide-wrong-start-emby";
 
     internal static string WideCatalogTitle(int index) => $"第 {index:D3} 集 · 雪国の記憶 🎬 — São João";
 
@@ -129,20 +130,36 @@ sealed class ProviderLoopbackFixture : IDisposable
         byte[] body = JsonSerializer.SerializeToUtf8Bytes(new
         {
             TotalRecordCount = 102,
+            StartIndex = scenario == "items-wide-wrong-start-emby" ? 0 : start,
+            UserId = start == 100 && scenario == "items-wide-foreign" ? "fixture-other-id" : "fixture-user-id",
             Items = Enumerable.Range(start, count).Select(index => new
             {
                 Id = $"media-{index:D3}",
                 Name = WideCatalogTitle(index),
                 Type = index % 3 == 0 ? "Series" : "Movie",
+                UserId = index == 101 && scenario == "items-wide-foreign-row" ? "fixture-other-id" : "fixture-user-id",
                 Overview = overview,
                 ProductionYear = 2000 + index % 24,
                 Genres = new[] { "剧情", "冒険" },
-                UserData = new { Played = false, PlaybackPositionTicks = 0 },
+                UserData = new
+                {
+                    UserId = index == 101 && scenario == "items-wide-foreign-data" ? "fixture-other-id" : "fixture-user-id",
+                    Played = false, PlaybackPositionTicks = 0,
+                },
             }),
         }, new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
 
         if (start == 0 && (body.Length <= 32 * 1024 || body.Length > byteLimit))
             throw new InvalidOperationException("The fixture should require the Items limit, not the ordinary metadata limit.");
+
+        if (start == 100 && scenario == "items-wide-bad-utf8")
+        {
+            // The host projects only selected fields. A malformed overview must not slip through.
+            var marker = "\"Overview\":\""u8;
+            int index = body.AsSpan().IndexOf(marker);
+            if (index < 0) throw new InvalidOperationException("Missing fixture Overview.");
+            body[index + marker.Length] = 0xff;
+        }
 
         if (start == 100 && scenario.Contains("-limit", StringComparison.Ordinal))
         {
@@ -467,6 +484,8 @@ sealed class ProviderLoopbackFixture : IDisposable
                             _ when _previewResume == "saved" => """{"Id":"a","UserData":{"PlaybackPositionTicks":2500000}}""",
                             _ when _previewResume == "zero" => """{"Id":"a","UserData":{"PlaybackPositionTicks":0}}""",
                             _ when _previewResume == "unavailable" => """{"Id":"a","UserData":{}}""",
+                            "progress-foreign" => """{"Id":"a","UserId":"guest","UserData":{"PlaybackPositionTicks":0}}""",
+                            "progress-foreign-data" => """{"Id":"a","UserData":{"UserId":"guest","PlaybackPositionTicks":0}}""",
                             "progress-missing" => """{"Id":"a","UserData":{}}""",
                             "progress-wrong-item" => """{"Id":"c","UserData":{"PlaybackPositionTicks":0}}""",
                             "progress-duplicate" => """{"Id":"a","UserData":{"PlaybackPositionTicks":0,"PlaybackPositionTicks":1}}""",
@@ -626,6 +645,7 @@ sealed class ProviderLoopbackFixture : IDisposable
                             ("items-empty", "0") => """{"Items":[],"TotalRecordCount":0}""",
                             (_, "0") => """{"Items":[{"Id":"a","Name":"First","Type":"Movie"}],"TotalRecordCount":3}""",
                             ("items-duplicate", "1") => """{"Items":[{"Id":"a","Name":"Duplicate","Type":"Movie"},{"Id":"c","Name":"Third","Type":"Series"}],"TotalRecordCount":3}""",
+                            ("items-duplicate-start", "1") => """{"StartIndex":0,"StartIndex":1,"Items":[{"Id":"b","Name":"Second","Type":"Movie"},{"Id":"c","Name":"Third","Type":"Series"}],"TotalRecordCount":3}""",
                             ("items-changing", "1") => """{"Items":[{"Id":"b","Name":"Second","Type":"Movie"}],"TotalRecordCount":2}""",
                             _ => """{"Items":[{"Id":"b","Name":"Second","Type":"Movie"},{"Id":"c","Name":"Third","Type":"Series"}],"TotalRecordCount":3}""",
                         };
@@ -633,10 +653,13 @@ sealed class ProviderLoopbackFixture : IDisposable
                         await reply.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(catalogJson));
                         return;
                     }
+                    if (viewCase == "views-busy") { reply.StatusCode = 429; return; }
                     if (viewCase == "views-denied") { reply.StatusCode = 401; return; }
                     if (viewCase == "views-redirect") { reply.Redirect(new Uri(BaseUri, "redirect-target").AbsoluteUri); return; }
                     string views = viewCase switch
                     {
+                        "views-foreign" => """{"UserId":"guest","Items":[],"TotalRecordCount":0}""",
+                        "views-foreign-row" => """{"Items":[{"Id":"films","Name":"Movies"},{"Id":"shows","Name":"Series","UserId":"guest"}]}""",
                         "views-empty" => """{"Items":[],"TotalRecordCount":0}""",
                         "views-duplicate" => """{"Items":[{"Id":"films","Name":"Movies"},{"Id":"films","Name":"Series"}]}""",
                         "views-count" => """{"Items":[{"Id":"films","Name":"Movies"}],"TotalRecordCount":2}""",
