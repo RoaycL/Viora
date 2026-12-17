@@ -27,7 +27,7 @@ internal object ReadOnlyLibraryUiSmoke {
         fun title() = host.findViewById<TextView>(R.id.home_title).text.toString()
         fun focus() = host.currentFocus
         fun key(code: Int) = ins.sendKeyDownUpSync(code)
-        fun await(message: String, condition: () -> Boolean) {
+        fun await(message: String, diagnostic: (() -> String)? = null, condition: () -> Boolean) {
             val end = SystemClock.uptimeMillis() + 4_000
             val allowed = AtomicBoolean()
             do {
@@ -35,18 +35,41 @@ internal object ReadOnlyLibraryUiSmoke {
                 if (allowed.get()) return
                 SystemClock.sleep(30)
             } while (SystemClock.uptimeMillis() < end)
-            error(message)
+            val details = AtomicReference("")
+            if (diagnostic != null) ins.runOnMainSync { details.set(" [${diagnostic()}]") }
+            error(message + details.get())
         }
 
         val waiting = AtomicReference<Pending>()
+        val dispatchOwnedFocus = AtomicBoolean()
         val a = ReadOnlyCatalogSource.View("Fixture library twin")
         val b = ReadOnlyCatalogSource.View("Fixture library twin")
         val source = FixtureReadOnlyCatalogSource(listOf(a, b)) { view, done ->
+            val close = panel().getChildAt(0)
+            dispatchOwnedFocus.set(close != null && close === focus() &&
+                close.id == R.id.preview_catalog_close && close.isShown && !library().isShown)
             check(waiting.compareAndSet(null, Pending(view, done))) { "duplicate first page request" }
         }
-        fun pending(expected: ReadOnlyCatalogSource.View): Pending {
-            await("wrong view read or native panel not open") {
-                waiting.get()?.view === expected && focus()?.id == R.id.preview_catalog_close
+        fun pending(stage: String, expected: ReadOnlyCatalogSource.View): Pending {
+            await("$stage: wrong view read or native panel not open", {
+                val read = when (waiting.get()?.view) {
+                    a -> "first"
+                    b -> "second"
+                    null -> "none"
+                    else -> "foreign"
+                }
+                val focused = focus()
+                val where = when {
+                    focused == null -> "none"
+                    focused.parent === panel() && focused.id == R.id.preview_catalog_close -> "close"
+                    focused.parent === library() -> "library"
+                    else -> "other"
+                }
+                "read=$read dispatchOwnedFocus=${dispatchOwnedFocus.get()} focus=$where " +
+                    "panelShown=${panel().isShown} libraryShown=${library().isShown} window=${host.hasWindowFocus()}"
+            }) {
+                waiting.get()?.view === expected && focus()?.id == R.id.preview_catalog_close &&
+                    dispatchOwnedFocus.get()
             }
             return checkNotNull(waiting.getAndSet(null))
         }
@@ -85,7 +108,7 @@ internal object ReadOnlyLibraryUiSmoke {
                 await("D-pad did not reach Library row $index") { focus() === library().getChildAt(index) }
             }
             key(KeyEvent.KEYCODE_DPAD_CENTER)
-            val old = pending(b)
+            val old = pending("select second view", b)
             key(KeyEvent.KEYCODE_BACK)
             await("Back did not restore the second same-name view") {
                 title() == libTitle && focus() === library().getChildAt(3) && panel().childCount == 0
@@ -98,7 +121,7 @@ internal object ReadOnlyLibraryUiSmoke {
             key(KeyEvent.KEYCODE_DPAD_UP)
             await("first view is not independently focusable") { focus() === library().getChildAt(2) }
             key(KeyEvent.KEYCODE_DPAD_CENTER)
-            val first = pending(a)
+            val first = pending("select first view", a)
             reply(old, 1, "Fixture stale row")
             await("old reply painted a newer selection") { panel().childCount == 1 }
             reply(first, 5, "Fixture read-only row")
@@ -117,7 +140,7 @@ internal object ReadOnlyLibraryUiSmoke {
             await("Back did not restore the first view") { focus() === library().getChildAt(2) }
 
             key(KeyEvent.KEYCODE_DPAD_CENTER)
-            val switched = pending(a)
+            val switched = pending("reopen first view", a)
             key(KeyEvent.KEYCODE_DPAD_UP)
             key(KeyEvent.KEYCODE_DPAD_RIGHT)
             val favorites = app.getString(R.string.nav_favorites)

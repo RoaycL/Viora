@@ -513,8 +513,25 @@ class MainActivity : ComponentActivity() {
         previewItems.addView(close)
         linkLibraryFocus(previewItems)
         previewItems.visibility = View.VISIBLE
+        fun ownsPanel() = readOnlyCatalog === catalog && readOnlyOpener === opener &&
+            selection == TvShellPage.LIBRARY && close.parent === previewItems && close.isShown &&
+            currentFocus === close && !isFinishing && !isDestroyed
+        fun abandonOpen() {
+            if (readOnlyCatalog === catalog && readOnlyOpener === opener) {
+                closeReadOnlyLibrary(restore = true)
+            }
+        }
+        // Hiding a focused subtree can synchronously move Android TV focus to
+        // another tab, which retires this panel. Transfer to Close first.
+        if (!close.requestFocus() || !ownsPanel()) {
+            abandonOpen()
+            return
+        }
         libraryItems.visibility = View.GONE
-        close.requestFocus()
+        if (!ownsPanel()) {
+            abandonOpen()
+            return
+        }
 
         val publish: (ReadOnlyCatalogSource.Reply) -> Unit = { reply ->
             // Always serialize callbacks, including an inline completion, after opening the panel.
@@ -563,14 +580,18 @@ class MainActivity : ComponentActivity() {
         readOnlyCatalog?.close()
         readOnlyOpener = null
         readOnlyFocus = null
+        libraryItems.visibility = View.VISIBLE
+        // Standalone Back restores the exact opener before clearing the old
+        // focused subtree. A different tab or lifecycle close never asks for focus.
+        if (restore && selection == TvShellPage.LIBRARY && opener.parent === libraryItems && opener.isShown) {
+            opener.requestFocus()
+        }
         previewItems.visibility = View.GONE
         previewItems.removeAllViews()
-        libraryItems.visibility = View.VISIBLE
         if (selection == TvShellPage.LIBRARY) {
             findViewById<TextView>(R.id.home_title).setText(R.string.nav_library)
             status.setText(libraryMessage)
             syncProviderDraftEntry()
-            if (restore && opener.parent === libraryItems && opener.isShown) opener.requestFocus()
         }
     }
 
