@@ -28,6 +28,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Disposable TV emulator only. Observe Media3 selection and decoder output, not audible sound. */
 @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
@@ -156,6 +157,7 @@ final class AudioSwitchSmoke {
         if (!ui(() -> before.equals(player.getTrackSelectionParameters()))) {
             throw new IllegalStateException("A repeat, release, modifier, fallback or non-keyboard input changed audio");
         }
+        var beforeA = new AtomicReference<>("unavailable");
         if (!ui(() -> {
             // Two separate presses, no player callback or main-loop turn between them.
             long first = SystemClock.uptimeMillis() - 1;
@@ -165,18 +167,53 @@ final class AudioSwitchSmoke {
             long second = SystemClock.uptimeMillis();
             boolean acceptedSecond = owner.dispatchKeyEvent(keyA(second, KeyEvent.ACTION_DOWN, 0, 0, 0));
             owner.dispatchKeyEvent(keyA(second, KeyEvent.ACTION_UP, 0, 0, 0));
-            return acceptedFirst && acceptedSecond && firstJapanese && "en".equals(requestedAudio(player)) &&
+            boolean accepted = acceptedFirst && acceptedSecond && firstJapanese && "en".equals(requestedAudio(player)) &&
                     pausedPicture(player, pausedAt);
+            if (accepted) beforeA.set(describeAudio(player, pausedAt));
+            return accepted;
         })) throw new IllegalStateException("Two fresh A presses did not cycle en to ja to en in one UI turn");
         pressKeyboardA();
-        if (!ui(() -> pausedPicture(player, pausedAt) && "ja".equals(requestedAudio(player)))) {
-            throw new IllegalStateException("A did not select Japanese while preserving pause, position and focus");
-        }
+        String failed = ui(() -> {
+            String reason = injectedAProblem(player, pausedAt);
+            return reason == null ? null : "After injected A: " + reason +
+                    "; before=" + beforeA.get() + "; after=" + describeAudio(player, pausedAt);
+        });
+        if (failed != null) throw new IllegalStateException(failed);
         runner.runOnMainSync(player::play);
         awaitAudio("ja", true, false);
         pressKeyboardA();
         awaitAudio("en", true, false);
         if (!ui(video::isFocused)) throw new IllegalStateException("A moved focus off the picture");
+    }
+
+    // The original pausedPicture predicate and expected Japanese selection, in the same order.
+    private String injectedAProblem(ExoPlayer player, long pausedAt) {
+        if (sought) return "seek";
+        if (player.getPlayWhenReady()) return "play-when-ready";
+        if (player.isPlaying()) return "playing";
+        if (Math.abs(player.getCurrentPosition() - pausedAt) > 50) return "position";
+        if (!video.isFocused()) return "picture-focus";
+        if (!"ja".equals(requestedAudio(player))) return "selection";
+        return null;
+    }
+
+    /** Observations only: these fields cannot prevent dispatch or change the assertion outcome. */
+    private String describeAudio(ExoPlayer player, long pausedAt) {
+        try {
+            String requested = requestedAudio(player);
+            if (requested == null) requested = "none";
+            else if (!"en".equals(requested) && !"ja".equals(requested)) requested = "other";
+            long driftMs = Math.max(-10_001, Math.min(10_001, player.getCurrentPosition() - pausedAt));
+            return "requested=" + requested + " driftMs=" + driftMs +
+                    " state=" + Math.max(0, Math.min(4, player.getPlaybackState())) +
+                    " playWhenReady=" + player.getPlayWhenReady() + " playing=" + player.isPlaying() +
+                    " seek=" + sought + " picture=" + video.isFocused() + " window=" + owner.hasWindowFocus() +
+                    " samePlayer=" + (video.getPlayer() == player) +
+                    " getTracks=" + player.isCommandAvailable(Player.COMMAND_GET_TRACKS) +
+                    " setTracks=" + player.isCommandAvailable(Player.COMMAND_SET_TRACK_SELECTION_PARAMETERS);
+        } catch (RuntimeException unavailable) {
+            return "unavailable";
+        }
     }
 
     private boolean pausedPicture(ExoPlayer player, long pausedAt) {
