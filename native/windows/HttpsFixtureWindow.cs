@@ -174,10 +174,15 @@ internal sealed class HttpsFixtureWindow : Window
         {
             _metadataRequests++;
             var receipt = await _client.OpenCatalogPlaybackAsync(account, version, token);
-            if (!IsActive(token) || !ReferenceEquals(_version, version)) return;
+            var media = await _client.OpenMediaLeaseAsync(account, receipt, token);
+            if (!IsActive(token) || !ReferenceEquals(_version, version))
+            {
+                _client.RetireMediaLease(account, media);
+                return;
+            }
             var frame = _launch.Smoke ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) : null;
             var player = new PlayerWindow(static () => SeekPreference.Default * 1000L) { CatalogSmokeFrame = frame };
-            var lease = _source = new HttpsFixtureSource(_client, account, receipt);
+            var lease = _source = new HttpsFixtureSource(_client, account, media);
             _frame = frame;
             _player = player;
             player.Closed += (_, _) =>

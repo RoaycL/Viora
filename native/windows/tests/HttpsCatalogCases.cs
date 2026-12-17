@@ -127,7 +127,6 @@ internal static class HttpsCatalogCases
             Check(playback.Matches("film-tv", "clip-tv", "fixture-session-tv") && client.OwnsPlayback(account, playback));
             client.DismissCatalogVersion(account, version);
             Check(!client.OwnsPlayback(account, playback));
-            await Reject(() => Task.Run(() => client.PublishMediaBytes(account, playback, default, () => Check(false))), Reason.Stale);
             var newer = await Show(client, account, provider, prefix);
             Check(!ReferenceEquals(view, newer) && !client.OwnsPlayback(account, playback));
             await Reject(() => client.ListCatalogItemsAsync(account, view), Reason.Stale);

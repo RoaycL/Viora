@@ -52,7 +52,13 @@ sealed partial class Fixture : IAsyncDisposable
     internal Fixture(X509Certificate2 leaf)
     {
         var builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions());
-        builder.WebHost.UseKestrel(k => k.Listen(IPAddress.Loopback, 0, c => c.UseHttps(leaf)));
+        builder.WebHost.UseKestrel(k =>
+        {
+            // The known-header fast path may give the selector an empty name.
+            // Preserve the synthetic obs-text byte instead of emitting '?'.
+            k.ResponseHeaderEncodingSelector = static _ => Encoding.Latin1;
+            k.Listen(IPAddress.Loopback, 0, c => c.UseHttps(leaf));
+        });
         _app = builder.Build();
         _app.Run(async ctx =>
         {

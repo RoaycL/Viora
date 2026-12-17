@@ -84,6 +84,10 @@ internal static partial class ProviderDiscovery
             {
                 AllowAutoRedirect = false, UseCookies = false, UseProxy = false,
                 MaxResponseHeadersLength = 16, MaxResponseDrainSize = 0,
+                // Preserve each ETag byte for strict ASCII validation; never
+                // turn an obs-text octet into a printable replacement.
+                ResponseHeaderEncodingSelector = static (name, _) =>
+                    name.Equals("ETag", StringComparison.OrdinalIgnoreCase) ? Encoding.Latin1 : null,
                 SslOptions = { CertificateChainPolicy = trust, AllowTlsResume = false },
             }) { Timeout = Timeout.InfiniteTimeSpan };
         }

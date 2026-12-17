@@ -11,13 +11,15 @@ internal sealed class HttpsFixtureSource : IDisposable
 {
     private HttpsMediaCursorGroup? _group;
     private WinRangeStream? _stream;
+    private readonly Action _retire;
     private bool _opened;
 
-    internal HttpsFixtureSource(Client client, Client.Account account, Client.PlaybackReceipt receipt)
+    internal HttpsFixtureSource(Client client, Client.Account account, Client.MediaLease lease)
     {
-        _group = new HttpsMediaCursorGroup(Client.FixtureMediaSize,
-            (first, last, cancel) => client.ReadMediaRangeAsync(account, receipt, first, last, cancel),
-            (cancel, publish) => client.PublishMediaBytes(account, receipt, cancel, publish));
+        _retire = () => client.RetireMediaLease(account, lease);
+        _group = new HttpsMediaCursorGroup(lease.Size,
+            (first, last, cancel) => client.ReadMediaRangeAsync(account, lease, first, last, cancel),
+            (cancel, publish) => client.PublishMediaBytes(account, lease, cancel, publish));
     }
 
     // Both source creation and owner disposal are performed on the WinUI dispatcher.
@@ -37,7 +39,9 @@ internal sealed class HttpsFixtureSource : IDisposable
         var stream = _stream;
         _group = null;
         _stream = null;
-        try { group?.Dispose(); }
+        if (group is null) return;
+        _retire();
+        try { group.Dispose(); }
         finally { stream?.Dispose(); }
     }
 }

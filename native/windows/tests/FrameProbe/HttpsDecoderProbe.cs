@@ -61,13 +61,15 @@ internal static class HttpsDecoderProbe
         server.ServeVerifiedRanges(provider, prefix + "/Videos/movie/stream.mp4?Static=true&MediaSourceId=picked",
             token, sample, (_, _) => Interlocked.Increment(ref validWire));
 
-        using var reader = new HttpsMediaCursorGroup(Client.FixtureMediaSize, async (first, last, cancel) =>
+        var media = await client.OpenMediaLeaseAsync(account, receipt);
+        if (media.Size != sample.LongLength) throw new InvalidOperationException("Fixture probe yielded the wrong length.");
+        using var reader = new HttpsMediaCursorGroup(media.Size, async (first, last, cancel) =>
         {
             bool afterArm = readCoverage.StartRead();
-            byte[] bytes = await client.ReadMediaRangeAsync(account, receipt, first, last, cancel);
+            byte[] bytes = await client.ReadMediaRangeAsync(account, media, first, last, cancel);
             readCoverage.Delivered((int)first, (int)last, afterArm);
             return bytes;
-        }, (cancel, action) => client.PublishMediaBytes(account, receipt, cancel, action));
+        }, (cancel, action) => client.PublishMediaBytes(account, media, cancel, action));
         using var stream = new WinRangeStream(reader.Open());
         using var source = MediaSource.CreateFromStream(stream, "video/mp4");
         using var player = new MediaPlayer { IsVideoFrameServerEnabled = true, IsMuted = true, AutoPlay = false };
