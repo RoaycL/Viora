@@ -463,6 +463,13 @@ public static partial class WindowsReleaseDesktop
         finally { if (stream != null) stream.Dispose(); }
     }
 
+    public static FileStream LockHomePlaybackFixture(string path)
+    {
+        if (!string.Equals(Path.GetFileName(path), "Viora offline synthetic chapters.mp4", StringComparison.Ordinal))
+            throw new InvalidOperationException("Home playback requires the exact synthetic movie.");
+        return LockKnownPickerFixture(path);
+    }
+
     public static void SubmitKnownLegacyPickerFixture(IntPtr picker, int pid, IntPtr owner, int accessibleEdit, string path)
     {
         // Don't expose a general-purpose message API. These are the two bounded,

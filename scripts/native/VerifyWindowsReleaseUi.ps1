@@ -343,7 +343,10 @@ function Get-OwnedFilePicker([IntPtr]$Owner, [IntPtr[]]$Before) {
     }
     return $picker
 }
-function Select-OwnedFile([IntPtr]$Owner, [IntPtr[]]$Before, [string]$Path) {
+function Select-OwnedFile([IntPtr]$Owner, [IntPtr[]]$Before, [string]$Path, [switch]$HomePlaybackFixture) {
+    if ($HomePlaybackFixture -and [IO.Path]::GetFileName($Path) -cne 'Viora offline synthetic chapters.mp4') {
+        throw 'Home playback requires the exact synthetic movie; no file name written.'
+    }
     $picker = Get-OwnedFilePicker $Owner $Before
     Write-Host 'Release UI: owner/PID-bound picker found; resolve independently labelled file name control'
     $pickerUi = [Windows.Automation.AutomationElement]::FromHandle($picker)
@@ -385,14 +388,30 @@ function Select-OwnedFile([IntPtr]$Owner, [IntPtr[]]$Before, [string]$Path) {
             (Get-NameEvidence $editor $pickerId) -eq 'none' -or -not [WindowsReleaseDesktop]::PickerTarget($picker, $appPid, $Owner)) {
             throw 'The identified writable edit lost semantic identity, scope or focus before any write.'
         }
-        try { $value.SetValue($Path) }
-        catch { throw "Could not set the synthetic path in the scoped picker (HRESULT $($_.Exception.GetBaseException().HResult))." }
-        if ($value.Current.Value -cne $Path -or -not (Has-ExactFocus $picker $editor $id) -or
-            -not [WindowsReleaseDesktop]::PickerTarget($picker, $appPid, $Owner)) {
-            throw 'Synthetic value or exact editor focus did not match before submit.'
+        $fixtureLock = $null
+        try {
+            # The native fallback already verifies and locks known fixtures.
+            # Do the same on the semantic Home path, only through Enter.
+            if ($HomePlaybackFixture) {
+                $fixtureLock = [WindowsReleaseDesktop]::LockHomePlaybackFixture($Path)
+                $value = Get-EditableValue $editor $pickerId
+                if (-not $value -or -not (Has-ExactFocus $picker $editor $id) -or
+                    (Get-NameEvidence $editor $pickerId) -eq 'none' -or
+                    -not [WindowsReleaseDesktop]::PickerTarget($picker, $appPid, $Owner)) {
+                    throw 'The owned Home File name edit changed during fixture verification; no value written.'
+                }
+            }
+            try { $value.SetValue($Path) }
+            catch { throw "Could not set the synthetic path in the scoped picker (HRESULT $($_.Exception.GetBaseException().HResult))." }
+            if ($value.Current.Value -cne $Path -or -not (Has-ExactFocus $picker $editor $id) -or
+                -not [WindowsReleaseDesktop]::PickerTarget($picker, $appPid, $Owner)) {
+                throw 'Synthetic value or exact editor focus did not match before submit.'
+            }
+            Write-Host "Release UI: owned picker labelled writable Edit ($($verified.Route)) readback verified; submit one Enter"
+            [WindowsReleaseDesktop]::SubmitPickerFileName($picker, $appPid, $Owner)
+        } finally {
+            if ($null -ne $fixtureLock) { $fixtureLock.Dispose() }
         }
-        Write-Host "Release UI: owned picker labelled writable Edit ($($verified.Route)) readback verified; submit one Enter"
-        [WindowsReleaseDesktop]::SubmitPickerFileName($picker, $appPid, $Owner)
     }
     $null = Wait-For 'owned picker dismissed after single verified Enter' 8000 {
         $picker -notin [WindowsReleaseDesktop]::Windows()
@@ -493,6 +512,21 @@ function Write-OwnedWindowDiagnostic {
 }
 function Wait-Color([char]$Color, [int]$Time) {
     $null = Wait-For "decoded visible $Color chapter" $Time { [WindowsReleaseDesktop]::Color($player, $appPid, $Color) }
+}
+function Wait-HomeFixtureFrames([IntPtr]$Window, [int]$ExpectedPid) {
+    # The first blue chapter is only 2s. If the runner misses it or the
+    # following green, accept another known forward pair, never a timer alone.
+    $first = Wait-For 'first owned Home fixture chapter' 10000 {
+        if ([WindowsReleaseDesktop]::Color($Window, $ExpectedPid, 'B')) { 'blue' }
+        elseif ([WindowsReleaseDesktop]::Color($Window, $ExpectedPid, 'G')) { 'green' }
+    }
+    $second = Wait-For 'distinct next owned Home fixture chapter' 10000 {
+        if ($first -eq 'blue') {
+            if ([WindowsReleaseDesktop]::Color($Window, $ExpectedPid, 'G')) { 'green' }
+            elseif ([WindowsReleaseDesktop]::Color($Window, $ExpectedPid, 'R')) { 'red' }
+        } elseif ([WindowsReleaseDesktop]::Color($Window, $ExpectedPid, 'B')) { 'blue' }
+    }
+    return "$first then $second"
 }
 function Assert-Stationary([char]$Color, [int]$Ms) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -620,6 +654,40 @@ function Assert-UnwrittenHomeProfile([string[]]$Roots, [string]$Context) {
     foreach ($root in $Roots) {
         if (Test-Path -LiteralPath $root) { throw "Home player created a Viora app-data root $Context." }
     }
+}
+
+function Assert-HomePlaybackProfile([string[]]$PlaybackRoots, [string[]]$PreferenceRoots) {
+    Assert-UnwrittenHomeProfile $PreferenceRoots 'during selected-file playback'
+    $recordCount = 0
+    foreach ($root in $PlaybackRoots) {
+        try { $entry = Get-Item -LiteralPath $root -Force -ErrorAction Stop }
+        catch [System.Management.Automation.ItemNotFoundException] { continue }
+        # Only this tree is writable by the expected local playback path; stop
+        # at the first unexpected name, capacity, type or reparse point.
+        foreach ($leaf in @('Resume', 'v1', 'bookmark')) {
+            if (-not $entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'Home playback produced an unexpected Viora profile directory.'
+            }
+            $children = @(Get-ChildItem -LiteralPath $entry.FullName -Force | Select-Object -First 2)
+            if ($children.Count -eq 0) { break }
+            if ($children.Count -ne 1) { throw 'Home playback produced multiple unexpected Viora profile entries.' }
+            $entry = $children[0]
+            if ($leaf -ne 'bookmark') {
+                if ($entry.Name -cne $leaf) { throw 'Home playback produced an unexpected Viora profile path.' }
+                continue
+            }
+            if (++$recordCount -gt 1 -or $entry.PSIsContainer -or
+                ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                $entry.Name -cnotmatch '\A[0-9A-F]{64}\.ms\z' -or $entry.Length -lt 1 -or $entry.Length -gt 16) {
+                throw 'Home playback produced an unexpected local bookmark file.'
+            }
+            $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($entry.FullName))
+            if ($text -cnotmatch '\A[1-9][0-9]{0,4}\z' -or [int]$text -gt 14000) {
+                throw 'Home playback bookmark does not match the bounded fixture timeline.'
+            }
+        }
+    }
+    Write-Host 'Release Home UI: Viora app data stayed within the isolated local playback profile'
 }
 
 # Only the known disposable child trace is eligible, and only complete fixed tokens leave this reader.
@@ -786,11 +854,16 @@ try {
         if ($player -eq $shell -or $player -in $initial) { throw 'Expected a newly opened native Home player window.' }
 
         if ($PlayHomeFixture) {
-            Select-OwnedFile $player $initial $sample
+            Select-OwnedFile $player $initial $sample -HomePlaybackFixture
             $null = [WindowsReleaseDesktop]::ShowWindow($player, 3)
             $null = [WindowsReleaseDesktop]::SetForegroundWindow($player)
-            Wait-Color 'B' 8000
-            Write-Host 'Release Home UI: decoded visible synthetic blue chapter'
+            $chapters = Wait-HomeFixtureFrames $player $appPid
+            $playerUi = [Windows.Automation.AutomationElement]::FromHandle($player)
+            $closeVideo = Wait-For 'enabled native Close Video after the decoded chapter transition' 3000 {
+                Get-Control $playerUi $button '关闭视频'
+            }
+            if ($closeVideo.Current.ProcessId -ne $appPid) { throw 'Active Home playback is not process-owned.' }
+            Write-Host "Release Home UI: decoded visible synthetic $chapters chapters in the owned player"
         } else {
             $picker = Get-OwnedFilePicker $player $initial
             Write-Host 'Release Home UI: exact player-owned system picker; one Escape and no file selection'
@@ -816,7 +889,9 @@ try {
             ($null -ne (Get-Control $shellUi $button '打开视频'))
         }
         Close-NativeShell 'Home shell' $launchAge
-        if (-not $PlayHomeFixture) { Assert-UnwrittenHomeProfile $homeRoots 'after normal Home exit' }
+        if ($PlayHomeFixture) {
+            Assert-HomePlaybackProfile @($homeRoots[0], $homeRoots[2]) @($homeRoots[1], $homeRoots[3])
+        } else { Assert-UnwrittenHomeProfile $homeRoots 'after normal Home exit' }
     } else {
         [IO.File]::WriteAllBytes($sample, $clip)
         $libraryExe = Join-Path $stage 'Viora.Native.Windows.exe'

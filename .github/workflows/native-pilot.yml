@@ -682,24 +682,26 @@ jobs:
             throw 'Expected one native playback-rate result with real routed keys and playback-session readback.'
           }
 
-  # Home Cancel needs two clean hosted profiles; it does not replace the ordinary Windows Release gate.
+  # Each Home path starts with Cancel on a fresh hosted profile; this is separate from the ordinary Release gate.
   windows-home-cancel:
-    name: WinUI Release ${{ matrix.scenario }} Cancel
+    name: WinUI Release ${{ matrix.scenario }} picker
     if: >-
       ${{ github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
       github.event.pull_request.number == 97 &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.draft && github.head_ref == 'native/windows-android-tv' }}
     runs-on: windows-2025
-    timeout-minutes: 12
+    timeout-minutes: 16
     strategy:
       fail-fast: false
       matrix:
         include:
           - scenario: HomeButton
             marker: viora_winui_release_home_button_cancel=passed
+            playback_marker: viora_winui_release_home_button_playback=passed
           - scenario: HomeShortcut
             marker: viora_winui_release_home_shortcut_cancel=passed
+            playback_marker: viora_winui_release_home_shortcut_playback=passed
     steps:
       - uses: actions/checkout@v5
         with:
@@ -711,7 +713,7 @@ jobs:
         shell: pwsh
         run: |
           if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows') {
-            throw 'Home Cancel requires a fresh GitHub-hosted Windows runner.'
+            throw 'Home picker verification requires a fresh GitHub-hosted Windows runner.'
           }
           dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
       - name: Build pinned native Rust library
@@ -757,4 +759,23 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (@($smoke | Where-Object { $_ -ceq $env:VIORA_HOME_MARKER }).Count -ne 1) {
             throw 'Expected exactly one mode-specific native Home Cancel result and normal exit.'
+          }
+      # Cancel must pass first. Playback launches a new process and rechecks the same stage hash.
+      - name: Verify the owned Home picker opens and visibly decodes the synthetic clip
+        shell: pwsh
+        timeout-minutes: 4
+        env:
+          VIORA_STAGE_TREE_SHA: ${{ steps.winui_home_stage.outputs.tree_sha256 }}
+          VIORA_HOME_SCENARIO: ${{ matrix.scenario }}
+          VIORA_HOME_MARKER: ${{ matrix.playback_marker }}
+        run: |
+          if ($env:VIORA_STAGE_TREE_SHA -cnotmatch '\A[0-9a-f]{64}\z') {
+            throw 'The Home smoke stage identity was not independently verified.'
+          }
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyWindowsReleaseUi.ps1 -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario $env:VIORA_HOME_SCENARIO -PlayHomeFixture |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $homeResults = @($smoke | Where-Object { $_ -clike 'viora_winui_release_home_*' })
+          if ($homeResults.Count -ne 1 -or $homeResults[0] -cne $env:VIORA_HOME_MARKER) {
+            throw 'Expected exactly one mode-specific native Home playback result and normal exit.'
           }
