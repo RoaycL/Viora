@@ -74,6 +74,13 @@ jobs:
       - name: Verify native catalog title matching through Rust (Linux)
         if: runner.os == 'Linux'
         run: dotnet run --file native/windows/tests/VerifySearch.cs -- native/core/target/release/libviora_core.so native/fixtures/media/loopback.mp4
+      - name: Verify synthetic HTTPS login using Linux TLS
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/viora-linux-https-login.log"
+          dotnet run --file native/windows/tests/VerifyHttpsLogin.cs -- native/core/target/release/libviora_core.so | tee "$log"
+          [[ $(grep -Fxc 'viora_https_login=passed' "$log" || true) == 1 ]]
   android-tv:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -123,6 +130,21 @@ jobs:
             fi
             sleep "$((15 * attempt))"
           done
+      - name: Confirm the TV HTTPS login tests ran against the local fixture
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          report = Path('native/android-tv/app/build/test-results/testDebugUnitTest/TEST-com.viora.nativeplayer.tv.HttpsProviderTest.xml')
+          suite = ET.parse(report).getroot()
+          cases = suite.findall('testcase')
+          if (suite.get('name') != 'com.viora.nativeplayer.tv.HttpsProviderTest'
+              or int(suite.get('tests', '0')) != len(cases) or len(cases) < 8
+              or any(suite.get(field) != '0' for field in ('failures', 'errors', 'skipped'))):
+              raise SystemExit('Expected all synthetic TV HTTPS login cases to execute and pass.')
+          print(f'VIORA_TV_HTTPS_LOGIN: {len(cases)} synthetic TLS cases passed.')
+          PY
       - name: Verify Android package contents
         id: tv_artifact
         run: python3 -B scripts/native/verify_artifact.py android-tv native/android-tv/app/build/outputs/apk/debug/app-debug.apk --require-rust
@@ -316,4 +338,15 @@ jobs:
           $play = 'VIORA_WINUI_SEARCH_PLAY: focused result, decoded frame and Back focus verified.'
           if (@($smoke | Where-Object { $_ -ceq $play }).Count -ne 1) {
             throw 'Expected one WinUI search result playback and focus confirmation.'
+          }
+      - name: Verify synthetic HTTPS login using Windows TLS
+        if: ${{ !cancelled() && steps.winui_debug.outcome == 'success' }}
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          dotnet run --file native/windows/tests/VerifyHttpsLogin.cs -- native/core/target/release/viora_core.dll |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_https_login=passed' }).Count -ne 1) {
+            throw 'Expected one synthetic Windows TLS login confirmation.'
           }

@@ -13,7 +13,7 @@ namespace Viora.WinUI;
 
 // Native discovery and synthetic sign-in gate. No real credentials or persistence, and only a
 // synthetic loopback origin until the real account and trust flow is ready.
-internal static class ProviderDiscovery
+internal static partial class ProviderDiscovery
 {
     private const string Identity = "MediaBrowser Client=\"Viora\", Device=\"Native Fixture\", DeviceId=\"viora-loopback\", Version=\"1\"";
     private const int MaxResponse = 32 * 1024;

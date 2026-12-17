@@ -18,6 +18,14 @@ adb install -r "$apk"
 adb shell am start -n com.viora.nativeplayer.tv/.MainActivity
 ```
 
+## HTTPS 探测的合成验收（仅 Debug，无界面入口）
+
+`HttpsProviderTest` 在 Linux 上随 `:app:testDebugUnitTest` 运行，另需系统 `cc` 和完整 JDK（含 `keytool`、JNI 头文件）。其他宿主跳过这一组，CI 必须完整执行。Gradle 自动将 TV 使用的数组桥接代码与上面的宿主 Rust 库链接；宿主桥不打入 APK。测试只绑定 `127.0.0.1` 的临时端口，运行时生成一次性证书，不修改系统信任、主机名校验或应用权限。
+
+`HttpsProvider` 在工作线程上依次执行指定 HTTPS 地址的公开信息查询、一次性登录和一次本账号的 Views 计数。重新探测或关闭会使旧句柄失效。它不连到现有 HTTP 演示、播放器、真实账号存储或 Release。只有最后一次请求带令牌：TV 按原 Dart 请求组合器在 Emby 的 `X-Emby-Authorization` 和 `X-Emby-Token` 同传，Jellyfin 仅用 `Authorization`。Windows 合成探测的 Emby 令牌只在独立头，两者仍需授权后的兼容性验收。
+
+只在 Debug 引入 OkHttp 4.12.0（隔离进程级 Cookie/认证器，限制重放与总时限）和 Gson 2.11.0（JVM 与 TV 用同一严格流式解析器，防止重复字段被覆盖）。当前验收不代表完成真机登录、片库加载或可播放。
+
 ## 电视验收
 
 Android TV API 24+。首次建议使用本机或 U 盘上的 H.264/AAC MP4，避免把设备不支持的编码误判成播放器故障。

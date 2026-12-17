@@ -60,6 +60,16 @@ dotnet run --file native/windows/tests/VerifyProviderDrafts.cs -- native/core/ta
 
 合成 Emby / Jellyfin 服务在回环地址验证发现、登录、片库分页、版本选择、媒体读取、退出上报和重新登录后读回进度；另一个合成账号看不到前一个账号的进度。Windows 帧探针使用同一份模拟媒体数据，检查实际帧回调及 250 ms 跳转；零、缺失、过期或越界进度不触发跳转。退出回执丢失的用例用读回确认结果，不盲目重发。见 [原生 CI](../../.github/workflows/native-pilot.yml)。
 
+### 独立 HTTPS 回环验收（仅 Debug，无窗口）
+
+从仓库根目录完成 Rust 构建后运行（Linux 将库名替换为 `libviora_core.so`）：
+
+```powershell
+dotnet run --file native/windows/tests/VerifyHttpsLogin.cs -- native/core/target/release/viora_core.dll
+```
+
+测试只接入进程内的 `127.0.0.1` 随机端口。每次生成测试证书，仅客户端信任临时根，保留平台证书链和主机名校验，不安装根证书。Rust 生成发现、登录及片库路径，客户端绑定服务类型、地址、反代前缀和账户。一次发现最多登录一次；重新发现或关闭会话后旧凭据失效。成功标记为 `viora_https_login=passed`。这不改变下方 HTTP 预览，不接收真实账号，也不验证播放或正式服务兼容性。
+
 ### 仍缺的应用内链路
 
 Debug 应用已能通过现有测试片库卡片读取合成服务器、浏览并播放指定版本。调试链路支持从模拟服务读断点、关闭窗口时上报有效进度、重开后续播。正式链路仍未接入真实服务器地址、账户登录、选库选版本或服务器断点同步。正式切换还需真实服务器兼容性、键鼠和界面等价性、数据迁移、签名升级与退回稳定版验收。合成结果不证明实际 WinUI 窗口可见首帧、真机功耗或速度提升。

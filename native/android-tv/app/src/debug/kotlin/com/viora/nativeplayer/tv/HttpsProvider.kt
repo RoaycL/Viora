@@ -1,0 +1,214 @@
+package com.viora.nativeplayer.tv
+
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.ProtocolException
+import java.net.Proxy
+import java.net.URI
+import java.security.KeyStore
+import java.security.cert.X509Certificate
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
+import okhttp3.Authenticator
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody
+import okhttp3.Response
+import okio.BufferedSink
+
+/**
+ * Debug only. No Intent/UI, persistence or playback entry. Blocking API for worker
+ * threads. A probe supersedes all previous selections, even at the same URL.
+ * The two opaque handles carry no token; a Views read consumes the session.
+ */
+internal class HttpsProvider(
+    deviceId: String,
+    private val timeoutMs: Long = 5_000,
+    private val fixture: Loopback? = null,
+) : AutoCloseable {
+    class Loopback(val port: Int, val anchor: X509Certificate)
+    class Discovery
+    class Session
+
+    private class Verified(val route: ProviderPaths.Route, val server: String, val key: Discovery = Discovery())
+    private class Active(val verified: Verified, val login: ProviderWire.Login, val key: Session = Session()) {
+        val views = verified.route.views(login.user) // validate the scoped target before issuing the handle
+    }
+
+    // States: a new attempt, its in-flight call, a verified selection or an
+    // active account. A late response may never replace a newer selection.
+    private val state = AtomicReference<Any?>()
+    private val identity: String
+    private val client: OkHttpClient
+
+    init {
+        if (!Regex("[A-Za-z0-9_-]{1,128}").matches(deviceId) || timeoutMs !in 100L..15_000L) reject(Problem.INPUT)
+        identity = "MediaBrowser Client=\"Viora\", Device=\"TV\", DeviceId=\"$deviceId\", Version=\"1\""
+        val builder = OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY).cookieJar(CookieJar.NO_COOKIES)
+            .authenticator(Authenticator.NONE).proxyAuthenticator(Authenticator.NONE)
+            .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
+            .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .addNetworkInterceptor { chain ->
+                val request = chain.request()
+                if (request.tag(AtomicBoolean::class.java)?.compareAndSet(false, true) != true)
+                    throw ProtocolException("Unexpected repeat exchange")
+                val reply = chain.proceed(request)
+                // OkHttp may otherwise replay even a GET when a 503 carries Retry-After: 0.
+                if (reply.code == 503) reply.newBuilder().removeHeader("Retry-After").build() else reply
+            }
+        if (fixture != null) {
+            val store = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+                load(null, null)
+                setCertificateEntry("loopback", fixture.anchor)
+            }
+            val managers = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+            managers.init(store)
+            val manager = managers.trustManagers.single() as X509TrustManager
+            val tls = SSLContext.getInstance("TLS")
+            tls.init(null, arrayOf(manager), null)
+            builder.sslSocketFactory(tls.socketFactory, manager) // retain default hostname checks
+        }
+        client = builder.build()
+    }
+
+    fun discover(base: String, provider: Int): Discovery {
+        val attempt = Any()
+        (state.getAndSet(attempt) as? Call)?.cancel()
+        val route = route(base, provider)
+        val verified = exchange(attempt, request(route, route.publicInfo()).build(), 32_768) {
+            Verified(route, ProviderWire.server(it, provider))
+        }
+        return verified.key
+    }
+
+    fun login(key: Discovery, username: String, password: CharArray): Session {
+        var payload: ByteArray? = null
+        try {
+            val verified = state.get() as? Verified ?: reject(Problem.STALE)
+            val attempt = Any()
+            if (verified.key !== key || !state.compareAndSet(verified, attempt)) reject(Problem.STALE)
+            val route = verified.route
+            val bytes = ProviderWire.loginPayload(username, password)
+            payload = bytes
+            val post = object : RequestBody() {
+                override fun contentType() = "application/json; charset=utf-8".toMediaType()
+                override fun contentLength() = bytes.size.toLong()
+                override fun isOneShot() = true
+                override fun writeTo(sink: BufferedSink) { sink.write(bytes) }
+            }
+            return exchange(attempt, request(route, route.login()).post(post).build(), 65_536) {
+                Active(verified, ProviderWire.account(it, verified.server, username))
+            }.key
+        } finally {
+            password.fill('\u0000')
+            payload?.fill(0)
+        }
+    }
+
+    fun viewCount(key: Session): Int {
+        val active = state.get() as? Active ?: reject(Problem.STALE)
+        if (active.key !== key) reject(Problem.STALE)
+        val route = active.verified.route
+        val user = active.login.user
+        val request = request(route, active.views, active.login.token)
+        return exchange(active, request.build(), 262_144) {
+            ProviderWire.views(it, active.verified.server, user)
+        }
+    }
+
+    override fun close() {
+        (state.getAndSet(null) as? Call)?.cancel()
+    }
+
+    private fun route(base: String, provider: Int): ProviderPaths.Route {
+        try {
+            require(provider in 1..2 && base.length <= 8192 && Charsets.UTF_8.newEncoder().canEncode(base))
+            val uri = URI(base)
+            require(uri.scheme.equals("https", true) && uri.host != null && uri.rawUserInfo == null &&
+                uri.rawQuery == null && uri.rawFragment == null && !uri.rawAuthority.endsWith(':') &&
+                '%' !in uri.rawAuthority && !Regex("(?i)%2f|%5c").containsMatchIn(uri.rawPath) &&
+                '\uFFFD' !in uri.path && "//" !in uri.path)
+            val port = if (uri.port == -1) 443 else uri.port
+            if (fixture != null) require(uri.host == "127.0.0.1" && port == fixture.port)
+            val origin = HttpUrl.Builder().scheme("https").host(uri.host).port(port).build()
+            return ProviderPaths.Route(provider, origin, uri.path.toByteArray())
+        } catch (_: Exception) {
+            reject(Problem.ENDPOINT)
+        }
+    }
+
+    private fun request(route: ProviderPaths.Route, url: HttpUrl, token: String? = null): Request.Builder {
+        val builder = Request.Builder().url(url).tag(AtomicBoolean::class.java, AtomicBoolean())
+            .header("Accept", "application/json").header("Accept-Encoding", "identity")
+        val auth = if (token == null) identity else "$identity, Token=\"$token\""
+        if (route.provider == 1) {
+            builder.header("X-Emby-Authorization", auth)
+            if (token != null) builder.header("X-Emby-Token", token)
+        } else builder.header("Authorization", auth)
+        return builder
+    }
+
+    private fun <T : Any> exchange(expected: Any, request: Request, limit: Int, decode: (ByteArray) -> T): T {
+        val call = client.newCall(request)
+        if (!state.compareAndSet(expected, call)) reject(Problem.STALE)
+        try {
+            // Bound the caller even if the platform resolver blocks past callTimeout.
+            val pending = CompletableFuture<ByteArray>()
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) { pending.completeExceptionally(e) }
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        pending.complete(response.use { read(it, limit) })
+                    } catch (error: Exception) {
+                        pending.completeExceptionally(error)
+                    }
+                }
+            })
+            val bytes = pending.get(timeoutMs, TimeUnit.MILLISECONDS)
+            val result = try { decode(bytes) } finally { bytes.fill(0) }
+            if (!state.compareAndSet(call, if (expected is Active) null else result)) reject(Problem.STALE)
+            return result
+        } catch (error: Exception) {
+            if (!state.compareAndSet(call, null)) reject(Problem.STALE)
+            call.cancel()
+            when (val cause = if (error is ExecutionException) error.cause else error) {
+                is ProviderFailure -> throw cause
+                is SSLException -> reject(Problem.TLS)
+                is ProtocolException -> reject(Problem.MALFORMED)
+                is InterruptedIOException, is TimeoutException -> reject(Problem.TIMED_OUT)
+                is InterruptedException -> { Thread.currentThread().interrupt(); reject(Problem.STALE) }
+                else -> reject(Problem.UNAVAILABLE)
+            }
+        }
+    }
+
+    private fun read(response: Response, limit: Int): ByteArray {
+        when (response.code) {
+            200 -> Unit
+            401, 403 -> reject(Problem.REJECTED)
+            in 300..399 -> reject(Problem.REDIRECT)
+            else -> reject(Problem.UNAVAILABLE)
+        }
+        val body = response.body ?: reject(Problem.MALFORMED)
+        if (!response.header("Content-Encoding", "identity").equals("identity", true) ||
+            response.headers("Content-Length").size > 1 ||
+            (response.header("Transfer-Encoding") != null && response.header("Content-Length") != null))
+            reject(Problem.MALFORMED)
+        if (body.contentLength() > limit || body.source().request(limit + 1L)) reject(Problem.TOO_LARGE)
+        return body.bytes()
+    }
+}

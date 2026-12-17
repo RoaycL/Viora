@@ -976,6 +976,13 @@ pub unsafe extern "C" fn viora_favorite_primary_v1(
 
 #[cfg(all(feature = "favorite-jni", target_os = "android"))]
 extern "C" {
+    fn viora_provider_target_from_java(
+        env: *mut c_void,
+        provider: i32,
+        step: i32,
+        prefix: *mut c_void,
+        account: *mut c_void,
+    ) -> *mut c_void;
     fn viora_pick_subtitle_from_java(env: *mut c_void, pref: i32, rows: *mut c_void) -> i32;
     fn viora_search_snapshot_from_java(
         env: *mut c_void,
@@ -1026,6 +1033,21 @@ pub unsafe extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_pickSubtit
     rows: *mut c_void,
 ) -> i32 {
     unsafe { viora_pick_subtitle_from_java(env, pref, rows) }
+}
+
+#[cfg(all(feature = "favorite-jni", target_os = "android"))]
+/// # Safety
+/// The VM supplies its current JNI environment and valid Java byte arrays.
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_viora_nativeplayer_tv_ProviderPaths_target(
+    env: *mut c_void,
+    _: *mut c_void,
+    provider: i32,
+    step: i32,
+    prefix: *mut c_void,
+    account: *mut c_void,
+) -> *mut c_void {
+    unsafe { viora_provider_target_from_java(env, provider, step, prefix, account) }
 }
 
 /// Scalar transfer facts only. No result grants permission to play a file.

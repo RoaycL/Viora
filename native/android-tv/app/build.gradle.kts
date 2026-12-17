@@ -34,6 +34,9 @@ android {
 }
 
 dependencies {
+    // Debug HTTPS probe only: isolate cookies/retries from the global URL handler; strict streaming JSON on JVM and TV.
+    debugImplementation("com.squareup.okhttp3:okhttp:4.12.0")
+    debugImplementation("com.google.code.gson:gson:2.11.0")
     implementation("androidx.activity:activity:1.10.1")
     implementation("androidx.media3:media3-exoplayer:1.10.1")
     implementation("androidx.media3:media3-ui:1.10.1")
@@ -51,3 +54,25 @@ val verifyVioraRustCore by tasks.registering {
     }
 }
 tasks.named("preBuild") { dependsOn(verifyVioraRustCore) }
+
+// Linux host unit tests use precisely the same byte-array JNI adapter and
+// Rust path planners as TV. Never put the host shim inside the APK.
+val buildProviderTestBridge by tasks.registering(Exec::class) {
+    val core = layout.projectDirectory.dir("../../core")
+    val host = core.dir("target/release")
+    val jdk = file(System.getProperty("java.home")).resolve("include")
+    val output = layout.buildDirectory.file("viora-rust/host/libviora_paths.so").get().asFile
+    inputs.files(core.file("src/favorite_jni.c"), core.file("include/viora_core.h"), host.file("libviora_core.so"))
+    outputs.file(output)
+    commandLine(
+        "cc", "-std=c11", "-fPIC", "-shared", "-Wl,-z,defs", "-I$jdk", "-I$jdk/linux",
+        "-I" + core.dir("include").asFile, core.file("src/favorite_jni.c").asFile,
+        "-L" + host.asFile, "-Wl,-rpath," + host.asFile, "-lviora_core", "-o", output,
+    )
+}
+tasks.withType<Test>().matching { it.name == "testDebugUnitTest" }.configureEach {
+    if (System.getProperty("os.name").startsWith("Linux", ignoreCase = true)) {
+        dependsOn(buildProviderTestBridge)
+        systemProperty("viora.paths.bridge", layout.buildDirectory.file("viora-rust/host/libviora_paths.so").get().asFile.absolutePath)
+    }
+}

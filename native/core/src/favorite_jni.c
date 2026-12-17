@@ -61,3 +61,54 @@ int32_t viora_pick_subtitle_from_java(JNIEnv *env, jint pref, jbyteArray rows) {
     free(input);
     return result;
 }
+
+// Only the decoded reverse-proxy prefix and, for Views, the current opaque
+// account ID cross JNI. No host, credentials, server response, or token.
+jbyteArray viora_provider_target_from_java(JNIEnv *env, jint provider, jint step,
+                                          jbyteArray prefix, jbyteArray account) {
+    if (env == NULL || prefix == NULL || (step == 2) != (account != NULL))
+        return NULL;
+    jsize n = (*env)->GetArrayLength(env, prefix);
+    jsize m = account ? (*env)->GetArrayLength(env, account) : 0;
+    if (n > 2048 || m > 256)
+        return NULL;
+    uint8_t path[2048], user[256], out[7168]; // 3 * (2048 + 256) plus fixed path
+    if (n > 0)
+        (*env)->GetByteArrayRegion(env, prefix, 0, n, (jbyte *)path);
+    if ((*env)->ExceptionCheck(env))
+        return NULL;
+    if (m > 0)
+        (*env)->GetByteArrayRegion(env, account, 0, m, (jbyte *)user);
+    if ((*env)->ExceptionCheck(env))
+        return NULL;
+    int32_t size;
+    switch (step) {
+        case 0:
+            size = viora_public_info_target_v1(provider, path, (uint32_t)n, out, sizeof out);
+            break;
+        case 1:
+            size = viora_login_target_v1(provider, path, (uint32_t)n, out, sizeof out);
+            break;
+        case 2:
+            size = viora_views_target_v1(provider, path, (uint32_t)n, user, (uint32_t)m, out, sizeof out);
+            break;
+        default:
+            return NULL;
+    }
+    if (size <= 0 || (uint32_t)size > sizeof out)
+        return NULL;
+    jbyteArray result = (*env)->NewByteArray(env, size);
+    if (result)
+        (*env)->SetByteArrayRegion(env, result, 0, size, (const jbyte *)out);
+    return result;
+}
+
+#ifndef __ANDROID__
+// JVM tests link the same array bridge to the host Rust C ABI. On Android,
+// the cdylib exports this name via Rust instead (its linker export list).
+JNIEXPORT jbyteArray JNICALL Java_com_viora_nativeplayer_tv_ProviderPaths_target(
+    JNIEnv *env, jobject self, jint provider, jint step, jbyteArray prefix, jbyteArray account) {
+    (void)self;
+    return viora_provider_target_from_java(env, provider, step, prefix, account);
+}
+#endif
