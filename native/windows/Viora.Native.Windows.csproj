@@ -22,6 +22,8 @@
     <Compile Remove="CatalogPreview.cs;ProviderPreview.cs;DownloadsFixture.cs;DownloadRangeLoopback.cs;DownloadsTask.cs" Condition="'$(Configuration)' != 'Debug'" />
     <EmbeddedResource Condition="'$(Configuration)' == 'Debug'" Include="../fixtures/media/loopback.mp4"
                       LogicalName="Viora.Debug.Loopback.mp4" />
+    <EmbeddedResource Condition="'$(Configuration)' == 'Debug'" Include="../fixtures/media/audio-switch.mp4.b64"
+                      LogicalName="Viora.Debug.AudioSwitch.b64" />
     <Content Include="../../assets/fonts/MiSans-400.ttf;../../assets/fonts/MiSans-700.ttf;../../assets/fonts/MiSans-LICENSE.txt"
              Link="Assets/Fonts/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest"
              CopyToPublishDirectory="PreserveNewest" />

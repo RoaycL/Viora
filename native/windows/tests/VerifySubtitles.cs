@@ -2,10 +2,8 @@
 #:include ../SubtitlePreference.cs
 #:include ../SeekPreference.cs
 #:include ../SeekPosition.cs
+#:include DebugPlayerSmoke.cs
 #:property PublishAot=false
-using System.Diagnostics;
-using System.Reflection.Metadata;
-using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using System.Text;
 using Viora.WinUI;
@@ -75,40 +73,5 @@ catch (EncoderFallbackException) { }
 Console.WriteLine("Windows subtitles: persisted choices, corrupt data, UTF-8 metadata, native ranking and bounds passed.");
 
 if (args.Length == 3)
-{
-    string app = args[2];
-    if (!OperatingSystem.IsWindows() || !Path.IsPathFullyQualified(app) ||
-        Path.GetFileName(app) != "Viora.Native.Windows.exe" || !File.Exists(app))
-        throw new ArgumentException("Expected an absolute path to the Windows Debug executable.");
-    using (var pe = new PEReader(File.OpenRead(Path.ChangeExtension(app, ".dll"))))
-    {
-        var metadata = pe.GetMetadataReader();
-        Check(metadata.MethodDefinitions.Any(id =>
-            metadata.StringComparer.Equals(metadata.GetMethodDefinition(id).Name, "RunSubtitleSmoke")),
-            "isolated Debug subtitle harness not present");
-    }
-    var start = new ProcessStartInfo(app)
-    {
-        UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true,
-        WorkingDirectory = Path.GetDirectoryName(app)!,
-    };
-    start.Environment["VIORA_DEBUG_SUBTITLE_SMOKE"] = "1";
-    foreach (var name in new[] { "VIORA_DEBUG_PROVIDER", "VIORA_DEBUG_CATALOG", "VIORA_DEBUG_DOWNLOADS_SMOKE",
-                                 "VIORA_DEBUG_CATALOG_SMOKE", "VIORA_DEBUG_EXPECTED_RESUME" })
-        start.Environment.Remove(name);
-    using var child = Process.Start(start) ?? throw new InvalidOperationException("WinUI process failed to start.");
-    var stdout = child.StandardOutput.ReadToEndAsync();
-    var stderr = child.StandardError.ReadToEndAsync();
-    try { await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(40)); }
-    catch (TimeoutException)
-    {
-        if (!child.HasExited) child.Kill();
-        throw new TimeoutException("WinUI subtitle process timed out.");
-    }
-    const string marker = "VIORA_WINUI_SUBTITLES: preference restored, native selection and cue verified, manual track preserved.";
-    var output = await stdout;
-    var errors = await stderr;
-    Check(child.ExitCode == 0 && output.Split('\n', StringSplitOptions.TrimEntries).Count(s => s == marker) == 1,
-        $"WinUI subtitle harness exited {child.ExitCode}: {errors}\n{output}");
-    Console.WriteLine(marker);
-}
+    await DebugPlayerSmoke.Run(args[2], "RunSubtitleSmoke", "VIORA_DEBUG_SUBTITLE_SMOKE",
+        "VIORA_WINUI_SUBTITLES: preference restored, native selection and cue verified, manual track preserved.");

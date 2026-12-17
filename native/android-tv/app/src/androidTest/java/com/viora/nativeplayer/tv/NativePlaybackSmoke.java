@@ -47,6 +47,7 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class NativePlaybackSmoke extends Instrumentation {
     private String handoffPort;
     private String subtitlePhase;
+    private String audioPhase;
     private String downloadPhase;
     private String downloadId;
     private final AtomicReference<Runnable> beforePlaybackCreate = new AtomicReference<>();
@@ -64,6 +65,9 @@ public final class NativePlaybackSmoke extends Instrumentation {
         if (arguments != null && arguments.containsKey("handoffPort")) {
             handoffPort = arguments.getString("handoffPort", "");
         }
+        if (arguments != null && arguments.containsKey("audioPhase")) {
+            audioPhase = arguments.getString("audioPhase", "");
+        }
         if (arguments != null && arguments.containsKey("subtitlePhase")) {
             subtitlePhase = arguments.getString("subtitlePhase", "");
         }
@@ -79,6 +83,15 @@ public final class NativePlaybackSmoke extends Instrumentation {
     @Override public void onStart() {
         var result = new Bundle();
         try {
+            if (audioPhase != null) {
+                phase = "Media3 audio selection";
+                require("verify".equals(audioPhase) && subtitlePhase == null &&
+                        downloadPhase == null && handoffPort == null, "expected an isolated audio probe");
+                verifyAudioSwitch();
+                result.putString("viora_audio_switch", "passed");
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             if (subtitlePhase != null) {
                 phase = "default subtitle settings";
                 require("verify".equals(subtitlePhase) && downloadPhase == null && handoffPort == null,
@@ -1010,6 +1023,36 @@ public final class NativePlaybackSmoke extends Instrumentation {
                             && result.getChoice() == null
                             && auth.logins.get() == 6 && auth.views.get() == 3 && auth.itemAttempts.get() == 0,
                     "valid empty views treated as a failure or fetched a fallback catalog");
+        }
+    }
+
+    private void verifyAudioSwitch() throws Exception {
+        var media = Files.createTempFile(getTargetContext().getFilesDir().toPath(), "viora-audio-", ".mp4");
+        try {
+            try (var encoded = getContext().getAssets().open("audio-switch.mp4.b64")) {
+                Files.write(media, AudioSwitchSmoke.decode(encoded.readAllBytes()));
+            }
+            for (boolean first : new boolean[]{true, false}) {
+                phase = first ? "Media3 remote audio selection" : "Media3 fresh audio selection";
+                var playback = startActivitySync(new Intent(getTargetContext(), PlaybackActivity.class)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        .putExtra(MainActivityKt.VIDEO_URI, Uri.fromFile(media.toFile()).toString())
+                        .putExtra(MainActivityKt.PREVIEW_RESUME_TICKS, 0L));
+                try {
+                    var view = (PlayerView) playback.findViewById(R.id.video);
+                    awaitPlaybackControls(playback, view, true, Player.STATE_READY);
+                    var audio = new AudioSwitchSmoke(this, view);
+                    audio.verify(first);
+                    sendBackPress();
+                    awaitPlaybackControls(playback, view, false, Player.STATE_READY);
+                    sendBackPress();
+                    audio.awaitExit(playback);
+                } finally {
+                    runOnMainSync(() -> { if (!playback.isFinishing()) playback.finish(); });
+                }
+            }
+        } finally {
+            Files.deleteIfExists(media);
         }
     }
 

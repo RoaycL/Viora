@@ -100,6 +100,18 @@ dotnet run --file native/windows/tests/VerifySubtitles.cs -- native/core/target/
 
 第二条在独立临时配置下用 WinUI 按钮保存英文与不显示，重新进入设置并检查本机合成字幕轨、提示事件、系统呈现模式和手动改选后的状态。提示事件本身不证明字幕可见；正式验收仍需用真实内封字幕人工确认画面、系统语言默认、字幕菜单与键盘焦点。
 
+### 本地视频音轨切换
+
+本地视频开始播放后，画面获得焦点时按 A 循环切换系统支持的音轨。按住不连切，组合键、弹窗和已聚焦的播放控件不抢键。每次打开本地片源都使用独立的 MediaPlaybackItem；默认字幕「跟随片源」不设置字幕轨，音轨从系统默认开始，手动切换不写入设置。测试服务器播放链路不变。
+
+在交互式 Windows 调试会话中，使用上面的 Debug 可执行文件路径：
+
+```powershell
+dotnet run --file native/windows/tests/VerifyAudioTracks.cs -- --window $app
+```
+
+此检查只打开内嵌的合成双音轨样片，静音播放。依次按「跟随片源 → 不显示 → 跟随片源」重新打开，检查新片源的音轨默认值、系统播放/暂停按钮的焦点与自动化调用、A 键处理函数的修饰键与重复按键保护、原生音轨切换事件、选中索引、语言及切换后的播放进度。它不注入物理按键，不验证扬声器输出或像素。实机需另测 Tab 焦点、A 键、系统音轨菜单与听感，以及全窗口切换。
+
 ## 对照原版：Windows 导航和返回
 
 对照 `lib/app/shell.dart`、`lib/app/app.dart`、`lib/app/input/intents.dart`、`test/focus_navigation_test.dart`。第三条命令只核对布局常量和导航决策，不能证明真实 WinUI 焦点已移动。请在 Windows 上分别用键盘和鼠标验收：

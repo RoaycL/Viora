@@ -170,8 +170,11 @@ public sealed partial class PlayerWindow : Window
             }
 #endif
             var choice = localSubtitles && _getSubtitleChoice != null ? _getSubtitleChoice() : SubtitleChoice.Auto;
-            var item = choice == SubtitleChoice.Auto ? null : new MediaPlaybackItem(_source);
-            Bind(_player, _progress, video, item, choice);
+            // A bare MediaSource has no selectable AudioTracks list. Keep one item per
+            // accepted local file, even under Auto; only explicit choices touch captions.
+            var item = localSubtitles ? new MediaPlaybackItem(_source) : null;
+            Bind(_player, _progress, video, choice == SubtitleChoice.Auto ? null : item, choice);
+            Video.IsTabStop = localSubtitles; // WinUI skips the surface by default.
             Video.SetMediaPlayer(_player);
             Video.Visibility = Visibility.Visible;
             Hint.Visibility = Visibility.Collapsed;
@@ -416,6 +419,38 @@ public sealed partial class PlayerWindow : Window
         catch (Exception ex) when (ex is not OutOfMemoryException) { ControlFailed("fullWindow", ex); }
     }
 
+    private bool HandleAudioKey(bool repeat, bool modified)
+    {
+        if (modified || _asking || _closed || !OpenButton.IsEnabled || _progress is not { Started: true }
+            || Video.XamlRoot is not { } root || !ReferenceEquals(FocusManager.GetFocusedElement(root), Video)
+            || Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(root).Count != 0)
+            return false;
+        try
+        {
+            if (_player?.Source is not MediaPlaybackItem item) return false;
+            if (repeat) return true;
+            var tracks = item.AudioTracks;
+            int count = tracks.Count, current = tracks.SelectedIndex;
+            // Always start from the live selection, including manual transport changes.
+            for (int offset = 1; offset <= count; offset++)
+            {
+                int next = (current + offset) % count;
+                if (next == current) break;
+                var track = tracks[next];
+                if (track.SupportInfo.DecoderStatus is not (MediaDecoderStatus.FullySupported or MediaDecoderStatus.Degraded))
+                    continue;
+                tracks.SelectedIndex = next;
+                Status.Text = tracks.SelectedIndex == next
+                    ? $"音轨：{next + 1}/{count} {track.Language}".TrimEnd()
+                    : "音轨切换未生效，请在播放控件中重试。";
+                return true;
+            }
+            Status.Text = "没有其他可用音轨。";
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { ControlFailed("audioTrack", ex); }
+        return true;
+    }
+
     private void OnPreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (_asking || _closed || e.Handled) return;
@@ -440,6 +475,12 @@ public sealed partial class PlayerWindow : Window
             return; // Ctrl+O still belongs to the file picker.
         }
         if (Down(VirtualKey.Menu)) return;
+        if (key == VirtualKey.A)
+        {
+            bool modified = Down(VirtualKey.Shift) || Down(VirtualKey.LeftWindows) || Down(VirtualKey.RightWindows);
+            e.Handled = HandleAudioKey(repeat, modified);
+            return;
+        }
         if (key == VirtualKey.F)
         {
             if (Down(VirtualKey.Shift) || Down(VirtualKey.LeftWindows) || Down(VirtualKey.RightWindows)) return;
