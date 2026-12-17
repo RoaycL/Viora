@@ -120,16 +120,32 @@ internal object SubtitleShortcutSmoke {
 
         private fun verifyC(activity: android.app.Activity, video: PlayerView, player: Player) {
             var seek = false
-            val pos = ui {
-                player.pause()
+            val beforePause = ui {
                 player.addListener(object : Player.Listener {
                     override fun onPositionDiscontinuity(a: Player.PositionInfo, b: Player.PositionInfo, reason: Int) {
                         if (reason == Player.DISCONTINUITY_REASON_SEEK) seek = true
                     }
                 })
+                val state = describeC(activity, video, player, seek)
+                check(video.player === player && video.isFocused && activity.hasWindowFocus() &&
+                    player.playWhenReady && player.playbackState != Player.STATE_ENDED) {
+                    "C setup did not have a playing picture before K [$state]"
+                }
+                state
+            }
+            // Directly pausing Media3 can focus its auto-shown controls. Use the
+            // ordinary native pause shortcut, which returns focus to the picture.
+            press(KeyEvent.KEYCODE_K)
+            val pos = ui {
+                check(!seek && video.player === player && video.isFocused && activity.hasWindowFocus() &&
+                    !player.playWhenReady && !player.isPlaying) {
+                    "Native K did not leave a paused picture; before=$beforePause; after=${describeC(activity, video, player, seek)}"
+                }
                 player.currentPosition
             }
-            val before = ui { player.trackSelectionParameters }
+            val (before, beforeNegative) = ui {
+                player.trackSelectionParameters to describeC(activity, video, player, seek)
+            }
             ui {
                 val down = SystemClock.uptimeMillis()
                 for (event in listOf(
@@ -142,17 +158,24 @@ internal object SubtitleShortcutSmoke {
                     keyboard(down, KeyEvent.ACTION_DOWN, source = InputDevice.SOURCE_GAMEPAD),
                 )) activity.dispatchKeyEvent(event)
             }
-            check(ui { before == player.trackSelectionParameters }) { "C accepted a gated key path" }
+            val afterNegative = ui {
+                val state = describeC(activity, video, player, seek)
+                check(before == player.trackSelectionParameters) {
+                    "C accepted a gated key path; before=$beforeNegative; after=$state"
+                }
+                state
+            }
 
             val ordered = ui { text(player) }
             for ((step, expected) in (ordered + listOf(null, ordered.first())).withIndex()) {
+                val beforeC = ui { describeC(activity, video, player, seek) }
                 // Android routes a real synthetic keyboard event to the front window exactly once.
                 pressC()
                 val failure = ui {
                     val now = player.trackSelectionParameters
                     val requested = now.overrides.values.filter { it.type == C.TRACK_TYPE_TEXT }
                     val off = C.TRACK_TYPE_TEXT in now.disabledTrackTypes
-                    when {
+                    val reason = when {
                         seek -> "seek"
                         player.playWhenReady || player.isPlaying -> "pause"
                         kotlin.math.abs(player.currentPosition - pos) > 50 -> "position"
@@ -161,8 +184,11 @@ internal object SubtitleShortcutSmoke {
                         expected != null && (off || requested != listOf(expected.override)) -> "selection"
                         else -> null
                     }
+                    reason?.let { "$it; beforeC=$beforeC; afterC=${describeC(activity, video, player, seek)}" }
                 }
-                check(failure == null) { "C cycle step ${step + 1} failed: $failure" }
+                check(failure == null) {
+                    "C cycle step ${step + 1} failed: $failure; beforeNegative=$beforeNegative; afterNegative=$afterNegative"
+                }
                 if (expected == null) await("C Off retired the renderer and cues") {
                     player.currentTracks.groups.none { it.type == C.TRACK_TYPE_TEXT && it.isSelected } &&
                         player.currentCues.cues.isEmpty() && !player.playWhenReady
@@ -201,6 +227,27 @@ internal object SubtitleShortcutSmoke {
             press(KeyEvent.KEYCODE_BACK)
             await("existing Media3 popup closed") { !popup() }
         }
+
+        // Fixed bounded fields from the owned fixture, never track names or URIs.
+        private fun describeC(activity: android.app.Activity, video: PlayerView, player: Player, seek: Boolean) =
+            runCatching {
+                val groups = player.currentTracks.groups
+                val choices = text(player).take(99)
+                val parameters = player.trackSelectionParameters
+                val selected = choices.indices.filter { i ->
+                    val choice = choices[i]
+                    groups.any { it.mediaTrackGroup == choice.group && it.isTrackSelected(choice.index) }
+                }
+                val requested = choices.indices.filter { i ->
+                    parameters.overrides[choices[i].group] == choices[i].override
+                }
+                "samePlayer=${video.player === player} picture=${video.isFocused} " +
+                    "controllerChild=${video.focusedChild != null} window=${activity.hasWindowFocus()} " +
+                    "pwr=${player.playWhenReady} playing=${player.isPlaying} seek=$seek " +
+                    "posMs=${player.currentPosition.coerceIn(-1L, 10_001L)} " +
+                    "off=${C.TRACK_TYPE_TEXT in parameters.disabledTrackTypes} " +
+                    "selected=${selected.take(6)} requested=${requested.take(6)}"
+            }.getOrDefault("snapshotUnavailable")
 
         private fun text(player: Player): List<Text> = buildList {
             for (group in player.currentTracks.groups) {
