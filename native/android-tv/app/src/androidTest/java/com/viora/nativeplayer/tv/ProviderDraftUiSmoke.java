@@ -207,6 +207,8 @@ final class ProviderDraftUiSmoke {
     }
 
     private void edit(String old, String name) throws Exception {
+        var store = new File(ins.getTargetContext().getFilesDir(), "native_provider_drafts_v1");
+        byte[] saved = store.exists() ? draftBytes(store) : null;
         await(() -> editable(old), "provider label editor did not receive input focus");
         if (!old.isEmpty()) {
             key(KeyEvent.KEYCODE_MOVE_END);
@@ -217,29 +219,47 @@ final class ProviderDraftUiSmoke {
         await(() -> editable(name), "synthetic keyboard input did not reach the editor");
         // An on-screen keyboard owns its own remote arrows. Hardware text entry may
         // leave it open; use the normal TV Back action only when it is actually visible.
+        EditText field = findTypedEditor(name);
         boolean keyboardWasVisible = imeVisible();
-        if (keyboardWasVisible) {
-            key(KeyEvent.KEYCODE_BACK);
-            await(() -> !imeVisible() && editable(name),
-                    "Back did not dismiss the keyboard while keeping the typed draft");
-        }
+        if (keyboardWasVisible) key(KeyEvent.KEYCODE_BACK);
+        // Accessibility can still report the editor as focused during the IME handoff.
+        // Wait for the same native dialog window and label to own input before one DOWN.
+        await(() -> ownsEditorInput(field, name),
+                "native draft editor did not regain keyboard input after the IME");
         var app = ins.getTargetContext();
         String title = app.getString(R.string.provider_draft_editor_title, "Emby");
         String save = app.getString(R.string.provider_draft_save);
         String cancel = app.getString(android.R.string.cancel);
-        key(DOWN);
+        var before = editorInputState(field);
+        var unhandled = new AtomicReference<>("none");
+        View.OnUnhandledKeyEventListener observation = (view, event) -> {
+            if (event.getKeyCode() == DOWN) {
+                unhandled.set("action=" + event.getAction() + ",canceled=" + event.isCanceled());
+            }
+            return false;
+        };
+        View decor = field.getRootView();
+        ins.runOnMainSync(() -> decor.addOnUnhandledKeyEventListener(observation));
         try {
+            key(DOWN);
             await(() -> dialogButton(title, "button2", cancel), "could not leave label editor by D-pad");
         } catch (IllegalStateException failure) {
-            var root = root();
-            var input = root == null ? null : root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-            String current = input == null ? "none" : input.isEditable() ? "editor" : "other";
             throw new IllegalStateException(failure.getMessage() + " [keyboardBefore=" + keyboardWasVisible
-                    + ", keyboardNow=" + imeVisible() + ", focused=" + current + "]", failure);
+                    + ", keyboardNow=" + imeVisible() + ", nativeBefore=" + before + ", nativeAfter="
+                    + editorInputState(field) + ", unhandledDownKey=" + unhandled.get() + "]", failure);
+        } finally {
+            ins.runOnMainSync(() -> decor.removeOnUnhandledKeyEventListener(observation));
         }
+        assertEditorNotSaved(store, saved);
         key(KeyEvent.KEYCODE_DPAD_RIGHT);
         await(() -> dialogButton(title, "button1", save), "could not explicitly focus Save");
+        assertEditorNotSaved(store, saved);
         key(OK);
+    }
+
+    private static void assertEditorNotSaved(File store, byte[] before) throws Exception {
+        check(before == null ? !store.exists() : store.isFile() && Arrays.equals(before, draftBytes(store)),
+                "draft editor navigation wrote data before explicit Save");
     }
 
     private void selectTop(String label) throws Exception {
@@ -279,6 +299,47 @@ final class ProviderDraftUiSmoke {
         if (ordered.size() <= duplicatePosition) return false;
         var row = ordered.get(duplicatePosition);
         return row.isFocused() || row.isSelected();
+    }
+
+    private EditText findTypedEditor(String typed) throws Exception {
+        var result = new AtomicReference<EditText>();
+        awaitMain(() -> {
+            for (var decor : WindowInspector.getGlobalWindowViews()) {
+                if (decor.findFocus() instanceof EditText field && field.isShown()
+                        && field.hasFocus() && typed.contentEquals(field.getText())) {
+                    result.set(field);
+                    return true;
+                }
+            }
+            return false;
+        }, "no native draft editor owns the typed label");
+        return result.get();
+    }
+
+    private boolean ownsEditorInput(EditText field, String typed) {
+        if (imeVisible()) return false;
+        var ready = new AtomicBoolean();
+        ins.runOnMainSync(() -> {
+            var decor = field.getRootView();
+            var insets = decor.getRootWindowInsets();
+            ready.set(field.isAttachedToWindow() && field.isShown() && field.hasWindowFocus()
+                    && field.hasFocus() && decor.findFocus() == field
+                    && insets != null && !insets.isVisible(WindowInsets.Type.ime())
+                    && typed.contentEquals(field.getText()));
+        });
+        return ready.get();
+    }
+
+    private String editorInputState(EditText field) {
+        var result = new AtomicReference<String>();
+        ins.runOnMainSync(() -> {
+            var decor = field.getRootView();
+            var insets = decor.getRootWindowInsets();
+            result.set("attached=" + field.isAttachedToWindow() + ",window=" + field.hasWindowFocus()
+                    + ",editorFocus=" + (decor.findFocus() == field) + ",touch=" + field.isInTouchMode()
+                    + ",ime=" + (insets == null ? "unknown" : insets.isVisible(WindowInsets.Type.ime())));
+        });
+        return result.get();
     }
 
     private boolean imeVisible() {

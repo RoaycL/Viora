@@ -1,6 +1,8 @@
 package com.viora.nativeplayer.tv
 
 import android.app.AlertDialog
+import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.text.InputFilter
@@ -8,6 +10,7 @@ import android.text.InputType
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewTreeObserver
+import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
@@ -135,7 +138,7 @@ internal class ProviderDraftsPanel(
 
     private fun editor(snapshot: ProviderDraftStore.Read.Snapshot, provider: DraftProvider, prior: ProviderDraft?) {
         val spacing = (24 * host.resources.displayMetrics.density).toInt()
-        val label = EditText(host).apply {
+        val label = DraftNameField(host).apply {
             hint = host.getString(R.string.provider_draft_label_hint)
             id = View.generateViewId()
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
@@ -174,9 +177,13 @@ internal class ProviderDraftsPanel(
         label.setOnEditorActionListener { _, action, _ ->
             action == EditorInfo.IME_ACTION_DONE && leaveEditor()
         }
+        label.leaveOnDown = ::leaveEditor
         label.setOnKeyListener { _, key, event ->
-            if (key != KeyEvent.KEYCODE_DPAD_DOWN || !editing()) false
+            if (key != KeyEvent.KEYCODE_DPAD_DOWN || !editing() || !label.hasWindowFocus()) false
+            else if (label.ownsHiddenImeInput()) event.isDraftEditorDown() && leaveEditor()
             else when (event.action) {
+                // Leave the original post-IME behavior intact if the keyboard is visible
+                // or its state isn't available on this platform.
                 KeyEvent.ACTION_DOWN -> true
                 KeyEvent.ACTION_UP -> {
                     if (!event.isCanceled) leaveEditor()
@@ -202,6 +209,24 @@ internal class ProviderDraftsPanel(
                     label.requestFocus()
                 } else changed(result, prior?.key)
             }
+        }
+    }
+
+    private class DraftNameField(context: Context) : EditText(context) {
+        var leaveOnDown: (() -> Boolean)? = null
+
+        fun ownsHiddenImeInput() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            isAttachedToWindow && isShown && hasFocus() && hasWindowFocus() &&
+            rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == false
+
+        override fun onKeyPreIme(keyCode: Int, event: KeyEvent): Boolean {
+            // A just-hidden IME can still receive keys before an ordinary View listener.
+            // Once this window owns input and the IME is hidden, leave on the press;
+            // never steal navigation from a visible (or unknown) keyboard.
+            if (event.isDraftEditorDown() && ownsHiddenImeInput() && leaveOnDown?.invoke() == true) {
+                return true
+            }
+            return super.onKeyPreIme(keyCode, event)
         }
     }
 
@@ -275,3 +300,7 @@ internal class ProviderDraftsPanel(
         }
     }
 }
+
+private fun KeyEvent.isDraftEditorDown() = keyCode == KeyEvent.KEYCODE_DPAD_DOWN &&
+    action == KeyEvent.ACTION_DOWN && repeatCount == 0 && !isCanceled && hasNoModifiers() &&
+    flags and KeyEvent.FLAG_SOFT_KEYBOARD == 0
