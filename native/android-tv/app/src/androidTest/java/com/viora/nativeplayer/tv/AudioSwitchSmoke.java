@@ -2,6 +2,7 @@ package com.viora.nativeplayer.tv;
 
 import android.app.Activity;
 import android.app.Instrumentation;
+import android.os.Handler;
 import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.KeyCharacterMap;
@@ -27,7 +28,9 @@ import java.security.MessageDigest;
 import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 /** Disposable TV emulator only. Observe Media3 selection and decoder output, not audible sound. */
@@ -141,6 +144,13 @@ final class AudioSwitchSmoke {
             SystemClock.sleep(30);
         }
         runner.runOnMainSync(player::pause);
+        // The UI masks pause immediately; let the queued playback-thread pause
+        // publish the stopped position before measuring drift caused by any A.
+        var pauseProcessed = new CountDownLatch(1);
+        if (!new Handler(player.getPlaybackLooper()).post(pauseProcessed::countDown) ||
+                !pauseProcessed.await(1, TimeUnit.SECONDS)) {
+            throw new IllegalStateException("Media3 playback thread did not acknowledge pause before A");
+        }
         long pausedAt = ui(player::getCurrentPosition);
         if (pausedAt < 250 || !ui(video::isFocused) || !ui(owner::hasWindowFocus)) {
             throw new IllegalStateException("A test needs the focused TV picture at a nonzero paused position");
