@@ -218,23 +218,48 @@ public static class WindowsReleaseDesktop
         SendKey(hwnd, pid, IntPtr.Zero, key);
     }
 
-    private static void SendKey(IntPtr hwnd, int pid, IntPtr dialogOwner, ushort key)
+    public static void OpenFromHome(IntPtr shell, int pid)
+    {
+        SendKey(shell, pid, IntPtr.Zero, 0x4f, 0xa2); // Left Ctrl+O: native Home accelerator.
+    }
+
+    public static void FocusPickerFileName(IntPtr picker, int pid, IntPtr owner)
+    {
+        if (owner == IntPtr.Zero) throw new ArgumentException("Expected a verified dialog owner.");
+        SendKey(picker, pid, owner, 0x4e, 0xa4); // Left Alt+N: English File name mnemonic only.
+    }
+
+    private static Input KeyboardInput(ushort key, bool up)
+    {
+        return new Input { Type = 1, Data = new InputData { Key = new KeyData { Key = key, Flags = up ? 2u : 0u } } };
+    }
+
+    private static void SendKey(IntPtr hwnd, int pid, IntPtr dialogOwner, ushort key, ushort modifier = 0)
     {
         if (!InputTarget(hwnd, pid, dialogOwner) || GetForegroundWindow() != hwnd || !InputDesktopReady())
             throw new InvalidOperationException("The assigned window does not own the interactive foreground.");
         foreach (int candidate in new int[] { 0x10, 0x11, 0x12, 0x5b, 0x5c, key })
             if (GetAsyncKeyState(candidate) < 0)
                 throw new InvalidOperationException("Unexpected held key on the isolated desktop.");
-        var inputs = new[]
-        {
-            new Input { Type = 1, Data = new InputData { Key = new KeyData { Key = key } } },
-            new Input { Type = 1, Data = new InputData { Key = new KeyData { Key = key, Flags = 2 } } }
-        };
+        var inputs = modifier == 0 ? new[] { KeyboardInput(key, false), KeyboardInput(key, true) } :
+            new[] { KeyboardInput(modifier, false), KeyboardInput(key, false), KeyboardInput(key, true), KeyboardInput(modifier, true) };
         int bytes = Marshal.SizeOf(typeof(Input));
         if (IntPtr.Size != 8 || bytes != 40)
             throw new InvalidOperationException("Unexpected keyboard ABI.");
-        if (SendInput(2, inputs, bytes) != 2)
-            throw new Win32Exception(Marshal.GetLastWin32Error(), "Keyboard delivery did not complete; no retry.");
+        uint inserted = SendInput((uint)inputs.Length, inputs, bytes);
+        if (inserted != inputs.Length)
+        {
+            int error = Marshal.GetLastWin32Error();
+            if (inserted > 0 && InputTarget(hwnd, pid, dialogOwner) && GetForegroundWindow() == hwnd && InputDesktopReady())
+            {
+                // Release just keys from the incomplete chord; never send a second key-down.
+                var release = modifier == 0 ? new[] { KeyboardInput(key, true) } :
+                    inserted == 2 ? new[] { KeyboardInput(key, true), KeyboardInput(modifier, true) } :
+                        new[] { KeyboardInput(modifier, true) };
+                SendInput((uint)release.Length, release, bytes);
+            }
+            throw new Win32Exception(error, "Keyboard delivery did not complete; no retry.");
+        }
     }
 
     // The seek-import smoke first verifies that the visible Cancel button owns

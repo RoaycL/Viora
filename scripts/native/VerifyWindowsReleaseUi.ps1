@@ -98,8 +98,7 @@ function Has-ExactButtonFocus([IntPtr]$Window, $Control, [string]$Identity) {
         $Control.Current.HasKeyboardFocus -and $Control.Current.IsEnabled -and
         -not $Control.Current.IsOffscreen -and [WindowsReleaseDesktop]::GetForegroundWindow() -eq $Window
 }
-function Activate-Button([string]$Step, [IntPtr]$Window, $Control, [IntPtr]$DialogOwner = [IntPtr]::Zero) {
-    Write-Host "Release UI: $Step (single focused keyboard activation)"
+function Focus-Button([string]$Step, [IntPtr]$Window, $Control, [IntPtr]$DialogOwner = [IntPtr]::Zero) {
     if (-not [WindowsReleaseDesktop]::InputTarget($Window, $appPid, $DialogOwner)) {
         throw "Unexpected target ownership: $Step."
     }
@@ -115,9 +114,60 @@ function Activate-Button([string]$Step, [IntPtr]$Window, $Control, [IntPtr]$Dial
         Has-ExactButtonFocus $Window $Control $runtimeId
     }
     if (-not (Has-ExactButtonFocus $Window $Control $runtimeId)) { throw "Focus changed before activation: $Step." }
+}
+function Activate-Button([string]$Step, [IntPtr]$Window, $Control, [IntPtr]$DialogOwner = [IntPtr]::Zero) {
+    Write-Host "Release UI: $Step (single focused keyboard activation)"
+    Focus-Button $Step $Window $Control $DialogOwner
     # Cross-process Invoke returned E_FAIL on the hosted WinUI runner. Use
     # exactly one ordinary key press after focus; never retry an uncertain press.
     [WindowsReleaseDesktop]::ActivateFocusedButton($Window, $appPid, $DialogOwner)
+}
+function Is-PickerDescendant($Entry, [string]$PickerId) {
+    if ($null -eq $Entry -or -not $PickerId) { return $false }
+    $depth = 0
+    $walk = [Windows.Automation.TreeWalker]::RawViewWalker
+    for ($node = $walk.GetParent($Entry); $null -ne $node; $node = $walk.GetParent($node)) {
+        if (($node.GetRuntimeId() -join ',') -ceq $PickerId) { return $true }
+        if (++$depth -ge 14) { break }
+    }
+    return $false
+}
+function Get-EditableValue($Entry, [string]$PickerId) {
+    if (-not (Is-PickerDescendant $Entry $PickerId)) { return }
+    $info = $Entry.Current
+    if ($info.ControlType -ne [Windows.Automation.ControlType]::Edit -or $info.IsPassword -or
+        $info.IsOffscreen -or -not $info.IsEnabled -or
+        $info.Name -match '(?i)\b(search|address|location)\b' -or
+        $info.AutomationId -match '(?i)(search|address|breadcrumb)') { return }
+    $value = $null
+    if ($Entry.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$value) -and
+        $null -ne $value -and -not $value.Current.IsReadOnly) { return $value }
+}
+function Write-PickerDiagnostic($Root) {
+    # Only types, numeric/allowlisted automation IDs and label categories.
+    # Never record edit values, picker paths, filenames, labels or window titles.
+    foreach ($kind in @([Windows.Automation.ControlType]::Edit, [Windows.Automation.ControlType]::ComboBox,
+                       [Windows.Automation.ControlType]::Button, [Windows.Automation.ControlType]::SplitButton)) {
+        $condition = [Windows.Automation.PropertyCondition]::new(
+            [Windows.Automation.AutomationElement]::ControlTypeProperty, $kind)
+        $items = $Root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)
+        $descriptions = @(for ($i = 0; $i -lt [Math]::Min(8, $items.Count); $i++) {
+            $target = $items[$i].Current
+            $id = $target.AutomationId
+            if (-not $id) { $id = 'none' }
+            elseif ($id -cnotmatch '\A(?:[0-9]{1,5}|FileNameControlHost|FileNameControl|FileNameTextBox|OpenButton)\z') { $id = 'other' }
+            $label = switch -Regex ($target.Name) {
+                '^File name:?$' { 'file-name'; break }
+                '^Open$' { 'open'; break }
+                '^Cancel$' { 'cancel'; break }
+                '(?i)\b(search|address|location)\b' { 'navigation'; break }
+                '^$' { 'empty'; break }
+                default { 'other' }
+            }
+            "$id/$label"
+        })
+        Write-Host "Release UI: picker $($kind.ProgrammaticName) count=$($items.Count) [$(($descriptions -join ', '))]"
+    }
 }
 function Select-OwnedFile([IntPtr]$Owner, [IntPtr[]]$Before, [string]$Path) {
     if (-not [WindowsReleaseDesktop]::Owns($Owner, $appPid)) { throw 'File picker owner is not the verified native app.' }
@@ -132,22 +182,50 @@ function Select-OwnedFile([IntPtr]$Owner, [IntPtr[]]$Before, [string]$Path) {
     }
     Write-Host 'Release UI: owner-bound picker found; resolve exact file controls'
     $pickerUi = [Windows.Automation.AutomationElement]::FromHandle($picker)
-    $name = Wait-For 'owned File name editor' 5000 {
-        $edit = [Windows.Automation.ControlType]::Edit
-        foreach ($id in @('1148', '1152', '1001')) {
-            $named = Get-Control $pickerUi $edit 'File name:' $id
-            if ($named) { return $named }
-        }
-        # Standard file dialogs can put the editable field inside the named
-        # File name combo; admit only its unique edit, not a search/path editor.
-        $combo = Get-Control $pickerUi ([Windows.Automation.ControlType]::ComboBox) 'File name:' '1148'
-        if ($combo) { Get-Control $combo $edit }
+    $pickerId = $pickerUi.GetRuntimeId() -join ','
+    if (-not $pickerId) { throw 'Missing accessibility identity for the owned picker.' }
+    $null = Wait-For 'owned picker foreground' 3000 {
+        [WindowsReleaseDesktop]::GetForegroundWindow() -eq $picker
     }
+    Write-PickerDiagnostic $pickerUi
     $choose = Wait-For 'owned Open button' 5000 {
-        if ($openFile = Get-Control $pickerUi $button 'Open' '1') { return $openFile }
-        Get-Control $pickerUi ([Windows.Automation.ControlType]::SplitButton) 'Open' '1'
+        foreach ($kind in @($button, [Windows.Automation.ControlType]::SplitButton)) {
+            foreach ($id in @('1', 'OpenButton')) {
+                if ($openFile = Get-Control $pickerUi $kind 'Open' $id) { return $openFile }
+            }
+        }
     }
-    $value = $name.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+    $value = $null
+    foreach ($label in @('File name:', 'File name')) {
+        # Exact label even if different Windows releases expose different automation IDs.
+        $name = Get-Control $pickerUi ([Windows.Automation.ControlType]::Edit) $label
+        if (-not $name) {
+            $combo = Get-Control $pickerUi ([Windows.Automation.ControlType]::ComboBox) $label
+            if ($combo) { $name = Get-Control $combo ([Windows.Automation.ControlType]::Edit) }
+        }
+        $value = Get-EditableValue $name $pickerId
+        if ($value) { break }
+    }
+    if (-not $value) {
+        # One English File name mnemonic, no typed path or generic edit fallback.
+        # Require a newly focused edit within this exact modal's UIA tree.
+        $prior = [Windows.Automation.AutomationElement]::FocusedElement
+        $priorId = if ($null -ne $prior) { $prior.GetRuntimeId() -join ',' } else { '' }
+        Write-Host 'Release UI: resolve File name using the owned picker mnemonic'
+        [WindowsReleaseDesktop]::FocusPickerFileName($picker, $appPid, $Owner)
+        $value = Wait-For 'newly focused owned File name edit after its mnemonic' 4000 {
+            if (-not [WindowsReleaseDesktop]::InputTarget($picker, $appPid, $Owner) -or
+                [WindowsReleaseDesktop]::GetForegroundWindow() -ne $picker) { return }
+            $entry = [Windows.Automation.AutomationElement]::FocusedElement
+            if ($null -ne $entry -and ($entry.GetRuntimeId() -join ',') -ne $priorId -and $entry.Current.HasKeyboardFocus) {
+                Get-EditableValue $entry $pickerId
+            }
+        }
+    }
+    if (-not [WindowsReleaseDesktop]::InputTarget($picker, $appPid, $Owner) -or
+        [WindowsReleaseDesktop]::GetForegroundWindow() -ne $picker) {
+        throw 'The verified file picker lost foreground before the synthetic value update.'
+    }
     try { $value.SetValue($Path) }
     catch { throw "Could not set the synthetic path in the scoped picker (HRESULT $($_.Exception.GetBaseException().HResult))." }
     if ($value.Current.Value -cne $Path -or -not [WindowsReleaseDesktop]::OwnedDialog($picker, $Owner)) {
@@ -303,7 +381,9 @@ try {
         $button = [Windows.Automation.ControlType]::Button
         $open = Wait-For 'Home Open Video button' 5000 { Get-Control $shellUi $button '打开视频' }
         $initial = [WindowsReleaseDesktop]::Windows()
-        Activate-Button 'Home Open Video' $shell $open
+        Focus-Button 'Home Open Video' $shell $open
+        Write-Host 'Release UI: Home Ctrl+O accelerator (one key chord)'
+        [WindowsReleaseDesktop]::OpenFromHome($shell, $appPid)
         Write-Host 'Release UI: wait for player and owner-bound system picker'
         $player = Wait-For 'native player window' 10000 { Get-ExactWindow 'Viora · 本地播放预览' }
         if ($player -eq $shell) { throw 'Expected the separate native player.' }
