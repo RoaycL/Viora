@@ -231,3 +231,29 @@ dotnet run --file native/windows/tests/VerifyAudioTracks.cs -- --window $app
 仅在上述 Debug 模拟 Emby 环境开启「收藏」测试页。每次进入或刷新只使用一次模拟登录；服务必须提供总数、有效电影或剧集以及明确的收藏标志。按原始条数翻页后由 Rust 对整批分组，不能用部分结果覆盖完整列表。最多 10 页，每页 100 条和 256 KiB，整批分组字段不超过 256 KiB，翻页总时限 10 秒。失败不冒充空收藏；同一账号临时不可用时可保留当前页面的上次结果并提示。
 
 测试服务提供跨页电影副本及同编号剧集。仅展示分组后的本地渐变占位海报，不下载图像、不进入详情、不发播放请求、不修改收藏。尚未覆盖正式账号、按家长控制过滤、繁简转换或真机键鼠验收；既有 Release 入口保持不变。
+
+### 隔离的原生 HTTPS 片库首页试验
+
+`NativeHttpsSession` 不接入 UI。普通 Debug 和 Release 不编译它；Windows Debug 仅在显式设置
+`-p:VioraNativeHttpsFixture=true` 后编译，Release 即使传入该开关也排除。试验客户端只接受
+字面地址 `https://127.0.0.1`（可带端口和简单反代前缀），不解析主机名，也不连接非回环地址。
+该限制检查的是地址，不会判断本地端点或输入凭据是否属于真实服务；下述验证器自行启动临时 TLS
+模拟服务，只发送固定的合成账号和密码，不接入真实服务或账号。
+登录前先确认模拟服务身份；每次登录使用随机、预览专用的 DeviceId，不沿用稳定版设备身份。
+离开只撤销本地会话，既不向服务端发登出请求，也不写回播放或收藏。片库只读首个有界分页，
+不会自动重试或跟随重定向。
+
+在一次性 Linux 进程中验证自带的 TLS 模拟服务（证书只用于此命令的信任环境，不安装到系统）：
+
+```bash
+umask 077
+scratch="$(mktemp -d)"
+trap 'rm -rf -- "$scratch"' EXIT
+cargo build --locked --offline --release --manifest-path native/core/Cargo.toml
+dotnet run --file native/windows/tests/VerifyNativeHttpsSession.cs -- --prepare "$scratch"
+SSL_CERT_FILE="$scratch/trust.pem" SSL_CERT_DIR="$scratch/empty" \
+  dotnet run --file native/windows/tests/VerifyNativeHttpsSession.cs -- "$scratch" native/core/target/release/libviora_core.so
+```
+
+此检查覆盖默认 Linux TLS 验证、真实 IPv4 回环请求和模拟身份/片库范围，不证明 Windows
+Schannel、实际媒体服务兼容性或日常 Release 可用性。

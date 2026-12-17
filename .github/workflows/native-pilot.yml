@@ -850,3 +850,83 @@ jobs:
               throw "Expected exactly one $marker result from the real fallback and Settings flow."
             }
           }
+
+  # Source-linked fixture only. This does not exercise Windows Schannel or enable an application path.
+  windows-native-https-session-fixture:
+    name: WinUI HTTPS session fixture (Linux trust only)
+    if: >-
+      ${{ github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+      github.event.pull_request.number == 97 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.draft && github.head_ref == 'native/windows-android-tv' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    steps:
+      - name: Require the dedicated GitHub-hosted Linux draft job
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux ]]
+          [[ "$GITHUB_REPOSITORY" == RoaycL/Viora && "$GITHUB_EVENT_NAME" == pull_request &&
+             "$GITHUB_HEAD_REF" == native/windows-android-tv && "$GITHUB_JOB" == windows-native-https-session-fixture ]]
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Build the pinned Rust fixture library
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+      - name: Verify the isolated HTTPS first-page fixture
+        shell: bash
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          [[ "$RUNNER_TEMP" == /* && -d "$RUNNER_TEMP" && ! -L "$RUNNER_TEMP" ]]
+          scratch=$(mktemp -d "${RUNNER_TEMP%/}/viora-https-session.XXXXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          mkdir "$scratch/home" "$scratch/tmp"
+          fixture="$PWD/native/windows/tests/VerifyNativeHttpsSession.cs"
+          native="$PWD/native/core/target/release/libviora_core.so"
+          [[ -s "$fixture" && ! -L "$fixture" && -s "$native" && ! -L "$native" ]]
+          dotnet_bin=$(readlink -f "$(type -P dotnet)")
+          cd "$scratch"
+          printf '%s\n' '{"sdk":{"version":"10.0.405","rollForward":"disable"}}' > global.json
+          printf '%s\n' '<configuration><packageSources><clear /></packageSources></configuration>' > NuGet.Config
+          # Run only with build inputs and explicit fixture environment; no inherited proxies, creds or trust.
+          isolated=(env -i "HOME=$scratch/home" "TMPDIR=$scratch/tmp" "LANG=C.UTF-8"
+              "PATH=$(dirname "$dotnet_bin"):/usr/bin:/bin" "DOTNET_ROOT=$(dirname "$dotnet_bin")"
+              "DOTNET_CLI_HOME=$scratch/home" DOTNET_GENERATE_ASPNET_CERTIFICATE=false DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
+              "RestoreConfigFile=$scratch/NuGet.Config" NuGetAudit=false)
+          [[ $("${isolated[@]}" "$dotnet_bin" --version) == 10.0.405 ]]
+          "${isolated[@]}" "$dotnet_bin" run --file "$fixture" -- --prepare "$scratch"
+          [[ -s trust.pem && -f trust.pem && ! -L trust.pem && -s issuer.pfx && -f issuer.pfx && ! -L issuer.pfx ]]
+          [[ -d empty && ! -L empty && -z $(find empty -mindepth 1 -maxdepth 1 -print -quit) ]]
+          [[ $(stat -c '%a' "$scratch" trust.pem issuer.pfx empty) == $'700\n600\n600\n700' ]]
+          if "${isolated[@]}" "$dotnet_bin" run --no-restore --file "$fixture" -- "$scratch" "$native" > refusal.log 2>&1; then
+            echo 'The fixture accepted a process without its exact generated trust environment.' >&2
+            exit 1
+          fi
+          grep -Fq "Run the test with the disposable process's exact SSL_CERT_FILE and SSL_CERT_DIR." refusal.log
+          # The generated trust paths apply only to this subprocess; nothing mutates OS or user trust.
+          "${isolated[@]}" "SSL_CERT_FILE=$scratch/trust.pem" "SSL_CERT_DIR=$scratch/empty" \
+            "$dotnet_bin" run --no-restore --file "$fixture" -- "$scratch" "$native" | tee smoke.log
+          expected=(
+            'viora_native_provider_cancelled_denial=passed'
+            'viora_native_provider_first_page_loopback=passed default Linux trust, no redirects, scoped Views and first Items, bounded errors and stale 401 teardown'
+          )
+          for result in "${expected[@]}"; do
+            key=${result%%=*}
+            if [[ $(grep -c "^$key=" smoke.log || true) != 1 || $(grep -Fxc -- "$result" smoke.log || true) != 1 ]]; then
+              echo "Expected exactly one genuine scoped HTTPS fixture result for $key." >&2
+              exit 1
+            fi
+          done
