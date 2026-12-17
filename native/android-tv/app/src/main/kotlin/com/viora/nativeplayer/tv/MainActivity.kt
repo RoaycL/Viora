@@ -113,7 +113,13 @@ class MainActivity : ComponentActivity() {
     }, { seconds -> paintImportedSeek?.invoke(seconds) })
     private val library = LocalVideoLibrary<Uri>()
     private lateinit var providerDraftEntry: Button
-    private val providerDrafts = ProviderDraftsPanel(this) { selection == TvShellPage.LIBRARY && !previewCatalogOpen }
+    private val providerDrafts = ProviderDraftsPanel(this) {
+        selection == TvShellPage.LIBRARY && !previewCatalogOpen && readOnlyOpener == null
+    }
+    private var readOnlyCatalog: ReadOnlyLibraryPage? = null
+    private var readOnlyEntries: List<View> = emptyList()
+    private var readOnlyOpener: View? = null
+    private var readOnlyFocus: View? = null
     private var libraryPickerBusy = false
     private var libraryMessage = R.string.local_library_scope
     private var libraryFocus: View? = null
@@ -266,6 +272,9 @@ class MainActivity : ComponentActivity() {
                 setOnFocusChangeListener { _, focused ->
                     if (!focused) return@setOnFocusChangeListener
                     cancelTabPreview()
+                    // A remote move to another tab retires the reply immediately,
+                    // not after the normal tab-render debounce.
+                    if (page != TvShellPage.LIBRARY) closeReadOnlyLibrary(restore = false)
                     if (page != selection && TvShellLayout.preview(page)) {
                         val action = Runnable { if (hasFocus()) showPage(page) }
                         focusPreview = action
@@ -325,7 +334,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showPage(page: TvShellPage) {
-        if (page != TvShellPage.LIBRARY) providerDrafts.hide()
+        if (page != TvShellPage.LIBRARY) {
+            closeReadOnlyLibrary(restore = false)
+            providerDrafts.hide()
+        }
         if (page != TvShellPage.SETTINGS) seekImport.leaveSettings()
         offlineDownloads.hide()
         catalogSearch.hide()
@@ -378,7 +390,11 @@ class MainActivity : ComponentActivity() {
         when (page) {
             TvShellPage.HOME -> findViewById<View>(rememberedContent).requestFocus()
             TvShellPage.SETTINGS -> settingsFocus?.requestFocus()
-            TvShellPage.LIBRARY -> (if (previewCatalogOpen) previewFocus else libraryFocus)?.requestFocus()
+            TvShellPage.LIBRARY -> when {
+                previewCatalogOpen -> previewFocus
+                readOnlyOpener != null -> readOnlyFocus
+                else -> libraryFocus
+            }?.requestFocus()
             TvShellPage.HISTORY -> previewFocus?.requestFocus()
             TvShellPage.FAVORITES -> favoriteShelf?.focusContent()
             TvShellPage.DOWNLOADS -> offlineDownloads.focus()
@@ -401,7 +417,8 @@ class MainActivity : ComponentActivity() {
         libraryPickerBusy = false
         if (message != null) libraryMessage = message
         // The result belongs to the library model, not to the user's current focus or subpage.
-        if (selection == TvShellPage.LIBRARY && !previewCatalogOpen && !isFinishing && !isDestroyed) {
+        if (selection == TvShellPage.LIBRARY && !previewCatalogOpen && readOnlyOpener == null &&
+            !isFinishing && !isDestroyed) {
             status.setText(libraryMessage)
         }
     }
@@ -450,9 +467,111 @@ class MainActivity : ComponentActivity() {
 
     private fun syncProviderDraftEntry() {
         if (!::providerDraftEntry.isInitialized) return
-        providerDraftEntry.visibility = if (selection == TvShellPage.LIBRARY && !previewCatalogOpen)
+        providerDraftEntry.visibility = if (selection == TvShellPage.LIBRARY && !previewCatalogOpen && readOnlyOpener == null)
             View.VISIBLE else View.GONE
         linkLibraryFocus(libraryItems)
+    }
+
+    // The sealed source has no ordinary Release subtype or caller. Do not wire this to
+    // preferences, an Intent, a URI or another externally supplied argument.
+    @androidx.annotation.VisibleForTesting
+    @JvmName("bindReadOnlyCatalog")
+    internal fun bindReadOnlyCatalog(source: ReadOnlyCatalogSource?) {
+        check(Looper.myLooper() === Looper.getMainLooper())
+        check(!previewCatalogEnabled && !isDestroyed && !isFinishing)
+        closeReadOnlyLibrary(restore = false)
+        if (libraryFocus in readOnlyEntries) libraryFocus = libraryItems.getChildAt(0)
+        val wasFocused = currentFocus in readOnlyEntries
+        readOnlyEntries.forEach(libraryItems::removeView)
+        val catalog = source?.let(::ReadOnlyLibraryPage)
+        readOnlyCatalog = catalog
+        readOnlyEntries = catalog?.source?.views?.map { view ->
+            catalogButton(View.generateViewId(), view.title).apply {
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setOnClickListener { openReadOnlyLibrary(catalog, view, this) }
+                addLibraryRow(this)
+            }
+        }.orEmpty()
+        linkLibraryFocus(libraryItems)
+        if (wasFocused && selection == TvShellPage.LIBRARY) libraryFocus?.requestFocus()
+    }
+
+    private fun openReadOnlyLibrary(catalog: ReadOnlyLibraryPage, view: ReadOnlyCatalogSource.View, opener: View) {
+        if (selection != TvShellPage.LIBRARY || readOnlyOpener != null ||
+            readOnlyCatalog !== catalog || opener.parent !== libraryItems || isFinishing || isDestroyed) return
+        val request = catalog.open(view) ?: return
+        readOnlyOpener = opener
+        providerDrafts.hide()
+        syncProviderDraftEntry()
+        findViewById<TextView>(R.id.home_title).text = view.title
+        status.setText(R.string.readonly_library_loading)
+        val close = catalogButton(R.id.preview_catalog_close, getString(R.string.preview_catalog_close))
+        close.setOnClickListener { closeReadOnlyLibrary(restore = true) }
+        close.setOnFocusChangeListener { _, focused -> if (focused) readOnlyFocus = close }
+        readOnlyFocus = close
+        previewItems.addView(close)
+        linkLibraryFocus(previewItems)
+        previewItems.visibility = View.VISIBLE
+        libraryItems.visibility = View.GONE
+        close.requestFocus()
+
+        val publish: (ReadOnlyCatalogSource.Reply) -> Unit = { reply ->
+            // Always serialize callbacks, including an inline completion, after opening the panel.
+            main.post {
+                if (readOnlyCatalog !== catalog || readOnlyOpener !== opener || selection != TvShellPage.LIBRARY ||
+                    isFinishing || isDestroyed) return@post
+                when (val result = catalog.accept(request, reply)) {
+                    null -> Unit
+                    ReadOnlyLibraryPage.Result.Empty -> status.setText(R.string.readonly_library_empty)
+                    ReadOnlyLibraryPage.Result.Error -> status.setText(R.string.readonly_library_error)
+                    is ReadOnlyLibraryPage.Result.Rows -> {
+                        status.text = if (result.partial) {
+                            getString(R.string.readonly_library_partial, result.labels.size, result.total)
+                        } else {
+                            getString(R.string.readonly_library_complete, result.labels.size)
+                        }
+                        for (label in result.labels) {
+                            previewItems.addView(TextView(this).apply {
+                                id = View.generateViewId()
+                                text = label
+                                setTextColor(-1)
+                                setBackgroundResource(R.drawable.home_tab)
+                                setPadding(24, 12, 24, 12)
+                                textSize = 20f
+                                maxLines = 1
+                                ellipsize = android.text.TextUtils.TruncateAt.END
+                                isFocusable = true
+                                setOnFocusChangeListener { _, focused -> if (focused) readOnlyFocus = this }
+                                // Deliberately no click handler, playback authority or item ID.
+                            })
+                        }
+                        linkLibraryFocus(previewItems)
+                    }
+                }
+            }
+        }
+        try {
+            catalog.source.firstPage(view, publish)
+        } catch (_: RuntimeException) {
+            publish(ReadOnlyCatalogSource.Reply(catalog.source, view, 0, null))
+        }
+    }
+
+    private fun closeReadOnlyLibrary(restore: Boolean) {
+        val opener = readOnlyOpener ?: return
+        readOnlyCatalog?.close()
+        readOnlyOpener = null
+        readOnlyFocus = null
+        previewItems.visibility = View.GONE
+        previewItems.removeAllViews()
+        libraryItems.visibility = View.VISIBLE
+        if (selection == TvShellPage.LIBRARY) {
+            findViewById<TextView>(R.id.home_title).setText(R.string.nav_library)
+            status.setText(libraryMessage)
+            syncProviderDraftEntry()
+            if (restore && opener.parent === libraryItems && opener.isShown) opener.requestFocus()
+        }
     }
 
     private fun addLibraryRow(row: View) {
@@ -978,8 +1097,12 @@ class MainActivity : ComponentActivity() {
         cancelTabPreview()
         val focus = currentFocus
         val inContent = focus != null && tabs.values.none { it === focus }
-        when (TvShellLayout.back(selection, inContent, previewCatalogOpen)) {
-            TvShellBack.CLOSE_CATALOG -> closePreviewCatalog(restoreEntryFocus = inContent)
+        when (TvShellLayout.back(selection, inContent, previewCatalogOpen || readOnlyOpener != null)) {
+            TvShellBack.CLOSE_CATALOG -> if (readOnlyOpener != null) {
+                closeReadOnlyLibrary(restore = inContent)
+            } else {
+                closePreviewCatalog(restoreEntryFocus = inContent)
+            }
             TvShellBack.FOCUS_TAB -> tabs[selection]?.requestFocus()
             TvShellBack.HOME_CONTENT -> {
                 showPage(TvShellPage.HOME)
@@ -1012,6 +1135,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        readOnlyCatalog?.close()
+        readOnlyCatalog = null
         providerDrafts.hide()
         seekImport.destroy()
         offlineDownloads.destroy()
@@ -1022,6 +1147,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        closeReadOnlyLibrary(restore = false)
         providerDrafts.hide()
         seekImport.leaveSettings()
         offlineDownloads.pause()

@@ -12,6 +12,11 @@ case "$variant" in
   google-tv) port=5582 ;;
   *) echo "first_frame setup failed: unsupported TV image" >&2; exit 1 ;;
 esac
+readonly_probe=${VIORA_TV_READONLY_LIBRARY_UI:-0}
+case "$readonly_probe" in
+  0|1) ;;
+  *) echo "first_frame setup failed: invalid read-only Library probe selection" >&2; exit 1 ;;
+esac
 export ANDROID_AVD_HOME="$RUNNER_TEMP/viora-avd-$variant"
 mkdir -p "$ANDROID_AVD_HOME"
 sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
@@ -561,4 +566,28 @@ if ((resume_rc != 0)); then
   echo "TV authenticated resume did not pass ($variant)." >&2
   exit "$resume_rc"
 fi
-exit "$draft_rc"
+verify_readonly_library_ui() {
+  local out="$RUNNER_TEMP/viora-readonly-library-ui-$variant.txt"
+  # No account, server, additional install or data reset. The test creates its
+  # typed source inside the instrumentation process on this owned CI emulator.
+  if ! adb_tv 45 shell am instrument -w -r -e readOnlyLibraryUiPhase verify \
+      com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke 2>&1 |
+      sed -e 's/\r$//' | tee "$out"; then
+    echo "TV read-only Library instrumentation did not finish ($variant)." >&2
+    return 1
+  fi
+  if [[ $(grep -Eic '^[[:space:]]*INSTRUMENTATION_(RESULT|CODE)' "$out" || true) != 2 ]] ||
+     [[ $(grep -Fxc 'INSTRUMENTATION_RESULT: viora_readonly_library_ui=passed' "$out" || true) != 1 ]] ||
+     [[ $(grep -Fxc 'INSTRUMENTATION_CODE: -1' "$out" || true) != 1 ]] ||
+     grep -Eiq '^[[:space:]]*INSTRUMENTATION_(FAILED|ABORTED)' "$out"; then
+    echo "TV read-only Library did not prove first-page ownership, no playback and Back focus ($variant)." >&2
+    return 1
+  fi
+  printf 'TV read-only Library: default-off, exact selection and stale reply rejection passed (%s).\n' "$variant"
+}
+if ((draft_rc != 0)); then
+  exit "$draft_rc"
+fi
+if [[ $readonly_probe == 1 ]]; then
+  verify_readonly_library_ui
+fi

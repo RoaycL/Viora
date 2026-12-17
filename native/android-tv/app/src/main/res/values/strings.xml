@@ -65,6 +65,11 @@
     <item name="preview_catalog_first" type="id" />
     <string name="preview_catalog_card">服务器片库 · 测试预览</string>
     <string name="preview_catalog_close">返回资源库</string>
+    <string name="readonly_library_loading">正在读取片库首页…</string>
+    <string name="readonly_library_empty">此片库为空。</string>
+    <string name="readonly_library_error">片库首页无法读取，未将其视为空库。</string>
+    <string name="readonly_library_complete">共 %1$d 条 · 仅浏览</string>
+    <string name="readonly_library_partial">仅显示首页 %1$d 条 / 共 %2$d 条 · 仅浏览</string>
     <string name="preview_catalog_loading">正在读取测试片库…</string>
     <string name="preview_catalog_missing">未找到已保存的测试片库。</string>
     <string name="preview_catalog_unreadable">测试片库无法读取，未将其视为空库。</string>

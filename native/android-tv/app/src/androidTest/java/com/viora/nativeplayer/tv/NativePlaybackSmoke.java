@@ -52,6 +52,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
     private String searchPhase;
     private String seekImportUiPhase;
     private String providerDraftUiPhase;
+    private String readOnlyLibraryUiPhase;
     private String httpsPhase;
     private String httpsCatalogPhase;
     private String httpsResumePhase;
@@ -72,6 +73,9 @@ public final class NativePlaybackSmoke extends Instrumentation {
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
+        if (arguments != null && arguments.containsKey("readOnlyLibraryUiPhase")) {
+            readOnlyLibraryUiPhase = arguments.getString("readOnlyLibraryUiPhase", "");
+        }
         if (arguments != null && arguments.containsKey("providerDraftUiPhase")) {
             providerDraftUiPhase = arguments.getString("providerDraftUiPhase", "");
         }
@@ -112,6 +116,17 @@ public final class NativePlaybackSmoke extends Instrumentation {
     @Override public void onStart() {
         var result = new Bundle();
         try {
+            if (readOnlyLibraryUiPhase != null) {
+                phase = "read-only Library first page via D-pad and typed in-process fixture";
+                require("verify".equals(readOnlyLibraryUiPhase) && providerDraftUiPhase == null &&
+                        seekImportUiPhase == null && httpsPort == null && handoffPort == null &&
+                        searchPhase == null && audioPhase == null && subtitlePhase == null && downloadPhase == null,
+                        "expected an isolated read-only Library UI probe");
+                ReadOnlyLibraryUiSmoke.run(this);
+                result.putString("viora_readonly_library_ui", "passed");
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             if (providerDraftUiPhase != null) {
                 phase = "Library provider drafts via D-pad and real framework dialogs";
                 require("verify".equals(providerDraftUiPhase) && httpsPort == null && handoffPort == null &&

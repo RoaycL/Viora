@@ -302,6 +302,8 @@ jobs:
           print('VIORA_TV_PROVIDER_DRAFT_STORE: bounded local storage, exact identity and atomic read-back verified.')
           PYTHON
       - name: Verify first nonblank frame in Android TV emulator
+        env:
+          VIORA_TV_READONLY_LIBRARY_UI: '1'
         run: |
           if scripts/native/run-tv-frame-ci.sh; then exit 0; else status=$?; fi
           if [[ "$status" != 75 ]]; then exit "$status"; fi
@@ -311,6 +313,7 @@ jobs:
         if: ${{ !cancelled() && steps.tv_artifact.outcome == 'success' }}
         env:
           VIORA_TV_IMAGE: google-tv
+          VIORA_TV_READONLY_LIBRARY_UI: '1'
         run: |
           if scripts/native/run-tv-frame-ci.sh; then exit 0; else status=$?; fi
           if [[ "$status" != 75 ]]; then exit "$status"; fi
