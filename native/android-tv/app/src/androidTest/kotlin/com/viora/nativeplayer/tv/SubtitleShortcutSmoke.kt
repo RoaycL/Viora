@@ -104,13 +104,7 @@ internal object SubtitleShortcutSmoke {
                             player.play()
                         }
                         val stage = if (first) "initial" else "reopened"
-                        await("$stage persisted Off with all three caption tracks", {
-                            offReadiness(activity, video, player)
-                        }) {
-                            text(player).size == 3 && C.TRACK_TYPE_TEXT in player.trackSelectionParameters.disabledTrackTypes &&
-                                player.currentCues.cues.isEmpty() && player.isPlaying && player.currentPosition >= 150 &&
-                                video.isFocused && activity.hasWindowFocus()
-                        }
+                        awaitOffOnPicture(stage, activity, video, player)
                         if (first) verifyC(activity, video, player)
                         check(Files.readAllBytes(setting).contentEquals(saved)) { "C changed the persisted preset" }
                     } finally {
@@ -240,7 +234,39 @@ internal object SubtitleShortcutSmoke {
         ) = KeyEvent(down, SystemClock.uptimeMillis(), action, KeyEvent.KEYCODE_C, repeat, modifiers,
             KeyCharacterMap.VIRTUAL_KEYBOARD, 0, flags, source)
 
-        // Failure observations only: never change the C setup, predicate, or wait.
+        private enum class OffFocus { WAIT, PICTURE, CONTROLS }
+
+        private fun awaitOffOnPicture(stage: String, activity: android.app.Activity, video: PlayerView, player: Player) {
+            val end = SystemClock.uptimeMillis() + 5_000
+            var backSent = false
+            do {
+                val status = ui {
+                    if (activity.isFinishing || activity.isDestroyed || video.player !== player ||
+                        !activity.hasWindowFocus() || !video.hasWindowFocus()) return@ui OffFocus.WAIT
+                    val ready = text(player).size == 3 &&
+                        C.TRACK_TYPE_TEXT in player.trackSelectionParameters.disabledTrackTypes &&
+                        player.currentCues.cues.isEmpty() && player.isPlaying && player.currentPosition >= 150
+                    when {
+                        !ready -> OffFocus.WAIT
+                        video.isFocused -> OffFocus.PICTURE
+                        video.focusedChild?.let { it.isShown && it.hasFocus() } == true -> OffFocus.CONTROLS
+                        else -> OffFocus.WAIT
+                    }
+                }
+                if (status == OffFocus.PICTURE) return
+                // The harness adds sidecars by replacing the item. If the actual
+                // visible controller keeps focus, use the same Back a viewer uses.
+                // Never force focus, retry Back, or reopen/extend the readiness window.
+                if (!backSent && status == OffFocus.CONTROLS && SystemClock.uptimeMillis() < end) {
+                    backSent = true
+                    ins.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                }
+                SystemClock.sleep(30)
+            } while (SystemClock.uptimeMillis() < end)
+            error("$stage persisted Off with all three caption tracks [backSent=$backSent ${offReadiness(activity, video, player)}]")
+        }
+
+        // Failure observations only: never change the C predicate or wait.
         private fun offReadiness(activity: android.app.Activity, video: PlayerView, player: Player): String {
             val preset = runCatching {
                 val value = PlaybackSetting.SUBTITLE.read(activity.filesDir)
@@ -265,16 +291,13 @@ internal object SubtitleShortcutSmoke {
             return "$preset $playback"
         }
 
-        private fun await(message: String, condition: () -> Boolean) = await(message, { "" }, condition)
-
-        private fun await(message: String, diagnose: () -> String, condition: () -> Boolean) {
+        private fun await(message: String, condition: () -> Boolean) {
             val end = SystemClock.uptimeMillis() + 5_000
             do {
                 if (ui(condition)) return
                 SystemClock.sleep(30)
             } while (SystemClock.uptimeMillis() < end)
-            val details = diagnose()
-            error(if (details.isEmpty()) message else "$message [$details]")
+            error(message)
         }
 
         private fun <T> ui(block: () -> T): T {
