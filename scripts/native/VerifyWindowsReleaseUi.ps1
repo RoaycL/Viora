@@ -143,27 +143,71 @@ function Get-EditableValue($Entry, [string]$PickerId) {
     if ($Entry.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$value) -and
         $null -ne $value -and -not $value.Current.IsReadOnly) { return $value }
 }
-function Write-PickerDiagnostic($Root) {
-    # Only types, numeric/allowlisted automation IDs and label categories.
-    # Never record edit values, picker paths, filenames, labels or window titles.
-    foreach ($kind in @([Windows.Automation.ControlType]::Edit, [Windows.Automation.ControlType]::ComboBox)) {
-        $condition = [Windows.Automation.PropertyCondition]::new(
-            [Windows.Automation.AutomationElement]::ControlTypeProperty, $kind)
-        $items = $Root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)
-        $descriptions = @(for ($i = 0; $i -lt [Math]::Min(8, $items.Count); $i++) {
-            $target = $items[$i].Current
-            $id = $target.AutomationId
-            if (-not $id) { $id = 'none' }
-            elseif ($id -cnotmatch '\A(?:[0-9]{1,5}|FileNameControlHost|FileNameControl|FileNameTextBox|OpenButton)\z') { $id = 'other' }
-            $label = switch -Regex ($target.Name) {
-                '^File name:?$' { 'file-name'; break }
-                '(?i)\b(search|address|location)\b' { 'navigation'; break }
-                '^$' { 'empty'; break }
-                default { 'other' }
-            }
-            "$id/$label"
-        })
-        Write-Host "Release UI: picker $($kind.ProgrammaticName) count=$($items.Count) [$(($descriptions -join ', '))]"
+function Get-LabelKind([string]$Name) {
+    if (-not $Name) { return 'empty' }
+    if ($Name -match '^\s*File\s+&?name\s*:?\s*$') { return 'file-name' }
+    if ($Name -match '\b(search|address|location)\b') { return 'navigation' }
+    return 'other'
+}
+function Get-NameEvidence($Entry, [string]$RootId) {
+    if (-not (Is-UiaDescendant $Entry $RootId) -or $Entry.Current.ProcessId -ne $appPid) { return 'none' }
+    $info = $Entry.Current
+    if ((Get-LabelKind $info.Name) -eq 'file-name') { return 'name' }
+    $label = $info.LabeledBy
+    if ($label -and (Is-UiaDescendant $label $RootId) -and $label.Current.ProcessId -eq $appPid -and
+        (Get-LabelKind $label.Current.Name) -eq 'file-name') { return 'label' }
+    $walk = [Windows.Automation.TreeWalker]::RawViewWalker
+    $node = $Entry
+    for ($i = 0; $i -lt 6 -and $null -ne $node; $i++) {
+        $node = $walk.GetParent($node)
+        if (-not (Is-UiaDescendant $node $RootId) -or $node.Current.ProcessId -ne $appPid) { break }
+        if ($node.Current.ControlType -eq [Windows.Automation.ControlType]::ComboBox -and
+            (Get-LabelKind $node.Current.Name) -eq 'file-name') { return 'labelled-combo' }
+    }
+    return 'none'
+}
+function Get-PickerEdits($Root) {
+    $condition = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Edit)
+    return ,$Root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)
+}
+function Write-PickerDiagnostic([string]$Phase, [IntPtr]$Picker, [IntPtr]$Owner, $Root, [string]$RootId) {
+    $native = [WindowsReleaseDesktop]::PickerNativeFingerprint($Picker, $appPid, $Owner)
+    Write-Host "Release UI: picker $Phase native $native"
+    if (-not [WindowsReleaseDesktop]::PickerTarget($Picker, $appPid, $Owner)) { return }
+    $items = Get-PickerEdits $Root
+    $focus = [Windows.Automation.AutomationElement]::FocusedElement
+    $focusInPicker = (Is-UiaDescendant $focus $RootId) -and $focus.Current.ProcessId -eq $appPid
+    $descriptions = @(for ($i = 0; $i -lt [Math]::Min(12, $items.Count); $i++) {
+        $el = $items[$i]
+        if (-not (Is-UiaDescendant $el $RootId) -or $el.Current.ProcessId -ne $appPid) { continue }
+        $info = $el.Current
+        # Never log arbitrary names, labels, AutomationId, HWND, or the ValuePattern value.
+        $name = Get-LabelKind $info.Name
+        $label = if ($info.LabeledBy -and (Is-UiaDescendant $info.LabeledBy $RootId) -and
+            $info.LabeledBy.Current.ProcessId -eq $appPid) { Get-LabelKind $info.LabeledBy.Current.Name } else { 'none' }
+        $mnemonic = $info.AccessKey -match '^\s*(Alt\s*\+\s*)?N\s*$'
+        $writable = $null -ne (Get-EditableValue $el $RootId)
+        "name=$name/label=$label/alt-n=$mnemonic/hwnd=$($info.NativeWindowHandle -ne 0)/focused=$($info.HasKeyboardFocus)/writable=$writable"
+    })
+    Write-Host "Release UI: picker $Phase UIA edit-count=$($items.Count) focus-in-modal=$focusInPicker [$(($descriptions -join ', '))]"
+}
+function Get-UniqueFileNameEditor($Root, [string]$RootId) {
+    $edits = Get-PickerEdits $Root
+    if ($edits.Count -gt 64) { throw 'Too many owned picker edits to verify a unique file name identity.' }
+    $proof = @{}
+    foreach ($edit in $edits) {
+        $route = Get-NameEvidence $edit $RootId
+        if ($route -eq 'none') { continue }
+        $identity = $edit.GetRuntimeId() -join ','
+        if (-not $identity) { throw 'Semantically labelled picker edit lacks an accessibility identity.' }
+        $proof[$identity] = [pscustomobject]@{ Edit = $edit; Id = $identity; Route = $route }
+    }
+    if ($proof.Count -gt 1) { throw 'Ambiguous semantic file name identities in the same picker.' }
+    if ($proof.Count -eq 1) {
+        foreach ($verified in $proof.Values) {
+            if (Get-EditableValue $verified.Edit $RootId) { return $verified }
+        }
     }
 }
 function Select-OwnedFile([IntPtr]$Owner, [IntPtr[]]$Before, [string]$Path) {
@@ -176,59 +220,47 @@ function Select-OwnedFile([IntPtr]$Owner, [IntPtr[]]$Before, [string]$Path) {
         if ($candidates.Count -gt 1) { throw 'Ambiguous owned file picker.' }
         if ($candidates.Count -eq 1) { $candidates[0] }
     }
-    Write-Host 'Release UI: owner-bound picker found; resolve exact file controls'
+    $null = Wait-For 'owner-bound picker foreground' 3000 { [WindowsReleaseDesktop]::GetForegroundWindow() -eq $picker }
+    if (-not [WindowsReleaseDesktop]::PickerTarget($picker, $appPid, $Owner)) {
+        Write-Host "Release UI: picker native $([WindowsReleaseDesktop]::PickerNativeFingerprint($picker, $appPid, $Owner))"
+        throw 'Picker cannot be mapped to the expected owner, process and foreground.'
+    }
+    Write-Host 'Release UI: owner/PID-bound picker found; resolve independently labelled file name control'
     $pickerUi = [Windows.Automation.AutomationElement]::FromHandle($picker)
     $pickerId = $pickerUi.GetRuntimeId() -join ','
     if (-not $pickerId) { throw 'Missing accessibility identity for the owned picker.' }
-    $null = Wait-For 'owned picker foreground' 3000 {
-        [WindowsReleaseDesktop]::GetForegroundWindow() -eq $picker
-    }
-    Write-PickerDiagnostic $pickerUi
-    $editor = $null
-    $route = 'label'
-    $value = $null
-    foreach ($label in @('File name:', 'File name')) {
-        # Exact label even if different Windows releases expose different automation IDs.
-        $name = Get-Control $pickerUi ([Windows.Automation.ControlType]::Edit) $label
-        if (-not $name) {
-            $combo = Get-Control $pickerUi ([Windows.Automation.ControlType]::ComboBox) $label
-            if ($combo) { $name = Get-Control $combo ([Windows.Automation.ControlType]::Edit) }
-        }
-        $value = Get-EditableValue $name $pickerId
-        if ($value) { $editor = $name; break }
-    }
-    if (-not $editor) {
-        # One English File name mnemonic, no typed path or generic edit fallback.
-        # Require a newly focused edit within this exact modal's UIA tree.
-        $prior = [Windows.Automation.AutomationElement]::FocusedElement
-        $priorId = if ($null -ne $prior) { $prior.GetRuntimeId() -join ',' } else { '' }
-        Write-Host 'Release UI: resolve File name using the owned picker mnemonic'
+    Write-PickerDiagnostic 'initial' $picker $Owner $pickerUi $pickerId
+    $verified = Get-UniqueFileNameEditor $pickerUi $pickerId
+    if (-not $verified) {
+        # A focus movement never authorizes an anonymous edit. Collect one
+        # post-mnemonic fingerprint in the same modal, then still require an independent label.
         [WindowsReleaseDesktop]::FocusPickerFileName($picker, $appPid, $Owner)
-        $route = 'mnemonic'
-        $editor = Wait-For 'newly focused owned File name edit after its mnemonic' 4000 {
-            if (-not [WindowsReleaseDesktop]::InputTarget($picker, $appPid, $Owner) -or
-                [WindowsReleaseDesktop]::GetForegroundWindow() -ne $picker) { return }
-            $entry = [Windows.Automation.AutomationElement]::FocusedElement
-            if ($null -ne $entry -and ($entry.GetRuntimeId() -join ',') -ne $priorId -and $entry.Current.HasKeyboardFocus) {
-                if (Get-EditableValue $entry $pickerId) { $entry }
-            }
+        Start-Sleep -Milliseconds 250
+        Write-PickerDiagnostic 'after-mnemonic' $picker $Owner $pickerUi $pickerId
+        if ([WindowsReleaseDesktop]::PickerTarget($picker, $appPid, $Owner)) {
+            $verified = Get-UniqueFileNameEditor $pickerUi $pickerId
         }
-    } else {
-        Focus-Control 'owned File name edit' $picker $editor $Owner
     }
-    $id = $editor.GetRuntimeId() -join ','
+    if (-not $verified) {
+        throw 'Owned picker opened, but no independently identifiable writable File name edit was found; no value written.'
+    }
+    $editor = $verified.Edit
+    $id = $verified.Id
+    if (-not (Has-ExactFocus $picker $editor $id)) {
+        Focus-Control 'semantically verified File name edit' $picker $editor $Owner
+    }
     $value = Get-EditableValue $editor $pickerId
-    if (-not $id -or -not $value -or -not (Has-ExactFocus $picker $editor $id) -or
-        -not [WindowsReleaseDesktop]::InputTarget($picker, $appPid, $Owner)) {
-        throw 'The verified writable edit lost identity, ownership or focus before the synthetic value update.'
+    if (-not $value -or -not (Has-ExactFocus $picker $editor $id) -or
+        (Get-NameEvidence $editor $pickerId) -eq 'none' -or -not [WindowsReleaseDesktop]::PickerTarget($picker, $appPid, $Owner)) {
+        throw 'The identified writable edit lost semantic identity, scope or focus before any write.'
     }
     try { $value.SetValue($Path) }
     catch { throw "Could not set the synthetic path in the scoped picker (HRESULT $($_.Exception.GetBaseException().HResult))." }
     if ($value.Current.Value -cne $Path -or -not (Has-ExactFocus $picker $editor $id) -or
-        -not [WindowsReleaseDesktop]::InputTarget($picker, $appPid, $Owner)) {
+        -not [WindowsReleaseDesktop]::PickerTarget($picker, $appPid, $Owner)) {
         throw 'Synthetic value or exact editor focus did not match before submit.'
     }
-    Write-Host "Release UI: owned picker writable Edit ($route) readback verified; submit one Enter"
+    Write-Host "Release UI: owned picker labelled writable Edit ($($verified.Route)) readback verified; submit one Enter"
     [WindowsReleaseDesktop]::SubmitPickerFileName($picker, $appPid, $Owner)
     $null = Wait-For 'owned picker dismissed after single verified Enter' 8000 {
         $picker -notin [WindowsReleaseDesktop]::Windows()

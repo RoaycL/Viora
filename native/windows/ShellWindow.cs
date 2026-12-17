@@ -661,16 +661,10 @@ internal sealed partial class ShellWindow : Window
 
     private void OpenPlayer(string? path = null, LocalHistory.Video? replay = null)
     {
-        if (_playerWindow is { } existing)
-        {
-            existing.Activate();
-            if (path is not null || replay is not null)
-                existing.DispatcherQueue.TryEnqueue(async () => await existing.ChooseFileAsync(path, replay));
-            return;
-        }
-        var window = CreatePlayerWindow();
+        var window = _playerWindow ?? CreatePlayerWindow();
         window.Activate();
-        window.DispatcherQueue.TryEnqueue(async () => await window.ChooseFileAsync(path, replay));
+        // Check readiness on delivery, not before another queued open can start.
+        window.DispatcherQueue.TryEnqueue(async () => await window.OpenFromShellAsync(path, replay));
     }
 
     private PlayerWindow CreatePlayerWindow()

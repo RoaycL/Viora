@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Threading.Tasks;
 #if DEBUG
 using System.Threading;
 #endif
@@ -67,7 +68,14 @@ public sealed partial class PlayerWindow : Window
 
     private async void OpenFile(object sender, RoutedEventArgs args) => await ChooseFileAsync();
 
-    internal async System.Threading.Tasks.Task ChooseFileAsync(string? selectedPath = null, LocalHistory.Video? replay = null)
+    internal Task OpenFromShellAsync(string? selectedPath, LocalHistory.Video? replay) =>
+        ShellLocalOpen.DispatchAsync(
+            canChoose: !_closed && OpenButton.IsEnabled,
+            hasMedia: _player is not null || _source is not null,
+            explicitSelection: selectedPath is not null || replay is not null,
+            choose: () => ChooseFileAsync(selectedPath, replay));
+
+    internal async Task ChooseFileAsync(string? selectedPath = null, LocalHistory.Video? replay = null)
     {
 #if DEBUG
         if (_httpsFixtureWindow) return;

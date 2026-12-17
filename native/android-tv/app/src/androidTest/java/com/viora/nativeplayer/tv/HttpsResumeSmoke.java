@@ -11,6 +11,7 @@ import androidx.media3.common.util.UnstableApi;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.ui.PlayerView;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 import static com.viora.nativeplayer.tv.HttpsCatalogSmoke.await;
 import static com.viora.nativeplayer.tv.HttpsCatalogSmoke.check;
@@ -120,16 +121,15 @@ final class HttpsResumeSmoke {
             var video = watching.<PlayerView>findViewById(R.id.video);
             boolean outside = phase.equals("outside");
             if (outside) {
-                await(ins, () -> watching.getFailureLabel().equals("out-of-bounds") &&
+                awaitPlayback(ins, watching, "out-of-bounds",
+                        () -> watching.getFailureLabel().equals("out-of-bounds") &&
                                 watching.getSeekCalls() == 0 && watching.getStartedFromMs() < 0 &&
                                 watching.getFrameUs() < 0 && video.getPlayer() == null &&
                                 video.getVisibility() != View.VISIBLE && !watching.getFrameExposed(),
                         "out-of-bounds resume sought, played, or exposed a pre-roll image");
             } else {
                 long target = head ? 0L : 6_500L;
-                try {
-                    await(ins, () -> {
-                        check(watching.getFailureLabel().isEmpty(), "fixture resume player: " + watching.getFailureLabel());
+                awaitPlayback(ins, watching, null, () -> {
                         if (!(video.getPlayer() instanceof ExoPlayer player) || video.getVisibility() != View.VISIBLE)
                             return false;
                         var media = player.getCurrentMediaItem();
@@ -149,11 +149,6 @@ final class HttpsResumeSmoke {
                         if (proof) player.pause(); // keep the same post-action frame for PixelCopy
                         return proof;
                     }, "no same-receipt Media3 seek/head and decoded frame evidence");
-                } catch (IllegalStateException failure) {
-                    var state = new AtomicReference<String>();
-                    ins.runOnMainSync(() -> state.set(watching.smokeState()));
-                    throw new IllegalStateException(failure.getMessage() + " (" + state.get() + ")", failure);
-                }
                 HttpsDecodeSmoke.verifyPixels(ins, video);
             }
             ins.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
@@ -170,6 +165,28 @@ final class HttpsResumeSmoke {
                 if (!shelf.isFinishing()) shelf.finish();
             });
         }
+    }
+
+    private static void awaitPlayback(Instrumentation ins, FixtureResumeActivity watching, String expectedLabel,
+                                      BooleanSupplier proof, String timeout) {
+        var error = new AtomicReference<String>();
+        try {
+            await(ins, () -> {
+                String label = watching.getFailureLabel();
+                if (!label.isEmpty() && !label.equals(expectedLabel)) {
+                    // This predicate runs on Android's main thread. Record a
+                    // terminal failure, but report it on the runner thread.
+                    error.set(watching.smokeFailure());
+                    return true;
+                }
+                return proof.getAsBoolean();
+            }, timeout);
+        } catch (IllegalStateException failure) {
+            var state = new AtomicReference<String>();
+            ins.runOnMainSync(() -> state.set(watching.smokeState()));
+            throw new IllegalStateException(failure.getMessage() + " (" + state.get() + ")", failure);
+        }
+        check(error.get() == null, "fixture resume player: " + error.get());
     }
 
     private static IllegalStateException choiceFailure(Instrumentation ins, FixtureCatalogActivity shelf,

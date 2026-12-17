@@ -501,8 +501,12 @@ verify_https_phase decode fixed || exit 1
 verify_https_phase catalog fixed || exit 1
 verify_https_phase decode verified || exit 1
 verify_https_phase catalog verified || exit 1
+resume_rc=0
 for scenario in continue from-start zero unknown outside unauthorized; do
-  verify_https_phase resume verified "$scenario" || exit 1
+  if ! verify_https_phase resume verified "$scenario"; then
+    resume_rc=1
+    break
+  fi
 done
 
 # The prior synthetic scenarios may have written preview settings. Reset only the
@@ -524,3 +528,8 @@ if ((import_rc != 0)) ||
   exit 1
 fi
 printf 'TV seek import: cancel, confirmed save and focus passed with mocked picker (%s).\n' "$variant"
+# The settings evidence is independent; it must not hide a playback failure.
+if ((resume_rc != 0)); then
+  echo "TV authenticated resume did not pass ($variant)." >&2
+  exit "$resume_rc"
+fi

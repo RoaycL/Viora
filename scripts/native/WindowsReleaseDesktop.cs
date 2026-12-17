@@ -25,6 +25,13 @@ public static class WindowsReleaseDesktop
     [StructLayout(LayoutKind.Sequential)]
     private struct Rect { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)]
+    private struct GuiThread
+    {
+        public int Size, Flags;
+        public IntPtr Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+        public Rect CaretRect;
+    }
+    [StructLayout(LayoutKind.Sequential)]
     private struct KeyData { public ushort Key, Scan; public uint Flags, Time; public UIntPtr Extra; }
     [StructLayout(LayoutKind.Sequential)]
     private struct MouseData { public int X, Y; public uint Data, Flags, Time; public UIntPtr Extra; }
@@ -53,6 +60,12 @@ public static class WindowsReleaseDesktop
     private static extern bool CreateProcess(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit,
         int flags, IntPtr env, string cwd, ref Startup si, out Child child);
     [DllImport("user32")] private static extern bool EnumWindows(Enumerate read, IntPtr arg);
+    [DllImport("user32")] private static extern bool EnumChildWindows(IntPtr parent, Enumerate read, IntPtr arg);
+    [DllImport("user32")] private static extern bool GetGUIThreadInfo(int thread, ref GuiThread info);
+    [DllImport("user32")] private static extern int GetDlgCtrlID(IntPtr hwnd);
+    [DllImport("user32")] private static extern bool IsChild(IntPtr parent, IntPtr child);
+    [DllImport("user32", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hwnd, StringBuilder name, int capacity);
     [DllImport("user32")] private static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32")] private static extern IntPtr GetWindow(IntPtr hwnd, int command);
     [DllImport("user32")] private static extern IntPtr GetAncestor(IntPtr hwnd, int flags);
@@ -208,6 +221,82 @@ public static class WindowsReleaseDesktop
             Owns(dialogOwner, pid) && OwnedDialog(hwnd, dialogOwner);
     }
 
+    public static bool PickerTarget(IntPtr picker, int pid, IntPtr owner)
+    {
+        return owner != IntPtr.Zero && InputTarget(picker, pid, owner) && Owns(picker, pid) &&
+            GetForegroundWindow() == picker && InputDesktopReady();
+    }
+
+    private static string PickerClass(IntPtr handle)
+    {
+        var text = new StringBuilder(64);
+        if (GetClassName(handle, text, text.Capacity) == 0) return "unknown";
+        switch (text.ToString())
+        {
+            case "#32770": return "dialog";
+            case "Edit": return "edit";
+            case "ComboBox": return "combo";
+            case "ComboBoxEx32": return "combo-ex";
+            case "DirectUIHWND": case "DUIViewWndClassName": return "direct-ui";
+            case "SHELLDLL_DefView": case "SysListView32": return "shell-view";
+            case "Button": return "button";
+            case "Static": return "label";
+            default: return "other";
+        }
+    }
+
+    private static string PickerControlKind(IntPtr handle)
+    {
+        string id;
+        // These are diagnostic tags only. Modern IFileDialog does not
+        // promise the legacy OPENFILENAME control IDs or HWND hierarchy.
+        switch (GetDlgCtrlID(handle))
+        {
+            case 1: id = "ok-id"; break;
+            case 2: id = "cancel-id"; break;
+            case 1001: id = "1001"; break;
+            case 1148: id = "legacy-name-combo-id"; break;
+            case 1152: id = "legacy-edit-id"; break;
+            default: id = "other-id"; break;
+        }
+        return PickerClass(handle) + "/" + id;
+    }
+
+    public static string PickerNativeFingerprint(IntPtr picker, int pid, IntPtr owner)
+    {
+        if (!PickerTarget(picker, pid, owner))
+            return Owns(picker, pid) ? "scope=unavailable" : "same-pid=false";
+        int ownerPid;
+        int thread = GetWindowThreadProcessId(picker, out ownerPid);
+        var gui = new GuiThread { Size = Marshal.SizeOf(typeof(GuiThread)) };
+        bool focusInside = thread != 0 && ownerPid == pid && GetGUIThreadInfo(thread, ref gui) &&
+            gui.Focus != IntPtr.Zero && Owns(gui.Focus, pid) && (picker == gui.Focus || IsChild(picker, gui.Focus));
+        var counts = new SortedDictionary<string, int>(StringComparer.Ordinal);
+        int visited = 0;
+        EnumChildWindows(picker, (child, _) =>
+        {
+            if (++visited > 64) return false;
+            if (IsWindowVisible(child) && Owns(child, pid) && IsChild(picker, child))
+            {
+                string kind = PickerControlKind(child);
+                int previous;
+                counts.TryGetValue(kind, out previous);
+                counts[kind] = previous + 1;
+            }
+            return true;
+        }, IntPtr.Zero);
+        if (!PickerTarget(picker, pid, owner)) return "scope=lost";
+        var parts = new List<string>();
+        foreach (var pair in counts)
+        {
+            if (parts.Count == 16) break;
+            parts.Add(pair.Key + ":" + pair.Value);
+        }
+        return "scope=owned; modal=" + PickerClass(picker) + "; focus=" +
+            (focusInside ? PickerControlKind(gui.Focus) : "not-in-modal") +
+            "; sample-capped=" + (visited > 64) + "; controls=[" + string.Join(",", parts) + "]";
+    }
+
     public static void ActivateFocusedButton(IntPtr hwnd, int pid, IntPtr dialogOwner)
     {
         SendKey(hwnd, pid, dialogOwner, 0x20); // One Space press to the focused button.
@@ -221,7 +310,7 @@ public static class WindowsReleaseDesktop
 
     public static void SubmitPickerFileName(IntPtr picker, int pid, IntPtr owner)
     {
-        if (owner == IntPtr.Zero) throw new ArgumentException("Expected a verified dialog owner.");
+        if (!PickerTarget(picker, pid, owner)) throw new InvalidOperationException("Expected an exact owned picker.");
         SendKey(picker, pid, owner, 0x0d); // Default Open from the proven focused File name edit.
     }
 
@@ -254,7 +343,7 @@ public static class WindowsReleaseDesktop
 
     public static void FocusPickerFileName(IntPtr picker, int pid, IntPtr owner)
     {
-        if (owner == IntPtr.Zero) throw new ArgumentException("Expected a verified dialog owner.");
+        if (!PickerTarget(picker, pid, owner)) throw new InvalidOperationException("Expected an exact owned picker.");
         SendKey(picker, pid, owner, 0x4e, 0xa4); // Left Alt+N: English File name mnemonic only.
     }
 

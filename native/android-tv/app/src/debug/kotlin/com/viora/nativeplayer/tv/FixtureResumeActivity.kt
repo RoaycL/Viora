@@ -18,6 +18,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.ui.PlayerView
@@ -57,6 +58,9 @@ class FixtureResumeActivity : ComponentActivity() {
     private val window = Timeline.Window()
     private var target = -1L
     private var rendered = false
+    private var surfaceCreateCount = 0
+    private var surfaceDestroyCount = 0
+    private var failureEvidence: String? = null
     @Volatile private var firstAllowedFrameUs = Long.MAX_VALUE
     @Volatile private var seekArmed = false
     private val firstEligibleFrame = AtomicLong(-1L)
@@ -87,6 +91,7 @@ class FixtureResumeActivity : ComponentActivity() {
     val frameUs: Long get() = firstEligibleFrame.get()
     val seekRangeOffset: Long get() = seekBytes.get()
     val frameExposed: Boolean get() = state == State.STARTED && shutter.visibility == View.GONE
+    fun smokeFailure(): String = failureEvidence ?: "$failureLabel (${smokeState()})"
 
     /** Bounded fixture-only facts for a failed smoke; no URLs, IDs, or exception text. */
     fun smokeState(): String {
@@ -97,7 +102,8 @@ class FixtureResumeActivity : ComponentActivity() {
             "seekable=${exo?.isCurrentMediaItemSeekable} position=${exo?.currentPosition} " +
             "buffered=${exo?.bufferedPosition} paused=${exo?.playWhenReady == false} " +
             "calls=$seekCalls landed=$landedMs started=$startedFromMs high=$seekRangeOffset " +
-            "surface=${surface?.holder?.surface?.isValid} rendered=$rendered frameUs=$frameUs"
+            "surface=${surface?.holder?.surface?.isValid} created=$surfaceCreateCount " +
+            "destroyed=$surfaceDestroyCount rendered=$rendered frameUs=$frameUs"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -153,7 +159,13 @@ class FixtureResumeActivity : ComponentActivity() {
                         video.post { advance() }
                     }
                 }
-                override fun onPlayerError(failure: PlaybackException) = refuse("player-error-" + failure.errorCodeName)
+                override fun onPlayerError(failure: PlaybackException) {
+                    val kind = (failure as? ExoPlaybackException)?.let {
+                        "type=${it.type} renderer=${it.rendererIndex}"
+                    }.orEmpty()
+                    // Record before refuse() changes phase and detaches the surface.
+                    refuse("player-error-" + failure.errorCodeName, failure, kind)
+                }
             })
             exo.setVideoFrameMetadataListener { pts, _, _, _ ->
                 if (pts >= firstAllowedFrameUs && firstEligibleFrame.compareAndSet(-1L, pts)) {
@@ -166,28 +178,33 @@ class FixtureResumeActivity : ComponentActivity() {
             val holder = (video.videoSurfaceView as SurfaceView).holder
             video.visibility = View.VISIBLE
             video.player = exo
+            var prepared = false
             fun prepare() {
-                if (isFinishing || isDestroyed || state != State.ARMING) return
+                if (prepared || isFinishing || isDestroyed || state != State.ARMING) return
+                prepared = true
                 try {
                     if (!picked.provider.withFixtureReceipt(picked.receipt) {
                         exo.setMediaSource(media.mediaSource())
                         exo.prepare()
                     }) refuse("revoked")
-                } catch (_: RuntimeException) {
-                    refuse("setup-rejected")
+                } catch (failure: RuntimeException) {
+                    refuse("setup-rejected", failure)
                 }
             }
-            if (holder.surface.isValid) prepare()
-            else holder.addCallback(object : SurfaceHolder.Callback {
+            holder.addCallback(object : SurfaceHolder.Callback {
                 override fun surfaceCreated(surface: SurfaceHolder) {
-                    surface.removeCallback(this)
+                    ++surfaceCreateCount
                     prepare()
                 }
                 override fun surfaceChanged(surface: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
-                override fun surfaceDestroyed(surface: SurfaceHolder) = Unit
+                override fun surfaceDestroyed(surface: SurfaceHolder) { ++surfaceDestroyCount }
             })
-        } catch (_: RuntimeException) {
-            refuse("setup-rejected")
+            if (holder.surface.isValid && surfaceCreateCount == 0) {
+                ++surfaceCreateCount
+                prepare()
+            }
+        } catch (failure: RuntimeException) {
+            refuse("setup-rejected", failure)
         }
     }
 
@@ -258,8 +275,10 @@ class FixtureResumeActivity : ComponentActivity() {
         advance()
     }
 
-    private fun refuse(reason: String) {
+    private fun refuse(reason: String, failure: Throwable? = null, kind: String = "") {
         if (state == State.BLOCKED || state == State.CLOSED) return
+        failureEvidence = "$reason $kind (${smokeState()})" +
+            (failure?.let { " cause=${fixtureResumeErrorTrace(it)}" } ?: "")
         state = State.BLOCKED
         failureLabel = reason
         firstAllowedFrameUs = Long.MAX_VALUE

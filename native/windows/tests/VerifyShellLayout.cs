@@ -1,6 +1,7 @@
 #!/usr/bin/env dotnet
 #:include ../ShellLayout.cs
 #:include ../ShellNavigation.cs
+#:include ../ShellLocalOpen.cs
 #:property PublishAot=false
 using Viora.WinUI;
 
@@ -27,7 +28,34 @@ Check(ShellNavigation.Back(ShellPage.Library, true, true, false) == ShellDestina
 Check(ShellNavigation.Back(ShellPage.Library, false, true, false) == ShellDestination.Parent, "child → library");
 Check(ShellNavigation.Back(ShellPage.Library, false, false, true) == ShellDestination.Stay, "held key after child");
 Check(ShellNavigation.Back(ShellPage.Home, false, false, false) == ShellDestination.Stay, "Windows Back never exits");
+// The shell keeps the player window after picker cancellation and Close Video.
+int choices = 0;
+var picker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+Task Choose()
+{
+    choices++;
+    return picker.Task;
+}
+
+var cancel = ShellLocalOpen.DispatchAsync(canChoose: true, hasMedia: false, explicitSelection: false, choose: Choose);
+Check(choices == 1 && ReferenceEquals(cancel, picker.Task), "Home reopens chooser in an existing idle player");
+Check(ShellLocalOpen.DispatchAsync(canChoose: false, hasMedia: false, explicitSelection: false, choose: Choose).IsCompleted &&
+    choices == 1, "second Home activation while picker is pending does not duplicate it");
+picker.SetResult(); // The existing player stays idle after dismissal.
+picker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+var reopen = ShellLocalOpen.DispatchAsync(canChoose: true, hasMedia: false, explicitSelection: false, choose: Choose);
+Check(choices == 2 && ReferenceEquals(reopen, picker.Task), "Home reopens after a cancelled picker");
+picker.SetResult();
+Check(ShellLocalOpen.DispatchAsync(canChoose: true, hasMedia: true, explicitSelection: false, choose: Choose).IsCompleted &&
+    choices == 2, "Home foregrounds loaded, paused or buffering media without offering a replacement");
+await ShellLocalOpen.DispatchAsync(canChoose: false, hasMedia: true, explicitSelection: true, choose: Choose);
+Check(choices == 2, "teardown or pending picker also blocks a second explicit open");
+await ShellLocalOpen.DispatchAsync(canChoose: true, hasMedia: true, explicitSelection: true, choose: Choose);
+Check(choices == 3, "an explicit Library or History item can still replace loaded media");
+await ShellLocalOpen.DispatchAsync(canChoose: true, hasMedia: false, explicitSelection: false, choose: Choose);
+Check(choices == 4, "Home can choose again after closing the previous media");
 Console.WriteLine("Stable Windows shell layout and keyboard navigation contract passed.");
+Console.WriteLine("viora_winui_shell_idle_reopen=passed");
 
 static void Check(bool result, string label)
 {
