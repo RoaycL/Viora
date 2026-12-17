@@ -1,6 +1,7 @@
 <resources>
     <item name="search_first" type="id" />
-    <string name="search_scope">只搜索已加载的测试片库 · 最多显示 100 条 · 仅供浏览</string>
+    <string name="search_scope">只搜索已加载的测试片库 · 最多显示 100 条 · 仅已绑定的测试片可播放</string>
+    <string name="search_play">按确认键重新验证并播放这部测试片。</string>
     <string name="search_hint">输入片名</string>
     <string name="search_clear">清空</string>
     <string name="search_missing">请先在资源库中完整加载测试片库。</string>

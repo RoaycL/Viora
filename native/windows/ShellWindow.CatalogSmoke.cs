@@ -26,12 +26,12 @@ internal sealed partial class ShellWindow
             throw new InvalidOperationException("Window smoke needs the synthetic catalog and provider.");
 
         var budget = Stopwatch.StartNew();
-        async Task WaitFor(string stage, Func<bool> ready)
+        async Task WaitFor(string stage, Func<bool> ready, Func<string>? diagnostics = null)
         {
             while (!ready())
             {
                 if (budget.Elapsed > TimeSpan.FromSeconds(24))
-                    throw new TimeoutException($"Window smoke timed out at {stage}.");
+                    throw new TimeoutException($"Window smoke timed out at {stage} ({budget.ElapsedMilliseconds}ms). {diagnostics?.Invoke()}");
                 await Task.Delay(40);
             }
         }
@@ -65,17 +65,22 @@ internal sealed partial class ShellWindow
 
         async Task<(PlayerWindow Player, long Position)> OpenAndObserveAsync(Button row)
         {
-            _catalogSmokeFrame = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            _catalogSmokeResume = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var frame = _catalogSmokeFrame = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var resume = _catalogSmokeResume = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
             Invoke(row);
             await WaitFor("distinct visible player HWND", () =>
                 _playerWindow is { } player && Hwnd(player) != IntPtr.Zero && Hwnd(player) != Hwnd(this) &&
                 player.AppWindow.IsVisible && player.Content.XamlRoot is { IsHostVisible: true });
             var player = _playerWindow!;
-            await WaitFor("decoded provider video frame and native provider resume outcome", () =>
-                _catalogSmokeFrame.Task.IsCompleted && _catalogSmokeResume.Task.IsCompleted);
-            await _catalogSmokeFrame.Task;
-            return (player, await _catalogSmokeResume.Task);
+            string Snapshot() =>
+                $"case={sampleCase}, frame={frame.Task.Status}, resume={resume.Task.Status}, {player.CatalogSmokeResumeStatus}";
+            await WaitFor("native provider resume outcome", () => resume.Task.IsCompleted || frame.Task.IsFaulted, Snapshot);
+            if (frame.Task.IsFaulted) await frame.Task; // Surface decoder failure rather than waiting on a seek.
+            long position = await resume.Task;
+            await WaitFor("decoded provider video frame", () => frame.Task.IsCompleted, Snapshot);
+            await frame.Task;
+            Console.WriteLine($"VIORA_WINUI_RESUME_OBSERVED: {Snapshot()}");
+            return (player, position);
         }
 
         async Task ReturnToLibraryAsync()

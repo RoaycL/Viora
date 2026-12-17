@@ -451,6 +451,7 @@ internal sealed partial class ShellWindow : Window
             transfer.Cancel();
         _clearSearch = null;
         _searchScroll = null;
+        CancelSearchOpening();
         CheckSearchBinding();
         _favorites = null;
         _favoriteStop?.Cancel();
@@ -591,13 +592,13 @@ internal sealed partial class ShellWindow : Window
         }
     }
 
-    private void PlaySample(ProviderPreview.Sample sample)
+    private void PlaySample(ProviderPreview.Sample sample, bool fromSearch = false)
     {
         var window = _playerWindow ?? CreatePlayerWindow();
         window.CatalogSmokeFrame = _catalogSmokeFrame;
         window.CatalogSmokeResume = _catalogSmokeResume;
         window.Activate();
-        window.PlayCatalogSample(sample);
+        window.PlayCatalogSample(sample, fromSearch);
     }
 
     private void ClosePreviewCatalog()

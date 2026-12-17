@@ -16,20 +16,27 @@ import android.widget.ScrollView
 import android.widget.TextView
 import java.util.concurrent.Executor
 
-/** One activity, one fully verified in-process fixture binding, no saved query or HTTP path. */
+/** One activity, one fully verified in-process fixture binding, no saved query or ticket. */
 internal class CatalogSearch(private val activity: MainActivity, private val worker: Executor) {
     private var titles: List<String>? = null
+    private class Candidate(val index: Int, val item: CatalogRefresh.Row)
+    private var candidate: Candidate? = null
     private var panel: View? = null
     @Volatile private var request: Any? = null
 
-    fun replace(rows: List<CatalogRefresh.Row>?) {
+    fun replace(rows: List<CatalogRefresh.Row>?, playable: CatalogRefresh.Row? = null) {
         hide()
         titles = rows?.map { it.title }
+        candidate = if (rows == null || playable == null) null else
+            searchMovieIndex(rows, playable)?.let { Candidate(it, playable) }
     }
 
     fun hide() {
         request = null
-        panel?.let { (it.parent as LinearLayout).removeView(it) }
+        panel?.let {
+            activity.cancelSearchMovie()
+            (it.parent as LinearLayout).removeView(it)
+        }
         panel = null
     }
 
@@ -57,6 +64,7 @@ internal class CatalogSearch(private val activity: MainActivity, private val wor
         }
 
         fun reset() {
+            activity.cancelSearchMovie()
             request = null
             if (results.hasFocus()) submit.requestFocus()
             results.removeAllViews()
@@ -97,7 +105,7 @@ internal class CatalogSearch(private val activity: MainActivity, private val wor
                         hits == null -> status.setText(R.string.search_unavailable)
                         hits.isEmpty() -> status.setText(R.string.search_no_matches)
                         else -> {
-                            render(results, hits, submit)
+                            render(results, hits, source, submit, status)
                             submit.nextFocusDownId = R.id.search_first
                             clear.nextFocusDownId = R.id.search_first
                             status.text = activity.getString(R.string.search_count, hits.size)
@@ -151,9 +159,12 @@ internal class CatalogSearch(private val activity: MainActivity, private val wor
         return true
     }
 
-    private fun render(results: LinearLayout, hits: List<String>, submit: Button) {
+    private fun render(
+        results: LinearLayout, hits: List<Int>, source: List<String>, submit: Button, status: TextView,
+    ) {
         var previous: View = submit
-        hits.forEachIndexed { index, title ->
+        hits.forEachIndexed { index, sourceIndex ->
+            val title = source[sourceIndex]
             val row = TextView(activity).apply {
                 id = if (index == 0) R.id.search_first else View.generateViewId()
                 text = title
@@ -169,6 +180,33 @@ internal class CatalogSearch(private val activity: MainActivity, private val wor
                 nextFocusDownId = id
                 nextFocusLeftId = submit.id
                 nextFocusRightId = id
+                val movie = candidate?.takeIf { it.index == sourceIndex }
+                if (movie != null) {
+                    // An editor submit, synthetic click, stray UP or held OK cannot play.
+                    var armed = false
+                    setOnFocusChangeListener { _, focused ->
+                        if (focused) status.setText(R.string.search_play)
+                        else {
+                            armed = false
+                            activity.cancelSearchMovie()
+                            status.text = activity.getString(R.string.search_count, hits.size)
+                        }
+                    }
+                    setOnKeyListener { _, key, event ->
+                        if (key == KeyEvent.KEYCODE_ENTER || key == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+                            armed = false
+                            return@setOnKeyListener true // Do not let a fallback key turn Enter into OK.
+                        }
+                        if (key != KeyEvent.KEYCODE_DPAD_CENTER) return@setOnKeyListener false
+                        val play = armed && event.action == KeyEvent.ACTION_UP && !event.isCanceled
+                        armed = event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && !event.isCanceled
+                        if (play && candidate === movie && parent === results && title.contentEquals(text)) {
+                            status.setText(R.string.search_play) // Clear any previous rejection before a retry.
+                            activity.openSearchMovie(this, movie.item) { searchMovieIndex(it, movie.item) != null }
+                        }
+                        true
+                    }
+                }
             }
             results.addView(row)
             previous.nextFocusDownId = row.id

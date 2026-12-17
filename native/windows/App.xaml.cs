@@ -26,8 +26,8 @@ public partial class App : Application
             RunDownloadsSmoke();
             return;
         }
-        bool search = System.Environment.GetEnvironmentVariable("VIORA_DEBUG_SEARCH_SMOKE") == "1";
-        if (search || System.Environment.GetEnvironmentVariable("VIORA_DEBUG_CATALOG_SMOKE") == "1")
+        var search = System.Environment.GetEnvironmentVariable("VIORA_DEBUG_SEARCH_SMOKE");
+        if (search is "1" or "play" || System.Environment.GetEnvironmentVariable("VIORA_DEBUG_CATALOG_SMOKE") == "1")
         {
             RunCatalogSmoke(search);
             return;
@@ -38,7 +38,7 @@ public partial class App : Application
     }
 
 #if DEBUG
-    private async void RunCatalogSmoke(bool search)
+    private async void RunCatalogSmoke(string? search)
     {
         ShellWindow? shell = null;
         System.IO.DirectoryInfo? data = null;
@@ -49,10 +49,12 @@ public partial class App : Application
                                     new ProviderDraftStore(System.IO.Path.Combine(data.FullName, "drafts")));
             _window = shell;
             shell.Activate();
-            if (search)
+            if (search is "1" or "play")
             {
-                await shell.VerifySearchWindowAsync();
-                System.Console.WriteLine("VIORA_WINUI_SEARCH_UI: snapshot interaction verified.");
+                await shell.VerifySearchWindowAsync(search == "play");
+                System.Console.WriteLine(search == "play"
+                    ? "VIORA_WINUI_SEARCH_PLAY_UI: sample returned to its focused result."
+                    : "VIORA_WINUI_SEARCH_UI: snapshot interaction verified.");
                 return;
             }
             await shell.VerifyCatalogWindowAsync();

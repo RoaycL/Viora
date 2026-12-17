@@ -14,7 +14,7 @@ namespace Viora.WinUI;
 
 internal sealed partial class ShellWindow
 {
-    internal async Task VerifySearchWindowAsync()
+    internal async Task VerifySearchWindowAsync(bool play)
     {
         if (SearchEndpoint() is null) throw new InvalidOperationException("Expected the synthetic provider.");
         var budget = Stopwatch.StartNew();
@@ -60,6 +60,13 @@ internal sealed partial class ShellWindow
             throw new InvalidOperationException("Unloaded catalog appeared searchable.");
 
         await LoadCatalog();
+        if (play)
+        {
+            if (_searchCatalog?.Count != 3) throw new InvalidOperationException("Expected the small provider catalog.");
+            await OpenSearch();
+            await VerifySearchPlaybackWindowAsync(Wait);
+            return;
+        }
         if (_searchCatalog?.Count != 102 ||
             _view.Children.OfType<ScrollViewer>().Single().Content is not StackPanel { Children.Count: 20 })
             throw new InvalidOperationException("Expected 102 complete rows and only 20 preview rows.");
@@ -111,6 +118,73 @@ internal sealed partial class ShellWindow
             Results().Children.Count == 0 && fresh.Text == "");
     }
 
+    private async Task VerifySearchPlaybackWindowAsync(Func<string, Func<bool>, Task> wait)
+    {
+        var input = (TextBox)_pageFocus!;
+        var rows = (StackPanel)_searchScroll!.Content;
+        var submit = _view.Children.OfType<Grid>().Single().Children.OfType<Button>().Single(x => x.Content as string == "搜索");
+        var status = _view.Children.OfType<TextBlock>().Single(text =>
+            Microsoft.UI.Xaml.Automation.AutomationProperties.GetAutomationId(text) == "SearchStatus");
+        bool Focused(Button button) => ReferenceEquals(button, FocusManager.GetFocusedElement(_root.XamlRoot));
+
+        await SetSearchValueAsync("i");
+        await wait("not yet submitted", () => input.Text == "i" && rows.Children.Count == 0);
+        Invoke(submit);
+        await wait("movie and series", () => rows.Children.Count == 2 &&
+            rows.Children[0] is Button { IsLoaded: true, Content: TextBlock { Text: "电影 · First · 播放样片（版本 2）" } } &&
+            rows.Children[1] is Button { IsLoaded: true, Content: TextBlock { Text: "剧集 · Third" } });
+        var series = (Button)rows.Children[1];
+        Invoke(series);
+        await wait("read-only series", () => Focused(series) && status.Text == "已选择测试片库第 3 项，共 3 项。");
+        if (_playerWindow is not null || _searchOpening is not null)
+            throw new InvalidOperationException("A series started playback.");
+
+        // Park the first click behind a prior stop, then edit (not clear) the query.
+        // Its queued activation must never reach the provider or restore stale focus.
+        var gate = new TaskCompletionSource<ProviderPreview.StopObservation?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _catalogStopReport = gate.Task;
+        var stale = (Button)rows.Children[0];
+        Invoke(stale);
+        await wait("pending activation", () => _searchOpening is not null && Focused(stale));
+        await SetSearchValueAsync("First");
+        await wait("edit invalidated pending activation", () =>
+            input.Text == "First" && _searchOpening is null && rows.Children.Count == 0);
+        gate.SetResult(null);
+        Invoke(submit);
+        await wait("current movie", () => rows.Children.Count == 1 &&
+            rows.Children[0] is Button { IsLoaded: true, Content: TextBlock { Text: "电影 · First · 播放样片（版本 2）" } });
+        var result = (Button)rows.Children[0];
+        if (ReferenceEquals(result, stale) || !result.Focus(FocusState.Keyboard))
+            throw new InvalidOperationException("Expected a fresh focusable result.");
+        await wait("movie keyboard focus", () => Focused(result));
+        if (_playerWindow is not null || _searchOpening is not null)
+            throw new InvalidOperationException("Submitting or focusing a result opened a player.");
+
+        _catalogSmokeFrame = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        _catalogSmokeResume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Invoke(result);
+        Invoke(result); // Duplicate activation must resolve and play only once.
+        await wait("visible player, frame and resume", () =>
+            _playerWindow is { CatalogSmokeIsPlaying: true } window && Hwnd(window) != IntPtr.Zero &&
+            Hwnd(window) != Hwnd(this) && window.AppWindow.IsVisible && window.Content.XamlRoot is { IsHostVisible: true } &&
+            _catalogSmokeFrame.Task.IsCompleted && _catalogSmokeResume.Task.IsCompleted);
+        var player = _playerWindow!;
+        await _catalogSmokeFrame.Task;
+        if (await _catalogSmokeResume.Task is < 200 or > 300 || player.CatalogSmokeResumeWarning)
+            throw new InvalidOperationException("The search sample did not resume near 250 ms.");
+        long position = await player.CatalogSmokeSeekForCloseAsync(167);
+        player.SearchSmokeBack();
+        await wait("Back returned to selected movie", () => _playerWindow is null &&
+            _selected == ShellPage.Search && input.Text == "First" && rows.Children.Count == 1 &&
+            ReferenceEquals(result, rows.Children[0]) && Focused(result));
+        if (player.CatalogStopReport is not { } report ||
+            await report.WaitAsync(TimeSpan.FromSeconds(8)) is not { Response: ProviderDiscovery.StopResult.Confirmed } stop ||
+            stop.PositionMs != position)
+            throw new InvalidOperationException("Search Back did not confirm the observed playback position.");
+        _catalogSmokeFrame = null;
+        _catalogSmokeResume = null;
+    }
+
     private async Task SetSearchValueAsync(string value)
     {
         // TextBox's built-in Value pattern is implemented by native UIA,
@@ -160,6 +234,18 @@ internal sealed partial class ShellWindow
         }
         if (client.ExitCode != 0)
             throw new InvalidOperationException($"Native search ValuePattern failed: {await errors}");
+    }
+}
+
+public sealed partial class PlayerWindow
+{
+    internal void SearchSmokeBack()
+    {
+        // Exercise the application's Back handler, not an injected physical key.
+        HandleWindowKey(Windows.System.VirtualKey.Back, true);
+        if (_closed || !_searchSample || _player is null || CatalogStopReport is not null)
+            throw new InvalidOperationException("Repeated Back closed the search movie.");
+        HandleWindowKey(Windows.System.VirtualKey.Back, false);
     }
 }
 #endif

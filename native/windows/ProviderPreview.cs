@@ -14,8 +14,7 @@ internal static class ProviderPreview
 {
     private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(5);
 
-    private static async Task<FixtureSession> AuthenticateAsync(string endpoint, CancellationToken cancel,
-        FixtureLogin loginKind)
+    internal static (int Provider, Uri Origin) ParseEndpoint(string endpoint)
     {
         var parts = endpoint.Split(':');
         if (parts.Length != 2 || parts[0] is not ("emby" or "jellyfin") ||
@@ -24,8 +23,13 @@ internal static class ProviderPreview
             throw new InvalidDataException("测试服务配置无效，请使用 emby:端口 或 jellyfin:端口。");
         int provider = parts[0] == "emby" ? 1 : 2;
         string scenario = provider == 1 ? "valid-emby" : "jellyfin";
-        var origin = new Uri($"http://127.0.0.1:{port}/fixture/login/{scenario}/");
+        return (provider, new Uri($"http://127.0.0.1:{port}/fixture/login/{scenario}/"));
+    }
 
+    private static async Task<FixtureSession> AuthenticateAsync(string endpoint, CancellationToken cancel,
+        FixtureLogin loginKind)
+    {
+        var (provider, origin) = ParseEndpoint(endpoint);
         var probe = await ProbeAsync(origin, provider, Deadline, cancel);
         if (probe != Result.Identified) throw new InvalidDataException($"测试服务发现失败：{probe}。");
         var login = await SignInFixtureAsync(origin, provider, Deadline, cancel, loginKind);
@@ -54,8 +58,10 @@ internal static class ProviderPreview
         return catalog.Items ?? throw new InvalidDataException($"测试片库分页读取失败：{catalog.Result}。");
     }
 
+    internal static bool HasSample(string id, string type) => id == "a" && type == "Movie";
+
     internal static bool CanPlay(CatalogItem item) =>
-        item is { Id: "a", Type: "Movie", Library.Id: "films" } && item.Library.Owner.OwnsView(item.Library);
+        HasSample(item.Id, item.Type) && item.Library.Id == "films" && item.Library.Owner.OwnsView(item.Library);
 
     private static async Task<FixtureSession> CollectionAccountAsync(string endpoint, CancellationToken cancel,
         FixtureLogin login)
@@ -89,7 +95,7 @@ internal static class ProviderPreview
         return history;
     }
 
-    internal static bool CanResume(ResumeItem row) => row is { Id: "a", Type: "Movie" };
+    internal static bool CanResume(ResumeItem row) => HasSample(row.Id, row.Type);
 
     internal static async Task<Sample> ReadResumeSampleAsync(string endpoint, ResumeItem row, CancellationToken cancel)
     {

@@ -13,7 +13,21 @@ class SearchTitlesTest {
             output[0] = 1
             2
         }
-        assertEquals(titles.reversed(), hits)
+        assertEquals(listOf(1, 0), hits)
+    }
+
+    @Test fun onlyTheSameUnambiguousMovieCanBeRevalidated() {
+        val movie = CatalogRefresh.Row("movie", "Film", "Movie")
+        val other = CatalogRefresh.Row("another", "Other", "Movie")
+        assertEquals(1, searchMovieIndex(listOf(other, movie), movie))
+        assertEquals(0, searchMovieIndex(listOf(movie, other), movie))
+        val series = movie.copy(type = "Series")
+        assertNull(searchMovieIndex(listOf(series), series))
+        for (rows in listOf(
+            listOf(series), listOf(other), listOf(other.copy(title = movie.title)),
+            listOf(movie.copy(title = "Renamed")), listOf(movie, movie.copy(title = "Other")),
+            listOf(movie, other.copy(title = " ＦＩＬＭ ")), listOf(other.copy(title = "Film"), movie),
+        )) assertNull(searchMovieIndex(rows, movie))
     }
 
     @Test fun malformedQueriesAndOversizedLateRowsNeverProducePartialResults() {
@@ -35,6 +49,6 @@ class SearchTitlesTest {
             assertNull(searchTitles(bytes, titles) { _, _ -> count })
         }
         assertNull(searchTitles(bytes, titles) { _, out -> out[0] = 2; 1 })
-        assertEquals(emptyList<String>(), searchTitles(bytes, titles) { _, _ -> 0 })
+        assertEquals(emptyList<Int>(), searchTitles(bytes, titles) { _, _ -> 0 })
     }
 }

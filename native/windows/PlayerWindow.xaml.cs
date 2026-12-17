@@ -1,6 +1,9 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+#if DEBUG
+using System.Threading;
+#endif
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -105,15 +108,17 @@ public sealed partial class PlayerWindow : Window
 #if DEBUG
     private Windows.Storage.Streams.IRandomAccessStream? _sampleStream;
     private long _sampleResumeTicks;
+    private bool _searchSample;
     private const string SampleResumeUnavailable = "无法确认测试服务器进度，已从头播放；不会写入进度。";
     internal System.Threading.Tasks.TaskCompletionSource? CatalogSmokeFrame { get; set; }
     internal System.Threading.Tasks.TaskCompletionSource<long>? CatalogSmokeResume { get; set; }
+    internal string CatalogSmokeResumeStatus { get; private set; } = "not requested";
     internal bool CatalogSmokeResumeWarning => ResumeNotice.Visibility == Visibility.Visible &&
         ResumeNotice.Text == SampleResumeUnavailable;
     internal bool CatalogSmokeRangeWarning => ResumeNotice.Visibility == Visibility.Visible &&
         ResumeNotice.Text != SampleResumeUnavailable;
 
-    internal void PlayCatalogSample(ProviderPreview.Sample sample)
+    internal void PlayCatalogSample(ProviderPreview.Sample sample, bool fromSearch = false)
     {
         if (_closed || !OpenButton.IsEnabled) return;
         if (_player is not null)
@@ -129,6 +134,7 @@ public sealed partial class PlayerWindow : Window
             Start(() =>
             {
                 _sampleResumeTicks = sample.ResumeTicks;
+                _searchSample = fromSearch;
                 _sampleStopTicket = sample.Ticket;
                 _sampleStream = new MemoryStream(sample.Bytes, writable: false).AsRandomAccessStream();
                 return MediaSource.CreateFromStream(_sampleStream, "video/mp4");
@@ -201,7 +207,11 @@ public sealed partial class PlayerWindow : Window
         var session = player.PlaybackSession;
         bool opened = false;
 #if DEBUG
+        var resumeSmoke = _sampleStream is not null ? CatalogSmokeResume : null;
         long requestedSampleResumeMs = 0;
+        long? firstSampleSeekMs = null;
+        int sampleSeekCallbacks = 0;
+        if (resumeSmoke is not null) CatalogSmokeResumeStatus = "waiting for MediaOpened";
 #endif
         var timer = queue.CreateTimer();
         timer.Interval = TimeSpan.FromSeconds(15);
@@ -242,11 +252,14 @@ public sealed partial class PlayerWindow : Window
 #if DEBUG
             if (_sampleStream is not null)
             {
-                long target = SeekPosition.ProviderResumeMs(_sampleResumeTicks,
-                    session.NaturalDuration.Ticks / TimeSpan.TicksPerMillisecond, session.CanSeek);
+                long duration = session.NaturalDuration.Ticks / TimeSpan.TicksPerMillisecond;
+                bool canSeek = session.CanSeek;
+                long target = SeekPosition.ProviderResumeMs(_sampleResumeTicks, duration, canSeek);
+                if (resumeSmoke is not null)
+                    CatalogSmokeResumeStatus = $"target={target}ms duration={duration}ms canSeek={canSeek} callbacks=0";
                 if (target > 0)
                 {
-                    requestedSampleResumeMs = target;
+                    Volatile.Write(ref requestedSampleResumeMs, target);
                     session.Position = TimeSpan.FromMilliseconds(target);
                 }
                 else
@@ -254,7 +267,7 @@ public sealed partial class PlayerWindow : Window
                     _sampleStopAuthorized = target == 0;
                     if (target < 0) Notice(_sampleResumeTicks < 0 ? SampleResumeUnavailable :
                         "测试服务器进度不适用于当前样片，已从头播放；不会写入进度。");
-                    CatalogSmokeResume?.TrySetResult(target);
+                    resumeSmoke?.TrySetResult(target);
                 }
             }
             else
@@ -271,7 +284,13 @@ public sealed partial class PlayerWindow : Window
                 }
             }
             ApplySubtitles();
-            player.Play();
+#if DEBUG
+            // The short fixture can advance beyond the accepted seek margin in a
+            // single UI queue turn. For this isolated probe, start its clock only
+            // after observing the actual positive resume seek.
+            if (resumeSmoke is null || requestedSampleResumeMs <= 0)
+#endif
+                player.Play();
             Status.Text = "空格 / K 暂停    ← → 或 J L 跳转    Shift + ← → 60 秒    0–9 定位    Esc 退出";
         });
 
@@ -294,28 +313,64 @@ public sealed partial class PlayerWindow : Window
             }
         });
 
-        void Sought(MediaPlaybackSession sender, object args) => Dispatch(() =>
+        void Sought(MediaPlaybackSession sender, object args)
         {
-            _seeking = false;
 #if DEBUG
-            if (requestedSampleResumeMs > 0)
+            long targetAtCallback = Volatile.Read(ref requestedSampleResumeMs);
+            long callbackMs = _elapsed.ElapsedMilliseconds;
+            long actual = -1;
+            Exception? readError = null;
+            if (targetAtCallback > 0)
             {
-                // Ignore decoder preroll; only accept progress after the real resume seek.
-                long actual = sender.Position.Ticks / TimeSpan.TicksPerMillisecond;
-                if (Math.Abs(actual - requestedSampleResumeMs) <= 50)
-                {
-                    _sampleStopAuthorized = true;
-                    requestedSampleResumeMs = 0;
-                    CatalogSmokeResume?.TrySetResult(actual);
-                }
+                try { actual = sender.Position.Ticks / TimeSpan.TicksPerMillisecond; }
+                catch (Exception error) when (error is not OutOfMemoryException) { readError = error; }
             }
 #endif
-        });
+            Dispatch(() =>
+            {
+                _seeking = false;
+#if DEBUG
+                if (targetAtCallback <= 0 || targetAtCallback != requestedSampleResumeMs) return;
+                if (readError is not null)
+                {
+                    CatalogSmokeResumeStatus = $"target={targetAtCallback}ms callback position read failed 0x{readError.HResult:X8}";
+                    resumeSmoke?.TrySetException(new InvalidOperationException(CatalogSmokeResumeStatus, readError));
+                    return;
+                }
+
+                if (resumeSmoke is not null)
+                {
+                    sampleSeekCallbacks++;
+                    firstSampleSeekMs ??= actual;
+                    CatalogSmokeResumeStatus = $"target={targetAtCallback}ms callbacks={sampleSeekCallbacks} " +
+                        $"first={firstSampleSeekMs}ms last={actual}ms queue={_elapsed.ElapsedMilliseconds - callbackMs}ms";
+                }
+                // Ignore decoder preroll. Use the native event snapshot, not the clock
+                // after queue delivery, and never authorize a different/closed generation.
+                if (actual < 0 || Math.Abs(actual - targetAtCallback) > 50) return;
+                _sampleStopAuthorized = true;
+                Volatile.Write(ref requestedSampleResumeMs, 0);
+                if (resumeSmoke is not null)
+                {
+                    resumeSmoke.TrySetResult(actual);
+                    player.Play();
+                }
+#endif
+            });
+        }
 
         void Failed(MediaPlayer sender, MediaPlayerFailedEventArgs args) =>
             Dispatch(() => OnFailed(args.Error, args.ExtendedErrorCode?.HResult));
         void Ended(MediaPlayer sender, object args) => Dispatch(() =>
         {
+#if DEBUG
+            if (_searchSample && OpenButton.IsEnabled)
+            {
+                Stop(ended: true);
+                Close();
+                return;
+            }
+#endif
             Stop(ended: true);
             Status.Text = "播放完毕。按 Ctrl + O 重新选择视频。";
         });
@@ -554,6 +609,11 @@ public sealed partial class PlayerWindow : Window
     {
         ++_request;
 #if DEBUG
+        if (_searchSample && OpenButton.IsEnabled)
+        {
+            Close(); // Dedicated search player: OnClosed reports once and returns to the selected row.
+            return;
+        }
         ReportSampleClose();
 #endif
         Stop();
@@ -606,6 +666,7 @@ public sealed partial class PlayerWindow : Window
         if (source is not null) Release("disposeSource", source.Dispose);
 #if DEBUG
         var sample = _sampleStream;
+        _searchSample = false;
         _sampleStream = null;
         _sampleStopTicket = null;
         _sampleStopAuthorized = false;

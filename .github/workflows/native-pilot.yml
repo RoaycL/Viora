@@ -299,3 +299,7 @@ jobs:
           if (@($smoke | Where-Object { $_ -ceq $marker }).Count -ne 1) {
             throw 'Expected one WinUI catalog search confirmation.'
           }
+          $play = 'VIORA_WINUI_SEARCH_PLAY: focused result, decoded frame and Back focus verified.'
+          if (@($smoke | Where-Object { $_ -ceq $play }).Count -ne 1) {
+            throw 'Expected one WinUI search result playback and focus confirmation.'
+          }

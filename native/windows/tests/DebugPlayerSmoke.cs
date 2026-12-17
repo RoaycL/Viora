@@ -4,7 +4,8 @@ using System.Reflection.PortableExecutable;
 
 internal static class DebugPlayerSmoke
 {
-    internal static async Task Run(string app, string method, string flag, string marker, int? catalogPort = null)
+    internal static async Task Run(string app, string method, string flag, string marker, int? catalogPort = null,
+        string flagValue = "1")
     {
         if (!OperatingSystem.IsWindows() || !Path.IsPathFullyQualified(app) ||
             Path.GetFileName(app) != "Viora.Native.Windows.exe" || !File.Exists(app))
@@ -30,7 +31,7 @@ internal static class DebugPlayerSmoke
             start.Environment["VIORA_DEBUG_PROVIDER"] = $"emby:{port}";
             start.Environment["VIORA_DEBUG_CATALOG"] = "1";
         }
-        start.Environment[flag] = "1";
+        start.Environment[flag] = flagValue;
         using var child = Process.Start(start) ?? throw new InvalidOperationException("WinUI process failed to start.");
         var stdout = child.StandardOutput.ReadToEndAsync();
         var stderr = child.StandardError.ReadToEndAsync();

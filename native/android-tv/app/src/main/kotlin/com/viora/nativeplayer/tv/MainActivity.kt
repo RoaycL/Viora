@@ -61,7 +61,7 @@ class MainActivity : ComponentActivity() {
     private val catalogSearch = CatalogSearch(this, previewWorker)
     private var previewReading = false
 
-    private var previewLaunch: Any? = null
+    @Volatile private var previewLaunch: Any? = null
     private var previewPlaying: PreviewMovie? = null
     private var previewStopBusy = false
     private val previewPlayer = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -522,7 +522,7 @@ class MainActivity : ComponentActivity() {
                     when {
                         epoch != previewEpoch || history?.resume == null -> refreshHistory(library)
                         choice == null || !choice.matches(row.item) -> status.setText(R.string.preview_catalog_unavailable)
-                        else -> openPreviewMovie(library, choice, row.item)
+                        else -> openPreviewMovie(library, row.item) { choice }
                     }
                 }
             })
@@ -560,7 +560,7 @@ class MainActivity : ComponentActivity() {
             epoch == previewEpoch && previewLibrary === library &&
             when (page) {
                 TvShellPage.LIBRARY -> previewCatalogOpen
-                TvShellPage.HISTORY -> library != null
+                TvShellPage.HISTORY, TvShellPage.SEARCH -> library != null
                 TvShellPage.FAVORITES -> favoriteShelf != null && library != null
                 else -> false
             }
@@ -614,7 +614,11 @@ class MainActivity : ComponentActivity() {
             // readPreview checked both the exact binding and epoch. Never index a
             // disk snapshot (its fixed scope key is not proof of account identity).
             val ready = result?.snapshot as? CatalogSnapshotStore.Read.Ready
-            if (library != null && ready != null) catalogSearch.replace(ready.rows)
+            if (library != null && ready != null) {
+                // The search projection receives an inert label + ID, never the session-bearing choice.
+                val movie = result.choice?.let { choice -> ready.rows.singleOrNull(choice::matches) }
+                catalogSearch.replace(ready.rows, movie)
+            }
             renderPreviewCatalog(result ?: PreviewLibrary.Loaded(CatalogSnapshotStore.Read.Unreadable), library)
             // Auto-enter the first row only if still on the original loading control.
             // The user may have navigated up to the tabs, or away and back, during the read.
@@ -684,7 +688,7 @@ class MainActivity : ComponentActivity() {
                             if (library == null || choice == null || !choice.matches(row)) {
                                 status.setText(R.string.preview_catalog_unavailable)
                             } else {
-                                openPreviewMovie(library, choice, row)
+                                openPreviewMovie(library, row) { choice }
                             }
                         }
                     }
@@ -695,7 +699,26 @@ class MainActivity : ComponentActivity() {
         linkLibraryFocus(previewItems)
     }
 
-    private fun openPreviewMovie(library: PreviewLibrary, choice: PreviewSelection, row: CatalogRefresh.Row) {
+    internal fun cancelSearchMovie() {
+        if (selection == TvShellPage.SEARCH) previewLaunch = null
+    }
+
+    internal fun openSearchMovie(
+        entry: View, row: CatalogRefresh.Row, unambiguous: (List<CatalogRefresh.Row>) -> Boolean,
+    ) {
+        val library = previewLibrary ?: return
+        if (!currentPreview(TvShellPage.SEARCH, library, previewEpoch) ||
+            currentFocus !== entry || !entry.isShown || !entry.hasWindowFocus()) return
+        openPreviewMovie(library, row) {
+            // The old ticket may have been replaced by another page. Fetch all pages
+            // under a fresh fixture login, then use *only* that binding's exact choice.
+            val fresh = library.fetch()
+            val ready = fresh.snapshot as? CatalogSnapshotStore.Read.Ready
+            fresh.choice?.takeIf { ready != null && unambiguous(ready.rows) }
+        }
+    }
+
+    private fun openPreviewMovie(library: PreviewLibrary, row: CatalogRefresh.Row, select: () -> PreviewSelection?) {
         if (previewLibrary !== library || previewLaunch != null || previewPlaying != null || previewStopBusy) return
         val ticket = Any()
         previewLaunch = ticket
@@ -703,13 +726,23 @@ class MainActivity : ComponentActivity() {
         val page = selection
         val entry = currentFocus
         previewWorker.execute {
-            val movie = choice.resolve()
+            if (previewLaunch !== ticket) return@execute
+            val choice = try {
+                select()
+            } catch (_: LinkageError) {
+                android.util.Log.w("VioraTV", "preview_select_core_unavailable page=$page")
+                null
+            }
+            if (previewLaunch !== ticket) return@execute
+            val movie = choice?.takeIf { it.matches(row) }?.resolve()
+            if (previewLaunch !== ticket) return@execute
             val url = movie?.urlFor(row)
             val ticks = movie?.readResumeTicks() ?: -1L
             runOnUiThread {
                 if (previewLaunch !== ticket) return@runOnUiThread
                 previewLaunch = null
                 if (!currentPreview(page, library, epoch) || currentFocus !== entry) return@runOnUiThread
+                if (page == TvShellPage.SEARCH && (entry?.isShown != true || !entry.hasWindowFocus())) return@runOnUiThread
                 if (movie == null || url == null) {
                     status.setText(R.string.preview_catalog_unavailable)
                     return@runOnUiThread

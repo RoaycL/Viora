@@ -76,6 +76,73 @@ using (var server = new ProviderLoopbackFixture(clip))
 }
 Console.WriteLine("Search projection: complete scoped Emby/Jellyfin catalogs and Rust title matching verified.");
 
+static async Task RejectSample(CatalogSearch catalog, int index, Func<string?> binding)
+{
+    try { await catalog.ReadSampleAsync(index, binding, default); }
+    catch (InvalidDataException) { return; }
+    throw new InvalidOperationException("Search resolved a stale, unavailable or out-of-scope result.");
+}
+
+foreach (string provider in new[] { "emby", "jellyfin" })
+{
+    using var fixture = new ProviderLoopbackFixture(clip, previewResume: "saved", withholdJellyfinStopAck: false);
+    string endpoint = $"{provider}:{fixture.BaseUri.Port}";
+    var items = await ProviderPreview.LoadAsync(endpoint, default);
+    var catalog = CatalogSearch.Capture(endpoint, items)!;
+    var view = items[0].Library;
+    Check(catalog.Find("i").SequenceEqual([0, 2]) && catalog.HasSample(0) &&
+        CatalogSearch.Capture(endpoint, [items[0], items[0]]) is null, "Wrong result identity or duplicate.");
+    var owner = new FixtureSession(new Uri(fixture.BaseUri, "unrelated/"), view.Owner.Provider, view.Owner.UserId, "");
+    var revision = owner.BeginViews();
+    Check(owner.PublishViews(revision) && CatalogSearch.Capture(endpoint,
+        [new("a", "First", "Movie", new("films", "Films", owner, revision))]) is null, "Wrong loopback route.");
+    foreach (int index in new[] { -1, 1, 2, 3 })
+        await RejectSample(catalog, index, () => endpoint);
+    await RejectSample(catalog, 0, () => null);
+    await RejectSample(catalog, 0, () => provider == "emby" ? $"jellyfin:{fixture.BaseUri.Port}" : $"emby:{fixture.BaseUri.Port}");
+    Check(fixture.Requests == 5 && fixture.LoginCount == 1, "Invalid activation or search caused traffic.");
+
+    var sample = await catalog.ReadSampleAsync(catalog.Find("First").Single(), () => endpoint, default);
+    Check(sample.Ticket is { Item: "a", Version: "second", Session: "visit-return", Library.Id: "films" } ticket &&
+        !ReferenceEquals(ticket.Library.Owner, view.Owner) && sample.ResumeTicks == 2_500_000 && sample.Bytes.SequenceEqual(clip) &&
+        fixture.Requests == 13 && fixture.LoginCount == 2 && fixture.PlaybackInfoReads == 1 &&
+        fixture.ProgressReads == 1 && fixture.FixtureStopAttempts.IsEmpty, "No unique reauthenticated version/resume.");
+    var stop = await ProviderPreview.ReportStopAsync(sample.Ticket!, 167);
+    Check(stop.Response == StopResult.Confirmed && fixture.Requests == 14 && fixture.FixtureStopAttempts.Count == 1,
+        "Reauthenticated stop was not accepted exactly once.");
+
+    var renamed = CatalogSearch.Capture(endpoint, [new("a", "Replacement", "Movie", view), items[1], items[2]])!;
+    await RejectSample(renamed, 0, () => endpoint);
+    await RejectSample(CatalogSearch.Capture(endpoint, [items[0]])!, 0, () => endpoint);
+    int checks = 0;
+    await RejectSample(catalog, 0, () => ++checks == 1 ? endpoint : null);
+    fixture.HideCatalogMovie = true;
+    await RejectSample(catalog, 0, () => endpoint);
+    fixture.ReturnForeignUser = true;
+    try { await catalog.ReadSampleAsync(0, () => endpoint, default); throw new Exception("Foreign login opened movie."); }
+    catch (UnauthorizedAccessException) { }
+    Check(fixture.PlaybackInfoReads == 1 && fixture.ProgressReads == 1 && fixture.FixtureStopAttempts.Count == 1,
+        "Stale or foreign result reached playback.");
+}
+
+using (var paused = new ProviderLoopbackFixture(clip, previewResume: "pause"))
+{
+    string endpoint = $"emby:{paused.BaseUri.Port}";
+    var catalog = CatalogSearch.Capture(endpoint, await ProviderPreview.LoadAsync(endpoint, default))!;
+    using var cancel = new CancellationTokenSource();
+    var opening = catalog.ReadSampleAsync(0, () => endpoint, cancel.Token);
+    try
+    {
+        await paused.ProgressEntered.Task.WaitAsync(TimeSpan.FromSeconds(6));
+        cancel.Cancel();
+        try { await opening.WaitAsync(TimeSpan.FromSeconds(2)); throw new Exception("Canceled search published a sample."); }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
+    }
+    finally { paused.ReleaseProgress.TrySetResult(); }
+    Check(paused.ProgressReads == 1 && paused.FixtureStopAttempts.IsEmpty, "Canceled activation wrote progress.");
+}
+Console.WriteLine("Search activation: fresh scoped movie, unavailable/stale/foreign rejection and in-flight cancellation verified.");
+
 if (args.Length == 4)
 {
     using var server = new ProviderLoopbackFixture(clip) { SearchSmoke = true };
@@ -85,4 +152,12 @@ if (args.Length == 4)
         server.WideCatalogAttempts.Select(x => x.Offset).SequenceEqual(["0", "100", "0", "100", "0", "100"]),
         "Expected only the initial load, failed page-two refresh and explicit recovery.");
     Console.WriteLine("VIORA_WINUI_SEARCH: explicit submit, second page and zero extra fixture requests verified.");
+
+    using var play = new ProviderLoopbackFixture(clip, previewResume: "saved");
+    await DebugPlayerSmoke.Run(args[3], "VerifySearchPlaybackWindowAsync", "VIORA_DEBUG_SEARCH_SMOKE",
+        "VIORA_WINUI_SEARCH_PLAY_UI: sample returned to its focused result.", play.BaseUri.Port, flagValue: "play");
+    Check(play.Requests == 14 && play.LoginCount == 2 && play.PlaybackInfoReads == 1 &&
+        play.ProgressReads == 1 && play.FixtureStopAttempts.SequenceEqual(["valid-emby"]),
+        "Expected one load, one reauthenticated two-page movie resolution and one stop.");
+    Console.WriteLine("VIORA_WINUI_SEARCH_PLAY: focused result, decoded frame and Back focus verified.");
 }

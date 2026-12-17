@@ -4,6 +4,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace Viora.WinUI;
 
@@ -26,23 +28,52 @@ internal sealed class CatalogSearch
     internal static CatalogSearch? Capture(string endpoint, IReadOnlyList<ProviderDiscovery.CatalogItem> items)
     {
         if (items.Count > 1000) return null;
+        (int Provider, Uri Origin) expected;
+        try { expected = ProviderPreview.ParseEndpoint(endpoint); }
+        catch (InvalidDataException) { return null; }
         if (items.Count != 0)
         {
             var view = items[0].Library;
             var owner = view.Owner;
             if (view.Id != "films" || owner.UserId != "fixture-user-id" || !owner.OwnsView(view) ||
-                !owner.Origin.IsLoopback || owner.Provider is not (1 or 2) ||
-                endpoint != (owner.Provider == 1 ? "emby:" : "jellyfin:") + owner.Origin.Port)
+                owner.Provider != expected.Provider || owner.Origin.OriginalString != expected.Origin.OriginalString)
                 return null;
         }
         var rows = new CatalogPreview.Row[items.Count];
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         for (int i = 0; i < items.Count; i++)
         {
             var item = items[i];
-            if (!ReferenceEquals(item.Library, items[0].Library)) return null;
+            if (!ReferenceEquals(item.Library, items[0].Library) || !seen.Add(item.Id)) return null;
             rows[i] = new(item.Id, item.Name, item.Type);
         }
         return new(endpoint, rows);
+    }
+
+    internal bool HasSample(int index) => index >= 0 && index < Count &&
+        ProviderPreview.HasSample(_rows[index].Id, _rows[index].Kind);
+
+    // Explicit activation only. Never retain a session, stream URL or ticket in search.
+    internal async Task<ProviderPreview.Sample> ReadSampleAsync(int index, Func<string?> binding,
+        CancellationToken cancel)
+    {
+        void RequireBinding()
+        {
+            cancel.ThrowIfCancellationRequested();
+            if (binding() != Endpoint) throw new InvalidDataException("测试服务已更改，请重新加载片库。");
+        }
+
+        if (!HasSample(index)) throw new InvalidDataException("此结果没有可播放的测试样片。");
+        RequireBinding();
+        var items = await ProviderPreview.LoadAsync(Endpoint, cancel, ProviderDiscovery.FixtureLogin.ReturningClient);
+        RequireBinding();
+        // Fail closed on incomplete, reordered, renamed or substituted rows, even with the same ID.
+        if (Capture(Endpoint, items) is not { } fresh || !_rows.AsSpan().SequenceEqual(fresh._rows) ||
+            !ProviderPreview.CanPlay(items[index]))
+            throw new InvalidDataException("测试片库已更新，请重新加载后再搜索。");
+        var sample = await ProviderPreview.ReadSampleAsync(items[index], cancel);
+        RequireBinding();
+        return sample;
     }
 
     [DllImport("viora_core", EntryPoint = "viora_search_snapshot_v1", ExactSpelling = true,

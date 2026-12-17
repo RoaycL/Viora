@@ -88,11 +88,12 @@ public final class NativePlaybackSmoke extends Instrumentation {
         var result = new Bundle();
         try {
             if (searchPhase != null) {
-                phase = "read-only loaded catalog search";
+                phase = "loaded catalog search";
                 require("verify".equals(searchPhase) && audioPhase == null && subtitlePhase == null &&
                         downloadPhase == null && handoffPort == null, "expected an isolated search probe");
                 verifyCatalogSearch();
                 result.putString("viora_catalog_search", "passed");
+                result.putString("viora_search_playback", "passed");
                 finish(Activity.RESULT_OK, result);
                 return;
             }
@@ -386,7 +387,17 @@ public final class NativePlaybackSmoke extends Instrumentation {
             awaitSearch(owner, R.string.search_count, 11);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
             awaitShell(owner, R.string.nav_search, R.id.search_first);
-            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            // Focus, Enter, stray UP or long-held OK must not refresh the binding.
+            awaitSearch(owner, R.string.search_play, 11);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_ENTER);
+            runOnMainSync(() -> {
+                long now = SystemClock.uptimeMillis();
+                int ok = KeyEvent.KEYCODE_DPAD_CENTER;
+                owner.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, ok, 0));
+                owner.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, ok, 0));
+                owner.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, ok, 1));
+                owner.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, ok, 0));
+            });
             awaitShell(owner, R.string.nav_search, R.id.search_first);
             assertSearchTraffic(fixture, 1);
 
@@ -404,15 +415,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             awaitSearch(owner, R.string.search_missing, 0);
 
             phase = "a failed page cannot keep or partially replace the loaded search scope";
-            sendBackPress();
-            awaitTab(owner, R.string.nav_search);
-            // Skip unrelated Favorites/History hover logins so exact HTTP counts are deterministic.
-            runOnMainSync(() -> ((android.view.ViewGroup) owner.findViewById(R.id.home_tabs))
-                    .getChildAt(1).requestFocus());
-            awaitTab(owner, R.string.nav_library);
-            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
-            awaitShell(owner, R.string.nav_library, R.id.preview_catalog_card);
-            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            reloadFromSearch(owner);
             checkPreviewWindow(owner, 1, 20);
             sendBackPress();
             awaitShell(owner, R.string.nav_library, R.id.preview_catalog_card);
@@ -424,8 +427,115 @@ public final class NativePlaybackSmoke extends Instrumentation {
             setQuery(owner, "Movie 1", true);
             awaitSearch(owner, R.string.search_missing, 0);
             assertSearchTraffic(fixture, 3);
+            verifySearchPlayback(owner, fixture);
         } finally {
             runOnMainSync(owner::finish);
+        }
+    }
+
+    private void reloadFromSearch(MainActivity owner) throws Exception {
+        sendBackPress();
+        awaitTab(owner, R.string.nav_search);
+        // Skip unrelated Favorites/History hover logins so exact HTTP counts are deterministic.
+        runOnMainSync(() -> ((android.view.ViewGroup) owner.findViewById(R.id.home_tabs))
+                .getChildAt(1).requestFocus());
+        awaitTab(owner, R.string.nav_library);
+        sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+        awaitShell(owner, R.string.nav_library, R.id.preview_catalog_card);
+        sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+    }
+
+    private void verifySearchPlayback(MainActivity owner, LoopbackClip fixture) throws Exception {
+        phase = "focused Movie, series, and query submit are all traffic-free";
+        fixture.failPreviewSecondPage = false;
+        fixture.largePreview = false;
+        reloadFromSearch(owner);
+        awaitNetworkMovies(owner);
+        openSearchFromPreview(owner);
+        setQuery(owner, "Fixture", true);
+        awaitSearch(owner, R.string.search_count, 2);
+        sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+        awaitShell(owner, R.string.nav_search, R.id.search_first);
+        awaitSearch(owner, R.string.search_play, 2);
+        var movie = new AtomicReference<TextView>();
+        var seriesId = new AtomicInteger();
+        runOnMainSync(() -> {
+            var row = (TextView) owner.getCurrentFocus();
+            if ("Fixture Live Movie".contentEquals(row.getText()) &&
+                    owner.findViewById(row.getNextFocusDownId()) instanceof TextView series &&
+                    "Fixture Series".contentEquals(series.getText())) {
+                movie.set(row);
+                seriesId.set(series.getId());
+            }
+        });
+        require(movie.get() != null, "wrong search result identity or order");
+        var monitor = addMonitor(PlaybackActivity.class.getName(), null, false);
+        try {
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(owner, R.string.nav_search, seriesId.get());
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            awaitShell(owner, R.string.nav_search, seriesId.get());
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+            awaitShell(owner, R.string.nav_search, R.id.search_first);
+            assertSearchTraffic(fixture, 4);
+
+            phase = "search lost focus during revalidation; repeated OK cannot queue another play";
+            fixture.holdSearchPage = true;
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            require(fixture.pageWaiting.await(3, TimeUnit.SECONDS), "OK never revalidated the last page");
+            // Run the duplicate key pair and both focus transitions in one UI turn.
+            runOnMainSync(() -> {
+                owner.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_CENTER));
+                owner.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_CENTER));
+                owner.findViewById(seriesId.get()).requestFocus();
+                movie.get().requestFocus();
+            });
+            fixture.auth.mode = CatalogLogin.Mode.FOREIGN_USER;
+            fixture.pageRelease.countDown();
+
+            phase = "foreign account and same ID with changed title fail before PlaybackInfo";
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            awaitSearch(owner, R.string.preview_catalog_unavailable, 2);
+            require(fixture.auth.logins.get() == 6 && fixture.totalRequests.get() == 21,
+                    "stale selection, double activation or foreign account reached an unexpected route");
+            fixture.auth.mode = CatalogLogin.Mode.OK;
+            fixture.largePreview = true;
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+            awaitSearch(owner, R.string.search_play, 2);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            awaitSearch(owner, R.string.preview_catalog_unavailable, 2);
+            require(monitor.getHits() == 0 && fixture.totalRequests.get() == 25,
+                    "changed title negotiated a source or launched a player");
+
+            phase = "D-pad search plays only the authorized sample/version and renders a nonblank frame";
+            fixture.largePreview = false;
+            fixture.release();
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            var player = waitForMonitorWithTimeout(monitor, 5000);
+            require(player != null && monitor.getHits() == 1, "expected exactly one search player");
+            waitForIdleSync();
+            var expected = Uri.parse(fixture.base() + "/stream.mp4?MediaSourceId=second&PlaySessionId=visit");
+            verifyDecodedFrame(player, expected);
+            require(fixture.auth.logins.get() == 8 && fixture.auth.views.get() == 7 &&
+                    fixture.previewPages.get() == 14 && fixture.requests.get() > 0 &&
+                    player.getIntent().getLongExtra(MainActivityKt.PREVIEW_RESUME_TICKS, -1) == 2_500_000L,
+                    "search play did not use a fresh complete catalog and same-account progress");
+            phase = "Back restores the original search query and Movie row after one accepted stop";
+            prepareExitAt125Ms(player, (PlayerView) player.findViewById(R.id.video), fixture);
+            sendBackPress();
+            awaitShell(owner, R.string.nav_search, R.id.search_first);
+            awaitStopReport(fixture);
+            var restored = new java.util.concurrent.atomic.AtomicBoolean();
+            runOnMainSync(() -> restored.set(owner.getCurrentFocus() == movie.get() &&
+                    "Fixture".contentEquals(((TextView) owner.findViewById(R.id.search_query)).getText()) &&
+                    "Fixture Live Movie".contentEquals(movie.get().getText())));
+            require(restored.get() && fixture.viewerTicks.get() == 1_250_000L &&
+                    fixture.auth.logins.get() == 8, "stop, search focus or binding changed on return");
+        } finally {
+            fixture.pageRelease.countDown();
+            fixture.release();
+            removeMonitor(monitor);
         }
     }
 
@@ -776,7 +886,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
     }
 
     private void verifyDownloadPlayback(MainActivity owner, Activity playback, Path media, int taskId) throws Exception {
-        verifyOfflineFrame(playback, Uri.fromFile(media.toFile()));
+        verifyDecodedFrame(playback, Uri.fromFile(media.toFile()));
         var video = (PlayerView) playback.findViewById(R.id.video);
         // First Back closes player controls; second must return to exactly the selected row.
         awaitPlaybackControls(playback, video, true);
@@ -924,7 +1034,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
         throw new IllegalStateException("Downloads did not show " + titles + " with " + message);
     }
 
-    private void verifyOfflineFrame(Activity player, Uri expected) throws Exception {
+    private void verifyDecodedFrame(Activity player, Uri expected) throws Exception {
         var video = (PlayerView) player.findViewById(R.id.video);
         var bitmap = Bitmap.createBitmap(64, 36, Bitmap.Config.ARGB_8888);
         try {
@@ -951,11 +1061,11 @@ public final class NativePlaybackSmoke extends Instrumentation {
                         copy.countDown();
                     }
                 });
-                require(copy.await(2, TimeUnit.SECONDS), "local PixelCopy stalled");
+                require(copy.await(2, TimeUnit.SECONDS), "PixelCopy stalled");
                 if (code.get() == PixelCopy.SUCCESS && coloredPixels(bitmap) >= 30) return;
                 SystemClock.sleep(40);
             } while (SystemClock.uptimeMillis() < deadline);
-            throw new IllegalStateException("no nonblank offline Media3 frame; exact URI=" + exact.get()
+            throw new IllegalStateException("no nonblank Media3 frame; exact URI=" + exact.get()
                     + ", decoded=" + decoded.get() + ", copy=" + code.get());
         } finally {
             bitmap.recycle();
@@ -2254,6 +2364,9 @@ public final class NativePlaybackSmoke extends Instrumentation {
         final AtomicInteger previewPages = new AtomicInteger();
         volatile boolean failPreviewSecondPage;
         volatile boolean largePreview;
+        volatile boolean holdSearchPage;
+        final CountDownLatch pageWaiting = new CountDownLatch(1);
+        final CountDownLatch pageRelease = new CountDownLatch(1);
         volatile boolean dropStopAck;
         volatile long guestTicks;
         private final java.util.concurrent.atomic.AtomicBoolean stopAccepted = new java.util.concurrent.atomic.AtomicBoolean();
@@ -2476,6 +2589,11 @@ public final class NativePlaybackSmoke extends Instrumentation {
                         return;
                     }
                     boolean first = catalog.group(2).equals("0");
+                    if (holdSearchPage && !first) {
+                        holdSearchPage = false;
+                        pageWaiting.countDown();
+                        if (!pageRelease.await(2, TimeUnit.SECONDS)) return;
+                    }
                     if (largePreview) content = largePreviewPage(first);
                     else content = first
                             ? "{\"TotalRecordCount\":3,\"Items\":[{\"Id\":\"movie\",\"Name\":\"Fixture Live Movie\",\"Type\":\"Movie\"},"
