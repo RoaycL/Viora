@@ -66,6 +66,89 @@ def check_playback_targets(dll):
                 raise ValueError("PlaybackInfo request path, mode or length mismatch")
 
 
+def check_media_lease(dll):
+    verify = dll.viora_verified_media_range_status_v1
+    legacy = dll.viora_media_range_status_v1
+    prefix = [c.c_int32] + [I64] * 7
+    verify.argtypes = prefix + [c.c_char_p, c.c_uint32] * 2 + [I64, c.c_int32]
+    legacy.argtypes = prefix + [c.c_int32, I64, c.c_int32]
+    verify.restype = legacy.restype = c.c_int32
+    tag = b'"before"'
+    cap = 65536
+    top = (1 << 63) - 1
+
+    def status(code, req, reply, length, expected, got, received=-1, eof=0):
+        return verify(code, *req, *reply, length,
+                      expected, len(expected or b""), got, len(got or b""),
+                      received, eof)
+
+    def equal(actual, expected):
+        if actual != expected:
+            raise ValueError(f"Media lease ABI: {actual} != {expected}")
+
+    for total in (1, 2**31 + 1, top):
+        probe = (0, 0, 0)
+        response = (0, 0, total)
+        equal(status(206, probe, response, 1, None, tag), 1)
+        equal(status(206, probe, response, 1, None, tag, 1, 1), 2)
+        equal(status(206, probe, response, 1, None, tag, 1, 0), -13)
+        equal(status(206, probe, response, 1, tag, tag), -12)
+        equal(status(206, (1, 1, 0), (1, 1, total), 1, None, tag), -9)
+        equal(status(206, probe, (0, 1, total), 2, None, tag), -9)
+        equal(status(206, probe, (0, 0, 0), 1, None, tag), -9)
+        equal(status(206, probe, (0, 0, -1), 1, None, tag), -9)
+        equal(status(206, probe, response, 2, None, tag), -9)
+        equal(verify(206, *probe, *response, 1, b"", 0, tag, len(tag), -1, 0), -12)
+        equal(verify(206, *probe, *response, 1, None, 2, tag, len(tag), -1, 0), -12)
+        equal(verify(206, *probe, *response, 1, None, 0, None, 2, -1, 0), -12)
+        equal(verify(206, *probe, *response, 1, None, 0, tag, 257, -1, 0), -12)
+
+        end = total - 1
+        for n in (1, min(total, cap)):
+            start = total - n
+            req = (start, end, total)
+            equal(status(206, req, req, n, tag, tag), 1)
+            equal(status(206, req, req, n, tag, tag, n, 1), 2)
+            # Even if Last-Modified and total were unchanged, only the
+            # case-sensitive strong ETag match can verify this response.
+            for changed in (b'"after"', b'"Before"', b'W/"before"', None,
+                            b'"before","before"', b'"be fore"', b'"be\x00fore"',
+                            b'"\xff"', b"", b"*"):
+                equal(status(206, req, req, n, tag, changed), -12)
+            for code, verdict in ((200, -9), (302, -9), (416, -14), (503, -8)):
+                equal(status(code, req, req, n, tag, tag), verdict)
+            for actual, eof in ((n - 1, 1), (n + 1, 1), (n, 0)):
+                equal(status(206, req, req, n, tag, tag, actual, eof), -13)
+            equal(status(206, req, (start, end, total - 1), n, tag, tag), -9)
+            equal(status(206, (end, end, -1), req, 1, tag, tag), -9)
+            equal(status(206, (end, total, total), (end, total, total), 2, tag, tag), -9)
+            equal(status(206, (end, end, total), (end, end, total), top, tag, tag), -9)
+        # Do not widen the fixture contract.
+        equal(legacy(206, *response, *response, 1, 1, -1, 0), -9)
+
+    for accepted in (b'""', b'"a,b"', b'"' + b"x" * 254 + b'"'):
+        equal(status(206, (0, 0, 0), (0, 0, top), 1, None, accepted), 1)
+        equal(status(206, (0, 0, top), (0, 0, top), 1, accepted, accepted, 1, 1), 2)
+    oversize = (0, cap, top)
+    equal(status(206, oversize, oversize, cap + 1, tag, tag), -9)
+
+    # Within the legacy fixture envelope, both entry points must have
+    # identical scalar/status/body decisions for the same valid/invalid match.
+    for total in (262145, 300000, 2097152):
+        for start in (-1, 0, total - cap, total - 1, total, top):
+            for n in (0, 1, 8, cap, cap + 1):
+                end = min(start + n - 1, top)
+                req = (start, end, total)
+                for reply in (req, (start, end, total + 1)):
+                    for code in (-3, 200, 206, 302, 401, 416, 503):
+                        for same in (0, 1):
+                            for received, eof in ((-1, 0), (-1, 1), (n, 1), (n - 1, 1), (n, 0)):
+                                old = legacy(code, *req, *reply, n, same, received, eof)
+                                new = status(code, req, reply, n, tag,
+                                             tag if same else b'"replacement"', received, eof)
+                                equal(new, old)
+
+
 def check_abi(binary, vectors):
     dll = c.CDLL(str(binary.resolve(strict=True)))
     dll.viora_abi_version.argtypes = []
@@ -74,6 +157,7 @@ def check_abi(binary, vectors):
         raise ValueError("ABI mismatch, expected v1")
     check_search(dll.viora_search_snapshot_v1)
     check_playback_targets(dll)
+    check_media_lease(dll)
     seek = dll.viora_seek_ms_v1
     seek.argtypes, seek.restype = [I64, I64, I64], I64
     resume = dll.viora_local_resume_ms_v1

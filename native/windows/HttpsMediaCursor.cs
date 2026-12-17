@@ -8,14 +8,14 @@ namespace Viora.WinUI;
 
 // One volatile cursor group per open media source. Clones share I/O serialization,
 // not a file snapshot or a position. These objects never cache a downloaded chunk.
-internal sealed class HttpsMediaCursorGroup(int size,
+internal sealed class HttpsMediaCursorGroup(long size,
     Func<long, long, CancellationToken, Task<byte[]>> fetch, Action<CancellationToken, Action> authorize) : IDisposable
 {
     private readonly object _gate = new();
     private readonly CancellationTokenSource _lifetime = new();
     private readonly SemaphoreSlim _oneChunk = new(1);
     private bool _closed;
-    internal int Size { get; } = size;
+    internal long Size { get; } = size >= 0 ? size : throw new ArgumentOutOfRangeException(nameof(size));
     private bool IsOpen { get { lock (_gate) return !_closed; } }
 
     internal Cursor Open(long position = 0)
@@ -55,7 +55,7 @@ internal sealed class HttpsMediaCursorGroup(int size,
         try
         {
             cancel.ThrowIfCancellationRequested();
-            return await fetch(first, first + length - 1, cancel);
+            return await fetch(first, checked(first + (length - 1)), cancel);
         }
         finally { _oneChunk.Release(); }
     }
@@ -74,12 +74,13 @@ internal sealed class HttpsMediaCursorGroup(int size,
     internal sealed class Cursor(HttpsMediaCursorGroup owner, long position) : IDisposable
     {
         internal const int ChunkLimit = 64 * 1024;
+        private const int ExactReadLimit = 1024 * 1024;
         private readonly object _gate = new();
         private long _position = position;
         private CancellationTokenSource? _read;
         private bool _closed;
         private long _revision;
-        internal int Size => owner.Size;
+        internal long Size => owner.Size;
         internal long Position { get { lock (_gate) { CheckOpen(); return _position; } } }
         internal bool CanRead { get { lock (_gate) return !_closed && owner.IsOpen; } }
 
@@ -107,28 +108,32 @@ internal sealed class HttpsMediaCursorGroup(int size,
             CancellationToken cancel)
         {
             long start, revision;
+            int count;
             CancellationTokenSource read;
             lock (_gate)
             {
                 CheckOpen();
                 cancel.ThrowIfCancellationRequested();
                 if (_read is not null) throw new InvalidOperationException("The cursor already has a pending read.");
-                _read = read = owner.ReadLifetime(cancel);
                 start = _position;
                 revision = _revision;
+                // Only an explicitly partial operation or EOF can give a short
+                // read. Refuse oversized exact buffers before any I/O or cast.
+                long admitted = Math.Min((long)requested, Size - start);
+                if (partial) admitted = Math.Min(admitted, ChunkLimit);
+                if (admitted > ExactReadLimit)
+                    throw new ArgumentOutOfRangeException(nameof(requested), "Exact media reads are limited to one MiB.");
+                count = checked((int)admitted);
+                _read = read = owner.ReadLifetime(cancel);
             }
             try
             {
-                // An operation can assemble its requested buffer, but each authenticated
-                // network chunk is <=64KiB and no data is reused or installed as a file.
-                int count = (int)Math.Min(requested, Size - start);
-                if (partial) count = Math.Min(count, ChunkLimit);
                 byte[] result = new byte[count];
                 int done = 0;
                 while (done < count)
                 {
                     int n = Math.Min(ChunkLimit, count - done);
-                    byte[] bytes = await owner.Fetch(start + done, n, read.Token);
+                    byte[] bytes = await owner.Fetch(checked(start + done), n, read.Token);
                     read.Token.ThrowIfCancellationRequested();
                     if (bytes.Length != n) throw new InvalidDataException("Incomplete media chunk.");
                     bytes.CopyTo(result, done);
@@ -143,7 +148,7 @@ internal sealed class HttpsMediaCursorGroup(int size,
                     owner.Publish(read.Token, () =>
                     {
                         output = publish(result);
-                        _position = start + count;
+                        _position = checked(start + count);
                     });
                 }
                 return output;

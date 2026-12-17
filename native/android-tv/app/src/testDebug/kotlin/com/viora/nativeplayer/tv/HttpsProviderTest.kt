@@ -35,6 +35,7 @@ class HttpsProviderTest {
         private const val VIEWS = """{"UserId":"user +猫","TotalRecordCount":1,"Items":[{"Id":"movies","ServerId":"s1"}]}"""
         private const val SOURCE = """{"Id":"clip-1","Protocol":"File","Container":"mp4","SupportsDirectPlay":true,"MediaStreams":[{"Type":"Video","Codec":"h264","IsExternal":false},{"Type":"Audio","Codec":"aac","IsExternal":false}]}"""
         private val good by lazy { certificate("ip:127.0.0.1") }
+        internal fun loopbackTlsFixtureKeys(): KeyStore = good
         private val mismatch by lazy { certificate("dns:wrong.invalid") }
 
         private val fixtureMedia by lazy {

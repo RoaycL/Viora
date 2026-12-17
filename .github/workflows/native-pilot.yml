@@ -192,6 +192,29 @@ jobs:
               raise SystemExit('The expected Media3 synthetic adapter header test did not pass.')
           print('VIORA_TV_HTTPS_DATA_SPEC: exact extractor hint and rejection cases passed.')
           PY
+      - name: Confirm authenticated TV sparse ranges and identity changes
+        run: |
+          python3 -B - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          name = 'com.viora.nativeplayer.tv.VerifiedRepresentationFixtureTest'
+          directory = Path('native/android-tv/app/build/test-results/testDebugUnitTest')
+          suite = ET.parse(directory / f'TEST-{name}.xml').getroot()
+          cases = suite.findall('testcase')
+          required = {
+              'realTlsCapturesOpaqueStrongTagAndReadsSparseBytesPastTwoGiBAndAtTail',
+              'bootstrapRejectsWeakAbsentAmbiguousMalformedAndWrongFramingBeforeCapture',
+              'reportsNoBytesForSameSecondSameLengthReplacementOrUnstableEnd',
+              'noWholeBodyRedirectOrRetryFallbackAndNoForeignCapture',
+              'closeRetiresInFlightGenerationBeforeAnyLateDecoderDelivery',
+          }
+          if (suite.get('name') != name or int(suite.get('tests', '0')) != len(cases)
+              or not required.issubset({case.get('name') for case in cases})
+              or any(suite.get(k) != '0' for k in ('failures', 'errors', 'skipped'))):
+              raise SystemExit('Authenticated sparse range tests did not all execute and pass.')
+          print('VIORA_TV_HTTPS_SPARSE_RANGE: strict 64-bit ranges and identity changes verified.')
+          PY
       - name: Verify Android package contents
         id: tv_artifact
         run: python3 -B scripts/native/verify_artifact.py android-tv native/android-tv/app/build/outputs/apk/debug/app-debug.apk --require-rust

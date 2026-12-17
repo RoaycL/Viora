@@ -18,20 +18,12 @@ pub(crate) fn media_status(
     received: i64,
     clean_eof: i32,
 ) -> i32 {
-    match status {
-        206 => (),
-        416 => return UNSATISFIABLE,
-        // Even a successful 200 is not a selected range.
-        other => return classify_status(other).map_or_else(|err| err as i32, |_| INVALID),
+    let status = partial_status(status);
+    if status != 0 {
+        return status;
     }
-    let (first, last, total) = wanted;
-    if total <= 256 * 1024
-        || total > 2 * 1024 * 1024
-        || first < 0
-        || last >= total
-        || got != wanted
-        || !(1..=64 * 1024).contains(&content_length)
-        || first.checked_add(content_length - 1) != Some(last)
+    if !(256 * 1024 + 1..=2 * 1024 * 1024).contains(&wanted.2)
+        || !exact_slice(wanted, got, content_length)
     {
         return INVALID;
     }
@@ -40,6 +32,62 @@ pub(crate) fn media_status(
         0 => return VALIDATOR_MISMATCH,
         _ => return INVALID,
     }
+    media_body_status(content_length, received, clean_eof)
+}
+
+/// Host holds the generation-scoped lease. Only a strict 0–0 probe may
+/// learn the total; every later slice is checked against the pinned total.
+pub(crate) fn verified_media_status(
+    status: i32,
+    wanted: (i64, i64, i64),
+    got: (i64, i64, i64),
+    content_length: i64,
+    check_tag: impl FnOnce(bool) -> bool,
+    received: i64,
+    clean_eof: i32,
+) -> i32 {
+    let status = partial_status(status);
+    if status != 0 {
+        return status;
+    }
+    let bootstrap = wanted.2 == 0;
+    let wanted = if bootstrap {
+        if (wanted.0, wanted.1) != (0, 0) {
+            return INVALID;
+        }
+        (0, 0, got.2)
+    } else {
+        wanted
+    };
+    if !exact_slice(wanted, got, content_length) {
+        return INVALID;
+    }
+    if !check_tag(bootstrap) {
+        return VALIDATOR_MISMATCH;
+    }
+    media_body_status(content_length, received, clean_eof)
+}
+
+fn partial_status(status: i32) -> i32 {
+    match status {
+        206 => 0,
+        416 => UNSATISFIABLE,
+        // Even a successful 200 is not a selected range.
+        other => classify_status(other).map_or_else(|err| err as i32, |_| INVALID),
+    }
+}
+
+fn exact_slice(wanted: (i64, i64, i64), got: (i64, i64, i64), length: i64) -> bool {
+    let (first, last, total) = wanted;
+    total > 0
+        && first >= 0
+        && last < total
+        && got == wanted
+        && (1..=64 * 1024).contains(&length)
+        && first.checked_add(length - 1) == Some(last)
+}
+
+fn media_body_status(content_length: i64, received: i64, clean_eof: i32) -> i32 {
     match (received, clean_eof) {
         (-1, 0) => 1,
         (n, 1) if n == content_length => 2,

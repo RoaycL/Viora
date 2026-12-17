@@ -48,6 +48,25 @@ int32_t viora_media_range_status_v1(int32_t status, int64_t want_first, int64_t 
                                    int64_t got_total, int64_t content_length, int32_t strong_match,
                                    int64_t received, int32_t clean_eof);
 
+/* Stateless HTTPS media evidence, not a lease or playback permission.
+ * Apply the same HTTP/header, status/EOF and host ownership rules as
+ * media_range_status_v1. Hosts must issue exactly one authenticated 0–0
+ * probe per new lease with no If-Range: expected_total=0 and expected_etag
+ * NULL/0. Require a positive got_total and stage no more than one byte.
+ * Only after result 2 may the host bind got_total and got_etag to the live
+ * scope; always discard the probe byte. Later reads require a positive
+ * expected_total (up to INT64_MAX) and an exact match to that pinned total
+ * and strong tag. Reject and retire on failure, never switch representation
+ * or fall back to 200/Last-Modified. Tag spans are borrowed, ASCII quoted
+ * strong entities with 2–256 bytes including quotes, no NUL termination.
+ * Result 1: stage 1..65536 bytes only. Result 2: exact body at clean EOF;
+ * the host must still recheck active ownership at byte publication. */
+int32_t viora_verified_media_range_status_v1(
+    int32_t status, int64_t want_first, int64_t want_last, int64_t expected_total,
+    int64_t got_first, int64_t got_last, int64_t got_total, int64_t content_length,
+    const uint8_t *expected_etag, uint32_t expected_etag_len,
+    const uint8_t *got_etag, uint32_t got_etag_len, int64_t received, int32_t clean_eof);
+
 /* Offline restart observation, no file I/O. Host checks exact server,
  * account, item and source (identity: 0 mismatch, 1 match, 2 invalid).
  * saved: 0 queued, 1 downloading, 2 paused, 3 failed, 4 done.

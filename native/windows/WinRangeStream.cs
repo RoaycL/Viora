@@ -24,7 +24,12 @@ internal sealed class WinRangeStream(HttpsMediaCursorGroup.Cursor cursor) : IRan
 
     public IAsyncOperationWithProgress<IBuffer, uint> ReadAsync(IBuffer buffer, uint count, InputStreamOptions options)
     {
+        ArgumentNullException.ThrowIfNull(buffer);
+        // WinRT reports capacity and count as unsigned. Do not narrow either;
+        // the cursor bounds the effective request against its current position.
         if (count > buffer.Capacity) throw new ArgumentOutOfRangeException(nameof(count));
+        if ((options & ~(InputStreamOptions.Partial | InputStreamOptions.ReadAhead)) != 0)
+            throw new ArgumentOutOfRangeException(nameof(options));
         return AsyncInfo.Run<IBuffer, uint>((cancel, _) =>
             cursor.ReadAsync(count, (options & InputStreamOptions.Partial) != 0, ToBuffer, cancel));
     }

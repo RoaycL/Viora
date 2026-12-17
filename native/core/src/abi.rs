@@ -1307,6 +1307,66 @@ pub unsafe extern "system" fn Java_com_viora_nativeplayer_tv_ProviderPaths_catal
     unsafe { viora_catalog_items_from_java(env, provider, prefix, user, library, offset) }
 }
 
+/// Validate a one-byte representation probe or exact slice; never reads a body
+/// or grants playback. The host owns the authenticated scope, lease and I/O.
+///
+/// # Safety
+/// Non-null ETag spans of 2–256 bytes must be readable during the call.
+/// No references are retained; a malformed or missing tag cannot authorize I/O.
+#[no_mangle]
+pub unsafe extern "C" fn viora_verified_media_range_status_v1(
+    status: i32,
+    want_first: i64,
+    want_last: i64,
+    expected_total: i64,
+    got_first: i64,
+    got_last: i64,
+    got_total: i64,
+    content_length: i64,
+    expected_etag: *const u8,
+    expected_etag_len: u32,
+    got_etag: *const u8,
+    got_etag_len: u32,
+    received: i64,
+    clean_eof: i32,
+) -> i32 {
+    crate::download_range::verified_media_status(
+        status,
+        (want_first, want_last, expected_total),
+        (got_first, got_last, got_total),
+        content_length,
+        |bootstrap| {
+            // SAFETY: the caller owns these readable spans for this call.
+            let Some(got) = (unsafe { strong_media_tag(got_etag, got_etag_len) }) else {
+                return false;
+            };
+            if bootstrap {
+                return expected_etag.is_null() && expected_etag_len == 0;
+            }
+            // SAFETY: same readable-span contract as for the received tag.
+            unsafe { strong_media_tag(expected_etag, expected_etag_len) == Some(got) }
+        },
+        received,
+        clean_eof,
+    )
+}
+
+unsafe fn strong_media_tag<'a>(tag: *const u8, len: u32) -> Option<&'a [u8]> {
+    if tag.is_null() || !(2..=256).contains(&len) {
+        return None;
+    }
+    // SAFETY: the caller guarantees exactly this readable byte span.
+    let bytes = unsafe { std::slice::from_raw_parts(tag, len as usize) };
+    let [b'"', inner @ .., b'"'] = bytes else {
+        return None;
+    };
+    // ASCII subset of RFC etagc. Do not trim, unquote or case-fold.
+    inner
+        .iter()
+        .all(|b| matches!(b, 0x21 | 0x23..=0x7e))
+        .then_some(bytes)
+}
+
 /// Scalar transfer facts only. No result grants permission to play a file.
 #[no_mangle]
 pub extern "C" fn viora_range_status_v1(
