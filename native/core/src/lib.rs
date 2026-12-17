@@ -9,6 +9,7 @@ mod favorites;
 pub mod grouping;
 pub mod progress;
 pub mod provider_config;
+mod search;
 pub mod sources;
 mod subtitles;
 

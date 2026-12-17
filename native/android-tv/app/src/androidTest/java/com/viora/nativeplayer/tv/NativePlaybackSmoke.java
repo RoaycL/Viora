@@ -48,6 +48,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
     private String handoffPort;
     private String subtitlePhase;
     private String audioPhase;
+    private String searchPhase;
     private String downloadPhase;
     private String downloadId;
     private final AtomicReference<Runnable> beforePlaybackCreate = new AtomicReference<>();
@@ -64,6 +65,9 @@ public final class NativePlaybackSmoke extends Instrumentation {
         super.onCreate(arguments);
         if (arguments != null && arguments.containsKey("handoffPort")) {
             handoffPort = arguments.getString("handoffPort", "");
+        }
+        if (arguments != null && arguments.containsKey("searchPhase")) {
+            searchPhase = arguments.getString("searchPhase", "");
         }
         if (arguments != null && arguments.containsKey("audioPhase")) {
             audioPhase = arguments.getString("audioPhase", "");
@@ -83,6 +87,15 @@ public final class NativePlaybackSmoke extends Instrumentation {
     @Override public void onStart() {
         var result = new Bundle();
         try {
+            if (searchPhase != null) {
+                phase = "read-only loaded catalog search";
+                require("verify".equals(searchPhase) && audioPhase == null && subtitlePhase == null &&
+                        downloadPhase == null && handoffPort == null, "expected an isolated search probe");
+                verifyCatalogSearch();
+                result.putString("viora_catalog_search", "passed");
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             if (audioPhase != null) {
                 phase = "Media3 audio selection";
                 require("verify".equals(audioPhase) && subtitlePhase == null &&
@@ -312,6 +325,154 @@ public final class NativePlaybackSmoke extends Instrumentation {
         } finally {
             runOnMainSync(() -> owner.bindPreviewLibrary(null));
         }
+    }
+
+    private void verifyCatalogSearch() throws Exception {
+        var intent = new Intent(getTargetContext(), MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra(MainActivityKt.PREVIEW_CATALOG_EXTRA, true);
+        var owner = (MainActivity) startActivitySync(intent);
+        try (var fixture = new LoopbackClip(loadClip())) {
+            fixture.largePreview = true;
+            var library = new PreviewLibrary(fixture.server.getLocalPort());
+            runOnMainSync(() -> owner.bindPreviewLibrary(library));
+            awaitShell(owner, R.string.title, R.id.open);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+            awaitTab(owner, R.string.nav_library);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(owner, R.string.nav_library, R.id.local_library_add);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(owner, R.string.nav_library, R.id.preview_catalog_card);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            checkPreviewWindow(owner, 1, 20); // Never display the second window before searching it.
+            openSearchFromPreview(owner);
+            phase = "explicit TV search reaches page two without another login";
+            setQuery(owner, "ＭＯＶＩＥ　２１", false);
+            awaitSearch(owner, R.string.search_prompt, 0);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);
+            var caret = new AtomicInteger(-1);
+            runOnMainSync(() -> caret.set(((android.widget.EditText) owner.findViewById(R.id.search_query))
+                    .getSelectionStart()));
+            require(caret.get() == 7, "editor lost the left arrow");
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(owner, R.string.nav_search, R.id.search_submit);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            awaitSearch(owner, R.string.search_count, 1);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(owner, R.string.nav_search, R.id.search_first);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            awaitShell(owner, R.string.nav_search, R.id.search_first);
+            var focused = new java.util.concurrent.atomic.AtomicBoolean();
+            runOnMainSync(() -> focused.set(owner.getCurrentFocus() instanceof TextView title &&
+                    title.isShown() && "Movie 21".contentEquals(title.getText()) && !title.isClickable()));
+            require(focused.get(), "expected a focused read-only Movie 21 from the unrendered window");
+            sendBackPress();
+            awaitTab(owner, R.string.nav_search);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(owner, R.string.nav_search, R.id.search_query);
+            setQuery(owner, "Movie 22", true);
+            awaitSearch(owner, R.string.search_no_matches, 0);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+            awaitShell(owner, R.string.nav_search, R.id.search_clear);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            awaitShell(owner, R.string.nav_search, R.id.search_query);
+            awaitSearch(owner, R.string.search_prompt, 0);
+            setQuery(owner, "　 ", true);
+            awaitSearch(owner, R.string.search_prompt, 0);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+            awaitShell(owner, R.string.nav_search, R.id.search_query);
+            setQuery(owner, "Movie 1", true);
+            awaitSearch(owner, R.string.search_count, 11);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(owner, R.string.nav_search, R.id.search_first);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            awaitShell(owner, R.string.nav_search, R.id.search_first);
+            assertSearchTraffic(fixture, 1);
+
+            phase = "search rebind clears titles, query and focused results immediately";
+            var cleared = new java.util.concurrent.atomic.AtomicBoolean();
+            runOnMainSync(() -> {
+                owner.bindPreviewLibrary(new PreviewLibrary(fixture.server.getLocalPort()));
+                var field = (TextView) owner.findViewById(R.id.search_query);
+                cleared.set(field != null && field.length() == 0 && owner.findViewById(R.id.search_first) == null);
+            });
+            require(cleared.get(), "new binding retained old data");
+            awaitTab(owner, R.string.nav_search);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            setQuery(owner, "Movie 21", true);
+            awaitSearch(owner, R.string.search_missing, 0);
+
+            phase = "a failed page cannot keep or partially replace the loaded search scope";
+            sendBackPress();
+            awaitTab(owner, R.string.nav_search);
+            // Skip unrelated Favorites/History hover logins so exact HTTP counts are deterministic.
+            runOnMainSync(() -> ((android.view.ViewGroup) owner.findViewById(R.id.home_tabs))
+                    .getChildAt(1).requestFocus());
+            awaitTab(owner, R.string.nav_library);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(owner, R.string.nav_library, R.id.preview_catalog_card);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            checkPreviewWindow(owner, 1, 20);
+            sendBackPress();
+            awaitShell(owner, R.string.nav_library, R.id.preview_catalog_card);
+            fixture.failPreviewSecondPage = true;
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            awaitShell(owner, R.string.preview_catalog_card, R.id.preview_catalog_close);
+            awaitSearch(owner, R.string.preview_catalog_unreadable, 0);
+            openSearchFromPreview(owner);
+            setQuery(owner, "Movie 1", true);
+            awaitSearch(owner, R.string.search_missing, 0);
+            assertSearchTraffic(fixture, 3);
+        } finally {
+            runOnMainSync(owner::finish);
+        }
+    }
+
+    private void openSearchFromPreview(MainActivity owner) throws Exception {
+        sendBackPress();
+        awaitShell(owner, R.string.nav_library, R.id.preview_catalog_card);
+        sendBackPress();
+        awaitTab(owner, R.string.nav_library);
+        runOnMainSync(() -> ((android.view.ViewGroup) owner.findViewById(R.id.home_right))
+                .getChildAt(1).requestFocus());
+        awaitTab(owner, R.string.nav_library, R.string.nav_search);
+        sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+        awaitShell(owner, R.string.nav_search, R.id.search_query);
+    }
+
+    private void setQuery(MainActivity owner, String query, boolean ime) throws Exception {
+        awaitShell(owner, R.string.nav_search, R.id.search_query);
+        runOnMainSync(() -> {
+            var field = (android.widget.EditText) owner.findViewById(R.id.search_query);
+            field.setText(query);
+            field.setSelection(query.length());
+            if (ime) field.onEditorAction(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        });
+        if (ime) awaitShell(owner, R.string.nav_search, R.id.search_submit);
+    }
+
+    private void awaitSearch(MainActivity owner, int message, int count) {
+        var ready = new java.util.concurrent.atomic.AtomicBoolean();
+        var expected = owner.getString(message, count);
+        long end = SystemClock.uptimeMillis() + 4000;
+        do {
+            runOnMainSync(() -> {
+                var status = (TextView) owner.findViewById(R.id.status);
+                var rows = (android.view.ViewGroup) owner.findViewById(R.id.search_results);
+                ready.set(expected.contentEquals(status.getText()) &&
+                        (rows == null ? message == R.string.preview_catalog_unreadable : rows.getChildCount() == count));
+            });
+            if (ready.get()) return;
+            SystemClock.sleep(40);
+        } while (SystemClock.uptimeMillis() < end);
+        throw new IllegalStateException("expected search status=" + expected + ", rows=" + count);
+    }
+
+    private static void assertSearchTraffic(LoopbackClip fixture, int loads) {
+        require(fixture.auth.logins.get() == loads && fixture.auth.views.get() == loads &&
+                fixture.auth.itemAttempts.get() == 2 * loads && fixture.previewPages.get() == 2 * loads &&
+                fixture.totalRequests.get() == 4 * loads, "search caused HTTP requests outside explicit library loads");
     }
 
     private void verifyPlayedFeed(byte[] clip) throws Exception {
@@ -1285,7 +1446,8 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 var title = (TextView) activity.findViewById(R.id.home_title);
                 var focus = activity.getCurrentFocus();
                 var tabMatches = labelId == 0 || (focus instanceof android.widget.Button tab
-                        && tab.getParent() == activity.findViewById(R.id.home_tabs)
+                        && tab.getParent() == activity.findViewById(
+                                labelId == R.string.nav_search ? R.id.home_right : R.id.home_tabs)
                         && tab.getText().toString().contentEquals(activity.getText(labelId)));
                 boolean windowFocused = activity.hasWindowFocus();
                 focusResult.set("title=" + (title == null ? "missing" : title.getText()) +
@@ -2088,6 +2250,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
         final AtomicInteger failedResumeReads = new AtomicInteger();
         volatile boolean failResumeRead;
         final CatalogLogin auth = new CatalogLogin();
+        final AtomicInteger totalRequests = new AtomicInteger();
         final AtomicInteger previewPages = new AtomicInteger();
         volatile boolean failPreviewSecondPage;
         volatile boolean largePreview;
@@ -2248,6 +2411,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             var buffered = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
             String request = buffered.readLine();
             if (request == null) return;
+            totalRequests.incrementAndGet();
             boolean standaloneInfo = request.startsWith("POST /Items/movie/PlaybackInfo HTTP/");
             boolean previewInfo = request.startsWith("POST /Items/movie/PlaybackInfo?");
             boolean viewerInfo = request.startsWith("POST /Items/movie/PlaybackInfo?UserId=viewer HTTP/");

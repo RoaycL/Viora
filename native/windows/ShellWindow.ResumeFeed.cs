@@ -67,6 +67,7 @@ internal sealed partial class ShellWindow
         {
             if (error is UnauthorizedAccessException)
             {
+                _searchCatalog = null;
                 ClearHistory("测试账号已失效，请重新进入观看记录。");
                 return;
             }

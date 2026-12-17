@@ -71,6 +71,9 @@ jobs:
       - name: Verify Windows default subtitle rules and persistence through Rust (Linux)
         if: runner.os == 'Linux'
         run: dotnet run --file native/windows/tests/VerifySubtitles.cs -- native/core/target/release/libviora_core.so
+      - name: Verify native catalog title matching through Rust (Linux)
+        if: runner.os == 'Linux'
+        run: dotnet run --file native/windows/tests/VerifySearch.cs -- native/core/target/release/libviora_core.so native/fixtures/media/loopback.mp4
   android-tv:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -272,4 +275,27 @@ jobs:
           $marker = 'VIORA_WINUI_AUDIO: native audio track changed and fresh source restored default.'
           if (@($smoke | Where-Object { $_ -ceq $marker }).Count -ne 1) {
             throw 'Expected one WinUI audio track switch and source reset confirmation.'
+          }
+      - name: Verify Debug WinUI search across a complete test catalog
+        if: >-
+          ${{ !cancelled() && steps.winui_debug.outcome == 'success' &&
+          github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'native/windows-android-tv' && github.event.pull_request.draft }}
+        timeout-minutes: 4
+        shell: pwsh
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          if ((Get-Process -Id $PID).SessionId -le 0 -or -not [Environment]::UserInteractive) {
+            throw 'WinUI catalog search testing requires an interactive desktop.'
+          }
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifySearch.cs -- native/core/target/release/viora_core.dll native/fixtures/media/loopback.mp4 --window $app |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $marker = 'VIORA_WINUI_SEARCH: explicit submit, second page and zero extra fixture requests verified.'
+          if (@($smoke | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+            throw 'Expected one WinUI catalog search confirmation.'
           }

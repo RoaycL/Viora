@@ -1,0 +1,14 @@
+package com.viora.nativeplayer.tv
+
+import android.widget.Button
+import android.widget.TextView
+import java.util.concurrent.Executor
+
+/** No preview title store, query controls or search requests in Release. */
+@Suppress("UNUSED_PARAMETER")
+internal class CatalogSearch(activity: MainActivity, worker: Executor) {
+    fun replace(rows: List<CatalogRefresh.Row>?) = Unit
+    fun show(tab: Button, status: TextView): Boolean = false
+    fun focus() = Unit
+    fun hide() = Unit
+}

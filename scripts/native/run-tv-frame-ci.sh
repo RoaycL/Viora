@@ -272,6 +272,21 @@ if [[ $audio_rc != 0 ]] ||
 fi
 printf 'TV manual audio tracks: selection and source reset passed (%s).\n' "$variant"
 
+search_out="$RUNNER_TEMP/viora-search-$variant.txt"
+search_rc=0
+adb_tv 45 shell am instrument -w -r -e searchPhase verify \
+  com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke 2>&1 |
+  tr -d '\r' | tee "$search_out" || search_rc=$?
+if [[ $search_rc != 0 ]] ||
+   [[ $(grep -Fxc 'INSTRUMENTATION_RESULT: viora_catalog_search=passed' "$search_out" || true) != 1 ]] ||
+   [[ $(grep -Fxc 'INSTRUMENTATION_CODE: -1' "$search_out" || true) != 1 ]]; then
+  printf 'TV catalog search failed (%s, instrumentation exit %s)\n' "$variant" "$search_rc" >&2
+  report_display_state
+  adb_tv 8 logcat -d -t 300 -s VioraTvSmoke AndroidRuntime TestRunner VioraTV >&2 || true
+  exit 1
+fi
+printf 'TV catalog search: explicit submit and second-page result passed (%s).\n' "$variant"
+
 # The C# transport and TV instrumentation share one host-side loopback fixture.
 # A failed handoff must never propagate the pre-install reboot signal (75).
 handoff="$RUNNER_TEMP/viora-handoff-$variant.txt"

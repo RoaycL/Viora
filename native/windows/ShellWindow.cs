@@ -175,6 +175,9 @@ internal sealed partial class ShellWindow : Window
             (page == ShellPage.Search ? _search : SelectedRailButton()).Focus(state);
             return;
         }
+#if DEBUG
+        if (page == ShellPage.Search) _lastContent = null;
+#endif
         if (FocusContent(state)) return;
         // A new page may not be loaded until the next layout. A late callback
         // must not steal focus from a subsequent key press or another page.
@@ -230,6 +233,10 @@ internal sealed partial class ShellWindow : Window
             ShowLocalLibrary();
         }
 #if DEBUG
+        else if (page == ShellPage.Search)
+        {
+            ShowCatalogSearch();
+        }
         else if (page == ShellPage.Downloads && DownloadsFixtureDirectory is { } directory)
         {
             ShowDownloadsFixture(directory);
@@ -442,6 +449,9 @@ internal sealed partial class ShellWindow : Window
     {
         if (_selected == ShellPage.Downloads && DownloadsTransfer is { State: not DownloadRangeLoopback.Phase.Paused } transfer)
             transfer.Cancel();
+        _clearSearch = null;
+        _searchScroll = null;
+        CheckSearchBinding();
         _favorites = null;
         _favoriteStop?.Cancel();
         _favoriteStop?.Dispose();
@@ -459,6 +469,7 @@ internal sealed partial class ShellWindow : Window
     private async Task OpenPreviewCatalogAsync()
     {
         if (_catalogOpen || _selected != ShellPage.Library || _exiting) return;
+        _searchCatalog = null; // Refresh is fail-closed, including cancellation or failure on a later page.
         _catalogStop = new System.Threading.CancellationTokenSource();
         var cancel = _catalogStop.Token;
         var endpoint = Environment.GetEnvironmentVariable("VIORA_DEBUG_PROVIDER");
@@ -525,6 +536,8 @@ internal sealed partial class ShellWindow : Window
                     ProviderDiscovery.FixtureLogin.Primary;
                 var items = await Task.Run(() => ProviderPreview.LoadAsync(endpoint, cancel, login), cancel);
                 if (cancel.IsCancellationRequested) return;
+                if (endpoint != SearchEndpoint()) throw new InvalidDataException("测试服务已更改，请重新加载片库。");
+                _searchCatalog = CatalogSearch.Capture(endpoint, items);
                 notice.Text = items.Count == 0 ? "已确认测试片库为空。" :
                     $"模拟服务器返回 {items.Count} 项 · 最多展示 20 项。仅指定版本可播放，关闭时可同步测试进度。";
                 foreach (var item in System.Linq.Enumerable.Take(items, CatalogPreview.VisibleRows))
@@ -563,8 +576,11 @@ internal sealed partial class ShellWindow : Window
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             if (!cancel.IsCancellationRequested)
+            {
+                _searchCatalog = null;
                 notice.Text = ex is InvalidDataException && endpoint is not null ? ex.Message :
                     $"测试片库读取失败，请返回重试。 (0x{ex.HResult:X8})";
+            }
             return;
         }
         if (rows.Children.Count > 0)
@@ -788,13 +804,21 @@ internal sealed partial class ShellWindow : Window
         _view.Margin = new Thickness(left, ShellLayout.PageTop * s, ShellLayout.SafeRight * s, 0);
         _top.Margin = new Thickness(0, ShellLayout.SafeTop * s, ShellLayout.SafeRight * s, 0);
 #if DEBUG
+        if (_searchScroll is { } search)
+            search.MaxHeight = Math.Max(100, _root.ActualHeight - _view.Margin.Top - 285);
         // The surrounding StackPanel is not a scrolling viewport. Keep GridView virtualized.
         if (_favorites is { } favorites)
             favorites.MaxHeight = Math.Max(130, _root.ActualHeight - _view.Margin.Top - 210);
 #endif
     }
 
-    private void UpdateTime() => _clock.Text = DateTime.Now.ToString("HH:mm");
+    private void UpdateTime()
+    {
+        _clock.Text = DateTime.Now.ToString("HH:mm");
+#if DEBUG
+        CheckSearchBinding();
+#endif
+    }
 
     private static void AddAccelerator(UIElement control, VirtualKey key, VirtualKeyModifiers modifiers, Action action)
     {

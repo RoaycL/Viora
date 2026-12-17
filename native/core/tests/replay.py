@@ -11,12 +11,39 @@ VERIFY = CORE.parent / "fixtures/verify_playback.py"
 I64 = c.c_int64
 
 
+def check_search(search):
+    search.argtypes = [c.c_char_p, c.c_uint32, c.POINTER(c.c_uint8), c.c_uint32]
+    search.restype = c.c_int32
+    # Independent fixture: "Ｂ蓝" matches "b蓝x" first in the input, but exact
+    # hits at rows 21 and 1000 must precede it, even after hitting the cap.
+    packet = (b"\x06\x00" + "Ｂ蓝".encode() + b"\xe8\x03"
+              + (b"\x05\x00" + "b蓝x".encode()) * 20
+              + b"\x04\x00" + "B蓝".encode()
+              + (b"\x05\x00" + "b蓝x".encode()) * 978
+              + b"\x04\x00" + "B蓝".encode())
+    sentinel = b"\xaa" * 202
+    out = (c.c_uint8 * len(sentinel)).from_buffer_copy(sentinel)
+    for body, cap, status in [
+        (packet, 199, -2), (packet[:-1], 200, -1), (packet + b"\0", 200, -1),
+        (packet[:-1] + b"\xff", 199, -1), (b"\x01\0\xff\0\0", 200, -1),
+        (b"\0\0\x01\0\x01\0\xff", 200, -1), (b"\0\0\0\0", 200, 0),
+    ]:
+        if search(body, len(body), out, cap) != status or bytes(out) != sentinel:
+            raise ValueError("search status mismatch or partial output")
+    if search(None, 4, out, 200) != -1 or search(packet, len(packet), None, 200) != -2:
+        raise ValueError("search accepted an absent span")
+    expected = b"".join(i.to_bytes(2, "little") for i in [20, 999, *range(20), *range(21, 99)])
+    if search(packet, len(packet), out, 200) != 100 or bytes(out) != expected + sentinel[200:]:
+        raise ValueError("search ABI ranking, count or index encoding mismatch")
+
+
 def check_abi(binary, vectors):
     dll = c.CDLL(str(binary.resolve(strict=True)))
     dll.viora_abi_version.argtypes = []
     dll.viora_abi_version.restype = c.c_uint32
     if dll.viora_abi_version() != 1:
         raise ValueError("ABI mismatch, expected v1")
+    check_search(dll.viora_search_snapshot_v1)
     seek = dll.viora_seek_ms_v1
     seek.argtypes, seek.restype = [I64, I64, I64], I64
     resume = dll.viora_local_resume_ms_v1

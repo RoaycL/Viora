@@ -42,12 +42,14 @@ class MainActivity : ComponentActivity() {
     @androidx.annotation.VisibleForTesting
     @JvmName("bindPreviewLibrary")
     internal fun bindPreviewLibrary(library: PreviewLibrary?) {
-        if (previewLibrary === library) return
+        // A rebind is a new scope even when a fixture reuses its object or port.
+        if (selection == TvShellPage.SEARCH) tabs[selection]?.requestFocus()
+        catalogSearch.replace(null)
         previewLibrary = library
         previewPlaying = null
         previewLaunch = null
         if (previewCatalogOpen) closePreviewCatalog(restoreEntryFocus = previewItems.hasFocus())
-        if (selection == TvShellPage.HISTORY || selection == TvShellPage.FAVORITES) {
+        if (selection == TvShellPage.HISTORY || selection == TvShellPage.FAVORITES || selection == TvShellPage.SEARCH) {
             if (previewItems.hasFocus() || favoriteShelf?.hasFocus() == true) tabs[selection]?.requestFocus()
             showPage(selection)
         }
@@ -56,6 +58,7 @@ class MainActivity : ComponentActivity() {
     // A fixture login replaces its previous ticket. Never let a later page login
     // overtake a pending stop or let a cancelled page invalidate the new ticket.
     private val previewWorker = Executors.newSingleThreadExecutor { Thread(it, "viora-preview") }
+    private val catalogSearch = CatalogSearch(this, previewWorker)
     private var previewReading = false
 
     private var previewLaunch: Any? = null
@@ -211,6 +214,7 @@ class MainActivity : ComponentActivity() {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
                 (page == TvShellPage.HOME || page == TvShellPage.SETTINGS || page == TvShellPage.LIBRARY ||
                     (page == TvShellPage.DOWNLOADS && offlineDownloads.available) ||
+                    (page == TvShellPage.SEARCH && page == selection && previewCatalogEnabled && previewLibrary != null) ||
                     ((page == TvShellPage.HISTORY || page == TvShellPage.FAVORITES) &&
                         previewCatalogEnabled && previewLibrary != null))) {
                 selectTabContent(page)
@@ -296,6 +300,7 @@ class MainActivity : ComponentActivity() {
 
     private fun showPage(page: TvShellPage) {
         offlineDownloads.hide()
+        catalogSearch.hide()
         if (page != TvShellPage.HOME) {
             back.disarmExit()
             exitHint?.cancel()
@@ -326,7 +331,10 @@ class MainActivity : ComponentActivity() {
                 status.setText(R.string.native_unavailable)
             }
             TvShellPage.HOME -> status.setText(R.string.instructions)
-            else -> status.setText(R.string.native_unavailable)
+            TvShellPage.SEARCH -> if (!previewCatalogEnabled || previewLibrary == null ||
+                !catalogSearch.show(tabs.getValue(page), status)) {
+                status.setText(R.string.native_unavailable)
+            }
         }
     }
 
@@ -345,7 +353,7 @@ class MainActivity : ComponentActivity() {
             TvShellPage.HISTORY -> previewFocus?.requestFocus()
             TvShellPage.FAVORITES -> favoriteShelf?.focusContent()
             TvShellPage.DOWNLOADS -> offlineDownloads.focus()
-            else -> {}
+            TvShellPage.SEARCH -> catalogSearch.focus()
         }
     }
 
@@ -580,6 +588,8 @@ class MainActivity : ComponentActivity() {
 
     private fun openPreviewCatalog() {
         if (!previewCatalogEnabled || previewCatalogOpen || selection != TvShellPage.LIBRARY) return
+        // Failed, canceled or partial loads must never expose the previous titles.
+        catalogSearch.replace(null)
         previewCatalogOpen = true
         findViewById<TextView>(R.id.home_title).setText(R.string.preview_catalog_card)
         status.setText(R.string.preview_catalog_loading)
@@ -601,6 +611,10 @@ class MainActivity : ComponentActivity() {
         readPreview(library, {
             library?.fetch() ?: PreviewLibrary.Loaded(CatalogSnapshotStore(root).read(PREVIEW_CATALOG_SCOPE))
         }) { result, _ ->
+            // readPreview checked both the exact binding and epoch. Never index a
+            // disk snapshot (its fixed scope key is not proof of account identity).
+            val ready = result?.snapshot as? CatalogSnapshotStore.Read.Ready
+            if (library != null && ready != null) catalogSearch.replace(ready.rows)
             renderPreviewCatalog(result ?: PreviewLibrary.Loaded(CatalogSnapshotStore.Read.Unreadable), library)
             // Auto-enter the first row only if still on the original loading control.
             // The user may have navigated up to the tabs, or away and back, during the read.
@@ -884,6 +898,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         offlineDownloads.destroy()
+        catalogSearch.replace(null)
         previewEpoch++
         previewWorker.shutdown() // Allow an already accepted stop to finish.
         super.onDestroy()

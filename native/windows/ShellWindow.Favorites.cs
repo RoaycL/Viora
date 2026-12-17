@@ -67,6 +67,7 @@ internal sealed partial class ShellWindow
             {
                 if (cancel.IsCancellationRequested || _exiting || _selected != ShellPage.Favorites) return;
                 grid.ItemsSource = null;
+                if (error is UnauthorizedAccessException) _searchCatalog = null;
                 notice.Text = error is UnauthorizedAccessException ? "模拟账号已失效，请重新进入收藏。" :
                     error is InvalidDataException ? error.Message : $"无法读取收藏。 (0x{error.HResult:X8})";
             }

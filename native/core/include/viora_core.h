@@ -131,6 +131,18 @@ int32_t viora_progress_target_v1(int32_t provider, const uint8_t *prefix,
 int32_t viora_stopped_target_v1(int32_t provider, const uint8_t *prefix,
                                 uint32_t prefix_len, uint8_t *target, uint32_t capacity);
 
+/* Search one complete, authorized catalog snapshot, not the server.
+ * Input <=262144 bytes. LE u16 query byte length (0..256), query, LE u16
+ * count (0..1000), then each LE u16 title byte length (1..512) and title.
+ * Strict UTF-8, no trailing data. Fold fullwidth ASCII and U+3000, trim,
+ * then lowercase. Blank query returns zero after full input validation.
+ * Returns up to 100 zero-based LE u16 indices: exact matches first, then
+ * substrings, stable within each group. Use only with the same snapshot.
+ * Capacity in bytes. Caller owns both spans. -1 invalid input, -2 short
+ * or absent required output; no writes on error or zero matches. */
+int32_t viora_search_snapshot_v1(const uint8_t *input, uint32_t input_len,
+                                 uint8_t *out, uint32_t out_capacity);
+
 /* Single prevalidated account, <=1000 rows and <=256 KiB of input.
  * Wire: LE u16 count; per row u8 kind (1 Movie/2 Series), LE u16 year
  * (0 unknown), then five LE u16 lengths, each followed by its UTF-8 field:

@@ -26,9 +26,10 @@ public partial class App : Application
             RunDownloadsSmoke();
             return;
         }
-        if (System.Environment.GetEnvironmentVariable("VIORA_DEBUG_CATALOG_SMOKE") == "1")
+        bool search = System.Environment.GetEnvironmentVariable("VIORA_DEBUG_SEARCH_SMOKE") == "1";
+        if (search || System.Environment.GetEnvironmentVariable("VIORA_DEBUG_CATALOG_SMOKE") == "1")
         {
-            RunCatalogSmoke();
+            RunCatalogSmoke(search);
             return;
         }
 #endif
@@ -37,7 +38,7 @@ public partial class App : Application
     }
 
 #if DEBUG
-    private async void RunCatalogSmoke()
+    private async void RunCatalogSmoke(bool search)
     {
         ShellWindow? shell = null;
         System.IO.DirectoryInfo? data = null;
@@ -48,6 +49,12 @@ public partial class App : Application
                                     new ProviderDraftStore(System.IO.Path.Combine(data.FullName, "drafts")));
             _window = shell;
             shell.Activate();
+            if (search)
+            {
+                await shell.VerifySearchWindowAsync();
+                System.Console.WriteLine("VIORA_WINUI_SEARCH_UI: snapshot interaction verified.");
+                return;
+            }
             await shell.VerifyCatalogWindowAsync();
             System.Console.WriteLine("VIORA_WINUI_SMOKE: catalog rows, player HWND, decoded frame, and return focus verified.");
         }

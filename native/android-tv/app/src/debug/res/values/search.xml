@@ -1,0 +1,13 @@
+<resources>
+    <item name="search_first" type="id" />
+    <string name="search_scope">只搜索已加载的测试片库 · 最多显示 100 条 · 仅供浏览</string>
+    <string name="search_hint">输入片名</string>
+    <string name="search_clear">清空</string>
+    <string name="search_missing">请先在资源库中完整加载测试片库。</string>
+    <string name="search_prompt">输入片名后，按搜索键确认。</string>
+    <string name="search_query_invalid">请输入有效的片名，长度不超过 256 个 UTF-8 字节。</string>
+    <string name="search_unavailable">无法完整搜索这份测试片库。</string>
+    <string name="search_busy">正在搜索已加载的片名…</string>
+    <string name="search_no_matches">没有匹配的片名。</string>
+    <string name="search_count">已显示 %1$d 条结果 · 按下键浏览</string>
+</resources>

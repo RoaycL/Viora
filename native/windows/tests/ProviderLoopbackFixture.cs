@@ -49,6 +49,9 @@ sealed class ProviderLoopbackFixture : IDisposable
     public TaskCompletionSource ReleaseFavorite { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int _playedFeedReads;
     private int _loginCount;
+    private int _requests;
+    public int Requests => Volatile.Read(ref _requests);
+    public bool SearchSmoke { get; init; }
     public int PlayedFeedReads => Volatile.Read(ref _playedFeedReads);
     public int LoginCount => Volatile.Read(ref _loginCount);
     public volatile bool ReturnForeignUser = false;
@@ -244,6 +247,7 @@ sealed class ProviderLoopbackFixture : IDisposable
 
     private async Task ServeAsync(HttpListenerContext context)
     {
+        Interlocked.Increment(ref _requests);
         var reply = context.Response;
         // Keep protocol cases independent: a deliberately unread oversized
         // response must not influence which connection serves the next case.
@@ -600,6 +604,12 @@ sealed class ProviderLoopbackFixture : IDisposable
                             query["IncludeItemTypes"] != "Movie,Series" || offset is null)
                         {
                             reply.StatusCode = 400;
+                            return;
+                        }
+                        if (SearchSmoke && viewCase == "valid-emby")
+                        {
+                            // Refresh after a successful load fails on page two. Never search page one alone.
+                            await ServeWideCatalogAsync(reply, LoginCount == 1 ? "items-wide-emby" : "items-wide-retry", offset);
                             return;
                         }
                         if (viewCase.StartsWith("items-wide", StringComparison.Ordinal))

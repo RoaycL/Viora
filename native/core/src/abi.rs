@@ -889,6 +889,43 @@ mod discovery_test {
     }
 }
 
+/// Return source indices only after verifying the entire catalog snapshot.
+///
+/// # Safety
+/// Non-null input must span input_len readable bytes for the call. If output
+/// is needed, non-null out must span out_capacity writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn viora_search_snapshot_v1(
+    input: *const u8,
+    input_len: u32,
+    out: *mut u8,
+    out_capacity: u32,
+) -> i32 {
+    if input.is_null() || !(4..=crate::search::MAX_BYTES).contains(&(input_len as usize)) {
+        return -1;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(input, input_len as usize) };
+    let Some(indices) = crate::search::indices(bytes) else {
+        return -1;
+    };
+    if indices.is_empty() {
+        return 0;
+    }
+    let written = indices.len() * 2;
+    if out.is_null() || (out_capacity as usize) < written {
+        return -2;
+    }
+    // A C caller may supply uninitialized, byte-aligned storage.
+    for (slot, index) in indices.iter().enumerate() {
+        unsafe {
+            out.add(2 * slot)
+                .cast::<u16>()
+                .write_unaligned(index.to_le())
+        };
+    }
+    indices.len() as i32
+}
+
 /// Choose only among the supplied snapshot of supported text tracks.
 ///
 /// # Safety
@@ -940,11 +977,29 @@ pub unsafe extern "C" fn viora_favorite_primary_v1(
 #[cfg(all(feature = "favorite-jni", target_os = "android"))]
 extern "C" {
     fn viora_pick_subtitle_from_java(env: *mut c_void, pref: i32, rows: *mut c_void) -> i32;
+    fn viora_search_snapshot_from_java(
+        env: *mut c_void,
+        input: *mut c_void,
+        matches: *mut c_void,
+    ) -> i32;
     fn viora_favorite_primary_from_java(
         env: *mut c_void,
         rows: *mut c_void,
         primary: *mut c_void,
     ) -> i32;
+}
+
+#[cfg(all(feature = "favorite-jni", target_os = "android"))]
+/// # Safety
+/// The VM supplies its current JNI environment and valid Java array references.
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_searchSnapshot(
+    env: *mut c_void,
+    _: *mut c_void,
+    input: *mut c_void,
+    matches: *mut c_void,
+) -> i32 {
+    unsafe { viora_search_snapshot_from_java(env, input, matches) }
 }
 
 #[cfg(all(feature = "favorite-jni", target_os = "android"))]

@@ -34,8 +34,14 @@ internal static class ProviderPreview
     }
 
     internal static async Task<IReadOnlyList<CatalogItem>> LoadAsync(string endpoint, CancellationToken cancel,
-        FixtureLogin loginKind = FixtureLogin.Primary) =>
-        await LoadCatalogAsync(await AuthenticateAsync(endpoint, cancel, loginKind), cancel);
+        FixtureLogin loginKind = FixtureLogin.Primary)
+    {
+        var account = await AuthenticateAsync(endpoint, cancel, loginKind);
+        // A substituted identity must not publish even an empty catalog.
+        if (account.UserId != (loginKind == FixtureLogin.OtherAccount ? "fixture-other-id" : "fixture-user-id"))
+            throw new UnauthorizedAccessException();
+        return await LoadCatalogAsync(account, cancel);
+    }
 
     private static async Task<IReadOnlyList<CatalogItem>> LoadCatalogAsync(FixtureSession account, CancellationToken cancel)
     {

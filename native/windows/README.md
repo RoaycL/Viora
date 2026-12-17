@@ -73,6 +73,17 @@ if ($LASTEXITCODE) { throw 'WinUI catalog smoke failed' }
 
 入口只接受带检查逻辑的 Debug 构建，使用临时设置和服务器草稿。通过 WinUI 自动化调用按钮，检查两页合成片库的三行顺序、独立播放器窗口、静音解码帧，以及关闭播放器后焦点回到影片、退出片库后焦点回到入口。每个服务分别验证原生播放器从已保存的 250 ms 续播、由零开始、缺失和超出样片的进度不会写回。合法进度关闭时检查一次写入，并用同账号的新票据验证重新播放。Jellyfin 模拟服务器收到写入但延迟确认，用只读结果核对，不重复发送。帧服务器回调不证明画面已绘制；仍需人工检查可见画面、真实按键和鼠标操作。
 
+#### 测试片库搜索：仅 Debug
+
+完整加载上述模拟服务器片库后，点右上角搜索图标或按 Ctrl+F。输入片名后按 Enter 或点「搜索」才提交；清空或输入空白会重置。只在本次窗口的完整测试片库内匹配，含前 20 行以外的内容。结果由 Rust 按完整匹配优先、再按原顺序子串匹配排列，最多 100 项。选择结果查看完整片名和片库位置，不发起播放。更换测试服务或刷新失败会撤销旧结果。未接入真实服务器搜索、本地文件、VCS1、拼音、语音、多源合并或历史记录。
+
+```powershell
+dotnet run --file native/windows/tests/VerifySearch.cs -- native/core/target/release/viora_core.dll native/fixtures/media/loopback.mp4 --window $app
+if ($LASTEXITCODE) { throw 'WinUI search smoke failed' }
+```
+
+省略 `--window $app` 只检查模拟服务与 Rust 排序、边界及账号隔离。窗口检查以 WinUI 自动化输入并提交实际界面，检查第 102 项、清空、无结果、第二页失败、恢复及切换服务，核对请求总数；不代替实体键盘和输入法验收。
+
 #### 下载任务：仅 Debug 自动检查
 
 沿用上面的 Debug 构建和 `$app`，从仓库根目录执行：

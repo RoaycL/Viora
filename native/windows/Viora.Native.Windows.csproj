@@ -19,7 +19,7 @@
   <ItemGroup>
     <Content Include="$(VioraRustDll)" Link="viora_core.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Compile Remove="tests/**/*.cs" />
-    <Compile Remove="CatalogPreview.cs;ProviderPreview.cs;DownloadsFixture.cs;DownloadRangeLoopback.cs;DownloadsTask.cs" Condition="'$(Configuration)' != 'Debug'" />
+    <Compile Remove="CatalogPreview.cs;ProviderPreview.cs;CatalogSearch.cs;DownloadsFixture.cs;DownloadRangeLoopback.cs;DownloadsTask.cs" Condition="'$(Configuration)' != 'Debug'" />
     <EmbeddedResource Condition="'$(Configuration)' == 'Debug'" Include="../fixtures/media/loopback.mp4"
                       LogicalName="Viora.Debug.Loopback.mp4" />
     <EmbeddedResource Condition="'$(Configuration)' == 'Debug'" Include="../fixtures/media/audio-switch.mp4.b64"
