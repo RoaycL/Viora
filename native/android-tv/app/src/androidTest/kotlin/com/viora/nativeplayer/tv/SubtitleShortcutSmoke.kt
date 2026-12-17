@@ -194,22 +194,34 @@ internal object SubtitleShortcutSmoke {
                         player.currentCues.cues.isEmpty() && !player.playWhenReady
                 }
             }
-            ui { player.play() }
-            await("selected caption yielded a real Media3 cue") {
+            val beforeResume = ui { describeC(activity, video, player, seek).also { player.play() } }
+            val resumeCue = CueTrace()
+            await("selected caption yielded a real Media3 cue", { "; beforeResume=$beforeResume; $resumeCue" }) {
                 val chosen = ordered.first()
-                player.currentCues.cues.any { it.text?.toString()?.equals("TV-${chosen.language}", ignoreCase = true) == true } &&
-                    player.isPlaying && !seek && video.isFocused
+                val cues = player.currentCues.cues
+                val match = cues.any { it.text?.toString()?.equals("TV-${chosen.language}", ignoreCase = true) == true }
+                val playing = player.isPlaying
+                val picture = video.isFocused
+                val pass = match && playing && !seek && picture
+                resumeCue.record(activity, player, chosen, cues.isNotEmpty(), match, playing, picture, seek, pass)
+                pass
             }
             val (playingAt, pressAt) = ui { player.currentPosition to SystemClock.elapsedRealtime() }
             pressC()
-            await("playing C kept its timeline and produced the next subtitle cue") {
+            val nextCue = CueTrace()
+            await("playing C kept its timeline and produced the next subtitle cue", { "; $nextCue" }) {
                 val chosen = ordered[1]
                 val advance = player.currentPosition - playingAt
                 val elapsed = SystemClock.elapsedRealtime() - pressAt
-                player.trackSelectionParameters.overrides[chosen.group] == chosen.override &&
-                    player.currentCues.cues.any { it.text?.toString()?.equals("TV-${chosen.language}", ignoreCase = true) == true } &&
-                    player.playWhenReady && player.isPlaying && advance in -50L..(elapsed + 250) &&
-                    !seek && video.isFocused && activity.hasWindowFocus()
+                val requested = player.trackSelectionParameters.overrides[chosen.group] == chosen.override
+                val cues = player.currentCues.cues
+                val match = cues.any { it.text?.toString()?.equals("TV-${chosen.language}", ignoreCase = true) == true }
+                val playing = player.isPlaying
+                val picture = video.isFocused
+                val pass = requested && match && player.playWhenReady && playing &&
+                    advance in -50L..(elapsed + 250) && !seek && picture && activity.hasWindowFocus()
+                nextCue.record(activity, player, chosen, cues.isNotEmpty(), match, playing, picture, seek, pass)
+                pass
             }
             ui { player.pause() }
 
@@ -248,6 +260,48 @@ internal object SubtitleShortcutSmoke {
                     "off=${C.TRACK_TYPE_TEXT in parameters.disabledTrackTypes} " +
                     "selected=${selected.take(6)} requested=${requested.take(6)}"
             }.getOrDefault("snapshotUnavailable")
+
+        // Cumulative diagnostics for the original polling window, not additional gates.
+        // Track numbers/flags only: never include cue contents, URLs or external values.
+        private class CueTrace {
+            private var ever = 0
+            private var last = 0
+            private var firstMs: Long? = null
+            private var lastMs = -1L
+            private var maxMs = -1L
+            private var durationMs = -1L
+            private var state = 0
+
+            fun record(
+                activity: android.app.Activity, player: Player, chosen: Text,
+                anyCue: Boolean, cue: Boolean, playing: Boolean, picture: Boolean, seek: Boolean, pass: Boolean,
+            ) {
+                runCatching {
+                    lastMs = player.currentPosition.coerceIn(-1L, 10_001L)
+                    if (firstMs == null) firstMs = lastMs
+                    maxMs = maxOf(maxMs, lastMs)
+                    durationMs = player.duration.coerceIn(-1L, 10_001L)
+                    state = player.playbackState.coerceIn(0, 4)
+                    val selected = player.currentTracks.groups.any {
+                        it.mediaTrackGroup == chosen.group && it.isTrackSelected(chosen.index)
+                    }
+                    val requested = player.trackSelectionParameters.overrides[chosen.group] == chosen.override
+                    val flags = listOf(anyCue, cue, selected, requested, player.playWhenReady, playing,
+                        picture, activity.hasWindowFocus(), !seek, pass)
+                    last = 0
+                    for ((i, seen) in flags.withIndex()) if (seen) last = last or (1 shl i)
+                    ever = ever or last
+                }
+            }
+
+            override fun toString(): String {
+                val names = listOf("anyCue", "expectedCue", "expectedSelected", "expectedRequested",
+                    "pwr", "playing", "picture", "window", "noSeek", "predicateTogether")
+                fun decode(mask: Int) = names.filterIndexed { i, _ -> mask and (1 shl i) != 0 }
+                return "ever=${decode(ever)} last=${decode(last)} firstMs=$firstMs lastMs=$lastMs " +
+                    "maxMs=$maxMs durationMs=$durationMs state=$state"
+            }
+        }
 
         private fun text(player: Player): List<Text> = buildList {
             for (group in player.currentTracks.groups) {
@@ -338,13 +392,16 @@ internal object SubtitleShortcutSmoke {
             return "$preset $playback"
         }
 
-        private fun await(message: String, condition: () -> Boolean) {
+        private fun await(message: String, condition: () -> Boolean) =
+            await(message, { "" }, condition)
+
+        private fun await(message: String, detail: () -> String, condition: () -> Boolean) {
             val end = SystemClock.uptimeMillis() + 5_000
             do {
                 if (ui(condition)) return
                 SystemClock.sleep(30)
             } while (SystemClock.uptimeMillis() < end)
-            error(message)
+            error(message + detail())
         }
 
         private fun <T> ui(block: () -> T): T {
