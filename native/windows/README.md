@@ -20,6 +20,31 @@ if ($LASTEXITCODE) { throw 'WinUI publish failed' }
 
 这里的 publish 只输出到全新本地目录。项目使用 [Windows App SDK WinUI 2.7.2](https://www.nuget.org/packages/Microsoft.WindowsAppSDK.WinUI/2.7.2)、[非打包部署](https://learn.microsoft.com/windows/apps/package-and-deploy/unpackage-winui-app) 和 [自包含运行时](https://learn.microsoft.com/windows/apps/package-and-deploy/self-contained-deploy/deploy-self-contained-apps)；移动时保留整个文件夹，不只复制 exe。系统媒体功能、所需解码器及 Visual C++ 运行库不由该命令安装。Windows N 版本需检查「媒体功能包」。
 
+### 独立目录预检（不启动、不安装）
+
+Windows 原生预览只有自包含的 x64 文件夹，没有原生安装器或更新程序，不复用 Flutter 的安装器和更新渠道。每次构建到新的临时目录。为候选构建指定版本，例如向上面的 `dotnet publish` 添加 `-p:Version=0.3.4`，再在仓库根目录运行：
+
+```powershell
+dotnet run --file scripts/native/VerifyWindowsStage.cs -- $out 0.3.4.0
+```
+
+预检核对预览 EXE、托管程序集和 Rust DLL 的 PE 架构、预览程序集身份、精确版本与 Debug/Release 配置，拒绝稳定版文件、Flutter 标记和符号链接。Windows 还读取 EXE 的版本资源；非 Windows 将 `exe_file_version` 留空。这一步只检查文件，不鉴别签名。归档整个目录，而不是单独复制 EXE。
+
+若已有**独立的签名流程**，在可信构建环境完成应用 EXE、托管 DLL 和 Rust DLL 的签名后，对该输出重新运行上面的检查，并独立保存 `tree_sha256`、版本、提交与预期签名证书的 SHA-256。不要用待验候选目录生成其自身的预期值。对归档解出的候选目录，在 Windows 上运行：
+
+```powershell
+dotnet run --file scripts/native/VerifyWindowsStage.cs -- $candidate 0.3.4.0 --verify-signatures $trustedCertSha256 $trustedTreeSha256
+```
+
+仅 Release 可进入签名检查。Windows 必须判定三个自有二进制都带有效嵌入式 Authenticode 签名，签名证书的 DER SHA-256 与固定值相同；证书不是默认显示的 SHA-1 指纹。第三方依赖不单独验签，由独立保存的目录摘要比对其内容。摘要涵盖相对文件名和文件内容，不涵盖空目录、访问权限或 NTFS 附加数据流。工具不会写入发布内容或连接设备。通过预检不代表已签名发布、真机上能运行、兼容升级或可回滚。
+
+可选 SDK 测试使用已缓存 Windows x64 runtime/host 的 .NET 10 SDK，离线编译两个小型 Debug/Release 样本，不执行样本程序：
+
+```powershell
+$env:VIORA_TEST_STAGE = '1'
+python -B -m unittest discover -s scripts/native -p test_windows_stage.py
+```
+
 无界面测试无需 WinUI。第一条加载当前操作系统构建的 Rust 核心并验证跳转边界，不验证服务端上报；第二条使用临时目录验证会话代次、写盘、重新读取、并发冲突和错误处理，不访问用户的播放记录。下例是 PowerShell；Linux/macOS 将库路径分别改为 `native/core/target/release/libviora_core.so` 或 `native/core/target/release/libviora_core.dylib`。
 
 ```sh

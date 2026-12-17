@@ -178,6 +178,20 @@ jobs:
           dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o "$env:RUNNER_TEMP/viora-native"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B scripts/native/verify_artifact.py windows "$env:RUNNER_TEMP/viora-native" --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Inspect the actual native Windows preview stage without installing
+        shell: pwsh
+        run: |
+          # 1.0.0.0 is the current SDK-default assembly version of the native preview.
+          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- "$env:RUNNER_TEMP/viora-native" 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($report -join "`n") | ConvertFrom-Json -ErrorAction Stop
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.signature_verification -cne 'not-verified' -or
+              $stage.exe_file_version -cne '1.0.0.0' -or $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'The preview preflight did not verify the expected Windows Release identities.'
+          }
+          Write-Output "VIORA_WINUI_STAGE: Release x64 $($stage.exe_file_version), SHA-256 $($stage.tree_sha256); signatures not verified."
       - name: Verify Windows MediaPlayer frames from both provider fixtures
         timeout-minutes: 5
         env:
