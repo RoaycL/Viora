@@ -49,6 +49,8 @@ public final class NativePlaybackSmoke extends Instrumentation {
     private String handoffPort;
     private String subtitlePhase;
     private String subtitleShortcutPhase;
+    private String subtitleExtractorPhase;
+    private String subtitleDurationComparePhase;
     private String audioPhase;
     private String searchPhase;
     private String seekImportUiPhase;
@@ -92,6 +94,12 @@ public final class NativePlaybackSmoke extends Instrumentation {
         if (arguments != null && arguments.containsKey("audioPhase")) {
             audioPhase = arguments.getString("audioPhase", "");
         }
+        if (arguments != null && arguments.containsKey("subtitleDurationComparePhase")) {
+            subtitleDurationComparePhase = arguments.getString("subtitleDurationComparePhase", "");
+        }
+        if (arguments != null && arguments.containsKey("subtitleExtractorPhase")) {
+            subtitleExtractorPhase = arguments.getString("subtitleExtractorPhase", "");
+        }
         if (arguments != null && arguments.containsKey("subtitleShortcutPhase")) {
             subtitleShortcutPhase = arguments.getString("subtitleShortcutPhase", "");
         }
@@ -120,6 +128,35 @@ public final class NativePlaybackSmoke extends Instrumentation {
     @Override public void onStart() {
         var result = new Bundle();
         try {
+            if (subtitleDurationComparePhase != null) {
+                phase = "real keys on two eager Media3 subtitle duration arms";
+                require("verify".equals(subtitleDurationComparePhase) && subtitleExtractorPhase == null &&
+                        subtitleShortcutPhase == null && readOnlyLibraryUiPhase == null && providerDraftUiPhase == null &&
+                        seekImportUiPhase == null && httpsPort == null && handoffPort == null &&
+                        searchPhase == null && audioPhase == null && subtitlePhase == null &&
+                        downloadPhase == null, "expected an isolated subtitle playback comparator");
+                try (var encoded = getContext().getAssets().open("audio-switch.mp4.b64")) {
+                    var observation = SubtitlePlaybackDurationSmoke.run(this, AudioSwitchSmoke.decode(encoded.readAllBytes()));
+                    result.putString("viora_subtitle_duration_frozen", observation.getFrozen());
+                    result.putString("viora_subtitle_duration_frozen_detail", observation.getFrozenDetail());
+                    result.putString("viora_subtitle_duration_forwarded_detail", observation.getForwardedDetail());
+                }
+                result.putString("viora_subtitle_duration_compare", "passed");
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
+            if (subtitleExtractorPhase != null) {
+                phase = "Media3 independent WebVTT extractor duration control";
+                require("verify".equals(subtitleExtractorPhase) && subtitleShortcutPhase == null &&
+                        readOnlyLibraryUiPhase == null && providerDraftUiPhase == null &&
+                        seekImportUiPhase == null && httpsPort == null && handoffPort == null &&
+                        searchPhase == null && audioPhase == null && subtitlePhase == null &&
+                        downloadPhase == null, "expected an isolated subtitle extractor probe");
+                SubtitleExtractorControl.run(this);
+                result.putString("viora_subtitle_extractor_control", "passed");
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             if (subtitleShortcutPhase != null) {
                 phase = "Media3 keyboard C and actual subtitle cues";
                 require("verify".equals(subtitleShortcutPhase) && readOnlyLibraryUiPhase == null &&

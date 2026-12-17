@@ -184,6 +184,37 @@ adb -s "$serial" shell input keyevent KEYCODE_WAKEUP
 adb -s "$serial" shell svc power stayon true
 # Match Android CTS: dismiss the non-secure keyguard on this fresh CI emulator explicitly.
 adb -s "$serial" shell wm dismiss-keyguard
+if [[ ${VIORA_TV_DURATION_CONTROL:-0} == 1 ]]; then
+  if [[ ${GITHUB_REPOSITORY:-} != RoaycL/Viora ||
+        ${GITHUB_REF:-} != refs/heads/native/tv-subtitle-duration-control ||
+        ${GITHUB_EVENT_NAME:-} != push || ${RUNNER_ENVIRONMENT:-} != github-hosted ]]; then
+    fail "duration control requires its exact isolated hosted branch"
+  fi
+  duration_control() {
+    local key=$1 marker=$2 output
+    output="$RUNNER_TEMP/viora-duration-$variant-$key.txt"
+    if ! adb_tv 120 shell am instrument --user 0 -w -r -e "$key" verify \
+         com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke > "$output" 2>&1; then
+      cat "$output"
+      fail "duration control instrumentation did not complete"
+    fi
+    tr -d '\r' < "$output" | tee "$output.clean"
+    [[ $(grep -Fxc "INSTRUMENTATION_RESULT: $marker=passed" "$output.clean" || true) == 1 &&
+       $(grep -Fxc 'INSTRUMENTATION_CODE: -1' "$output.clean" || true) == 1 &&
+       $(grep -c '^INSTRUMENTATION_CODE:' "$output.clean" || true) == 1 &&
+       $(grep -c '^INSTRUMENTATION_RESULT: viora_native_smoke=failed$' "$output.clean" || true) == 0 ]] ||
+      fail "duration control did not provide its exact success marker"
+  }
+  duration_control subtitleExtractorPhase viora_subtitle_extractor_control
+  duration_control subtitleDurationComparePhase viora_subtitle_duration_compare
+  pair="$RUNNER_TEMP/viora-duration-$variant-subtitleDurationComparePhase.txt.clean"
+  [[ $(grep -Ec '^INSTRUMENTATION_RESULT: viora_subtitle_duration_frozen=(cue|no_cue|inconclusive)$' "$pair" || true) == 1 &&
+     $(grep -c '^INSTRUMENTATION_RESULT: viora_subtitle_duration_frozen=' "$pair" || true) == 1 &&
+     $(grep -Ec '^INSTRUMENTATION_RESULT: viora_subtitle_duration_frozen_detail=.+' "$pair" || true) == 1 &&
+     $(grep -Ec '^INSTRUMENTATION_RESULT: viora_subtitle_duration_forwarded_detail=.+' "$pair" || true) == 1 ]] ||
+    fail "duration comparison did not report both bounded outcomes"
+  exit 0
+fi
 # The test must own activity creation. Attaching to a pre-launched app kept
 # window focus on Android TV 36 but produced no runner output before timeout.
 out="$RUNNER_TEMP/viora-instrumentation-$variant.txt"
