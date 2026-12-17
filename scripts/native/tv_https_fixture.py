@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import signal
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,10 @@ MAX_RANGES = 96
 CATALOG_WINDOW = 32_768
 SEEK_FLOOR = 650_000
 ETAG = '"viora-media-v1"'
+VERIFIED_ETAG = '"tv-verified,opaque!V2"'
+# ISO BMFF top-level free box (24 bytes). Original media, track tables,
+# sample data and their offsets are unchanged. Keeps old fixture byte exact.
+VERIFIED_TAIL = struct.pack(">I4s16s", 24, b"free", b"Viora-fixture-v2")
 PREFIX = "/fixture/emby"
 PUBLIC = PREFIX + "/System/Info/Public"
 LOGIN = PREFIX + "/Users/AuthenticateByName"
@@ -151,10 +156,14 @@ class Host(http.server.HTTPServer):
     allow_reuse_address = False
     timeout = 0.2
 
-    def __init__(self, context, sample, device_port, handler=None):
+    def __init__(self, context, sample, device_port, handler=None, verified=False):
         super().__init__((LOOPBACK, 0), Request if handler is None else handler)
         self.context = context
-        self.sample = sample
+        self.verified = verified
+        self.sample = sample + VERIFIED_TAIL if verified else sample
+        self.total = len(self.sample) if self.sample is not None else TOTAL
+        self.etag = VERIFIED_ETAG if verified else ETAG
+        self.probes = 0
         self.authority = f"{LOOPBACK}:{device_port or self.server_port}"
         self.phase = 0
         self.before = []
@@ -185,11 +194,18 @@ class Host(http.server.HTTPServer):
         self.rejected = min(self.rejected + 1, MAX_RANGES)
 
     def summary(self, stopped):
-        return {"passed": stopped and self.phase == 3 and self.marker
-                and self.seek_offset is not None and not self.rejected,
-                "metadata_complete": self.phase == 3, "seek_marked": self.marker,
-                "pre_seek_ranges": len(self.before), "post_seek_ranges": self.after,
-                "seek_offset": self.seek_offset, "rejected": self.rejected}
+        report = {"passed": stopped and self.phase == 3 and self.marker
+                  and self.seek_offset is not None and not self.rejected,
+                  "metadata_complete": self.phase == 3, "seek_marked": self.marker,
+                  "pre_seek_ranges": len(self.before), "post_seek_ranges": self.after,
+                  "seek_offset": self.seek_offset, "rejected": self.rejected}
+        return self.verified_summary(report)
+
+    def verified_summary(self, report):
+        if self.verified:
+            report.update(verified=True, probes=self.probes, representation_size=self.total)
+            report["passed"] = report["passed"] and self.probes == 1
+        return report
 
 
 class Request(http.server.BaseHTTPRequestHandler):
@@ -243,7 +259,8 @@ class Request(http.server.BaseHTTPRequestHandler):
     def valid_envelope(self):
         return (self.requestline == f"{self.command} {self.path} HTTP/1.1"
                 and self.single("Host", self.server.authority)
-                and not any(self.headers.get_all(h) for h in ("Authorization", "Cookie", "Transfer-Encoding")))
+                and not any(self.headers.get_all(h) for h in ("Authorization", "Cookie", "Transfer-Encoding"))
+                and not (self.server.verified and self.headers.get_all("Icy-MetaData")))
 
     def authorized(self, token, accept):
         auth = IDENTITY if token is None else f'{IDENTITY}, Token="{token}"'
@@ -283,24 +300,44 @@ class Request(http.server.BaseHTTPRequestHandler):
             return self.send_error(400)
         state.phase += 1
 
+    def verified_probe(self):
+        state = self.server
+        if not state.verified or state.probes:
+            return False
+        if (not self.single("Range", "bytes=0-0") or not self.single("If-Range", None)
+                or not self.single("Connection", "close") or not self.exact_body(b"")):
+            self.send_error(400)
+        else:
+            # Do not enter the decode/seek ledger with bootstrap bytes.
+            self.reply_range(0, 0)
+            state.probes = 1
+        return True
+
     def range_bounds(self, max_bytes, consumed):
+        state = self.server
         value = self.headers.get_all("Range") or []
         match = RANGE.fullmatch(value[0]) if len(value) == 1 else None
-        if (not match or not self.single("If-Range", ETAG) or not self.single("Connection", "close")
+        if (not match or not self.single("If-Range", state.etag) or not self.single("Connection", "close")
                 or not self.exact_body(b"") or consumed >= MAX_RANGES):
             return self.send_error(400)
         first, last = map(int, match.groups())
-        if not (0 <= first <= last < TOTAL and last - first < max_bytes):
+        if not (0 <= first <= last < state.total and last - first < max_bytes):
             return self.send_error(416)
+        if state.verified and not consumed and (first != 0 or last == first):
+            return self.send_error(400)
         return first, last
 
     def reply_range(self, first, last):
-        self.reply(206, self.server.sample[first:last + 1], (
-            ("Content-Range", f"bytes {first}-{last}/{TOTAL}"), ("ETag", ETAG), ("Content-Type", "video/mp4"),
+        state = self.server
+        self.reply(206, state.sample[first:last + 1], (
+            ("Content-Range", f"bytes {first}-{last}/{state.total}"),
+            ("ETag", state.etag), ("Content-Type", "video/mp4"),
         ))
 
     def stream(self):
         state = self.server
+        if self.verified_probe():
+            return
         bounds = self.range_bounds(65_536, len(state.before) + state.after)
         if bounds is None:
             return
@@ -312,14 +349,16 @@ class Request(http.server.BaseHTTPRequestHandler):
             state.before.append((first, last))
         else:
             state.after += 1
-            if (state.seek_offset is None and first >= SEEK_FLOOR
-                    and all(not (a <= first <= b) for a, b in state.before)):
-                state.seek_offset = first
+            if state.seek_offset is None and first >= SEEK_FLOOR:
+                # Do not let overlap masquerade as a new post-seek response.
+                end = last if state.verified else first
+                if all(end < a or first > b for a, b in state.before):
+                    state.seek_offset = first
 
 
 class CatalogHost(Host):
-    def __init__(self, context, device_port, mode, sample=None, handler=None):
-        super().__init__(context, sample, device_port, CatalogRequest if handler is None else handler)
+    def __init__(self, context, device_port, mode, sample=None, handler=None, verified=False):
+        super().__init__(context, sample, device_port, CatalogRequest if handler is None else handler, verified)
         self.mode = mode
         self.targets = [VIEWS, catalog_items(0)]
         if mode != "empty":
@@ -383,8 +422,8 @@ def merge_span(spans, first, last):
 
 
 class CatalogPlaybackHost(CatalogHost):
-    def __init__(self, context, device_port, sample):
-        super().__init__(context, device_port, "playback", sample, CatalogPlaybackRequest)
+    def __init__(self, context, device_port, sample, verified=False):
+        super().__init__(context, device_port, "playback", sample, CatalogPlaybackRequest, verified)
         self.metadata = 0
         self.media_ranges = 0
         self.fresh_bytes = 0
@@ -394,7 +433,7 @@ class CatalogPlaybackHost(CatalogHost):
         report = super().summary(stopped)
         report.update(metadata=self.metadata, media_ranges=self.media_ranges, fresh_bytes=self.fresh_bytes)
         report["passed"] = report["passed"] and self.metadata == 1 and self.fresh_bytes > 0
-        return report
+        return self.verified_summary(report)
 
 
 class CatalogPlaybackRequest(CatalogRequest):
@@ -416,6 +455,8 @@ class CatalogPlaybackRequest(CatalogRequest):
             return
         if self.command != "GET" or state.metadata != 1:
             return self.send_error(400)
+        if self.verified_probe():
+            return
         bounds = self.range_bounds(CATALOG_WINDOW, state.media_ranges)
         if bounds is None:
             return
@@ -442,7 +483,7 @@ def deadline(*_):
 
 class Arguments(argparse.ArgumentParser):
     def error(self, _):
-        super().error("expected timeout 1–180, device port 1–65535 or catalog multi/empty/failure/playback")
+        super().error("expected timeout 1–180, device port 1–65535 or catalog multi/empty/failure/playback; verified requires decoder or catalog playback")
 
 
 def main():
@@ -451,7 +492,10 @@ def main():
     parser.add_argument("--timeout", type=int, default=120, help="service deadline in seconds, 1–180 (default 120)")
     parser.add_argument("--catalog", choices=CATALOG_MODES,
                         help="catalog scenario; omit to use the decoder fixture")
+    parser.add_argument("--verified", action="store_true", help="one negotiated representation probe before decode")
     args = parser.parse_args()
+    if args.verified and args.catalog not in (None, "playback"):
+        parser.error(None)
     if not 1 <= args.timeout <= 180 or args.device_port is not None and not 1 <= args.device_port <= 65535:
         parser.error(None)
     stopped = False
@@ -468,11 +512,11 @@ def main():
             context, cert = fixture_tls(Path(directory))
             sample = load_sample(FIXTURE) if args.catalog in (None, "playback") else None
         if args.catalog == "playback":
-            host = CatalogPlaybackHost(context, args.device_port, sample)
+            host = CatalogPlaybackHost(context, args.device_port, sample, args.verified)
         elif args.catalog:
             host = CatalogHost(context, args.device_port, args.catalog)
         else:
-            host = Host(context, sample, args.device_port)
+            host = Host(context, sample, args.device_port, verified=args.verified)
         with host as server:
             try:
                 signal.setitimer(signal.ITIMER_REAL, args.timeout)

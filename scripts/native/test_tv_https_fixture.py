@@ -17,12 +17,14 @@ import tv_https_fixture as fixture
 
 @unittest.skipUnless(sys.platform == "linux" and shutil.which("openssl"), "Linux OpenSSL fixture")
 class HttpsFixtureTests(unittest.TestCase):
-    def launch(self, timeout=10, catalog=None):
+    def launch(self, timeout=10, catalog=None, verified=False):
         # The test mimics an alternate device authority without any device dependency.
         script = Path(fixture.__file__)
         args = [sys.executable, "-B", script, "--timeout", str(timeout), "--device-port", "17432"]
         if catalog is not None:
             args.extend(("--catalog", catalog))
+        if verified:
+            args.append("--verified")
         self.server = subprocess.Popen(
             args,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -117,6 +119,58 @@ class HttpsFixtureTests(unittest.TestCase):
         self.assertEqual(headers["ETag"], fixture.ETAG)
         self.assertEqual(len(data), last - first + 1)
         self.assertEqual(data, sample[first:last + 1])
+
+    def verified_probe(self):
+        return self.exchange("GET", fixture.STREAM, **self.auth, Accept="video/mp4", Connection="close",
+                             Range="bytes=0-0")
+
+    def test_verified_probe_is_not_decoder_or_seek_evidence(self):
+        self.launch(verified=True)
+        self.metadata()
+        sample = fixture.load_sample(fixture.FIXTURE) + fixture.VERIFIED_TAIL
+        status, headers, probe = self.verified_probe()
+        self.assertEqual(status, 206)
+        self.assertEqual((headers["ETag"], headers["Content-Range"], probe),
+                         (fixture.VERIFIED_ETAG, f"bytes 0-0/{len(sample)}", sample[:1]))
+        tagged = {"If-Range": fixture.VERIFIED_ETAG}
+        self.assertEqual(self.media(0, 32_767, **tagged)[2], sample[:32_768])
+        self.assertEqual(self.exchange("POST", fixture.SEEK)[0], 204)
+        self.assertEqual(self.media(690_000, 690_031, **tagged)[2], sample[690_000:690_032])
+        code, report = self.finish()
+        self.assertEqual(code, 0)
+        self.assertEqual(report, {"passed": True, "metadata_complete": True, "seek_marked": True, "probes": 1,
+                                  "pre_seek_ranges": 1, "post_seek_ranges": 1, "seek_offset": 690_000,
+                                  "verified": True, "representation_size": len(sample), "rejected": 0})
+
+    def test_verified_rejects_probe_only_seek_duplicate_and_old_tag(self):
+        self.launch(verified=True)
+        self.metadata()
+        self.assertEqual(self.verified_probe()[0], 206)
+        self.assertEqual(self.exchange("POST", fixture.SEEK)[0], 400)
+        self.assertEqual(self.verified_probe()[0], 400)
+        self.assertEqual(self.media(0, 16)[0], 400)
+        self.assertEqual(self.media(0, 0, **{"If-Range": fixture.VERIFIED_ETAG})[0], 400)
+        code, report = self.finish()
+        self.assertEqual(code, 1)
+        self.assertEqual(report["rejected"], 4)
+        self.assertEqual(report["probes"], 1)
+        self.assertEqual(report["pre_seek_ranges"], 0)
+        self.assertFalse(report["passed"])
+
+    def test_verified_catalog_requires_independent_bytes_from_explicit_version(self):
+        for decode in (False, True):
+            with self.subTest(decode=decode):
+                self.launch(catalog="playback", verified=True)
+                self.playback_pages()
+                self.assert_versions()
+                self.assertEqual(self.verified_probe()[0], 206)
+                if decode:
+                    self.assertEqual(self.media(0, 31, **{"If-Range": fixture.VERIFIED_ETAG})[0], 206)
+                code, report = self.finish()
+                self.assertEqual(code, int(not decode))
+                self.assertEqual((report["probes"], report["metadata"]), (1, 1))
+                self.assertEqual((report["media_ranges"], report["fresh_bytes"]), (int(decode), 32 * decode))
+                self.assertEqual(report["passed"], decode)
 
     def test_no_range_before_metadata_and_no_auth_in_query(self):
         self.launch()

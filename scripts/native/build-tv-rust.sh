@@ -9,6 +9,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 llvm=$(cd "$1" && pwd)
 core="$root/native/core"
 out="$root/native/android-tv/app/build/viora-rust/jniLibs"
+debug_out="$root/native/android-tv/app/build/viora-rust/debugJniLibs"
 stage=$(mktemp -d "${TMPDIR:-/tmp}/viora-tv-rust.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 
@@ -42,6 +43,12 @@ build() {
     fi
   done
   install -D -m 644 "$lib" "$stage/$abi/libviora_core.so"
+  # The negotiated fixture JNI is deliberately not linked into libviora_core.
+  # Its separate shared object is packaged by Gradle's Debug source set only.
+  "$driver" -std=c11 -Wall -Wextra -Wconversion -Werror -fPIC -shared \
+    -Wl,-z,defs,-z,max-page-size=16384,-soname,libviora_verified_fixture.so -I"$core/include" \
+    "$core/src/verified_fixture_jni.c" -L"$stage/$abi" -lviora_core \
+    -o "$stage/$abi/libviora_verified_fixture.so"
 }
 
 build aarch64-linux-android aarch64-linux-android arm64-v8a
@@ -51,4 +58,5 @@ build x86_64-linux-android x86_64-linux-android x86_64
 # A failed build must not update an earlier complete set.
 for abi in arm64-v8a armeabi-v7a x86_64; do
   install -D -m 644 "$stage/$abi/libviora_core.so" "$out/$abi/libviora_core.so"
+  install -D -m 644 "$stage/$abi/libviora_verified_fixture.so" "$debug_out/$abi/libviora_verified_fixture.so"
 done

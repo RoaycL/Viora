@@ -38,15 +38,15 @@ internal object FixtureCatalogPlayback {
 /** An opt-in Debug fixture only. Uses the same TV shell layout and player. */
 @androidx.annotation.OptIn(UnstableApi::class)
 class FixtureCatalogActivity : ComponentActivity() {
-    private class OptIn(val port: Int, val ca: X509Certificate)
+    private class OptIn(val port: Int, val ca: X509Certificate, val verifiedMedia: Boolean)
     companion object {
         private val launcher = FixtureActionSlot<OptIn>("com.viora.fixture.catalog.")
 
         @androidx.annotation.VisibleForTesting
-        @JvmStatic fun prepareFixtureLaunch(port: Int, ca: X509Certificate): String {
+        @JvmStatic fun prepareFixtureLaunch(port: Int, ca: X509Certificate, verifiedMedia: Boolean): String {
             require(port in 1_024..65_535 && ca.basicConstraints >= 0 && ca.encoded.size <= 4_096)
             ca.checkValidity()
-            return launcher.offer(launcher, OptIn(port, ca))
+            return launcher.offer(launcher, OptIn(port, ca, verifiedMedia))
         }
     }
 
@@ -55,6 +55,7 @@ class FixtureCatalogActivity : ComponentActivity() {
 
     private val worker = Executors.newSingleThreadExecutor { task -> Thread(task, "viora-fixture-catalog") }
     private var provider: HttpsProvider? = null
+    private var verifiedMedia = false
     private lateinit var list: LinearLayout
     private lateinit var title: TextView
     private lateinit var status: TextView
@@ -97,7 +98,9 @@ class FixtureCatalogActivity : ComponentActivity() {
                 Page.VERSIONS -> renderItems()
             }
         }
-        val bound = HttpsProvider("fixture-tv-decoder", fixture = HttpsProvider.Loopback(launch.port, launch.ca))
+        verifiedMedia = launch.verifiedMedia
+        val bound = HttpsProvider("fixture-tv-decoder",
+            fixture = HttpsProvider.Loopback(launch.port, launch.ca, launch.verifiedMedia))
         provider = bound
         read({
             val discovered = bound.discover("https://127.0.0.1:${launch.port}/fixture", 1)
@@ -144,7 +147,10 @@ class FixtureCatalogActivity : ComponentActivity() {
         display("选择版本", choices.map { choice ->
             Row(choice.title, choice) {
                 val bound = provider ?: return@Row
-                read({ bound.catalogPlayback(choice) }) { receipt ->
+                val capture = verifiedMedia
+                read({
+                    bound.catalogPlayback(choice).also { if (capture) bound.captureFixtureRepresentation(it) }
+                }) { receipt ->
                     try {
                         val action = FixtureCatalogPlayback.offer(this, bound, receipt)
                         // No duplicate activation while Android opens/returns the player.

@@ -41,7 +41,9 @@ internal class HttpsProvider(
     private val timeoutMs: Long = 5_000,
     private val fixture: Loopback? = null,
 ) : AutoCloseable {
-    class Loopback(val port: Int, val anchor: X509Certificate)
+    class Loopback @JvmOverloads constructor(
+        val port: Int, val anchor: X509Certificate, val verifiedMedia: Boolean = false,
+    )
     class Discovery
     class Session
     class View internal constructor(val title: String)
@@ -73,6 +75,7 @@ internal class HttpsProvider(
         val token: String?,
         val returnTo: CatalogItemsState? = null,
         val key: PlaybackReceipt = PlaybackReceipt(),
+        val representation: FixtureVerifiedMediaRange.Representation? = null,
     )
 
     // States: a new attempt, its in-flight call, a verified selection or an
@@ -303,24 +306,86 @@ internal class HttpsProvider(
         }.key
     }
 
-    // Only the generation's opaque receipt can claim the private ready state.
-    // Ordinary metadata probes (without an injected Loopback) cannot read bytes.
+    // The one-byte probe is not a DataSource read. Do not return its payload,
+    // tag, or a second authority handle. Only the current receipt is upgraded.
+    fun captureFixtureRepresentation(key: PlaybackReceipt) {
+        val client = rangeClient ?: reject(Problem.ENDPOINT)
+        if (fixture?.verifiedMedia != true) reject(Problem.ENDPOINT)
+        val ready = checkedReceipt(key)
+        if (ready.representation != null) reject(Problem.STALE)
+        try {
+            VerifiedRepresentationNative.requireBridge()
+        } catch (_: LinkageError) {
+            reject(Problem.UNAVAILABLE)
+        }
+        val probe = fixtureRangeRequest(ready, 0, 0, null)
+        perform(ready, client.newCall(probe), { response ->
+            val accepted = readVerified(response, null, 0, 0)
+            accepted.bytes.fill(0)
+            accepted.media
+        }, { media ->
+            ReadyReceipt(ready.route, ready.item, ready.source, ready.token, ready.returnTo, key, media)
+        })
+    }
+
+    // The generation's opaque receipt must still be current, never an old
+    // account or a released version. Length is public to the inert source;
+    // only this transport can see the representation's actual strong tag.
     fun hasPlaybackReceipt(key: PlaybackReceipt): Boolean = (state.get() as? ReadyReceipt)?.key === key
+
+    fun fixtureMediaLength(key: PlaybackReceipt): Long {
+        if (rangeClient == null) reject(Problem.ENDPOINT)
+        val ready = checkedReceipt(key)
+        return if (fixture?.verifiedMedia == true)
+            ready.representation?.length ?: reject(Problem.STALE)
+        else FixtureMediaRange.TOTAL
+    }
 
     fun readFixtureRange(key: PlaybackReceipt, first: Long, last: Long, read: FixtureRead? = null): ByteArray {
         val client = rangeClient ?: reject(Problem.ENDPOINT)
-        val ready = state.get() as? ReadyReceipt ?: reject(Problem.STALE)
-        if (ready.key !== key) reject(Problem.STALE)
-        FixtureMediaRange.validate(first, last)
+        val ready = checkedReceipt(key)
+        val media = ready.representation
+        val fixed = fixture?.verifiedMedia != true
+        val tag = if (fixed) {
+            FixtureMediaRange.validate(first, last)
+            FixtureMediaRange.ETAG
+        } else {
+            val pinned = media ?: reject(Problem.STALE)
+            FixtureVerifiedMediaRange.validate(pinned, first, last)
+            pinned.tag
+        }
+        return perform(ready, client.newCall(fixtureRangeRequest(ready, first, last, tag)), {
+            if (fixed) FixtureMediaRange.read(it, first, last)
+            else readVerified(it, media, first, last).bytes
+        }, { ready }, read)
+    }
+
+    private fun checkedReceipt(key: PlaybackReceipt): ReadyReceipt =
+        (state.get() as? ReadyReceipt)?.takeIf { it.key === key } ?: reject(Problem.STALE)
+
+    private fun fixtureRangeRequest(ready: ReadyReceipt, first: Long, last: Long, tag: String?): Request {
         val target = ready.route.fixtureMedia(ready.item, ready.source)
-        val request = request(ready.route, target, ready.token ?: reject(Problem.STALE))
+        return request(ready.route, target, ready.token ?: reject(Problem.STALE))
             .header("Accept", "video/mp4")
             .header("Connection", "close")
             .header("Range", "bytes=$first-$last")
-            .header("If-Range", FixtureMediaRange.ETAG)
+            .apply { if (tag != null) header("If-Range", tag) }
             .build()
-        return perform(ready, client.newCall(request), { FixtureMediaRange.read(it, first, last) }, { ready }, read)
     }
+
+    private fun readVerified(
+        response: Response, media: FixtureVerifiedMediaRange.Representation?, first: Long, last: Long,
+    ): FixtureVerifiedMediaRange.Accepted =
+        try {
+            FixtureVerifiedMediaRange.read(response, media, first, last)
+        } catch (failure: FixtureVerifiedMediaRange.Denied) {
+            when (response.code) {
+                401, 403 -> reject(Problem.REJECTED)
+                in 300..399 -> reject(Problem.REDIRECT)
+                in 500..599, 429 -> reject(Problem.UNAVAILABLE)
+                else -> reject(Problem.MALFORMED)
+            }
+        }
 
     // The DataSource closes individual opens on seek. Cancellation retires
     // only their read, not the receipt which authorizes a later open.

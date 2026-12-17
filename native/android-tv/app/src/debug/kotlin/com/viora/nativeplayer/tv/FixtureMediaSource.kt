@@ -50,7 +50,11 @@ internal class FixtureMediaSource(
     // so it can cancel a blocked request without retiring the whole receipt.
     private val io = Any()
 
-    init { require(provider.hasPlaybackReceipt(receipt)) { "Synthetic media receipt is not current" } }
+    private val total = try {
+        provider.fixtureMediaLength(receipt)
+    } catch (failure: ProviderFailure) {
+        throw IllegalStateException("Synthetic media receipt unavailable: " + failure.problem.name)
+    }
 
     fun mediaSource(): MediaSource = ProgressiveMediaSource.Factory(this)
         .setContinueLoadingCheckIntervalBytes(WINDOW_BYTES.toInt())
@@ -87,9 +91,9 @@ internal class FixtureMediaSource(
                 throw IOException("Synthetic media open rejected")
             if (!fixtureAllowsExtractorHeaders(dataSpec.httpRequestHeaders))
                 throw IOException("Synthetic media extractor headers rejected")
-            if (dataSpec.position !in 0L..FixtureMediaRange.TOTAL)
+            if (dataSpec.position !in 0L..total)
                 throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
-            val available = FixtureMediaRange.TOTAL - dataSpec.position
+            val available = total - dataSpec.position
             val requested = dataSpec.length
             val unbounded = requested == C.LENGTH_UNSET.toLong()
             val count = if (unbounded) available else minOf(requested, available)

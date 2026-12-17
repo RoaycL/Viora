@@ -20,9 +20,9 @@ import java.util.function.BooleanSupplier;
 /** Tests the real Debug catalog and normal PlaybackActivity, with a fixture-only token. */
 @androidx.annotation.OptIn(markerClass = UnstableApi.class)
 final class HttpsCatalogSmoke {
-    static void run(Instrumentation ins, String port, String cert) throws Exception {
+    static void run(Instrumentation ins, String port, String cert, boolean verified) throws Exception {
         var host = HttpsDecodeSmoke.fixtureHost(port, cert);
-        String action = FixtureCatalogActivity.prepareFixtureLaunch(host.port(), host.anchor());
+        String action = FixtureCatalogActivity.prepareFixtureLaunch(host.port(), host.anchor(), verified);
         Activity shelf = ins.startActivitySync(new Intent(ins.getTargetContext(), FixtureCatalogActivity.class)
                 .setAction(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
         var playback = new AtomicReference<Activity>();

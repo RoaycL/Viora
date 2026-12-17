@@ -306,9 +306,9 @@ fi
 # The host independently witnesses authenticated bytes in each phase.
 verify_https_phase() (
   trap - EXIT
-  local mode=$1 work host_pid= media_port= cert= mapped=false
-  local phase deadline first second
-  local -a host_args=()
+  local mode=$1 profile=$2 work host_pid= media_port= cert= mapped=false
+  local phase deadline first second verified_marker=
+  local -a host_args=() instrument_args=()
   case "$mode" in
     decode)
       phase=httpsDecodePhase
@@ -325,7 +325,17 @@ verify_https_phase() (
       ;;
     *) exit 1 ;;
   esac
-  work=$(mktemp -d "$RUNNER_TEMP/viora-https-$mode-$variant.XXXXXX") || exit 1
+  case "$profile" in
+    fixed) ;;
+    verified)
+      host_args+=(--verified)
+      instrument_args+=(-e vioraVerifiedLease 1)
+      if [[ $mode == decode ]]; then verified_marker=viora_https_verified_lease=decoder
+      else verified_marker=viora_https_verified_lease=catalog; fi
+      ;;
+    *) exit 1 ;;
+  esac
+  work=$(mktemp -d "$RUNNER_TEMP/viora-https-$mode-$profile-$variant.XXXXXX") || exit 1
   clean_https() {
     local status=$?
     trap - EXIT
@@ -380,7 +390,7 @@ PY
   fi
   local rc=0 host_rc=0
   adb_tv "$deadline" shell am instrument -w -r -e "$phase" verify \
-    -e vioraHttpsPort "$media_port" -e vioraHttpsCert "$cert" \
+    -e vioraHttpsPort "$media_port" -e vioraHttpsCert "$cert" "${instrument_args[@]}" \
     com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke 2>&1 |
     tr -d '\r' | tee "$work/instrument.txt" || rc=$?
   # TERM asks the fixture to publish its verdict; its own deadline bounds wait.
@@ -397,7 +407,12 @@ PY
     adb_tv 8 logcat -d -t 200 -s VioraTvSmoke AndroidRuntime TestRunner VioraTV MediaCodec ExoPlayerImpl >&2 || true
     exit 1
   fi
-  python3 - "$work/host.jsonl" "$mode" <<'PY' || exit 1
+  if [[ -n $verified_marker ]] &&
+     [[ $(grep -Fxc "INSTRUMENTATION_RESULT: $verified_marker" "$work/instrument.txt" || true) != 1 ]]; then
+    echo "TV HTTPS fixture $mode did not demonstrate a verified representation ($variant)." >&2
+    exit 1
+  fi
+  python3 - "$work/host.jsonl" "$mode" "$profile" <<'PY' || exit 1
 import json
 import sys
 
@@ -407,27 +422,37 @@ with open(sys.argv[1], encoding='ascii') as report:
     assert not report.read(1)
 assert summary['passed'] is True
 assert type(summary['rejected']) is int and summary['rejected'] == 0
+verified = sys.argv[3] == 'verified'
+representation_size = 847_766 if verified else 847_742
+if verified:
+    assert summary['verified'] is True
+    assert type(summary['probes']) is int and summary['probes'] == 1
+    assert type(summary['representation_size']) is int and summary['representation_size'] == representation_size
 if sys.argv[2] == 'decode':
     assert summary['metadata_complete'] is True and summary['seek_marked'] is True
     assert all(type(summary[k]) is int for k in ('pre_seek_ranges', 'post_seek_ranges', 'seek_offset'))
     assert 0 < summary['pre_seek_ranges'] and 0 < summary['post_seek_ranges']
-    assert 650_000 <= summary['seek_offset'] < 847_742
+    assert 650_000 <= summary['seek_offset'] < representation_size
     print('VIORA_TV_HTTPS_HOST: fresh authenticated bytes after seek verified.')
 elif sys.argv[2] == 'catalog':
     expected = {'views': 1, 'pages': 2, 'rows': 3, 'terminal_status': 200, 'metadata': 1}
     assert summary['catalog'] == 'playback'
     assert all(type(summary[k]) is int and summary[k] == v for k, v in expected.items())
     ranges, fresh = summary['media_ranges'], summary['fresh_bytes']
-    assert type(ranges) is int and type(fresh) is int and 1 <= ranges <= fresh <= 847_742
+    assert type(ranges) is int and type(fresh) is int and 1 <= ranges <= fresh <= representation_size
     print('VIORA_TV_HTTPS_CATALOG_HOST: complete browsing, exact version and fresh authenticated bytes verified.')
 else:
     raise SystemExit('Unknown TV HTTPS phase')
 PY
-  if [[ $mode == decode ]]; then
+  if [[ $profile == verified ]]; then
+    printf 'TV HTTPS verified representation: %s and independent host evidence passed (%s).\n' "$mode" "$variant"
+  elif [[ $mode == decode ]]; then
     printf 'TV HTTPS media: native video frames before and after seek passed (%s).\n' "$variant"
   else
     printf 'TV HTTPS catalog: explicit version, native frame, and return focus passed (%s).\n' "$variant"
   fi
 )
-verify_https_phase decode || exit 1
-verify_https_phase catalog || exit 1
+verify_https_phase decode fixed || exit 1
+verify_https_phase catalog fixed || exit 1
+verify_https_phase decode verified || exit 1
+verify_https_phase catalog verified || exit 1

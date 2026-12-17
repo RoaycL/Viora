@@ -48,6 +48,7 @@ import javax.net.ssl.TrustManagerFactory;
 /** Device-side smoke against the caller's local, synthetic TLS host only. */
 @androidx.annotation.OptIn(markerClass = UnstableApi.class)
 final class HttpsDecodeSmoke {
+    private static final long VERIFIED_TOTAL = 847_766L;
     private static final long SEEK_MS = 6_500L;
     private static final long SEEK_BYTE_FLOOR = 650_000L;
 
@@ -106,19 +107,24 @@ final class HttpsDecodeSmoke {
         return new FixtureHost(port, anchor);
     }
 
-    static void run(Instrumentation ins, String portArg, String certArg) throws Exception {
+    static void run(Instrumentation ins, String portArg, String certArg, boolean verified) throws Exception {
         var host = fixtureHost(portArg, certArg);
         int port = host.port();
         var anchor = host.anchor();
         String origin = "https://127.0.0.1:" + port;
-        var provider = new HttpsProvider("fixture-tv-decoder", 7_000L, new HttpsProvider.Loopback(port, anchor));
+        var provider = new HttpsProvider("fixture-tv-decoder", 7_000L, new HttpsProvider.Loopback(port, anchor, verified));
         try {
             var discovery = provider.discover(origin + "/fixture", 1);
             var account = provider.login(discovery, "fixture-user-tv", "fixture-password-tv".toCharArray());
             var receipt = provider.playbackInfo(account, "film-tv", "clip-tv");
+            // Capture before an observer, DataSource or Media3 player exists.
+            // No discovery/probe byte can count as decoded or seek evidence.
+            if (verified) provider.captureFixtureRepresentation(receipt);
+            long expectedTotal = verified ? VERIFIED_TOTAL : FixtureMediaRange.TOTAL;
+            check(provider.fixtureMediaLength(receipt) == expectedTotal, "wrong synthetic representation size");
             var trace = new Evidence();
             try (var source = new FixtureMediaSource(provider, receipt, trace)) {
-                assertInertAndEof(source);
+                assertInertAndEof(source, expectedTotal);
                 play(ins, source, trace, origin, anchor);
             }
         } finally {
@@ -126,7 +132,7 @@ final class HttpsDecodeSmoke {
         }
     }
 
-    private static void assertInertAndEof(FixtureMediaSource factory) throws IOException {
+    private static void assertInertAndEof(FixtureMediaSource factory, long total) throws IOException {
         var source = factory.createDataSource();
         try {
             try {
@@ -136,13 +142,13 @@ final class HttpsDecodeSmoke {
                 check(source.getUri() == null, "invalid request left a media source open");
             }
             long count = source.open(new DataSpec.Builder().setUri(FixtureMediaSource.URI)
-                    .setPosition(FixtureMediaRange.TOTAL).build());
+                    .setPosition(total).build());
             var one = new byte[1];
             check(count == 0L && source.read(one, 0, 0) == 0 &&
                     source.read(one, 0, 1) == C.RESULT_END_OF_INPUT, "wrong synthetic DataSource EOF");
             source.close();
             long icy = source.open(new DataSpec.Builder().setUri(FixtureMediaSource.URI)
-                    .setPosition(FixtureMediaRange.TOTAL).setFlags(6)
+                    .setPosition(total).setFlags(6)
                     .setHttpRequestHeaders(Map.of("Icy-MetaData", "1")).build());
             check(icy == 0L && source.read(one, 0, 1) == C.RESULT_END_OF_INPUT,
                     "inert source rejected the exact pinned extractor hint");
@@ -152,7 +158,7 @@ final class HttpsDecodeSmoke {
                     Map.of("Authorization", "not-forwarded"))) {
                 try {
                     source.open(new DataSpec.Builder().setUri(FixtureMediaSource.URI)
-                            .setPosition(FixtureMediaRange.TOTAL).setHttpRequestHeaders(bad).build());
+                            .setPosition(total).setHttpRequestHeaders(bad).build());
                     throw new IllegalStateException("unapproved DataSpec headers were accepted");
                 } catch (IOException expected) {
                     check(source.getUri() == null, "unapproved DataSpec headers left a source open");
@@ -161,13 +167,13 @@ final class HttpsDecodeSmoke {
                 }
             }
             long bound = source.open(new DataSpec.Builder().setUri(FixtureMediaSource.URI)
-                    .setPosition(FixtureMediaRange.TOTAL).setLength(17).build());
+                    .setPosition(total).setLength(17).build());
             check(bound == 17 && source.read(one, 0, 1) == C.RESULT_END_OF_INPUT,
                     "bounded DataSource open didn't report request length and EOF");
             source.close();
             try {
                 source.open(new DataSpec.Builder().setUri(FixtureMediaSource.URI)
-                        .setPosition(FixtureMediaRange.TOTAL + 1).build());
+                        .setPosition(total + 1).build());
                 throw new IllegalStateException("DataSource admitted a position past EOF");
             } catch (IOException expected) {
                 check(DataSourceException.isCausedByPositionOutOfRange(expected), "wrong DataSource position error");

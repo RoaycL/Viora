@@ -94,7 +94,8 @@ class HttpsProviderTest {
         private val server = HttpsServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val base = "https://127.0.0.1:" + server.address.port
         private val local = HttpsProvider.Loopback(server.address.port, keys.getCertificate("host") as X509Certificate)
-        fun client(ms: Long = 5_000) = HttpsProvider("synthetic", ms, local)
+        fun client(ms: Long = 5_000, verified: Boolean = false) =
+            HttpsProvider("synthetic", ms, HttpsProvider.Loopback(local.port, local.anchor, verified))
 
         init {
             val factory = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
@@ -667,6 +668,103 @@ class HttpsProviderTest {
         assertTrue(api.hasPlaybackReceipt(latest))
     }
 
+
+    private fun negotiatedReply(
+        exchange: HttpExchange, first: Int, last: Int, bytes: ByteArray,
+        tag: String = "\"other,representation!\"", total: Int = bytes.size,
+    ) {
+        exchange.responseHeaders.set("ETag", tag)
+        exchange.responseHeaders.set("Content-Type", "video/mp4")
+        exchange.responseHeaders.set("Content-Range", "bytes $first-$last/$total")
+        exchange.responseHeaders.set("Connection", "close")
+        exchange.sendResponseHeaders(206, (last - first + 1).toLong())
+        exchange.responseBody.write(bytes, first, last - first + 1)
+    }
+
+    @Test fun verifiedCaptureAndDecoderReadsHaveSeparateWireAuthorityAndUseNegotiatedLength() =
+        Server().use { host -> host.client(verified = true).use { api ->
+            val receipt = rangeScope(host, api)
+            val media = fixtureMedia + byteArrayOf(101, 102, 103)
+            val tag = "\"other,representation!\""
+            host.rangeResponse = { request ->
+                val range = request.requestHeaders.getFirst("Range")
+                val (first, last) = range.removePrefix("bytes=").split('-').map(String::toInt)
+                negotiatedReply(request, first, last, media, tag)
+            }
+            val before = host.calls.size
+            fails(Problem.STALE) { api.fixtureMediaLength(receipt) }
+            fails(Problem.STALE) { api.readFixtureRange(receipt, 0, 31) }
+            fails(Problem.STALE) { api.captureFixtureRepresentation(HttpsProvider.PlaybackReceipt()) }
+            assertEquals(before, host.calls.size)
+            api.captureFixtureRepresentation(receipt)
+            assertEquals(media.size.toLong(), api.fixtureMediaLength(receipt))
+            assertEquals(before + 1, host.calls.size)
+            fails(Problem.STALE) { api.captureFixtureRepresentation(receipt) }
+            assertArrayEquals(media.copyOfRange(0, 32), api.readFixtureRange(receipt, 0, 31))
+            assertArrayEquals(byteArrayOf(101, 102, 103),
+                api.readFixtureRange(receipt, fixtureMedia.size.toLong(), media.lastIndex.toLong()))
+            assertEquals(before + 3, host.calls.size)
+            val requests = host.headers.drop(before)
+            assertEquals(listOf("bytes=0-0", "bytes=0-31", "bytes=${fixtureMedia.size}-${media.lastIndex}"),
+                requests.map { it["Range"]!!.single() })
+            assertEquals(listOf(null, tag, tag), requests.map { it["If-Range"]?.single() })
+            assertTrue(requests.all { it["X-Emby-Token"]!!.single() == "ticket.T1" })
+            assertTrue(requests.all { it["Icy-MetaData"] == null && it["Cookie"] == null })
+        } }
+
+    @Test fun failedVerifiedCaptureNeverFallsBackOrAllowsAnotherAttemptForThatReceipt() =
+        Server().use { host -> host.client(verified = true).use { api ->
+            val receipt = rangeScope(host, api)
+            host.rangeResponse = { negotiatedReply(it, 0, 0, fixtureMedia, "W/\"not-strong\"") }
+            fails(Problem.MALFORMED) { api.captureFixtureRepresentation(receipt) }
+            assertTrue(!api.hasPlaybackReceipt(receipt))
+            fails(Problem.STALE) { api.captureFixtureRepresentation(receipt) }
+            fails(Problem.STALE) { api.readFixtureRange(receipt, 0, 7) }
+            assertEquals(1, host.calls.count { "/stream.mp4?" in it })
+        } }
+
+    @Test fun verifiedReadRetiresOnSameLengthChangedRepresentationWithoutFallback() =
+        Server().use { host -> host.client(verified = true).use { api ->
+            val receipt = rangeScope(host, api)
+            host.rangeResponse = { request ->
+                if (request.requestHeaders.getFirst("If-Range") == null)
+                    negotiatedReply(request, 0, 0, fixtureMedia)
+                else negotiatedReply(request, 0, 31, fixtureMedia, "\"changed\"")
+            }
+            api.captureFixtureRepresentation(receipt)
+            fails(Problem.MALFORMED) { api.readFixtureRange(receipt, 0, 31) }
+            fails(Problem.STALE) { api.fixtureMediaLength(receipt) }
+            fails(Problem.STALE) { api.readFixtureRange(receipt, 0, 31) }
+            assertEquals(2, host.calls.count { "/stream.mp4?" in it })
+        } }
+
+    @Test fun revokedInFlightCaptureMayNotPublishOrRestoreAReplacementOwner() =
+        Server().use { host -> host.client(verified = true).use { api ->
+            val receipt = rangeScope(host, api)
+            val started = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            host.rangeResponse = {
+                started.countDown()
+                release.await(4, SECONDS)
+                try { negotiatedReply(it, 0, 0, fixtureMedia) } catch (_: IOException) { }
+            }
+            val pending = CompletableFuture.runAsync {
+                fails(Problem.STALE) { api.captureFixtureRepresentation(receipt) }
+            }
+            try {
+                assertTrue(started.await(4, SECONDS))
+                fails(Problem.STALE) { api.captureFixtureRepresentation(receipt) }
+                api.revokeFixtureReceipt(receipt)
+            } finally {
+                release.countDown()
+            }
+            pending.get(5, SECONDS)
+            val next = rangeScope(host, api)
+            api.revokeFixtureReceipt(receipt)
+            assertTrue(api.hasPlaybackReceipt(next))
+            fails(Problem.STALE) { api.fixtureMediaLength(receipt) }
+            assertEquals(1, host.calls.count { "/stream.mp4?" in it })
+        } }
 
     private fun catalogFixture(host: Server, provider: Int = 1): (String) -> Reply {
         val prefix = "/fixture" + if (provider == 1) "/emby" else ""

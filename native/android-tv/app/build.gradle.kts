@@ -17,6 +17,9 @@ android {
     }
 
     sourceSets.getByName("main").jniLibs.directories.add(layout.buildDirectory.dir("viora-rust/jniLibs").get().asFile.absolutePath)
+    sourceSets.getByName("debug").jniLibs.directories.add(
+        layout.buildDirectory.dir("viora-rust/debugJniLibs").get().asFile.absolutePath
+    )
 
     sourceSets.getByName("androidTest").assets.directories.add(
         layout.projectDirectory.dir("../../fixtures/media").asFile.absolutePath
@@ -55,6 +58,18 @@ val verifyVioraRustCore by tasks.registering {
 }
 tasks.named("preBuild") { dependsOn(verifyVioraRustCore) }
 
+val verifyVioraDebugFixtureJni by tasks.registering {
+    doLast {
+        for (abi in listOf("arm64-v8a", "armeabi-v7a", "x86_64")) {
+            val bridge = layout.buildDirectory.file("viora-rust/debugJniLibs/$abi/libviora_verified_fixture.so").get().asFile
+            check(bridge.isFile && bridge.length() > 0) {
+                "Missing Viora Debug fixture bridge for $abi. Run scripts/native/build-tv-rust.sh before Gradle."
+            }
+        }
+    }
+}
+tasks.matching { it.name == "preDebugBuild" }.configureEach { dependsOn(verifyVioraDebugFixtureJni) }
+
 // Linux host unit tests use precisely the same byte-array JNI adapter and
 // Rust path planners as TV. Never put the host shim inside the APK.
 val buildProviderTestBridge by tasks.registering(Exec::class) {
@@ -62,11 +77,13 @@ val buildProviderTestBridge by tasks.registering(Exec::class) {
     val host = core.dir("target/release")
     val jdk = file(System.getProperty("java.home")).resolve("include")
     val output = layout.buildDirectory.file("viora-rust/host/libviora_paths.so").get().asFile
-    inputs.files(core.file("src/favorite_jni.c"), core.file("include/viora_core.h"), host.file("libviora_core.so"))
+    inputs.files(core.file("src/favorite_jni.c"), core.file("src/verified_fixture_jni.c"),
+        core.file("include/viora_core.h"), host.file("libviora_core.so"))
     outputs.file(output)
     commandLine(
         "cc", "-std=c11", "-fPIC", "-shared", "-Wl,-z,defs", "-I$jdk", "-I$jdk/linux",
         "-I" + core.dir("include").asFile, core.file("src/favorite_jni.c").asFile,
+        core.file("src/verified_fixture_jni.c").asFile,
         "-L" + host.asFile, "-Wl,-rpath," + host.asFile, "-lviora_core", "-o", output,
     )
 }
