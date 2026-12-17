@@ -85,6 +85,7 @@ internal object SubtitleShortcutSmoke {
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         .putExtra(VIDEO_URI, Uri.fromFile(media.toFile()).toString())
                         .putExtra(PREVIEW_RESUME_TICKS, 0L))
+                    var sidecars: SubtitleCueEventProbe? = null
                     try {
                         val video = activity.findViewById<PlayerView>(R.id.video)
                         await("focused synthetic picture") {
@@ -98,6 +99,7 @@ internal object SubtitleShortcutSmoke {
                             check(ui { before == player.trackSelectionParameters }) { "C changed a video without text" }
                         }
                         ui {
+                            if (first) sidecars = runCatching { SubtitleCueEventProbe.attach(player, captions) }.getOrNull()
                             player.setMediaItem(checkNotNull(player.currentMediaItem)
                                 .buildUpon().setSubtitleConfigurations(captions).build())
                             player.prepare()
@@ -105,10 +107,13 @@ internal object SubtitleShortcutSmoke {
                         }
                         val stage = if (first) "initial" else "reopened"
                         awaitOffOnPicture(stage, activity, video, player)
-                        if (first) verifyC(activity, video, player)
+                        if (first) verifyC(activity, video, player, sidecars)
                         check(Files.readAllBytes(setting).contentEquals(saved)) { "C changed the persisted preset" }
                     } finally {
-                        ui(activity::finish)
+                        ui {
+                            runCatching { sidecars?.detach() }
+                            activity.finish()
+                        }
                         ins.waitForIdleSync()
                     }
                 }
@@ -118,7 +123,9 @@ internal object SubtitleShortcutSmoke {
             }
         }
 
-        private fun verifyC(activity: android.app.Activity, video: PlayerView, player: Player) {
+        private fun verifyC(
+            activity: android.app.Activity, video: PlayerView, player: Player, sidecars: SubtitleCueEventProbe?,
+        ) {
             var seek = false
             val beforePause = ui {
                 player.addListener(object : Player.Listener {
@@ -196,7 +203,9 @@ internal object SubtitleShortcutSmoke {
             }
             val beforeResume = ui { describeC(activity, video, player, seek).also { player.play() } }
             val resumeCue = CueTrace()
-            await("selected caption yielded a real Media3 cue", { "; beforeResume=$beforeResume; $resumeCue" }) {
+            await("selected caption yielded a real Media3 cue", {
+                "; beforeResume=$beforeResume; $resumeCue; ${eventDetail(sidecars, ordered.first())}"
+            }) {
                 val chosen = ordered.first()
                 val cues = player.currentCues.cues
                 val match = cues.any { it.text?.toString()?.equals("TV-${chosen.language}", ignoreCase = true) == true }
@@ -209,7 +218,9 @@ internal object SubtitleShortcutSmoke {
             val (playingAt, pressAt) = ui { player.currentPosition to SystemClock.elapsedRealtime() }
             pressC()
             val nextCue = CueTrace()
-            await("playing C kept its timeline and produced the next subtitle cue", { "; $nextCue" }) {
+            await("playing C kept its timeline and produced the next subtitle cue", {
+                "; $nextCue; ${eventDetail(sidecars, ordered[1])}"
+            }) {
                 val chosen = ordered[1]
                 val advance = player.currentPosition - playingAt
                 val elapsed = SystemClock.elapsedRealtime() - pressAt
@@ -239,6 +250,10 @@ internal object SubtitleShortcutSmoke {
             press(KeyEvent.KEYCODE_BACK)
             await("existing Media3 popup closed") { !popup() }
         }
+
+        private fun eventDetail(sidecars: SubtitleCueEventProbe?, chosen: Text): String =
+            runCatching { ui { sidecars?.summary(chosen.group.getFormat(chosen.index).id) } }
+                .getOrNull() ?: "sidecarEventsUnavailable"
 
         // Fixed bounded fields from the owned fixture, never track names or URIs.
         private fun describeC(activity: android.app.Activity, video: PlayerView, player: Player, seek: Boolean) =

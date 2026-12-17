@@ -37,6 +37,8 @@ final class AudioSwitchSmoke {
     private final Activity owner;
     private final PlayerView video;
     private boolean sought;
+    private int internalPositionChanges;
+    private long lastInternalPositionDeltaMs;
     private String alternate;
     private String details;
 
@@ -64,6 +66,10 @@ final class AudioSwitchSmoke {
                 @Override public void onPositionDiscontinuity(Player.PositionInfo oldPosition,
                         Player.PositionInfo newPosition, int reason) {
                     if (reason == Player.DISCONTINUITY_REASON_SEEK) sought = true;
+                    if (reason == Player.DISCONTINUITY_REASON_INTERNAL) {
+                        internalPositionChanges = Math.min(99, internalPositionChanges + 1);
+                        lastInternalPositionDeltaMs = boundedDrift(newPosition.positionMs - oldPosition.positionMs);
+                    }
                 }
             });
         });
@@ -201,10 +207,12 @@ final class AudioSwitchSmoke {
     private String describeAudio(ExoPlayer player, long pausedAt) {
         try {
             String requested = requestedAudio(player);
-            if (requested == null) requested = "none";
-            else if (!"en".equals(requested) && !"ja".equals(requested)) requested = "other";
-            long driftMs = Math.max(-10_001, Math.min(10_001, player.getCurrentPosition() - pausedAt));
-            return "requested=" + requested + " driftMs=" + driftMs +
+            var format = player.getAudioFormat();
+            String active = format == null ? null : language(format.language);
+            long driftMs = boundedDrift(player.getCurrentPosition() - pausedAt);
+            return "requested=" + ownedAudioLabel(requested) + " active=" + ownedAudioLabel(active) +
+                    " driftMs=" + driftMs + " internalPositionChanges=" + internalPositionChanges +
+                    " lastInternalDeltaMs=" + lastInternalPositionDeltaMs +
                     " state=" + Math.max(0, Math.min(4, player.getPlaybackState())) +
                     " playWhenReady=" + player.getPlayWhenReady() + " playing=" + player.isPlaying() +
                     " seek=" + sought + " picture=" + video.isFocused() + " window=" + owner.hasWindowFocus() +
@@ -214,6 +222,15 @@ final class AudioSwitchSmoke {
         } catch (RuntimeException unavailable) {
             return "unavailable";
         }
+    }
+
+    private static long boundedDrift(long deltaMs) {
+        return Math.max(-10_001, Math.min(10_001, deltaMs));
+    }
+
+    private static String ownedAudioLabel(String code) {
+        if (code == null) return "none";
+        return "en".equals(code) || "ja".equals(code) ? code : "other";
     }
 
     private boolean pausedPicture(ExoPlayer player, long pausedAt) {
