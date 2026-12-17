@@ -92,8 +92,32 @@ function Get-Control($Root, $Type, [string]$Name = '', [string]$AutomationId = '
     if ($items.Count -gt 1) { throw 'Ambiguous automation target.' }
     if ($items.Count -eq 1 -and $items[0].Current.IsEnabled -and -not $items[0].Current.IsOffscreen) { return $items[0] }
 }
-function Invoke-Button($Control) {
-    $Control.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+function Has-ExactButtonFocus([IntPtr]$Window, $Control, [string]$Identity) {
+    $focused = [Windows.Automation.AutomationElement]::FocusedElement
+    return $null -ne $focused -and ($focused.GetRuntimeId() -join ',') -ceq $Identity -and
+        $Control.Current.HasKeyboardFocus -and $Control.Current.IsEnabled -and
+        -not $Control.Current.IsOffscreen -and [WindowsReleaseDesktop]::GetForegroundWindow() -eq $Window
+}
+function Activate-Button([string]$Step, [IntPtr]$Window, $Control, [IntPtr]$DialogOwner = [IntPtr]::Zero) {
+    Write-Host "Release UI: $Step (single focused keyboard activation)"
+    if (-not [WindowsReleaseDesktop]::InputTarget($Window, $appPid, $DialogOwner)) {
+        throw "Unexpected target ownership: $Step."
+    }
+    $null = [WindowsReleaseDesktop]::SetForegroundWindow($Window)
+    $null = Wait-For "$Step foreground" 3000 {
+        [WindowsReleaseDesktop]::GetForegroundWindow() -eq $Window
+    }
+    $runtimeId = $Control.GetRuntimeId() -join ','
+    if (-not $runtimeId) { throw "Missing accessibility identity: $Step." }
+    try { $Control.SetFocus() }
+    catch { throw "Could not focus scoped button: $Step (HRESULT $($_.Exception.GetBaseException().HResult)). No key sent." }
+    $null = Wait-For "$Step exact button focus" 3000 {
+        Has-ExactButtonFocus $Window $Control $runtimeId
+    }
+    if (-not (Has-ExactButtonFocus $Window $Control $runtimeId)) { throw "Focus changed before activation: $Step." }
+    # Cross-process Invoke returned E_FAIL on the hosted WinUI runner. Use
+    # exactly one ordinary key press after focus; never retry an uncertain press.
+    [WindowsReleaseDesktop]::ActivateFocusedButton($Window, $appPid, $DialogOwner)
 }
 function Select-OwnedFile([IntPtr]$Owner, [IntPtr[]]$Before, [string]$Path) {
     if (-not [WindowsReleaseDesktop]::Owns($Owner, $appPid)) { throw 'File picker owner is not the verified native app.' }
@@ -106,6 +130,7 @@ function Select-OwnedFile([IntPtr]$Owner, [IntPtr[]]$Before, [string]$Path) {
         if ($candidates.Count -gt 1) { throw 'Ambiguous owned file picker.' }
         if ($candidates.Count -eq 1) { $candidates[0] }
     }
+    Write-Host 'Release UI: owner-bound picker found; resolve exact file controls'
     $pickerUi = [Windows.Automation.AutomationElement]::FromHandle($picker)
     $name = Wait-For 'owned File name editor' 5000 {
         $edit = [Windows.Automation.ControlType]::Edit
@@ -123,11 +148,12 @@ function Select-OwnedFile([IntPtr]$Owner, [IntPtr[]]$Before, [string]$Path) {
         Get-Control $pickerUi ([Windows.Automation.ControlType]::SplitButton) 'Open' '1'
     }
     $value = $name.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
-    $value.SetValue($Path)
+    try { $value.SetValue($Path) }
+    catch { throw "Could not set the synthetic path in the scoped picker (HRESULT $($_.Exception.GetBaseException().HResult))." }
     if ($value.Current.Value -cne $Path -or -not [WindowsReleaseDesktop]::OwnedDialog($picker, $Owner)) {
         throw 'Synthetic path was not confirmed in the owned picker.'
     }
-    Invoke-Button $choose
+    Activate-Button 'accept synthetic path in owned picker' $picker $choose $Owner
     $null = Wait-For 'file picker dismissed' 8000 { $picker -notin [WindowsReleaseDesktop]::Windows() }
 }
 function Wait-Color([char]$Color, [int]$Time) {
@@ -144,7 +170,8 @@ function Assert-Stationary([char]$Color, [int]$Ms) {
 }
 
 function Open-SeekSettings {
-    Invoke-Button (Wait-For 'native Settings tab' 5000 { Get-Control $shellUi $button '设置' })
+    $settings = Wait-For 'native Settings tab' 5000 { Get-Control $shellUi $button '设置' }
+    Activate-Button 'native Settings tab' $shell $settings
     $null = Wait-For 'seek import button on Settings' 5000 { Get-Control $shellUi $button '导入快进 / 快退步长' }
 }
 function Wait-SelectedStep([int]$Seconds) {
@@ -155,7 +182,8 @@ function Wait-SelectedStep([int]$Seconds) {
 }
 function Open-SeekImportPreview([string]$Plan) {
     $initial = [WindowsReleaseDesktop]::Windows()
-    Invoke-Button (Wait-For 'seek import button ready' 5000 { Get-Control $shellUi $button '导入快进 / 快退步长' })
+    $import = Wait-For 'seek import button ready' 5000 { Get-Control $shellUi $button '导入快进 / 快退步长' }
+    Activate-Button 'open native seek import picker' $shell $import
     Select-OwnedFile $shell $initial $Plan
     $null = Wait-For 'visible old and new seek values in the native review dialog' 5000 {
         $condition = [Windows.Automation.PropertyCondition]::new(
@@ -221,11 +249,16 @@ try {
             Wait-SelectedStep 10
             Open-SeekImportPreview $plan
             Assert-NoSeekWrite $roots
-            $null = Wait-For 'Cancel owns default dialog focus without test intervention' 3000 {
-                $cancel = Get-Control $shellUi $button '取消'
-                if ($cancel) {
-                    $cancel.Current.HasKeyboardFocus -and [WindowsReleaseDesktop]::GetForegroundWindow() -eq $shell
+            Write-Host 'Release UI: verify untouched default Cancel then press Enter'
+            $cancel = Wait-For 'Cancel owns default dialog focus without test intervention' 3000 {
+                $candidate = Get-Control $shellUi $button '取消'
+                if ($candidate -and (Has-ExactButtonFocus $shell $candidate ($candidate.GetRuntimeId() -join ','))) {
+                    $candidate
                 }
+            }
+            $cancelId = $cancel.GetRuntimeId() -join ','
+            if (-not $cancelId -or -not (Has-ExactButtonFocus $shell $cancel $cancelId)) {
+                throw 'Default Cancel focus changed before Enter.'
             }
             [WindowsReleaseDesktop]::SeekImportEnter($shell, $appPid)
             $null = Wait-For 'default Enter cancels seek import' 5000 {
@@ -236,7 +269,8 @@ try {
 
             Open-SeekImportPreview $plan
             Assert-NoSeekWrite $roots
-            Invoke-Button (Wait-For 'explicit seek import confirmation' 5000 { Get-Control $shellUi $button '导入' })
+            $confirm = Wait-For 'explicit seek import confirmation' 5000 { Get-Control $shellUi $button '导入' }
+            Activate-Button 'explicit seek import confirmation' $shell $confirm
             $null = Wait-For 'native seek saved-and-reread confirmation' 5000 {
                 Get-Control $shellUi ([Windows.Automation.ControlType]::Text) '已导入 15 秒，下次打开视频时生效。'
             }
@@ -269,25 +303,30 @@ try {
         $button = [Windows.Automation.ControlType]::Button
         $open = Wait-For 'Home Open Video button' 5000 { Get-Control $shellUi $button '打开视频' }
         $initial = [WindowsReleaseDesktop]::Windows()
-        Invoke-Button $open
+        Activate-Button 'Home Open Video' $shell $open
+        Write-Host 'Release UI: wait for player and owner-bound system picker'
         $player = Wait-For 'native player window' 10000 { Get-ExactWindow 'Viora · 本地播放预览' }
         if ($player -eq $shell) { throw 'Expected the separate native player.' }
         Select-OwnedFile $player $initial $sample
         $null = [WindowsReleaseDesktop]::ShowWindow($player, 3)
         $null = [WindowsReleaseDesktop]::SetForegroundWindow($player)
+        Write-Host 'Release UI: verify visible playback chapters'
         Wait-Color 'B' 8000
         Wait-Color 'G' 4000
+        Write-Host 'Release UI: verify a stationary chapter after pause'
         [WindowsReleaseDesktop]::Key($player, $appPid, 0x4b) # K: actual Release pause.
         Assert-Stationary 'G' 3450 # Green is only 3 seconds at natural playback.
+        Write-Host 'Release UI: seek at 80 percent and verify a new stationary chapter'
         [WindowsReleaseDesktop]::Key($player, $appPid, 0x38) # 8: seek to 80% (11.2s).
         Wait-Color 'R' 5000
         Assert-Stationary 'R' 2250 # Red is only 2 seconds, seek must remain paused.
         $playerUi = [Windows.Automation.AutomationElement]::FromHandle($player)
         $close = Wait-For 'Close Video control enabled' 3000 { Get-Control $playerUi $button '关闭视频' }
-        Invoke-Button $close
+        Activate-Button 'Close Video' $player $close
         $null = Wait-For 'player returned to file prompt' 5000 {
             Get-Control $playerUi ([Windows.Automation.ControlType]::Text) '已关闭。按 Ctrl + O 重新选择视频。'
         }
+        Write-Host 'Release UI: close owned player and return to Home'
         if (-not [WindowsReleaseDesktop]::Close($player, $appPid)) { throw 'Could not close owned player.' }
         $null = Wait-For 'return to same Home window' 5000 {
             $player -notin [WindowsReleaseDesktop]::Windows() -and

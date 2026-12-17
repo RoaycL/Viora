@@ -24,6 +24,18 @@ public static class WindowsReleaseDesktop
     private struct Point { public int X, Y; }
     [StructLayout(LayoutKind.Sequential)]
     private struct Rect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KeyData { public ushort Key, Scan; public uint Flags, Time; public UIntPtr Extra; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MouseData { public int X, Y; public uint Data, Flags, Time; public UIntPtr Extra; }
+    [StructLayout(LayoutKind.Explicit)]
+    private struct InputData
+    {
+        [FieldOffset(0)] public KeyData Key;
+        [FieldOffset(0)] public MouseData Mouse; // Sets the native union size/alignment.
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Input { public uint Type; public InputData Data; }
     private delegate bool Enumerate(IntPtr hwnd, IntPtr unused);
     [DllImport("kernel32", SetLastError = true)]
     private static extern uint ResumeThread(IntPtr t);
@@ -55,7 +67,9 @@ public static class WindowsReleaseDesktop
     [DllImport("user32")] private static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32")] private static extern IntPtr GetDC(IntPtr hwnd);
     [DllImport("user32")] private static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
-    [DllImport("user32")] private static extern void keybd_event(byte key, byte scan, int flags, IntPtr extra);
+    [DllImport("user32", SetLastError = true)]
+    private static extern uint SendInput(uint count, [In] Input[] inputs, int size);
+    [DllImport("user32")] private static extern short GetAsyncKeyState(int key);
     [DllImport("gdi32")] private static extern uint GetPixel(IntPtr dc, int x, int y);
     [DllImport("user32")] private static extern IntPtr OpenInputDesktop(int flags, bool inherit, int access);
     [DllImport("user32")] private static extern bool CloseDesktop(IntPtr desktop);
@@ -187,23 +201,47 @@ public static class WindowsReleaseDesktop
         return Owns(hwnd, pid) && PostMessage(hwnd, 0x10, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
     }
 
+    public static bool InputTarget(IntPtr hwnd, int pid, IntPtr dialogOwner)
+    {
+        return dialogOwner == IntPtr.Zero ? Owns(hwnd, pid) :
+            Owns(dialogOwner, pid) && OwnedDialog(hwnd, dialogOwner);
+    }
+
+    public static void ActivateFocusedButton(IntPtr hwnd, int pid, IntPtr dialogOwner)
+    {
+        SendKey(hwnd, pid, dialogOwner, 0x20); // One Space press to the focused button.
+    }
+
     public static void Key(IntPtr hwnd, int pid, byte key)
     {
-        if (!Owns(hwnd, pid) || GetForegroundWindow() != hwnd || !InputDesktopReady())
-            throw new InvalidOperationException("The assigned player does not own keyboard focus.");
         if (key != 0x4b && key != 0x38) throw new ArgumentOutOfRangeException("key");
-        keybd_event(key, 0, 0, IntPtr.Zero);
-        keybd_event(key, 0, 2, IntPtr.Zero);
+        SendKey(hwnd, pid, IntPtr.Zero, key);
+    }
+
+    private static void SendKey(IntPtr hwnd, int pid, IntPtr dialogOwner, ushort key)
+    {
+        if (!InputTarget(hwnd, pid, dialogOwner) || GetForegroundWindow() != hwnd || !InputDesktopReady())
+            throw new InvalidOperationException("The assigned window does not own the interactive foreground.");
+        foreach (int candidate in new int[] { 0x10, 0x11, 0x12, 0x5b, 0x5c, key })
+            if (GetAsyncKeyState(candidate) < 0)
+                throw new InvalidOperationException("Unexpected held key on the isolated desktop.");
+        var inputs = new[]
+        {
+            new Input { Type = 1, Data = new InputData { Key = new KeyData { Key = key } } },
+            new Input { Type = 1, Data = new InputData { Key = new KeyData { Key = key, Flags = 2 } } }
+        };
+        int bytes = Marshal.SizeOf(typeof(Input));
+        if (IntPtr.Size != 8 || bytes != 40)
+            throw new InvalidOperationException("Unexpected keyboard ABI.");
+        if (SendInput(2, inputs, bytes) != 2)
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Keyboard delivery did not complete; no retry.");
     }
 
     // The seek-import smoke first verifies that the visible Cancel button owns
     // keyboard focus. Do not generalize this to arbitrary keys/windows.
     public static void SeekImportEnter(IntPtr shell, int pid)
     {
-        if (!Owns(shell, pid) || GetForegroundWindow() != shell || !InputDesktopReady())
-            throw new InvalidOperationException("The verified import shell does not own keyboard focus.");
-        keybd_event(0x0d, 0, 0, IntPtr.Zero);
-        keybd_event(0x0d, 0, 2, IntPtr.Zero);
+        SendKey(shell, pid, IntPtr.Zero, 0x0d);
     }
 
     // Nine scalar pixels, no screenshots. Each position must belong to hwnd.

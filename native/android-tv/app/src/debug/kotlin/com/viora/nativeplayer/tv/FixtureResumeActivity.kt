@@ -1,13 +1,20 @@
 package com.viora.nativeplayer.tv
 
 import android.content.pm.ApplicationInfo
+import android.graphics.Color
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.SurfaceView
 import android.view.View
+import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.addCallback
+import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
@@ -36,7 +43,7 @@ internal object FixtureResumeLaunch {
 /** Non-exported Debug player; no settings, history, Stop or real provider entry. */
 @androidx.annotation.OptIn(UnstableApi::class)
 class FixtureResumeActivity : ComponentActivity() {
-    private enum class State { ARMING, SEEKING, STARTED, BLOCKED, CLOSED }
+    private enum class State { ARMING, SEEKING, PRIMING, STARTED, BLOCKED, CLOSED }
 
     private var state = State.ARMING
     private var request: FixtureResumeLaunch.Pending? = null
@@ -44,7 +51,11 @@ class FixtureResumeActivity : ComponentActivity() {
     private var player: ExoPlayer? = null
     private lateinit var video: PlayerView
     private lateinit var error: TextView
+    private lateinit var shutter: View
+    private val main = Handler(Looper.getMainLooper())
+    private val window = Timeline.Window()
     private var target = -1L
+    private var rendered = false
     @Volatile private var firstAllowedFrameUs = Long.MAX_VALUE
     @Volatile private var seekArmed = false
     private val firstEligibleFrame = AtomicLong(-1L)
@@ -56,7 +67,11 @@ class FixtureResumeActivity : ComponentActivity() {
         }
         override fun dispatch(epoch: Long, first: Long, last: Long) = Unit
         override fun delivered(epoch: Long, first: Long, last: Long) {
-            if (epoch == seekOpen.get() && first >= 650_000L) seekBytes.compareAndSet(-1L, first)
+            if (epoch == seekOpen.get() && first >= 650_000L && seekBytes.compareAndSet(-1L, first)) {
+                // Receipt and cursor locks are held in this loader callback.
+                // Recheck the current receipt later, on the player thread.
+                main.post { advance() }
+            }
         }
     }
 
@@ -70,6 +85,19 @@ class FixtureResumeActivity : ComponentActivity() {
         private set
     val frameUs: Long get() = firstEligibleFrame.get()
     val seekRangeOffset: Long get() = seekBytes.get()
+    val frameExposed: Boolean get() = state == State.STARTED && shutter.visibility == View.GONE
+
+    /** Bounded fixture-only facts for a failed smoke; no URLs, IDs, or exception text. */
+    fun smokeState(): String {
+        val exo = player
+        val surface = video.videoSurfaceView as? SurfaceView
+        return "phase=$state player=${exo?.playbackState} loading=${exo?.isLoading} " +
+            "timeline=${exo?.currentTimeline?.windowCount} duration=${exo?.duration} " +
+            "seekable=${exo?.isCurrentMediaItemSeekable} position=${exo?.currentPosition} " +
+            "buffered=${exo?.bufferedPosition} paused=${exo?.playWhenReady == false} " +
+            "calls=$seekCalls landed=$landedMs started=$startedFromMs high=$seekRangeOffset " +
+            "surface=${surface?.holder?.surface?.isValid} rendered=$rendered frameUs=$frameUs"
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -85,6 +113,15 @@ class FixtureResumeActivity : ComponentActivity() {
         error = findViewById(R.id.error)
         video.useController = false
         video.visibility = View.INVISIBLE
+        // PlayerView's default SurfaceView sits below the window. Keep its
+        // real surface valid during decode, but cover it until allowed output.
+        shutter = View(this).apply {
+            setBackgroundColor(Color.BLACK)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        (video.parent as FrameLayout).addView(shutter, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
+        ))
         onBackPressedDispatcher.addCallback(this) { leaveScope() }
         try {
             val media = FixtureMediaSource(picked.provider, picked.receipt, trace).also { transport = it }
@@ -95,7 +132,14 @@ class FixtureResumeActivity : ComponentActivity() {
             exo.playWhenReady = false
             exo.setSeekParameters(SeekParameters.EXACT)
             exo.addListener(object : Player.Listener {
+                override fun onTimelineChanged(timeline: Timeline, reason: Int) = advance()
                 override fun onPlaybackStateChanged(playbackState: Int) = advance()
+                override fun onRenderedFirstFrame() {
+                    if (state == State.PRIMING) {
+                        rendered = true
+                        advance()
+                    }
+                }
                 override fun onPositionDiscontinuity(old: Player.PositionInfo, now: Player.PositionInfo, reason: Int) {
                     if (state != State.SEEKING || reason != Player.DISCONTINUITY_REASON_SEEK) return
                     if (!positionMatches(now.positionMs, target)) {
@@ -110,10 +154,11 @@ class FixtureResumeActivity : ComponentActivity() {
                 override fun onPlayerError(failure: PlaybackException) = refuse("player-error-" + failure.errorCodeName)
             })
             exo.setVideoFrameMetadataListener { pts, _, _, _ ->
-                if (pts >= firstAllowedFrameUs) firstEligibleFrame.compareAndSet(-1, pts)
+                if (pts >= firstAllowedFrameUs && firstEligibleFrame.compareAndSet(-1L, pts)) {
+                    main.post { advance() }
+                }
             }
-            // No visible Surface or playing clock before a confirmed seek
-            // (or the explicitly selected "from start" path).
+            // Parse the seek map without an output Surface or a playing clock.
             exo.setMediaSource(media.mediaSource())
             exo.prepare()
         } catch (_: RuntimeException) {
@@ -125,27 +170,43 @@ class FixtureResumeActivity : ComponentActivity() {
         if (isFinishing || isDestroyed) return
         val picked = request ?: return
         val exo = player ?: return
-        if ((state != State.ARMING && state != State.SEEKING) || exo.playbackState != Player.STATE_READY) return
+        if (state != State.ARMING && state != State.SEEKING && state != State.PRIMING) return
         if (!picked.provider.withFixtureReceipt(picked.receipt) {
             when (state) {
-                State.ARMING -> when (val start = picked.start) {
-                    FixtureResumeStart.Head -> expose(exo, 0L)
-                    is FixtureResumeStart.Continue -> {
-                        val allowed = RustCore.providerResumeMs(start.ticks, exo.duration, exo.isCurrentMediaItemSeekable)
-                        if (allowed <= 0L || allowed > Long.MAX_VALUE / 1_000) {
-                            refuse("out-of-bounds")
-                        } else {
-                            target = allowed
-                            state = State.SEEKING
-                            ++seekCalls
-                            seekArmed = true
-                            exo.seekTo(allowed)
+                State.ARMING -> {
+                    // STATE_READY can depend on a configured video renderer,
+                    // differing by codec and image. The real MP4 timeline,
+                    // not renderer readiness at the head, authorizes a seek.
+                    val timeline = exo.currentTimeline
+                    if (!timeline.isEmpty && exo.duration != C.TIME_UNSET &&
+                        !timeline.getWindow(exo.currentMediaItemIndex, window).isPlaceholder) {
+                        when (val start = picked.start) {
+                            FixtureResumeStart.Head -> prime(exo, 0L)
+                            is FixtureResumeStart.Continue -> {
+                                val allowed = RustCore.providerResumeMs(start.ticks, exo.duration, exo.isCurrentMediaItemSeekable)
+                                if (allowed <= 0L || allowed > Long.MAX_VALUE / 1_000) {
+                                    refuse("out-of-bounds")
+                                } else {
+                                    target = allowed
+                                    state = State.SEEKING
+                                    ++seekCalls
+                                    seekArmed = true
+                                    exo.seekTo(allowed)
+                                }
+                            }
                         }
                     }
                 }
                 State.SEEKING -> {
-                    if (landedMs >= 0L) expose(exo, target)
+                    // A seek callback is not proof that bytes at the new
+                    // position arrived. Until then never attach the renderer.
+                    if (landedMs >= 0L && seekBytes.get() >= 650_000L) prime(exo, target)
                     Unit
+                }
+                State.PRIMING -> {
+                    if (exo.playbackState == Player.STATE_READY && rendered && firstEligibleFrame.get() >= 0L) {
+                        expose(exo)
+                    }
                 }
                 else -> Unit
             }
@@ -155,16 +216,26 @@ class FixtureResumeActivity : ComponentActivity() {
     private fun positionMatches(actual: Long, expected: Long): Boolean =
         if (expected == 0L) actual == 0L else actual in (expected - 50L)..(expected + 50L)
 
-    private fun expose(exo: ExoPlayer, at: Long) {
+    private fun prime(exo: ExoPlayer, at: Long) {
         if (exo.playWhenReady || exo.isPlaying || !positionMatches(exo.currentPosition, at)) {
+            refuse("wrong-position")
+            return
+        }
+        target = at
+        state = State.PRIMING
+        firstAllowedFrameUs = (at - 100L).coerceAtLeast(0L) * 1_000L
+        video.visibility = View.VISIBLE
+        video.player = exo
+    }
+
+    private fun expose(exo: ExoPlayer) {
+        if (exo.playWhenReady || exo.isPlaying || !positionMatches(exo.currentPosition, target)) {
             refuse("wrong-position")
             return
         }
         startedFromMs = exo.currentPosition
         state = State.STARTED
-        firstAllowedFrameUs = (at - 100L).coerceAtLeast(0L) * 1_000L
-        video.player = exo
-        video.visibility = View.VISIBLE
+        shutter.visibility = View.GONE
         video.requestFocus()
         exo.play()
     }
@@ -177,6 +248,7 @@ class FixtureResumeActivity : ComponentActivity() {
         player?.pause()
         video.player = null
         video.visibility = View.INVISIBLE
+        shutter.visibility = View.GONE
         error.text = "不能从所选位置播放"
         error.visibility = View.VISIBLE
     }

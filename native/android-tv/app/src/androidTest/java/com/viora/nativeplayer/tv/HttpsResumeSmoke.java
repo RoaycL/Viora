@@ -103,30 +103,37 @@ final class HttpsResumeSmoke {
                 await(ins, () -> watching.getFailureLabel().equals("out-of-bounds") &&
                                 watching.getSeekCalls() == 0 && watching.getStartedFromMs() < 0 &&
                                 watching.getFrameUs() < 0 && video.getPlayer() == null &&
-                                video.getVisibility() != View.VISIBLE,
+                                video.getVisibility() != View.VISIBLE && !watching.getFrameExposed(),
                         "out-of-bounds resume sought, played, or exposed a pre-roll image");
             } else {
                 long target = head ? 0L : 6_500L;
-                await(ins, () -> {
-                    check(watching.getFailureLabel().isEmpty(), "fixture resume player: " + watching.getFailureLabel());
-                    if (!(video.getPlayer() instanceof ExoPlayer player) || video.getVisibility() != View.VISIBLE)
-                        return false;
-                    var media = player.getCurrentMediaItem();
-                    var frames = player.getVideoDecoderCounters();
-                    if (frames != null) frames.ensureUpdated();
-                    boolean landed = head ? watching.getLandedMs() == -1 && watching.getSeekRangeOffset() == -1
-                            : Math.abs(watching.getLandedMs() - target) <= 50L && watching.getSeekRangeOffset() >= 650_000L;
-                    boolean started = head ? watching.getStartedFromMs() == 0L
-                            : Math.abs(watching.getStartedFromMs() - target) <= 50L;
-                    boolean proof = landed && started && watching.getSeekCalls() == (head ? 0 : 1) &&
-                            player.getCurrentPosition() >= Math.max(0L, target - 50L) &&
-                            watching.getFrameUs() >= Math.max(0L, target - 100L) * 1_000L &&
-                            frames != null && frames.renderedOutputBufferCount > 0 &&
-                            media != null && media.localConfiguration != null &&
-                            FixtureMediaSource.URI.equals(media.localConfiguration.uri);
-                    if (proof) player.pause(); // keep the same post-action frame for PixelCopy
-                    return proof;
-                }, "no same-receipt Media3 seek/head and decoded frame evidence");
+                try {
+                    await(ins, () -> {
+                        check(watching.getFailureLabel().isEmpty(), "fixture resume player: " + watching.getFailureLabel());
+                        if (!(video.getPlayer() instanceof ExoPlayer player) || video.getVisibility() != View.VISIBLE)
+                            return false;
+                        var media = player.getCurrentMediaItem();
+                        var frames = player.getVideoDecoderCounters();
+                        if (frames != null) frames.ensureUpdated();
+                        boolean landed = head ? watching.getLandedMs() == -1 && watching.getSeekRangeOffset() == -1
+                                : Math.abs(watching.getLandedMs() - target) <= 50L && watching.getSeekRangeOffset() >= 650_000L;
+                        boolean started = head ? watching.getStartedFromMs() == 0L
+                                : Math.abs(watching.getStartedFromMs() - target) <= 50L;
+                        boolean proof = landed && started && watching.getFrameExposed() &&
+                                watching.getSeekCalls() == (head ? 0 : 1) &&
+                                player.getCurrentPosition() >= Math.max(0L, target - 50L) &&
+                                watching.getFrameUs() >= Math.max(0L, target - 100L) * 1_000L &&
+                                frames != null && frames.renderedOutputBufferCount > 0 &&
+                                media != null && media.localConfiguration != null &&
+                                FixtureMediaSource.URI.equals(media.localConfiguration.uri);
+                        if (proof) player.pause(); // keep the same post-action frame for PixelCopy
+                        return proof;
+                    }, "no same-receipt Media3 seek/head and decoded frame evidence");
+                } catch (IllegalStateException failure) {
+                    var state = new AtomicReference<String>();
+                    ins.runOnMainSync(() -> state.set(watching.smokeState()));
+                    throw new IllegalStateException(failure.getMessage() + " (" + state.get() + ")", failure);
+                }
                 HttpsDecodeSmoke.verifyPixels(ins, video);
             }
             ins.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
