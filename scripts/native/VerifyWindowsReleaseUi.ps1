@@ -55,10 +55,100 @@ Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -Path (Join-Path $PSScriptRoot 'WindowsReleaseDesktop.cs')
 if (-not [WindowsReleaseDesktop]::InputDesktopReady()) { throw 'Input desktop is locked or not interactive.' }
 
+function Select-LibraryCrashEvidence([string]$EventXml, [int]$ExpectedPid, [string]$ExpectedExe,
+                                      [DateTime]$FromUtc, [DateTime]$UntilUtc) {
+    if ($ExpectedPid -le 0 -or -not $EventXml -or $EventXml.Length -gt 24576 -or $EventXml -match '<!DOCTYPE') { return }
+    [xml]$record = $EventXml
+    $ns = [Xml.XmlNamespaceManager]::new($record.NameTable)
+    $ns.AddNamespace('w', 'http://schemas.microsoft.com/win/2004/08/events/event')
+    $system = $record.SelectSingleNode('/w:Event/w:System', $ns)
+    if ($null -eq $system) { return }
+    $time = $system.SelectSingleNode('w:TimeCreated/@SystemTime', $ns)
+    $provider = $system.SelectSingleNode('w:Provider/@Name', $ns)
+    $id = $system.SelectSingleNode('w:EventID', $ns)
+    $when = [DateTimeOffset]::MinValue
+    if ($null -eq $time -or $null -eq $provider -or $null -eq $id -or
+        -not [DateTimeOffset]::TryParse($time.Value, [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$when) -or
+        $when.UtcDateTime -lt $FromUtc -or $when.UtcDateTime -gt $UntilUtc) { return }
+    $data = $record.SelectNodes('/w:Event/w:EventData/w:Data', $ns)
+    if ($provider.Value -ceq 'Application Error' -and $id.InnerText -ceq '1000') {
+        $fields = @{}
+        foreach ($node in $data) {
+            $key = $node.GetAttribute('Name')
+            if (-not $key) { continue }
+            if ($fields.ContainsKey($key)) { return }
+            $fields[$key] = $node.InnerText
+        }
+        $exactPid = @("$ExpectedPid", ('0x{0:x}' -f $ExpectedPid), ('0x{0:x8}' -f $ExpectedPid))
+        if ($fields['ProcessId'] -notin $exactPid -or $fields['AppName'] -ine 'Viora.Native.Windows.exe' -or
+            $fields['AppPath'] -ine $ExpectedExe -or $fields['ExceptionCode'] -notmatch '\A(?:0x)?[0-9a-f]{8}\z') { return }
+        $module = 'other'
+        if ($fields['ModuleName'] -in @('kernelbase.dll','ntdll.dll','combase.dll','microsoft.ui.xaml.dll',
+                                        'microsoft.windowsappruntime.dll','coreclr.dll','mfplat.dll')) {
+            $module = $fields['ModuleName'].ToLowerInvariant()
+        }
+        $code = ($fields['ExceptionCode'] -replace '^0x','').ToUpperInvariant()
+        return "class=application-error code=0x$code module=$module"
+    }
+    if ($provider.Value -ceq '.NET Runtime' -and $id.InnerText -ceq '1026') {
+        # Legacy runtime records without a nonzero source PID cannot be attributed.
+        $execution = $system.SelectSingleNode('w:Execution/@ProcessID', $ns)
+        if ($null -eq $execution -or $execution.Value -cne "$ExpectedPid" -or $data.Count -ne 1) { return }
+        $body = $data[0].InnerText
+        if ($body -cnotmatch '(?m)^Application: Viora\.Native\.Windows\.exe\r?$') { return }
+        $exception = 'other'
+        if ($body -cmatch '(?m)^Exception Info: (System\.(?:InvalidOperationException|ArgumentNullException|ArgumentException|NullReferenceException|AccessViolationException|ObjectDisposedException|IO\.FileNotFoundException|Runtime\.InteropServices\.COMException))(?=[\s:]|$)') {
+            $exception = $Matches[1]
+        }
+        $source = 'not-observed'
+        if ($body -cmatch '(?m)^\s*at (Viora\.WinUI\.(?:PlayerWindow\.(?:ChooseFileAsync|ChooseStart|Start|\.ctor)|ShellWindow\.(?:OpenPlayer|CreatePlayerWindow|ShowLocalLibrary)))\(') {
+            $source = $Matches[1]
+        }
+        return "class=managed-error exception=$exception source=$source"
+    }
+}
+
+function Write-LibraryCrashEvidence([int]$ExpectedPid, [string]$ExpectedExe, [DateTime]$FromUtc) {
+    if ($ExpectedPid -le 0) { return }
+    # Optional and local. Give the provider one bounded chance to publish the event.
+    Start-Sleep -Milliseconds 350
+    $until = [DateTime]::UtcNow
+    if (($until - $FromUtc).TotalSeconds -gt 121) { return }
+    $time = "TimeCreated[@SystemTime >= '$($FromUtc.ToString('o'))' and @SystemTime <= '$($until.ToString('o'))']"
+    $hex = '0x{0:x}' -f $ExpectedPid
+    $paddedHex = '0x{0:x8}' -f $ExpectedPid
+    $source = "Data[@Name='ProcessId']='$ExpectedPid' or Data[@Name='ProcessId']='$hex' or Data[@Name='ProcessId']='$paddedHex'"
+    $filters = @(
+        "*[System[Provider[@Name='Application Error'] and EventID=1000 and $time]] and *[EventData[Data[@Name='AppName']='Viora.Native.Windows.exe' and ($source)]]",
+        "*[System[Provider[@Name='.NET Runtime'] and EventID=1026 and Execution[@ProcessID=$ExpectedPid] and $time]]"
+    )
+    $found = $false
+    foreach ($filter in $filters) {
+        try {
+            $records = @(Get-WinEvent -LogName 'Application' -FilterXPath $filter -MaxEvents 4 -ErrorAction Stop)
+            foreach ($eventRecord in $records) {
+                $summary = Select-LibraryCrashEvidence ($eventRecord.ToXml()) $ExpectedPid $ExpectedExe $FromUtc $until
+                if ($summary) { Write-Host "Release UI: exact Library process record $summary"; $found = $true }
+            }
+        } catch {
+            # No match, no access, or malformed record. Do not print raw event/exception data.
+        }
+    }
+    if (-not $found) { Write-Host 'Release UI: no attributable Library process error record observed.' }
+}
+
 function Wait-For([string]$Step, [int]$Ms, [scriptblock]$Read) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     do {
-        if ($job.Process.HasExited) { throw "App exited during $Step." }
+        if ($Scenario -eq 'LocalFile') {
+            $exitCode = $job.NativeExitCode(0)
+            if ($null -ne $exitCode) {
+                $status = Format-NativeShellExit $exitCode
+                if ($exitCode -ne 0) { Write-LibraryCrashEvidence $appPid $libraryExe $libraryLaunchUtc }
+                throw "App exited during $Step with native status $status (launch age $($launchAge.ElapsedMilliseconds) ms)."
+            }
+        } elseif ($job.Process.HasExited) { throw "App exited during $Step." }
         try {
             $result = & $Read
             if ($result) { return $result }
@@ -561,8 +651,10 @@ try {
         }
     } else {
         [IO.File]::WriteAllBytes($sample, $clip)
+        $libraryExe = Join-Path $stage 'Viora.Native.Windows.exe'
+        $libraryLaunchUtc = [DateTime]::UtcNow
         $launchAge = [Diagnostics.Stopwatch]::StartNew()
-        $job = [WindowsReleaseDesktop+Launch]::new((Join-Path $stage 'Viora.Native.Windows.exe'), $stage, $scratch)
+        $job = [WindowsReleaseDesktop+Launch]::new($libraryExe, $stage, $scratch)
         $appPid = $job.Process.Id
         $shell = Wait-For 'ordinary Release shell' 20000 { Get-ExactWindow 'Viora · 原生预览' }
         $shellUi = [Windows.Automation.AutomationElement]::FromHandle($shell)
