@@ -348,6 +348,17 @@ PY
   fi
   adb_tv 5 reverse --no-rebind "tcp:$media_port" "tcp:$media_port" || exit 1
   mapped=true
+  # Record clock offset for fixture certificate validity diagnostics, without
+  # changing emulator time, trust stores, or criteria for a TLS pass.
+  local runner_epoch emulator_epoch
+  if runner_epoch=$(date +%s) &&
+     emulator_epoch=$(adb_tv 5 shell date +%s | tr -d '\r') &&
+     [[ $runner_epoch =~ ^[1-9][0-9]{9}$ && $emulator_epoch =~ ^[1-9][0-9]{9}$ ]]; then
+    printf 'TV HTTPS fixture clock offset (emulator minus runner, %s): %d s.\n' \
+      "$variant" "$((emulator_epoch - runner_epoch))"
+  else
+    printf 'TV HTTPS fixture clock offset unavailable (%s).\n' "$variant"
+  fi
   local rc=0 host_rc=0
   adb_tv 75 shell am instrument -w -r -e httpsDecodePhase verify \
     -e vioraHttpsPort "$media_port" -e vioraHttpsCert "$cert" \

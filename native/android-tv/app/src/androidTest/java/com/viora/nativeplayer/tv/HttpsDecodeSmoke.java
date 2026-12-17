@@ -142,7 +142,8 @@ final class HttpsDecodeSmoke {
     private static void play(Instrumentation ins, FixtureMediaSource source, Evidence trace,
                              String origin, X509Certificate anchor) throws Exception {
         var app = ins.getTargetContext();
-        var request = new Intent(app, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        // The real shell keeps updating its home layout while resumed.
+        var request = new Intent(app, HttpsDecodeFixtureActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         Activity activity = ins.startActivitySync(request);
         var player = new AtomicReference<ExoPlayer>();
         var video = new AtomicReference<PlayerView>();

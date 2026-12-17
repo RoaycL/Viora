@@ -15,3 +15,5 @@ wait "$fixture_pid"
 ```
 
 The fake API requires discovery → one login → credential-header-only metadata with auto-open disabled → exact, bounded Range requests. The test-only `POST /fixture/test/seek` (empty body) marks the moment before the instrumented seek. A passing summary requires a later range starting at byte 650,000 or above that was not previously served, no out-of-contract requests, and explicit shutdown before the deadline. Output reports counts and the qualifying byte offset, never the credentials, request targets or body. A passing host is not proof of decoding; the separate emulator assertions must also pass. No controlled listener or key material is needed by production builds.
+
+The ephemeral CA and server certificate are valid from two minutes before issuance to one hour after issuance to tolerate brief emulator clock skew, without changing any clock or global trust store. Hostname/IP verification remains strict. A failed rehearsal with incoming TLS alerts emits only fixed alert-category counters to stderr. A generic peer certificate alert is not enough to tell whether the client rejected hostname, CA, or certificate validity.

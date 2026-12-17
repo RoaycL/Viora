@@ -4,9 +4,12 @@ import json
 from pathlib import Path
 import select
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
 
 import tv_https_fixture as fixture
@@ -35,11 +38,17 @@ class HttpsFixtureTests(unittest.TestCase):
             self.server.kill()
         self.server.communicate(timeout=5)
 
-    def finish(self, terminate=True):
+    def finish(self, terminate=True, expected_alerts=None):
         if terminate:
             self.server.terminate()
         stdout, stderr = self.server.communicate(timeout=6)
-        self.assertEqual(stderr, "")
+        if expected_alerts is None:
+            self.assertEqual(stderr, "")
+        else:
+            label = "tv_https_tls_alerts="
+            self.assertEqual(len(stderr.splitlines()), 1)
+            self.assertTrue(stderr.startswith(label))
+            self.assertEqual(json.loads(stderr[len(label):]), expected_alerts)
         return self.server.returncode, json.loads(stdout)
 
     def exchange(self, method, path, body=None, **headers):
@@ -129,6 +138,53 @@ class HttpsFixtureTests(unittest.TestCase):
         self.assertFalse(report["passed"])
         self.assertEqual(report["rejected"], 0)
         self.assertIsNone(report["seek_offset"])
+
+    def test_certificates_allow_bounded_slow_clock_but_keep_strict_identity_and_expiry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture.fixture_tls(Path(directory))
+            now = int(time.time())
+
+            def verify(offset, ip="127.0.0.1"):
+                return subprocess.run(
+                    ["openssl", "verify", "-x509_strict", "-purpose", "sslserver",
+                     "-verify_ip", ip, "-attime", str(now + offset), "-CAfile", "root.pem",
+                     "-no-CApath", "-no-CAstore", "leaf.pem"], cwd=directory,
+                    text=True, capture_output=True, timeout=5,
+                )
+
+            for offset in (-60, 0, 900):
+                self.assertEqual(verify(offset).returncode, 0)
+            for offset, ip, code in [(-300, "127.0.0.1", 9), (7_200, "127.0.0.1", 10),
+                                     (0, "127.0.0.2", 64)]:
+                check = verify(offset, ip)
+                self.assertNotEqual(check.returncode, 0)
+                self.assertIn(f"error {code} at ", check.stderr)
+
+    def test_failed_tls_reports_only_sanitized_host_categories(self):
+        self.launch()
+        # The real client verifier should still reject a hostname even when
+        # it trusts the fixture CA. The host sees a generic peer alert.
+        with socket.create_connection(("127.0.0.1", self.port), timeout=3) as raw:
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                self.context.wrap_socket(raw, server_hostname="mismatch.invalid")
+        with socket.create_connection(("127.0.0.1", self.port), timeout=3) as raw:
+            raw.sendall(b"GET /not-tls HTTP/1.1\\r\\n\\r\\n")
+            try:
+                self.assertEqual(raw.recv(8), b"")
+            except ConnectionResetError:
+                pass
+        code, report = self.finish(expected_alerts={"peer_certificate": 1, "protocol": 1})
+        self.assertEqual(code, 1)
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["metadata_complete"])
+        self.assertEqual(report["rejected"], 0)
+
+    def test_tls_alert_mapping_is_bounded_and_does_not_echo_unrecognized_data(self):
+        for reason, category in [("SSLV3_ALERT_CERTIFICATE_EXPIRED", "validity"),
+                                 ("TLSV1_ALERT_PROTOCOL_VERSION", "protocol"),
+                                 ("TLSV1_ALERT_UNKNOWN_CA", "peer_certificate"),
+                                 ("unrecognized-private-argument", "other"), (None, "other")]:
+            self.assertEqual(fixture.tls_category(reason), category)
 
     def test_hard_deadline_and_incomplete_summary(self):
         self.launch(timeout=1)

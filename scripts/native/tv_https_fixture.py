@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from datetime import datetime, timedelta, timezone
 import gzip
 import hashlib
 import http.server
@@ -52,28 +53,69 @@ def load_sample(path):
     return sample
 
 
+FIXTURE_CA_CONFIG = """\
+[ fixture ]
+database = index
+serial = serial
+new_certs_dir = .
+default_md = sha256
+policy = fixture_subject
+[ fixture_subject ]
+commonName = supplied
+[ root ]
+basicConstraints = critical,CA:TRUE,pathlen:0
+keyUsage = critical,keyCertSign
+subjectKeyIdentifier = hash
+[ leaf ]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = serverAuth
+subjectAltName = IP:127.0.0.1
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
+"""
+
+
 def fixture_tls(directory):
     def openssl(*args):
         subprocess.run(["openssl", *args], cwd=directory, timeout=8, check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
-            "-days", "1", "-subj", "/CN=Viora synthetic TV root",
-            "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
-            "-addext", "keyUsage=critical,keyCertSign",
-            "-keyout", "root.key", "-out", "root.pem")
-    openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
-            "-subj", "/CN=Viora synthetic TV server", "-keyout", "leaf.key", "-out", "leaf.csr")
-    (directory / "leaf.ext").write_text(
-        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
-        "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n", encoding="ascii")
-    openssl("x509", "-req", "-in", "leaf.csr", "-CA", "root.pem", "-CAkey", "root.key",
-            "-set_serial", "2", "-days", "1", "-extfile", "leaf.ext", "-out", "leaf.pem")
+    # The emulator clock can be slightly behind the runner at startup. Give
+    # this private per-process CA and leaf a bounded common validity interval;
+    # no global trust, verification exception or device clock change.
+    now = datetime.now(timezone.utc)
+    validity = ("-startdate", (now - timedelta(minutes=2)).strftime("%Y%m%d%H%M%SZ"),
+                "-enddate", (now + timedelta(hours=1)).strftime("%Y%m%d%H%M%SZ"))
+    (directory / "fixture-ca.cnf").write_text(FIXTURE_CA_CONFIG, encoding="ascii")
+    (directory / "index").touch()
+    (directory / "serial").write_text("01\\n", encoding="ascii")
+    for role in ("root", "leaf"):
+        openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                "-subj", f"/CN=Viora synthetic TV {role}", "-keyout", f"{role}.key", "-out", f"{role}.csr")
+        signer = ("-selfsign",) if role == "root" else ("-cert", "root.pem")
+        openssl("ca", "-batch", "-notext", "-config", "fixture-ca.cnf", "-name", "fixture",
+                "-keyfile", "root.key", *signer, *validity, "-extensions", role,
+                "-in", f"{role}.csr", "-out", f"{role}.pem")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(directory / "leaf.pem", directory / "leaf.key")
     cert = ssl.PEM_cert_to_DER_cert((directory / "root.pem").read_text(encoding="ascii"))
     return context, base64.b64encode(cert).decode("ascii")
+
+
+def tls_category(reason):
+    # Some clients send only a generic certificate alert when hostname
+    # validation fails. Do not infer the client's exact verifier reason.
+    if reason in {"SSLV3_ALERT_CERTIFICATE_EXPIRED", "TLSV1_ALERT_CERTIFICATE_EXPIRED"}:
+        return "validity"
+    if reason in {"UNSUPPORTED_PROTOCOL", "WRONG_VERSION_NUMBER", "TLSV1_ALERT_PROTOCOL_VERSION",
+                  "NO_SHARED_CIPHER", "NO_SUITABLE_SIGNATURE_ALGORITHM", "HTTP_REQUEST"}:
+        return "protocol"
+    if reason in {"SSLV3_ALERT_BAD_CERTIFICATE", "SSLV3_ALERT_CERTIFICATE_UNKNOWN",
+                  "SSLV3_ALERT_UNSUPPORTED_CERTIFICATE", "TLSV1_ALERT_UNKNOWN_CA"}:
+        return "peer_certificate"
+    return "other"
 
 
 class Host(http.server.HTTPServer):
@@ -91,12 +133,18 @@ class Host(http.server.HTTPServer):
         self.after = 0
         self.seek_offset = None
         self.rejected = 0
+        self.tls_alerts = {}
 
     def get_request(self):
         conn, address = super().get_request()
         try:
             conn.settimeout(3)
             return self.context.wrap_socket(conn, server_side=True), address
+        except ssl.SSLError as error:
+            category = tls_category(error.reason)
+            self.tls_alerts[category] = min(self.tls_alerts.get(category, 0) + 1, MAX_RANGES)
+            conn.close()
+            raise
         except BaseException:
             conn.close()
             raise
@@ -274,6 +322,8 @@ def main():
             finally:
                 signal.setitimer(signal.ITIMER_REAL, 0)
             report = server.summary(stopped)
+            if not report["passed"] and server.tls_alerts:
+                print("tv_https_tls_alerts=" + json.dumps(server.tls_alerts, sort_keys=True), file=sys.stderr)
             print(json.dumps(report, separators=(",", ":")), flush=True)
             return 0 if report["passed"] else 1
     except (OSError, EOFError, ValueError, zlib.error, subprocess.SubprocessError):
