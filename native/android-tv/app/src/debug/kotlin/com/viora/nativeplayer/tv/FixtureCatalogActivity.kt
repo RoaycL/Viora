@@ -195,6 +195,20 @@ class FixtureCatalogActivity : ComponentActivity() {
         data class Refused(val label: String) : ResumeDecision
     }
 
+    var resumeDispatchCount: Int = 0
+        private set
+
+    fun resumeChoiceFocused(slot: Int): Boolean {
+        val control = list.getChildAt(slot)
+        return page == Page.RESUME && resumeReceipt != null && !busy &&
+            hasWindowFocus() && control != null && control === currentFocus &&
+            control.isShown && control.isEnabled && control.isAttachedToWindow
+    }
+
+    fun smokeResumeChoiceState(): String =
+        "page=$page busy=$busy window=${hasWindowFocus()} receipt=${resumeReceipt != null} " +
+            "focused=${list.indexOfChild(currentFocus)} dispatches=$resumeDispatchCount"
+
     private fun renderResume(receipt: HttpsProvider.PlaybackReceipt) {
         resumeReceipt = receipt
         page = Page.RESUME
@@ -207,7 +221,8 @@ class FixtureCatalogActivity : ComponentActivity() {
 
     private fun chooseResume(receipt: HttpsProvider.PlaybackReceipt, continueWatching: Boolean) {
         val bound = provider ?: return
-        if (resumeReceipt !== receipt) return
+        if (resumeReceipt !== receipt || page != Page.RESUME || busy || isFinishing || isDestroyed) return
+        ++resumeDispatchCount
         read({
             try {
                 val start = if (continueWatching) when (val progress = bound.observeFixtureProgress(receipt)) {

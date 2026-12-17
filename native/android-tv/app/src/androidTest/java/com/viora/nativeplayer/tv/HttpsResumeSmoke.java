@@ -3,6 +3,7 @@ package com.viora.nativeplayer.tv;
 import android.app.Activity;
 import android.app.Instrumentation;
 import android.content.Intent;
+import android.os.SystemClock;
 import android.view.KeyEvent;
 import android.view.View;
 import android.widget.TextView;
@@ -30,7 +31,7 @@ final class HttpsResumeSmoke {
     static String run(Instrumentation ins, String port, String cert, String phase) throws Exception {
         var host = HttpsDecodeSmoke.fixtureHost(port, cert);
         String action = FixtureCatalogActivity.prepareFixtureResumeLaunch(host.port(), host.anchor());
-        var shelf = ins.startActivitySync(new Intent(ins.getTargetContext(), FixtureCatalogActivity.class)
+        var shelf = (FixtureCatalogActivity) ins.startActivitySync(new Intent(ins.getTargetContext(), FixtureCatalogActivity.class)
                 .setAction(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
         var playback = new AtomicReference<FixtureResumeActivity>();
         var row = new AtomicReference<Object>();
@@ -68,7 +69,25 @@ final class HttpsResumeSmoke {
                 ins.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
                 await(ins, () -> focusedSlot(shelf, 1, 2), "D-pad missed explicit play-from-start");
             }
-            ins.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            int actionSlot = head ? 1 : 0;
+            try {
+                await(ins, () -> shelf.resumeChoiceFocused(actionSlot), "owned resume action never gained window focus");
+                var handled = new AtomicReference<Boolean>(false);
+                ins.runOnMainSync(() -> {
+                    if (!shelf.resumeChoiceFocused(actionSlot)) return;
+                    // Exercise the actual focused Button's D-pad path; do not
+                    // send this last choice across launcher/overlay windows.
+                    long at = SystemClock.uptimeMillis();
+                    var down = new KeyEvent(at, at, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_CENTER, 0);
+                    boolean consumed = shelf.dispatchKeyEvent(down);
+                    boolean released = shelf.dispatchKeyEvent(KeyEvent.changeAction(down, KeyEvent.ACTION_UP));
+                    handled.set(consumed && released);
+                });
+                check(handled.get(), "owned resume action did not handle D-pad Center");
+                await(ins, () -> shelf.getResumeDispatchCount() == 1, "resume action did not dispatch exactly once");
+            } catch (IllegalStateException failure) {
+                throw choiceFailure(ins, shelf, failure.getMessage(), failure);
+            }
 
             String refusal = switch (phase) {
                 case "zero" -> "已在开头，未开始播放";
@@ -89,8 +108,9 @@ final class HttpsResumeSmoke {
             }
 
             Activity launched = ins.waitForMonitorWithTimeout(monitor, 12_000L);
-            check(launched instanceof FixtureResumeActivity && normal.getHits() == 0,
-                    "no isolated fixture resume player");
+            if (!(launched instanceof FixtureResumeActivity) || normal.getHits() != 0)
+                throw choiceFailure(ins, shelf, "no isolated fixture resume player (fixtureHits=" +
+                        monitor.getHits() + " normalHits=" + normal.getHits() + ")", null);
             var watching = (FixtureResumeActivity) launched;
             playback.set(watching);
             check(watching.getIntent().getData() == null &&
@@ -150,5 +170,12 @@ final class HttpsResumeSmoke {
                 if (!shelf.isFinishing()) shelf.finish();
             });
         }
+    }
+
+    private static IllegalStateException choiceFailure(Instrumentation ins, FixtureCatalogActivity shelf,
+                                                       String message, Throwable cause) {
+        var state = new AtomicReference<String>();
+        ins.runOnMainSync(() -> state.set(shelf.smokeResumeChoiceState()));
+        return new IllegalStateException(message + " (" + state.get() + ")", cause);
     }
 }

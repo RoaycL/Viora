@@ -5,6 +5,7 @@ import android.graphics.Color
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.widget.FrameLayout
@@ -131,11 +132,12 @@ class FixtureResumeActivity : ComponentActivity() {
             val exo = ExoPlayer.Builder(this).setLoadControl(load).build().also { player = it }
             exo.playWhenReady = false
             exo.setSeekParameters(SeekParameters.EXACT)
+            if (picked.start == FixtureResumeStart.Head) firstAllowedFrameUs = 0L
             exo.addListener(object : Player.Listener {
                 override fun onTimelineChanged(timeline: Timeline, reason: Int) = advance()
                 override fun onPlaybackStateChanged(playbackState: Int) = advance()
                 override fun onRenderedFirstFrame() {
-                    if (state == State.PRIMING) {
+                    if (firstEligibleFrame.get() >= 0L) {
                         rendered = true
                         advance()
                     }
@@ -158,9 +160,32 @@ class FixtureResumeActivity : ComponentActivity() {
                     main.post { advance() }
                 }
             }
-            // Parse the seek map without an output Surface or a playing clock.
-            exo.setMediaSource(media.mediaSource())
-            exo.prepare()
+            // Keep one real output Surface through prepare and seek. A late
+            // surface swap can leave Media3 buffering with no paused frame.
+            // The opaque shutter stays in front, and the clock remains paused.
+            val holder = (video.videoSurfaceView as SurfaceView).holder
+            video.visibility = View.VISIBLE
+            video.player = exo
+            fun prepare() {
+                if (isFinishing || isDestroyed || state != State.ARMING) return
+                try {
+                    if (!picked.provider.withFixtureReceipt(picked.receipt) {
+                        exo.setMediaSource(media.mediaSource())
+                        exo.prepare()
+                    }) refuse("revoked")
+                } catch (_: RuntimeException) {
+                    refuse("setup-rejected")
+                }
+            }
+            if (holder.surface.isValid) prepare()
+            else holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(surface: SurfaceHolder) {
+                    surface.removeCallback(this)
+                    prepare()
+                }
+                override fun surfaceChanged(surface: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+                override fun surfaceDestroyed(surface: SurfaceHolder) = Unit
+            })
         } catch (_: RuntimeException) {
             refuse("setup-rejected")
         }
@@ -188,6 +213,7 @@ class FixtureResumeActivity : ComponentActivity() {
                                     refuse("out-of-bounds")
                                 } else {
                                     target = allowed
+                                    firstAllowedFrameUs = (allowed - 100L).coerceAtLeast(0L) * 1_000L
                                     state = State.SEEKING
                                     ++seekCalls
                                     seekArmed = true
@@ -198,14 +224,15 @@ class FixtureResumeActivity : ComponentActivity() {
                     }
                 }
                 State.SEEKING -> {
-                    // A seek callback is not proof that bytes at the new
-                    // position arrived. Until then never attach the renderer.
+                    // A seek callback alone does not authorize starting the clock.
                     if (landedMs >= 0L && seekBytes.get() >= 650_000L) prime(exo, target)
                     Unit
                 }
                 State.PRIMING -> {
-                    if (exo.playbackState == Player.STATE_READY && rendered && firstEligibleFrame.get() >= 0L) {
-                        expose(exo)
+                    if (rendered && firstEligibleFrame.get() >= 0L && exo.currentPosition >= target - 50L) {
+                        state = State.STARTED
+                        shutter.visibility = View.GONE
+                        video.requestFocus()
                     }
                 }
                 else -> Unit
@@ -222,22 +249,13 @@ class FixtureResumeActivity : ComponentActivity() {
             return
         }
         target = at
-        state = State.PRIMING
-        firstAllowedFrameUs = (at - 100L).coerceAtLeast(0L) * 1_000L
-        video.visibility = View.VISIBLE
-        video.player = exo
-    }
-
-    private fun expose(exo: ExoPlayer) {
-        if (exo.playWhenReady || exo.isPlaying || !positionMatches(exo.currentPosition, target)) {
-            refuse("wrong-position")
-            return
-        }
         startedFromMs = exo.currentPosition
-        state = State.STARTED
-        shutter.visibility = View.GONE
-        video.requestFocus()
+        state = State.PRIMING
+        // Media3 can require playWhenReady to drain a buffered renderer.
+        // Never start at the head for Continue; do not reveal the Surface
+        // until it has actually rendered qualifying output.
         exo.play()
+        advance()
     }
 
     private fun refuse(reason: String) {
