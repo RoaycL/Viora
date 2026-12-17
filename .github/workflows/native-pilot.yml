@@ -682,8 +682,8 @@ jobs:
             throw 'Expected one native playback-rate result with real routed keys and playback-session readback.'
           }
 
-  # Temporary diagnostic on a fresh hosted desktop, separate from the ordinary Release gate.
-  windows-library-stages:
+  # Temporary uninstrumented Build vs Publish comparison. Never replaces the ordinary Release gate.
+  windows-library-build-ab:
     if: >-
       ${{ github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
@@ -705,26 +705,113 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build and inventory the disposable Release-configuration diagnostic
+      - name: Compare plain Release Build and Publish stages without launching Publish
         shell: pwsh
         run: |
-          $out = Join-Path $env:RUNNER_TEMP 'viora-native-diagnostic'
-          dotnet build native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -p:VioraCiLocalPlayerStages=true -r win-x64 --self-contained true -o $out
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -B scripts/native/verify_artifact.py windows $out --require-rust
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- $out 1.0.0.0
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $stage = ($report -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
-          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
-              $stage.signature_verification -cne 'not-verified' -or
-              $stage.exe_file_version -cne '1.0.0.0' -or $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}$') {
-            throw 'The diagnostic stage did not match the ordinary Release identities.'
+          $project = 'native/windows/Viora.Native.Windows.csproj'
+          $flags = @('-c','Release','-p:Platform=x64','-r','win-x64','--self-contained','true')
+          $out = Join-Path $env:RUNNER_TEMP 'viora-native'
+          $publish = Join-Path $env:RUNNER_TEMP 'viora-native-ab-publish'
+          if ((Test-Path -LiteralPath $out) -or (Test-Path -LiteralPath $publish)) {
+            throw 'The disposable comparison stages must both be fresh.'
           }
-          "VIORA_STAGE_TREE_SHA=$($stage.tree_sha256)" >> $env:GITHUB_ENV
-      - name: Trace the exact synthetic Library launch phases across Enter
+
+          dotnet build $project @flags
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bin = (Resolve-Path 'native/windows/bin/x64/Release/net10.0-windows10.0.26100.0/win-x64').Path
+          Copy-Item -LiteralPath $bin -Destination $out -Recurse -ErrorAction Stop
+          $mode = 'same-build-no-recompile'
+          dotnet publish $project @flags --no-build -o $publish
+          if ($LASTEXITCODE -ne 0) {
+            # Keep the original Build copy untouched and never use a partial Publish folder.
+            $mode = 'separate-compile-no-build-unavailable'
+            $publish = Join-Path $env:RUNNER_TEMP 'viora-native-ab-publish-rebuilt'
+            if (Test-Path -LiteralPath $publish) { throw 'The alternate Publish stage must be fresh.' }
+            Write-Host "Release A/B: $mode; the compile is an additional variable."
+            dotnet publish $project @flags -o $publish
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          function Inspect-PlainStage([string]$Directory) {
+            python -B scripts/native/verify_artifact.py windows $Directory --require-rust | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw 'The stage artifact check failed.' }
+            $json = dotnet run --file scripts/native/VerifyWindowsStage.cs -- $Directory 1.0.0.0
+            if ($LASTEXITCODE -ne 0) { throw 'The stage identity check failed.' }
+            $stage = ($json -join "`n") | ConvertFrom-Json -ErrorAction Stop
+            if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+                $stage.exe_file_version -cne '1.0.0.0' -or $stage.signature_verification -cne 'not-verified' -or
+                $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}$') {
+              throw 'The comparison requires an independently inventoried Release x64 stage.'
+            }
+            return $stage
+          }
+
+          function App-NativeHeader([string]$Directory) {
+            $stream = [IO.File]::OpenRead((Join-Path $Directory 'Viora.Native.Windows.dll'))
+            try {
+              $pe = [Reflection.PortableExecutable.PEReader]::new($stream, [Reflection.PortableExecutable.PEStreamOptions]::LeaveOpen, 0)
+              try {
+                $native = $pe.PEHeaders.CorHeader.ManagedNativeHeaderDirectory
+                if ($native.Size -eq 0) { return 'none' }
+                $section = $pe.GetSectionData($native.RelativeVirtualAddress)
+                if ($section.Length -lt 4) { return 'unrecognized' }
+                $reader = $section.GetReader()
+                if ($reader.ReadUInt32() -eq 0x00525452) { return 'ready-to-run' }
+                return 'other-native-header'
+              } finally { $pe.Dispose() }
+            } finally { $stream.Dispose() }
+          }
+
+          function Hash-Summary($Entry) {
+            if ($null -eq $Entry) { return 'absent' }
+            if ($Entry.Value -cnotmatch '^[0-9a-f]{64}$') { throw 'An inventory hash was invalid.' }
+            return $Entry.Value.Substring(0, 12)
+          }
+
+          $buildStage = Inspect-PlainStage $out
+          $publishStage = Inspect-PlainStage $publish
+          $buildFiles = $buildStage.files.PSObject.Properties
+          $publishFiles = $publishStage.files.PSObject.Properties
+          $allNames = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+          foreach ($file in $buildFiles) { $null = $allNames.Add($file.Name) }
+          foreach ($file in $publishFiles) { $null = $allNames.Add($file.Name) }
+          $known = @('Viora.Native.Windows.exe','Viora.Native.Windows.dll','Viora.Native.Windows.deps.json',
+                     'Viora.Native.Windows.runtimeconfig.json','Viora.Native.Windows.runtimeconfig.dev.json',
+                     'Viora.Native.Windows.exe.manifest','app.manifest','viora_core.dll','coreclr.dll','hostfxr.dll',
+                     'hostpolicy.dll','Microsoft.UI.Xaml.dll','Microsoft.WindowsAppRuntime.dll','WinRT.Runtime.dll',
+                     'resources.pri','App.xbf','PlayerWindow.xbf','Assets/Fonts/MiSans-400.ttf','Assets/Fonts/MiSans-700.ttf')
+          $added = 0
+          $removed = 0
+          $changed = 0
+          $resourceDifferences = 0
+          foreach ($name in $allNames) {
+            $buildEntry = $buildFiles[$name]
+            $publishEntry = $publishFiles[$name]
+            if ($null -eq $buildEntry) { $added++ }
+            elseif ($null -eq $publishEntry) { $removed++ }
+            elseif ($buildEntry.Value -cne $publishEntry.Value) { $changed++ }
+            else { continue }
+            if ($name -match '(?i)([.](pri|xbf)$|^Assets/)') { $resourceDifferences++ }
+            if ($known -ccontains $name) {
+              Write-Host "Release A/B difference $name build=$(Hash-Summary $buildEntry) publish=$(Hash-Summary $publishEntry)"
+            }
+          }
+          Add-Type -AssemblyName System.Reflection.Metadata
+          Write-Host "Release A/B mode=$mode publish-only=$added build-only=$removed changed=$changed resources=$resourceDifferences"
+          Write-Host "Release A/B build-tree=$($buildStage.tree_sha256) app-native-header=$(App-NativeHeader $out)"
+          Write-Host "Release A/B publish-tree=$($publishStage.tree_sha256) app-native-header=$(App-NativeHeader $publish)"
+          "VIORA_STAGE_TREE_SHA=$($buildStage.tree_sha256)" >> $env:GITHUB_ENV
+      - name: Verify ordinary Library playback from the plain Build stage
         shell: pwsh
         timeout-minutes: 4
         run: |
-          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyWindowsReleaseUi.ps1 -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario LocalFile -TraceOwnedLibraryStages
-          exit $LASTEXITCODE
+          if ($env:VIORA_STAGE_TREE_SHA -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'The plain Build stage identity was not independently verified.'
+          }
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyWindowsReleaseUi.ps1 -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario LocalFile |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_winui_release_library_offline=passed' }).Count -ne 1) {
+            throw 'Expected one complete native Library result from the separate plain Build stage.'
+          }
+          Write-Output 'viora_winui_library_plain_build=passed'
