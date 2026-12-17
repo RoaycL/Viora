@@ -89,6 +89,7 @@ public static class WindowsReleaseDesktop
     [DllImport("user32")] private static extern bool ClientToScreen(IntPtr hwnd, ref Point point);
     [DllImport("user32")] private static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32")] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32")] private static extern bool GetCursorPos(out Point point);
     [DllImport("user32")] private static extern IntPtr GetDC(IntPtr hwnd);
     [DllImport("user32")] private static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
     [DllImport("user32", SetLastError = true)]
@@ -464,16 +465,68 @@ public static class WindowsReleaseDesktop
         SendKey(picker, pid, owner, 0x0d); // Default Open from the proven focused File name edit.
     }
 
+    private static bool LibraryClip(double[] row, double[] list, double[] shell, out Rect clip)
+    {
+        clip = new Rect();
+        foreach (double[] bounds in new[] { row, list, shell })
+        {
+            if (bounds == null || bounds.Length != 4 || bounds[0] >= bounds[2] || bounds[1] >= bounds[3]) return false;
+            foreach (double value in bounds)
+                if (double.IsNaN(value) || double.IsInfinity(value) || Math.Abs(value) > 100000) return false;
+        }
+        clip.Left = (int)Math.Ceiling(Math.Max(row[0], Math.Max(list[0], shell[0])));
+        clip.Top = (int)Math.Ceiling(Math.Max(row[1], Math.Max(list[1], shell[1])));
+        clip.Right = (int)Math.Ceiling(Math.Min(row[2], Math.Min(list[2], shell[2]))) - 1;
+        clip.Bottom = (int)Math.Ceiling(Math.Min(row[3], Math.Min(list[3], shell[3]))) - 1;
+        return clip.Left < clip.Right && clip.Top < clip.Bottom;
+    }
+
+    public static int[] LibraryRowCandidates(double[] row, double[] list, double[] shell)
+    {
+        Rect clip;
+        if (!LibraryClip(row, list, shell, out clip)) return new int[0];
+        var result = new List<int>();
+        var seen = new HashSet<long>();
+        // Center first. All candidates lie inside the clipped physical rectangle.
+        foreach (int yPct in new[] { 50, 25, 75 })
+        foreach (int xPct in new[] { 50, 25, 75 })
+        {
+            int x = clip.Left + (clip.Right - clip.Left) * xPct / 100;
+            int y = clip.Top + (clip.Bottom - clip.Top) * yPct / 100;
+            if (seen.Add(((long)x << 32) | (uint)y)) { result.Add(x); result.Add(y); }
+        }
+        return result.ToArray();
+    }
+
+    public static bool IsWithinLibraryClip(int x, int y, double[] row, double[] list, double[] shell)
+    {
+        Rect clip;
+        return LibraryClip(row, list, shell, out clip) &&
+            x >= clip.Left && x <= clip.Right && y >= clip.Top && y <= clip.Bottom;
+    }
+
+    public static bool OwnsLibraryPoint(IntPtr shell, int pid, int x, int y)
+    {
+        var point = new Point { X = x, Y = y };
+        return Owns(shell, pid) && GetForegroundWindow() == shell && InputDesktopReady() &&
+            GetAncestor(WindowFromPoint(point), 2) == shell;
+    }
+
+    public static void PointAtLibraryRow(IntPtr shell, int pid, int x, int y)
+    {
+        if (!OwnsLibraryPoint(shell, pid, x, y) || GetAsyncKeyState(1) < 0 || !SetCursorPos(x, y))
+            throw new InvalidOperationException("Cannot point at the verified owned Library row.");
+    }
+
     public static void ClickLibraryRow(IntPtr shell, int pid, int x, int y)
     {
         var point = new Point { X = x, Y = y };
-        if (!Owns(shell, pid) || GetForegroundWindow() != shell || !InputDesktopReady() ||
-            GetAncestor(WindowFromPoint(point), 2) != shell || GetAsyncKeyState(1) < 0)
-            throw new InvalidOperationException("The exact Library row is not in the foreground shell.");
+        Point cursor;
+        if (!OwnsLibraryPoint(shell, pid, x, y) || !GetCursorPos(out cursor) || cursor.X != x || cursor.Y != y ||
+            GetAsyncKeyState(1) < 0)
+            throw new InvalidOperationException("The verified Library point is no longer under the cursor in the foreground shell.");
         foreach (int key in new[] { 0x10, 0x11, 0x12, 0x5b, 0x5c })
             if (GetAsyncKeyState(key) < 0) throw new InvalidOperationException("Unexpected held key on the isolated desktop.");
-        if (!SetCursorPos(x, y) || GetForegroundWindow() != shell || GetAncestor(WindowFromPoint(point), 2) != shell)
-            throw new InvalidOperationException("The foreground shell lost the exact Library row's pointer location.");
         var inputs = new[]
         {
             new Input { Data = new InputData { Mouse = new MouseData { Flags = 2 } } },

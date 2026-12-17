@@ -674,6 +674,66 @@ class HttpsProviderTest {
         assertTrue(api.hasPlaybackReceipt(latest))
     }
 
+    @Test fun media3LoaderInterruptBeforeClosingItsRangeDoesNotRevokeTheNegotiatedReceipt() {
+        for (revoke in listOf(false, true)) Server(concurrent = true).use { host ->
+            host.client(ms = 10_000, verified = true).use { api ->
+                val receipt = rangeScope(host, api)
+                val media = fixtureMedia + byteArrayOf(101, 102, 103)
+                val entered = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                val seen = CopyOnWriteArrayList<String>()
+                host.rangeResponse = { exchange ->
+                    val range = exchange.requestHeaders.getFirst("Range")
+                    seen.add(range)
+                    if (range == "bytes=32768-65535") {
+                        entered.countDown()
+                        release.await(5, SECONDS)
+                    }
+                    val (first, last) = range.removePrefix("bytes=").split('-').map(String::toInt)
+                    try { negotiatedReply(exchange, first, last, media) } catch (_: IOException) {
+                        // The exact cancelled range cannot deliver its eventual reply.
+                    }
+                }
+                api.captureFixtureRepresentation(receipt)
+                val old = HttpsProvider.FixtureRead()
+                val observed = CompletableFuture<Boolean>()
+                val loader = Thread {
+                    try {
+                        fails(Problem.STALE) { api.readFixtureRange(receipt, 32_768, 65_535, old) }
+                        observed.complete(Thread.currentThread().isInterrupted)
+                    } catch (failure: Throwable) {
+                        observed.completeExceptionally(failure)
+                    }
+                }
+                loader.start()
+                try {
+                    assertTrue(entered.await(5, SECONDS))
+                    assertTrue(!old.cancelled.get()) // DataSource.close has not run.
+                    if (revoke) api.revokeFixtureReceipt(receipt)
+                    loader.interrupt()
+                    val interruptionPreserved = observed.get(5, SECONDS)
+                    api.cancelFixtureRead(old) // DataSource.close finally runs.
+                    if (revoke) {
+                        assertTrue(!api.withFixtureReceipt(receipt) {})
+                        fails(Problem.STALE) { api.readFixtureRange(receipt, 689_651, 689_683, HttpsProvider.FixtureRead()) }
+                        assertEquals(listOf("bytes=0-0", "bytes=32768-65535"), seen)
+                    } else {
+                        assertTrue(interruptionPreserved)
+                        assertTrue(api.withFixtureReceipt(receipt) {})
+                        assertArrayEquals(media.copyOfRange(689_651, 689_684),
+                            api.readFixtureRange(receipt, 689_651, 689_683, HttpsProvider.FixtureRead()))
+                        assertEquals(listOf("bytes=0-0", "bytes=32768-65535", "bytes=689651-689683"), seen)
+                    }
+                } finally {
+                    release.countDown()
+                    loader.interrupt()
+                    loader.join(5_000L)
+                    assertTrue(!loader.isAlive)
+                }
+            }
+        }
+    }
+
 
     private fun negotiatedReply(
         exchange: HttpExchange, first: Int, last: Int, bytes: ByteArray,

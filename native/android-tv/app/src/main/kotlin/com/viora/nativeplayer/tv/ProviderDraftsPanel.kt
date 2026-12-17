@@ -5,9 +5,11 @@ import android.os.Handler
 import android.os.Looper
 import android.text.InputFilter
 import android.text.InputType
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewTreeObserver
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.LinearLayout
 import androidx.activity.ComponentActivity
@@ -135,9 +137,10 @@ internal class ProviderDraftsPanel(
         val spacing = (24 * host.resources.displayMetrics.density).toInt()
         val label = EditText(host).apply {
             hint = host.getString(R.string.provider_draft_label_hint)
-            setSingleLine(true)
-            imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            id = View.generateViewId()
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            setSingleLine(true)
+            imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
             filters = arrayOf(InputFilter.LengthFilter(256))
             setText(prior?.label.orEmpty())
             setSelection(text.length)
@@ -152,7 +155,36 @@ internal class ProviderDraftsPanel(
             .setView(form).setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton(R.string.provider_draft_save, null).create()
         show(next) { showList(snapshot, prior?.key) }
+        val cancel = next.getButton(AlertDialog.BUTTON_NEGATIVE)
         val positive = next.getButton(AlertDialog.BUTTON_POSITIVE)
+        cancel.nextFocusUpId = label.id
+        positive.nextFocusUpId = label.id
+        label.nextFocusDownId = cancel.id
+        label.nextFocusForwardId = cancel.id
+        fun editing() = dialog === next && next.isShowing && !running && launcher != null &&
+            visibleInLibrary() && label.hasFocus()
+        fun leaveEditor(): Boolean {
+            if (!editing()) return false
+            // Done only exits text entry. Only a separate, explicit Save can write.
+            cancel.isFocusableInTouchMode = true
+            if (!cancel.requestFocus() || !cancel.hasFocus()) return false
+            host.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(label.windowToken, 0)
+            return true
+        }
+        label.setOnEditorActionListener { _, action, _ ->
+            action == EditorInfo.IME_ACTION_DONE && leaveEditor()
+        }
+        label.setOnKeyListener { _, key, event ->
+            if (key != KeyEvent.KEYCODE_DPAD_DOWN || !editing()) false
+            else when (event.action) {
+                KeyEvent.ACTION_DOWN -> true
+                KeyEvent.ACTION_UP -> {
+                    if (!event.isCanceled) leaveEditor()
+                    true
+                }
+                else -> false
+            }
+        }
         positive.setOnClickListener {
             if (running) return@setOnClickListener
             val text = label.text.toString()

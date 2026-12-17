@@ -10,8 +10,11 @@ import android.net.Uri;
 import android.os.SystemClock;
 import android.view.KeyEvent;
 import android.view.View;
+import android.view.WindowInsets;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
+import android.view.inspector.WindowInspector;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -212,12 +215,30 @@ final class ProviderDraftUiSmoke {
         }
         ins.sendStringSync(name);
         await(() -> editable(name), "synthetic keyboard input did not reach the editor");
+        // An on-screen keyboard owns its own remote arrows. Hardware text entry may
+        // leave it open; use the normal TV Back action only when it is actually visible.
+        boolean keyboardWasVisible = imeVisible();
+        if (keyboardWasVisible) {
+            key(KeyEvent.KEYCODE_BACK);
+            await(() -> !imeVisible() && editable(name),
+                    "Back did not dismiss the keyboard while keeping the typed draft");
+        }
+        var app = ins.getTargetContext();
+        String title = app.getString(R.string.provider_draft_editor_title, "Emby");
+        String save = app.getString(R.string.provider_draft_save);
+        String cancel = app.getString(android.R.string.cancel);
         key(DOWN);
-        String save = ins.getTargetContext().getString(R.string.provider_draft_save);
-        String cancel = ins.getTargetContext().getString(android.R.string.cancel);
-        await(() -> button("button1", save) || button("button2", cancel), "could not leave label editor by D-pad");
-        if (button("button2", cancel)) key(KeyEvent.KEYCODE_DPAD_RIGHT);
-        await(() -> button("button1", save), "could not explicitly focus Save");
+        try {
+            await(() -> dialogButton(title, "button2", cancel), "could not leave label editor by D-pad");
+        } catch (IllegalStateException failure) {
+            var root = root();
+            var input = root == null ? null : root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            String current = input == null ? "none" : input.isEditable() ? "editor" : "other";
+            throw new IllegalStateException(failure.getMessage() + " [keyboardBefore=" + keyboardWasVisible
+                    + ", keyboardNow=" + imeVisible() + ", focused=" + current + "]", failure);
+        }
+        key(KeyEvent.KEYCODE_DPAD_RIGHT);
+        await(() -> dialogButton(title, "button1", save), "could not explicitly focus Save");
         key(OK);
     }
 
@@ -260,12 +281,21 @@ final class ProviderDraftUiSmoke {
         return row.isFocused() || row.isSelected();
     }
 
-    private boolean button(String id, String label) {
-        var root = root();
-        if (root == null) return false;
-        return root.findAccessibilityNodeInfosByViewId("android:id/" + id).stream()
-                .anyMatch(node -> node.isFocused() && node.isEnabled() && node.getText() != null
-                        && label.equalsIgnoreCase(node.getText().toString()));
+    private boolean imeVisible() {
+        var visible = new AtomicBoolean();
+        ins.runOnMainSync(() -> {
+            for (var decor : WindowInspector.getGlobalWindowViews()) {
+                if (!(decor.findFocus() instanceof EditText)) continue;
+                var insets = decor.getRootWindowInsets();
+                if (insets != null && insets.isVisible(WindowInsets.Type.ime())) {
+                    visible.set(true);
+                    return;
+                }
+            }
+        });
+        // Some TV IMEs are reported as a separate window without resizing the dialog.
+        return visible.get() || ins.getUiAutomation().getWindows().stream()
+                .anyMatch(window -> window.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD);
     }
 
     private boolean dialogButton(String title, String id, String label) {

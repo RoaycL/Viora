@@ -538,7 +538,17 @@ internal class HttpsProvider(
             if (read?.cancelled?.get() == true) reject(Problem.STALE)
             return result
         } catch (error: Exception) {
+            // Media3 cancels an old load by interrupting its loader thread;
+            // its DataSource.close() runs only after read() unwinds. An
+            // interrupted wait on this exact read is therefore cancellation
+            // of the open, not evidence that the receipt itself is invalid.
+            if (read != null && error is InterruptedException) {
+                read.cancelled.set(true)
+                Thread.currentThread().interrupt()
+            }
             val reopening = read?.cancelled?.get() == true
+            // Only this still-current Flight can restore its original state.
+            // A racing account change or explicit revoke always wins.
             val cleared = if (reopening) state.compareAndSet(flight, expected) else retireAndSet(flight, null)
             if (!cleared) reject(Problem.STALE)
             call.cancel()

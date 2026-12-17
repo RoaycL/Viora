@@ -364,6 +364,8 @@ jobs:
         run: dotnet run --file native/windows/tests/VerifyKeyboardPlaybackRate.cs
       - name: Check admissible synthetic Windows picker fixtures
         run: dotnet run --file scripts/native/VerifyWindowsPickerGuard.cs
+      - name: Check exact Windows Library row hit boundaries
+        run: dotnet run --file scripts/native/VerifyWindowsLibraryRowGuard.cs
       - name: Check Windows catalog snapshot compatibility
         run: dotnet run --file native/windows/tests/VerifyCatalogPreview.cs
       - name: Check WinUI server drafts through the Rust bridge
