@@ -16,6 +16,7 @@ internal sealed partial class ShellWindow
     private CatalogSearch? _searchCatalog;
     private ScrollViewer? _searchScroll;
     private Action? _clearSearch;
+    private const string SearchInputId = "FixtureSearchQuery";
     private const string SearchUnavailable = "没有可搜索的测试片库，请先在资源库中加载模拟服务器片库。";
     private const string SearchEmpty = "已加载的测试片库中没有匹配的片名。";
 
@@ -37,6 +38,7 @@ internal sealed partial class ShellWindow
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         var input = new TextBox { PlaceholderText = "输入片名，按 Enter 搜索", FontFamily = BodyFont };
         AutomationProperties.SetName(input, "搜索已加载测试片库中的片名");
+        AutomationProperties.SetAutomationId(input, SearchInputId);
         var submit = new Button { Content = "搜索", FontFamily = BodyFont };
         var clear = new Button { Content = "清空", FontFamily = BodyFont };
         Grid.SetColumn(submit, 1);

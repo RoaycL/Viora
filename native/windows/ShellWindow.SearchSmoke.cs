@@ -1,11 +1,12 @@
 #if DEBUG
 using System;
 using System.Diagnostics;
+using System.Globalization;
+using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Automation.Peers;
-using Microsoft.UI.Xaml.Automation.Provider;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 
@@ -21,7 +22,7 @@ internal sealed partial class ShellWindow
         {
             while (!ready())
             {
-                if (budget.Elapsed > TimeSpan.FromSeconds(24)) throw new TimeoutException("WinUI search: " + step);
+                if (budget.Elapsed > TimeSpan.FromSeconds(32)) throw new TimeoutException("WinUI search: " + step);
                 await Task.Delay(40);
             }
         }
@@ -29,8 +30,13 @@ internal sealed partial class ShellWindow
         async Task OpenSearch()
         {
             Invoke(_search);
-            await Wait("search input", () => _selected == ShellPage.Search && _searchScroll is { IsLoaded: true } &&
-                _pageFocus is TextBox { IsLoaded: true });
+            await Wait("laid-out search input", () => _selected == ShellPage.Search && _searchScroll is { IsLoaded: true } &&
+                _pageFocus is TextBox { IsLoaded: true, ActualWidth: > 0, ActualHeight: > 0, IsEnabled: true, IsTabStop: true });
+            var edit = (TextBox)_pageFocus!;
+            if (!edit.Focus(FocusState.Keyboard))
+                throw new InvalidOperationException($"Search input rejected keyboard focus at {edit.ActualWidth} × {edit.ActualHeight}.");
+            await Wait("actual search input keyboard focus", () =>
+                ReferenceEquals(edit, FocusManager.GetFocusedElement(_root.XamlRoot)));
         }
 
         async Task LoadCatalog()
@@ -62,12 +68,8 @@ internal sealed partial class ShellWindow
         var bar = _view.Children.OfType<Grid>().Single();
         var submit = bar.Children.OfType<Button>().Single(x => x.Content as string == "搜索");
         var clear = bar.Children.OfType<Button>().Single(x => x.Content as string == "清空");
-        var peer = FrameworkElementAutomationPeer.CreatePeerForElement(input) ?? new TextBoxAutomationPeer(input);
-        if (peer.GetPattern(PatternInterface.Value) is not IValueProvider value || !input.Focus(FocusState.Keyboard))
-            throw new InvalidOperationException("Search input is not focusable or has no UIA value pattern.");
-
         const string title = "第 101 集 · 雪国の記憶 🎬 — São João";
-        value.SetValue(title);
+        await SetSearchValueAsync(title);
         await Wait("typed title", () => input.Text == title);
         if (Results().Children.Count != 0 || Status().Text != "已加载 102 项。请输入片名。")
             throw new InvalidOperationException("Typing submitted the query.");
@@ -78,9 +80,9 @@ internal sealed partial class ShellWindow
         Invoke(result);
         await Wait("selected library position", () => Status().Text == "已选择测试片库第 102 项，共 102 项。" &&
             ReferenceEquals(result, FocusManager.GetFocusedElement(_root.XamlRoot)));
-        value.SetValue("　 ");
+        await SetSearchValueAsync("　 ");
         await Wait("blank reset", () => Results().Children.Count == 0 && Status().Text == "已加载 102 项。请输入片名。");
-        value.SetValue("不存在");
+        await SetSearchValueAsync("不存在");
         await Wait("new query", () => input.Text == "不存在");
         Invoke(submit);
         await Wait("no matches", () => Status().Text == SearchEmpty && Results().Children.Count == 0);
@@ -100,12 +102,64 @@ internal sealed partial class ShellWindow
         await LoadCatalog();
         await OpenSearch();
         var fresh = (TextBox)_pageFocus!;
-        fresh.Text = "１０１";
+        await SetSearchValueAsync("１０１");
+        await Wait("recovery input", () => fresh.Text == "１０１");
         Invoke(_view.Children.OfType<Grid>().Single().Children.OfType<Button>().Single(x => x.Content as string == "搜索"));
         await Wait("recovered catalog", () => Results().Children.Count == 1);
         Environment.SetEnvironmentVariable("VIORA_DEBUG_PROVIDER", null); // Only in this disposable child.
         await Wait("binding invalidation", () => _searchCatalog is null && Status().Text == SearchUnavailable &&
             Results().Children.Count == 0 && fresh.Text == "");
+    }
+
+    private async Task SetSearchValueAsync(string value)
+    {
+        // TextBox's built-in Value pattern is implemented by native UIA,
+        // not the Microsoft.UI.Xaml managed IValueProvider projection.
+        // Use the Windows inbox automation client across a process boundary.
+        const string script = """
+            $ErrorActionPreference = 'Stop'
+            Add-Type -AssemblyName UIAutomationClient
+            Add-Type -AssemblyName UIAutomationTypes
+            $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr][long]$env:VIORA_SMOKE_HWND)
+            $owner = [int]$env:VIORA_SMOKE_PID
+            if ($root.Current.ProcessId -ne $owner) { throw 'Wrong search smoke window owner.' }
+            $condition = [System.Windows.Automation.PropertyCondition]::new(
+                [System.Windows.Automation.AutomationElement]::AutomationIdProperty, $env:VIORA_SMOKE_EDIT_ID)
+            $edit = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+            if ($null -eq $edit -or $edit.Current.ProcessId -ne $owner -or
+                $edit.Current.ControlType -ne [System.Windows.Automation.ControlType]::Edit -or
+                $edit.Current.IsOffscreen -or -not $edit.Current.IsKeyboardFocusable -or
+                [string]::IsNullOrWhiteSpace($edit.Current.Name)) {
+                throw 'The named, visible, focusable search textbox was not exposed to UI Automation.'
+            }
+            $pattern = $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+            if ($pattern.Current.IsReadOnly) { throw 'Search UI Automation value is read-only.' }
+            $pattern.SetValue($env:VIORA_SMOKE_VALUE)
+            """;
+        var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,
+            "WindowsPowerShell", "v1.0", "powershell.exe"))
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardError = true,
+        };
+        foreach (string arg in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-Mta", "-EncodedCommand",
+            Convert.ToBase64String(Encoding.Unicode.GetBytes(script)) })
+            start.ArgumentList.Add(arg);
+        start.Environment["VIORA_SMOKE_HWND"] = Hwnd(this).ToInt64().ToString(CultureInfo.InvariantCulture);
+        start.Environment["VIORA_SMOKE_PID"] = Environment.ProcessId.ToString(CultureInfo.InvariantCulture);
+        start.Environment["VIORA_SMOKE_EDIT_ID"] = SearchInputId;
+        start.Environment["VIORA_SMOKE_VALUE"] = value;
+        using var client = Process.Start(start) ?? throw new InvalidOperationException("Cannot start the built-in UI Automation client.");
+        var errors = client.StandardError.ReadToEndAsync();
+        try { await client.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(7)); }
+        catch (TimeoutException)
+        {
+            if (!client.HasExited) client.Kill();
+            throw new TimeoutException("Timed out waiting for the native search ValuePattern.");
+        }
+        if (client.ExitCode != 0)
+            throw new InvalidOperationException($"Native search ValuePattern failed: {await errors}");
     }
 }
 #endif
