@@ -930,3 +930,34 @@ jobs:
               exit 1
             fi
           done
+      - name: Verify dormant HTTPS coordinator state (no Windows runtime)
+        shell: bash
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          [[ "$RUNNER_TEMP" == /* && -d "$RUNNER_TEMP" && ! -L "$RUNNER_TEMP" ]]
+          scratch=$(mktemp -d "${RUNNER_TEMP%/}/viora-https-ui.XXXXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          mkdir "$scratch/home" "$scratch/tmp" "$scratch/run" "$scratch/data" "$scratch/cache" "$scratch/packages"
+          fixture="$PWD/native/windows/tests/VerifyNativeHttpsFixtureCoordinator.cs"
+          [[ -f "$fixture" && -s "$fixture" && ! -L "$fixture" ]]
+          dotnet_bin=$(readlink -f "$(type -P dotnet)")
+          cd "$scratch"
+          printf '%s\n' '{"sdk":{"version":"10.0.405","rollForward":"disable"}}' > global.json
+          printf '%s\n' '<configuration><packageSources><clear /></packageSources></configuration>' > NuGet.Config
+          # Source-linked in-memory assertions only: no window, host, credentials, or certificate environment.
+          isolated=(env -i "HOME=$scratch/home" "TMPDIR=$scratch/tmp" "LANG=C.UTF-8"
+              "XDG_RUNTIME_DIR=$scratch/run" "XDG_DATA_HOME=$scratch/data" "XDG_CACHE_HOME=$scratch/cache"
+              "PATH=$(dirname "$dotnet_bin"):/usr/bin:/bin" "DOTNET_ROOT=$(dirname "$dotnet_bin")"
+              "DOTNET_CLI_HOME=$scratch/home" DOTNET_GENERATE_ASPNET_CERTIFICATE=false DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
+              "NUGET_PACKAGES=$scratch/packages" "RestoreConfigFile=$scratch/NuGet.Config" NuGetAudit=false)
+          [[ $("${isolated[@]}" "$dotnet_bin" --version) == 10.0.405 ]]
+          "${isolated[@]}" "$dotnet_bin" run --file "$fixture" | tee coordinator.log
+          key=viora_native_https_fixture_coordinator
+          if [[ $(grep -c "^$key=" coordinator.log || true) != 1 ||
+                $(grep -Fxc -- "$key=passed" coordinator.log || true) != 1 ]]; then
+            echo 'Expected exactly one successful deterministic HTTPS coordinator result.' >&2
+            exit 1
+          fi

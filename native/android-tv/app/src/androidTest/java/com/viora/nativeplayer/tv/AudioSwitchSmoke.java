@@ -3,13 +3,21 @@ package com.viora.nativeplayer.tv;
 import android.app.Activity;
 import android.app.Instrumentation;
 import android.os.SystemClock;
+import android.view.InputDevice;
+import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.ViewGroup;
 import android.view.inspector.WindowInspector;
 import android.widget.TextView;
 
 import androidx.media3.common.C;
+import androidx.media3.common.Format;
+import androidx.media3.common.MimeTypes;
 import androidx.media3.common.Player;
+import androidx.media3.common.TrackGroup;
+import androidx.media3.common.TrackSelectionOverride;
+import androidx.media3.common.TrackSelectionParameters;
+import androidx.media3.common.Tracks;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.ui.DefaultTrackNameProvider;
 import androidx.media3.ui.PlayerView;
@@ -25,13 +33,15 @@ import java.util.concurrent.FutureTask;
 @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
 final class AudioSwitchSmoke {
     private final Instrumentation runner;
+    private final Activity owner;
     private final PlayerView video;
     private boolean sought;
     private String alternate;
     private String details;
 
-    AudioSwitchSmoke(Instrumentation runner, PlayerView video) {
+    AudioSwitchSmoke(Instrumentation runner, Activity owner, PlayerView video) {
         this.runner = runner;
+        this.owner = owner;
         this.video = video;
     }
 
@@ -58,14 +68,141 @@ final class AudioSwitchSmoke {
         });
         awaitAudio("en", false);
         if (!switchTrack) return;
+        verifyShortcutTrackPolicy();
+        verifyKeyboardShortcut();
 
         // Enter the controls from the picture. Neither force focus nor call performClick.
         for (int i = 0; i < 4 && !ui(this::onGear); i++) press(KeyEvent.KEYCODE_DPAD_DOWN);
         if (!ui(this::onGear)) throw new IllegalStateException("D-pad did not reach Media3 Settings");
+        var beforeControls = ui(() -> video.getPlayer().getTrackSelectionParameters());
+        pressKeyboardA();
+        if (!ui(this::onGear) || !ui(() -> beforeControls.equals(video.getPlayer().getTrackSelectionParameters()))) {
+            throw new IllegalStateException("A stole the focused Media3 control");
+        }
         press(KeyEvent.KEYCODE_DPAD_CENTER);
+        pressKeyboardA();
+        if (!ui(() -> beforeControls.equals(video.getPlayer().getTrackSelectionParameters()))) {
+            throw new IllegalStateException("A stole the Media3 settings popup");
+        }
         choose(R.id.exo_main_text, video.getResources().getString(R.string.exo_track_selection_title_audio));
         choose(R.id.exo_text, alternate);
         awaitAudio("ja", true);
+    }
+
+    private static void verifyShortcutTrackPolicy() {
+        var a = new Format.Builder().setId("a").setSampleMimeType(MimeTypes.AUDIO_AAC).build();
+        var b = a.buildUpon().setId("unsupported").build();
+        var c = a.buildUpon().setId("c").build();
+        var mediaGroup = new TrackGroup("synthetic-audio", a, b, c);
+        var group = new Tracks.Group(mediaGroup, false,
+                new int[]{C.FORMAT_HANDLED, C.FORMAT_UNSUPPORTED_SUBTYPE, C.FORMAT_HANDLED},
+                new boolean[]{true, false, false});
+        var tracks = new Tracks(List.of(group));
+        var defaults = TrackSelectionParameters.DEFAULT;
+        var next = AudioTrackShortcutKt.nextAudioTrackOverride(tracks, a, defaults);
+        if (next == null || next.mediaTrackGroup != mediaGroup || !next.trackIndices.equals(List.of(2))) {
+            throw new IllegalStateException("Unsupported audio was not skipped");
+        }
+        var one = new Tracks.Group(mediaGroup, false,
+                new int[]{C.FORMAT_HANDLED, C.FORMAT_UNSUPPORTED_SUBTYPE, C.FORMAT_UNSUPPORTED_SUBTYPE},
+                new boolean[]{true, false, false});
+        if (AudioTrackShortcutKt.nextAudioTrackOverride(new Tracks(List.of(one)), a, defaults) != null) {
+            throw new IllegalStateException("A replaced the default when there was no alternative track");
+        }
+        var exact = defaults.buildUpon().setOverrideForType(new TrackSelectionOverride(mediaGroup, 2)).build();
+        var afterPending = AudioTrackShortcutKt.nextAudioTrackOverride(tracks, a, exact);
+        if (afterPending == null || !afterPending.trackIndices.equals(List.of(0))) {
+            throw new IllegalStateException("A ignored the exact pending audio choice while the renderer was stale");
+        }
+        var stale = new TrackGroup("different-audio-group", a, b, c);
+        for (var ignored : List.of(
+                exact.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true).build(),
+                defaults.buildUpon().setOverrideForType(new TrackSelectionOverride(stale, 2)).build(),
+                defaults.buildUpon().setOverrideForType(new TrackSelectionOverride(mediaGroup, 1)).build(),
+                defaults.buildUpon().setOverrideForType(new TrackSelectionOverride(mediaGroup, List.of(0, 2))).build())) {
+            var effective = AudioTrackShortcutKt.nextAudioTrackOverride(tracks, a, ignored);
+            if (effective == null || !effective.trackIndices.equals(List.of(2))) {
+                throw new IllegalStateException("Invalid or disabled audio override displaced the effective track");
+            }
+        }
+    }
+
+    private void verifyKeyboardShortcut() throws Exception {
+        var player = (ExoPlayer) ui(video::getPlayer);
+        long deadline = SystemClock.uptimeMillis() + 4_000;
+        while (ui(player::getCurrentPosition) < 250 && SystemClock.uptimeMillis() < deadline) {
+            SystemClock.sleep(30);
+        }
+        runner.runOnMainSync(player::pause);
+        long pausedAt = ui(player::getCurrentPosition);
+        if (pausedAt < 250 || !ui(video::isFocused) || !ui(owner::hasWindowFocus)) {
+            throw new IllegalStateException("A test needs the focused TV picture at a nonzero paused position");
+        }
+        var before = ui(player::getTrackSelectionParameters);
+        runner.runOnMainSync(() -> {
+            long down = SystemClock.uptimeMillis();
+            // Exact app dispatch, independent of any emulator policy for synthetic modified chords.
+            owner.dispatchKeyEvent(keyA(down, KeyEvent.ACTION_UP, 0, 0, 0));
+            owner.dispatchKeyEvent(keyA(down, KeyEvent.ACTION_DOWN, 1, 0, 0));
+            owner.dispatchKeyEvent(keyA(down, KeyEvent.ACTION_DOWN, 0, KeyEvent.META_CTRL_ON, 0));
+            owner.dispatchKeyEvent(keyA(down, KeyEvent.ACTION_DOWN, 0, KeyEvent.META_SHIFT_ON, 0));
+            owner.dispatchKeyEvent(keyA(down, KeyEvent.ACTION_DOWN, 0, 0, KeyEvent.FLAG_CANCELED));
+            owner.dispatchKeyEvent(keyA(down, KeyEvent.ACTION_DOWN, 0, 0, KeyEvent.FLAG_SOFT_KEYBOARD));
+            owner.dispatchKeyEvent(keyA(down, KeyEvent.ACTION_DOWN, 0, 0, KeyEvent.FLAG_FALLBACK));
+            owner.dispatchKeyEvent(new KeyEvent(down, SystemClock.uptimeMillis(), KeyEvent.ACTION_DOWN,
+                    KeyEvent.KEYCODE_A, 0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0,
+                    InputDevice.SOURCE_GAMEPAD));
+        });
+        if (!ui(() -> before.equals(player.getTrackSelectionParameters()))) {
+            throw new IllegalStateException("A repeat, release, modifier, fallback or non-keyboard input changed audio");
+        }
+        if (!ui(() -> {
+            // Two separate presses, no player callback or main-loop turn between them.
+            long first = SystemClock.uptimeMillis() - 1;
+            boolean acceptedFirst = owner.dispatchKeyEvent(keyA(first, KeyEvent.ACTION_DOWN, 0, 0, 0));
+            owner.dispatchKeyEvent(keyA(first, KeyEvent.ACTION_UP, 0, 0, 0));
+            boolean firstJapanese = "ja".equals(requestedAudio(player));
+            long second = SystemClock.uptimeMillis();
+            boolean acceptedSecond = owner.dispatchKeyEvent(keyA(second, KeyEvent.ACTION_DOWN, 0, 0, 0));
+            owner.dispatchKeyEvent(keyA(second, KeyEvent.ACTION_UP, 0, 0, 0));
+            return acceptedFirst && acceptedSecond && firstJapanese && "en".equals(requestedAudio(player)) &&
+                    pausedPicture(player, pausedAt);
+        })) throw new IllegalStateException("Two fresh A presses did not cycle en to ja to en in one UI turn");
+        pressKeyboardA();
+        if (!ui(() -> pausedPicture(player, pausedAt) && "ja".equals(requestedAudio(player)))) {
+            throw new IllegalStateException("A did not select Japanese while preserving pause, position and focus");
+        }
+        runner.runOnMainSync(player::play);
+        awaitAudio("ja", true, false);
+        pressKeyboardA();
+        awaitAudio("en", true, false);
+        if (!ui(video::isFocused)) throw new IllegalStateException("A moved focus off the picture");
+    }
+
+    private boolean pausedPicture(ExoPlayer player, long pausedAt) {
+        return !sought && !player.getPlayWhenReady() && !player.isPlaying() &&
+                Math.abs(player.getCurrentPosition() - pausedAt) <= 50 && video.isFocused();
+    }
+
+    private static String requestedAudio(ExoPlayer player) {
+        for (var override : player.getTrackSelectionParameters().overrides.values()) {
+            if (override.getType() == C.TRACK_TYPE_AUDIO && override.trackIndices.size() == 1) {
+                return language(override.mediaTrackGroup.getFormat(override.trackIndices.get(0)).language);
+            }
+        }
+        return null;
+    }
+
+    private KeyEvent keyA(long down, int action, int repeat, int modifiers, int flags) {
+        return new KeyEvent(down, SystemClock.uptimeMillis(), action, KeyEvent.KEYCODE_A, repeat, modifiers,
+                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, flags, InputDevice.SOURCE_KEYBOARD);
+    }
+
+    private void pressKeyboardA() {
+        long down = SystemClock.uptimeMillis();
+        runner.sendKeySync(keyA(down, KeyEvent.ACTION_DOWN, 0, 0, 0));
+        runner.sendKeySync(keyA(down, KeyEvent.ACTION_UP, 0, 0, 0));
+        runner.waitForIdleSync();
     }
 
     private boolean onGear() {
@@ -122,7 +259,7 @@ final class AudioSwitchSmoke {
         return code;
     }
 
-    private int output(String expected, boolean manual) {
+    private int output(String expected, boolean manual, boolean controls) {
         var player = (ExoPlayer) video.getPlayer();
         if (player == null || player.getPlayerError() != null || sought) {
             throw new IllegalStateException("Audio navigation lost playback or sought; seek=" + sought);
@@ -159,15 +296,19 @@ final class AudioSwitchSmoke {
                 " playing=" + player.isPlaying() + " windowFocus=" + video.hasWindowFocus();
         return supported == 2 && alternate != null && selected == 1 && expected.equals(active) &&
                 overridden == manual && exactOverride == manual && expected.equals(decoder) &&
-                video.hasWindowFocus() && video.isControllerFullyVisible() && player.isPlaying()
+                video.hasWindowFocus() && (!controls || video.isControllerFullyVisible()) && player.isPlaying()
                 ? rendered : -1;
     }
 
     private void awaitAudio(String language, boolean manual) throws Exception {
+        awaitAudio(language, manual, true);
+    }
+
+    private void awaitAudio(String language, boolean manual, boolean controls) throws Exception {
         long deadline = SystemClock.uptimeMillis() + 5_000;
         int previous = -1;
         do {
-            int rendered = ui(() -> output(language, manual));
+            int rendered = ui(() -> output(language, manual, controls));
             if (previous >= 0 && rendered > previous) return;
             previous = rendered;
             SystemClock.sleep(40);

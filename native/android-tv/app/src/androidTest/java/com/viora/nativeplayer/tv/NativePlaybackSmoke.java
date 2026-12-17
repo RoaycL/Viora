@@ -1424,7 +1424,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 Files.write(media, AudioSwitchSmoke.decode(encoded.readAllBytes()));
             }
             for (boolean first : new boolean[]{true, false}) {
-                phase = first ? "Media3 remote audio selection" : "Media3 fresh audio selection";
+                phase = first ? "Media3 keyboard A and D-pad audio selection" : "Media3 fresh audio selection";
                 var playback = startActivitySync(new Intent(getTargetContext(), PlaybackActivity.class)
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         .putExtra(MainActivityKt.VIDEO_URI, Uri.fromFile(media.toFile()).toString())
@@ -1432,7 +1432,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 try {
                     var view = (PlayerView) playback.findViewById(R.id.video);
                     awaitPlaybackControls(playback, view, true, Player.STATE_READY);
-                    var audio = new AudioSwitchSmoke(this, view);
+                    var audio = new AudioSwitchSmoke(this, playback, view);
                     audio.verify(first);
                     sendBackPress();
                     awaitPlaybackControls(playback, view, false, Player.STATE_READY);

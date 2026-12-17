@@ -12,6 +12,7 @@
     <string name="initialization_error">播放器启动失败。请按返回键重选文件或重启应用。</string>
     <string name="playback_error">视频无法播放（%1$s）。请检查文件权限和格式。\n按返回键重新选择。</string>
     <string name="unsupported_video">当前设备无法解码这条视频轨。请按返回键重新选择。</string>
+    <string name="audio_shortcut_track">音轨：%1$s</string>
     <string name="unsupported_audio">当前设备不支持此片源的音频编码。</string>
     <string name="cannot_seek">当前片源不支持跳转。</string>
     <string name="resume_title">继续播放？</string>
