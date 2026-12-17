@@ -106,4 +106,23 @@
     <string name="seek_import_saved">跳转步长已导入。</string>
     <string name="seek_import_stale">当前跳转步长已变化，未导入。请重新选择文件并确认。</string>
     <string name="seek_import_cancelled">已取消导入。</string>
+    <item name="provider_drafts_entry" type="id" />
+    <string name="provider_drafts_title">服务器草稿</string>
+    <string name="provider_draft_row">%1$s · %2$s · 未连接</string>
+    <string name="provider_draft_add">添加服务器草稿</string>
+    <string name="provider_draft_choose_type">选择草稿类型</string>
+    <string name="provider_draft_editor_title">%1$s 草稿 · 未连接</string>
+    <string name="provider_draft_label_hint">显示名称（请勿填地址或密码）</string>
+    <string name="provider_draft_save">保存草稿</string>
+    <string name="provider_draft_rename">修改名称</string>
+    <string name="provider_draft_remove">删除草稿</string>
+    <string name="provider_draft_remove_title">删除服务器草稿？</string>
+    <string name="provider_draft_remove_message">仅从这台设备删除「%1$s」草稿。它未连接到服务器。</string>
+    <string name="provider_draft_bad_label">请输入名称，不超过 256 字节，且不含控制字符。</string>
+    <string name="provider_drafts_corrupt">本机草稿文件已损坏，未修改任何草稿。</string>
+    <string name="provider_drafts_unreadable">无法读取本机草稿。</string>
+    <string name="provider_drafts_save_failed">无法确认草稿已保存，请重新读取。</string>
+    <string name="provider_drafts_stale">草稿列表已变化，未应用旧选择。</string>
+    <string name="provider_drafts_full">本机最多保存 32 条服务器草稿。</string>
+    <string name="provider_drafts_reload">重新读取</string>
 </resources>

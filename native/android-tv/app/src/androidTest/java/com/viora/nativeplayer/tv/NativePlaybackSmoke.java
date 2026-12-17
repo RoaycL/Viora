@@ -50,6 +50,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
     private String audioPhase;
     private String searchPhase;
     private String seekImportUiPhase;
+    private String providerDraftUiPhase;
     private String httpsPhase;
     private String httpsCatalogPhase;
     private String httpsResumePhase;
@@ -70,6 +71,9 @@ public final class NativePlaybackSmoke extends Instrumentation {
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
+        if (arguments != null && arguments.containsKey("providerDraftUiPhase")) {
+            providerDraftUiPhase = arguments.getString("providerDraftUiPhase", "");
+        }
         if (arguments != null && arguments.containsKey("seekImportUiPhase")) {
             seekImportUiPhase = arguments.getString("seekImportUiPhase", "");
         }
@@ -107,6 +111,16 @@ public final class NativePlaybackSmoke extends Instrumentation {
     @Override public void onStart() {
         var result = new Bundle();
         try {
+            if (providerDraftUiPhase != null) {
+                phase = "Library provider drafts via D-pad and real framework dialogs";
+                require("verify".equals(providerDraftUiPhase) && httpsPort == null && handoffPort == null &&
+                        searchPhase == null && audioPhase == null && subtitlePhase == null &&
+                        downloadPhase == null && seekImportUiPhase == null, "expected an isolated provider draft UI probe");
+                ProviderDraftUiSmoke.run(this);
+                result.putString("viora_provider_draft_ui", "passed");
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             if (seekImportUiPhase != null) {
                 phase = "seek import via mocked local document chooser";
                 require("verify".equals(seekImportUiPhase) && httpsPort == null && handoffPort == null &&

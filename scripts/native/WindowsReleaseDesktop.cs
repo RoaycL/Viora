@@ -64,6 +64,16 @@ public static class WindowsReleaseDesktop
     [DllImport("user32")] private static extern bool GetGUIThreadInfo(int thread, ref GuiThread info);
     [DllImport("user32")] private static extern int GetDlgCtrlID(IntPtr hwnd);
     [DllImport("user32")] private static extern bool IsChild(IntPtr parent, IntPtr child);
+    [DllImport("user32")] private static extern IntPtr GetParent(IntPtr window);
+    [DllImport("user32")] private static extern bool IsWindowEnabled(IntPtr window);
+    [DllImport("user32", EntryPoint = "GetWindowLongPtrW")]
+    private static extern IntPtr GetWindowLongPtr(IntPtr window, int index);
+    [DllImport("user32", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr SetOwnedEditValue(IntPtr window, uint message, UIntPtr limit, string value,
+        uint flags, uint timeoutMs, out UIntPtr result);
+    [DllImport("user32", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr ReadOwnedEditValue(IntPtr window, uint message, UIntPtr limit, StringBuilder buffer,
+        uint flags, uint timeoutMs, out UIntPtr result);
     [DllImport("user32", CharSet = CharSet.Unicode)]
     private static extern int GetClassName(IntPtr hwnd, StringBuilder name, int capacity);
     [DllImport("user32")] private static extern bool IsWindowVisible(IntPtr hwnd);
@@ -295,6 +305,146 @@ public static class WindowsReleaseDesktop
         return "scope=owned; modal=" + PickerClass(picker) + "; focus=" +
             (focusInside ? PickerControlKind(gui.Focus) : "not-in-modal") +
             "; sample-capped=" + (visited > 64) + "; controls=[" + string.Join(",", parts) + "]";
+    }
+
+    // Exact guarded test-host contract, not the supported control IDs of an arbitrary picker.
+    internal static bool AllowsLegacyNameEdit(bool scoped, bool capped, int outer, int combo, int edits,
+        bool directChain, bool sameThread, bool focused, bool visibleEnabled, uint editStyle)
+    {
+        const uint childStyle = 0x40000000;
+        const uint ambiguousStyles = 0x800 | 0x20 | 0x4; // readonly, password, multiline
+        return scoped && !capped && outer == 1 && combo == 1 && edits == 1 && directChain &&
+            sameThread && focused && visibleEnabled && (editStyle & childStyle) != 0 && (editStyle & ambiguousStyles) == 0;
+    }
+
+    private static int ThreadFor(IntPtr window, int pid)
+    {
+        int actual;
+        int thread = GetWindowThreadProcessId(window, out actual);
+        return actual == pid ? thread : 0;
+    }
+
+    private static IntPtr LegacyNameEdit(IntPtr picker, int pid, IntPtr owner)
+    {
+        if (!PickerTarget(picker, pid, owner) || PickerClass(picker) != "dialog") return IntPtr.Zero;
+        IntPtr outer = IntPtr.Zero, combo = IntPtr.Zero, edit = IntPtr.Zero;
+        int outers = 0, combos = 0, edits = 0, walked = 0;
+        EnumChildWindows(picker, (child, _) =>
+        {
+            if (++walked > 64) return false;
+            if (!Owns(child, pid) || !IsChild(picker, child) || GetDlgCtrlID(child) != 0x47c) return true;
+            switch (PickerClass(child))
+            {
+                case "combo-ex": outer = child; outers++; break;
+                case "combo": combo = child; combos++; break;
+                case "edit": edit = child; edits++; break;
+            }
+            return true;
+        }, IntPtr.Zero);
+        if (outers != 1 || combos != 1 || edits != 1 || walked > 64) return IntPtr.Zero;
+        int thread = ThreadFor(picker, pid);
+        var gui = new GuiThread { Size = Marshal.SizeOf(typeof(GuiThread)) };
+        uint style = unchecked((uint)GetWindowLongPtr(edit, -16).ToInt64()); // GWL_STYLE
+        bool admitted = AllowsLegacyNameEdit(PickerTarget(picker, pid, owner), walked > 64, outers, combos, edits,
+            GetParent(combo) == outer && GetParent(edit) == combo,
+            thread != 0 && ThreadFor(outer, pid) == thread && ThreadFor(combo, pid) == thread && ThreadFor(edit, pid) == thread,
+            thread != 0 && GetGUIThreadInfo(thread, ref gui) && gui.Focus == edit,
+            IsWindowVisible(outer) && IsWindowVisible(combo) && IsWindowVisible(edit) &&
+                IsWindowEnabled(outer) && IsWindowEnabled(combo) && IsWindowEnabled(edit), style);
+        return admitted ? edit : IntPtr.Zero;
+    }
+
+    internal static bool KnownPickerFixture(string leaf, long size, string hash)
+    {
+        return (leaf == "Viora offline synthetic chapters.mp4" && size == 16029 &&
+                hash == "BCEE013714D5084FC8BCF41A654E66E982D1C25259C563D651D8C7E8CE1C6C87") ||
+               (leaf == "Synthetic seek step 15.json" && size == 209 &&
+                hash == "88E2EB124D5CB85D767549DEEAF3B54857A261FD6CA0A7D63A3E077C2E9A18E7");
+    }
+
+    internal static bool PickerScratchLeaf(string name)
+    {
+        const string prefix = "viora-release-ui-";
+        Guid nonce;
+        return name != null && name.Length == prefix.Length + 32 && name.StartsWith(prefix, StringComparison.Ordinal) &&
+            Guid.TryParseExact(name.Substring(prefix.Length), "N", out nonce) && nonce != Guid.Empty;
+    }
+
+    private static bool LocalDrivePath(string path)
+    {
+        return path != null && path.Length >= 3 &&
+            ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+            path[1] == ':' && path[2] == '\\' && path.IndexOf(':', 2) < 0;
+    }
+
+    private static FileStream LockKnownPickerFixture(string path)
+    {
+        string temp = Environment.GetEnvironmentVariable("RUNNER_TEMP");
+        if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true" ||
+            Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted" ||
+            Environment.GetEnvironmentVariable("RUNNER_OS") != "Windows" ||
+            Environment.GetEnvironmentVariable("GITHUB_REPOSITORY") != "RoaycL/Viora" ||
+            !LocalDrivePath(path) || !LocalDrivePath(temp) || path.Length > 259)
+            throw new InvalidOperationException("Native picker fixture is not in the assigned hosted runner scratch.");
+        FileStream stream = null;
+        try
+        {
+            var file = new FileInfo(path);
+            var parent = file.Directory;
+            string root = Path.GetFullPath(temp).TrimEnd('\\');
+            if (!string.Equals(path, file.FullName, StringComparison.Ordinal) ||
+                parent == null || parent.Parent == null || !PickerScratchLeaf(parent.Name) ||
+                !string.Equals(parent.Parent.FullName.TrimEnd('\\'), root, StringComparison.OrdinalIgnoreCase) ||
+                new DriveInfo(Path.GetPathRoot(file.FullName)).DriveType != DriveType.Fixed ||
+                (file.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
+                throw new InvalidOperationException("Native picker file is outside the fixed synthetic layout.");
+            for (var dir = parent; dir != null; dir = dir.Parent)
+                if ((dir.Attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new InvalidOperationException("Native picker scratch has a linked path component.");
+            stream = new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.Read);
+            long length = stream.Length;
+            if (length != 209 && length != 16029) throw new InvalidOperationException("Native picker fixture size did not match.");
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+                if (!KnownPickerFixture(file.Name, length, BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "")))
+                    throw new InvalidOperationException("Native picker fixture identity did not match.");
+            var verified = stream;
+            stream = null;
+            return verified;
+        }
+        catch (Exception e)
+        {
+            // Windows PowerShell 5.1 uses the C# 5 CodeDOM compiler.
+            if (e is IOException || e is UnauthorizedAccessException || e is ArgumentException ||
+                e is NotSupportedException || e is System.Security.SecurityException)
+                throw new InvalidOperationException("Could not verify the fixed synthetic picker fixture.");
+            throw;
+        }
+        finally { if (stream != null) stream.Dispose(); }
+    }
+
+    public static void SubmitKnownLegacyPickerFixture(IntPtr picker, int pid, IntPtr owner, int accessibleEdit, string path)
+    {
+        // Don't expose a general-purpose message API. These are the two bounded,
+        // system-marshalled edit messages to the exact currently focused child only.
+        using (LockKnownPickerFixture(path))
+        {
+            IntPtr edit = LegacyNameEdit(picker, pid, owner);
+            if (edit == IntPtr.Zero || (accessibleEdit != 0 && new IntPtr(accessibleEdit) != edit))
+                throw new InvalidOperationException("Unique owned legacy File name edit not verified; no value written.");
+            const uint timeoutFlags = 0x23; // BLOCK | ABORTIFHUNG | ERRORONEXIT
+            UIntPtr result;
+            if (SetOwnedEditValue(edit, 0x000c, UIntPtr.Zero, path, timeoutFlags, 450, out result) == IntPtr.Zero ||
+                result == UIntPtr.Zero)
+                throw new InvalidOperationException("Owned legacy File name update was not confirmed; no Enter sent.");
+            if (LegacyNameEdit(picker, pid, owner) != edit)
+                throw new InvalidOperationException("Owned legacy File name focus changed; no Enter sent.");
+            var readback = new StringBuilder(260);
+            if (ReadOwnedEditValue(edit, 0x000d, new UIntPtr(260u), readback, timeoutFlags, 450, out result) == IntPtr.Zero ||
+                result.ToUInt64() != (ulong)path.Length || !string.Equals(readback.ToString(), path, StringComparison.Ordinal) ||
+                LegacyNameEdit(picker, pid, owner) != edit)
+                throw new InvalidOperationException("Owned legacy File name readback did not match; no Enter sent.");
+            SubmitPickerFileName(picker, pid, owner);
+        }
     }
 
     public static void ActivateFocusedButton(IntPtr hwnd, int pid, IntPtr dialogOwner)

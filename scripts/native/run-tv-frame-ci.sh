@@ -528,8 +528,37 @@ if ((import_rc != 0)) ||
   exit 1
 fi
 printf 'TV seek import: cancel, confirmed save and focus passed with mocked picker (%s).\n' "$variant"
-# The settings evidence is independent; it must not hide a playback failure.
+verify_provider_draft_ui() {
+  local reset draft_out
+  # A second fresh app profile belongs only to the offline drafts smoke. Do not
+  # clear the test APK or accept an arbitrary target, and keep the prior logs.
+  if ! reset=$(adb_tv 20 shell pm clear --user 0 com.viora.nativeplayer.tv | tr -d '\r') ||
+     [[ $reset != 'Success' ]]; then
+    echo "Could not reset the isolated TV provider draft fixture ($variant)." >&2
+    return 1
+  fi
+  draft_out="$RUNNER_TEMP/viora-provider-draft-ui-$variant.txt"
+  if ! adb_tv 90 shell am instrument -w -r -e providerDraftUiPhase verify \
+      com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke 2>&1 |
+      tr -d '\r' | tee "$draft_out"; then
+    echo "TV offline provider draft instrumentation did not finish ($variant)." >&2
+    return 1
+  fi
+  if [[ $(grep -c '^INSTRUMENTATION_RESULT: viora_provider_draft_ui=' "$draft_out" || true) != 1 ]] ||
+     [[ $(grep -Fxc 'INSTRUMENTATION_RESULT: viora_provider_draft_ui=passed' "$draft_out" || true) != 1 ]] ||
+     [[ $(grep -c '^INSTRUMENTATION_CODE:' "$draft_out" || true) != 1 ]] ||
+     [[ $(grep -Fxc 'INSTRUMENTATION_CODE: -1' "$draft_out" || true) != 1 ]] ||
+     grep -Eq '^INSTRUMENTATION_(FAILED|ABORTED):' "$draft_out"; then
+    echo "TV offline provider drafts did not prove exact identity, cancel and return focus ($variant)." >&2
+    return 1
+  fi
+  printf 'TV offline provider drafts: duplicate identity, cancellation and return focus passed (%s).\n' "$variant"
+}
+draft_rc=0
+verify_provider_draft_ui || draft_rc=$?
+# The independent settings and draft evidence must not hide a playback failure.
 if ((resume_rc != 0)); then
   echo "TV authenticated resume did not pass ($variant)." >&2
   exit "$resume_rc"
 fi
+exit "$draft_rc"

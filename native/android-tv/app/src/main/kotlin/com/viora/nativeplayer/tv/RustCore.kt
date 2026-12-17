@@ -37,6 +37,7 @@ internal object RustCore {
         status: Int, partial: Long, expectedTotal: Long, start: Long, end: Long, rangeTotal: Long,
         contentLength: Long, strongMatch: Int, received: Long, complete: Int,
     ): Int
+    external fun providerDraft(provider: Int, labelUtf8Bytes: Int): Int
     external fun preferredSeekMs(seconds: Int): Long
     external fun playbackBufferBytes(
         requestedMiB: Int, heapBytes: Long, totalRamBytes: Long, lowRamDevice: Boolean, leanback: Boolean,

@@ -110,6 +110,8 @@ class MainActivity : ComponentActivity() {
         if (selection == TvShellPage.SETTINGS) status.setText(message)
     }, { seconds -> paintImportedSeek?.invoke(seconds) })
     private val library = LocalVideoLibrary<Uri>()
+    private lateinit var providerDraftEntry: Button
+    private val providerDrafts = ProviderDraftsPanel(this) { selection == TvShellPage.LIBRARY && !previewCatalogOpen }
     private var libraryPickerBusy = false
     private var libraryMessage = R.string.local_library_scope
     private var libraryFocus: View? = null
@@ -304,6 +306,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showPage(page: TvShellPage) {
+        if (page != TvShellPage.LIBRARY) providerDrafts.hide()
         if (page != TvShellPage.SETTINGS) seekImport.leaveSettings()
         offlineDownloads.hide()
         catalogSearch.hide()
@@ -327,6 +330,7 @@ class MainActivity : ComponentActivity() {
         val shelf = findViewById<View>(R.id.local_library_scroll)
         val history = previewLibrary?.takeIf { page == TvShellPage.HISTORY && previewCatalogEnabled }
         shelf.visibility = if (page == TvShellPage.LIBRARY || history != null) View.VISIBLE else View.GONE
+        syncProviderDraftEntry()
         when (page) {
             TvShellPage.SETTINGS -> status.setText(settingsStatus)
             TvShellPage.LIBRARY -> status.setText(libraryMessage)
@@ -413,6 +417,22 @@ class MainActivity : ComponentActivity() {
                 setOnClickListener { openPreviewCatalog() }
             })
         }
+        val content = findViewById<LinearLayout>(R.id.home_content)
+        providerDraftEntry = catalogButton(R.id.provider_drafts_entry, getString(R.string.provider_drafts_title)).apply {
+            visibility = View.GONE
+            setOnFocusChangeListener { _, focused -> if (focused) libraryFocus = this }
+            setOnClickListener { providerDrafts.open(this) }
+        }
+        content.addView(providerDraftEntry, content.indexOfChild(status), LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+        ))
+        syncProviderDraftEntry()
+    }
+
+    private fun syncProviderDraftEntry() {
+        if (!::providerDraftEntry.isInitialized) return
+        providerDraftEntry.visibility = if (selection == TvShellPage.LIBRARY && !previewCatalogOpen)
+            View.VISIBLE else View.GONE
         linkLibraryFocus(libraryItems)
     }
 
@@ -597,6 +617,8 @@ class MainActivity : ComponentActivity() {
         // Failed, canceled or partial loads must never expose the previous titles.
         catalogSearch.replace(null)
         previewCatalogOpen = true
+        providerDrafts.hide()
+        syncProviderDraftEntry()
         findViewById<TextView>(R.id.home_title).setText(R.string.preview_catalog_card)
         status.setText(R.string.preview_catalog_loading)
         val close = catalogButton(R.id.preview_catalog_close, getString(R.string.preview_catalog_close))
@@ -774,6 +796,7 @@ class MainActivity : ComponentActivity() {
         previewItems.visibility = View.GONE
         previewItems.removeAllViews()
         libraryItems.visibility = View.VISIBLE
+        syncProviderDraftEntry()
     }
 
     private fun closePreviewCatalog(restoreEntryFocus: Boolean) {
@@ -784,13 +807,21 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun linkLibraryFocus(panel: LinearLayout, page: TvShellPage = TvShellPage.LIBRARY) {
+        val drafts = if (panel === libraryItems && ::providerDraftEntry.isInitialized &&
+            providerDraftEntry.visibility == View.VISIBLE) providerDraftEntry else null
         for (i in 0 until panel.childCount) {
             val row = panel.getChildAt(i)
             row.nextFocusUpId = if (i == 0) tabs.getValue(page).id
                 else panel.getChildAt(i - 1).id
-            row.nextFocusDownId = if (i + 1 == panel.childCount) row.id else panel.getChildAt(i + 1).id
+            row.nextFocusDownId = if (i + 1 == panel.childCount) drafts?.id ?: row.id else panel.getChildAt(i + 1).id
             row.nextFocusLeftId = row.id
             row.nextFocusRightId = row.id
+        }
+        drafts?.let {
+            it.nextFocusUpId = panel.getChildAt(panel.childCount - 1)?.id ?: tabs.getValue(page).id
+            it.nextFocusDownId = it.id
+            it.nextFocusLeftId = it.id
+            it.nextFocusRightId = it.id
         }
     }
 
@@ -962,6 +993,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        providerDrafts.hide()
         seekImport.destroy()
         offlineDownloads.destroy()
         catalogSearch.replace(null)
@@ -971,6 +1003,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        providerDrafts.hide()
         seekImport.leaveSettings()
         offlineDownloads.pause()
         previewLaunch = null

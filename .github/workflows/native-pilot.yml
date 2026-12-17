@@ -274,6 +274,31 @@ jobs:
               raise SystemExit('Expected all bounded TV seek-import cases to execute and pass.')
           print('VIORA_TV_SEEK_IMPORT: review, cancel, race and atomic read-back verified.')
           PY
+      - name: Confirm the isolated TV provider draft store cases ran
+        run: |
+          python3 -B - <<'PYTHON'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          name = 'com.viora.nativeplayer.tv.ProviderDraftStoreTest'
+          directory = Path('native/android-tv/app/build/test-results/testDebugUnitTest')
+          suite = ET.parse(directory / f'TEST-{name}.xml').getroot()
+          cases = suite.findall('testcase')
+          required = {
+              'privateBoundedLifecycleKeepsExactIdentityDespiteDuplicateTitles',
+              'capAndUtf8BoundsCannotModifyASavedDraft',
+              'malformedCountIdsUtf8AndSpansStayCorruptAndAreNeverOverwritten',
+              'staleExactRowAndAbaCannotModifyADifferentDraft',
+              'successfulPublicationMustBeRereadAndFailedRenameKeepsPriorFile',
+              'sharedRustDraftContractRunsThroughTvJni',
+          }
+          if (suite.tag != 'testsuite' or suite.get('name') != name or suite.get('tests') != '6'
+              or len(cases) != 6 or {case.get('name') for case in cases} != required
+              or any(suite.get(key) != '0' for key in ('failures', 'errors', 'skipped'))
+              or any(case.find(field) is not None for case in cases for field in ('failure', 'error', 'skipped'))):
+              raise SystemExit('Expected all six isolated TV provider draft store cases to pass.')
+          print('VIORA_TV_PROVIDER_DRAFT_STORE: bounded local storage, exact identity and atomic read-back verified.')
+          PYTHON
       - name: Verify first nonblank frame in Android TV emulator
         run: |
           if scripts/native/run-tv-frame-ci.sh; then exit 0; else status=$?; fi
@@ -335,6 +360,10 @@ jobs:
         run: dotnet run --file native/windows/tests/VerifyShellLayout.cs
       - name: Check Windows local video library
         run: dotnet run --file native/windows/tests/VerifyLocalLibrary.cs
+      - name: Check Windows local playback rate rules
+        run: dotnet run --file native/windows/tests/VerifyKeyboardPlaybackRate.cs
+      - name: Check admissible synthetic Windows picker fixtures
+        run: dotnet run --file scripts/native/VerifyWindowsPickerGuard.cs
       - name: Check Windows catalog snapshot compatibility
         run: dotnet run --file native/windows/tests/VerifyCatalogPreview.cs
       - name: Check WinUI server drafts through the Rust bridge
@@ -629,4 +658,24 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (@($smoke | Where-Object { $_ -ceq 'viora_winui_release_seek_import=passed' }).Count -ne 1) {
             throw 'Expected one native Windows Release confirmation of default cancel, deliberate import and reopen.'
+          }
+      - name: Verify actual Debug WinUI local playback-rate keys
+        if: >-
+          ${{ !cancelled() && steps.winui_debug.outcome == 'success' &&
+          runner.environment == 'github-hosted' &&
+          github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'native/windows-android-tv' && github.event.pull_request.draft }}
+        timeout-minutes: 3
+        shell: pwsh
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifyPlaybackRateWindow.cs -- --window $app |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_winui_debug_local_rate_routed=passed' }).Count -ne 1) {
+            throw 'Expected one native playback-rate result with real routed keys and playback-session readback.'
           }

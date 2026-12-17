@@ -216,6 +216,7 @@ public sealed partial class PlayerWindow : Window
             // A bare MediaSource has no selectable AudioTracks list. Keep one item per
             // accepted local file, even under Auto; only explicit choices touch captions.
             var item = localSubtitles ? new MediaPlaybackItem(_source) : null;
+            _localRateOwner = item;
             Bind(_player, _progress, video, choice == SubtitleChoice.Auto ? null : item, choice);
             Video.IsTabStop = localSubtitles; // WinUI skips the surface by default.
             Video.SetMediaPlayer(_player);
@@ -588,6 +589,11 @@ public sealed partial class PlayerWindow : Window
             return; // Ctrl+O still belongs to the file picker.
         }
         if (Down(VirtualKey.Menu)) return;
+        if (HandleLocalPlaybackRateKey(player, key, repeat))
+        {
+            e.Handled = true;
+            return;
+        }
         if (key == VirtualKey.A)
         {
             bool modified = Down(VirtualKey.Shift) || Down(VirtualKey.LeftWindows) || Down(VirtualKey.RightWindows);
@@ -722,6 +728,7 @@ public sealed partial class PlayerWindow : Window
         var source = _source;
         _player = null;
         _source = null;
+        _localRateOwner = null;
         if (player is not null)
         {
             // A failed decoder or a closing window must not prevent subsequent releases.

@@ -320,6 +320,17 @@ pub extern "C" fn viora_provider_draft_v1(provider_code: i32, label_utf8_bytes: 
     }
 }
 
+/// TV drafts carry only the type and strict UTF-8 label length.
+#[no_mangle]
+pub extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_providerDraft(
+    _: *mut c_void,
+    _: *mut c_void,
+    provider: i32,
+    label_utf8_bytes: i32,
+) -> i32 {
+    viora_provider_draft_v1(provider, label_utf8_bytes)
+}
+
 /// Copies a public-discovery GET target into a caller-owned buffer.
 /// No host, credentials or opaque Rust state cross the boundary.
 ///

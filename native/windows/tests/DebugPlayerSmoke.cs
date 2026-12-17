@@ -24,7 +24,8 @@ internal static class DebugPlayerSmoke
         };
         foreach (var name in new[] { "VIORA_DEBUG_PROVIDER", "VIORA_DEBUG_CATALOG", "VIORA_DEBUG_DOWNLOADS_SMOKE",
                                      "VIORA_DEBUG_CATALOG_SMOKE", "VIORA_DEBUG_EXPECTED_RESUME",
-                                     "VIORA_DEBUG_SUBTITLE_SMOKE", "VIORA_DEBUG_AUDIO_SMOKE", "VIORA_DEBUG_SEARCH_SMOKE" })
+                                     "VIORA_DEBUG_SUBTITLE_SMOKE", "VIORA_DEBUG_AUDIO_SMOKE", "VIORA_DEBUG_SEARCH_SMOKE",
+                                     "VIORA_DEBUG_RATE_SMOKE" })
             start.Environment.Remove(name);
         if (catalogPort is { } port)
         {

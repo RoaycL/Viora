@@ -1,0 +1,344 @@
+package com.viora.nativeplayer.tv;
+
+import android.accessibilityservice.AccessibilityServiceInfo;
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.graphics.Rect;
+import android.net.Uri;
+import android.os.SystemClock;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import java.io.File;
+import java.nio.file.Files;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+
+/** Real D-pad, editor, dialogs and draft store; only the unrelated local document picker is mocked. */
+final class ProviderDraftUiSmoke {
+    private static final String TWIN = "FixtureDraftTwin";
+    private static final String RENAMED = "FixtureDraftRenamed";
+    private static final int UP = KeyEvent.KEYCODE_DPAD_UP;
+    private static final int DOWN = KeyEvent.KEYCODE_DPAD_DOWN;
+    private static final int OK = KeyEvent.KEYCODE_DPAD_CENTER;
+
+    private final Instrumentation ins;
+
+    private ProviderDraftUiSmoke(Instrumentation ins) {
+        this.ins = ins;
+    }
+
+    static void run(Instrumentation ins) throws Exception {
+        new ProviderDraftUiSmoke(ins).verify();
+    }
+
+    private void verify() throws Exception {
+        var app = ins.getTargetContext();
+        var profile = app.getFilesDir();
+        var file = new File(profile, "native_provider_drafts_v1");
+        check(!file.exists(), "provider draft UI needs an unused synthetic app profile");
+        var reader = new ProviderDraftStore(profile, RustCore.INSTANCE::providerDraft, (a, b) -> {
+            throw new AssertionError("instrumentation does not write drafts");
+        });
+        RustCore.INSTANCE.checkAbi();
+
+        var automation = ins.getUiAutomation();
+        var info = automation.getServiceInfo();
+        int originalFlags = info.flags;
+        info.flags |= AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
+                | AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
+        automation.setServiceInfo(info);
+        Activity host = null;
+        try {
+            host = ins.startActivitySync(new Intent(app, MainActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+            final var activity = host;
+            awaitFocus(activity, R.id.open);
+            key(UP);
+            key(KeyEvent.KEYCODE_DPAD_RIGHT);
+            awaitMain(() -> activity.<TextView>findViewById(R.id.home_title).getText()
+                    .toString().equals(app.getString(R.string.nav_library)), "did not navigate to Library");
+            key(DOWN);
+            awaitFocus(activity, R.id.local_library_add);
+
+            // Prime one pre-existing local Library row without real media, a provider or permission.
+            var filter = new IntentFilter(Intent.ACTION_OPEN_DOCUMENT);
+            filter.addDataType("video/*");
+            filter.addCategory(Intent.CATEGORY_OPENABLE);
+            var fakeDocument = new Intent().setData(Uri.parse("content://viora-missing-test-provider/document/draft-smoke"));
+            var picker = ins.addMonitor(filter, new Instrumentation.ActivityResult(Activity.RESULT_OK, fakeDocument), true);
+            try {
+                key(OK);
+                awaitMain(() -> library(activity).getChildCount() == 3, "synthetic local row was not added");
+                check(picker.getHits() == 1, "mocked local picker was not called once");
+            } finally {
+                ins.removeMonitor(picker);
+            }
+            var local = new AtomicReference<View[]>();
+            ins.runOnMainSync(() -> local.set(new View[] { library(activity).getChildAt(0),
+                    library(activity).getChildAt(1), library(activity).getChildAt(2) }));
+            String twin = app.getString(R.string.provider_draft_row, "Emby", TWIN);
+            String renamed = app.getString(R.string.provider_draft_row, "Emby", RENAMED);
+            check(twin.endsWith("未连接") && renamed.endsWith("未连接"), "draft status is not explicitly disconnected");
+            String add = app.getString(R.string.provider_draft_add);
+            String title = app.getString(R.string.provider_drafts_title);
+            String removeTitle = app.getString(R.string.provider_draft_remove_title);
+            String remove = app.getString(R.string.provider_draft_remove);
+            String rename = app.getString(R.string.provider_draft_rename);
+            String cancel = app.getString(android.R.string.cancel);
+
+            key(DOWN);
+            awaitFocus(activity, R.id.local_library_sample);
+            key(DOWN);
+            awaitMain(local.get()[2]::hasFocus, "could not focus pre-existing video row");
+            key(DOWN);
+            awaitFocus(activity, R.id.provider_drafts_entry);
+            key(OK);
+            await(() -> shown(title) && selected(add, 0), "empty draft list did not select add");
+            create(TWIN);
+            await(() -> shown(title) && count(twin) == 1 && selected(twin, 0), "first created draft not focused");
+            var one = drafts(reader);
+            check(one.size() == 1 && one.get(0).getLabel().equals(TWIN), "first draft did not persist");
+            var firstKey = one.get(0).getKey();
+
+            key(UP);
+            await(() -> selected(add, 0), "could not focus add again");
+            create(TWIN);
+            await(() -> shown(title) && count(twin) == 2 && selected(twin, 1),
+                    "identically displayed second draft not focused");
+            var both = drafts(reader);
+            check(both.size() == 2 && both.stream().allMatch(row ->
+                    row.getProvider() == DraftProvider.EMBY && row.getLabel().equals(TWIN))
+                    && both.get(0).getKey().equals(firstKey), "duplicate display names were not independent");
+            var secondKey = both.get(1).getKey();
+            check(!firstKey.equals(secondKey), "identical names share identity");
+            byte[] beforeCancel = draftBytes(file);
+
+            key(OK); // Second identical row, never decided by title or a store lookup.
+            await(() -> shown(rename) && shown(remove), "second draft actions did not open");
+            selectTop(rename);
+            key(DOWN);
+            await(() -> selected(remove, 0), "delete action not focusable");
+            key(OK);
+            await(() -> dialogButton(removeTitle, "button2", cancel), "delete dialog did not focus Cancel by default");
+            key(OK);
+            await(() -> shown(title) && count(twin) == 2 && selected(twin, 1),
+                    "Cancel did not restore the second identical row");
+            check(Arrays.equals(beforeCancel, draftBytes(file))
+                    && drafts(reader).equals(both), "cancel modified the draft file");
+
+            key(OK);
+            selectTop(rename);
+            key(OK);
+            edit(TWIN, RENAMED);
+            await(() -> shown(title) && count(twin) == 1 && selected(renamed, 0),
+                    "rename did not leave the unselected twin alone");
+            var updated = drafts(reader);
+            check(updated.size() == 2 && updated.get(0).equals(both.get(0))
+                    && updated.get(1).getKey().equals(secondKey)
+                    && updated.get(1).getLabel().equals(RENAMED), "rename targeted the wrong UUID");
+
+            key(KeyEvent.KEYCODE_BACK);
+            awaitFocus(activity, R.id.provider_drafts_entry);
+            key(OK);
+            await(() -> shown(title) && count(renamed) == 1 && count(twin) == 1 && selected(add, 0),
+                    "reopen did not show the durable disconnected rows");
+            key(DOWN);
+            await(() -> selected(twin, 0), "first UUID lost its row after reopen");
+            key(DOWN);
+            await(() -> selected(renamed, 0), "renamed UUID not selected by D-pad");
+            key(OK);
+            selectTop(rename);
+            key(OK);
+            edit(RENAMED, TWIN);
+            await(() -> shown(title) && count(twin) == 2 && selected(twin, 1),
+                    "recreating duplicate labels lost exact row focus");
+            check(drafts(reader).equals(both), "recreating duplicate labels changed identity");
+            key(OK);
+            selectTop(rename);
+            key(DOWN);
+            await(() -> selected(remove, 0), "could not focus delete for second duplicate");
+            key(OK);
+            await(() -> dialogButton(removeTitle, "button2", cancel), "confirmation did not default to Cancel");
+            key(KeyEvent.KEYCODE_DPAD_RIGHT);
+            await(() -> dialogButton(removeTitle, "button1", remove), "did not explicitly focus destructive action");
+            key(OK);
+            await(() -> shown(title) && count(renamed) == 0 && selected(twin, 0),
+                    "confirmed delete did not preserve and focus the remaining twin");
+            check(drafts(reader).equals(List.of(both.get(0))), "delete targeted the wrong UUID");
+            key(KeyEvent.KEYCODE_BACK);
+            awaitFocus(activity, R.id.provider_drafts_entry);
+            awaitMain(() -> library(activity).getChildCount() == 3
+                    && library(activity).getChildAt(0) == local.get()[0]
+                    && library(activity).getChildAt(1) == local.get()[1]
+                    && library(activity).getChildAt(2) == local.get()[2],
+                    "draft management replaced or removed a local video row");
+            key(UP);
+            awaitMain(local.get()[2]::hasFocus, "Back restored entry but broke local-row focus");
+        } finally {
+            var closing = host;
+            if (closing != null) ins.runOnMainSync(closing::finish);
+            info.flags = originalFlags;
+            automation.setServiceInfo(info);
+            // Leave test output only in the synthetic app profile; hosted harness disposes of it.
+        }
+    }
+
+    private void create(String name) throws Exception {
+        key(OK);
+        await(() -> shown(ins.getTargetContext().getString(R.string.provider_draft_choose_type)),
+                "provider chooser did not open");
+        selectTop("Emby");
+        key(OK);
+        edit("", name);
+    }
+
+    private void edit(String old, String name) throws Exception {
+        await(() -> editable(old), "provider label editor did not receive input focus");
+        if (!old.isEmpty()) {
+            key(KeyEvent.KEYCODE_MOVE_END);
+            for (int i = 0; i < old.length(); ++i) key(KeyEvent.KEYCODE_DEL);
+            await(() -> editable(""), "old synthetic label was not cleared");
+        }
+        ins.sendStringSync(name);
+        await(() -> editable(name), "synthetic keyboard input did not reach the editor");
+        key(DOWN);
+        String save = ins.getTargetContext().getString(R.string.provider_draft_save);
+        String cancel = ins.getTargetContext().getString(android.R.string.cancel);
+        await(() -> button("button1", save) || button("button2", cancel), "could not leave label editor by D-pad");
+        if (button("button2", cancel)) key(KeyEvent.KEYCODE_DPAD_RIGHT);
+        await(() -> button("button1", save), "could not explicitly focus Save");
+        key(OK);
+    }
+
+    private void selectTop(String label) throws Exception {
+        for (int i = 0; i < 5 && !selected(label, 0); ++i) {
+            key(UP);
+            ins.waitForIdleSync();
+        }
+        await(() -> selected(label, 0), "expected dialog list row did not receive D-pad selection");
+    }
+
+    private AccessibilityNodeInfo root() {
+        // The keyboard window must not stand in for the actual provider dialog.
+        return ins.getUiAutomation().getWindows().stream()
+                .filter(window -> window.getType() == AccessibilityWindowInfo.TYPE_APPLICATION)
+                .sorted(Comparator.comparingInt(AccessibilityWindowInfo::getLayer).reversed())
+                .map(AccessibilityWindowInfo::getRoot).filter(node -> node != null && node.getPackageName() != null
+                        && ins.getTargetContext().getPackageName().contentEquals(node.getPackageName()))
+                .findFirst().orElse(null);
+    }
+
+    private List<AccessibilityNodeInfo> exact(String label) {
+        var root = root();
+        return root == null ? List.of() : root.findAccessibilityNodeInfosByText(label).stream()
+                .filter(node -> node.isVisibleToUser() && node.getText() != null
+                        && label.contentEquals(node.getText())).toList();
+    }
+
+    private boolean shown(String label) { return count(label) > 0; }
+    private int count(String label) { return exact(label).size(); }
+
+    private boolean selected(String label, int duplicatePosition) {
+        var ordered = exact(label).stream().sorted(Comparator.comparingInt(node -> {
+            var bounds = new Rect();
+            node.getBoundsInScreen(bounds);
+            return bounds.top;
+        })).toList();
+        if (ordered.size() <= duplicatePosition) return false;
+        var row = ordered.get(duplicatePosition);
+        return row.isFocused() || row.isSelected();
+    }
+
+    private boolean button(String id, String label) {
+        var root = root();
+        if (root == null) return false;
+        return root.findAccessibilityNodeInfosByViewId("android:id/" + id).stream()
+                .anyMatch(node -> node.isFocused() && node.isEnabled() && node.getText() != null
+                        && label.equalsIgnoreCase(node.getText().toString()));
+    }
+
+    private boolean dialogButton(String title, String id, String label) {
+        var app = ins.getTargetContext();
+        for (var window : ins.getUiAutomation().getWindows()) {
+            if (window.getType() != AccessibilityWindowInfo.TYPE_APPLICATION || !window.isFocused()) continue;
+            var modal = window.getRoot();
+            if (modal == null || !app.getPackageName().equals(modal.getPackageName())) continue;
+            boolean correctDialog = modal.findAccessibilityNodeInfosByText(title).stream()
+                    .anyMatch(node -> node.isVisibleToUser() && node.getText() != null
+                            && title.contentEquals(node.getText()));
+            if (!correctDialog) return false;
+            var input = modal.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            return input != null && input.isFocused() && input.isEnabled() && input.isVisibleToUser()
+                    && input.isClickable() && input.getText() != null
+                    && label.equalsIgnoreCase(input.getText().toString())
+                    && (input.getViewIdResourceName() == null || ("android:id/" + id).equals(input.getViewIdResourceName()));
+        }
+        return false;
+    }
+
+    private boolean editable(String text) {
+        var root = root();
+        if (root == null) return false;
+        var input = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+        return input != null && input.isEditable() && (text.isEmpty() ? input.isShowingHintText()
+                || input.getText() == null || input.getText().length() == 0 : input.getText() != null && text.contentEquals(input.getText()));
+    }
+
+    private void key(int value) { ins.sendKeyDownUpSync(value); }
+
+    private void awaitFocus(Activity host, int id) throws Exception {
+        awaitMain(() -> host.getCurrentFocus() == host.<View>findViewById(id)
+                && host.getCurrentFocus() != null && host.hasWindowFocus(), "Library focus did not reach id " + id);
+    }
+
+    private void awaitMain(BooleanSupplier predicate, String message) throws Exception {
+        var met = new AtomicBoolean();
+        await(() -> {
+            ins.runOnMainSync(() -> met.set(predicate.getAsBoolean()));
+            return met.get();
+        }, message);
+    }
+
+    private static void await(BooleanSupplier predicate, String message) throws Exception {
+        long end = SystemClock.elapsedRealtime() + 5_000;
+        do {
+            if (predicate.getAsBoolean()) return;
+            SystemClock.sleep(40);
+        } while (SystemClock.elapsedRealtime() < end);
+        throw new IllegalStateException(message);
+    }
+
+    private static LinearLayout library(Activity host) {
+        return host.findViewById(R.id.local_library_items);
+    }
+
+    private static byte[] draftBytes(File file) throws Exception {
+        try (var in = Files.newInputStream(file.toPath())) {
+            var data = in.readNBytes(513);
+            check(data.length > 0 && data.length <= 512, "unexpected synthetic draft file size");
+            return data;
+        }
+    }
+
+    private static List<ProviderDraft> drafts(ProviderDraftStore reader) {
+        if (!(reader.read() instanceof ProviderDraftStore.Read.Snapshot snapshot) || !snapshot.getPresent()) {
+            throw new IllegalStateException("synthetic draft store did not materialize");
+        }
+        return snapshot.getRows();
+    }
+
+    private static void check(boolean ok, String message) {
+        if (!ok) throw new IllegalStateException(message);
+    }
+}
