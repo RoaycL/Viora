@@ -42,10 +42,14 @@ final class SubtitleSmoke {
     }
 
     static List<MediaItem.SubtitleConfiguration> writeCaptions(Path directory) throws Exception {
+        return writeCaptions(directory, "00:00:00.480");
+    }
+
+    static List<MediaItem.SubtitleConfiguration> writeCaptions(Path directory, String end) throws Exception {
         var tracks = new ArrayList<MediaItem.SubtitleConfiguration>();
         for (String language : List.of("en", "zh-Hans", "zh-Hant")) {
             Path path = directory.resolve(language + ".vtt");
-            String data = "WEBVTT\n\n00:00:00.000 --> 00:00:00.480\nTV-" + language + "\n\n";
+            String data = "WEBVTT\n\n00:00:00.000 --> " + end + "\nTV-" + language + "\n\n";
             Files.write(path, data.getBytes(StandardCharsets.UTF_8));
             tracks.add(new MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(path.toFile()))
                     .setMimeType(MimeTypes.TEXT_VTT).setLanguage(language).setLabel(language)

@@ -48,6 +48,7 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class NativePlaybackSmoke extends Instrumentation {
     private String handoffPort;
     private String subtitlePhase;
+    private String subtitleShortcutPhase;
     private String audioPhase;
     private String searchPhase;
     private String seekImportUiPhase;
@@ -91,6 +92,9 @@ public final class NativePlaybackSmoke extends Instrumentation {
         if (arguments != null && arguments.containsKey("audioPhase")) {
             audioPhase = arguments.getString("audioPhase", "");
         }
+        if (arguments != null && arguments.containsKey("subtitleShortcutPhase")) {
+            subtitleShortcutPhase = arguments.getString("subtitleShortcutPhase", "");
+        }
         if (arguments != null && arguments.containsKey("subtitlePhase")) {
             subtitlePhase = arguments.getString("subtitlePhase", "");
         }
@@ -116,6 +120,19 @@ public final class NativePlaybackSmoke extends Instrumentation {
     @Override public void onStart() {
         var result = new Bundle();
         try {
+            if (subtitleShortcutPhase != null) {
+                phase = "Media3 keyboard C and actual subtitle cues";
+                require("verify".equals(subtitleShortcutPhase) && readOnlyLibraryUiPhase == null &&
+                        providerDraftUiPhase == null && seekImportUiPhase == null && httpsPort == null &&
+                        handoffPort == null && searchPhase == null && audioPhase == null &&
+                        subtitlePhase == null && downloadPhase == null, "expected an isolated subtitle shortcut probe");
+                try (var encoded = getContext().getAssets().open("audio-switch.mp4.b64")) {
+                    SubtitleShortcutSmoke.run(this, AudioSwitchSmoke.decode(encoded.readAllBytes()));
+                }
+                result.putString("viora_subtitle_shortcut", "passed");
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             if (readOnlyLibraryUiPhase != null) {
                 phase = "read-only Library first page via D-pad and typed in-process fixture";
                 require("verify".equals(readOnlyLibraryUiPhase) && providerDraftUiPhase == null &&

@@ -458,9 +458,15 @@ class PlaybackActivity : ComponentActivity() {
         if (sign != 0 && event.action == KeyEvent.ACTION_UP) seekPreview.release(sign)
         // Focused Media3 buttons own their arrows and OK. Do not seek while navigating.
         if (video.focusedChild != null) return routeKey(event)
-        if (video.isFocused && hasWindowFocus() && !isFinishing && !isDestroyed && isAudioTrackShortcut(event)) {
-            cycleAudioTrack(player)
-            return true
+        if (video.isFocused && hasWindowFocus() && !isFinishing && !isDestroyed) {
+            if (isAudioTrackShortcut(event)) {
+                cycleAudioTrack(player)
+                return true
+            }
+            if (isSubtitleTrackShortcut(event)) {
+                cycleSubtitleTrack(player)
+                return true
+            }
         }
         // Match PlayerPage._digitOf: TV accepts 1–9 on either row, never 0.
         val digit = when (key) {
@@ -513,6 +519,16 @@ class PlaybackActivity : ComponentActivity() {
         val format = override.mediaTrackGroup.getFormat(override.trackIndices.single())
         val label = DefaultTrackNameProvider(resources).getTrackName(format)
         Toast.makeText(this, getString(R.string.audio_shortcut_track, label), Toast.LENGTH_SHORT).show()
+    }
+
+    private fun cycleSubtitleTrack(player: ExoPlayer) {
+        if (!player.isCommandAvailable(Player.COMMAND_GET_TRACKS) ||
+            !player.isCommandAvailable(Player.COMMAND_SET_TRACK_SELECTION_PARAMETERS)) return
+        val next = nextSubtitleTrackShortcut(player.currentTracks, player.trackSelectionParameters) ?: return
+        player.trackSelectionParameters = next.parameters
+        val label = next.format?.let { DefaultTrackNameProvider(resources).getTrackName(it) }
+            ?: getString(R.string.subtitle_shortcut_off)
+        Toast.makeText(this, getString(R.string.subtitle_shortcut_track, label), Toast.LENGTH_SHORT).show()
     }
 
     // Deliver only once. Unrelated keys belong to ComponentActivity.

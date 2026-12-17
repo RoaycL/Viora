@@ -17,6 +17,11 @@ case "$readonly_probe" in
   0|1) ;;
   *) echo "first_frame setup failed: invalid read-only Library probe selection" >&2; exit 1 ;;
 esac
+subtitle_shortcut_probe=${VIORA_TV_SUBTITLE_SHORTCUT:-0}
+case "$subtitle_shortcut_probe" in
+  0|1) ;;
+  *) echo "first_frame setup failed: invalid subtitle shortcut probe selection" >&2; exit 1 ;;
+esac
 export ANDROID_AVD_HOME="$RUNNER_TEMP/viora-avd-$variant"
 mkdir -p "$ANDROID_AVD_HOME"
 sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
@@ -590,4 +595,45 @@ if ((draft_rc != 0)); then
 fi
 if [[ $readonly_probe == 1 ]]; then
   verify_readonly_library_ui
+fi
+
+subtitle_profile_is_unset() {
+  local observed
+  # run-as enters only this runner's debuggable user-0 app profile. Check one
+  # path, never its contents; the test also uses CREATE_NEW and owns cleanup.
+  local command='run-as com.viora.nativeplayer.tv --user 0 sh -c "test -d files && test -x files && test ! -e files/native_subtitle_v1 && test ! -L files/native_subtitle_v1 && echo VIORA_SUBTITLE_PREF_UNSET"'
+  observed=$(adb_tv 8 shell "$command" 2>/dev/null | sed -e 's/\r$//') &&
+    [[ $observed == VIORA_SUBTITLE_PREF_UNSET ]]
+}
+
+verify_subtitle_shortcut() {
+  local out="$RUNNER_TEMP/viora-subtitle-shortcut-$variant.txt"
+  if ! subtitle_profile_is_unset; then
+    echo "TV keyboard C requires a pristine synthetic subtitle preference ($variant)." >&2
+    return 1
+  fi
+  if ! adb_tv 60 shell am instrument --user 0 -w -r -e subtitleShortcutPhase verify \
+      com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke 2>&1 |
+      sed -e 's/\r$//' | tee "$out"; then
+    echo "TV keyboard C instrumentation did not finish ($variant)." >&2
+    return 1
+  fi
+  if [[ $(grep -Eic '^[[:space:]]*INSTRUMENTATION_(RESULT|CODE)' "$out" || true) != 2 ]] ||
+     [[ $(grep -Fxc 'INSTRUMENTATION_RESULT: viora_subtitle_shortcut=passed' "$out" || true) != 1 ]] ||
+     [[ $(grep -Fxc 'INSTRUMENTATION_CODE: -1' "$out" || true) != 1 ]] ||
+     grep -Eiq '^[[:space:]]*INSTRUMENTATION_(FAILED|ABORTED)' "$out"; then
+    echo "TV keyboard C did not prove native track, cue and focus behavior ($variant)." >&2
+    return 1
+  fi
+  if ! subtitle_profile_is_unset; then
+    echo "TV keyboard C left a synthetic subtitle preference behind ($variant)." >&2
+    return 1
+  fi
+  printf 'TV keyboard C: subtitle tracks, Off, cues and native focus passed (%s).\n' "$variant"
+}
+
+# Appended after the existing checks. A new check must not hide prior failures
+# or clear app data, and remains inactive unless the hosted runner opts in.
+if [[ $subtitle_shortcut_probe == 1 ]]; then
+  verify_subtitle_shortcut
 fi

@@ -1,0 +1,255 @@
+package com.viora.nativeplayer.tv
+
+import android.app.Instrumentation
+import android.content.Intent
+import android.net.Uri
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
+import android.view.inspector.WindowInspector
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.Player
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.TrackSelectionParameters
+import androidx.media3.common.Tracks
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.ui.PlayerView
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption
+import java.util.concurrent.Callable
+import java.util.concurrent.FutureTask
+
+/** Actual Android keyboard dispatch and local WebVTT/Media3 cues, never audible or pixel evidence. */
+@androidx.annotation.OptIn(UnstableApi::class)
+internal object SubtitleShortcutSmoke {
+    @JvmStatic fun run(ins: Instrumentation, clip: ByteArray) {
+        verifyAdapter()
+        Scenario(ins).run(clip)
+    }
+
+    private fun verifyAdapter() {
+        val fmt = Format.Builder().setLabel("Same label").setSampleMimeType(MimeTypes.TEXT_VTT).build()
+        val first = fmt.buildUpon().setId("one").build()
+        val last = fmt.buildUpon().setId("two").build()
+        val media = TrackGroup("allowed", first, fmt, last)
+        val group = Tracks.Group(media, false,
+            intArrayOf(C.FORMAT_HANDLED, C.FORMAT_UNSUPPORTED_SUBTYPE, C.FORMAT_HANDLED),
+            booleanArrayOf(true, false, false))
+        val audio = TrackGroup("audio", Format.Builder().setSampleMimeType(MimeTypes.AUDIO_AAC).build())
+        val audioOverride = TrackSelectionOverride(audio, 0)
+        val params = TrackSelectionParameters.DEFAULT.buildUpon().setOverrideForType(audioOverride)
+            .setPreferredTextLanguage("zh-Hant").build()
+        val tracks = Tracks(listOf(group))
+        val next = checkNotNull(nextSubtitleTrackShortcut(tracks, params))
+        check(next.format === last && next.parameters.overrides[media] == TrackSelectionOverride(media, 2)) {
+            "C did not skip the unsupported same-name track"
+        }
+        val off = checkNotNull(nextSubtitleTrackShortcut(tracks, next.parameters))
+        check(off.format == null && C.TRACK_TYPE_TEXT in off.parameters.disabledTrackTypes &&
+            off.parameters.overrides[media] == next.parameters.overrides[media]) { "C Off lost the existing text override" }
+        val cycle = checkNotNull(nextSubtitleTrackShortcut(tracks, off.parameters))
+        check(cycle.format === first && C.TRACK_TYPE_TEXT !in cycle.parameters.disabledTrackTypes &&
+            cycle.parameters.overrides[audio] == audioOverride &&
+            cycle.parameters.preferredTextLanguages == params.preferredTextLanguages) { "C Off did not re-enable the first text track only" }
+        val empty = params.buildUpon().setOverrideForType(TrackSelectionOverride(media, emptyList())).build()
+        check(nextSubtitleTrackShortcut(tracks, empty)?.format === first) { "C ignored an explicit empty text selection" }
+        val stale = TrackGroup("old-item", first, fmt, last)
+        val outdated = params.buildUpon().setOverrideForType(TrackSelectionOverride(stale, 2)).build()
+        check(nextSubtitleTrackShortcut(tracks, outdated)?.format === last) { "C advanced from a stale source override" }
+        check(nextSubtitleTrackShortcut(Tracks.EMPTY, params) == null) { "C changed an item without tracks" }
+    }
+
+    private class Scenario(private val ins: Instrumentation) {
+        private data class Text(val group: TrackGroup, val index: Int, val language: String?) {
+            val override get() = TrackSelectionOverride(group, index)
+        }
+
+        fun run(clip: ByteArray) {
+            val app = ins.targetContext
+            val dir = Files.createTempDirectory(app.filesDir.toPath(), "viora-subtitle-c-")
+            val setting = app.filesDir.toPath().resolve("native_subtitle_v1")
+            var seeded = false
+            try {
+                // This runner requires a disposable synthetic profile. Never overwrite a saved preference.
+                val saved = byteArrayOf(52, 10)
+                Files.write(setting, saved, StandardOpenOption.CREATE_NEW)
+                seeded = true
+                val media = Files.write(dir.resolve("clip.mp4"), clip)
+                val captions = SubtitleSmoke.writeCaptions(dir, "00:00:09.000")
+                for (first in listOf(true, false)) {
+                    val activity = ins.startActivitySync(Intent(app, PlaybackActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        .putExtra(VIDEO_URI, Uri.fromFile(media.toFile()).toString())
+                        .putExtra(PREVIEW_RESUME_TICKS, 0L))
+                    try {
+                        val video = activity.findViewById<PlayerView>(R.id.video)
+                        await("focused synthetic picture") {
+                            video.player?.playbackState == Player.STATE_READY && video.useController &&
+                                video.isFocused && activity.hasWindowFocus()
+                        }
+                        val player = checkNotNull(ui { video.player })
+                        if (first) {
+                            val before = ui { player.trackSelectionParameters }
+                            pressC()
+                            check(ui { before == player.trackSelectionParameters }) { "C changed a video without text" }
+                        }
+                        ui {
+                            player.setMediaItem(checkNotNull(player.currentMediaItem)
+                                .buildUpon().setSubtitleConfigurations(captions).build())
+                            player.prepare()
+                            player.play()
+                        }
+                        await("initial or reopened persisted Off with all three caption tracks") {
+                            text(player).size == 3 && C.TRACK_TYPE_TEXT in player.trackSelectionParameters.disabledTrackTypes &&
+                                player.currentCues.cues.isEmpty() && player.isPlaying && player.currentPosition >= 150 &&
+                                video.isFocused && activity.hasWindowFocus()
+                        }
+                        if (first) verifyC(activity, video, player)
+                        check(Files.readAllBytes(setting).contentEquals(saved)) { "C changed the persisted preset" }
+                    } finally {
+                        ui(activity::finish)
+                        ins.waitForIdleSync()
+                    }
+                }
+            } finally {
+                if (seeded) Files.deleteIfExists(setting)
+                dir.toFile().deleteRecursively()
+            }
+        }
+
+        private fun verifyC(activity: android.app.Activity, video: PlayerView, player: Player) {
+            var seek = false
+            val pos = ui {
+                player.pause()
+                player.addListener(object : Player.Listener {
+                    override fun onPositionDiscontinuity(a: Player.PositionInfo, b: Player.PositionInfo, reason: Int) {
+                        if (reason == Player.DISCONTINUITY_REASON_SEEK) seek = true
+                    }
+                })
+                player.currentPosition
+            }
+            val before = ui { player.trackSelectionParameters }
+            ui {
+                val down = SystemClock.uptimeMillis()
+                for (event in listOf(
+                    keyboard(down, KeyEvent.ACTION_UP), keyboard(down, KeyEvent.ACTION_DOWN, repeat = 1),
+                    keyboard(down, KeyEvent.ACTION_DOWN, modifiers = KeyEvent.META_CTRL_ON),
+                    keyboard(down, KeyEvent.ACTION_DOWN, modifiers = KeyEvent.META_SHIFT_ON),
+                    keyboard(down, KeyEvent.ACTION_DOWN, flags = KeyEvent.FLAG_CANCELED),
+                    keyboard(down, KeyEvent.ACTION_DOWN, flags = KeyEvent.FLAG_SOFT_KEYBOARD),
+                    keyboard(down, KeyEvent.ACTION_DOWN, flags = KeyEvent.FLAG_FALLBACK),
+                    keyboard(down, KeyEvent.ACTION_DOWN, source = InputDevice.SOURCE_GAMEPAD),
+                )) activity.dispatchKeyEvent(event)
+            }
+            check(ui { before == player.trackSelectionParameters }) { "C accepted a gated key path" }
+
+            val ordered = ui { text(player) }
+            for ((step, expected) in (ordered + listOf(null, ordered.first())).withIndex()) {
+                // Android routes a real synthetic keyboard event to the front window exactly once.
+                pressC()
+                val failure = ui {
+                    val now = player.trackSelectionParameters
+                    val requested = now.overrides.values.filter { it.type == C.TRACK_TYPE_TEXT }
+                    val off = C.TRACK_TYPE_TEXT in now.disabledTrackTypes
+                    when {
+                        seek -> "seek"
+                        player.playWhenReady || player.isPlaying -> "pause"
+                        kotlin.math.abs(player.currentPosition - pos) > 50 -> "position"
+                        !video.isFocused || !activity.hasWindowFocus() -> "picture-focus"
+                        expected == null && (!off || requested != listOf(ordered.last().override)) -> "off"
+                        expected != null && (off || requested != listOf(expected.override)) -> "selection"
+                        else -> null
+                    }
+                }
+                check(failure == null) { "C cycle step ${step + 1} failed: $failure" }
+                if (expected == null) await("C Off retired the renderer and cues") {
+                    player.currentTracks.groups.none { it.type == C.TRACK_TYPE_TEXT && it.isSelected } &&
+                        player.currentCues.cues.isEmpty() && !player.playWhenReady
+                }
+            }
+            ui { player.play() }
+            await("selected caption yielded a real Media3 cue") {
+                val chosen = ordered.first()
+                player.currentCues.cues.any { it.text?.toString()?.equals("TV-${chosen.language}", ignoreCase = true) == true } &&
+                    player.isPlaying && !seek && video.isFocused
+            }
+            val (playingAt, pressAt) = ui { player.currentPosition to SystemClock.elapsedRealtime() }
+            pressC()
+            await("playing C kept its timeline and produced the next subtitle cue") {
+                val chosen = ordered[1]
+                val advance = player.currentPosition - playingAt
+                val elapsed = SystemClock.elapsedRealtime() - pressAt
+                player.trackSelectionParameters.overrides[chosen.group] == chosen.override &&
+                    player.currentCues.cues.any { it.text?.toString()?.equals("TV-${chosen.language}", ignoreCase = true) == true } &&
+                    player.playWhenReady && player.isPlaying && advance in -50L..(elapsed + 250) &&
+                    !seek && video.isFocused && activity.hasWindowFocus()
+            }
+            ui { player.pause() }
+
+            // Existing stock Media3 controls and focusable popup own their keys.
+            val gear = checkNotNull(video.findViewById<android.view.View>(androidx.media3.ui.R.id.exo_settings))
+            repeat(4) { if (!ui { gear.isFocused }) press(KeyEvent.KEYCODE_DPAD_DOWN) }
+            await("D-pad reached existing Media3 settings") { gear.isFocused && gear.isShown }
+            val beforeGear = ui { player.trackSelectionParameters }
+            pressC()
+            check(ui { gear.isFocused && beforeGear == player.trackSelectionParameters }) { "C stole the focused control" }
+            press(KeyEvent.KEYCODE_DPAD_CENTER)
+            await("D-pad opened existing Media3 popup", ::popup)
+            pressC()
+            check(ui { popup() && beforeGear == player.trackSelectionParameters }) { "C stole the settings popup" }
+            press(KeyEvent.KEYCODE_BACK)
+            await("existing Media3 popup closed") { !popup() }
+        }
+
+        private fun text(player: Player): List<Text> = buildList {
+            for (group in player.currentTracks.groups) {
+                if (group.type != C.TRACK_TYPE_TEXT) continue
+                for (i in 0 until group.length) if (group.isTrackSupported(i)) {
+                    add(Text(group.mediaTrackGroup, i, group.getTrackFormat(i).language))
+                }
+            }
+        }
+
+        private fun popup(): Boolean = WindowInspector.getGlobalWindowViews().any { root ->
+            root.hasWindowFocus() &&
+                root.findViewById<android.view.View>(androidx.media3.ui.R.id.exo_settings_listview)?.isShown == true
+        }
+
+        private fun press(code: Int) {
+            ins.sendKeyDownUpSync(code)
+            ins.waitForIdleSync()
+        }
+
+        private fun pressC() {
+            val down = SystemClock.uptimeMillis()
+            ins.sendKeySync(keyboard(down, KeyEvent.ACTION_DOWN))
+            ins.sendKeySync(keyboard(down, KeyEvent.ACTION_UP))
+            ins.waitForIdleSync()
+        }
+
+        private fun keyboard(
+            down: Long, action: Int, repeat: Int = 0, modifiers: Int = 0, flags: Int = 0,
+            source: Int = InputDevice.SOURCE_KEYBOARD,
+        ) = KeyEvent(down, SystemClock.uptimeMillis(), action, KeyEvent.KEYCODE_C, repeat, modifiers,
+            KeyCharacterMap.VIRTUAL_KEYBOARD, 0, flags, source)
+
+        private fun await(message: String, condition: () -> Boolean) {
+            val end = SystemClock.uptimeMillis() + 5_000
+            do {
+                if (ui(condition)) return
+                SystemClock.sleep(30)
+            } while (SystemClock.uptimeMillis() < end)
+            error(message)
+        }
+
+        private fun <T> ui(block: () -> T): T {
+            val task = FutureTask(Callable { block() })
+            ins.runOnMainSync(task)
+            return task.get()
+        }
+    }
+}

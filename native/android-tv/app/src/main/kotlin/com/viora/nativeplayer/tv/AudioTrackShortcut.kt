@@ -8,9 +8,12 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
 
-/** Bare keyboard A only; generated fallbacks and IME keys keep their original route. */
-internal fun isAudioTrackShortcut(event: KeyEvent): Boolean =
-    event.keyCode == KeyEvent.KEYCODE_A && event.action == KeyEvent.ACTION_DOWN &&
+internal fun isAudioTrackShortcut(event: KeyEvent): Boolean = isBareTrackShortcut(event, KeyEvent.KEYCODE_A)
+internal fun isSubtitleTrackShortcut(event: KeyEvent): Boolean = isBareTrackShortcut(event, KeyEvent.KEYCODE_C)
+
+/** Generated fallbacks and IME keys keep their original route. */
+private fun isBareTrackShortcut(event: KeyEvent, keyCode: Int): Boolean =
+    event.keyCode == keyCode && event.action == KeyEvent.ACTION_DOWN &&
         event.repeatCount == 0 && !event.isCanceled && event.hasNoModifiers() &&
         event.isFromSource(InputDevice.SOURCE_KEYBOARD) &&
         event.flags and (KeyEvent.FLAG_SOFT_KEYBOARD or KeyEvent.FLAG_FALLBACK) == 0

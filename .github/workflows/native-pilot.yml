@@ -304,6 +304,7 @@ jobs:
       - name: Verify first nonblank frame in Android TV emulator
         env:
           VIORA_TV_READONLY_LIBRARY_UI: '1'
+          VIORA_TV_SUBTITLE_SHORTCUT: '1'
         run: |
           if scripts/native/run-tv-frame-ci.sh; then exit 0; else status=$?; fi
           if [[ "$status" != 75 ]]; then exit "$status"; fi
@@ -314,6 +315,7 @@ jobs:
         env:
           VIORA_TV_IMAGE: google-tv
           VIORA_TV_READONLY_LIBRARY_UI: '1'
+          VIORA_TV_SUBTITLE_SHORTCUT: '1'
         run: |
           if scripts/native/run-tv-frame-ci.sh; then exit 0; else status=$?; fi
           if [[ "$status" != 75 ]]; then exit "$status"; fi
