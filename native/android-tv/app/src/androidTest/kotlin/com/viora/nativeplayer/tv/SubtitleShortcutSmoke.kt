@@ -103,7 +103,10 @@ internal object SubtitleShortcutSmoke {
                             player.prepare()
                             player.play()
                         }
-                        await("initial or reopened persisted Off with all three caption tracks") {
+                        val stage = if (first) "initial" else "reopened"
+                        await("$stage persisted Off with all three caption tracks", {
+                            offReadiness(activity, video, player)
+                        }) {
                             text(player).size == 3 && C.TRACK_TYPE_TEXT in player.trackSelectionParameters.disabledTrackTypes &&
                                 player.currentCues.cues.isEmpty() && player.isPlaying && player.currentPosition >= 150 &&
                                 video.isFocused && activity.hasWindowFocus()
@@ -237,13 +240,41 @@ internal object SubtitleShortcutSmoke {
         ) = KeyEvent(down, SystemClock.uptimeMillis(), action, KeyEvent.KEYCODE_C, repeat, modifiers,
             KeyCharacterMap.VIRTUAL_KEYBOARD, 0, flags, source)
 
-        private fun await(message: String, condition: () -> Boolean) {
+        // Failure observations only: never change the C setup, predicate, or wait.
+        private fun offReadiness(activity: android.app.Activity, video: PlayerView, player: Player): String {
+            val preset = runCatching {
+                val value = PlaybackSetting.SUBTITLE.read(activity.filesDir)
+                "presetReadable=${value.readable} presetOff=${value.value == 4}"
+            }.getOrDefault("presetUnavailable")
+            val playback = runCatching {
+                ui {
+                    val textGroups = player.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
+                    val configured = player.currentMediaItem?.localConfiguration?.subtitleConfigurations?.size ?: 0
+                    "sidecars=${configured.coerceIn(0, 99)} supportedText=${text(player).size.coerceIn(0, 99)} " +
+                        "selectedTextGroups=${textGroups.count { it.isSelected }.coerceIn(0, 99)} " +
+                        "disabled=${C.TRACK_TYPE_TEXT in player.trackSelectionParameters.disabledTrackTypes} " +
+                        "cues=${player.currentCues.cues.size.coerceIn(0, 99)} " +
+                        "state=${player.playbackState.coerceIn(0, 4)} errorCode=${player.playerError?.errorCode ?: 0} " +
+                        "playWhenReady=${player.playWhenReady} playing=${player.isPlaying} " +
+                        "posMs=${player.currentPosition.coerceIn(-1L, 10_001L)} " +
+                        "durationMs=${player.duration.coerceIn(-1L, 10_001L)} " +
+                        "samePlayer=${video.player === player} picture=${video.isFocused} " +
+                        "controllerChild=${video.focusedChild != null} window=${activity.hasWindowFocus()}"
+                }
+            }.getOrDefault("playerSnapshotUnavailable")
+            return "$preset $playback"
+        }
+
+        private fun await(message: String, condition: () -> Boolean) = await(message, { "" }, condition)
+
+        private fun await(message: String, diagnose: () -> String, condition: () -> Boolean) {
             val end = SystemClock.uptimeMillis() + 5_000
             do {
                 if (ui(condition)) return
                 SystemClock.sleep(30)
             } while (SystemClock.uptimeMillis() < end)
-            error(message)
+            val details = diagnose()
+            error(if (details.isEmpty()) message else "$message [$details]")
         }
 
         private fun <T> ui(block: () -> T): T {

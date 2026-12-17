@@ -845,29 +845,118 @@ public static partial class WindowsReleaseDesktop
         SendKey(shell, pid, IntPtr.Zero, 0x0d);
     }
 
+    internal enum ColorRead { Full, Unowned, NotForeground, ClientRect, TooSmall, NoDc, PointMap, ForeignPoint, PixelRead, Count }
+    internal enum ColorBin { Blue, Green, Red, Black, Mixed, Count }
+
+    // One accumulator for the first strict Library B wait. No native handles,
+    // coordinates or pixel values leave a sample. No logging on success.
+    public sealed class ColorFailureProbe
+    {
+        private const int PollLimit = 128;
+        private const int TimeLimitMs = 12000;
+        private readonly Stopwatch age = Stopwatch.StartNew();
+        private readonly int[] reads = new int[(int)ColorRead.Count];
+        private readonly int[] frames = new int[(int)ColorBin.Count];
+        private int polls;
+        private long first = -1, last = -1, firstFull = -1, firstGreen = -1, firstRed = -1;
+        private bool capped;
+
+        internal void Record(ColorRead read, ColorBin frame)
+        {
+            RecordAt(age.ElapsedMilliseconds, read, frame);
+        }
+
+        internal void RecordAt(long elapsedMs, ColorRead read, ColorBin frame)
+        {
+            if (polls >= PollLimit || elapsedMs > TimeLimitMs) { capped = true; return; }
+            last = Math.Max(last, Math.Max(0, elapsedMs));
+            if (polls++ == 0) first = last;
+            reads[(int)read]++;
+            if (read != ColorRead.Full) return;
+            if (firstFull < 0) firstFull = last;
+            if (frame == ColorBin.Green && firstGreen < 0) firstGreen = last;
+            if (frame == ColorBin.Red && firstRed < 0) firstRed = last;
+            frames[(int)frame]++;
+        }
+
+        private static string Counts(int[] bins)
+        {
+            return string.Join(",", Array.ConvertAll(bins, n => n.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        }
+
+        public string Summary()
+        {
+            return string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                "polls={0} firstMs={1} lastMs={2} firstFullMs={3} firstGreenMs={4} firstRedMs={5} capped={6} " +
+                "reads[full,unowned,foreground,client,small,dc,map,point,pixel]={7} frames[b,g,r,black,mixed]={8}",
+                polls, first, last, firstFull, firstGreen, firstRed, capped ? 1 : 0, Counts(reads), Counts(frames));
+        }
+    }
+
+    internal static bool MatchesFixturePixel(char wanted, uint red, uint green, uint blue)
+    {
+        return (wanted == 'B' && red < 45 && green < 50 && blue > 175) ||
+               (wanted == 'G' && red < 45 && green > 160 && blue < 70) ||
+               (wanted == 'R' && red > 175 && green < 80 && blue < 60);
+    }
+
+    internal struct FrameColorVotes
+    {
+        private int blue, green, red, black;
+
+        public void Add(uint r, uint g, uint b)
+        {
+            if (MatchesFixturePixel('B', r, g, b)) blue++;
+            else if (MatchesFixturePixel('G', r, g, b)) green++;
+            else if (MatchesFixturePixel('R', r, g, b)) red++;
+            else if (r < 24 && g < 24 && b < 24) black++;
+        }
+
+        public ColorBin Classify()
+        {
+            if (blue >= 8) return ColorBin.Blue;
+            if (green >= 8) return ColorBin.Green;
+            if (red >= 8) return ColorBin.Red;
+            if (black >= 8) return ColorBin.Black;
+            return ColorBin.Mixed;
+        }
+    }
+
+    private static bool ColorUnreadable(ColorFailureProbe probe, ColorRead reason)
+    {
+        if (probe != null) probe.Record(reason, ColorBin.Mixed);
+        return false;
+    }
+
     // Nine scalar pixels, no screenshots. Each position must belong to hwnd.
-    public static bool Color(IntPtr hwnd, int pid, char wanted)
+    public static bool Color(IntPtr hwnd, int pid, char wanted) { return Color(hwnd, pid, wanted, null); }
+
+    public static bool Color(IntPtr hwnd, int pid, char wanted, ColorFailureProbe probe)
     {
         Rect rect;
-        if (!Owns(hwnd, pid) || GetForegroundWindow() != hwnd || !GetClientRect(hwnd, out rect) ||
-            rect.Right - rect.Left < 320 || rect.Bottom - rect.Top < 240) return false;
+        if (!Owns(hwnd, pid)) return ColorUnreadable(probe, ColorRead.Unowned);
+        if (GetForegroundWindow() != hwnd) return ColorUnreadable(probe, ColorRead.NotForeground);
+        if (!GetClientRect(hwnd, out rect)) return ColorUnreadable(probe, ColorRead.ClientRect);
+        if (rect.Right - rect.Left < 320 || rect.Bottom - rect.Top < 240) return ColorUnreadable(probe, ColorRead.TooSmall);
         IntPtr dc = GetDC(IntPtr.Zero);
-        if (dc == IntPtr.Zero) return false;
+        if (dc == IntPtr.Zero) return ColorUnreadable(probe, ColorRead.NoDc);
         try
         {
             int hits = 0;
+            var votes = new FrameColorVotes();
             foreach (int x in new[] { 38, 50, 62 })
             foreach (int y in new[] { 38, 50, 62 })
             {
                 var point = new Point { X = (rect.Right - rect.Left) * x / 100, Y = (rect.Bottom - rect.Top) * y / 100 };
-                if (!ClientToScreen(hwnd, ref point) || GetAncestor(WindowFromPoint(point), 2) != hwnd) return false;
+                if (!ClientToScreen(hwnd, ref point)) return ColorUnreadable(probe, ColorRead.PointMap);
+                if (GetAncestor(WindowFromPoint(point), 2) != hwnd) return ColorUnreadable(probe, ColorRead.ForeignPoint);
                 uint c = GetPixel(dc, point.X, point.Y);
-                if (c == uint.MaxValue) return false;
+                if (c == uint.MaxValue) return ColorUnreadable(probe, ColorRead.PixelRead);
                 uint red = c & 255, green = (c >> 8) & 255, blue = (c >> 16) & 255;
-                if ((wanted == 'B' && red < 45 && green < 50 && blue > 175) ||
-                    (wanted == 'G' && red < 45 && green > 160 && blue < 70) ||
-                    (wanted == 'R' && red > 175 && green < 80 && blue < 60)) hits++;
+                if (MatchesFixturePixel(wanted, red, green, blue)) hits++;
+                if (probe != null) votes.Add(red, green, blue);
             }
+            if (probe != null) probe.Record(ColorRead.Full, votes.Classify());
             return hits >= 8;
         }
         finally { ReleaseDC(IntPtr.Zero, dc); }

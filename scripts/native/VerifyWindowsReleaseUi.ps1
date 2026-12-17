@@ -519,6 +519,23 @@ function Write-OwnedWindowDiagnostic {
 function Wait-Color([char]$Color, [int]$Time) {
     $null = Wait-For "decoded visible $Color chapter" $Time { [WindowsReleaseDesktop]::Color($player, $appPid, $Color) }
 }
+function Wait-LibraryFirstBlue {
+    $probe = $null
+    try { $probe = [WindowsReleaseDesktop+ColorFailureProbe]::new() } catch {}
+    try {
+        $null = Wait-For 'decoded visible B chapter' 8000 {
+            [WindowsReleaseDesktop]::Color($player, $appPid, 'B', $probe)
+        }
+    } catch {
+        if ($_.Exception.Message -ceq 'Timed out: decoded visible B chapter.') {
+            try {
+                $bins = if ($null -eq $probe) { 'unavailable' } else { $probe.Summary() }
+                Write-Host "Release UI: Library first-blue probe $bins"
+            } catch {}
+        }
+        throw # Preserve the original failure and never re-read the screen.
+    }
+}
 function Wait-HomeFixtureFrames([IntPtr]$Window, [int]$ExpectedPid) {
     # The first blue chapter is only 2s. If the runner misses it or the
     # following green, accept another known forward pair, never a timer alone.
@@ -1021,7 +1038,7 @@ try {
         $null = [WindowsReleaseDesktop]::ShowWindow($player, 3)
         $null = [WindowsReleaseDesktop]::SetForegroundWindow($player)
         Write-Host 'Release UI: verify visible playback chapters'
-        Wait-Color 'B' 8000
+        Wait-LibraryFirstBlue
         Wait-Color 'G' 4000
         Write-Host 'Release UI: verify a stationary chapter after pause'
         [WindowsReleaseDesktop]::Key($player, $appPid, 0x4b) # K: actual Release pause.
