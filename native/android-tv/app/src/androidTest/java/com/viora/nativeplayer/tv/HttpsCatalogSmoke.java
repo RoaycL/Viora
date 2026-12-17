@@ -92,20 +92,20 @@ final class HttpsCatalogSmoke {
         }
     }
 
-    private static LinearLayout list(Activity shelf) {
+    static LinearLayout list(Activity shelf) {
         return shelf.findViewById(R.id.local_library_items);
     }
 
-    private static boolean focusedSlot(Activity shelf, int index, int count) {
+    static boolean focusedSlot(Activity shelf, int index, int count) {
         var rows = list(shelf);
         return rows != null && rows.getChildCount() == count && shelf.getCurrentFocus() == rows.getChildAt(index);
     }
 
-    private static String text(View view) {
+    static String text(View view) {
         return view instanceof Button button ? button.getText().toString() : "";
     }
 
-    private static void await(Instrumentation instrumentation, BooleanSupplier condition, String failure) {
+    static void await(Instrumentation instrumentation, BooleanSupplier condition, String failure) {
         var ready = new AtomicBoolean();
         long limit = SystemClock.elapsedRealtime() + 15_000L;
         do {
@@ -116,7 +116,7 @@ final class HttpsCatalogSmoke {
         throw new IllegalStateException(failure);
     }
 
-    private static void check(boolean valid, String message) {
+    static void check(boolean valid, String message) {
         if (!valid) throw new IllegalStateException(message);
     }
 }

@@ -362,6 +362,12 @@ internal class HttpsProvider(
     // only this transport can see the representation's actual strong tag.
     fun hasPlaybackReceipt(key: PlaybackReceipt): Boolean = (state.get() as? ReadyReceipt)?.key === key
 
+    fun withFixtureReceipt(key: PlaybackReceipt, action: () -> Unit): Boolean = key.lease.whileActive {
+        // A decoder's setup callback may overlap one current Range read.
+        if (boundReceipt(state.get())?.key !== key) false
+        else { action(); true }
+    }
+
     fun fixtureMediaLength(key: PlaybackReceipt): Long {
         if (rangeClient == null) reject(Problem.ENDPOINT)
         val ready = checkedReceipt(key)

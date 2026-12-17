@@ -25,6 +25,8 @@ internal class FixtureReceiptLease {
         }
     }
 
+    @Synchronized fun whileActive(action: () -> Boolean): Boolean = active && action()
+
     @Synchronized fun retireIf(transition: () -> Boolean): Boolean {
         if (!transition()) return false
         active = false

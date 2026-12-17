@@ -51,6 +51,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
     private String searchPhase;
     private String httpsPhase;
     private String httpsCatalogPhase;
+    private String httpsResumePhase;
     private String verifiedLease;
     private String httpsPort;
     private String httpsCert;
@@ -86,9 +87,10 @@ public final class NativePlaybackSmoke extends Instrumentation {
         }
         if (arguments != null && (arguments.containsKey("httpsDecodePhase") || arguments.containsKey("httpsCatalogPhase") ||
                 arguments.containsKey("vioraHttpsPort") || arguments.containsKey("vioraHttpsCert") ||
-                arguments.containsKey("vioraVerifiedLease"))) {
+                arguments.containsKey("vioraVerifiedLease") || arguments.containsKey("httpsResumePhase"))) {
             httpsPhase = arguments.getString("httpsDecodePhase", "");
             httpsCatalogPhase = arguments.getString("httpsCatalogPhase", "");
+            httpsResumePhase = arguments.getString("httpsResumePhase", "");
             verifiedLease = arguments.getString("vioraVerifiedLease", "");
             httpsPort = arguments.getString("vioraHttpsPort", "");
             httpsCert = arguments.getString("vioraHttpsCert", "");
@@ -105,10 +107,22 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 boolean decoder = "verify".equals(httpsPhase) && httpsCatalogPhase.isEmpty();
                 boolean catalog = "verify".equals(httpsCatalogPhase) && httpsPhase.isEmpty();
                 boolean verified = "1".equals(verifiedLease);
+                boolean resume = verified && httpsPhase.isEmpty() && httpsCatalogPhase.isEmpty()
+                        && HttpsResumeSmoke.accepts(httpsResumePhase);
                 require((verified || verifiedLease.isEmpty()) &&
-                        (decoder || catalog) && searchPhase == null && audioPhase == null &&
+                        (resume || ((decoder || catalog) && httpsResumePhase.isEmpty())) &&
+                        searchPhase == null && audioPhase == null &&
                         subtitlePhase == null && downloadPhase == null && handoffPort == null,
                         "expected an isolated HTTPS probe");
+                if (resume) {
+                    phase = "synthetic HTTPS explicit start or validated resume";
+                    var outcome = HttpsResumeSmoke.run(this, httpsPort, httpsCert, httpsResumePhase);
+                    result.putString("viora_https_resume", httpsResumePhase);
+                    result.putString("viora_https_resume_outcome", outcome);
+                    result.putString("viora_https_resume_focus", "passed");
+                    finish(Activity.RESULT_OK, result);
+                    return;
+                }
                 if (catalog) {
                     phase = "synthetic HTTPS catalog, explicit version and Back focus";
                     HttpsCatalogSmoke.run(this, httpsPort, httpsCert, verified);

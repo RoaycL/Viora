@@ -45,6 +45,8 @@ SERVER_ID = "fixture-server-tv"
 USER = "fixture-user-tv"
 CATALOG_MODES = ("multi", "empty", "failure", "playback")
 VIEWS = PREFIX + f"/Users/{USER}/Views"
+PROGRESS = PREFIX + f"/Users/{USER}/Items/film-tv?Fields=UserData,UserDataPlayCount,UserDataLastPlayedDate"
+RESUME_MODES = ("continue", "from-start", "zero", "unknown", "outside", "unauthorized")
 RANGE = re.compile(r"bytes=(0|[1-9][0-9]{0,5})-(0|[1-9][0-9]{0,5})")
 
 
@@ -422,8 +424,8 @@ def merge_span(spans, first, last):
 
 
 class CatalogPlaybackHost(CatalogHost):
-    def __init__(self, context, device_port, sample, verified=False):
-        super().__init__(context, device_port, "playback", sample, CatalogPlaybackRequest, verified)
+    def __init__(self, context, device_port, sample, verified=False, handler=None):
+        super().__init__(context, device_port, "playback", sample, handler or CatalogPlaybackRequest, verified)
         self.metadata = 0
         self.media_ranges = 0
         self.fresh_bytes = 0
@@ -473,6 +475,69 @@ class CatalogPlaybackRequest(CatalogRequest):
         state.fresh_bytes = unique
 
 
+class ResumePlaybackHost(CatalogPlaybackHost):
+    def __init__(self, context, device_port, sample, resume):
+        super().__init__(context, device_port, sample, verified=True, handler=ResumePlaybackRequest)
+        self.resume = resume
+        self.progress = 0
+        self.progress_status = None
+        self.resume_high_range = None
+
+    def summary(self, stopped):
+        report = CatalogHost.summary(self, stopped)
+        report.update(metadata=self.metadata, media_ranges=self.media_ranges, fresh_bytes=self.fresh_bytes,
+                      resume=self.resume, progress=self.progress, progress_status=self.progress_status,
+                      resume_high_range=self.resume_high_range, verified=True, probes=self.probes,
+                      representation_size=self.total)
+        if self.resume in ("continue", "from-start", "outside"):
+            media_ok = self.probes == 1 and self.fresh_bytes > 0 and self.media_ranges > 0
+            if self.resume == "continue":
+                media_ok = media_ok and self.resume_high_range is not None
+        else:
+            media_ok = self.probes == 0 and self.fresh_bytes == 0 and self.media_ranges == 0
+        expected_progress = 0 if self.resume == "from-start" else 1
+        expected_status = None if not expected_progress else (401 if self.resume == "unauthorized" else 200)
+        report["passed"] = (report["passed"] and self.metadata == 1 and media_ok
+                            and self.progress == expected_progress and self.progress_status == expected_status)
+        return report
+
+
+class ResumePlaybackRequest(CatalogPlaybackRequest):
+    def dispatch(self):
+        state = self.server
+        if self.path == PROGRESS:
+            if (state.resume == "from-start" or state.metadata != 1 or state.progress or state.probes
+                    or self.command != "GET" or not self.valid_envelope() or not self.exact_body(b"")
+                    or not self.authorized(TOKEN, "application/json")
+                    or not self.single("Cache-Control", "no-cache, no-store")
+                    or not self.single("Range", None) or not self.single("If-Range", None)):
+                return self.send_error(400)
+            state.progress = 1
+            if state.resume == "unauthorized":
+                state.progress_status = 401
+                self.reply(401)
+                return
+            ticks = {"continue": 65_000_000, "zero": 0, "outside": 100_000_000}.get(state.resume)
+            data = {} if ticks is None else {"PlaybackPositionTicks": ticks, "Played": False}
+            state.progress_status = 200
+            self.payload({"Id": "film-tv", "ServerId": SERVER_ID, "UserId": USER,
+                          "MediaSourceId": "clip-tv", "UserData": data})
+            return
+
+        if self.path == STREAM:
+            if (state.resume not in ("continue", "from-start", "outside")
+                    or (state.resume != "from-start" and state.progress_status != 200)):
+                return self.send_error(400)
+            count = state.media_ranges
+            super().dispatch()
+            if state.resume == "continue" and state.media_ranges > count:
+                first = int(RANGE.fullmatch(self.headers.get("Range", "")).group(1))
+                if first >= SEEK_FLOOR and state.resume_high_range is None:
+                    state.resume_high_range = first
+            return
+        super().dispatch()
+
+
 class Deadline(BaseException):
     pass
 
@@ -493,7 +558,10 @@ def main():
     parser.add_argument("--catalog", choices=CATALOG_MODES,
                         help="catalog scenario; omit to use the decoder fixture")
     parser.add_argument("--verified", action="store_true", help="one negotiated representation probe before decode")
+    parser.add_argument("--resume", choices=RESUME_MODES, help="separate read-only catalog resume scenario")
     args = parser.parse_args()
+    if args.resume is not None and (args.catalog != "playback" or not args.verified):
+        parser.error(None)
     if args.verified and args.catalog not in (None, "playback"):
         parser.error(None)
     if not 1 <= args.timeout <= 180 or args.device_port is not None and not 1 <= args.device_port <= 65535:
@@ -511,7 +579,9 @@ def main():
         with tempfile.TemporaryDirectory(prefix="viora-tv-https-") as directory:
             context, cert = fixture_tls(Path(directory))
             sample = load_sample(FIXTURE) if args.catalog in (None, "playback") else None
-        if args.catalog == "playback":
+        if args.resume is not None:
+            host = ResumePlaybackHost(context, args.device_port, sample, args.resume)
+        elif args.catalog == "playback":
             host = CatalogPlaybackHost(context, args.device_port, sample, args.verified)
         elif args.catalog:
             host = CatalogHost(context, args.device_port, args.catalog)

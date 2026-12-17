@@ -13,6 +13,7 @@
 #:include ../HttpsProvider.Catalog.cs
 #:include HttpsCatalogCases.cs
 #:include ../HttpsFixtureLaunch.cs
+#:include ../HttpsFixtureResume.cs
 #:include HttpsFixtureWindowCases.cs
 #:include HttpsRangeCases.cs
 #:include HttpsFixture.cs
@@ -27,7 +28,7 @@ using System.Text.Json;
 using Client = Viora.WinUI.ProviderDiscovery.HttpsProvider;
 using Reason = Viora.WinUI.ProviderDiscovery.HttpsProvider.Reason;
 
-bool verifyWindow = args is [_, _, "--window", _];
+bool verifyWindow = args is [_, _, "--window" or "--resume-window", _];
 if ((!verifyWindow && args.Length is not (1 or 2)) || Path.GetFileName(args[0]) != (OperatingSystem.IsWindows() ? "viora_core.dll" : "libviora_core.so"))
     throw new ArgumentException("Pass the Rust library, optional frozen Range fixture, and optional --window <Debug WinUI exe>.");
 var native = NativeLibrary.Load(Path.GetFullPath(args[0]));
@@ -225,4 +226,5 @@ if (args.Length > 1)
 await HttpsCatalogCases.Run(server, alternate, root);
 await HttpsProgressCases.Run(server, alternate, root, leaf, badLeaf);
 HttpsFixtureWindowCases.LaunchContract(server, root);
-if (verifyWindow) await HttpsFixtureWindowCases.Run(server, root, args[3], args[1]);
+HttpsFixtureWindowCases.ResumeContract();
+if (verifyWindow) await HttpsFixtureWindowCases.Run(server, root, args[3], args[1], args[2] == "--resume-window");

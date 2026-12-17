@@ -17,7 +17,7 @@ import tv_https_fixture as fixture
 
 @unittest.skipUnless(sys.platform == "linux" and shutil.which("openssl"), "Linux OpenSSL fixture")
 class HttpsFixtureTests(unittest.TestCase):
-    def launch(self, timeout=10, catalog=None, verified=False):
+    def launch(self, timeout=10, catalog=None, verified=False, resume=None):
         # The test mimics an alternate device authority without any device dependency.
         script = Path(fixture.__file__)
         args = [sys.executable, "-B", script, "--timeout", str(timeout), "--device-port", "17432"]
@@ -25,6 +25,8 @@ class HttpsFixtureTests(unittest.TestCase):
             args.extend(("--catalog", catalog))
         if verified:
             args.append("--verified")
+        if resume:
+            args.extend(("--resume", resume))
         self.server = subprocess.Popen(
             args,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -372,6 +374,53 @@ class HttpsFixtureTests(unittest.TestCase):
         self.assertEqual(report, {"passed": passed, "catalog": "playback", "views": 1, "pages": 2,
                                   "rows": 3, "terminal_status": 200, "rejected": rejected,
                                   "metadata": metadata, "media_ranges": ranges, "fresh_bytes": fresh})
+
+    def resume_progress(self, path=fixture.PROGRESS):
+        return self.exchange("GET", path, **self.auth, Accept="application/json",
+                             **{"Cache-Control": "no-cache, no-store"})
+
+    def test_resume_mode_binds_exact_progress_and_independent_decoder_bytes(self):
+        for scenario in fixture.RESUME_MODES:
+            with self.subTest(scenario=scenario):
+                self.launch(catalog="playback", verified=True, resume=scenario)
+                self.playback_pages()
+                self.assert_versions()
+                if scenario == "unauthorized":
+                    self.assertEqual(self.resume_progress()[0], 401)
+                elif scenario != "from-start":
+                    status, _, body = self.resume_progress()
+                    self.assertEqual(status, 200)
+                    progress = json.loads(body)
+                    self.assertEqual((progress["Id"], progress["MediaSourceId"]), ("film-tv", "clip-tv"))
+                    self.assertEqual(progress["UserData"].get("PlaybackPositionTicks"),
+                                     {"continue": 65_000_000, "zero": 0, "outside": 100_000_000}.get(scenario))
+                media = scenario in ("continue", "from-start", "outside")
+                if media:
+                    self.assertEqual(self.verified_probe()[0], 206)
+                    self.assertEqual(self.media(0, 31, **{"If-Range": fixture.VERIFIED_ETAG})[0], 206)
+                if scenario == "continue":
+                    self.assertEqual(self.media(690_000, 690_031, **{"If-Range": fixture.VERIFIED_ETAG})[0], 206)
+                code, report = self.finish()
+                self.assertEqual(code, 0)
+                self.assertEqual((report["resume"], report["metadata"], report["progress"], report["probes"]),
+                                 (scenario, 1, int(scenario != "from-start"), int(media)))
+                self.assertEqual(report["resume_high_range"], 690_000 if scenario == "continue" else None)
+                self.assertTrue(report["passed"])
+
+    def test_resume_rejects_early_duplicate_wrong_selection_and_zero_media(self):
+        self.launch(catalog="playback", verified=True, resume="zero")
+        self.playback_pages()
+        self.assertEqual(self.resume_progress()[0], 400)  # before exact metadata
+        self.assert_versions()
+        self.assertEqual(self.resume_progress(fixture.PROGRESS.replace("film-tv", "film-decoy-a"))[0], 400)
+        self.assertEqual(self.resume_progress()[0], 200)
+        self.assertEqual(self.resume_progress()[0], 400)
+        self.assertEqual(self.verified_probe()[0], 400)
+        code, report = self.finish()
+        self.assertEqual(code, 1)
+        self.assertEqual((report["progress"], report["media_ranges"], report["probes"], report["rejected"]),
+                         (1, 0, 0, 4))
+        self.assertFalse(report["passed"])
 
     def test_catalog_playback_requires_exact_selected_range_and_counts_unique_bytes(self):
         self.launch(catalog="playback")

@@ -113,7 +113,7 @@ public sealed partial class PlayerWindow : Window
     private HttpsFixtureSource? _httpsFixtureSource;
     private bool _httpsFixtureWindow;
 
-    internal void PlayHttpsFixture(HttpsFixtureSource source)
+    internal void PlayHttpsFixture(HttpsFixtureSource source, HttpsFixtureResume? resume = null)
     {
         if (_closed || _player is not null || _httpsFixtureWindow)
             throw new InvalidOperationException("Expected a new synthetic player window.");
@@ -125,6 +125,7 @@ public sealed partial class PlayerWindow : Window
         Start(() =>
         {
             _httpsFixtureSource = source;
+            _httpsResume = resume;
             return source.Open();
         }, bookmark: null, startMs: 0);
     }
@@ -186,7 +187,14 @@ public sealed partial class PlayerWindow : Window
             _source = createSource();
             _player = new MediaPlayer();
 #if DEBUG
-            if (CatalogSmokeFrame is { } frame && (_sampleStream is not null || _httpsFixtureSource is not null))
+            if (_httpsResume is not null)
+            {
+                _player.AutoPlay = false;
+                _player.IsMuted = true;
+                _player.IsVideoFrameServerEnabled = true;
+                Video.AreTransportControlsEnabled = false;
+            }
+            else if (CatalogSmokeFrame is { } frame && (_sampleStream is not null || _httpsFixtureSource is not null))
             {
                 // Decode a frame from the actual app player. Frame-server mode does NOT paint MediaPlayerElement.
                 _player.IsMuted = true;
@@ -228,6 +236,7 @@ public sealed partial class PlayerWindow : Window
         var session = player.PlaybackSession;
         bool opened = false;
 #if DEBUG
+        var httpsResume = _httpsResume;
         var resumeSmoke = _sampleStream is not null ? CatalogSmokeResume : null;
         long requestedSampleResumeMs = 0;
         long? firstSampleSeekMs = null;
@@ -271,6 +280,11 @@ public sealed partial class PlayerWindow : Window
             opened = true;
             Log("mediaOpened", "ok"); // Not proof of a rendered frame.
 #if DEBUG
+            if (httpsResume is not null)
+            {
+                BeginHttpsResume(httpsResume, player, Dispatch);
+                return;
+            }
             if (_sampleStream is not null)
             {
                 long duration = session.NaturalDuration.Ticks / TimeSpan.TicksPerMillisecond;
@@ -337,6 +351,11 @@ public sealed partial class PlayerWindow : Window
         void Sought(MediaPlaybackSession sender, object args)
         {
 #if DEBUG
+            if (httpsResume is not null && !httpsResume.Ready)
+            {
+                ObserveHttpsSeek(httpsResume, player, sender, Dispatch);
+                return;
+            }
             long targetAtCallback = Volatile.Read(ref requestedSampleResumeMs);
             long callbackMs = _elapsed.ElapsedMilliseconds;
             long actual = -1;
@@ -546,6 +565,9 @@ public sealed partial class PlayerWindow : Window
             return;
         }
 
+#if DEBUG
+        if (_httpsResume is { Ready: false }) { e.Handled = true; return; }
+#endif
         if (_player is not { } player || !OpenButton.IsEnabled) return;
         bool arrow = key is VirtualKey.Left or VirtualKey.Right;
         if (Down(VirtualKey.Control))
@@ -666,6 +688,10 @@ public sealed partial class PlayerWindow : Window
         CancelPreview();
         _seekTimer = null;
 #if DEBUG
+        if (_detachHttpsResumeFrame is { } detach) Release("detachHttpsResumeFrame", detach);
+        _detachHttpsResumeFrame = null;
+        _httpsResume?.Observed.TrySetCanceled();
+        _httpsResume = null;
         var media = _httpsFixtureSource;
         _httpsFixtureSource = null;
         if (media is not null) Release("revokeFixtureRange", media.Dispose);

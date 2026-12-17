@@ -86,10 +86,11 @@ jobs:
           [[ $(grep -Fxc 'viora_https_cursor=passed' "$log" || true) == 1 ]]
           [[ $(grep -Fxc 'viora_https_catalog=passed' "$log" || true) == 1 ]]
           [[ $(grep -Fxc 'viora_https_progress=passed' "$log" || true) == 1 ]]
+          [[ $(grep -Fxc 'viora_https_resume_choice_contract=passed' "$log" || true) == 1 ]]
           [[ $(grep -Fxc 'viora_https_winui_launch_contract=passed' "$log" || true) == 1 ]]
   android-tv:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
         with:
@@ -255,6 +256,26 @@ jobs:
           if [[ "$status" != 75 ]]; then exit "$status"; fi
           echo "::warning::Google TV emulator became unavailable before instrumentation; trying one clean boot"
           scripts/native/run-tv-frame-ci.sh
+      - name: Build and check the unsigned native TV Release package
+        if: ${{ !cancelled() && steps.tv_artifact.outcome == 'success' }}
+        working-directory: native/android-tv
+        env:
+          VIORA_MAVEN_CENTRAL_MIRROR: google-cloud
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/viora-gradle-release.log"
+          for attempt in 1 2 3; do
+            if gradle --no-daemon :app:assembleRelease 2>&1 | tee "$log"; then
+              python3 -B ../../scripts/native/verify_tv_release.py \
+                app/build/outputs/apk/release/app-release-unsigned.apk \
+                --build-tools "$ANDROID_HOME/build-tools/36.0.0"
+              exit 0
+            fi
+            if [[ "$attempt" == 3 ]] || ! grep -Eq "(repo\.maven\.apache\.org|maven-central\.storage-download\.googleapis\.com).*Received status code (429|50[0234])" "$log"; then
+              exit 1
+            fi
+            sleep "$((15 * attempt))"
+          done
   windows:
     runs-on: windows-2025
     timeout-minutes: 20
@@ -457,6 +478,9 @@ jobs:
           if (@($smoke | Where-Object { $_ -ceq 'viora_https_progress=passed' }).Count -ne 1) {
             throw 'Expected one synthetic Windows TLS read-only progress confirmation.'
           }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_https_resume_choice_contract=passed' }).Count -ne 1) {
+            throw 'Expected one synthetic Windows HTTPS resume decision contract confirmation.'
+          }
           if (@($smoke | Where-Object { $_ -ceq 'viora_https_winui_launch_contract=passed' }).Count -ne 1) {
             throw 'Expected one isolated Windows HTTPS fixture launch confirmation.'
           }
@@ -494,5 +518,32 @@ jobs:
             $marker = "viora_https_winui_window_${provider}=passed"
             if (@($smoke | Where-Object { $_ -ceq $marker }).Count -ne 1) {
               throw "Expected one native Windows HTTPS catalog/player result for $provider."
+            }
+          }
+      - name: Verify explicit Windows HTTPS resume in a native player window
+        if: >-
+          ${{ !cancelled() && steps.winui_debug.outcome == 'success' &&
+          github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'native/windows-android-tv' }}
+        timeout-minutes: 6
+        shell: pwsh
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          if ((Get-Process -Id $PID).SessionId -le 0 -or -not [Environment]::UserInteractive) {
+            throw 'The Windows HTTPS resume check requires an interactive Windows desktop.'
+          }
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifyHttpsLogin.cs -- native/core/target/release/viora_core.dll native/fixtures/https-range-sample.mp4.gz.b64 --resume-window $app |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cases = @('resume_continue_emby', 'resume_continue_jellyfin', 'resume_start_emby', 'resume_zero_jellyfin',
+            'resume_unavailable_emby', 'resume_out_of_range_jellyfin', 'resume_denied_emby')
+          foreach ($case in $cases) {
+            $marker = "viora_https_winui_${case}=passed"
+            if (@($smoke | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+              throw "Expected one native Windows HTTPS resume result for $case."
             }
           }

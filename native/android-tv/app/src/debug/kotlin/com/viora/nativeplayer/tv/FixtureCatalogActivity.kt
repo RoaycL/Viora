@@ -38,24 +38,34 @@ internal object FixtureCatalogPlayback {
 /** An opt-in Debug fixture only. Uses the same TV shell layout and player. */
 @androidx.annotation.OptIn(UnstableApi::class)
 class FixtureCatalogActivity : ComponentActivity() {
-    private class OptIn(val port: Int, val ca: X509Certificate, val verifiedMedia: Boolean)
+    private class OptIn(val port: Int, val ca: X509Certificate, val verifiedMedia: Boolean, val resume: Boolean)
     companion object {
         private val launcher = FixtureActionSlot<OptIn>("com.viora.fixture.catalog.")
 
         @androidx.annotation.VisibleForTesting
         @JvmStatic fun prepareFixtureLaunch(port: Int, ca: X509Certificate, verifiedMedia: Boolean): String {
+            return prepareLaunch(port, ca, verifiedMedia, resume = false)
+        }
+
+        @androidx.annotation.VisibleForTesting
+        @JvmStatic fun prepareFixtureResumeLaunch(port: Int, ca: X509Certificate): String =
+            prepareLaunch(port, ca, verifiedMedia = true, resume = true)
+
+        private fun prepareLaunch(port: Int, ca: X509Certificate, verifiedMedia: Boolean, resume: Boolean): String {
             require(port in 1_024..65_535 && ca.basicConstraints >= 0 && ca.encoded.size <= 4_096)
             ca.checkValidity()
-            return launcher.offer(launcher, OptIn(port, ca, verifiedMedia))
+            return launcher.offer(launcher, OptIn(port, ca, verifiedMedia, resume))
         }
     }
 
-    private enum class Page { VIEWS, ITEMS, VERSIONS }
+    private enum class Page { VIEWS, ITEMS, VERSIONS, RESUME }
     private class Row(val title: String, val key: Any, val select: () -> Unit)
 
     private val worker = Executors.newSingleThreadExecutor { task -> Thread(task, "viora-fixture-catalog") }
     private var provider: HttpsProvider? = null
     private var verifiedMedia = false
+    private var resume = false
+    private var resumeReceipt: HttpsProvider.PlaybackReceipt? = null
     private lateinit var list: LinearLayout
     private lateinit var title: TextView
     private lateinit var status: TextView
@@ -70,6 +80,8 @@ class FixtureCatalogActivity : ComponentActivity() {
     private val player = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         busy = false
         FixtureCatalogPlayback.cancel(this)
+        FixtureResumeLaunch.cancel(this)
+        resumeReceipt = null
         if (!isFinishing && !isDestroyed && provider != null) renderItems()
     }
 
@@ -96,9 +108,15 @@ class FixtureCatalogActivity : ComponentActivity() {
                 Page.VIEWS -> finish()
                 Page.ITEMS -> renderViews()
                 Page.VERSIONS -> renderItems()
+                Page.RESUME -> {
+                    resumeReceipt?.let { provider?.finishCatalogPlayback(it) }
+                    resumeReceipt = null
+                    renderItems()
+                }
             }
         }
         verifiedMedia = launch.verifiedMedia
+        resume = launch.resume
         val bound = HttpsProvider("fixture-tv-decoder",
             fixture = HttpsProvider.Loopback(launch.port, launch.ca, launch.verifiedMedia))
         provider = bound
@@ -147,6 +165,10 @@ class FixtureCatalogActivity : ComponentActivity() {
         display("选择版本", choices.map { choice ->
             Row(choice.title, choice) {
                 val bound = provider ?: return@Row
+                if (resume) {
+                    read({ bound.catalogPlayback(choice) }) { renderResume(it) }
+                    return@Row
+                }
                 val capture = verifiedMedia
                 read({
                     bound.catalogPlayback(choice).also { if (capture) bound.captureFixtureRepresentation(it) }
@@ -166,6 +188,63 @@ class FixtureCatalogActivity : ComponentActivity() {
                 }
             }
         }, null)
+    }
+
+    private sealed interface ResumeDecision {
+        data class Launch(val start: FixtureResumeStart) : ResumeDecision
+        data class Refused(val label: String) : ResumeDecision
+    }
+
+    private fun renderResume(receipt: HttpsProvider.PlaybackReceipt) {
+        resumeReceipt = receipt
+        page = Page.RESUME
+        val resumeKey = Any()
+        display("播放方式", listOf(
+            Row("继续观看", resumeKey) { chooseResume(receipt, continueWatching = true) },
+            Row("从头播放", Any()) { chooseResume(receipt, continueWatching = false) },
+        ), resumeKey)
+    }
+
+    private fun chooseResume(receipt: HttpsProvider.PlaybackReceipt, continueWatching: Boolean) {
+        val bound = provider ?: return
+        if (resumeReceipt !== receipt) return
+        read({
+            try {
+                val start = if (continueWatching) when (val progress = bound.observeFixtureProgress(receipt)) {
+                    ObservedProgress.ExplicitStart -> return@read ResumeDecision.Refused("已在开头，未开始播放")
+                    ObservedProgress.Unavailable -> return@read ResumeDecision.Refused("没有续播记录，未开始播放")
+                    is ObservedProgress.PositiveTicks -> FixtureResumeStart.Continue(progress.ticks)
+                } else FixtureResumeStart.Head
+                bound.captureFixtureRepresentation(receipt)
+                ResumeDecision.Launch(start)
+            } catch (failure: ProviderFailure) {
+                ResumeDecision.Refused(if (failure.problem == Problem.REJECTED)
+                    "验证已失效，未开始播放" else "无法读取续播记录，未开始播放")
+            }
+        }) { decision ->
+            when (decision) {
+                is ResumeDecision.Refused -> {
+                    bound.finishCatalogPlayback(receipt)
+                    resumeReceipt = null
+                    renderItems()
+                    status.text = decision.label
+                }
+                is ResumeDecision.Launch -> {
+                    try {
+                        val action = FixtureResumeLaunch.offer(this, bound, receipt, decision.start)
+                        busy = true
+                        player.launch(Intent(this, FixtureResumeActivity::class.java).setAction(action))
+                    } catch (_: RuntimeException) {
+                        busy = false
+                        FixtureResumeLaunch.cancel(this)
+                        bound.finishCatalogPlayback(receipt)
+                        resumeReceipt = null
+                        renderItems()
+                        status.text = "无法启动试验播放器"
+                    }
+                }
+            }
+        }
     }
 
     private fun display(heading: String, rows: List<Row>, anchor: Any?) {
@@ -220,6 +299,7 @@ class FixtureCatalogActivity : ComponentActivity() {
         provider?.close()
         provider = null
         FixtureCatalogPlayback.cancel(this)
+        FixtureResumeLaunch.cancel(this)
         worker.shutdownNow()
         super.onDestroy()
     }

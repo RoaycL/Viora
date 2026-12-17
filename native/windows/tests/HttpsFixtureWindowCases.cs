@@ -52,7 +52,27 @@ internal static class HttpsFixtureWindowCases
         Console.WriteLine("viora_https_winui_launch_contract=passed");
     }
 
-    internal static async Task Run(Fixture server, X509Certificate2 root, string path, string samplePath)
+    internal static void ResumeContract()
+    {
+        bool current = true;
+        var run = new HttpsFixtureResume(62_500_000, false, () => current);
+        if (run.Choose(8000, true) != 6250 || run.Choose(8000, false) >= 0 ||
+            run.Choose(6250, true) >= 0 || run.Choose(-1, false) >= 0 || run.Accept(6250, 6250))
+            throw new InvalidOperationException("A resume was allowed without the known and seekable fixture timeline.");
+        run.Latch(6250);
+        current = false;
+        if (run.Accept(6250, 6250)) throw new InvalidOperationException("A stale fixture seek was accepted.");
+        current = true;
+        if (run.Accept(6250, 167) || !run.Accept(6250, 6250) || run.Accept(6250, 6250) ||
+            new HttpsFixtureResume(null, false, () => true).Choose(8000, true) >= 0 ||
+            new HttpsFixtureResume(9999, false, () => true).Choose(8000, true) >= 0 ||
+            new HttpsFixtureResume(0, false, () => true).Choose(-1, false) != 0 ||
+            new HttpsFixtureResume(null, true, () => true).Choose(-1, false) != 0)
+            throw new InvalidOperationException("Fixture Continue, zero and From Start are not distinguished.");
+        Console.WriteLine("viora_https_resume_choice_contract=passed");
+    }
+
+    internal static async Task Run(Fixture server, X509Certificate2 root, string path, string samplePath, bool verifyResume = false)
     {
         if (!OperatingSystem.IsWindows() || !Environment.UserInteractive ||
             Process.GetCurrentProcess().SessionId <= 0 || !Path.IsPathFullyQualified(path) ||
@@ -66,13 +86,31 @@ internal static class HttpsFixtureWindowCases
                 throw new InvalidOperationException("Synthetic window unavailable in this build.");
         }
         byte[] sample = HttpsRangeCases.Sample(samplePath);
-        foreach (int provider in new[] { 1, 2 })
+        (int Provider, string Mode)[] cases = verifyResume
+            ? [(1, "resume-continue"), (2, "resume-continue"), (1, "resume-start"), (2, "resume-zero"),
+               (1, "resume-unavailable"), (2, "resume-out-of-range"), (1, "resume-denied")]
+            : [(1, "smoke"), (2, "smoke")];
+        foreach (var (provider, mode) in cases)
         {
             string prefix = provider == 1 ? "/fixture/emby" : "/fixture";
             string token = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
             HttpsCatalogCases.ExpectWindow(server, provider, prefix, token);
+            if (verifyResume && mode != "resume-start")
+            {
+                var (status, body) = mode switch
+                {
+                    "resume-continue" => (200, """{"Id":"film-tv","UserData":{"MediaSourceId":"clip-tv","PlaybackPositionTicks":62500000}}"""),
+                    "resume-zero" => (200, """{"Id":"film-tv","UserData":{"PlaybackPositionTicks":0}}"""),
+                    "resume-out-of-range" => (200, """{"Id":"film-tv","UserData":{"PlaybackPositionTicks":90000000}}"""),
+                    "resume-denied" => (401, ""),
+                    _ => (200, """{"Id":"film-tv","UserData":null}"""),
+                };
+                string fields = provider == 1 ? "UserData,UserDataPlayCount,UserDataLastPlayedDate" : "UserData";
+                server.Expect(provider, prefix + $"/Users/{User}/Items/film-tv?Fields={fields}", body, token, status: status);
+            }
+            bool noMedia = mode is "resume-unavailable" or "resume-denied";
             int ranges = 0;
-            server.ServeVerifiedRanges(provider, prefix + "/Videos/film-tv/stream.mp4?Static=true&MediaSourceId=clip-tv",
+            if (!noMedia) server.ServeVerifiedRanges(provider, prefix + "/Videos/film-tv/stream.mp4?Static=true&MediaSourceId=clip-tv",
                 token, sample, (_, _) => Interlocked.Increment(ref ranges));
             var start = new ProcessStartInfo(path)
             {
@@ -80,7 +118,7 @@ internal static class HttpsFixtureWindowCases
                 RedirectStandardOutput = true, RedirectStandardError = true,
             };
             foreach (string arg in new[] { HttpsFixtureLaunch.Flag, provider == 1 ? "emby" : "jellyfin",
-                server.Port.ToString(), Convert.ToBase64String(root.RawData), "smoke" })
+                server.Port.ToString(), Convert.ToBase64String(root.RawData), mode })
                 start.ArgumentList.Add(arg);
             using var process = Process.Start(start) ?? throw new InvalidOperationException("Cannot start the hosted fixture UI.");
             var stdout = process.StandardOutput.ReadToEndAsync();
@@ -97,11 +135,14 @@ internal static class HttpsFixtureWindowCases
             }
             string output = await stdout;
             string errors = await stderr;
-            if (process.ExitCode != 0 || !string.IsNullOrEmpty(errors) || Volatile.Read(ref ranges) == 0 ||
-                output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Count(row => row == "viora_https_winui_window=passed") != 1)
-                throw new InvalidOperationException($"Hosted HTTPS fixture window failed (provider {provider}): {errors}");
+            string marker = verifyResume ? "viora_https_winui_resume=passed" : "viora_https_winui_window=passed";
+            if (process.ExitCode != 0 || !string.IsNullOrEmpty(errors) || (!noMedia && Volatile.Read(ref ranges) == 0) ||
+                output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Count(row => row == marker) != 1)
+                throw new InvalidOperationException($"Hosted HTTPS fixture window failed (provider {provider}, {mode}): {errors}");
             server.Verify(); // Rejects wrong accounts, redirects, requests outside Range, all progress writes.
-            Console.WriteLine($"viora_https_winui_window_{(provider == 1 ? "emby" : "jellyfin")}=passed");
+            string name = provider == 1 ? "emby" : "jellyfin";
+            Console.WriteLine(verifyResume ? $"viora_https_winui_{mode.Replace('-', '_')}_{name}=passed" :
+                $"viora_https_winui_window_{name}=passed");
         }
     }
 }

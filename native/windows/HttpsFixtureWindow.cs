@@ -17,7 +17,7 @@ namespace Viora.WinUI;
 
 // Intentionally separate from the normal ShellWindow and preference stores:
 // the window exists only when a test host explicitly injects its ephemeral CA.
-internal sealed class HttpsFixtureWindow : Window
+internal sealed partial class HttpsFixtureWindow : Window
 {
     private readonly HttpsFixtureLaunch _launch;
     private readonly X509Certificate2 _root;
@@ -50,6 +50,15 @@ internal sealed class HttpsFixtureWindow : Window
         _main.Children.Add(_status);
         _main.Children.Add(_rows);
         _main.Children.Add(_versions);
+        _main.PreviewKeyDown += (_, e) =>
+        {
+            if (_launch.ResumeCase is not null && _resumeItem is not null && _player is null &&
+                e.Key is Windows.System.VirtualKey.Escape or Windows.System.VirtualKey.Back)
+            {
+                e.Handled = true;
+                ReturnToResumeItem();
+            }
+        };
         Content = new ScrollViewer { Content = _main };
         Closed += (_, _) =>
         {
@@ -153,7 +162,10 @@ internal sealed class HttpsFixtureWindow : Window
             var version = _version = _client.OfferCatalogVersion(account, entry);
             var choice = _versionButton = new Button { Content = version.Label };
             AutomationProperties.SetAutomationId(choice, "HttpsVersion");
-            choice.Click += async (_, _) => await PlayAsync(account, version, selected, choice);
+            if (_launch.ResumeCase is null)
+                choice.Click += async (_, _) => await PlayAsync(account, version, selected, choice);
+            else
+                choice.Click += (_, _) => ShowResumeChoices(account, version, selected);
             _versions.Children.Add(choice);
             _status.Text = "选择标准版本才会打开播放器。";
             FocusLater(choice);
@@ -164,9 +176,18 @@ internal sealed class HttpsFixtureWindow : Window
         }
     }
 
-    private async Task PlayAsync(Client.Account account, Client.CatalogVersion version, Button selected, Button choice)
+    private async Task PlayAsync(Client.Account account, Client.CatalogVersion version, Button selected, Button choice,
+        bool? continueChoice = null)
     {
         if (_closed || _player is not null || !ReferenceEquals(_version, version) || !choice.IsEnabled) return;
+        if (continueChoice.HasValue)
+        {
+            if (!ReferenceEquals(choice, continueChoice.Value ? _continueChoice : _startChoice)) return;
+            _resumeRun = null;
+            _resumeRejection = null;
+            _continueChoice!.IsEnabled = false;
+            _startChoice!.IsEnabled = false;
+        }
         choice.IsEnabled = false;
         var token = Begin();
         _status.Text = "正在验证确切版本…";
@@ -174,13 +195,39 @@ internal sealed class HttpsFixtureWindow : Window
         {
             _metadataRequests++;
             var receipt = await _client.OpenCatalogPlaybackAsync(account, version, token);
+            Client.ProgressObservation? observed = null;
+            if (continueChoice == true)
+            {
+                if (!IsActive(token) || !ReferenceEquals(_version, version)) return;
+                _progressRequests++;
+                observed = await _client.ObserveProgressAsync(account, receipt, token);
+                if (!IsActive(token) || !ReferenceEquals(_version, version)) return;
+                if (observed.State == Client.ProgressState.Unavailable)
+                {
+                    RejectResume(account, selected, "unavailable", "续播进度不可用。请选择从头播放。");
+                    return;
+                }
+            }
             var media = await _client.OpenMediaLeaseAsync(account, receipt, token);
             if (!IsActive(token) || !ReferenceEquals(_version, version))
             {
                 _client.RetireMediaLease(account, media);
                 return;
             }
-            var frame = _launch.Smoke ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+            HttpsFixtureResume? resume = null;
+            if (continueChoice.HasValue)
+            {
+                bool Owns() => _client.OwnsPlayback(account, receipt) &&
+                    (observed is null || _client.OwnsProgress(account, receipt, observed));
+                if (media.Size != HttpsFixtureResume.SampleBytes || !Owns())
+                {
+                    _client.RetireMediaLease(account, media);
+                    RejectResume(account, selected, "timeline", "不能确认这是同一个测试样片。");
+                    return;
+                }
+                resume = _resumeRun = new HttpsFixtureResume(observed?.Ticks, !continueChoice.Value, Owns);
+            }
+            var frame = _launch.Smoke && resume is null ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) : null;
             var player = new PlayerWindow(static () => SeekPreference.Default * 1000L) { CatalogSmokeFrame = frame };
             var lease = _source = new HttpsFixtureSource(_client, account, media);
             _frame = frame;
@@ -198,7 +245,7 @@ internal sealed class HttpsFixtureWindow : Window
                 FocusLater(selected);
             };
             player.Activate();
-            try { player.PlayHttpsFixture(lease); }
+            try { player.PlayHttpsFixture(lease, resume); }
             catch
             {
                 lease.Dispose();
@@ -211,9 +258,15 @@ internal sealed class HttpsFixtureWindow : Window
         {
             if (IsActive(token))
             {
-                _status.Text = error is Client.Failure failure
+                string message = error is Client.Failure failure
                     ? $"无法打开测试版本（{failure.Code}）。" : "无法打开测试播放器。";
-                choice.IsEnabled = true;
+                if (continueChoice.HasValue)
+                    RejectResume(account, selected, error is Client.Failure f ? f.Code.ToString() : "launch", message);
+                else
+                {
+                    _status.Text = message;
+                    choice.IsEnabled = true;
+                }
             }
             _frame?.TrySetException(new InvalidOperationException("The fixture player did not open."));
         }
@@ -224,6 +277,7 @@ internal sealed class HttpsFixtureWindow : Window
         if (_version is { } version) _client.DismissCatalogVersion(account, version);
         _version = null;
         _versionButton = null;
+        _resumeItem = _continueChoice = _startChoice = null;
         _versions.Children.Clear();
     }
 
@@ -267,6 +321,11 @@ internal sealed class HttpsFixtureWindow : Window
         await Until("explicit version offer", () => _versionButton is { IsLoaded: true });
         if (_player is not null || _metadataRequests != 0) throw new InvalidOperationException("Browsing started playback.");
         Click(_versionButton!);
+        if (_launch.ResumeCase is { } scenario)
+        {
+            await VerifyResumeChoiceAsync(scenario, selected);
+            return;
+        }
         await Until("distinct fixture player window", () => _player is { } player && Hwnd(player) != IntPtr.Zero &&
             Hwnd(player) != Hwnd(this) && player.AppWindow.IsVisible && _frame is not null);
         var playing = _player!;

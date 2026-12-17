@@ -60,7 +60,8 @@ public partial class App : Application
             await fixture.LoadAsync();
             if (!launch.Smoke) { finish = false; return; }
             await fixture.VerifyAsync();
-            System.Console.WriteLine("viora_https_winui_window=passed");
+            System.Console.WriteLine(launch.ResumeCase is null ?
+                "viora_https_winui_window=passed" : "viora_https_winui_resume=passed");
         }
         catch (System.OperationCanceledException) when (fixture is { IsFixtureClosed: true }) { }
         catch (System.Exception error)

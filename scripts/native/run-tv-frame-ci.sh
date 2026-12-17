@@ -26,7 +26,7 @@ if [[ ! -x "$sdk" ]]; then
 fi
 image="system-images;android-36;$variant;x86_64"
 { yes || :; } | "$sdk" --sdk_root="$ANDROID_HOME" --licenses >/dev/null
-"$sdk" --sdk_root="$ANDROID_HOME" "platform-tools" "emulator" "$image"
+"$sdk" --sdk_root="$ANDROID_HOME" "platform-tools" "build-tools;36.0.0" "emulator" "$image"
 export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
 sudo chmod a+rw /dev/kvm
 # The system image selects software, not TV hardware. The generic AVD can
@@ -306,8 +306,8 @@ fi
 # The host independently witnesses authenticated bytes in each phase.
 verify_https_phase() (
   trap - EXIT
-  local mode=$1 profile=$2 work host_pid= media_port= cert= mapped=false
-  local phase deadline first second verified_marker=
+  local mode=$1 profile=$2 scenario=${3:-} work host_pid= media_port= cert= mapped=false
+  local phase phase_value=verify deadline first second verified_marker=
   local -a host_args=() instrument_args=()
   case "$mode" in
     decode)
@@ -323,6 +323,14 @@ verify_https_phase() (
       second=viora_https_catalog_focus=passed
       host_args=(--catalog playback)
       ;;
+    resume)
+      phase=httpsResumePhase
+      phase_value=$scenario
+      deadline=90
+      first=viora_https_resume=$scenario
+      second=viora_https_resume_focus=passed
+      host_args=(--catalog playback --resume "$scenario")
+      ;;
     *) exit 1 ;;
   esac
   case "$profile" in
@@ -330,8 +338,21 @@ verify_https_phase() (
     verified)
       host_args+=(--verified)
       instrument_args+=(-e vioraVerifiedLease 1)
-      if [[ $mode == decode ]]; then verified_marker=viora_https_verified_lease=decoder
-      else verified_marker=viora_https_verified_lease=catalog; fi
+      case "$mode" in
+        decode) verified_marker=viora_https_verified_lease=decoder ;;
+        catalog) verified_marker=viora_https_verified_lease=catalog ;;
+        resume)
+          case "$scenario" in
+            continue) verified_marker=viora_https_resume_outcome=seek-rendered ;;
+            from-start) verified_marker=viora_https_resume_outcome=head-rendered ;;
+            zero) verified_marker=viora_https_resume_outcome=explicit-zero ;;
+            unknown) verified_marker=viora_https_resume_outcome=no-progress ;;
+            outside) verified_marker=viora_https_resume_outcome=out-of-bounds ;;
+            unauthorized) verified_marker=viora_https_resume_outcome=auth-rejected ;;
+            *) exit 1 ;;
+          esac
+          ;;
+      esac
       ;;
     *) exit 1 ;;
   esac
@@ -389,7 +410,7 @@ PY
     printf 'TV HTTPS fixture clock offset unavailable (%s).\n' "$variant"
   fi
   local rc=0 host_rc=0
-  adb_tv "$deadline" shell am instrument -w -r -e "$phase" verify \
+  adb_tv "$deadline" shell am instrument -w -r -e "$phase" "$phase_value" \
     -e vioraHttpsPort "$media_port" -e vioraHttpsCert "$cert" "${instrument_args[@]}" \
     com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke 2>&1 |
     tr -d '\r' | tee "$work/instrument.txt" || rc=$?
@@ -412,7 +433,7 @@ PY
     echo "TV HTTPS fixture $mode did not demonstrate a verified representation ($variant)." >&2
     exit 1
   fi
-  python3 - "$work/host.jsonl" "$mode" "$profile" <<'PY' || exit 1
+  python3 - "$work/host.jsonl" "$mode" "$profile" "$scenario" <<'PY' || exit 1
 import json
 import sys
 
@@ -424,9 +445,11 @@ assert summary['passed'] is True
 assert type(summary['rejected']) is int and summary['rejected'] == 0
 verified = sys.argv[3] == 'verified'
 representation_size = 847_766 if verified else 847_742
+scenario = sys.argv[4]
 if verified:
+    probes = 0 if sys.argv[2] == 'resume' and scenario in {'zero', 'unknown', 'unauthorized'} else 1
     assert summary['verified'] is True
-    assert type(summary['probes']) is int and summary['probes'] == 1
+    assert type(summary['probes']) is int and summary['probes'] == probes
     assert type(summary['representation_size']) is int and summary['representation_size'] == representation_size
 if sys.argv[2] == 'decode':
     assert summary['metadata_complete'] is True and summary['seek_marked'] is True
@@ -441,10 +464,32 @@ elif sys.argv[2] == 'catalog':
     ranges, fresh = summary['media_ranges'], summary['fresh_bytes']
     assert type(ranges) is int and type(fresh) is int and 1 <= ranges <= fresh <= representation_size
     print('VIORA_TV_HTTPS_CATALOG_HOST: complete browsing, exact version and fresh authenticated bytes verified.')
+elif sys.argv[2] == 'resume':
+    assert verified and scenario in {'continue', 'from-start', 'zero', 'unknown', 'outside', 'unauthorized'}
+    expected = {'views': 1, 'pages': 2, 'rows': 3, 'terminal_status': 200, 'metadata': 1}
+    assert summary['catalog'] == 'playback' and summary['resume'] == scenario
+    assert all(type(summary[k]) is int and summary[k] == v for k, v in expected.items())
+    progress_count = 0 if scenario == 'from-start' else 1
+    progress_status = None if not progress_count else (401 if scenario == 'unauthorized' else 200)
+    assert type(summary['progress']) is int and summary['progress'] == progress_count
+    assert summary['progress_status'] == progress_status
+    ranges, fresh, high = summary['media_ranges'], summary['fresh_bytes'], summary['resume_high_range']
+    assert type(ranges) is int and type(fresh) is int
+    if probes:
+        assert 1 <= ranges <= fresh <= representation_size
+    else:
+        assert ranges == 0 and fresh == 0
+    if scenario == 'continue':
+        assert type(high) is int and 650_000 <= high < representation_size
+    else:
+        assert high is None
+    print(f'VIORA_TV_HTTPS_RESUME_HOST: exact read-only requests and media evidence verified ({scenario}).')
 else:
     raise SystemExit('Unknown TV HTTPS phase')
 PY
-  if [[ $profile == verified ]]; then
+  if [[ $mode == resume ]]; then
+    printf 'TV HTTPS resume: %s and return focus passed (%s).\n' "$scenario" "$variant"
+  elif [[ $profile == verified ]]; then
     printf 'TV HTTPS verified representation: %s and independent host evidence passed (%s).\n' "$mode" "$variant"
   elif [[ $mode == decode ]]; then
     printf 'TV HTTPS media: native video frames before and after seek passed (%s).\n' "$variant"
@@ -456,3 +501,6 @@ verify_https_phase decode fixed || exit 1
 verify_https_phase catalog fixed || exit 1
 verify_https_phase decode verified || exit 1
 verify_https_phase catalog verified || exit 1
+for scenario in continue from-start zero unknown outside unauthorized; do
+  verify_https_phase resume verified "$scenario" || exit 1
+done
