@@ -19,6 +19,7 @@ import java.util.concurrent.Executor
 /** One activity, one fully verified in-process fixture binding, no saved query or ticket. */
 internal class CatalogSearch(private val activity: MainActivity, private val worker: Executor) {
     private var titles: List<String>? = null
+    val hasSnapshot: Boolean get() = titles != null
     private class Candidate(val index: Int, val item: CatalogRefresh.Row)
     private var candidate: Candidate? = null
     private var panel: View? = null

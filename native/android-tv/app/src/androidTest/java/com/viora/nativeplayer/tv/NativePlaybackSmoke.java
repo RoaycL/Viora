@@ -10,6 +10,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.widget.TextView;
 import android.view.PixelCopy;
@@ -427,10 +428,29 @@ public final class NativePlaybackSmoke extends Instrumentation {
             awaitShell(owner, R.string.nav_library, R.id.preview_catalog_card);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
             checkPreviewWindow(owner, 1, 20); // Never display the second window before searching it.
-            openSearchFromPreview(owner);
+            phase = "only fresh gamepad Y opens search, without network";
+            runOnMainSync(() -> {
+                long now = SystemClock.uptimeMillis();
+                int y = KeyEvent.KEYCODE_BUTTON_Y;
+                owner.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, y, 0));
+                owner.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, y, 1));
+            });
+            checkPreviewWindow(owner, 1, 20);
+            sendGamepadSearchKey();
+            awaitShell(owner, R.string.nav_search, R.id.search_query);
+            assertSearchTraffic(fixture, 1);
+            sendBackPress();
+            awaitTab(owner, R.string.nav_search);
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            awaitShell(owner, R.string.nav_search, R.id.search_query);
             phase = "explicit TV search reaches page two without another login";
             setQuery(owner, "ＭＯＶＩＥ　２１", false);
             awaitSearch(owner, R.string.search_prompt, 0);
+            sendGamepadSearchKey(); // The current text editor keeps its normal key route.
+            awaitShell(owner, R.string.nav_search, R.id.search_query);
+            runOnMainSync(() -> require("ＭＯＶＩＥ　２１".contentEquals(
+                    ((TextView) owner.getCurrentFocus()).getText()), "gamepad key changed the editor query"));
+            assertSearchTraffic(fixture, 1);
             sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);
             var caret = new AtomicInteger(-1);
             runOnMainSync(() -> caret.set(((android.widget.EditText) owner.findViewById(R.id.search_query))
@@ -616,6 +636,14 @@ public final class NativePlaybackSmoke extends Instrumentation {
             fixture.pageRelease.countDown();
             fixture.release();
             removeMonitor(monitor);
+        }
+    }
+
+    private void sendGamepadSearchKey() {
+        long down = SystemClock.uptimeMillis();
+        for (int action : new int[]{KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP}) {
+            sendKeySync(new KeyEvent(down, SystemClock.uptimeMillis(), action, KeyEvent.KEYCODE_BUTTON_Y,
+                    0, 0, android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_GAMEPAD));
         }
     }
 

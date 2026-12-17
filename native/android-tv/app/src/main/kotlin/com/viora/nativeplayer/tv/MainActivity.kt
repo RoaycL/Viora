@@ -19,6 +19,8 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.addCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
@@ -216,6 +218,7 @@ class MainActivity : ComponentActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (back.dispatch(event, ::navigateBack)) return true
+        if (openSearchShortcut(event)) return true
         val page = tabs.entries.firstOrNull { it.value === currentFocus }?.key
         if (page != null && event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
@@ -229,6 +232,22 @@ class MainActivity : ComponentActivity() {
             return true // no empty page steals focus from the tabs
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    private fun openSearchShortcut(event: KeyEvent): Boolean {
+        // Match the pinned Flutter Android gameButtonY mapping, not Android's browser-search key.
+        if (event.keyCode != KeyEvent.KEYCODE_BUTTON_Y || event.action != KeyEvent.ACTION_DOWN ||
+            event.repeatCount != 0 || event.isCanceled || !event.hasNoModifiers() ||
+            event.flags and KeyEvent.FLAG_SOFT_KEYBOARD != 0 ||
+            !previewCatalogEnabled || previewLibrary == null || !catalogSearch.hasSnapshot ||
+            isFinishing || isDestroyed || previewLaunch != null || previewPlaying != null || seekImport.busy ||
+            !hasWindowFocus()) return false
+
+        val focus = currentFocus ?: return false
+        if (focus.onCheckIsTextEditor() ||
+            ViewCompat.getRootWindowInsets(focus)?.isVisible(WindowInsetsCompat.Type.ime()) != false) return false
+        selectTabContent(TvShellPage.SEARCH)
+        return true
     }
 
     private fun bindNavigation(choose: Button, sample: Button) {

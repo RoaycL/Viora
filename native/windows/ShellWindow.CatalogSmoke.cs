@@ -181,13 +181,37 @@ internal sealed partial class ShellWindow
                 Invoke(_nav.Single(page => page.Page == ShellPage.Favorites).Button);
                 await WaitFor("read-only favorite grid", () => _selected == ShellPage.Favorites &&
                     _favorites is { IsLoaded: true, Items.Count: 2 } grid &&
-                    grid.ContainerFromIndex(0) is GridViewItem { Content: StackPanel });
-                if (_favorites!.IsItemClickEnabled || _favorites.SelectionMode != ListViewSelectionMode.None ||
+                    grid.ContainerFromIndex(0) is GridViewItem { Content: Button { IsLoaded: true } });
+                if (!_favorites!.IsItemClickEnabled || _favorites.SelectionMode != ListViewSelectionMode.None ||
                     _favorites.Items[0] is not ProviderDiscovery.FavoriteItem { Id: "fav1" } ||
                     _favorites.Items[1] is not ProviderDiscovery.FavoriteItem { Id: "fav3" } ||
                     _playerWindow is not null)
                     throw new InvalidOperationException("Favorites lost grouped order or started playback.");
                 Console.WriteLine("VIORA_WINUI_FAVORITES: read-only movie and series grid after two pages.");
+
+                var favorites = _favorites!;
+                foreach (var (index, title, caption) in new[] { (0, "First", "电影 · 2025"), (1, "Series", "剧集") })
+                {
+                    var favorite = favorites.Items[index];
+                    favorites.ScrollIntoView(favorite);
+                    await WaitFor("visible, realized favorite card", () =>
+                        favorites.ContainerFromIndex(index) is GridViewItem { Content: Button { IsLoaded: true } });
+                    var action = (Button)((GridViewItem)favorites.ContainerFromIndex(index)).Content;
+                    if (!action.Focus(FocusState.Keyboard))
+                        throw new InvalidOperationException("Favorite card did not accept keyboard focus.");
+                    Invoke(action);
+                    await WaitFor("open exact selected favorite detail", () => _favoriteDetail is { IsLoaded: true } dialog &&
+                        ReferenceEquals(dialog.Tag, favorite) && dialog.Title as string == title &&
+                        dialog.Content is TextBlock text && text.Text.StartsWith(caption + "\n", StringComparison.Ordinal) &&
+                        dialog.CloseButtonText == "返回" && _playerWindow is null);
+                    // Close the native dialog itself; this is not a synthetic focus assignment to the card.
+                    _favoriteDetail!.Hide();
+                    await WaitFor("back to exact favorite card", () => _favoriteDetail is null &&
+                        _selected == ShellPage.Favorites && ReferenceEquals(_favorites, favorites) &&
+                        ReferenceEquals(action, FocusManager.GetFocusedElement(_root.XamlRoot)) &&
+                        _playerWindow is null);
+                }
+                Console.WriteLine("VIORA_WINUI_FAVORITES_DETAIL: exact movie and series, native dismissal and original card focus verified.");
             }
         }
         if (_catalogOpen) await ReturnToLibraryAsync();

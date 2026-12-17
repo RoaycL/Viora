@@ -81,6 +81,9 @@ if (windowSmoke)
                 (resumeCase == "saved" && !result.Contains("VIORA_WINUI_WINDOW_KEYS: ", StringComparison.Ordinal)) ||
                 ((resumeCase is "saved" or "zero") != result.Contains("VIORA_WINUI_REOPEN: ", StringComparison.Ordinal)) ||
                 ((resumeCase == "saved" && provider == "emby") != result.Contains("VIORA_WINUI_HISTORY: ", StringComparison.Ordinal)) ||
+                result.Split('\n').Count(line => line.TrimEnd('\r') ==
+                    "VIORA_WINUI_FAVORITES_DETAIL: exact movie and series, native dismissal and original card focus verified.") !=
+                    (resumeCase == "saved" && provider == "emby" ? 1 : 0) ||
                 !result.Split('\n').Any(line =>
                     line.TrimEnd('\r') == "VIORA_WINUI_SMOKE: catalog rows, player HWND, decoded frame, and return focus verified."))
                 throw new InvalidOperationException($"WinUI {provider}/{resumeCase} window smoke failed.\n{detail}");
