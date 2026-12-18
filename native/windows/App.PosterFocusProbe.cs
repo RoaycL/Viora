@@ -163,8 +163,7 @@ public partial class App
                 {
                     for (int step = 0; step < 4; step++)
                     {
-                        if (TryPixel(position.X + step / dpi, midY, out uint color) && ColorChannel(color) > 216 &&
-                            ColorChannel(color >> 8) > 216 && ColorChannel(color >> 16) > 216) return true;
+                        if (TryPixel(position.X + step / dpi, midY, out uint color) && LooksLikeWhiteRing(color)) return true;
                     }
                     return false;
                 }
@@ -175,9 +174,7 @@ public partial class App
                     {
                         x = position.X - 4.4 * scale + step / dpi;
                         if (x > position.X - 1.2 / dpi) break; // don't round back onto the unscaled ring
-                        if (TryPixel(x, midY, out uint color) && ColorChannel(color) > 216 &&
-                            ColorChannel(color >> 8) > 216 && ColorChannel(color >> 16) > 216)
-                            return true;
+                        if (TryPixel(x, midY, out uint color) && LooksLikeWhiteRing(color)) return true;
                     }
                     x = 0;
                     return false;
@@ -210,6 +207,17 @@ public partial class App
                         PosterFocusRoot(PosterFocusWindowAt(point), 2) == hwnd;
                 }
 
+                // A 1.2 DIP outline can occupy two antialiased physical pixels
+                // without either becoming pure white. Test both opacity and
+                // color direction relative to the known synthetic poster blue.
+                static bool LooksLikeWhiteRing(uint color)
+                {
+                    double r = (ColorChannel(color) - 33) / 222d;
+                    double g = (ColorChannel(color >> 8) - 87) / 168d;
+                    double b = (ColorChannel(color >> 16) - 156) / 99d;
+                    double min = Math.Min(r, Math.Min(g, b)), max = Math.Max(r, Math.Max(g, b));
+                    return min >= .34 && max - min <= .18;
+                }
                 static int ColorChannel(uint channel) => (int)(channel & 255);
                 static bool Neutral(uint color) =>
                     Math.Abs(ColorChannel(color) - ColorChannel(color >> 8)) <= 4 &&

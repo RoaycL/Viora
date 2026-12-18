@@ -54,11 +54,11 @@ jobs:
             throw 'The owned WinUI focus probe did not exit.'
           }
           $stderr = $err.GetAwaiter().GetResult()
+          $rows = $out.GetAwaiter().GetResult() -split '\r?\n' | Where-Object { $_ -like 'VIORA_POSTER_FOCUS *' }
+          $rows | Write-Output
           if ($probe.ExitCode -ne 0 -or $stderr) {
             throw "Focus probe exited $($probe.ExitCode): $stderr"
           }
-          $rows = $out.GetAwaiter().GetResult() -split '\r?\n' | Where-Object { $_ -like 'VIORA_POSTER_FOCUS *' }
-          $rows | Write-Output
           if (@($rows | Where-Object { $_ -match '^VIORA_POSTER_FOCUS 1600x900 .*reduced=verified keyboard=verified hover=visual-only$' }).Count -ne 2 -or
               @($rows | Where-Object { $_ -match '^VIORA_POSTER_FOCUS 960x540 .*reduced=verified keyboard=verified hover=visual-only$' }).Count -ne 1) {
             throw 'Expected the exact two target sizes and the resize-back proof.'
