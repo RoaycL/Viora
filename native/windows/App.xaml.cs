@@ -12,6 +12,11 @@ public partial class App : Application
     {
 #if DEBUG
         var arguments = System.Environment.GetCommandLineArgs();
+        if (System.Environment.GetEnvironmentVariable("VIORA_DEBUG_DETAIL_LAYOUT") == "1")
+        {
+            RunLegacyDetailLayoutSmoke();
+            return;
+        }
         if (HttpsFixtureLaunch.Requested(arguments))
         {
             RunHttpsFixtureWindow(arguments);
@@ -49,6 +54,78 @@ public partial class App : Application
     }
 
 #if DEBUG
+
+    private async void RunLegacyDetailLayoutSmoke()
+    {
+        Window? host = null;
+        try
+        {
+            RateSmokeInput.RequireHostedProcess();
+            var info = new Microsoft.UI.Xaml.Controls.TextBlock
+            {
+                Text = "合成片名 · 仅验证布局", FontSize = 36,
+                TextWrapping = TextWrapping.Wrap,
+            };
+            var action = new Microsoft.UI.Xaml.Controls.Button { Content = "重新搜索" };
+            var below = new Microsoft.UI.Xaml.Controls.Border
+            {
+                Height = 820,
+                Child = new Microsoft.UI.Xaml.Controls.TextBlock { Text = "演职员 · 合成占位" },
+            };
+            var layout = new LegacyDetailSurface(null,
+                new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 35, 65, 95)),
+                info, action, below);
+            host = new Window { Title = "Viora · 合成详情布局", Content = layout };
+            _window = host;
+            host.Activate();
+            host.AppWindow.Resize(new Windows.Graphics.SizeInt32(1020, 690));
+            var scroll = (Microsoft.UI.Xaml.Controls.ScrollViewer)layout.Children[layout.Children.Count - 1];
+            var shade = (Microsoft.UI.Xaml.Controls.Border)layout.Children[layout.Children.Count - 2];
+            Windows.Foundation.Point Position(UIElement item) =>
+                item.TransformToVisual(layout).TransformPoint(new Windows.Foundation.Point(0, 0));
+            await WaitFor(() => layout.XamlRoot is { IsHostVisible: true } &&
+                layout.ActualWidth is >= 900 and <= 1100 && info.ActualHeight > 0 &&
+                action.ActualHeight > 0 && scroll.ScrollableHeight >= 220);
+            var scale = ShellLayout.Scale(layout.ActualWidth);
+            var start = Position(action);
+            var row = Position(below);
+            double gap = start.Y - Position(info).Y - info.ActualHeight;
+            if (System.Math.Abs(start.X - 96 * scale) > 2 ||
+                System.Math.Abs(gap - 36 * scale) > 2 ||
+                System.Math.Abs(row.Y - start.Y - action.ActualHeight - 56 * scale) > 2 ||
+                shade.Opacity != 0)
+                throw new System.InvalidOperationException("Detail initial inset, action spacing or scroll shading differed.");
+            if (!scroll.ChangeView(null, 200, null, disableAnimation: true))
+                throw new System.InvalidOperationException("Detail could not scroll.");
+            await WaitFor(() => System.Math.Abs(scroll.VerticalOffset - 200) < 2 && shade.Opacity > 0);
+            if (System.Math.Abs(Position(below).Y - (row.Y - 200)) > 3 ||
+                System.Math.Abs(shade.Opacity - .5 * System.Math.Min(1, 200 / (500 * scale))) > .02)
+                throw new System.InvalidOperationException("Detail row or background did not follow scroll.");
+            System.Console.WriteLine("VIORA_WINUI_LEGACY_DETAIL: actual window insets, spacing and scroll shade passed.");
+        }
+        catch (System.Exception error)
+        {
+            System.Console.Error.WriteLine($"VIORA_WINUI_LEGACY_DETAIL failed: {error}");
+            System.Environment.ExitCode = 1;
+        }
+        finally
+        {
+            try { host?.Close(); }
+            finally { Exit(); }
+        }
+
+        static async System.Threading.Tasks.Task WaitFor(System.Func<bool> ready)
+        {
+            var budget = System.Diagnostics.Stopwatch.StartNew();
+            while (!ready())
+            {
+                if (budget.Elapsed > System.TimeSpan.FromSeconds(12))
+                    throw new System.TimeoutException("Hosted detail layout did not settle.");
+                await System.Threading.Tasks.Task.Delay(30);
+            }
+        }
+    }
+
     private async void RunHttpsFixtureWindow(string[] arguments)
     {
         Window? host = null;
