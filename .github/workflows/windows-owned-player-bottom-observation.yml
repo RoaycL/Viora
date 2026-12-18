@@ -1,0 +1,33 @@
+name: Observe acquired player bottom chrome (isolated)
+on:
+  push:
+    branches: [native/review-player-bottom-observation-481a1c2]
+    paths:
+      - .github/workflows/windows-owned-player-bottom-observation.yml
+      - scripts/native/ObserveOwnedPlayerBottom.ps1
+permissions:
+  actions: read
+  contents: read
+jobs:
+  old-owned-bottom:
+    if: >-
+      github.repository == 'RoaycL/Viora' &&
+      github.ref == 'refs/heads/native/review-player-bottom-observation-481a1c2' &&
+      github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50401096770
+          name: viora-matched-legacy-and-native-player-96dpi
+          path: ${{ runner.temp }}/paired-player-artifact
+      - name: Verify archived fixture pose and extract bottom chrome without relaunch
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -NonInteractive -File scripts/native/ObserveOwnedPlayerBottom.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
