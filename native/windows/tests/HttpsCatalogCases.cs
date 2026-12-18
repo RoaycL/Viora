@@ -19,7 +19,7 @@ internal static class HttpsCatalogCases
         {"Id":"film-decoy-a","Name":"夜航","Type":"Movie"},
         {"Id":"film-decoy-b","Name":"星图","Type":"Movie"}
         """;
-    private const string Last = """{"Id":"film-tv","Name":"夜航","Type":"Movie","ParentId":"films"}""";
+    private const string Last = """{"Id":"film-tv","Name":"夜航","Type":"Movie","ParentId":"films","ImageTags":{"Primary":"owned-poster"},"BackdropImageTags":["owned-wide"]}""";
 
     private static string ViewReply(string views = OrdinaryView, int total = 1, string user = MainUser) =>
         $$"""{"UserId":"{{user}}","ServerId":"{{Server}}","StartIndex":0,"TotalRecordCount":{{total}},"Items":[{{views}}]}""";
@@ -101,6 +101,28 @@ internal static class HttpsCatalogCases
             Check(rows.Count == 3 && rows[0].Label == "夜航" && rows[2].Label == "夜航");
             Check(rows.All(row => client.OwnsCatalogEntry(account, row)));
             server.Verify(); // no PlaybackInfo/Range was issued by browse
+            alternate.Verify();
+
+            var poster = Client.HomeArtworkRole.Poster;
+            var backdrop = Client.HomeArtworkRole.Backdrop;
+            Check(await client.ReadHomeArtworkAsync(account, rows[0], poster) is null);
+            await Reject(() => other.ReadHomeArtworkAsync(account, rows[2], poster), Reason.Stale);
+            string posterPath = prefix + "/Items/film-tv/Images/Primary?MaxWidth=660&MaxHeight=990&Format=Jpg";
+            string backdropPath = prefix + "/Items/film-tv/Images/Backdrop/0?MaxWidth=1920&MaxHeight=1080&Format=Jpg";
+            // Envelope bytes exercise transport only, not a decoded image.
+            byte[] jpegEnvelope = [0xFF, 0xD8, 0x01, 0xFF, 0xD9];
+            server.Expect(provider, posterPath, "", token, raw: jpegEnvelope, contentType: "image/jpeg");
+            Check((await client.ReadHomeArtworkAsync(account, rows[2], poster))?.SequenceEqual(jpegEnvelope) == true);
+            server.Expect(provider, backdropPath, "", token, status: 404);
+            Check(await client.ReadHomeArtworkAsync(account, rows[2], backdrop) is null);
+            server.Expect(provider, posterPath, "", token, raw: jpegEnvelope);
+            await Reject(() => client.ReadHomeArtworkAsync(account, rows[2], poster), Reason.InvalidResponse);
+            server.Expect(provider, posterPath, "", token, status: 302, location: alternate.Origin + "/never");
+            await Reject(() => client.ReadHomeArtworkAsync(account, rows[2], poster), Reason.Redirect);
+            server.Expect(provider, posterPath, "", token, raw: new byte[2 * 1024 * 1024 + 1], contentType: "image/jpeg",
+                chunked: true);
+            await Reject(() => client.ReadHomeArtworkAsync(account, rows[2], poster), Reason.InvalidResponse);
+            server.Verify();
             alternate.Verify();
 
             // Optional fixture-only exact sample admission. Browse completed above;

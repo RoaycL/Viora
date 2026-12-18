@@ -1,6 +1,9 @@
 #if DEBUG
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -32,12 +35,15 @@ internal static partial class ProviderDiscovery
             internal string Label { get; } = label;
         }
 
-        internal sealed class CatalogEntry(CatalogView view, string id, string label, string kind)
+        internal sealed class CatalogEntry(CatalogView view, string id, string label, string kind,
+            bool hasPoster = false, bool hasBackdrop = false)
         {
             internal CatalogView View { get; } = view;
             internal string Id { get; } = id;
             internal string Label { get; } = label;
             internal string Kind { get; } = kind;
+            internal bool HasPoster { get; } = hasPoster;
+            internal bool HasBackdrop { get; } = hasBackdrop;
         }
 
         internal sealed class CatalogVersion(CatalogEntry item)
@@ -178,7 +184,12 @@ internal static partial class ProviderDiscovery
                         if (stagedBytes > MaxStagedCatalogBytes) throw new Failure(Reason.InvalidResponse);
                         if (row.TryGetProperty("ItemId", out _) && Text(row, "ItemId") != id)
                             throw new Failure(Reason.InvalidResponse);
-                        rows.Add(new CatalogEntry(view, id, label, kind));
+                        bool poster = row.TryGetProperty("ImageTags", out var tags) && tags.ValueKind == JsonValueKind.Object &&
+                            tags.TryGetProperty("Primary", out var primary) && IsPresentImageTag(primary);
+                        bool backdrop = row.TryGetProperty("BackdropImageTags", out var backdrops) &&
+                            backdrops.ValueKind == JsonValueKind.Array && backdrops.GetArrayLength() > 0 &&
+                            IsPresentImageTag(backdrops[0]);
+                        rows.Add(new CatalogEntry(view, id, label, kind, poster, backdrop));
                     }
                     if (next == 0)
                     {
@@ -201,6 +212,114 @@ internal static partial class ProviderDiscovery
                 lock (_gate) Current();
                 throw new Failure(Reason.TimedOut);
             }
+        }
+
+        private static bool IsPresentImageTag(JsonElement tag) =>
+            tag.ValueKind == JsonValueKind.String && tag.GetString() is { Length: > 0 and <= 256 } value &&
+            !string.IsNullOrWhiteSpace(value);
+
+        internal enum HomeArtworkRole { Poster = 1, Backdrop = 2 }
+        private const int MaxArtworkBytes = 2 * 1024 * 1024;
+        private bool _artworkInFlight;
+
+        [DllImport("viora_core", EntryPoint = "viora_home_artwork_target_v1", ExactSpelling = true,
+            CallingConvention = CallingConvention.Cdecl)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+        private static extern int HomeArtworkPath(int provider, byte[] prefix, uint prefixLength,
+            byte[] user, uint userLength, byte[] item, uint itemLength, int role, [Out] byte[] target, uint capacity);
+
+        private Uri HomeArtworkTarget(Account account, CatalogEntry entry, HomeArtworkRole role)
+        {
+            var bytes = new byte[(2048 + 256) * 3 + 128];
+            byte[] user = StrictUtf8.GetBytes(account.UserId), item = StrictUtf8.GetBytes(entry.Id);
+            int n = HomeArtworkPath(_provider, _prefix, (uint)_prefix.Length, user, (uint)user.Length,
+                item, (uint)item.Length, (int)role, bytes, (uint)bytes.Length);
+            if (n < 1 || n > bytes.Length) throw new Failure(Reason.InvalidEndpoint);
+            string path = Encoding.ASCII.GetString(bytes, 0, n);
+            if (!Uri.TryCreate(_origin, path, out var target) || !SameOrigin(_origin, target) ||
+                target.Fragment.Length != 0 || target.PathAndQuery != path)
+                throw new Failure(Reason.InvalidEndpoint);
+            return target;
+        }
+
+        // Compressed bytes only. The UI must verify dimensions before decoding
+        // and recheck that this exact catalog entry is current before publication.
+        internal async Task<byte[]?> ReadHomeArtworkAsync(Account account, CatalogEntry entry, HomeArtworkRole role,
+            CancellationToken cancel = default)
+        {
+            object scope;
+            Task<byte[]?> pending;
+            void Current() => RequireCatalog(account, scope);
+            lock (_gate)
+            {
+                RequireCurrent(account);
+                if (_catalogItems is not HashSet<CatalogEntry> items || !items.Contains(entry))
+                    throw new Failure(Reason.Stale);
+                scope = items;
+                cancel.ThrowIfCancellationRequested();
+                bool advertised = role switch
+                {
+                    HomeArtworkRole.Poster => entry.HasPoster,
+                    HomeArtworkRole.Backdrop => entry.HasBackdrop,
+                    _ => throw new ArgumentOutOfRangeException(nameof(role)),
+                };
+                if (!advertised) return null;
+                if (_artworkInFlight) throw new Failure(Reason.Busy);
+                var target = HomeArtworkTarget(account, entry, role);
+                _artworkInFlight = true;
+                pending = ReceiveHomeArtworkAsync(target, _token!, cancel);
+            }
+            try
+            {
+                var image = await ReadAccountReply(pending, account, require: Current);
+                lock (_gate)
+                {
+                    Current();
+                    cancel.ThrowIfCancellationRequested();
+                    return image;
+                }
+            }
+            finally { lock (_gate) _artworkInFlight = false; }
+        }
+
+        private async Task<byte[]?> ReceiveHomeArtworkAsync(Uri target, string token, CancellationToken cancel)
+        {
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+            budget.CancelAfter(TimeSpan.FromSeconds(5));
+            using var request = NewRequest(HttpMethod.Get, target, token);
+            request.Headers.Accept.ParseAdd("image/jpeg");
+            try
+            {
+                using var reply = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, budget.Token);
+                int status = (int)reply.StatusCode;
+                if (status == 404) return null;
+                if (status is 401 or 403) throw new Failure(Reason.Unauthorized);
+                if (status is >= 300 and < 400) throw new Failure(Reason.Redirect);
+                if (status is 408 or 429 or >= 500) throw new Failure(Reason.Unavailable);
+                var headers = reply.Content.Headers;
+                if (status != 200 || headers.ContentEncoding.Count != 0 ||
+                    headers.ContentLength is < 4 or > MaxArtworkBytes ||
+                    !string.Equals(headers.ContentType?.MediaType, "image/jpeg", StringComparison.OrdinalIgnoreCase))
+                    throw new Failure(Reason.InvalidResponse);
+                using var stream = await reply.Content.ReadAsStreamAsync(budget.Token);
+                var bytes = new byte[headers.ContentLength is long known ? (int)known + 1 : MaxArtworkBytes + 1];
+                int n = await stream.ReadAtLeastAsync(bytes, bytes.Length, false, budget.Token);
+                budget.Token.ThrowIfCancellationRequested();
+                if (n is < 4 or > MaxArtworkBytes || (headers.ContentLength is long declared && n != declared) ||
+                    bytes[0] != 0xFF || bytes[1] != 0xD8 || bytes[n - 2] != 0xFF || bytes[n - 1] != 0xD9)
+                    throw new Failure(Reason.InvalidResponse);
+                Array.Resize(ref bytes, n);
+                return bytes;
+            }
+            catch (OperationCanceledException)
+            {
+                cancel.ThrowIfCancellationRequested();
+                lock (_gate) throw new Failure(_closed ? Reason.Stale : Reason.TimedOut);
+            }
+            catch (HttpRequestException ex) when (ex.HttpRequestError == HttpRequestError.SecureConnectionError)
+            { throw new Failure(Reason.Untrusted); }
+            catch (HttpRequestException) { throw new Failure(Reason.Unavailable); }
+            catch (IOException) { throw new Failure(Reason.Unavailable); }
         }
 
         // The known fixture version is offered locally. Only an explicit

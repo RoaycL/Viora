@@ -82,7 +82,8 @@ sealed partial class Fixture : IAsyncDisposable
 
     internal void Expect(int provider, string path, string body, string? token = null, int status = 200,
         string? location = null, bool chunked = false, byte[]? raw = null, Func<HttpContext, Task>? hold = null,
-        string? postBody = null, Func<HttpContext, Task>? beforeReply = null)
+        string? postBody = null, Func<HttpContext, Task>? beforeReply = null,
+        string contentType = "application/json; charset=utf-8")
     {
         _steps.Enqueue(async ctx =>
         {
@@ -105,7 +106,7 @@ sealed partial class Fixture : IAsyncDisposable
             }
             if (beforeReply is not null) await beforeReply(ctx);
             ctx.Response.StatusCode = status;
-            ctx.Response.ContentType = "application/json; charset=utf-8";
+            ctx.Response.ContentType = contentType;
             ctx.Response.Headers.SetCookie = "must-not-replay=1; Secure; Path=/";
             if (location is not null) ctx.Response.Headers.Location = location;
             var bytes = raw ?? Encoding.UTF8.GetBytes(body);
