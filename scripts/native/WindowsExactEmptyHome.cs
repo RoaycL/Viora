@@ -65,16 +65,18 @@ public static class WindowsExactEmptyHome
             throw new InvalidOperationException("The probe owns neither the requested visible matte nor both separate HWNDs.");
         const int gutter = 12;
         if (!SetWindowPos(matte, window, client.X - gutter, client.Y - gutter,
-            client.Width + 2 * gutter, client.Height + 2 * gutter, 0x0010) || GetWindow(window, 2) != matte)
-            throw new Win32Exception(Marshal.GetLastWin32Error(), "Matte was not placed directly below the foreground test HWND.");
+            client.Width + 2 * gutter, client.Height + 2 * gutter, 0x0010))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Matte could not be positioned below the foreground HWND.");
         CheckWindow(window, pid);
+        CheckMatteLayerOrder(window, matte, client);
     }
 
     public static int MatteRgb(IntPtr window, int pid, IntPtr matte, int width, int height)
     {
         Rectangle client = ClientOnScreen(window, pid, width, height);
         var p = new Point { X = client.X - 4, Y = client.Y + 8 };
-        if (GetWindow(window, 2) != matte || GetAncestor(WindowFromPoint(p), 2) != matte)
+        CheckMatteLayerOrder(window, matte, client);
+        if (GetAncestor(WindowFromPoint(p), 2) != matte)
             throw new InvalidOperationException("Matte sample point is not owned by the controlled matte.");
         using (var pixel = new Bitmap(1, 1)) {
             using (var dc = Graphics.FromImage(pixel))
@@ -82,6 +84,29 @@ public static class WindowsExactEmptyHome
                     CopyPixelOperation.SourceCopy | CopyPixelOperation.CaptureBlt);
             return pixel.GetPixel(0, 0).ToArgb() & 0xFFFFFF;
         }
+    }
+
+    private static void CheckMatteLayerOrder(IntPtr window, IntPtr matte, Rectangle client)
+    {
+        // Overlapped windows may have invisible or app-owned helper surfaces
+        // between them in the desktop Z order. Reject an unrelated visible
+        // overlap of the exact scanline, not an irrelevant intervening HWND.
+        int count = 0;
+        for (IntPtr below = GetWindow(window, 2); below != IntPtr.Zero; below = GetWindow(below, 2))
+        {
+            if (++count > 512) throw new InvalidOperationException("Unbounded matte Z order.");
+            if (below == matte) return;
+            if (!IsWindowVisible(below) || IsIconic(below) || GetAncestor(below, 3) == window) continue;
+            int cloaked;
+            if (DwmGetWindowAttribute(below, 14, out cloaked, 4) == 0 && cloaked != 0) continue;
+            Rect bounds;
+            if (DwmReadFrame(below, 9, out bounds, Marshal.SizeOf(typeof(Rect))) != 0 && !GetWindowRect(below, out bounds))
+                throw new InvalidOperationException("Intervening matte window geometry was not available.");
+            if (bounds.Right > client.Left && bounds.Left < client.Right &&
+                bounds.Top <= client.Top && bounds.Bottom > client.Top)
+                throw new InvalidOperationException("An unrelated visible window overlaps the sampled seam above the matte.");
+        }
+        throw new InvalidOperationException("The controlled matte was not below the foreground test window.");
     }
 
     private static string OwnedHit(IntPtr window, int pid, Rectangle client, int x, int y)
