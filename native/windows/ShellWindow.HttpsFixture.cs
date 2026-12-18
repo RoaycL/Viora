@@ -142,7 +142,7 @@ internal sealed partial class ShellWindow
             _lastSyntheticFocusAttempt = "QueueRejected";
     }
 
-    private static async Task<SoftwareBitmapSource> VerifyOwnedArtworkDecoderAsync()
+    private static async Task<ImageSource> VerifyOwnedArtworkDecoderAsync()
     {
         static async Task<byte[]> OwnedJpeg(uint width, uint height)
         {

@@ -12,7 +12,7 @@ namespace Viora.WinUI;
 
 internal static class HomeArtworkDecoder
 {
-    internal static async Task<SoftwareBitmapSource?> DecodeAsync(byte[] bytes, Role role, CancellationToken cancel)
+    internal static async Task<WriteableBitmap?> DecodeAsync(byte[] bytes, Role role, CancellationToken cancel)
     {
         (uint maxWidth, uint maxHeight) = role switch
         {
@@ -50,8 +50,12 @@ internal static class HomeArtworkDecoder
             cancel.ThrowIfCancellationRequested();
             if (pixels.PixelWidth != decoder.PixelWidth || pixels.PixelHeight != decoder.PixelHeight)
                 return null;
-            var source = new SoftwareBitmapSource();
-            await source.SetBitmapAsync(pixels);
+            // A poster and the active wallpaper can reference this same XAML
+            // source at once. Give the UI its own pixels before disposing the
+            // short-lived WIC bitmap; changing focus needs no second decode.
+            var source = new WriteableBitmap(pixels.PixelWidth, pixels.PixelHeight);
+            pixels.CopyToBuffer(source.PixelBuffer);
+            source.Invalidate();
             cancel.ThrowIfCancellationRequested();
             return source;
         }
