@@ -12,6 +12,11 @@ public partial class App : Application
     {
 #if DEBUG
         var arguments = System.Environment.GetCommandLineArgs();
+        if (arguments is [_, "--viora-owned-poster-focus-probe"])
+        {
+            VerifyOwnedPosterFocus();
+            return;
+        }
         if (HttpsFixtureLaunch.Requested(arguments))
         {
             RunHttpsFixtureWindow(arguments);
