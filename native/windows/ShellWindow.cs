@@ -77,6 +77,8 @@ internal sealed partial class ShellWindow : Window
             if (args.OriginalSource is Control control) _lastContent = control;
         };
         InitializeChrome();
+        InitializeWelcomeBackdrop();
+        _root.Children.Add(_welcomeBackdrop);
         _root.Children.Add(_view);
         _root.Children.Add(_railShade);
         _root.Children.Add(_rail);
@@ -143,6 +145,7 @@ internal sealed partial class ShellWindow : Window
 #endif
         _selected = page;
         _view.Children.Clear();
+        _welcome = null;
         _lastContent = null;
         _localLibraryAdd = null;
         _refreshHistory = null;
@@ -150,16 +153,12 @@ internal sealed partial class ShellWindow : Window
         _subtitles.Clear();
         _preferenceNotice = null;
         _seekImportButton = null;
-        _view.Children.Add(new TextBlock { Text = ShellLayout.Label(page), FontFamily = BodyFont, Foreground = White, FontSize = 40 });
+        if (page != ShellPage.Home)
+            _view.Children.Add(new TextBlock { Text = ShellLayout.Label(page), FontFamily = BodyFont, Foreground = White, FontSize = 40 });
         _pageFocus = null;
         if (page == ShellPage.Home)
         {
-            _view.Children.Add(new TextBlock { Text = "本地播放", FontFamily = BodyFont, Foreground = Secondary, FontSize = 24 });
-            var play = new Button { Content = "打开视频", FontFamily = BodyFont };
-            play.Click += (_, _) => OpenPlayer();
-            AddAccelerator(play, VirtualKey.O, VirtualKeyModifiers.Control, () => OpenPlayer());
-            _view.Children.Add(play);
-            _pageFocus = play;
+            ShowWelcome();
         }
         else if (page == ShellPage.Library)
         {
@@ -732,6 +731,10 @@ internal sealed partial class ShellWindow : Window
                 }
             }
         }
+        else if (NavigateWelcome(focused as DependencyObject, key))
+        {
+            args.Handled = true;
+        }
         else if (focused is Button or ListView or ListViewItem)
         {
             int index = _subtitles.FindIndex(x => ReferenceEquals(x.Button, focused));
@@ -763,7 +766,8 @@ internal sealed partial class ShellWindow : Window
     {
         double s = ShellLayout.Scale(_root.ActualWidth), left = ShellLayout.ContentLeft * s;
         LayoutChrome(s, _hover || (_keyboard && OnRail()));
-        _view.Margin = new Thickness(left, ShellLayout.PageTop * s, ShellLayout.SafeRight * s, 0);
+        _view.Margin = new Thickness(left, _welcome is null ? ShellLayout.PageTop * s : 0, ShellLayout.SafeRight * s, 0);
+        LayoutWelcome(s);
 #if DEBUG
         if (_searchScroll is { } search)
             search.MaxHeight = Math.Max(100, _root.ActualHeight - _view.Margin.Top - 285);

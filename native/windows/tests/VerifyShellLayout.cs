@@ -1,5 +1,6 @@
 #!/usr/bin/env dotnet
 #:include ../ShellLayout.cs
+#:include ../ShellHomeLayout.cs
 #:include ../ShellNavigation.cs
 #:include ../ShellLocalOpen.cs
 #:property PublishAot=false
@@ -22,6 +23,15 @@ Near(ShellLayout.Glyph * desktop, 20, "glyph at 1600");
 Near(ShellLayout.Search * desktop, 250d / 7, "search diameter at 1600");
 Near(ShellLayout.StatusGap * desktop, 10, "clock/search gap at 1600");
 Near(ShellLayout.RailExpanded * ShellLayout.Scale(960), 168, "expanded rail at minimum");
+Near(ShellHomeLayout.HeroHeight(900, desktop), 612, "welcome hero at 1600×900");
+Near(ShellHomeLayout.HeroHeight(900, desktop) - ShellHomeLayout.ButtonBottom * desktop, 572, "welcome button anchor");
+Near(ShellHomeLayout.CopyWidth * desktop, 700, "welcome copy width");
+Near(ShellHomeLayout.Title * desktop, 80, "welcome display font");
+double minimum = ShellLayout.Scale(960);
+Near(ShellHomeLayout.HeroHeight(540, minimum) - ShellHomeLayout.ButtonBottom * minimum, 333.6, "welcome anchor at 960×540");
+Near(ShellHomeLayout.HeroHeight(250, minimum), 360, "welcome can scroll past a tiny viewport");
+Near(ShellHomeLayout.HeroHeight(1440, desktop), 5500d / 7, "welcome tall-window design maximum");
+Near((ShellHomeLayout.PrimaryHeight - ShellHomeLayout.SecondaryHeight) * desktop, 40d / 7, "welcome pill height difference");
 Check(ShellLayout.GlassBorder == 0x1FFFFFFF && ShellLayout.RailOpen == 0x2914161E &&
     ShellLayout.RailSelected == 0x29FFFFFF && ShellLayout.RailIdleInk == 0x9EFFFFFF &&
     ShellLayout.RailFocusInk == 0xFF0B0C10, "stable rail palette");
