@@ -227,11 +227,20 @@ try {
     $env:VIORA_MATCHED_HOME_SYNC = $sync
     $fixtureArguments = @('run','--file','native/windows/tests/VerifyHttpsLogin.cs','--',
         'native/core/target/release/viora_core.dll','native/fixtures/https-range-sample.mp4.gz.b64','--window', ('"' + $nativeApp + '"'))
-    $stdout = Join-Path $sync 'native.stdout'
-    $stderr = Join-Path $sync 'native.stderr'
-    $options = @{ FilePath=(Get-Command dotnet).Source; ArgumentList=$fixtureArguments; PassThru=$true;
-        WorkingDirectory=$Native; NoNewWindow=$true; RedirectStandardOutput=$stdout; RedirectStandardError=$stderr }
-    $controller = Start-Process @options
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = (Get-Command dotnet).Source
+    $start.Arguments = $fixtureArguments -join ' '
+    $start.WorkingDirectory = $Native
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $controller = [Diagnostics.Process]::Start($start)
+    # Retain the exact process handle and drain output concurrently, not a
+    # Start-Process wrapper whose early exit may expose a null ExitCode.
+    $null = $controller.Handle
+    $stdoutTask = $controller.StandardOutput.ReadToEndAsync()
+    $stderrTask = $controller.StandardError.ReadToEndAsync()
     try {
         $fixturePid = Wait-ReadyPid (Join-Path $sync 'winui-home-ready') $controller 120 $nativeApp
         $owner = Get-Process -Id $fixturePid
@@ -243,13 +252,17 @@ try {
             Save-OwnedPair $owner $nativeTitle 'winui' $nativeSha
         } finally { $owner.Dispose() }
         [IO.File]::WriteAllText((Join-Path $sync 'winui-home-done'),'captured')
-        if (-not $controller.WaitForExit(20000) -or $controller.ExitCode -ne 0 -or
-            @([IO.File]::ReadAllLines($stdout) | Where-Object { $_ -ceq 'viora_https_winui_home_handoff_jellyfin=passed' }).Count -ne 1) {
+        if (-not $controller.WaitForExit(20000)) { throw 'Native fixture did not finish in time.' }
+        $output = ($stdoutTask.GetAwaiter()).GetResult()
+        $count = @($output -split '\r?\n' | Where-Object { $_ -ceq 'viora_https_winui_home_handoff_jellyfin=passed' }).Count
+        $code = $controller.ExitCode
+        Write-Host "VIORA_NATIVE_MATCHED_CONTROLLER: exit=$code home-ownership-markers=$count"
+        if ($null -eq $code -or $code -ne 0 -or $count -ne 1) {
             throw 'The original native TLS/ownership fixture did not pass after its screenshot.'
         }
     } catch {
-        $logs = @(@($stdout,$stderr) | ForEach-Object {
-            if (Test-Path -LiteralPath $_ -PathType Leaf) { [IO.File]::ReadAllText($_) }
+        $logs = @(@($stdoutTask,$stderrTask) | ForEach-Object {
+            if ($_.IsCompleted -and -not $_.IsFaulted -and -not $_.IsCanceled) { ($_.GetAwaiter()).GetResult() }
         }) -join [char]10
         $known = @([regex]::Matches($logs,
             '(?m)^viora_[a-z0-9_]+=passed\r?$|[A-Z]{2,6}\d{4,5}(?=[:\s])|Unhandled exception\. System\.[A-Za-z]+Exception|Hosted HTTPS fixture window failed \(provider 2, shell-home-smoke, exit=0x[0-9A-F]{8}, proof=\d+|Synthetic HTTPS window failed: (?:\w+Exception|[a-zA-Z -]{8,80})') |
