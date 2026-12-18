@@ -72,7 +72,7 @@ public sealed partial class PlayerWindow
         PlayerBottom.Margin = new Thickness(layout.HorizontalInset, 0, layout.HorizontalInset, layout.NoticeBottom);
         PlayerControlRow.Margin = new Thickness(0, layout.BottomRowGap, 0, 0);
         OverlayPlay.Width = OverlayPlay.Height = layout.PlayWidth;
-        OverlayPlaySymbol.FontSize = layout.PlayGlyph;
+        OverlayPlayIcon.Width = OverlayPlayIcon.Height = layout.PlayGlyph;
         OverlayMute.Width = OverlayMute.Height = layout.TopButton;
         OverlayMuteSymbol.FontSize = 34 * scale;
         OverlayVolume.Width = 120 * scale;
@@ -136,7 +136,8 @@ public sealed partial class PlayerWindow
                 PositionLabel.Text = KeyboardSeek.Clock(position);
             }
             OverlayVolume.Value = muted ? 0 : volume * 100;
-            OverlayPlaySymbol.Glyph = isPlaying ? "\uE769" : "\uE768";
+            OverlayPlayFill.Visibility = isPlaying ? Visibility.Collapsed : Visibility.Visible;
+            OverlayPauseFill.Visibility = isPlaying ? Visibility.Visible : Visibility.Collapsed;
             OverlayMuteSymbol.Glyph = PlayerChrome.VolumeGlyph(volume, muted);
             AutomationProperties.SetName(OverlayPlay, isPlaying ? "暂停" : "播放");
             AutomationProperties.SetName(OverlayMute, muted ? "取消静音" : "静音");
