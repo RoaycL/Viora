@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -32,6 +33,7 @@ internal sealed partial class ShellWindow
             int index = Array.FindIndex(targets, target => hit is not null && IsDescendant(hit, target));
             var target = index >= 0 ? targets[index] : null;
             if (ReferenceEquals(backdrop.PointerRegion, target)) return;
+            ++backdrop.InputRevision;
             if (backdrop.PointerRegion is { } previous) backdrop.Timing.HoverExited(previous);
             backdrop.PointerRegion = target;
             backdrop.PointerChangedAt = Stopwatch.GetTimestamp();
@@ -61,36 +63,29 @@ internal sealed partial class ShellWindow
         _root.AddHandler(UIElement.PointerMovedEvent, motion, handledEventsToo: true);
         _root.PointerExited += exit;
 
-        // At the shell, observe a real key even after focus moved to the
-        // sibling rail, or when movement was consumed without GotFocus.
+        // Capture real input, including a navigation key consumed by Shell.
+        // Tab can change focus after the preview/bubble route. Read the actual
+        // destination at the next high-priority dispatcher turn, never from
+        // a stale GotFocus or from the pre-Tab card.
         KeyEventHandler keyboard = (_, args) =>
         {
-            if ((!backdrop.PointerMode && !backdrop.KeyboardOutsideCards) || !CanPaintFixtureBackdrop(backdrop) ||
-                args.Key is not (VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down or
-                    VirtualKey.Home or VirtualKey.End)) return;
-            // Tab is resolved after the key route by WinUI; never transfer
-            // from the old card merely because it was focused during KeyDown.
-            int index = Array.IndexOf(targets, FocusManager.GetFocusedElement(surface.XamlRoot) as Button);
-            TransferFixtureKeyboardOwnership(backdrop, index);
-        };
-        RoutedEventHandler focusArrival = (_, _) =>
-        {
-            // WinUI can resolve its own Tab destination after the routed key
-            // handler. Observe actual keyboard-state focus on sibling controls
-            // as well, without treating Programmatic focus as a user takeover.
             if (!CanPaintFixtureBackdrop(backdrop) ||
-                FocusManager.GetFocusedElement(surface.XamlRoot) is not Control { FocusState: FocusState.Keyboard } next)
-                return;
-            int index = Array.IndexOf(targets, next as Button);
-            if (index < 0 ? !backdrop.KeyboardOutsideCards : backdrop.PointerMode || backdrop.KeyboardOutsideCards)
+                args.Key is not (VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down or
+                    VirtualKey.Home or VirtualKey.End or VirtualKey.Tab)) return;
+            long revision = ++backdrop.InputRevision;
+            backdrop.Timer.Stop(); // don't dispatch a settling hover before resolving the key
+            if (!DispatcherQueue.TryEnqueue(DispatcherQueuePriority.High, () =>
+            {
+                if (revision != backdrop.InputRevision || !CanPaintFixtureBackdrop(backdrop)) return;
+                int index = Array.IndexOf(targets, FocusManager.GetFocusedElement(surface.XamlRoot) as Button);
                 TransferFixtureKeyboardOwnership(backdrop, index);
+            }))
+                TransferFixtureKeyboardOwnership(backdrop, -1); // quiesce on shutdown, not a retry
         };
-        _root.AddHandler(UIElement.KeyDownEvent, keyboard, handledEventsToo: true);
-        _root.GotFocus += focusArrival;
+        _root.AddHandler(UIElement.PreviewKeyDownEvent, keyboard, handledEventsToo: true);
         return () =>
         {
-            _root.RemoveHandler(UIElement.KeyDownEvent, keyboard);
-            _root.GotFocus -= focusArrival;
+            _root.RemoveHandler(UIElement.PreviewKeyDownEvent, keyboard);
             _root.RemoveHandler(UIElement.PointerMovedEvent, motion);
             _root.PointerExited -= exit;
         };
@@ -284,7 +279,9 @@ internal sealed partial class ShellWindow
             throw new TimeoutException("Programmatic focus restore did not reach its decoy.");
         await Task.Delay(260);
         if (!preview.KeyboardOutsideCards || preview.Working || !ReferenceEquals(preview.Applied?.Target, first) || !pixel(false))
-            throw new TimeoutException("A suspended pointer candidate was revived by a programmatic restore.");
+            throw new TimeoutException($"A suspended pointer candidate was revived by a programmatic restore " +
+                $"(away={preview.KeyboardOutsideCards}, work={preview.Working}, " +
+                $"default={ReferenceEquals(preview.Applied?.Target, first)}, idlePixels={pixel(false)}).");
 
         // Start fresh pointer work, wait for its exact loopback request to be
         // held and let the shell cancel it. The harness requires wire abort.
