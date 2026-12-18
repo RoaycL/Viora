@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Windows.Media.Core;
 using Windows.Media.Playback;
 using CaptionMode = Windows.Media.Playback.TimedMetadataTrackPresentationMode;
@@ -76,15 +78,7 @@ public sealed partial class PlayerWindow
         try
         {
             var tracks = item.TimedMetadataTracks;
-            var choices = new List<(uint Index, TimedMetadataTrack Track)>();
-            int expectedCount = tracks.Count;
-            if (expectedCount <= SubtitlePicker.MaxTracks)
-                for (int i = 0; i < expectedCount; ++i)
-                {
-                    var track = tracks[i];
-                    if (track.TimedMetadataKind is TimedMetadataKind.Caption or TimedMetadataKind.Subtitle)
-                        choices.Add(((uint)i, track));
-                }
+            var choices = CaptionChoices(item, out int expectedCount);
             if (choices.Count > 0)
             {
                 bool noTrack = choices.TrueForAll(x => tracks.GetPresentationMode(x.Index) != CaptionMode.PlatformPresented);
@@ -108,17 +102,68 @@ public sealed partial class PlayerWindow
         catch (Exception error) when (error is not OutOfMemoryException) { ControlFailed("listCaptionTracks", error); }
     }
 
-    private void ChangeCaptionTrack(MediaPlaybackItem item, int expectedCount,
+    private static List<(uint Index, TimedMetadataTrack Track)> CaptionChoices(
+        MediaPlaybackItem item, out int expectedCount)
+    {
+        var tracks = item.TimedMetadataTracks;
+        expectedCount = tracks.Count;
+        var choices = new List<(uint, TimedMetadataTrack)>();
+        if (expectedCount > SubtitlePicker.MaxTracks) return choices;
+        for (int i = 0; i < expectedCount; ++i)
+        {
+            var track = tracks[i];
+            if (track.TimedMetadataKind is TimedMetadataKind.Caption or TimedMetadataKind.Subtitle)
+                choices.Add(((uint)i, track));
+        }
+        return choices;
+    }
+
+    private bool HandleCaptionKey(bool repeat, bool modified)
+    {
+        if (modified || _openChromeMenus != 0 || Video.XamlRoot is not { } root ||
+            !ReferenceEquals(FocusManager.GetFocusedElement(root), Video))
+            return false;
+        foreach (var popup in VisualTreeHelper.GetOpenPopupsForXamlRoot(root))
+            if (popup.IsOpen && popup.Child is not ToolTip) return false;
+
+        try
+        {
+            if (_localRateOwner is not { } item || !IsCurrentTrackOwner(item)) return false;
+            var choices = CaptionChoices(item, out int expectedCount);
+            if (choices.Count == 0) return false;
+            if (repeat) return true;
+
+            var tracks = item.TimedMetadataTracks;
+            // Live native presentation modes include manual and system transport choices.
+            // Index -1 is Off, which comes before the first real caption.
+            int current = choices.FindIndex(x => tracks.GetPresentationMode(x.Index) == CaptionMode.PlatformPresented);
+            int next = current + 1;
+            uint? selected = next < choices.Count ? choices[next].Index : null;
+            if (!ChangeCaptionTrack(item, expectedCount, choices, selected) || !IsCurrentTrackOwner(item)) return true;
+            bool confirmed = choices.TrueForAll(x => (tracks.GetPresentationMode(x.Index) == CaptionMode.PlatformPresented) ==
+                (x.Index == selected));
+            // A queued TracksChanged may still be waiting for the first usable list.
+            // A confirmed manual choice owns this generation from now on.
+            if (confirmed) _subtitleDefaults = null;
+            Status.Text = !confirmed ? "字幕切换未生效，请在播放控件中重试。" : selected.HasValue
+                ? $"字幕：{TrackText(choices[next].Track.Label, choices[next].Track.Language, next + 1)}"
+                : "字幕：关闭";
+        }
+        catch (Exception error) when (error is not OutOfMemoryException) { ControlFailed("cycleCaptionTrack", error); }
+        return true;
+    }
+
+    private bool ChangeCaptionTrack(MediaPlaybackItem item, int expectedCount,
         List<(uint Index, TimedMetadataTrack Track)> choices, uint? selected)
     {
         try
         {
+            if (!IsCurrentTrackOwner(item)) return false;
             var tracks = item.TimedMetadataTracks;
-            if (!IsCurrentTrackOwner(item)) return;
             if (tracks.Count != expectedCount || choices.Exists(x => !ReferenceEquals(tracks[(int)x.Index], x.Track)))
             {
                 Status.Text = "字幕列表已变化，请重新打开。";
-                return;
+                return false;
             }
             var before = choices.ConvertAll(x => tracks.GetPresentationMode(x.Index));
             try
@@ -135,7 +180,12 @@ public sealed partial class PlayerWindow
                     catch (Exception error) when (error is not OutOfMemoryException) { Log("restoreCaptionTrack", "failed", $"0x{error.HResult:X8}"); }
                 throw;
             }
+            return true;
         }
-        catch (Exception error) when (error is not OutOfMemoryException) { ControlFailed("selectCaptionTrack", error); }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            ControlFailed("selectCaptionTrack", error);
+            return false;
+        }
     }
 }
