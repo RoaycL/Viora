@@ -1,0 +1,74 @@
+name: WinUI top seam diagnostic (isolated)
+
+on:
+  push:
+    branches: [native/windows-home-top-seam-probe]
+    paths:
+      - .github/workflows/windows-exact-empty-home.yml
+      - scripts/native/CaptureWindowsExactEmptyHome.ps1
+      - scripts/native/WindowsExactEmptyHome.cs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: winui-top-seam-diagnostic
+  cancel-in-progress: true
+
+jobs:
+  exact-empty-home:
+    if: >-
+      github.repository == 'RoaycL/Viora' &&
+      github.ref == 'refs/heads/native/windows-home-top-seam-probe' &&
+      github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 6b58959383ce36028019f0bd0e5b04ad6e6b18a3
+          path: winui-reference
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Build the pinned WinUI release candidate locally on the runner, without installing
+        shell: pwsh
+        working-directory: winui-reference
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $head = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne '6b58959383ce36028019f0bd0e5b04ad6e6b18a3') {
+            throw 'Pinned native runtime source did not match.'
+          }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o "$env:RUNNER_TEMP/parity-winui"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows "$env:RUNNER_TEMP/parity-winui" --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Capture exact 1600x900 and 960x540 WinUI empty Home clients
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureWindowsExactEmptyHome.ps1 -NativeBuild "$env:RUNNER_TEMP/parity-winui"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: viora-top-seam-matte-diagnostic
+          path: |
+            ${{ runner.temp }}/viora-exact-empty-home/winui-seam-matte-*.png
+            ${{ runner.temp }}/viora-exact-empty-home/empty-home-capture.json
+          if-no-files-found: error
+          retention-days: 3
