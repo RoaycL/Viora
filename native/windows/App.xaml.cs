@@ -1,3 +1,6 @@
+#if DEBUG
+using System;
+#endif
 using Microsoft.UI.Xaml;
 
 namespace Viora.WinUI;
