@@ -45,9 +45,28 @@ public partial class App
             {
                 await Await(() => rail.IsLoaded && rail.XamlRoot is not null, "CAPTION_PROBE_NO_XAML_ROOT");
                 double dpi = rail.XamlRoot!.RasterizationScale;
-                host.AppWindow.ResizeClient(new SizeInt32((int)Math.Round(width * dpi), (int)Math.Round(height * dpi)));
-                await Await(() => Math.Abs(rail.XamlRoot!.Size.Width - width) < 1 &&
-                    Math.Abs(rail.XamlRoot!.Size.Height - height) < 1, $"CAPTION_PROBE_WINDOW_SIZE {width}x{height}");
+                int requestedWidth = (int)Math.Round(width * dpi), requestedHeight = (int)Math.Round(height * dpi);
+                bool sized = false;
+                for (int attempt = 0; attempt < 5; attempt++)
+                {
+                    host.AppWindow.ResizeClient(new SizeInt32(requestedWidth, requestedHeight));
+                    await Task.Delay(250);
+                    Size measured = rail.XamlRoot!.Size;
+                    if (Math.Abs(measured.Width - width) < 1 && Math.Abs(measured.Height - height) < 1)
+                    {
+                        sized = true;
+                        break;
+                    }
+                    requestedWidth += (int)Math.Round((width - measured.Width) * dpi);
+                    requestedHeight += (int)Math.Round((height - measured.Height) * dpi);
+                }
+                if (!sized)
+                {
+                    var actual = rail.XamlRoot!.Size;
+                    var client = host.AppWindow.ClientSize;
+                    throw new TimeoutException(FormattableString.Invariant(
+                        $"CAPTION_PROBE_WINDOW_SIZE target={width}x{height} xaml={actual.Width}x{actual.Height} dpi={dpi} client={client.Width}x{client.Height}"));
+                }
                 // Decode-free visual fixture: let width, layout and trimmed events settle.
                 await Task.Delay(160);
 
