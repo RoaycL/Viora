@@ -15,10 +15,10 @@ using Client = Viora.WinUI.ProviderDiscovery.HttpsProvider;
 
 namespace Viora.WinUI;
 
-// Intentionally separate from the normal ShellWindow and preference stores:
-// the window exists only when a test host explicitly injects its ephemeral CA.
-internal sealed partial class HttpsFixtureWindow : Window
+// One synthetic catalog, mounted in the normal Debug Library or the existing detached smoke host.
+internal sealed partial class HttpsFixtureCatalog : IDisposable
 {
+    private readonly Window _host;
     private readonly HttpsFixtureLaunch _launch;
     private readonly X509Certificate2 _root;
     private readonly Client _client;
@@ -38,15 +38,31 @@ internal sealed partial class HttpsFixtureWindow : Window
     private TaskCompletionSource? _frame;
     private bool _closed;
     private int _metadataRequests;
-    internal bool IsFixtureClosed => _closed;
+    private int _discoveries, _logins;
+    private Client.Probe? _probe;
+    internal ScrollViewer Surface { get; }
+    internal Button VerifyService { get; } = new() { Content = "验证模拟服务" };
+    private readonly Button _login = new() { Content = "确认使用合成账号登录", IsEnabled = false };
+    internal Button ExitLibrary { get; } = new() { Content = "返回本地片库" };
 
-    internal HttpsFixtureWindow(HttpsFixtureLaunch launch, X509Certificate2 root)
+    internal HttpsFixtureCatalog(Window host, HttpsFixtureLaunch launch, X509Certificate2 root, Action? exitLibrary = null)
     {
+        if (launch.InShell != (exitLibrary is not null)) throw new InvalidOperationException("Wrong synthetic catalog host.");
+        _host = host;
         _launch = launch;
         _root = root;
         _client = new Client(launch.Base, launch.Provider, launch.Port, root);
-        Title = "Viora · HTTPS 合成片库";
         _main.Children.Add(new TextBlock { Text = "测试片库 · 只读", FontSize = 24 });
+        if (exitLibrary is not null)
+        {
+            _status.Text = "仅使用合成账号和本机测试服务。";
+            _main.Children.Add(ExitLibrary);
+            _main.Children.Add(VerifyService);
+            _main.Children.Add(_login);
+            ExitLibrary.Click += (_, _) => exitLibrary();
+            VerifyService.Click += async (_, _) => await VerifySyntheticAsync();
+            _login.Click += async (_, _) => await ConfirmSyntheticAsync();
+        }
         _main.Children.Add(_status);
         _main.Children.Add(_rows);
         _main.Children.Add(_versions);
@@ -59,32 +75,100 @@ internal sealed partial class HttpsFixtureWindow : Window
                 ReturnToResumeItem();
             }
         };
-        Content = new ScrollViewer { Content = _main };
-        Closed += (_, _) =>
-        {
-            _closed = true;
-            _lifetime.Cancel();
-            _source?.Dispose();
-            try { _player?.Close(); }
-            finally
-            {
-                _pending?.Dispose();
-                _lifetime.Dispose();
-                _client.Dispose();
-                _root.Dispose();
-            }
-        };
+        Surface = new ScrollViewer { Content = _main };
     }
 
-    internal async Task LoadAsync()
+    public void Dispose()
     {
         if (_closed) return;
+        _closed = true;
+        _probe = null;
+        _lifetime.Cancel();
+        _source?.Dispose();
+        try { _player?.Close(); }
+        finally
+        {
+            _pending?.Dispose();
+            _lifetime.Dispose();
+            _client.Dispose();
+            _root.Dispose();
+        }
+    }
+
+    // The existing detached smoke/resume host owns its test actions; Shell never auto-logs in.
+    internal async Task LoadDetachedAsync()
+    {
+        if (_closed || _launch.InShell) return;
         var probe = await _client.DiscoverAsync(_lifetime.Token);
         if (_closed) return;
         var account = _account = await _client.LoginAsync(probe, _lifetime.Token);
         if (_closed) return;
         _views = await _client.ListCatalogViewsAsync(account, _lifetime.Token);
         if (!_closed) ShowViews();
+    }
+
+    private async Task VerifySyntheticAsync()
+    {
+        if (_closed || !_launch.InShell || !VerifyService.IsEnabled || _account is not null) return;
+        VerifyService.IsEnabled = false;
+        _login.IsEnabled = false;
+        _probe = null;
+        var token = Begin();
+        _status.Text = "正在验证本机模拟服务…";
+        try
+        {
+            ++_discoveries;
+            var probe = await _client.DiscoverAsync(token);
+            if (!IsActive(token)) return;
+            if (probe.ServerId != "fixture-server-tv") throw new Client.Failure(Client.Reason.InvalidResponse);
+            _probe = probe;
+            _status.Text = "模拟服务已验证，确认后才发送合成登录信息。";
+            _login.IsEnabled = true;
+            FocusLater(_login);
+        }
+        catch (OperationCanceledException) when (!IsActive(token)) { }
+        catch (Client.Failure failure)
+        {
+            if (IsActive(token))
+            {
+                _status.Text = $"模拟服务验证失败（{failure.Code}）。";
+                VerifyService.IsEnabled = true;
+            }
+        }
+    }
+
+    private async Task ConfirmSyntheticAsync()
+    {
+        if (_closed || !_launch.InShell || !_login.IsEnabled || _probe is not { } probe) return;
+        _probe = null;
+        _login.IsEnabled = false;
+        var token = Begin();
+        _status.Text = "正在读取只读模拟片库…";
+        try
+        {
+            ++_logins;
+            var account = await _client.LoginAsync(probe, token);
+            if (!IsActive(token)) return;
+            if (account.ServerId != "fixture-server-tv" || account.UserId != "fixture-user-tv")
+                throw new Client.Failure(Client.Reason.InvalidResponse);
+            var views = await _client.ListCatalogViewsAsync(account, token);
+            if (!IsActive(token)) return;
+            _account = account;
+            _views = views;
+            _main.Children.Remove(VerifyService);
+            _main.Children.Remove(_login);
+            ShowViews();
+        }
+        catch (OperationCanceledException) when (!IsActive(token)) { }
+        catch (Client.Failure failure)
+        {
+            if (IsActive(token))
+            {
+                _status.Text = $"模拟登录或片库读取失败（{failure.Code}）。请重新验证。";
+                VerifyService.IsEnabled = true;
+                FocusLater(VerifyService);
+            }
+        }
     }
 
     private void ShowViews()
@@ -241,7 +325,7 @@ internal sealed partial class HttpsFixtureWindow : Window
                 if (_closed) return;
                 ClearVersion(account);
                 _status.Text = "已返回所选影片。";
-                Activate();
+                _host.Activate();
                 FocusLater(selected);
             };
             player.Activate();
@@ -285,7 +369,7 @@ internal sealed partial class HttpsFixtureWindow : Window
     {
         if (control is null) return;
         var token = _pending?.Token;
-        DispatcherQueue.TryEnqueue(() =>
+        _host.DispatcherQueue.TryEnqueue(() =>
         {
             if (!_closed && _player is null && control.IsLoaded && _pending?.Token == token)
                 control.Focus(FocusState.Programmatic);
@@ -306,8 +390,21 @@ internal sealed partial class HttpsFixtureWindow : Window
             }
         }
         static IntPtr Hwnd(Window window) => WinRT.Interop.WindowNative.GetWindowHandle(window);
-        await Until("fixture catalog window", () => Hwnd(this) != IntPtr.Zero && AppWindow.IsVisible &&
+        if (_launch.InShell)
+        {
+            await Until("owned synthetic verification control", () => VerifyService.IsLoaded && VerifyService.IsEnabled);
+            if (_discoveries != 0 || _logins != 0 || _login.IsEnabled || _probe is not null || _account is not null)
+                throw new InvalidOperationException("Opening the Library card contacted the fixture.");
+            Click(VerifyService);
+            await Until("explicit fixture login action", () => _login.IsLoaded && _login.IsEnabled);
+            if (_discoveries != 1 || _logins != 0 || _probe is null || _account is not null)
+                throw new InvalidOperationException("Synthetic login occurred before explicit confirmation.");
+            Click(_login);
+        }
+        await Until("fixture catalog window", () => Hwnd(_host) != IntPtr.Zero && _host.AppWindow.IsVisible &&
             _main.XamlRoot is { IsHostVisible: true } && _viewButtons.Count == 1 && _viewButtons[0].IsLoaded);
+        if (_launch.InShell && (_discoveries != 1 || _logins != 1 || _probe is not null))
+            throw new InvalidOperationException("Synthetic login did not consume one current discovery.");
         Click(_viewButtons[0]);
         await Until("complete fixture catalog", () => _itemButtons.Count == 3 && _itemButtons.All(button => button.IsLoaded));
         if (_itemButtons[0].Content as string != "夜航" || _itemButtons[2].Content as string != "夜航")
@@ -327,7 +424,7 @@ internal sealed partial class HttpsFixtureWindow : Window
             return;
         }
         await Until("distinct fixture player window", () => _player is { } player && Hwnd(player) != IntPtr.Zero &&
-            Hwnd(player) != Hwnd(this) && player.AppWindow.IsVisible && _frame is not null);
+            Hwnd(player) != Hwnd(_host) && player.AppWindow.IsVisible && _frame is not null);
         var playing = _player!;
         await _frame!.Task.WaitAsync(TimeSpan.FromSeconds(15));
         playing.CatalogSmokeCloseFile();

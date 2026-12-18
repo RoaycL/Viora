@@ -1,0 +1,54 @@
+name: Windows native Shell HTTPS fixture control
+
+on:
+  push:
+    branches: [native/windows-https-shell-control]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: viora-windows-https-shell-control-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-shell:
+    if: ${{ github.repository == 'RoaycL/Viora' && github.ref == 'refs/heads/native/windows-https-shell-control' && github.event_name == 'push' }}
+    runs-on: windows-2025
+    timeout-minutes: 18
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Select tested .NET SDK
+        run: dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Build native Rust library
+        run: cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+      - name: Build native WinUI Debug
+        run: dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
+      - name: Verify real native Shell, synthetic player and focus restoration
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((Get-Process -Id $PID).SessionId -le 0 -or -not [Environment]::UserInteractive) {
+            throw 'The Windows HTTPS catalog check requires an interactive Windows desktop.'
+          }
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifyHttpsLogin.cs -- native/core/target/release/viora_core.dll native/fixtures/https-range-sample.mp4.gz.b64 --window $app |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($provider in @('emby', 'jellyfin')) {
+            $marker = "viora_https_winui_window_${provider}=passed"
+            if (@($smoke | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+              throw "Expected one native Windows HTTPS catalog/player result for $provider."
+            }
+          }

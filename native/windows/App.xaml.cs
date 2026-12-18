@@ -51,24 +51,66 @@ public partial class App : Application
 #if DEBUG
     private async void RunHttpsFixtureWindow(string[] arguments)
     {
-        HttpsFixtureWindow? fixture = null;
+        Window? host = null;
+        HttpsFixtureCatalog? fixture = null;
+        System.IO.DirectoryInfo? scratch = null;
         System.Security.Cryptography.X509Certificates.X509Certificate2? root = null;
-        bool finish = true;
+        bool closed = false, keepDetached = false;
+        void CleanupProfile()
+        {
+            if (scratch is not { } owned) return;
+            scratch = null;
+            owned.Delete(recursive: true);
+        }
         try
         {
             var launch = HttpsFixtureLaunch.Parse(arguments);
+            if (launch.InShell)
+            {
+                RateSmokeInput.RequireHostedProcess();
+                if (System.Environment.GetEnvironmentVariable("VIORA_DEBUG_CATALOG") == "1")
+                    throw new System.InvalidOperationException("Do not combine scoped HTTPS with the legacy catalog fixture.");
+            }
             root = launch.LoadRoot();
-            fixture = new HttpsFixtureWindow(launch, root);
-            root = null; // The window owns this process-only root.
-            _window = fixture;
-            fixture.Activate();
-            await fixture.LoadAsync();
-            if (!launch.Smoke) { finish = false; return; }
-            await fixture.VerifyAsync();
+            if (launch.InShell)
+            {
+                // Only the owned hosted shell uses this disposable settings/drafts profile.
+                scratch = System.IO.Directory.CreateTempSubdirectory("viora-https-shell-");
+                var shell = new ShellWindow(new SeekPreference(System.IO.Path.Combine(scratch.FullName, "seek")),
+                    new ProviderDraftStore(System.IO.Path.Combine(scratch.FullName, "drafts")));
+                host = shell;
+                shell.OfferSyntheticLibrary(launch);
+            }
+            else
+            {
+                host = new Window { Title = "Viora · HTTPS 合成片库" };
+                fixture = new HttpsFixtureCatalog(host, launch, root);
+                root = null; // The catalog owns this process-only root.
+                host.Content = fixture.Surface;
+            }
+            host.Closed += (_, _) =>
+            {
+                closed = true;
+                fixture?.Dispose();
+                CleanupProfile();
+            };
+            _window = host;
+            host.Activate();
+            if (host is ShellWindow shellHost)
+            {
+                await shellHost.VerifySyntheticLibraryAsync();
+                System.Console.WriteLine("viora_https_winui_shell_library=passed");
+            }
+            else
+            {
+                await fixture!.LoadDetachedAsync();
+                if (!launch.Smoke) { keepDetached = true; return; }
+                await fixture.VerifyAsync();
+            }
             System.Console.WriteLine(launch.ResumeCase is null ?
                 "viora_https_winui_window=passed" : "viora_https_winui_resume=passed");
         }
-        catch (System.OperationCanceledException) when (fixture is { IsFixtureClosed: true }) { }
+        catch (System.OperationCanceledException) when (closed) { }
         catch (System.Exception error)
         {
             string stage = error is System.TimeoutException ? error.Message : error.GetType().Name;
@@ -78,10 +120,15 @@ public partial class App : Application
         finally
         {
             root?.Dispose();
-            if (finish)
+            if (!keepDetached)
             {
-                if (fixture is { IsFixtureClosed: false }) fixture.Close();
-                Exit();
+                try { if (!closed) host?.Close(); }
+                finally
+                {
+                    fixture?.Dispose();
+                    CleanupProfile();
+                    Exit();
+                }
             }
         }
     }
