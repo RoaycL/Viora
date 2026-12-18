@@ -252,6 +252,11 @@ public sealed partial class PlayerWindow : Window
                 // Decode a frame from the actual app player. Frame-server mode does NOT paint MediaPlayerElement.
                 _player.IsMuted = true;
                 _player.IsVideoFrameServerEnabled = true;
+                // The 500 ms Debug History clip must be alive when the test
+                // continues after the decoded-frame and resume callbacks. Do
+                // not loop ordinary media, Home local playback, or Search.
+                if (_sampleStream is not null && CatalogSmokeResume is not null)
+                    _player.IsLoopingEnabled = true;
                 _player.VideoFrameAvailable += (_, _) => frame.TrySetResult();
                 _player.MediaFailed += (_, args) =>
                     frame.TrySetException(new InvalidOperationException($"Debug app sample failed: {args.Error}."));
