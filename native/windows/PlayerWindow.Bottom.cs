@@ -59,9 +59,6 @@ public sealed partial class PlayerWindow
         OverlayVolume.Width = 120 * scale;
         OverlayRate.MinHeight = layout.TopButton;
         OverlayRate.FontSize = layout.TimeText;
-        PlayerMore.MinHeight = layout.TopButton;
-        PlayerFullscreen.Width = PlayerAudio.Width = PlayerCaptions.Width = layout.TopButton;
-        PlayerFullscreen.Height = PlayerAudio.Height = PlayerCaptions.Height = layout.TopButton;
         if (HasLocalOverlay) PlayerNotice.Margin = new Thickness(layout.HorizontalInset, 0, layout.HorizontalInset, 170 * scale);
     }
 
