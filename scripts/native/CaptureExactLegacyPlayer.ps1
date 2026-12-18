@@ -76,7 +76,7 @@ if((Get-Item -LiteralPath $file).Length -ne 16029 -or
 
 Add-Type -AssemblyName System.Drawing
 Add-Type -Path @((Join-Path $PSScriptRoot 'WindowsReleaseDesktop.cs'),(Join-Path $PSScriptRoot 'WindowsExactPlayerHeader.cs')) -ReferencedAssemblies @('System.dll','System.Core.dll','System.Drawing.dll')
-$native=@(ConvertFrom-Json ([IO.File]::ReadAllText((Join-Path $nativeDir 'player-header-render.json'))))
+$native=@(foreach($frame in (ConvertFrom-Json ([IO.File]::ReadAllText((Join-Path $nativeDir 'player-header-render.json'))))){ $frame })
 if($native.Count -ne 2){throw 'Missing both exact native proof frames.'}
 $build=Join-Path $legacy 'build\windows\x64\runner\Release'
 $exe=Join-Path $build 'Viora.exe'
