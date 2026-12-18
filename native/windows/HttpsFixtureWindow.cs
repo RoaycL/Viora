@@ -86,6 +86,7 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
         if (_closed) return;
         _closed = true;
         _probe = null;
+        _playingDetail = null;
         _lifetime.Cancel();
         _source?.Dispose();
         try { _player?.Close(); }
@@ -349,9 +350,10 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
     }
 
     private async Task PlayAsync(Client.Account account, Client.CatalogVersion version, Button selected, Button choice,
-        bool? continueChoice = null)
+        bool? continueChoice = null, FixtureDetailPlay? detail = null)
     {
-        if (_closed || _player is not null || !ReferenceEquals(_version, version) || !choice.IsEnabled) return;
+        if (_closed || _player is not null || !ReferenceEquals(_version, version) || !choice.IsEnabled ||
+            (detail is not null && (!ReferenceEquals(_playingDetail, detail) || !detail.Attached()))) return;
         if (continueChoice.HasValue)
         {
             if (!ReferenceEquals(choice, continueChoice.Value ? _continueChoice : _startChoice)) return;
@@ -362,11 +364,16 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
         }
         choice.IsEnabled = false;
         var token = Begin();
-        _status.Text = "正在验证确切版本…";
+        bool CurrentPlayback() => IsActive(token) && ReferenceEquals(_version, version) &&
+            (detail is null || (ReferenceEquals(_playingDetail, detail) && detail.Attached() &&
+                _client.OwnsCatalogEntry(account, version.Item)));
+        if (detail is null) _status.Text = "正在验证确切版本…";
+        else detail.ShowStatus("正在验证测试版本…");
         try
         {
             _metadataRequests++;
             var receipt = await _client.OpenCatalogPlaybackAsync(account, version, token);
+            if (detail is not null && !CurrentPlayback()) return;
             Client.ProgressObservation? observed = null;
             if (continueChoice == true)
             {
@@ -381,7 +388,7 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
                 }
             }
             var media = await _client.OpenMediaLeaseAsync(account, receipt, token);
-            if (!IsActive(token) || !ReferenceEquals(_version, version))
+            if (!CurrentPlayback())
             {
                 _client.RetireMediaLease(account, media);
                 return;
@@ -411,11 +418,17 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
                 _player = null;
                 _source = null;
                 if (_closed) return;
+                if (detail is not null)
+                {
+                    ReturnFromHomeDetailPlay(account, version, detail, token);
+                    return;
+                }
                 ClearVersion(account);
                 _status.Text = "已返回所选影片。";
                 _host.Activate();
                 FocusLater(selected);
             };
+            detail?.ShowStatus(null);
             player.Activate();
             try { player.PlayHttpsFixture(lease, resume); }
             catch
@@ -428,6 +441,21 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
         catch (OperationCanceledException) when (!IsActive(token)) { }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
+            if (detail is not null)
+            {
+                if (IsActive(token) && detail.Attached())
+                {
+                    if (!_client.OwnsCatalogEntry(account, version.Item)) detail.Expire();
+                    else
+                    {
+                        detail.ShowStatus(error is Client.Failure failure
+                            ? $"无法打开测试版本（{failure.Code}）。" : "无法打开测试播放器。");
+                        choice.IsEnabled = true;
+                    }
+                }
+                _frame?.TrySetException(new InvalidOperationException("The fixture Detail player did not open."));
+                return;
+            }
             if (error is Client.Failure { Code: Client.Reason.Unauthorized or Client.Reason.Stale } &&
                 TryRestoreSyntheticSignIn(account, token)) return;
             if (IsActive(token))
