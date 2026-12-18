@@ -31,5 +31,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api repos/RoaycL/Viora/actions/jobs/155513919711/logs > "$RUNNER_TEMP/capture.log"
+          # Never emit the raw logs to the terminal: parse only fixed safe capture markers.
+          gh api --allow-escape-sequences repos/RoaycL/Viora/actions/jobs/155513919711/logs > "$RUNNER_TEMP/capture.log"
           python3 -B scripts/native/measure_paired_home.py "$RUNNER_TEMP/zero-anchor" "$RUNNER_TEMP/capture.log"
