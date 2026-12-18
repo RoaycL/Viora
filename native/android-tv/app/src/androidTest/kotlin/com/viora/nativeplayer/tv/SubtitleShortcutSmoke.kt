@@ -7,6 +7,7 @@ import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
+import android.view.View
 import android.view.inspector.WindowInspector
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -317,8 +318,31 @@ internal object SubtitleShortcutSmoke {
 
             // Existing stock Media3 controls and focusable popup own their keys.
             val gear = checkNotNull(video.findViewById<android.view.View>(androidx.media3.ui.R.id.exo_settings))
-            repeat(4) { if (!ui { gear.isFocused }) press(KeyEvent.KEYCODE_DPAD_DOWN) }
-            await("D-pad reached existing Media3 settings") { gear.isFocused && gear.isShown }
+            val route = ArrayList<String>(4)
+            var downs = 0
+            repeat(4) {
+                if (!ui {
+                    val focused = gear.isFocused
+                    route.add(settingsFocus(activity, video, player, gear))
+                    focused
+                }) {
+                    downs++
+                    press(KeyEvent.KEYCODE_DPAD_DOWN)
+                }
+            }
+            var firstWait: String? = null
+            var lastWait: String? = null
+            await("D-pad reached existing Media3 settings", {
+                "; downs=$downs slots=$route firstWait=$firstWait lastWait=$lastWait"
+            }) {
+                val reached = gear.isFocused && gear.isShown
+                if (!reached) {
+                    val state = settingsFocus(activity, video, player, gear)
+                    if (firstWait == null) firstWait = state
+                    lastWait = state
+                }
+                reached
+            }
             val beforeGear = ui { player.trackSelectionParameters }
             pressC()
             check(ui { gear.isFocused && beforeGear == player.trackSelectionParameters }) { "C stole the focused control" }
@@ -329,6 +353,32 @@ internal object SubtitleShortcutSmoke {
             press(KeyEvent.KEYCODE_BACK)
             await("existing Media3 popup closed") { !popup() }
         }
+
+        // Read only from the existing gear checks. No view IDs, text, coordinates or actions leave the probe.
+        private fun settingsFocus(activity: android.app.Activity, video: PlayerView, player: Player, gear: View) =
+            runCatching {
+                val window = activity.hasWindowFocus() && video.hasWindowFocus()
+                val focused = if (window) video.findFocus() else null
+                val controller = video.findViewById<View>(androidx.media3.ui.R.id.exo_controller)
+                val focus = when {
+                    focused == null -> "NoWindowOrFocus"
+                    focused === video -> "Picture"
+                    focused === gear && gear.isShown -> "Settings"
+                    focused.isShown && focused.id == androidx.media3.ui.R.id.exo_play_pause -> "PlayPause"
+                    focused.isShown && focused.id == androidx.media3.ui.R.id.exo_subtitle -> "Subtitle"
+                    focused.isShown && controller?.findFocus() === focused -> "OtherVisibleControl"
+                    else -> "OtherFocus"
+                }
+                val playback = when {
+                    player.playbackState == Player.STATE_ENDED -> "Ended"
+                    player.isPlaying -> "Playing"
+                    player.playWhenReady -> "WaitingToPlay"
+                    else -> "Paused"
+                }
+                "focus=$focus window=$window gearShown=${gear.isShown} gearFocused=${gear.isFocused} " +
+                    "controllerShown=${controller?.isShown == true} controllerFull=${video.isControllerFullyVisible} " +
+                    "samePlayer=${video.player === player} playback=$playback"
+            }.getOrDefault("Unavailable")
 
         private fun eventDetail(sidecars: SubtitleCueEventProbe?, chosen: Text): String =
             runCatching { ui { sidecars?.summary(chosen.group.getFormat(chosen.index).id) } }
