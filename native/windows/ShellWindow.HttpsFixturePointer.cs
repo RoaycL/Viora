@@ -67,7 +67,9 @@ internal sealed partial class ShellWindow
         {
             if ((!backdrop.PointerMode && !backdrop.KeyboardOutsideCards) || !CanPaintFixtureBackdrop(backdrop) ||
                 args.Key is not (VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down or
-                    VirtualKey.Home or VirtualKey.End or VirtualKey.Tab)) return;
+                    VirtualKey.Home or VirtualKey.End)) return;
+            // Tab is resolved after the key route by WinUI; never transfer
+            // from the old card merely because it was focused during KeyDown.
             int index = Array.IndexOf(targets, FocusManager.GetFocusedElement(surface.XamlRoot) as Button);
             TransferFixtureKeyboardOwnership(backdrop, index);
         };
@@ -76,10 +78,12 @@ internal sealed partial class ShellWindow
             // WinUI can resolve its own Tab destination after the routed key
             // handler. Observe actual keyboard-state focus on sibling controls
             // as well, without treating Programmatic focus as a user takeover.
-            if (backdrop.PointerMode && CanPaintFixtureBackdrop(backdrop) &&
-                FocusManager.GetFocusedElement(surface.XamlRoot) is Control { FocusState: FocusState.Keyboard } next &&
-                Array.IndexOf(targets, next as Button) < 0)
-                TransferFixtureKeyboardOwnership(backdrop, -1);
+            if (!CanPaintFixtureBackdrop(backdrop) ||
+                FocusManager.GetFocusedElement(surface.XamlRoot) is not Control { FocusState: FocusState.Keyboard } next)
+                return;
+            int index = Array.IndexOf(targets, next as Button);
+            if (index < 0 ? !backdrop.KeyboardOutsideCards : backdrop.PointerMode || backdrop.KeyboardOutsideCards)
+                TransferFixtureKeyboardOwnership(backdrop, index);
         };
         _root.AddHandler(UIElement.KeyDownEvent, keyboard, handledEventsToo: true);
         _root.GotFocus += focusArrival;
@@ -246,11 +250,36 @@ internal sealed partial class ShellWindow
             finally { _root.RemoveHandler(UIElement.KeyDownEvent, trace); }
         }
 
-        // Intercept one candidate while it is still settling. The synthetic
-        // server will only admit the later, separate, held request.
+        // Before dispatch, force a real native Tab traversal from the first
+        // poster. The KeyDown focus is still that card; WinUI then chooses
+        // the button in the preceding focus region. Only the later arrival
+        // can make the correct ownership decision.
+        if (!buttons[0].Focus(FocusState.Keyboard))
+            throw new TimeoutException("The Tab test could not focus its first Home poster.");
+        await wait("keyboard focus on the first poster before Tab", () => !preview.KeyboardOutsideCards &&
+            ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[0]) &&
+            buttons[0].FocusState == FocusState.Keyboard);
         await HoverForKeyboardTakeover();
-        if (preview.Working) throw new TimeoutException("The queued pointer probe already dispatched.");
-        await KeyboardOnRail();
+        if (preview.Working || !ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[0]))
+            throw new TimeoutException("The queued pointer Tab probe was not on its original keyboard poster.");
+        SendFixtureHomeBackwardTab();
+        try
+        {
+            await wait("real backward Tab from poster to non-card", () =>
+            {
+                var focus = FocusManager.GetFocusedElement(home.XamlRoot);
+                return focus is Control { FocusState: FocusState.Keyboard } && (focus is not Button button || !buttons.Contains(button)) &&
+                    preview.KeyboardOutsideCards && !preview.PointerMode && preview.PointerRegion is null &&
+                    preview.Queued is null && preview.Timing.TimeUntilNextEvent is null;
+            });
+        }
+        catch (TimeoutException)
+        {
+            var focus = FocusManager.GetFocusedElement(home.XamlRoot);
+            throw new TimeoutException($"The native backward Tab did not retire its poster's pointer generation " +
+                $"(card={focus is Button button && buttons.Contains(button)}, focusType={focus?.GetType().Name}, away={preview.KeyboardOutsideCards}, " +
+                $"pointer={preview.PointerMode}, work={preview.Working}, due={preview.Timing.TimeUntilNextEvent.HasValue}).");
+        }
         if (!buttons[1].Focus(FocusState.Programmatic))
             throw new TimeoutException("Programmatic focus restore did not reach its decoy.");
         await Task.Delay(260);
@@ -311,17 +340,35 @@ internal sealed partial class ShellWindow
     private void SendFixtureHomeNavKey(VirtualKey key)
     {
         if (key is not (VirtualKey.Down or VirtualKey.Right)) throw new ArgumentOutOfRangeException(nameof(key));
+        SendOwnedHomeKeyboard([FixtureKey(key, 0), FixtureKey(key, 2)], [FixtureKey(key, 2)]);
+    }
+
+    private void SendFixtureHomeBackwardTab()
+    {
+        SendOwnedHomeKeyboard(
+            [FixtureKey(VirtualKey.Shift, 0), FixtureKey(VirtualKey.Tab, 0),
+             FixtureKey(VirtualKey.Tab, 2), FixtureKey(VirtualKey.Shift, 2)],
+            [FixtureKey(VirtualKey.Tab, 2), FixtureKey(VirtualKey.Shift, 2)]);
+    }
+
+    private static FixtureHomeInput FixtureKey(VirtualKey key, uint flags) =>
+        new() { Type = 1, Value = new FixtureHomeInputValue
+            { Keyboard = new FixtureHomeKeyboard { Key = (ushort)key, Flags = flags } } };
+
+    private void SendOwnedHomeKeyboard(FixtureHomeInput[] press, FixtureHomeInput[] release)
+    {
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         RateSmokeInput.RequireHostedProcess();
         if (!RateSmokeInput.OwnsForeground(hwnd))
             throw new TimeoutException("The hosted navigation key target was not our owned window.");
-        FixtureHomeInput Key(uint flags) => new() { Type = 1, Value = new FixtureHomeInputValue
-            { Keyboard = new FixtureHomeKeyboard { Key = (ushort)key, Flags = flags } } };
-        uint sent = FixtureHomeSendInput(2, [Key(0), Key(2)], Marshal.SizeOf<FixtureHomeInput>());
-        if (sent == 1 && RateSmokeInput.OwnsForeground(hwnd))
-            _ = FixtureHomeSendInput(1, [Key(2)], Marshal.SizeOf<FixtureHomeInput>());
-        if (sent != 2)
+        int size = Marshal.SizeOf<FixtureHomeInput>();
+        uint sent = FixtureHomeSendInput((uint)press.Length, press, size);
+        if (sent != press.Length)
+        {
+            if (sent > 0 && RateSmokeInput.OwnsForeground(hwnd))
+                _ = FixtureHomeSendInput((uint)release.Length, release, size);
             throw new TimeoutException("The hosted owned-window navigation key was rejected.");
+        }
     }
 
     [StructLayout(LayoutKind.Sequential)]
