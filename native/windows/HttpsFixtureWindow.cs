@@ -35,6 +35,11 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
     private PlayerWindow? _player;
     private HttpsFixtureSource? _source;
     private Button? _versionButton;
+    private LegacyDetailSurface? _legacyDetail;
+    private Button? _legacyBack;
+    private TextBlock? _legacyStatus;
+    private bool UseLegacyDetail => !_launch.InShell && _launch.Smoke && _launch.ResumeCase is null &&
+        Environment.GetEnvironmentVariable("VIORA_DEBUG_DETAIL_HTTPS") == "1";
     private TaskCompletionSource? _frame;
     private bool _closed;
     private int _metadataRequests;
@@ -250,7 +255,12 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
                 choice.Click += async (_, _) => await PlayAsync(account, version, selected, choice);
             else
                 choice.Click += (_, _) => ShowResumeChoices(account, version, selected);
-            _versions.Children.Add(choice);
+            if (UseLegacyDetail)
+            {
+                RateSmokeInput.RequireHostedProcess();
+                PresentLegacyDetail(account, entry, selected, choice);
+            }
+            else _versions.Children.Add(choice);
             _status.Text = "选择标准版本才会打开播放器。";
             FocusLater(choice);
         }
@@ -349,6 +359,7 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
                 else
                 {
                     _status.Text = message;
+                    if (_legacyStatus is { } feedback) feedback.Text = message;
                     choice.IsEnabled = true;
                 }
             }
@@ -363,6 +374,52 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
         _versionButton = null;
         _resumeItem = _continueChoice = _startChoice = null;
         _versions.Children.Clear();
+        if (_legacyDetail is not null)
+        {
+            _legacyBack = null;
+            _legacyStatus = null;
+            _legacyDetail = null;
+            _host.Content = Surface;
+        }
+    }
+
+    private void PresentLegacyDetail(Client.Account account, Client.CatalogEntry entry, Button selected, Button choice)
+    {
+        var info = new StackPanel { Spacing = 9 };
+        info.Children.Add(new TextBlock
+        {
+            Text = entry.Label, FontSize = 40, TextWrapping = TextWrapping.Wrap,
+        });
+        info.Children.Add(new TextBlock
+        {
+            Text = "合成 HTTPS 片库", FontSize = 15, TextWrapping = TextWrapping.Wrap,
+        });
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
+        var back = _legacyBack = new Button { Content = "返回此影片所在片库" };
+        var feedback = _legacyStatus = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        actions.Children.Add(choice);
+        actions.Children.Add(back);
+        var below = new Border { Child = feedback, Padding = new Thickness(68, 0, 68, 0) };
+        var detail = _legacyDetail = new LegacyDetailSurface(null,
+            new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 27, 39, 59)),
+            info, actions, below);
+        back.Click += (_, _) => ReturnToCatalog();
+        detail.KeyDown += (_, e) =>
+        {
+            if (e.Key != Windows.System.VirtualKey.Escape) return;
+            e.Handled = ReturnToCatalog();
+        };
+        _host.Content = detail;
+
+        bool ReturnToCatalog()
+        {
+            if (_closed || _player is not null || !ReferenceEquals(_legacyDetail, detail)) return false;
+            Begin();
+            ClearVersion(account);
+            _status.Text = "已返回所选影片。";
+            FocusLater(selected);
+            return true;
+        }
     }
 
     private void FocusLater(Button? control)
@@ -417,6 +474,20 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
         Click(selected);
         await Until("explicit version offer", () => _versionButton is { IsLoaded: true });
         if (_player is not null || _metadataRequests != 0) throw new InvalidOperationException("Browsing started playback.");
+        if (UseLegacyDetail)
+        {
+            if (!ReferenceEquals(_host.Content, _legacyDetail) || _legacyBack is not { IsLoaded: true } back)
+                throw new InvalidOperationException("The native detail route did not replace the detached HTTPS catalog surface.");
+            Click(back);
+            await Until("detail Back restores exact source card", () => _versionButton is null &&
+                ReferenceEquals(_host.Content, Surface) && _main.XamlRoot is { } root &&
+                ReferenceEquals(FocusManager.GetFocusedElement(root), selected));
+            if (_metadataRequests != 0 || _player is not null)
+                throw new InvalidOperationException("Leaving detail contacted playback.");
+            Click(selected);
+            await Until("reopen native detail", () => _versionButton is { IsLoaded: true } &&
+                ReferenceEquals(_host.Content, _legacyDetail));
+        }
         Click(_versionButton!);
         if (_launch.ResumeCase is { } scenario)
         {
@@ -432,6 +503,8 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
             ReferenceEquals(FocusManager.GetFocusedElement(_main.XamlRoot), selected));
         if (playing.CatalogStopReport is not null || _metadataRequests != 1)
             throw new InvalidOperationException("Unexpected fixture playback write or source request.");
+        if (UseLegacyDetail)
+            Console.WriteLine("VIORA_WINUI_LEGACY_DETAIL_CATALOG: selected exact title, returned focus, and decoded the verified sample.");
     }
 }
 #endif
