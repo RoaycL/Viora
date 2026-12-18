@@ -1,11 +1,15 @@
 using System;
 using System.Collections.Generic;
+using System.Numerics;
+using Microsoft.UI.Composition;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
+using Microsoft.UI.Xaml.Hosting;
 using Windows.System;
 
 namespace Viora.WinUI;
@@ -19,13 +23,25 @@ internal sealed record LegacyPoster(
 internal sealed class LegacyMediaPosterRail : Grid
 {
     private const double PosterDesignWidth = 220; // Flutter v0.17.8 PosterCard.width / FocusRow.itemExtent
+    private const double FocusScale = 1.04; // v0.17.8 VFocusable: half of the 8% base scale on desktop
+    private const double FocusBleed = 28; // v0.17.8 FocusRow.focusBleed
+    private static readonly TimeSpan FocusDuration = TimeSpan.FromMilliseconds(150);
+    private readonly Windows.UI.ViewManagement.UISettings _motion = new();
     private readonly List<Card> _cards = [];
+    private readonly ScrollViewer _viewport;
+    private Card? _focused, _hovered, _emphasized;
+    private double _scale = ShellLayout.MinimumScale;
     private readonly TextBlock _heading;
     private readonly StackPanel _items;
     private readonly StackPanel _root;
 
     private sealed record Card(StackPanel Slot, Button Target, Border Art, Brush Fallback, Border Outline, Border Shade, TextBlock Title,
-        TextBlock? Subtitle, TextBlock FallbackTitle, Border? Badge, TextBlock? BadgeText, bool Dimmed);
+        TextBlock? Subtitle, TextBlock FallbackTitle, Border? Badge, TextBlock? BadgeText, bool Dimmed,
+        Grid Frame, Canvas ShadowHost, ScaleTransform Transform)
+    {
+        internal Storyboard? Motion;
+        internal SpriteVisual? ShadowVisual;
+    }
 
     internal LegacyMediaPosterRail(string heading, IReadOnlyList<LegacyPoster> posters)
     {
@@ -34,17 +50,33 @@ internal sealed class LegacyMediaPosterRail : Grid
         AutomationProperties.SetHeadingLevel(_heading, AutomationHeadingLevel.Level2);
         _items = new StackPanel { Orientation = Orientation.Horizontal };
         _root.Children.Add(_heading);
-        _root.Children.Add(new ScrollViewer
+        _viewport = new ScrollViewer
         {
             Content = _items, HorizontalScrollMode = ScrollMode.Enabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
             VerticalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
             IsTabStop = false,
-        });
+        };
+        _root.Children.Add(_viewport);
         Children.Add(_root);
 
         for (int i = 0; i < posters.Count; i++) AddPoster(posters[i], i);
         Visibility = _cards.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
         SizeChanged += (_, _) => ResizeCards();
+        Loaded += (_, _) => ResizeCards();
+        Unloaded += (_, _) =>
+        {
+            _focused = _hovered = _emphasized = null;
+            foreach (var card in _cards)
+            {
+                PaintFocus(card, false, animate: false);
+                if (card.ShadowVisual is not { } visual) continue;
+                ElementCompositionPreview.SetElementChildVisual(card.ShadowHost, null);
+                visual.Shadow?.Dispose();
+                visual.Brush?.Dispose();
+                visual.Dispose();
+                card.ShadowVisual = null;
+            }
+        };
     }
 
     internal bool FocusFirst(FocusState state) => _cards.Count != 0 && _cards[0].Target.Focus(state);
@@ -74,7 +106,7 @@ internal sealed class LegacyMediaPosterRail : Grid
             Visibility = poster.Artwork is null ? Visibility.Visible : Visibility.Collapsed,
         };
         art.Children.Add(fallbackTitle);
-        var shade = new Border { Background = Paint(0xFF090A0D), IsHitTestVisible = false };
+        var shade = new Border { Background = Paint(0xFF07080B), IsHitTestVisible = false };
         art.Children.Add(shade);
         if (poster.ResourceCount is { } sources)
         {
@@ -105,21 +137,50 @@ internal sealed class LegacyMediaPosterRail : Grid
         // Constrain the entire card, not just the poster; otherwise a caption's
         // intrinsic width determines the card pitch and defeats ellipsis.
         var element = new StackPanel { Width = PosterDesignWidth * ShellLayout.Scale(XamlRoot?.Size.Width ?? ActualWidth) };
-        element.Children.Add(target);
+        // Keep the fixed caption slot and Button shape. Only the poster frame
+        // scales, and only at render time; the row never remeasures its siblings.
+        var transform = new ScaleTransform { ScaleX = 1, ScaleY = 1 };
+        var frame = new Grid { RenderTransform = transform, RenderTransformOrigin = new Windows.Foundation.Point(.5, .5) };
+        var shadowHost = new Canvas { IsHitTestVisible = false };
+        frame.Children.Add(shadowHost);
+        frame.Children.Add(target);
+        element.Children.Add(frame);
         element.Children.Add(title);
         if (subtitle is not null) element.Children.Add(subtitle);
-        var card = new Card(element, target, picture, poster.Fallback, outline, shade, title, subtitle, fallbackTitle, badge, badgeText, poster.ResourceCount == 0);
+        var card = new Card(element, target, picture, poster.Fallback, outline, shade, title, subtitle, fallbackTitle,
+            badge, badgeText, poster.ResourceCount == 0, frame, shadowHost, transform);
         _cards.Add(card);
         _items.Children.Add(element);
-        PaintFocus(card, false);
+        PaintFocus(card, false, animate: false);
         target.Click += (_, _) => poster.Open();
         target.GotFocus += (_, _) =>
         {
-            PaintFocus(card, true);
+            _focused = card;
+            if (target.FocusState == FocusState.Keyboard) _hovered = null;
+            RefreshEmphasis();
             target.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
             poster.Preview?.Invoke();
         };
-        target.LostFocus += (_, _) => PaintFocus(card, false);
+        target.LostFocus += (_, _) =>
+        {
+            if (ReferenceEquals(_focused, card)) _focused = null;
+            RefreshEmphasis();
+        };
+        target.PointerMoved += (_, e) =>
+        {
+            // Only real pointer movement paints hover. It does not request
+            // focus, publish a media preview or invoke the card action.
+            if (e.Pointer.PointerDeviceType != Microsoft.UI.Input.PointerDeviceType.Mouse ||
+                ReferenceEquals(_hovered, card)) return;
+            _hovered = card;
+            RefreshEmphasis();
+        };
+        target.PointerExited += (_, _) =>
+        {
+            if (!ReferenceEquals(_hovered, card)) return;
+            _hovered = null;
+            RefreshEmphasis();
+        };
         target.KeyDown += (_, e) =>
         {
             int next = e.Key switch { VirtualKey.Left => index - 1, VirtualKey.Right => index + 1, _ => -1 };
@@ -138,10 +199,15 @@ internal sealed class LegacyMediaPosterRail : Grid
     private void ResizeCards()
     {
         // Use the window's layout scale, not the rail's already inset width.
-        var scale = ShellLayout.Scale(XamlRoot?.Size.Width ?? ActualWidth);
+        var scale = _scale = ShellLayout.Scale(XamlRoot?.Size.Width ?? ActualWidth);
         _heading.FontSize = 28 * scale;
         _root.Spacing = 22 * scale;
         _items.Spacing = 24 * scale;
+        // Borrow room for the painted overflow without changing the first
+        // poster's leading edge, card pitch or total row footprint.
+        double bleed = FocusBleed * scale;
+        _items.Margin = new Thickness(bleed);
+        _viewport.Margin = new Thickness(-bleed);
         foreach (var card in _cards)
         {
             card.Slot.Width = card.Target.Width = PosterDesignWidth * scale;
@@ -172,16 +238,76 @@ internal sealed class LegacyMediaPosterRail : Grid
                 badge.Padding = new Thickness(8 * scale, 3 * scale, 8 * scale, 3 * scale);
                 text.FontSize = 16 * scale;
             }
+            PaintFocus(card, ReferenceEquals(_emphasized, card), animate: false);
         }
     }
 
-    private static void PaintFocus(Card card, bool focused)
+    private void RefreshEmphasis()
     {
-        card.Outline.BorderThickness = new Thickness(focused ? 2 : 0);
-        card.Shade.Opacity = card.Dimmed && !focused ? .5 : 0;
+        // Keep a real focus indication visible even when a mouse happens to
+        // cross the rail. A hover is decoration only while focus is elsewhere.
+        var next = _focused ?? _hovered;
+        if (ReferenceEquals(_emphasized, next)) return;
+        var prior = _emphasized;
+        _emphasized = next;
+        if (prior is not null) PaintFocus(prior, false, animate: true);
+        if (next is not null) PaintFocus(next, true, animate: true);
+    }
+
+    private void PaintFocus(Card card, bool active, bool animate)
+    {
+        bool motion = _motion.AnimationsEnabled;
+        card.Outline.BorderThickness = new Thickness(active ? 2 * _scale : 0);
+        card.Shade.Opacity = card.Dimmed && !active ? .5 : 0;
         var captionOpacity = card.Dimmed ? .55 : 1;
         card.Title.Opacity = captionOpacity;
         if (card.Subtitle is { } subtitle) subtitle.Opacity = captionOpacity;
+
+        var scale = active && motion ? FocusScale : 1;
+        var startingScale = card.Transform.ScaleX;
+        card.Motion?.Stop();
+        card.Motion = null;
+        card.Transform.ScaleX = card.Transform.ScaleY = scale;
+        if (animate && motion && card.Frame.IsLoaded && Math.Abs(startingScale - scale) > .001)
+        {
+            var animation = new Storyboard();
+            foreach (string property in new[] { nameof(ScaleTransform.ScaleX), nameof(ScaleTransform.ScaleY) })
+            {
+                var axis = new DoubleAnimation
+                {
+                    From = startingScale, To = scale, Duration = new Duration(FocusDuration),
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }, FillBehavior = FillBehavior.Stop,
+                };
+                Storyboard.SetTarget(axis, card.Transform);
+                Storyboard.SetTargetProperty(axis, property);
+                animation.Children.Add(axis);
+            }
+            card.Motion = animation;
+            animation.Begin();
+        }
+
+        if (active && motion && card.ShadowHost.IsLoaded)
+        {
+            var visual = card.ShadowVisual;
+            if (visual is null)
+            {
+                var compositor = ElementCompositionPreview.GetElementVisual(card.ShadowHost).Compositor;
+                visual = compositor.CreateSpriteVisual();
+                // Default rectangular composition mask softens under the
+                // rounded art; this shadow is decoration, not another UI element.
+                visual.Shadow = compositor.CreateDropShadow();
+                ElementCompositionPreview.SetElementChildVisual(card.ShadowHost, visual);
+                card.ShadowVisual = visual;
+            }
+            visual.Size = new Vector2((float)card.Target.Width, (float)card.Target.Height);
+            var drop = (DropShadow)visual.Shadow;
+            drop.Color = Windows.UI.Color.FromArgb(255, 0, 0, 0);
+            drop.Opacity = .25f;
+            drop.BlurRadius = (float)(24 * _scale);
+            drop.Offset = new Vector3(0, (float)(10 * _scale), 0);
+            visual.IsVisible = true;
+        }
+        else if (card.ShadowVisual is { } shadow) shadow.IsVisible = false;
     }
 
     private static SolidColorBrush Paint(uint argb) =>
