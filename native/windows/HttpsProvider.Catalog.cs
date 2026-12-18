@@ -358,6 +358,20 @@ internal static partial class ProviderDiscovery
             catch (IOException) { throw new Failure(Reason.Unavailable); }
         }
 
+        // Read-only affordance check. Seeing the button must not change the
+        // current version/receipt, let alone fetch playback metadata.
+        internal bool CanOfferCatalogVersion(Account account, CatalogEntry item)
+        {
+            lock (_gate)
+                return !_closed && account is not null && ReferenceEquals(_current, account) &&
+                    _catalogItems is HashSet<CatalogEntry> items && items.Contains(item) &&
+                    IsFixtureVersion(account, item);
+        }
+
+        private static bool IsFixtureVersion(Account account, CatalogEntry item) =>
+            account.ServerId == "fixture-server-tv" && account.UserId == "fixture-user-tv" && item.View.Id == "films" &&
+            item.Id == "film-tv" && item.Kind == "Movie";
+
         // The known fixture version is offered locally. Only an explicit
         // choice of this exact current handle can request playback metadata.
         internal CatalogVersion OfferCatalogVersion(Account account, CatalogEntry item)
@@ -369,9 +383,7 @@ internal static partial class ProviderDiscovery
                     throw new Failure(Reason.Stale);
                 _catalogVersion = null;
                 _playback = null;
-                if (account.ServerId != "fixture-server-tv" || account.UserId != "fixture-user-tv" || item.View.Id != "films" ||
-                    item.Id != "film-tv" || item.Kind != "Movie")
-                    throw new Failure(Reason.UnsupportedSource);
+                if (!IsFixtureVersion(account, item)) throw new Failure(Reason.UnsupportedSource);
                 return _catalogVersion = new CatalogVersion(item);
             }
         }
