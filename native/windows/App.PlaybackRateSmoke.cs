@@ -194,13 +194,13 @@ internal static class RateSmokeInput
     {
         int vk = (int)key;
         uint expected = vk switch { 0x4B => 'K', 0xDD => ']', 0xDC => '\\',
-            0x27 => 0u, 0x0D => '\r', // Non-printing arrow and the Enter control code.
+            0x27 => 0x4Du, 0x0D => 0x1Cu, 0x1B => 0x01u, // Expected navigation scan codes.
             _ => throw new ArgumentOutOfRangeException(nameof(key)) };
         RequireHostedProcess();
         uint thread = GetWindowThreadProcessId(window, out uint pid);
         var layout = GetKeyboardLayout(thread);
         if (thread == 0 || pid != (uint)Environment.ProcessId || (layout.ToInt64() & 0xffff) != 0x0409 ||
-            MapVirtualKeyEx((uint)vk, 2, layout) != expected || !OwnsForeground(window))
+            MapVirtualKeyEx((uint)vk, vk is 0x27 or 0x0D or 0x1B ? 0u : 2u, layout) != expected || !OwnsForeground(window))
             throw new InvalidOperationException("No verified owned foreground window with the expected US key mapping.");
         foreach (int code in new[] { vk, 0x10, 0x11, 0x12, 0x5B, 0x5C })
             if (GetAsyncKeyState(code) < 0) throw new InvalidOperationException("Unexpected pre-existing down key.");
