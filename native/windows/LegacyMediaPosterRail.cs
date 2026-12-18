@@ -301,7 +301,7 @@ internal sealed class LegacyMediaPosterRail : Grid
             }
             visual.Size = new Vector2((float)card.Target.Width, (float)card.Target.Height);
             var drop = (DropShadow)visual.Shadow;
-            drop.Color = Windows.UI.Colors.Black;
+            drop.Color = Windows.UI.Color.FromArgb(255, 0, 0, 0);
             drop.Opacity = .25f;
             drop.BlurRadius = (float)(24 * _scale);
             drop.Offset = new Vector3(0, (float)(10 * _scale), 0);
