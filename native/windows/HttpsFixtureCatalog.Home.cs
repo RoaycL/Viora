@@ -294,14 +294,27 @@ internal sealed partial class ShellWindow
         Client.CatalogEntry entry, int index, Brush fallback)
     {
         if (!OwnsVerifiedFixtureHome(selection) || !selection.Current(entry) ||
+            (uint)index >= (uint)selection.Entries.Count || !ReferenceEquals(selection.Entries[index], entry) ||
             _populatedHome is not { } home || _populatedDetail is not null ||
             _root.XamlRoot is not { } root ||
             FocusManager.GetFocusedElement(root) is not Control control || !IsDescendant(control, home)) return;
+
+        ImageSource? wallpaper = null;
         if (_fixtureBackdrop is { } backdrop)
-            DeactivateFixtureBackdrop(backdrop); // keep the last complete snapshot, not in-flight work
+        {
+            // Transfer an already painted, owned image, not a candidate,
+            // timed-out fallback, or a different item with the same title.
+            if (ReferenceEquals(backdrop.Selection, selection) && ReferenceEquals(home.XamlRoot, root) &&
+                _root.Children.Contains(home) && CanPaintFixtureBackdrop(backdrop) &&
+                backdrop.Applied is { ArtworkPending: false, Artwork: { } painted } applied &&
+                ReferenceEquals(applied, backdrop.Timing.Visible) && ReferenceEquals(applied.Target, entry))
+                wallpaper = painted;
+            DeactivateFixtureBackdrop(backdrop);
+        }
+        if (!selection.Current(entry)) return;
         var close = new Button { Content = "返回首页" };
         close.Click += (_, _) => ClosePopulatedDetail();
-        var detail = new LegacyDetailSurface(null, fallback, entry.Label, close,
+        var detail = new LegacyDetailSurface(wallpaper, fallback, entry.Label, close,
             new TextBlock { Text = entry.Kind == "Series" ? "剧集 · 只读片库" : "电影 · 只读片库" });
         AutomationProperties.SetAutomationId(detail, $"SyntheticHomeDetail-{index}");
         OpenPopulatedDetail(detail, close);
@@ -395,27 +408,62 @@ internal sealed partial class ShellWindow
         if (!HasLegacyLibraryCopy(home))
             throw new InvalidOperationException("Selecting the second same-title item lost the focused hero's legacy source badge.");
 
-        Invoke(buttons[2]);
-        await WaitFor("exact fixture Home detail", () => _populatedDetail is { IsLoaded: true } detail &&
-            AutomationProperties.GetAutomationId(detail) == "SyntheticHomeDetail-2");
-        if (!ClosePopulatedDetail() || !ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[2]))
-            throw new InvalidOperationException("Leaving fixture detail did not restore the exact Home tile.");
+        if (preview.Applied is not { ArtworkPending: false, Artwork: { } committedImage } committed ||
+            !ReferenceEquals(committed, preview.Timing.Visible))
+            throw new InvalidOperationException("The selected Home image was not a committed presentation.");
 
-        // Index 1 advertises art for the separate held-401 transport test.
-        // Check the declared capabilities, not the intended label of a fixture row.
+        OpenVerifiedFixtureDetail(selection, selection.Entries[0], 2, Brush(0xFF172336));
+        if (_populatedDetail is not null)
+            throw new InvalidOperationException("A same-name item with another row's index opened Detail.");
+
+        bool Detail(int index, ImageSource? expected)
+        {
+            if (_populatedDetail is not { IsLoaded: true, Visibility: Visibility.Visible } detail ||
+                home.Visibility != Visibility.Collapsed || detail.XamlRoot != home.XamlRoot ||
+                AutomationProperties.GetAutomationId(detail) != $"SyntheticHomeDetail-{index}") return false;
+            var image = detail.Children.OfType<Image>().SingleOrDefault();
+            return (expected is null ? image is null
+                : image is { IsLoaded: true, ActualWidth: > 0, ActualHeight: > 0 } && ReferenceEquals(image.Source, expected)) &&
+                Pixel(artwork: expected is not null);
+        }
+
+        void BackTo(int index)
+        {
+            if (!ClosePopulatedDetail() || !ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[index]))
+                throw new InvalidOperationException("Leaving fixture detail did not restore the exact Home tile.");
+        }
+
+        Invoke(buttons[2]);
+        await WaitFor("matching Detail renders the committed Home image", () => Detail(2, committedImage));
+        BackTo(2);
+        await WaitFor("returning leaves the owned Home ImageSource intact", () =>
+            ReferenceEquals(preview.Applied, committed) && Pixel(artwork: true));
+
+        // Row 0 has the same display title as row 2 but no artwork. Open it
+        // before idle Home commits its own fallback so title matching cannot pass.
+        // Row 1's artwork is for the separately held-401 transport test.
         if (selection.Entries[0].HasBackdrop || !selection.Entries[2].HasBackdrop ||
-            !buttons[0].Focus(FocusState.Keyboard))
-            throw new InvalidOperationException("The genuinely artless Home tile did not take focus.");
+            !buttons[0].Focus(FocusState.Keyboard) || !ReferenceEquals(preview.Applied, committed))
+            throw new InvalidOperationException("The artless same-name Home tile did not take focus before debounce.");
+        Invoke(buttons[0]);
+        await WaitFor("same-name Detail renders fallback while the other Home image is committed", () =>
+            ReferenceEquals(preview.Applied, committed) && Detail(0, null));
+        BackTo(0);
         await WaitFor("artless catalog tile cleared the previous backdrop", () =>
             ReferenceEquals(preview.Applied?.Target, selection.Entries[0]) &&
             preview.Applied?.Artwork is null && Pixel(artwork: false));
+        Invoke(buttons[0]);
+        await WaitFor("matching artless Detail has no borrowed image", () => Detail(0, null));
+        BackTo(0);
 
         await VerifyFixtureHomePointerAsync(preview, home, buttons, Pixel, WaitFor);
 
         SelectPage(ShellPage.Library);
+        OpenVerifiedFixtureDetail(selection, selection.Entries[2], 2, Brush(0xFF172336));
         if (selection.CurrentBatch || _verifiedFixtureHome is not null || _fixtureBackdrop is not null || _populatedHome is not null ||
-            _syntheticCatalog is not null)
-            throw new InvalidOperationException("Navigation did not retire ownership of the Home catalog.");
+            _populatedDetail is not null || _syntheticCatalog is not null)
+            throw new InvalidOperationException("Navigation did not retire ownership of the Home catalog and Detail.");
+        Console.WriteLine("viora_https_winui_home_detail_wallpaper=passed");
         Console.WriteLine("viora_https_winui_home_handoff=passed");
         Console.WriteLine("viora_https_winui_home_backdrop=passed");
         Console.WriteLine("viora_https_winui_home_timing=passed");
