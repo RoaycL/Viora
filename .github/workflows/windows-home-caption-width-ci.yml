@@ -1,0 +1,82 @@
+name: WinUI caption pitch (isolated)
+on:
+  push:
+    branches: [native/windows-home-caption-width-ci]
+permissions:
+  contents: read
+jobs:
+  check-native-caption-pitch:
+    if: github.repository == 'RoaycL/Viora' && github.ref == 'refs/heads/native/windows-home-caption-width-ci'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Build the app's pinned native dependency
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install the pinned Rust toolchain.' }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned native dependency failed to build.' }
+      - name: Validate exact Flutter card metrics at actual WinUI widths
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or -not [Environment]::UserInteractive) {
+            throw 'Requires the interactive GitHub runner.'
+          }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { throw 'Could not pin the .NET SDK.' }
+          $file = 'native/windows/LegacyMediaPosterRail.cs'
+          $project = 'native/windows/Viora.Native.Windows.csproj'
+          function BuildShell {
+            dotnet build $project -c Debug -p:Platform=x64 -r win-x64
+            if ($LASTEXITCODE -ne 0) { throw 'Shell build failed.' }
+          }
+          function RunProbe {
+            $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+            $start = [Diagnostics.ProcessStartInfo]::new($app)
+            $start.WorkingDirectory = [IO.Path]::GetDirectoryName($app)
+            $start.UseShellExecute = $false
+            $start.CreateNoWindow = $true
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            $start.Environment['VIORA_DEBUG_CAPTION_LAYOUT'] = '1'
+            $process = [Diagnostics.Process]::Start($start)
+            try {
+              $stdout = $process.StandardOutput.ReadToEndAsync()
+              $stderr = $process.StandardError.ReadToEndAsync()
+              if (-not $process.WaitForExit(30000)) { throw 'Owned caption probe did not exit.' }
+              @{ ExitCode = $process.ExitCode; Out = $stdout.Result; Err = $stderr.Result }
+            } finally {
+              if (-not $process.HasExited) { $process.Kill($true) }
+              $process.Dispose()
+            }
+          }
+          git restore --source 402623c8135e3347bb64a4f749fa1cdf48cb9a5e -- $file
+          if ($LASTEXITCODE -ne 0) { throw 'Could not stage exact pre-fix rail.' }
+          try {
+            BuildShell
+            $old = RunProbe
+            Write-Output ('Old: exit=' + $old.ExitCode + ' ' + $old.Err)
+            if ($old.Err -cnotmatch '^CAPTION_LAYOUT_REGRESSION 1600x900 ' -or $old.ExitCode -ne 1) {
+              throw 'Pre-fix version must fail specifically for the caption layout.'
+            }
+          } finally {
+            git restore --source HEAD -- $file
+            if ($LASTEXITCODE -ne 0) { throw 'Could not restore fixed rail.' }
+          }
+          BuildShell
+          $fixed = RunProbe
+          Write-Output $fixed.Out
+          if ($fixed.ExitCode -ne 0 -or $fixed.Err.Length -ne 0 -or
+              @($fixed.Out -split '\r?\n' | Where-Object { $_ -ceq 'VIORA_CAPTION_LAYOUT 1600x900 card=157.143 pitch=174.286 trims=correct' }).Count -ne 2 -or
+              @($fixed.Out -split '\r?\n' | Where-Object { $_ -ceq 'VIORA_CAPTION_LAYOUT 960x540 card=132.000 pitch=146.400 trims=correct' }).Count -ne 1) {
+            throw ('Fixed caption gate did not produce exact evidence. Exit=' + $fixed.ExitCode + ' ' + $fixed.Err)
+          }

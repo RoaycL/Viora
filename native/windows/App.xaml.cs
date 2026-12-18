@@ -11,6 +11,11 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
 #if DEBUG
+        if (System.Environment.GetEnvironmentVariable("VIORA_DEBUG_CAPTION_LAYOUT") == "1")
+        {
+            VerifyCaptionLayout();
+            return;
+        }
         var arguments = System.Environment.GetCommandLineArgs();
         if (HttpsFixtureLaunch.Requested(arguments))
         {
