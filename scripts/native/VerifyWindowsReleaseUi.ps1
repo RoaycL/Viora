@@ -1163,7 +1163,15 @@ try {
             $y = [int]($bar.Top + $bar.Height / 2)
             $target = [int]($bar.Left + 8 + $travel * 0.31)
             [WindowsReleaseDesktop]::DragOwnedTimeline($player, $appPid, $x, $target, $y)
-            Wait-Color 'G' 5000
+            try { Wait-Color 'G' 5000 }
+            catch {
+                try {
+                    $afterDrag = $range.Current
+                    Write-Host ("Release UI: owned slider ratio after drag={0:0.000}; elapsed fixture feedback unavailable" -f
+                        (($afterDrag.Value - $afterDrag.Minimum) / ($afterDrag.Maximum - $afterDrag.Minimum)))
+                } catch {}
+                throw
+            }
             Assert-Stationary 'G' 3450
             Write-Host 'VIORA_LOCAL_OVERLAY: actual pause, slider seek, and mouse drag verified'
             Save-LocalOverlayEvidence $player $appPid
