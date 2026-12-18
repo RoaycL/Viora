@@ -1,0 +1,37 @@
+name: Measure exact Windows detail shape artifact (isolated)
+
+on:
+  push:
+    branches: [native/review-windows-detail-shape-pixels]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  shape-pixels:
+    if: >-
+      github.repository == 'RoaycL/Viora' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/native/review-windows-detail-shape-pixels'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require exact owned analysis job
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REPOSITORY" = RoaycL/Viora
+          test "$GITHUB_JOB" = shape-pixels
+          test "$GITHUB_REF" = refs/heads/native/review-windows-detail-shape-pixels
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        with:
+          github-token: ${{ github.token }}
+          repository: RoaycL/Viora
+          run-id: 50389607541
+          artifact-ids: 17267857696
+          path: ${{ runner.temp }}/exact-detail-shape-input
+      - name: Verify all four PNG identities, then measure actual RGB and geometry
+        run: python3 -B scripts/native/inspect_owned_detail_shape.py "$RUNNER_TEMP/exact-detail-shape-input"
