@@ -81,6 +81,10 @@ internal sealed partial class ShellWindow
         internal DispatcherQueueTimer Timer { get; } = timer;
         internal LegacyPopulatedHomeSurface? Surface;
         internal Action? DisconnectTimer;
+        internal Action? DisconnectPointer;
+        internal Button? PointerRegion;
+        internal bool PointerMode;
+        internal long PointerChangedAt;
         internal Preview.Presentation? Applied;
         internal Preview.ArtworkRequest? Queued;
         internal bool Working;
@@ -132,6 +136,7 @@ internal sealed partial class ShellWindow
             backdrop.DisconnectTimer = () => timer.Tick -= Tick;
             void Tick(DispatcherQueueTimer sender, object args) => AdvanceFixtureBackdrop(backdrop);
             MountPopulatedHome(home);
+            backdrop.DisconnectPointer = BindFixtureHomePointer(backdrop, home);
             var before = FocusManager.GetFocusedElement(_root.XamlRoot);
             void RestoreFocus()
             {
@@ -156,6 +161,7 @@ internal sealed partial class ShellWindow
             _fixtureBackdrop = null;
             DeactivateFixtureBackdrop(backdrop);
             backdrop.DisconnectTimer?.Invoke();
+            backdrop.DisconnectPointer?.Invoke();
             selection.Owner.Dispose();
             throw;
         }
@@ -175,6 +181,7 @@ internal sealed partial class ShellWindow
         {
             DeactivateFixtureBackdrop(backdrop);
             backdrop.DisconnectTimer?.Invoke();
+            backdrop.DisconnectPointer?.Invoke();
         }
         retired?.Owner.Dispose();
     }
@@ -188,12 +195,23 @@ internal sealed partial class ShellWindow
     {
         backdrop.Timer.Stop();
         backdrop.Queued = null;
+        backdrop.PointerRegion = null;
+        backdrop.PointerMode = false;
+        backdrop.Timing.SetPointerMode(false);
         backdrop.Timing.SetActive(false);
     }
 
     private void SelectFixtureBackdrop(FixtureBackdrop backdrop, int index)
     {
         if (!CanPaintFixtureBackdrop(backdrop)) return;
+        // Existing keyboard intent wins; a programmatic restoration while
+        // the pointer owns a Home preview must not schedule a second image.
+        if (backdrop.PointerMode)
+        {
+            if (FocusManager.GetFocusedElement(backdrop.Surface!.XamlRoot) is not Control { FocusState: FocusState.Keyboard })
+                return;
+            StopFixturePointerMode(backdrop);
+        }
         backdrop.Timing.SetActive(true); // a restored tile focus may follow Detail
         backdrop.Timing.Focus(backdrop.Selection.Entries[index]);
         AdvanceFixtureBackdrop(backdrop);
@@ -370,6 +388,8 @@ internal sealed partial class ShellWindow
         await WaitFor("artless catalog tile cleared the previous backdrop", () =>
             ReferenceEquals(preview.Applied?.Target, selection.Entries[0]) &&
             preview.Applied?.Artwork is null && Pixel(artwork: false));
+
+        await VerifyFixtureHomePointerAsync(preview, home, buttons, Pixel, WaitFor);
 
         SelectPage(ShellPage.Library);
         if (selection.CurrentBatch || _verifiedFixtureHome is not null || _fixtureBackdrop is not null || _populatedHome is not null ||
