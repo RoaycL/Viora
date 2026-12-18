@@ -150,6 +150,7 @@ internal static class HttpsFixtureWindowCases
             string[] markers = output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
             if (process.ExitCode != 0 || !string.IsNullOrEmpty(errors) || (!noMedia && Volatile.Read(ref ranges) == 0) ||
                 markers.Count(row => row == marker) != 1 ||
+                markers.Count(row => row == "viora_winui_home_artwork_focus=passed") != (mode == "shell-smoke" ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_artwork_loaded=passed") != (mode == "shell-smoke" ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_shell_library=passed") != (mode == "shell-smoke" ? 1 : 0))
                 throw new InvalidOperationException($"Hosted HTTPS fixture window failed (provider {provider}, {mode}): {errors}");

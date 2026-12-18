@@ -1,5 +1,7 @@
 #if DEBUG
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -7,6 +9,8 @@ using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Automation.Provider;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
 
 namespace Viora.WinUI;
 
@@ -137,7 +141,7 @@ internal sealed partial class ShellWindow
             _lastSyntheticFocusAttempt = "QueueRejected";
     }
 
-    private static async Task VerifyOwnedArtworkDecoderAsync()
+    private static async Task<SoftwareBitmapSource> VerifyOwnedArtworkDecoderAsync()
     {
         static async Task<byte[]> OwnedJpeg(uint width, uint height)
         {
@@ -166,7 +170,8 @@ internal sealed partial class ShellWindow
         const ProviderDiscovery.HttpsProvider.HomeArtworkRole backdrop = ProviderDiscovery.HttpsProvider.HomeArtworkRole.Backdrop;
         var owned = await OwnedJpeg(16, 24);
         var wide = await OwnedJpeg(661, 8);
-        if (await HomeArtworkDecoder.DecodeAsync(owned, poster, default) is null ||
+        var decoded = await HomeArtworkDecoder.DecodeAsync(owned, poster, default);
+        if (decoded is null ||
             await HomeArtworkDecoder.DecodeAsync(wide, backdrop, default) is null ||
             await HomeArtworkDecoder.DecodeAsync(wide, poster, default) is not null ||
             await HomeArtworkDecoder.DecodeAsync(await OwnedJpeg(8, 991), poster, default) is not null ||
@@ -176,15 +181,108 @@ internal sealed partial class ShellWindow
         using var cancelled = new System.Threading.CancellationTokenSource();
         cancelled.Cancel();
         try { await HomeArtworkDecoder.DecodeAsync(owned, poster, cancelled.Token); }
-        catch (OperationCanceledException) when (cancelled.IsCancellationRequested) { return; }
+        catch (OperationCanceledException) when (cancelled.IsCancellationRequested) { return decoded; }
         throw new InvalidOperationException("The native artwork decoder ignored cancellation.");
+    }
+
+    private async Task VerifyHomeArtworkUpdatesAsync(ImageSource decoded)
+    {
+        var old = new LegacyHomeSpotlight("夜航", "First item", null, Brush(0xFFB42A24), () => { });
+        var current = new LegacyHomeSpotlight("夜航", "Second item", null, Brush(0xFF169645), () => { });
+        var first = new LegacyHomePoster(new LegacyPoster("夜航", null, null, old.Fallback, null, () => { }), old);
+        var second = new LegacyHomePoster(new LegacyPoster("夜航", null, null, current.Fallback, null, () => { }), current);
+        var home = new LegacyPopulatedHomeSurface(old, [new LegacyHomeRail("最近添加", [first, second])]);
+        if (home.TrySetPosterArtwork(first, decoded) || home.TrySetBackdrop(old, decoded))
+            throw new InvalidOperationException("An unmounted Home accepted artwork.");
+
+        static IEnumerable<Button> CardButtons(DependencyObject root)
+        {
+            if (root is Button button && AutomationProperties.GetName(button) == "夜航")
+                yield return button;
+            for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+                foreach (var child in CardButtons(VisualTreeHelper.GetChild(root, i))) yield return child;
+        }
+
+        async Task AssertPaintAsync(Border layer, bool expectBlue)
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var bitmap = new RenderTargetBitmap();
+            while (clock.Elapsed < TimeSpan.FromSeconds(3))
+            {
+                await bitmap.RenderAsync(layer, 16, 16);
+                int width = bitmap.PixelWidth, height = bitmap.PixelHeight;
+                if (width > 0 && height > 0)
+                {
+                    var buffer = await bitmap.GetPixelsAsync();
+                    if (buffer.Length == (uint)(width * height * 4))
+                    {
+                        using var reader = Windows.Storage.Streams.DataReader.FromBuffer(buffer);
+                        var bytes = new byte[checked((int)buffer.Length)];
+                        reader.ReadBytes(bytes);
+                        int i = ((height / 2) * width + width / 2) * 4;
+                        bool matched = expectBlue
+                            ? bytes[i] > 185 && bytes[i + 1] > 95 && bytes[i + 2] < 50
+                            : bytes[i] < 110 && bytes[i + 1] > 125 && bytes[i + 2] < 65;
+                        if (matched && bytes[i + 3] > 245) return;
+                    }
+                }
+                await Task.Delay(40);
+            }
+            throw new TimeoutException(expectBlue ? "Home wallpaper did not render updated blue art." :
+                "A late Home artwork update replaced the active green fallback.");
+        }
+
+        MountPopulatedHome(home);
+        try
+        {
+            home.UpdateLayout();
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            Button[] buttons;
+            do
+            {
+                buttons = CardButtons(home).ToArray();
+                if (home.IsLoaded && buttons.Length == 2 && buttons.All(x => x.IsLoaded)) break;
+                if (clock.Elapsed > TimeSpan.FromSeconds(3)) throw new TimeoutException("Home cards did not mount.");
+                await Task.Delay(30);
+            } while (true);
+
+            if (!buttons[0].Focus(FocusState.Keyboard) || !buttons[1].Focus(FocusState.Keyboard) ||
+                !ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[1]))
+                throw new InvalidOperationException("The test could not move focus between the same-title cards.");
+
+            if (home.TrySetPosterArtwork(first with { }, decoded) || home.TrySetBackdrop(old with { }, decoded) ||
+                !home.TrySetPosterArtwork(first, decoded) || !home.TrySetBackdrop(old, decoded))
+                throw new InvalidOperationException("Home did not enforce exact artwork identities.");
+            var firstArt = (Border)((Grid)buttons[0].Content).Children[0];
+            var secondArt = (Border)((Grid)buttons[1].Content).Children[0];
+            if (firstArt.Background is not ImageBrush brush || !ReferenceEquals(brush.ImageSource, decoded) ||
+                !ReferenceEquals(secondArt.Background, current.Fallback))
+                throw new InvalidOperationException("A same-title card received the other item's poster.");
+
+            var wallpaper = (Border)home.Children[0];
+            await AssertPaintAsync(wallpaper, expectBlue: false);
+            if (!ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[1]) ||
+                !buttons[0].Focus(FocusState.Keyboard))
+                throw new InvalidOperationException("Artwork replacement moved keyboard focus.");
+            await AssertPaintAsync(wallpaper, expectBlue: true);
+
+            if (!home.TrySetPosterArtwork(first, null) || !home.TrySetBackdrop(old, null) ||
+                !ReferenceEquals(firstArt.Background, old.Fallback) || !ReferenceEquals(wallpaper.Background, old.Fallback))
+                throw new InvalidOperationException("Clearing artwork did not restore fallback.");
+        }
+        finally
+        {
+            ClearPopulatedHome();
+            _welcomeBackdrop.Visibility = Visibility.Visible;
+        }
+        Console.WriteLine("viora_winui_home_artwork_focus=passed");
     }
 
     internal async Task VerifySyntheticLibraryAsync()
     {
         static void Click(Button button) =>
             ((IInvokeProvider)new ButtonAutomationPeer(button).GetPattern(PatternInterface.Invoke)).Invoke();
-        await VerifyOwnedArtworkDecoderAsync();
+        var decoded = await VerifyOwnedArtworkDecoderAsync();
         var elapsed = System.Diagnostics.Stopwatch.StartNew();
         async Task WaitFor(string stage, Func<bool> predicate)
         {
@@ -198,6 +296,8 @@ internal sealed partial class ShellWindow
         var library = _nav.Find(row => row.Page == ShellPage.Library).Button;
         await WaitFor("normal shell Library rail", () => AppWindow.IsVisible && library.IsLoaded &&
             _selected == ShellPage.Home && _syntheticCatalog is null);
+        await VerifyHomeArtworkUpdatesAsync(decoded);
+        elapsed.Restart();
         Click(library);
         await WaitFor("normal shell synthetic library entry", () => _selected == ShellPage.Library &&
             _syntheticCatalog is null && _syntheticCard is { IsLoaded: true });
