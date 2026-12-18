@@ -635,34 +635,57 @@ subtitle_profile_is_unset() {
 }
 
 verify_subtitle_shortcut() {
-  local out="$RUNNER_TEMP/viora-subtitle-shortcut-$variant.txt"
+  local phase=$1 label marker out
+  case "$phase" in
+    verify)
+      label='TV keyboard C'
+      marker=viora_subtitle_shortcut
+      out="$RUNNER_TEMP/viora-subtitle-shortcut-$variant.txt"
+      ;;
+    verify-validated)
+      label='TV keyboard C (validated snapshots)'
+      marker=viora_subtitle_shortcut_validated
+      out="$RUNNER_TEMP/viora-subtitle-shortcut-validated-$variant.txt"
+      ;;
+    *) echo "Invalid subtitle shortcut mode ($variant)." >&2; return 1 ;;
+  esac
   if ! subtitle_profile_is_unset; then
-    echo "TV keyboard C requires a pristine synthetic subtitle preference ($variant)." >&2
+    echo "$label requires a pristine synthetic subtitle preference ($variant); no instrumentation started." >&2
     return 1
   fi
-  if ! adb_tv 60 shell am instrument --user 0 -w -r -e subtitleShortcutPhase verify \
+  local instrument_rc=0 result_rc=0
+  adb_tv 60 shell am instrument --user 0 -w -r -e subtitleShortcutPhase "$phase" \
       com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke 2>&1 |
-      sed -e 's/\r$//' | tee "$out"; then
-    echo "TV keyboard C instrumentation did not finish ($variant)." >&2
-    return 1
+      sed -e 's/\r$//' | tee "$out" || instrument_rc=$?
+  if ((instrument_rc != 0)); then
+    echo "$label instrumentation did not finish ($variant, status=$instrument_rc)." >&2
+  elif [[ $(grep -Eic '^[[:space:]]*INSTRUMENTATION_(RESULT|CODE)' "$out" || true) != 2 ]] ||
+       [[ $(grep -Fxc "INSTRUMENTATION_RESULT: $marker=passed" "$out" || true) != 1 ]] ||
+       [[ $(grep -Fxc 'INSTRUMENTATION_CODE: -1' "$out" || true) != 1 ]] ||
+       grep -Eiq '^[[:space:]]*INSTRUMENTATION_(FAILED|ABORTED)' "$out"; then
+    echo "$label did not prove native track, cue and focus behavior ($variant)." >&2
+    result_rc=1
   fi
-  if [[ $(grep -Eic '^[[:space:]]*INSTRUMENTATION_(RESULT|CODE)' "$out" || true) != 2 ]] ||
-     [[ $(grep -Fxc 'INSTRUMENTATION_RESULT: viora_subtitle_shortcut=passed' "$out" || true) != 1 ]] ||
-     [[ $(grep -Fxc 'INSTRUMENTATION_CODE: -1' "$out" || true) != 1 ]] ||
-     grep -Eiq '^[[:space:]]*INSTRUMENTATION_(FAILED|ABORTED)' "$out"; then
-    echo "TV keyboard C did not prove native track, cue and focus behavior ($variant)." >&2
-    return 1
-  fi
+  # Verify cleanup even after a timeout or a failed assertion, without clearing data.
   if ! subtitle_profile_is_unset; then
-    echo "TV keyboard C left a synthetic subtitle preference behind ($variant)." >&2
-    return 1
+    echo "$label could not confirm an unset synthetic subtitle preference after instrumentation ($variant)." >&2
+    result_rc=1
   fi
-  printf 'TV keyboard C: subtitle tracks, Off, cues and native focus passed (%s).\n' "$variant"
+  if ((instrument_rc != 0)); then return "$instrument_rc"; fi
+  if ((result_rc != 0)); then return "$result_rc"; fi
+  printf '%s: subtitle tracks, Off, cues and native focus passed (%s).\n' "$label" "$variant"
 }
 
-# Appended after the existing checks. A new check must not hide prior failures
-# or clear app data, and remains inactive unless the hosted runner opts in.
+# Keep the positive validated-source and strict stock-source results independent.
+# Run the validated source first: a stock-source failure must not suppress that
+# evidence. Both check the same profile and will refuse to run on stale settings.
 if [[ $subtitle_shortcut_probe == 1 ]]; then
-  verify_subtitle_shortcut || exit $?
+  validated_c_rc=0
+  stock_c_rc=0
+  verify_subtitle_shortcut verify-validated || validated_c_rc=$?
+  verify_subtitle_shortcut verify || stock_c_rc=$?
+  printf 'TV keyboard C phase statuses: validated=%d stock=%d (%s).\n' "$validated_c_rc" "$stock_c_rc" "$variant"
+  # Return a normal failure, not a boot retry status, after instrumentation ran.
+  if ((validated_c_rc != 0 || stock_c_rc != 0)); then exit 1; fi
 fi
 exit "$caption_rc"

@@ -7,9 +7,11 @@ import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
+import android.view.View
 import android.view.inspector.WindowInspector
 import androidx.media3.common.C
 import androidx.media3.common.Format
+import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
 import androidx.media3.common.TrackGroup
@@ -17,8 +19,11 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import java.io.File
 import java.nio.file.Files
+import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.util.concurrent.Callable
 import java.util.concurrent.FutureTask
@@ -28,7 +33,12 @@ import java.util.concurrent.FutureTask
 internal object SubtitleShortcutSmoke {
     @JvmStatic fun run(ins: Instrumentation, clip: ByteArray) {
         verifyAdapter()
-        Scenario(ins).run(clip)
+        Scenario(ins, validated = false).run(clip)
+    }
+
+    @JvmStatic fun runValidated(ins: Instrumentation, clip: ByteArray) {
+        verifyAdapter()
+        Scenario(ins, validated = true).run(clip)
     }
 
     private fun verifyAdapter() {
@@ -63,7 +73,11 @@ internal object SubtitleShortcutSmoke {
         check(nextSubtitleTrackShortcut(Tracks.EMPTY, params) == null) { "C changed an item without tracks" }
     }
 
-    private class Scenario(private val ins: Instrumentation) {
+    private class Scenario(private val ins: Instrumentation, private val validated: Boolean) {
+        private data class Attachment(
+            val primary: MediaItem, val item: MediaItem, val receipt: ValidatedWebVttFixture,
+        )
+
         private data class Text(val group: TrackGroup, val index: Int, val language: String?) {
             val override get() = TrackSelectionOverride(group, index)
         }
@@ -81,6 +95,11 @@ internal object SubtitleShortcutSmoke {
                 val media = Files.write(dir.resolve("clip.mp4"), clip)
                 val captions = SubtitleSmoke.writeCaptions(dir, "00:00:09.000")
                 for (first in listOf(true, false)) {
+                    if (validated && !first) {
+                        check(SubtitleSmoke.writeCaptions(dir, "00:00:09.000") == captions) {
+                            "reopened fixture changed the three caption identities"
+                        }
+                    }
                     val activity = ins.startActivitySync(Intent(app, PlaybackActivity::class.java)
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         .putExtra(VIDEO_URI, Uri.fromFile(media.toFile()).toString())
@@ -98,15 +117,32 @@ internal object SubtitleShortcutSmoke {
                             pressC()
                             check(ui { before == player.trackSelectionParameters }) { "C changed a video without text" }
                         }
+                        val attachment = if (validated) validateSidecars(dir, player, captions, first) else null
                         ui {
                             if (first) sidecars = runCatching { SubtitleCueEventProbe.attach(player, captions) }.getOrNull()
-                            player.setMediaItem(checkNotNull(player.currentMediaItem)
-                                .buildUpon().setSubtitleConfigurations(captions).build())
+                            if (attachment == null) {
+                                player.setMediaItem(checkNotNull(player.currentMediaItem)
+                                    .buildUpon().setSubtitleConfigurations(captions).build())
+                            } else {
+                                check(player.currentMediaItem === attachment.primary)
+                                val source = checkNotNull(attachment.receipt.take(attachment.item))
+                                check(source.mediaItem === attachment.item && attachment.receipt.take(attachment.item) == null) {
+                                    "validated subtitle source lost exact one-shot item identity"
+                                }
+                                (player as ExoPlayer).setMediaSource(source)
+                            }
                             player.prepare()
                             player.play()
                         }
                         val stage = if (first) "initial" else "reopened"
                         awaitOffOnPicture(stage, activity, video, player)
+                        if (validated) check(ui {
+                            // Media3 prefixes Format.id, but lowercases only its language tag.
+                            val expected = setOf("1:fixture-en" to "en", "2:fixture-zh-Hans" to "zh-hans",
+                                "3:fixture-zh-Hant" to "zh-hant")
+                            val actual = text(player).map { it.group.getFormat(it.index).id to it.language }
+                            actual.size == expected.size && actual.toSet() == expected
+                        }) { "validated fixture lost one of its three exact renderer identities" }
                         if (first) verifyC(activity, video, player, sidecars)
                         check(Files.readAllBytes(setting).contentEquals(saved)) { "C changed the persisted preset" }
                     } finally {
@@ -120,6 +156,50 @@ internal object SubtitleShortcutSmoke {
             } finally {
                 if (seeded) Files.deleteIfExists(setting)
                 dir.toFile().deleteRecursively()
+            }
+        }
+
+        private fun validateSidecars(
+            dir: Path, player: Player, captions: List<MediaItem.SubtitleConfiguration>, first: Boolean,
+        ): Attachment {
+            val primary = ui { checkNotNull(player.currentMediaItem) }
+            val item = primary.buildUpon().setSubtitleConfigurations(captions).build()
+            // The Instrumentation runner is already a worker, and issue() refuses main-thread reads.
+            if (first) verifyReceiptRejections(dir, item, captions)
+            val receipt = checkNotNull(ValidatedWebVttFixture.issue(dir.toFile(), item)) {
+                "could not validate the three owned caption snapshots"
+            }
+            val equalCopy = item.buildUpon().build()
+            check(equalCopy == item && equalCopy !== item && receipt.take(equalCopy) == null) {
+                "an equal MediaItem reused the original subtitle receipt"
+            }
+            // The original file URIs now identify analytics only; Media3 must read owned bytes.
+            for (caption in captions) Files.delete(File(checkNotNull(caption.uri.path)).toPath())
+            return Attachment(primary, item, receipt)
+        }
+
+        private fun verifyReceiptRejections(
+            dir: Path, item: MediaItem, captions: List<MediaItem.SubtitleConfiguration>,
+        ) {
+            check(ui {
+                runCatching { ValidatedWebVttFixture.issue(dir.toFile(), item) }.exceptionOrNull() is IllegalStateException
+            }) { "subtitle validation unexpectedly opened on the main thread" }
+            val repeated = item.buildUpon().setSubtitleConfigurations(listOf(captions[0], captions[0], captions[2])).build()
+            check(ValidatedWebVttFixture.issue(dir.toFile(), repeated) == null) {
+                "duplicate caption identity admitted a subtitle receipt"
+            }
+            val malformed = "WEBVTT\n\n00:00:00.000 --> 00:00:09.000\nValid prefix\n\n" +
+                "STYLE\n::cue { color: red; }\n\n"
+            val broken = Files.write(dir.resolve("invalid.vtt"), malformed.encodeToByteArray())
+            try {
+                val invalid = MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(broken.toFile()))
+                    .setMimeType(MimeTypes.TEXT_VTT).setId("fixture-malformed").build()
+                val mixed = item.buildUpon().setSubtitleConfigurations(captions.take(2) + invalid).build()
+                check(ValidatedWebVttFixture.issue(dir.toFile(), mixed) == null) {
+                    "malformed caption admitted a partial subtitle receipt"
+                }
+            } finally {
+                Files.delete(broken)
             }
         }
 
@@ -238,8 +318,43 @@ internal object SubtitleShortcutSmoke {
 
             // Existing stock Media3 controls and focusable popup own their keys.
             val gear = checkNotNull(video.findViewById<android.view.View>(androidx.media3.ui.R.id.exo_settings))
-            repeat(4) { if (!ui { gear.isFocused }) press(KeyEvent.KEYCODE_DPAD_DOWN) }
-            await("D-pad reached existing Media3 settings") { gear.isFocused && gear.isShown }
+            val route = ArrayList<String>(4)
+            var downs = 0
+            var rights = 0
+            repeat(4) {
+                val routeKey = ui {
+                    val key = when {
+                        gear.isFocused -> null
+                        validated && rights == 0 && video.player === player &&
+                            hasSettingsRightNeighbor(activity, video, gear) -> KeyEvent.KEYCODE_DPAD_RIGHT
+                        else -> KeyEvent.KEYCODE_DPAD_DOWN
+                    }
+                    val planned = when (key) {
+                        null -> "AlreadyFocused"
+                        KeyEvent.KEYCODE_DPAD_RIGHT -> "Right"
+                        else -> "Down"
+                    }
+                    route.add("next=$planned " + settingsFocus(activity, video, player, gear))
+                    key
+                }
+                if (routeKey != null) {
+                    if (routeKey == KeyEvent.KEYCODE_DPAD_RIGHT) rights++ else downs++
+                    press(routeKey)
+                }
+            }
+            var firstWait: String? = null
+            var lastWait: String? = null
+            await("D-pad reached existing Media3 settings", {
+                "; downs=$downs rights=$rights slots=$route firstWait=$firstWait lastWait=$lastWait"
+            }) {
+                val reached = gear.isFocused && gear.isShown
+                if (!reached) {
+                    val state = settingsFocus(activity, video, player, gear)
+                    if (firstWait == null) firstWait = state
+                    lastWait = state
+                }
+                reached
+            }
             val beforeGear = ui { player.trackSelectionParameters }
             pressC()
             check(ui { gear.isFocused && beforeGear == player.trackSelectionParameters }) { "C stole the focused control" }
@@ -250,6 +365,43 @@ internal object SubtitleShortcutSmoke {
             press(KeyEvent.KEYCODE_BACK)
             await("existing Media3 popup closed") { !popup() }
         }
+
+        // DOWN normally enters the controls; move horizontally only across the live CC/settings neighbor.
+        private fun hasSettingsRightNeighbor(activity: android.app.Activity, video: PlayerView, gear: View) =
+            runCatching {
+                if (!activity.hasWindowFocus() || !video.hasWindowFocus() || !gear.isShown || gear.isFocused) {
+                    return@runCatching false
+                }
+                val subtitle = video.findViewById<View>(androidx.media3.ui.R.id.exo_subtitle) ?: return@runCatching false
+                subtitle.isShown && subtitle.isFocused && video.findFocus() === subtitle &&
+                    subtitle.focusSearch(View.FOCUS_RIGHT) === gear
+            }.getOrDefault(false)
+
+        // Read only from the existing gear checks. No view IDs, text, coordinates or actions leave the probe.
+        private fun settingsFocus(activity: android.app.Activity, video: PlayerView, player: Player, gear: View) =
+            runCatching {
+                val window = activity.hasWindowFocus() && video.hasWindowFocus()
+                val focused = if (window) video.findFocus() else null
+                val controller = video.findViewById<View>(androidx.media3.ui.R.id.exo_controller)
+                val focus = when {
+                    focused == null -> "NoWindowOrFocus"
+                    focused === video -> "Picture"
+                    focused === gear && gear.isShown -> "Settings"
+                    focused.isShown && focused.id == androidx.media3.ui.R.id.exo_play_pause -> "PlayPause"
+                    focused.isShown && focused.id == androidx.media3.ui.R.id.exo_subtitle -> "Subtitle"
+                    focused.isShown && controller?.findFocus() === focused -> "OtherVisibleControl"
+                    else -> "OtherFocus"
+                }
+                val playback = when {
+                    player.playbackState == Player.STATE_ENDED -> "Ended"
+                    player.isPlaying -> "Playing"
+                    player.playWhenReady -> "WaitingToPlay"
+                    else -> "Paused"
+                }
+                "focus=$focus window=$window gearShown=${gear.isShown} gearFocused=${gear.isFocused} " +
+                    "controllerShown=${controller?.isShown == true} controllerFull=${video.isControllerFullyVisible} " +
+                    "samePlayer=${video.player === player} playback=$playback"
+            }.getOrDefault("Unavailable")
 
         private fun eventDetail(sidecars: SubtitleCueEventProbe?, chosen: Text): String =
             runCatching { ui { sidecars?.summary(chosen.group.getFormat(chosen.index).id) } }
