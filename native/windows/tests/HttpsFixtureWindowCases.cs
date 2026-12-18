@@ -105,7 +105,7 @@ internal static class HttpsFixtureWindowCases
         {
             string prefix = provider == 1 ? "/fixture/emby" : "/fixture";
             string token = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
-            HttpsCatalogCases.ExpectWindow(server, provider, prefix, token);
+            HttpsCatalogCases.ExpectWindow(server, provider, prefix, token, artwork: mode == "shell-smoke");
             if (verifyResume && mode != "resume-start")
             {
                 var (status, body) = mode switch
@@ -150,6 +150,7 @@ internal static class HttpsFixtureWindowCases
             string[] markers = output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
             if (process.ExitCode != 0 || !string.IsNullOrEmpty(errors) || (!noMedia && Volatile.Read(ref ranges) == 0) ||
                 markers.Count(row => row == marker) != 1 ||
+                markers.Count(row => row == "viora_https_winui_artwork_loaded=passed") != (mode == "shell-smoke" ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_shell_library=passed") != (mode == "shell-smoke" ? 1 : 0))
                 throw new InvalidOperationException($"Hosted HTTPS fixture window failed (provider {provider}, {mode}): {errors}");
             server.Verify(); // Rejects wrong accounts, redirects, requests outside Range, all progress writes.

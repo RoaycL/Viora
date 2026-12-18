@@ -36,7 +36,7 @@ internal static class HttpsCatalogCases
         (provider == 1 ? ",UserDataPlayCount,UserDataLastPlayedDate" : "") +
         "&EnableImageTypes=Primary,Backdrop,Thumb,Logo&ImageTypeLimit=1";
 
-    internal static void ExpectWindow(Fixture server, int provider, string prefix, string token)
+    internal static void ExpectWindow(Fixture server, int provider, string prefix, string token, bool artwork = false)
     {
         string product = provider == 1 ? "Emby Server" : "Jellyfin Server";
         server.Expect(provider, prefix + "/System/Info/Public", JsonSerializer.Serialize(new { Id = Server, ProductName = product }));
@@ -45,6 +45,22 @@ internal static class HttpsCatalogCases
         server.Expect(provider, prefix + $"/Users/{MainUser}/Views", ViewReply(), token);
         server.Expect(provider, Items(provider, prefix, 0), Page(0, 3, First), token);
         server.Expect(provider, Items(provider, prefix, 2), Page(2, 3, Last), token);
+        if (artwork)
+        {
+            // Generated 32x18, flat blue and teal halves; no real catalog or borrowed art.
+            byte[] owned = Convert.FromBase64String(
+                "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0d" +
+                "Hx8fExciJCIeJBweHx7/2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4e" +
+                "Hh4eHh4eHh7/wAARCAASACADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUF" +
+                "BAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVW" +
+                "V1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi" +
+                "4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAEC" +
+                "AxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVm" +
+                "Z2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq" +
+                "8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDzWiiiv1U/Oj0eiiivyo+UPOKKKK/VT6s9Hooor8qPlD//2Q==");
+            server.Expect(provider, prefix + "/Items/film-tv/Images/Backdrop/0?MaxWidth=1920&MaxHeight=1080&Format=Jpg",
+                "", token, raw: owned, contentType: "image/jpeg");
+        }
         server.Expect(provider, prefix + "/Items/film-tv/PlaybackInfo?UserId=fixture-user-tv&IsPlayback=false&AutoOpenLiveStream=false",
             """
             {"PlaySessionId":"fixture-session-tv","ItemId":"film-tv","MediaSources":[

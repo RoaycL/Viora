@@ -35,6 +35,8 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
     private PlayerWindow? _player;
     private HttpsFixtureSource? _source;
     private Button? _versionButton;
+    private Image? _previewArtwork;
+    private bool _previewArtworkOpened;
     private TaskCompletionSource? _frame;
     private bool _closed;
     private int _metadataRequests;
@@ -216,7 +218,7 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
             {
                 var item = new Button { Content = entry.Label };
                 AutomationProperties.SetAutomationId(item, $"HttpsItem-{_itemButtons.Count}");
-                item.Click += (_, _) => OfferVersion(account, entry, item);
+                item.Click += async (_, _) => await OfferVersionAsync(account, entry, item);
                 _itemButtons.Add(item);
                 _rows.Children.Add(item);
             }
@@ -236,10 +238,10 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
         }
     }
 
-    private void OfferVersion(Client.Account account, Client.CatalogEntry entry, Button selected)
+    private async Task OfferVersionAsync(Client.Account account, Client.CatalogEntry entry, Button selected)
     {
         if (_closed || _player is not null) return;
-        Begin();
+        var token = Begin();
         ClearVersion(account);
         try
         {
@@ -253,10 +255,46 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
             _versions.Children.Add(choice);
             _status.Text = "选择标准版本才会打开播放器。";
             FocusLater(choice);
+            if (_launch.InShell && entry.HasBackdrop)
+                await ShowFixtureBackdropAsync(account, entry, version, token);
         }
         catch (Client.Failure error)
         {
             _status.Text = error.Code == Client.Reason.UnsupportedSource ? "此影片没有合成样片。" : "影片已过期，请重新打开片库。";
+        }
+    }
+
+    private async Task ShowFixtureBackdropAsync(Client.Account account, Client.CatalogEntry entry,
+        Client.CatalogVersion version, CancellationToken token)
+    {
+        bool Current() => IsActive(token) && ReferenceEquals(_version, version) &&
+            _client.OwnsCatalogEntry(account, entry);
+
+        try
+        {
+            const Client.HomeArtworkRole role = Client.HomeArtworkRole.Backdrop;
+            var bytes = await _client.ReadHomeArtworkAsync(account, entry, role, token);
+            if (bytes is null || !Current()) return;
+            var source = await HomeArtworkDecoder.DecodeAsync(bytes, role, token);
+            if (source is null || !Current()) return;
+
+            var image = _previewArtwork = new Image
+            {
+                Width = 256, Height = 144, HorizontalAlignment = HorizontalAlignment.Left, IsHitTestVisible = false,
+                Stretch = Microsoft.UI.Xaml.Media.Stretch.UniformToFill,
+            };
+            image.ImageOpened += (_, _) =>
+            {
+                if (Current() && ReferenceEquals(_previewArtwork, image)) _previewArtworkOpened = true;
+            };
+            image.Source = source;
+            _versions.Children.Add(image);
+        }
+        catch (OperationCanceledException) when (!Current()) { }
+        catch (Client.Failure)
+        {
+            // Optional fixture art cannot silently overwrite the selected
+            // item's error/status or prevent opening its playback choices.
         }
     }
 
@@ -361,6 +399,8 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
         if (_version is { } version) _client.DismissCatalogVersion(account, version);
         _version = null;
         _versionButton = null;
+        _previewArtwork = null;
+        _previewArtworkOpened = false;
         _resumeItem = _continueChoice = _startChoice = null;
         _versions.Children.Clear();
     }
@@ -417,6 +457,12 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
         Click(selected);
         await Until("explicit version offer", () => _versionButton is { IsLoaded: true });
         if (_player is not null || _metadataRequests != 0) throw new InvalidOperationException("Browsing started playback.");
+        if (_launch.InShell)
+        {
+            await Until("decoded HTTPS backdrop on the selected shell item", () =>
+                _previewArtworkOpened && _previewArtwork is { IsLoaded: true, ActualWidth: > 0, ActualHeight: > 0 });
+            Console.WriteLine("viora_https_winui_artwork_loaded=passed");
+        }
         Click(_versionButton!);
         if (_launch.ResumeCase is { } scenario)
         {
