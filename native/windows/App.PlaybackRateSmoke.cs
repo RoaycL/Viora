@@ -194,6 +194,7 @@ internal static class RateSmokeInput
     {
         int vk = (int)key;
         uint expected = vk switch { 0x4B => 'K', 0xDD => ']', 0xDC => '\\',
+            0x27 or 0x0D => 0u, // Right and Enter project no printable character.
             _ => throw new ArgumentOutOfRangeException(nameof(key)) };
         RequireHostedProcess();
         uint thread = GetWindowThreadProcessId(window, out uint pid);
@@ -203,8 +204,9 @@ internal static class RateSmokeInput
             throw new InvalidOperationException("No verified owned foreground window with the expected US key mapping.");
         foreach (int code in new[] { vk, 0x10, 0x11, 0x12, 0x5B, 0x5C })
             if (GetAsyncKeyState(code) < 0) throw new InvalidOperationException("Unexpected pre-existing down key.");
-        var input = new[] { new Input { Type = 1, Key = (ushort)vk },
-            new Input { Type = 1, Key = (ushort)vk, KeyFlags = 2 } };
+        uint flags = key == VirtualKey.Right ? 1u : 0u; // Right is an extended key on the navigation cluster.
+        var input = new[] { new Input { Type = 1, Key = (ushort)vk, KeyFlags = flags },
+            new Input { Type = 1, Key = (ushort)vk, KeyFlags = flags | 2u } };
         if (!OwnsForeground(window)) throw new InvalidOperationException("The target lost foreground before input.");
         int size = Marshal.SizeOf<Input>();
         uint sent = SendInput(2, input, size);
