@@ -113,7 +113,9 @@ public partial class App
                 await Await(() => TryFindRestRing() && TryPixel(shadowX, midY, out uint reduced) &&
                     Neutral(reduced) && Math.Abs(ColorChannel(background) - ColorChannel(reduced)) <= 2,
                     "POSTER_FOCUS_PROBE_REDUCED_PAINT");
-                if (Math.Abs(((ScaleTransform)frame.RenderTransform).ScaleX - 1) > .002 || TryFindRing(out _))
+                if (Math.Abs(((ScaleTransform)frame.RenderTransform).ScaleX - 1) > .002 ||
+                    !TryPixel(position.X - 2 / dpi, midY, out uint reducedOutside) ||
+                    !Neutral(reducedOutside) || Math.Abs(ColorChannel(background) - ColorChannel(reducedOutside)) > 3)
                     throw new InvalidOperationException("POSTER_FOCUS_PROBE_REDUCED_SCALE");
 
                 if (!sentinel.Focus(FocusState.Programmatic))
@@ -164,7 +166,7 @@ public partial class App
                     for (int step = 0; step <= 6; step++)
                     {
                         x = position.X - 4.4 * scale + step / dpi;
-                        if (x >= position.X) break;
+                        if (x > position.X - 1.2 / dpi) break; // don't round back onto the unscaled ring
                         if (TryPixel(x, midY, out uint color) && ColorChannel(color) > 216 &&
                             ColorChannel(color >> 8) > 216 && ColorChannel(color >> 16) > 216)
                             return true;
