@@ -48,6 +48,7 @@ public sealed partial class PlayerWindow : Window
         LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.XamlInitializeEnter);
 #endif
         InitializeComponent();
+        InitializePlayerChrome();
 #if VIORA_CI_LOCAL_PLAYER_STAGES
         LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.XamlInitializeReturn);
 #endif
@@ -77,14 +78,22 @@ public sealed partial class PlayerWindow : Window
         _initialSurfaceLayoutTraced = true;
         if (initialLayout) LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.FirstSurfaceLayoutEnter);
 #endif
-        // app.dart: Windows uses a 2240-wide canvas, minimum scale 0.6.
-        PreviewScale.ScaleX = PreviewScale.ScaleY = Math.Max(.6, args.NewSize.Width / 2240);
+        if (_chromeReady) LayoutPlayerChrome(args.NewSize.Width);
 #if VIORA_CI_LOCAL_PLAYER_STAGES
         if (initialLayout) LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.FirstSurfaceLayoutReturn);
 #endif
     }
 
     private async void OpenFile(object sender, RoutedEventArgs args) => await ChooseFileAsync();
+
+    private async void OpenFileAccelerator(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        // The application shortcut remains active while the visual chrome is hidden;
+        // a scoped synthetic player still cannot open an ordinary local file.
+        if (_closed || !OpenButton.IsEnabled || OpenButton.Visibility != Visibility.Visible) return;
+        args.Handled = true;
+        await ChooseFileAsync();
+    }
 
     internal Task OpenFromShellAsync(string? selectedPath, LocalHistory.Video? replay)
     {
@@ -163,7 +172,8 @@ public sealed partial class PlayerWindow : Window
         _httpsFixtureWindow = true;
         Title = "Viora · 合成样片";
         OpenButton.Visibility = Visibility.Collapsed;
-        CloseButton.Content = "返回片库";
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(CloseButton, "返回片库");
+        ToolTipService.SetToolTip(CloseButton, "返回片库");
         // No bookmark, local history, chooser access or Stop ticket.
         Start(() =>
         {
@@ -257,6 +267,7 @@ public sealed partial class PlayerWindow : Window
             Video.SetMediaPlayer(_player);
             Video.Visibility = Visibility.Visible;
             Hint.Visibility = Visibility.Collapsed;
+            SetPlayerChromeTitle(video);
             CloseButton.IsEnabled = true;
             Status.Text = "正在打开视频…";
             Log("open", "started");
@@ -370,7 +381,7 @@ public sealed partial class PlayerWindow : Window
             if (resumeSmoke is null || requestedSampleResumeMs <= 0)
 #endif
                 player.Play();
-            Status.Text = "空格 / K 暂停    ← → 或 J L 跳转    Shift + ← → 60 秒    0–9 定位    Esc 退出";
+            Status.Text = PlayerChrome.PlayingShortcutHint;
         });
 
         void Changed(MediaPlaybackSession sender, object args) => Dispatch(() =>
@@ -613,6 +624,9 @@ public sealed partial class PlayerWindow : Window
         if (_httpsResume is { Ready: false }) { e.Handled = true; return; }
 #endif
         if (_player is not { } player || !OpenButton.IsEnabled) return;
+        if (!repeat && key is (VirtualKey.Left or VirtualKey.Right or VirtualKey.Space or VirtualKey.Enter or
+            VirtualKey.K or VirtualKey.J or VirtualKey.L or VirtualKey.F or VirtualKey.M))
+            ShowPlayerChrome();
         bool arrow = key is VirtualKey.Left or VirtualKey.Right;
         if (Down(VirtualKey.Control))
         {
@@ -764,6 +778,7 @@ public sealed partial class PlayerWindow : Window
         _player = null;
         _source = null;
         _localRateOwner = null;
+        ResetPlayerChrome();
         if (player is not null)
         {
             // A failed decoder or a closing window must not prevent subsequent releases.

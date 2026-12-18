@@ -1,0 +1,92 @@
+using System;
+using System.Globalization;
+using System.IO;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Windows.Media.Playback;
+
+namespace Viora.WinUI;
+
+public sealed partial class PlayerWindow
+{
+    private DispatcherQueueTimer? _chromeTimer;
+    private bool _pointerOnHeader;
+    private bool _chromeReady;
+
+    private void InitializePlayerChrome()
+    {
+        _chromeReady = true;
+        LayoutPlayerChrome(PlayerRoot.ActualWidth);
+        _chromeTimer = DispatcherQueue.CreateTimer();
+        _chromeTimer.Interval = TimeSpan.FromSeconds(PlayerChrome.AutoHideSeconds);
+        _chromeTimer.IsRepeating = false;
+        _chromeTimer.Tick += (_, _) => HideChromeWhenPlaying();
+        // A handled transport/pointer event may still keep the desktop OSD visible.
+        PlayerRoot.AddHandler(UIElement.PointerMovedEvent,
+            new PointerEventHandler((_, _) => ShowPlayerChrome()), true);
+        PlayerHeader.PointerEntered += (_, _) => { _pointerOnHeader = true; ShowPlayerChrome(); };
+        PlayerHeader.PointerExited += (_, _) => { _pointerOnHeader = false; ShowPlayerChrome(); };
+        Status.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => SyncChromeNotice());
+        ShowPlayerChrome();
+    }
+
+    private void LayoutPlayerChrome(double width)
+    {
+        var layout = PlayerChrome.AtWidth(width);
+        PlayerHeader.Margin = new Thickness(layout.HorizontalInset, layout.TopInset, layout.HorizontalInset, 0);
+        PlayerNotice.Margin = new Thickness(layout.HorizontalInset, 0, layout.HorizontalInset, layout.NoticeBottom);
+        PlayerTitle.Margin = new Thickness(layout.TitleGap, 0, layout.TitleGap, 0);
+        PlayerTitle.FontSize = layout.TitleSize;
+        CloseButton.Width = CloseButton.Height = layout.TopButton;
+        OpenButton.MinHeight = layout.TopButton;
+        OpenButton.FontSize = PlayerClock.FontSize = Status.FontSize = ResumeNotice.FontSize = layout.StatusSize;
+        PlayerClock.Margin = new Thickness(layout.TitleGap, 0, 0, 0);
+        PreviewScale.ScaleX = PreviewScale.ScaleY = layout.SeekPreviewScale;
+    }
+
+    private void SetPlayerChromeTitle(LocalHistory.Video? video)
+    {
+        string? name = video is null ? null : Path.GetFileNameWithoutExtension(video.Title);
+        PlayerTitle.Text = string.IsNullOrWhiteSpace(name) ? PlayerChrome.IdleTitle : name;
+        SyncChromeNotice();
+        ShowPlayerChrome();
+    }
+
+    private void SyncChromeNotice() =>
+        Status.Opacity = PlayerChrome.HasVisibleNotice(Status.Text, _player is not null) ? 1 : 0;
+
+    private void ShowPlayerChrome()
+    {
+        if (_closed) return;
+        PlayerHeader.Visibility = ChromeShade.Visibility = Visibility.Visible;
+        PlayerClock.Text = DateTime.Now.ToString("HH:mm", CultureInfo.InvariantCulture);
+        _chromeTimer?.Stop();
+        if (_player != null) _chromeTimer?.Start();
+    }
+
+    private void HideChromeWhenPlaying()
+    {
+        if (_closed || _player is not { } player) return;
+        if (_pointerOnHeader || player.PlaybackSession.PlaybackState != MediaPlaybackState.Playing)
+        {
+            _chromeTimer?.Start();
+            return;
+        }
+        // Avoid collapsing a focused keyboard control. Move Back/seek input to the actual video.
+        if (PlayerHeader.XamlRoot is { } root && FocusManager.GetFocusedElement(root) is DependencyObject focus)
+        {
+            for (DependencyObject? node = focus; node is not null; node = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(node))
+                if (ReferenceEquals(node, PlayerHeader)) { _chromeTimer?.Start(); return; }
+        }
+        PlayerHeader.Visibility = ChromeShade.Visibility = Visibility.Collapsed;
+    }
+
+    private void ResetPlayerChrome()
+    {
+        _chromeTimer?.Stop();
+        _pointerOnHeader = false;
+        if (!_closed) SetPlayerChromeTitle(null);
+    }
+}
