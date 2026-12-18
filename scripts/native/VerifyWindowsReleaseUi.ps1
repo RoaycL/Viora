@@ -1206,17 +1206,61 @@ try {
 
         if ([WindowsReleaseDesktop]::GetForegroundWindow() -ne $player -or
             -not [WindowsReleaseDesktop]::Close($player, $appPid)) { throw 'Could not close the owned foreground shelf player.' }
-        $null = Wait-For 'natural return to the original Added card, with a different Recent card' 6000 {
-            if ($player -in [WindowsReleaseDesktop]::Windows() -or
-                -not (Test-OwnedHomeShelfFocus (Get-OwnedHomeShelfCard Added $sampleName) $addedId)) { return $false }
-            # Returning to Added can scroll Recent above the viewport. Verify
-            # its separately mounted exact identity without forcing focus or scroll.
-            $recentTitle = Get-OwnedHomeShelfElement $text '最近播放 · 本地'
-            $recentCard = Get-OwnedHomeShelfCard Recent $sampleName
-            if (-not $recentTitle -or -not $recentCard) { return $false }
-            $recentId = $recentCard.GetRuntimeId() -join ','
-            $recentId -and $recentId -cne $addedId -and $recentCard.Current.IsEnabled -and
-                -not $recentCard.Current.HasKeyboardFocus
+        try {
+            $null = Wait-For 'natural return to the original Added card, with a different Recent card' 6000 {
+                if ($player -in [WindowsReleaseDesktop]::Windows() -or
+                    -not (Test-OwnedHomeShelfFocus (Get-OwnedHomeShelfCard Added $sampleName) $addedId)) { return $false }
+                # Returning to Added can scroll Recent above the viewport. Verify
+                # its separately mounted exact identity without forcing focus or scroll.
+                $recentTitle = Get-OwnedHomeShelfElement $text '最近播放 · 本地'
+                $recentCard = Get-OwnedHomeShelfCard Recent $sampleName
+                if (-not $recentTitle -or -not $recentCard) { return $false }
+                $recentId = $recentCard.GetRuntimeId() -join ','
+                $recentId -and $recentId -cne $addedId -and $recentCard.Current.IsEnabled -and
+                    -not $recentCard.Current.HasKeyboardFocus
+            }
+        } catch {
+            try {
+                $originalClosed = $player -notin [WindowsReleaseDesktop]::Windows()
+                $shellFront = [WindowsReleaseDesktop]::GetForegroundWindow() -eq $shell
+                $ownedFocus = [WindowsReleaseDesktop]::OwnsLibraryKeyboard($shell, $appPid)
+                $addedNow = Get-OwnedHomeShelfCard Added $sampleName
+                $recentNow = Get-OwnedHomeShelfCard Recent $sampleName
+                $recentCaption = Get-OwnedHomeShelfElement $text '最近播放 · 本地'
+                $sameId = $false
+                $addedHasFocus = $false
+                $addedVisible = $false
+                $recentHasFocus = $false
+                $recentVisible = $false
+                $recentCanFocus = $false
+                if ($addedNow) {
+                    $sameId = ($addedNow.GetRuntimeId() -join ',') -ceq $addedId
+                    $addedHasFocus = $addedNow.Current.HasKeyboardFocus
+                    $addedVisible = -not $addedNow.Current.IsOffscreen
+                }
+                if ($recentNow) {
+                    $recentHasFocus = $recentNow.Current.HasKeyboardFocus
+                    $recentVisible = -not $recentNow.Current.IsOffscreen
+                    $recentCanFocus = $recentNow.Current.IsEnabled
+                }
+                $focusedKind = 'none'
+                $focusedNode = [Windows.Automation.AutomationElement]::FocusedElement
+                if ($focusedNode -and $focusedNode.Current.ProcessId -eq $appPid) {
+                    $focusedKind = switch -CaseSensitive ($focusedNode.Current.Name) {
+                        '打开视频' { 'open-video' }
+                        '首页' { 'home-navigation' }
+                        $sampleName { 'synthetic-card' }
+                        default { 'other-owned' }
+                    }
+                }
+                Write-Host ("Release Home shelf return: closed=$originalClosed foreground=$shellFront native-focus=$ownedFocus" +
+                    " added-exists=$([bool]$addedNow) added-same-id=$sameId added-focus=$addedHasFocus added-visible=$addedVisible" +
+                    " recent-caption=$([bool]$recentCaption) recent-exists=$([bool]$recentNow) recent-focus=$recentHasFocus" +
+                    " recent-visible=$recentVisible recent-enabled=$recentCanFocus own-target=$focusedKind")
+            } catch {
+                Write-Host 'Release Home shelf return: bounded diagnostic unavailable.'
+            }
+            throw
         }
         Write-Host 'Release Home shelves: new Recent identity observed; original exact Added focus restored without intervention'
         Close-NativeShell 'Home shell' $launchAge
