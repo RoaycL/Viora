@@ -36,7 +36,7 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
     private HttpsFixtureSource? _source;
     private Button? _versionButton;
     private Image? _previewArtwork;
-    private bool _previewArtworkOpened;
+    private string _previewArtworkStage = "NotRequested";
     private TaskCompletionSource? _frame;
     private bool _closed;
     private int _metadataRequests;
@@ -273,26 +273,30 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
         try
         {
             const Client.HomeArtworkRole role = Client.HomeArtworkRole.Backdrop;
+            _previewArtworkStage = "Requesting";
             var bytes = await _client.ReadHomeArtworkAsync(account, entry, role, token);
-            if (bytes is null || !Current()) return;
+            if (!Current()) return;
+            _previewArtworkStage = bytes is null ? "NoImage" : "Decoding";
+            if (bytes is null) return;
             var source = await HomeArtworkDecoder.DecodeAsync(bytes, role, token);
-            if (source is null || !Current()) return;
+            if (!Current()) return;
+            _previewArtworkStage = source is null ? "DecodeRejected" : "Decoded";
+            if (source is null) return;
 
             var image = _previewArtwork = new Image
             {
                 Width = 256, Height = 144, HorizontalAlignment = HorizontalAlignment.Left, IsHitTestVisible = false,
                 Stretch = Microsoft.UI.Xaml.Media.Stretch.UniformToFill,
             };
-            image.ImageOpened += (_, _) =>
-            {
-                if (Current() && ReferenceEquals(_previewArtwork, image)) _previewArtworkOpened = true;
-            };
             image.Source = source;
             _versions.Children.Add(image);
+            _previewArtworkStage = "Mounted";
         }
         catch (OperationCanceledException) when (!Current()) { }
-        catch (Client.Failure)
+        catch (Client.Failure failure)
         {
+            if (IsActive(token) && ReferenceEquals(_version, version))
+                _previewArtworkStage = failure.Code.ToString();
             // Optional fixture art cannot silently overwrite the selected
             // item's error/status or prevent opening its playback choices.
         }
@@ -400,7 +404,7 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
         _version = null;
         _versionButton = null;
         _previewArtwork = null;
-        _previewArtworkOpened = false;
+        _previewArtworkStage = "NotRequested";
         _resumeItem = _continueChoice = _startChoice = null;
         _versions.Children.Clear();
     }
@@ -414,6 +418,42 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
             if (!_closed && _player is null && control.IsLoaded && _pending?.Token == token)
                 control.Focus(FocusState.Programmatic);
         });
+    }
+
+    private async Task VerifyFixtureBackdropPixelsAsync()
+    {
+        // SoftwareBitmapSource does not reliably signal ImageOpened. Sample
+        // the actual XAML output, not its assigned source or fetched bytes.
+        var wait = System.Diagnostics.Stopwatch.StartNew();
+        var capture = new Microsoft.UI.Xaml.Media.Imaging.RenderTargetBitmap();
+        string observation = "not laid out";
+        while (!_closed && wait.Elapsed < TimeSpan.FromSeconds(6))
+        {
+            if (_previewArtwork is { IsLoaded: true, ActualWidth: > 0, ActualHeight: > 0 } image)
+            {
+                await capture.RenderAsync(image, 32, 18);
+                int width = capture.PixelWidth, height = capture.PixelHeight;
+                if (width >= 4 && height >= 4)
+                {
+                    var pixels = await capture.GetPixelsAsync();
+                    if (!ReferenceEquals(image, _previewArtwork)) break;
+                    using var reader = Windows.Storage.Streams.DataReader.FromBuffer(pixels);
+                    var bgra = new byte[checked((int)pixels.Length)];
+                    reader.ReadBytes(bgra);
+                    if (bgra.Length == checked(width * height * 4))
+                    {
+                        int left = ((height / 2) * width + width / 4) * 4;
+                        int right = ((height / 2) * width + width * 3 / 4) * 4;
+                        bool blue = bgra[left] > 145 && bgra[left + 1] < 130 && bgra[left + 2] < 65 && bgra[left + 3] > 245;
+                        bool teal = bgra[right] < 150 && bgra[right + 1] > 145 && bgra[right + 2] < 65 && bgra[right + 3] > 245;
+                        if (blue && teal) return;
+                        observation = $"pixels {width}×{height}: blue={blue}, teal={teal}";
+                    }
+                }
+            }
+            await Task.Delay(60);
+        }
+        throw new TimeoutException($"Decoded HTTPS backdrop on selected shell item: {_previewArtworkStage}; {observation}.");
     }
 
     internal async Task VerifyAsync()
@@ -459,8 +499,7 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
         if (_player is not null || _metadataRequests != 0) throw new InvalidOperationException("Browsing started playback.");
         if (_launch.InShell)
         {
-            await Until("decoded HTTPS backdrop on the selected shell item", () =>
-                _previewArtworkOpened && _previewArtwork is { IsLoaded: true, ActualWidth: > 0, ActualHeight: > 0 });
+            await VerifyFixtureBackdropPixelsAsync();
             Console.WriteLine("viora_https_winui_artwork_loaded=passed");
         }
         Click(_versionButton!);
