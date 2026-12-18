@@ -73,7 +73,7 @@ internal sealed partial class ShellWindow
         Viewbox Glyph, ScaleTransform Scale);
 
     private sealed record WelcomePage(ScrollViewer Scroll, Grid Hero, StackPanel Copy, Border Badge,
-        TextBlock Tag, TextBlock Title, TextBlock Description, StackPanel Actions, WelcomeAction Add,
+        TextBlock Tag, TextBlock Title, TranslateTransform TitleOffset, TextBlock Description, StackPanel Actions, WelcomeAction Add,
         WelcomeAction Tmdb, StackPanel Offline, TextBlock OfflineTitle, TextBlock OfflineNote,
         StackPanel Local, TextBlock LocalLabel, Button Open);
 
@@ -136,11 +136,14 @@ internal sealed partial class ShellWindow
         var copy = new StackPanel { HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Bottom };
         var tag = new TextBlock { Text = "开始使用", FontFamily = BodyFont, Foreground = White, CharacterSpacing = 50 };
         var badge = new Border { Child = tag, Background = WelcomeBadge, HorizontalAlignment = HorizontalAlignment.Left };
+        var titleOffset = new TranslateTransform();
         var title = new TextBlock
         {
             Text = "欢迎使用 Viora", FontFamily = ChromeBold, FontWeight = new() { Weight = 900 },
-            Foreground = White, CharacterSpacing = 54, TextWrapping = TextWrapping.Wrap,
+            // DirectWrite advances differ from Skia even at the same MiSans size.
+            Foreground = White, CharacterSpacing = 38, TextWrapping = TextWrapping.Wrap,
             LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+            RenderTransform = titleOffset,
         };
         var description = new TextBlock
         {
@@ -196,7 +199,7 @@ internal sealed partial class ShellWindow
             Content = stack, HorizontalContentAlignment = HorizontalAlignment.Stretch,
             HorizontalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
         };
-        _welcome = new WelcomePage(scroll, hero, copy, badge, tag, title, description, actions, add, tmdb,
+        _welcome = new WelcomePage(scroll, hero, copy, badge, tag, title, titleOffset, description, actions, add, tmdb,
             offline, offlineTitle, offlineNote, local, localLabel, open);
         _view.Children.Add(scroll);
         MountHomeRows(stack);
@@ -263,6 +266,8 @@ internal sealed partial class ShellWindow
         home.Title.FontSize = ShellHomeLayout.Title * s;
         home.Title.LineHeight = ShellHomeLayout.Title * s;
         home.Title.Margin = new Thickness(0, 22 * s, 0, 22 * s);
+        // Align the painted baseline without moving the badge, actions or shelves.
+        home.TitleOffset.Y = 11 * s;
         home.Description.FontSize = ShellHomeLayout.Body * s;
         home.Description.LineHeight = ShellHomeLayout.Body * 1.7 * s;
         home.Actions.Margin = new Thickness(0, 40 * s, 0, 0);
