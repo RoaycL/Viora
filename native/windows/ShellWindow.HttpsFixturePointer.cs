@@ -89,21 +89,35 @@ internal sealed partial class ShellWindow
             if (args.Key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down or
                 VirtualKey.Home or VirtualKey.End) ResolveAfterNativeNavigation();
         };
-        Windows.Foundation.TypedEventHandler<UIElement, GettingFocusEventArgs> nativeFocus = (_, args) =>
+        EventHandler<GettingFocusEventArgs> nativeFocus = (_, args) =>
         {
-            if (args.InputDevice == FocusInputDeviceKind.Keyboard && args.FocusState != FocusState.Programmatic)
-                ResolveAfterNativeNavigation();
+            if (!CanPaintFixtureBackdrop(backdrop) || args.NewFocusedElement is not DependencyObject next ||
+                !IsDescendant(next, _root)) return;
+            bool tabMove = (args.Direction is FocusNavigationDirection.Next or FocusNavigationDirection.Previous) &&
+                FixtureHomeTabIsDown();
+            if (!tabMove && (args.InputDevice != FocusInputDeviceKind.Keyboard || args.FocusState == FocusState.Programmatic))
+                return;
+            // If an actual Tab is leaving the deck, cancel immediately during
+            // focus negotiation so no timer/completion can beat its arrival.
+            // A redirected native transaction is reconciled after it settles.
+            if (tabMove && Array.IndexOf(targets, next as Button) < 0)
+                TransferFixtureKeyboardOwnership(backdrop, -1);
+            ResolveAfterNativeNavigation();
         };
         _root.AddHandler(UIElement.PreviewKeyDownEvent, keyboard, handledEventsToo: true);
-        _root.GettingFocus += nativeFocus;
+        FocusManager.GettingFocus += nativeFocus;
         return () =>
         {
-            _root.GettingFocus -= nativeFocus;
+            FocusManager.GettingFocus -= nativeFocus;
             _root.RemoveHandler(UIElement.PreviewKeyDownEvent, keyboard);
             _root.RemoveHandler(UIElement.PointerMovedEvent, motion);
             _root.PointerExited -= exit;
         };
     }
+
+    private static bool FixtureHomeTabIsDown() =>
+        (InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Tab) &
+            Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;
 
     private void TransferFixtureKeyboardOwnership(FixtureBackdrop backdrop, int index)
     {
@@ -271,9 +285,17 @@ internal sealed partial class ShellWindow
         await HoverForKeyboardTakeover();
         if (preview.Working || !ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[0]))
             throw new TimeoutException("The queued pointer Tab probe was not on its original keyboard poster.");
-        SendFixtureHomeBackwardTab();
+        var tabTrace = new System.Collections.Generic.List<string>();
+        long revisionBeforeTab = preview.InputRevision;
+        EventHandler<GettingFocusEventArgs> traceTab = (_, args) =>
+        {
+            if (tabTrace.Count < 8 && args.NewFocusedElement is DependencyObject next && IsDescendant(next, _root))
+                tabTrace.Add($"{args.Direction}/{args.InputDevice}/{args.FocusState}/down={FixtureHomeTabIsDown()}");
+        };
+        FocusManager.GettingFocus += traceTab;
         try
         {
+            SendFixtureHomeBackwardTab();
             await wait("real backward Tab from poster to non-card", () =>
             {
                 var focus = FocusManager.GetFocusedElement(home.XamlRoot);
@@ -287,8 +309,10 @@ internal sealed partial class ShellWindow
             var focus = FocusManager.GetFocusedElement(home.XamlRoot);
             throw new TimeoutException($"The native backward Tab did not retire its poster's pointer generation " +
                 $"(card={focus is Button button && buttons.Contains(button)}, focusType={focus?.GetType().Name}, away={preview.KeyboardOutsideCards}, " +
-                $"pointer={preview.PointerMode}, work={preview.Working}, due={preview.Timing.TimeUntilNextEvent.HasValue}).");
+                $"pointer={preview.PointerMode}, work={preview.Working}, due={preview.Timing.TimeUntilNextEvent.HasValue}, " +
+                $"revision={revisionBeforeTab}->{preview.InputRevision}, transactions=[{string.Join(',', tabTrace)}]).");
         }
+        finally { FocusManager.GettingFocus -= traceTab; }
         if (!buttons[1].Focus(FocusState.Programmatic))
             throw new TimeoutException("Programmatic focus restore did not reach its decoy.");
         await Task.Delay(260);
