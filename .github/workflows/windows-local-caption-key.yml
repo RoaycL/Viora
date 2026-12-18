@@ -1,0 +1,42 @@
+name: Windows owned local caption key proof
+on:
+  push:
+    branches: [native/windows-player-captions-key-v2-ci]
+permissions:
+  contents: read
+jobs:
+  native-caption-key:
+    if: github.repository == 'RoaycL/Viora'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Select tested .NET SDK and build the pinned Rust runtime
+        shell: pwsh
+        run: |
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+      - name: Build real WinUI Debug window with the owned fixture
+        run: dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
+      - name: Exercise routed C and live WinRT modes on the disposable desktop
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifyCaptionKeyWindow.cs -- --window $app
+      - name: Preserve existing default caption and manual selection behavior
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifySubtitles.cs -- native/core/target/release/viora_core.dll --window $app

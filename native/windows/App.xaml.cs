@@ -27,6 +27,11 @@ public partial class App : Application
             RunPlaybackRateSmoke();
             return;
         }
+        if (System.Environment.GetEnvironmentVariable("VIORA_DEBUG_CAPTION_KEY_SMOKE") == "1")
+        {
+            RunCaptionKeySmoke();
+            return;
+        }
         if (System.Environment.GetEnvironmentVariable("VIORA_DEBUG_SUBTITLE_SMOKE") == "1")
         {
             RunSubtitleSmoke();
