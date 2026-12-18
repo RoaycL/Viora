@@ -2,11 +2,14 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Windows.Media.Core;
@@ -37,6 +40,7 @@ public partial class App
             window.Activate();
             await window.VerifyPlaybackRateKeysAsync(bytes);
             Console.WriteLine("viora_winui_debug_local_rate_routed=passed");
+            Console.WriteLine("viora_winui_debug_local_osd_indicators=passed");
         }
         catch (Exception error)
         {
@@ -106,6 +110,69 @@ public sealed partial class PlayerWindow
             finally { Video.RemoveHandler(UIElement.PreviewKeyDownEvent, observer); }
         }
 
+        async Task CheckMountedVolume(MediaPlayer owner)
+        {
+            double originalVolume = owner.Volume;
+            bool wasMuted = owner.IsMuted;
+            try
+            {
+                foreach (var (volume, muted, slider, glyph, name) in new[]
+                    {
+                        (0d, false, 0d, "\uE74F", "静音"),
+                        (.01d, false, 1d, "\uE993", "静音"),
+                        (.49d, false, 49d, "\uE993", "静音"),
+                        (.50d, false, 50d, "\uE767", "静音"),
+                        (.9d, true, 0d, "\uE74F", "取消静音"),
+                        (.9d, false, 90d, "\uE767", "静音"),
+                    })
+                {
+                    owner.Volume = volume;
+                    owner.IsMuted = muted;
+                    ShowPlayerChrome();
+                    await Wait($"mounted volume {volume} mute={muted}", () => PlayerBottom is
+                        { IsLoaded: true, Visibility: Visibility.Visible, ActualWidth: > 0 } &&
+                        OverlayMuteSymbol is { IsLoaded: true, ActualWidth: > 0 } &&
+                        OverlayMuteSymbol.Glyph == glyph &&
+                        AutomationProperties.GetName(OverlayMute) == name &&
+                        Math.Abs(OverlayVolume.Value - slider) < .01);
+                    if (!ReferenceEquals(_player, owner) || !Rate(owner.Volume, volume) || owner.IsMuted != muted)
+                        throw new InvalidOperationException("Refreshing the volume indicator modified the source volume/mute.");
+                }
+            }
+            finally { owner.Volume = originalVolume; owner.IsMuted = wasMuted; }
+        }
+
+        async Task<OverlayRateMenu> CheckMountedRateMenu(MediaPlayer owner, string expected, bool keep = false)
+        {
+            if (!ReferenceEquals(owner, _player) || AutomationProperties.GetName(OverlayRate) != "倍速")
+                throw new InvalidOperationException("Rate menu test lost the real local source or button name.");
+            ShowPlayerChrome();
+            OpenOverlayRate(OverlayRate, new RoutedEventArgs());
+            var presentation = _overlayRateMenu ?? throw new InvalidOperationException("The actual rate flyout was not opened.");
+            if (!ReferenceEquals(presentation.Owner, owner))
+                throw new InvalidOperationException("Rate flyout was assigned to another source.");
+            var rows = presentation.Flyout.Items.OfType<MenuFlyoutItem>().ToArray();
+            string[] labels = ["0.5x", "0.75x", "1x", "1.25x", "1.5x", "2x", "3x"];
+            if (!rows.Select(row => AutomationProperties.GetName(row)).SequenceEqual(labels))
+                throw new InvalidOperationException("The rate menu changed existing choices or their accessible names.");
+            var selected = rows.Single(row => AutomationProperties.GetName(row) == expected);
+            await Wait("marked rate choice in the mounted flyout", () => selected.IsLoaded &&
+                Video.XamlRoot is { } root && VisualTreeHelper.GetOpenPopupsForXamlRoot(root).Count > 0);
+            if (rows.Count(row => row.Text.EndsWith("  ✓", StringComparison.Ordinal)) != 1 ||
+                rows.Count(row => AutomationProperties.GetItemStatus(row) == "当前倍速") != 1 ||
+                AutomationProperties.GetItemStatus(selected) != "当前倍速" || selected.Text != expected + "  ✓" ||
+                PlayerChrome.RateChoiceLabel(owner.PlaybackSession.PlaybackRate) != expected)
+                throw new InvalidOperationException("Exactly one applied source rate must be marked, not a requested or inherited one.");
+            if (!keep)
+            {
+                presentation.Flyout.Hide();
+                await Wait("the native rate menu closed", () => _overlayRateMenu is null &&
+                    Video.XamlRoot is { } root && VisualTreeHelper.GetOpenPopupsForXamlRoot(root).Count == 0);
+                if (!Video.Focus(FocusState.Keyboard)) throw new InvalidOperationException("Could not refocus the video.");
+            }
+            return presentation;
+        }
+
         using var firstStream = new MemoryStream(bytes, writable: false).AsRandomAccessStream();
         using var secondStream = new MemoryStream(bytes, writable: false).AsRandomAccessStream();
         try
@@ -127,6 +194,8 @@ public sealed partial class PlayerWindow
             try
             {
                 await Key(VirtualKey.K, "routed K pauses", () => session.PlaybackState == MediaPlaybackState.Paused);
+                await CheckMountedVolume(player);
+                await CheckMountedRateMenu(player, "1x");
                 var pausedAt = session.Position;
                 int before = Volatile.Read(ref changed);
                 await Key((VirtualKey)0xDD, "routed ] sets 1.25x while paused", () =>
@@ -152,11 +221,17 @@ public sealed partial class PlayerWindow
             }
             finally { session.PlaybackRateChanged -= OnRateChanged; }
 
-            var reopened = Open(secondStream); // Real Start disposes the old generation.
+            var outgoingMenu = await CheckMountedRateMenu(player, "1.25x", keep: true);
+            var reopened = Open(secondStream); // Real Start disposes the old generation and its open rate flyout.
             var fresh = reopened.PlaybackSession;
             await Wait("fresh local source starts at 1x", () => !ReferenceEquals(reopened, player) &&
                 firstGeneration.Closed && _progress is { Started: true } && !ReferenceEquals(_progress, firstGeneration) &&
                 fresh.PlaybackState == MediaPlaybackState.Playing && Rate(fresh.PlaybackRate, 1));
+            await Wait("no stale popup survives source replacement", () => _overlayRateMenu is null &&
+                Video.XamlRoot is { } root && VisualTreeHelper.GetOpenPopupsForXamlRoot(root).Count == 0);
+            var incomingMenu = await CheckMountedRateMenu(reopened, "1x");
+            if (ReferenceEquals(outgoingMenu, incomingMenu))
+                throw new InvalidOperationException("A new player inherited the old rate presentation.");
         }
         finally { Stop(); }
     }

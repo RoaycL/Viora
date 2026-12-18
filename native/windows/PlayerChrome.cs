@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 
 namespace Viora.WinUI;
 
@@ -28,6 +29,19 @@ internal readonly record struct PlayerChrome(
         return new(96 * scale, 54 * scale, 32 * scale, 64 * scale,
             16 * scale, 22 * scale, 42 * scale, scale);
     }
+
+    // v0.17.8 uses the off glyph for mute OR exactly zero, low below 50%.
+    // Segoe MDL2: Mute, Volume1 (one wave), and the existing Volume glyph.
+    internal static string VolumeGlyph(double volume, bool muted) =>
+        muted || volume == 0 ? "\uE74F" : volume < .5 ? "\uE993" : "\uE767";
+
+    internal static string RateChoiceLabel(double rate) =>
+        rate.ToString("0.##", CultureInfo.InvariantCulture) + "x";
+
+    // These available steps are exactly representable. An unlisted backend
+    // rate has no selection; rounding or marking the requested rate lies.
+    internal static string RateChoiceText(string label, double rate, double applied) =>
+        rate == applied ? label + "  ✓" : label;
 
     internal static bool HasVisibleNotice(string text, bool hasPlayer) =>
         !hasPlayer || !string.Equals(text, PlayingShortcutHint, StringComparison.Ordinal);
