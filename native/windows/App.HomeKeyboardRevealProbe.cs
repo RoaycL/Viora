@@ -155,8 +155,7 @@ public partial class App
                 await Await(() => scroll.VerticalOffset > beforeWheel + 4 && IsFocused(first),
                     "Manual wheel was swallowed or stole focus.");
                 Console.WriteLine(FormattableString.Invariant(
-                    $"VIORA_HOME_REVEAL {width}x{height} viewport={scroll.ViewportHeight:F3} extent={scroll.ExtentHeight:F3} max={scroll.ScrollableHeight:F3} " +
-                    $"row1 expected={expected:F3} observed={measured:F3} row2={row2:F3} animatedMs={animatedMs:F1} reducedMs={reducedMs:F1} exactFocus=yes cancel=yes wheel=yes"));
+                    $"VIORA_HOME_REVEAL {width}x{height} viewport={scroll.ViewportHeight:F3} extent={scroll.ExtentHeight:F3} max={scroll.ScrollableHeight:F3} row1 expected={expected:F3} observed={measured:F3} row2={row2:F3} animatedMs={animatedMs:F1} reducedMs={reducedMs:F1} exactFocus=yes cancel=yes wheel=yes"));
 
                 // Retire a real nonzero Home then mount an entirely new owner.
                 view.CancelFixtureKeyboardReveal();
