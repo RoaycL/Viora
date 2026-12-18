@@ -1,7 +1,8 @@
 Google Material Design Icons — https://github.com/google/material-design-icons
 Upstream revision 10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7.
 
-Windows rail vectors adapted into native/windows/App.xaml from the following
+Windows rail and player vectors adapted into native/windows/App.xaml and
+native/windows/PlayerWindow.xaml from the following
 official 24px SVGs. The visible path coordinates and fill rule are retained:
 the transparent canvas path was omitted, command spacing normalized, and a
 24×24 WinUI Path viewport specified. No raster image or icon font is bundled.
@@ -12,6 +13,8 @@ the transparent canvas path was omitted, command spacing normalized, and a
   Icons.history_rounded: src/action/history/materialiconsround/24px.svg
   Icons.download_rounded: src/file/download/materialiconsround/24px.svg
   Icons.settings_outlined: src/action/settings/materialiconsoutlined/24px.svg
+  Icons.play_arrow_rounded: src/av/play_arrow/materialiconsround/24px.svg
+  Icons.pause_rounded: src/av/pause/materialiconsround/24px.svg
 
 The unmodified upstream Apache 2.0 license text follows.
 

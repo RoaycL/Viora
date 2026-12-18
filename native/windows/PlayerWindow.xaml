@@ -98,7 +98,16 @@
                 </Grid.ColumnDefinitions>
                 <Button x:Name="OverlayPlay" Click="ToggleOverlayPlay" Padding="0"
                         AutomationProperties.Name="播放" AutomationProperties.AutomationId="VioraLocalPlay" Background="Transparent" BorderThickness="0" Foreground="White">
-                    <FontIcon x:Name="OverlayPlaySymbol" Glyph="&#xE768;" />
+                    <!-- Official Material round paths; see Assets/Icons/MaterialIcons-LICENSE.txt.
+                         Keep their 24-unit optical box; the enclosing Button remains unchanged. -->
+                    <Viewbox x:Name="OverlayPlayIcon" IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw">
+                        <Canvas Width="24" Height="24">
+                            <Path x:Name="OverlayPlayFill" Fill="{Binding Foreground, ElementName=OverlayPlay}"
+                                  Data="M 8,6.82 v 10.36 c 0,0.79 0.87,1.27 1.54,0.84 l 8.14,-5.18 c 0.62,-0.39 0.62,-1.29 0,-1.69 L 9.54,5.98 C 8.87,5.55 8,6.03 8,6.82 Z" />
+                            <Path x:Name="OverlayPauseFill" Fill="{Binding Foreground, ElementName=OverlayPlay}" Visibility="Collapsed"
+                                  Data="M 8,19 c 1.1,0 2,-0.9 2,-2 V 7 c 0,-1.1 -0.9,-2 -2,-2 s -2,0.9 -2,2 v 10 c 0,1.1 0.9,2 2,2 Z m 6,-12 v 10 c 0,1.1 0.9,2 2,2 s 2,-0.9 2,-2 V 7 c 0,-1.1 -0.9,-2 -2,-2 s -2,0.9 -2,2 Z" />
+                        </Canvas>
+                    </Viewbox>
                 </Button>
                 <Button x:Name="OverlayMute" Grid.Column="1" Click="ToggleOverlayMute" Padding="0"
                         AutomationProperties.Name="静音" Background="Transparent" BorderThickness="0" Foreground="White">
