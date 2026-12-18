@@ -7,7 +7,7 @@ if ($PSVersionTable.PSEdition -cne 'Desktop' -or -not [Environment]::UserInterac
     (Get-Process -Id $PID).SessionId -le 0 -or $env:GITHUB_ACTIONS -cne 'true' -or
     $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
     $env:GITHUB_REPOSITORY -cne 'RoaycL/Viora' -or $env:GITHUB_EVENT_NAME -cne 'push' -or
-    $env:GITHUB_REF -cne 'refs/heads/native/review-windows-populated-home-032f4' -or
+    $env:GITHUB_REF -cne 'refs/heads/native/review-windows-populated-native-032f4' -or
     $env:GITHUB_JOB -cne 'populated-home') { throw 'This test only supports the exact isolated hosted Windows job.' }
 
 $legacySha = 'bff4dbf6e10d79bee4f220e919477af76dce3feb'
@@ -87,6 +87,12 @@ if ($Phase -ceq 'Prepare') {
         }
         Invoke(buttons[2]);
 '@
+    $src = Replace-Exact $src '        await WaitFor("fixture titles in both catalog pages on Home", () =>' @'
+        if (System.Environment.GetEnvironmentVariable("VIORA_MATCHED_HOME_SYNC") is { } activation)
+            System.IO.File.WriteAllText(System.IO.Path.Combine(activation, "winui-home-started"),
+                System.Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        await WaitFor("fixture titles in both catalog pages on Home", () =>
+'@
     [IO.File]::WriteAllText($homeSourceFile, $src, $utf8)
     $cases = Join-Path $Native 'native\windows\tests\HttpsFixtureWindowCases.cs'
     $src = [IO.File]::ReadAllText($cases, $utf8)
@@ -101,7 +107,7 @@ if ($Phase -ceq 'Prepare') {
             {
                 start.Environment.Clear();
                 foreach (string key in new[] { "SystemRoot", "SystemDrive", "windir", "PATH", "PATHEXT",
-                    "COMSPEC", "USERNAME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "ALLUSERSPROFILE",
+                    "COMSPEC", "USERNAME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "ALLUSERSPROFILE", "DOTNET_ROOT", "DOTNET_ROOT_X64",
                     "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "CommonProgramFiles", "CommonProgramFiles(x86)",
                     "GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "RUNNER_OS", "GITHUB_REPOSITORY" })
                     if (Environment.GetEnvironmentVariable(key) is { } value) start.Environment[key] = value;
@@ -136,7 +142,9 @@ foreach ($folder in @($sync,$out)) {
 Add-Type -Path @((Join-Path $PSScriptRoot 'WindowsReleaseDesktop.cs'),
     (Join-Path $PSScriptRoot 'WindowsExactEmptyHome.cs')) -ReferencedAssemblies @('System.dll','System.Core.dll','System.Drawing.dll')
 Add-Type -AssemblyName System.Drawing
-function Wait-ReadyPid([string]$File, $Controller, [int]$Seconds) {
+function Wait-ReadyPid([string]$File, $Controller, [int]$Seconds, [string]$ExpectedExe) {
+    $started = Join-Path $sync 'winui-home-started'
+    $activationTried = $false
     $age = [Diagnostics.Stopwatch]::StartNew()
     while ($age.Elapsed.TotalSeconds -lt $Seconds) {
         $Controller.Refresh()
@@ -144,6 +152,22 @@ function Wait-ReadyPid([string]$File, $Controller, [int]$Seconds) {
         if (Test-Path -LiteralPath $File -PathType Leaf) {
             $id = [IO.File]::ReadAllText($File).Trim()
             if ($id -cmatch '^[1-9][0-9]{0,8}$') { return [int]$id }
+        }
+        if (-not $activationTried -and (Test-Path -LiteralPath $started -PathType Leaf)) {
+            $knownPid = [IO.File]::ReadAllText($started).Trim()
+            if ($knownPid -cmatch '^[1-9][0-9]{0,8}$') {
+                $process = Get-Process -Id ([int]$knownPid) -ErrorAction SilentlyContinue
+                if ($null -ne $process -and [string]::Equals($process.Path,$ExpectedExe,[StringComparison]::OrdinalIgnoreCase)) {
+                    try {
+                        $owned = @([WindowsReleaseDesktop]::Windows() | Where-Object { [WindowsReleaseDesktop]::Owns($_,$process.Id) })
+                        if ($owned.Count -eq 1) {
+                            $activationTried = $true
+                            [void][WindowsReleaseDesktop]::SetForegroundWindow($owned[0])
+                            Write-Host 'VIORA_NATIVE_MATCHED_CAPTURE: exact owned fixture window arrived'
+                        }
+                    } finally { $process.Dispose() }
+                }
+            }
         }
         Start-Sleep -Milliseconds 125
     }
@@ -198,31 +222,6 @@ function Save-OwnedPair([Diagnostics.Process]$Owner, [string]$Title, [string]$La
 }
 $desktop = [WindowsExactEmptyHome+CaptureDesktop]::new()
 try {
-    $legacyBuild = Join-Path $Stable 'build\windows\x64\runner\Release'
-    $legacyExe = Join-Path $legacyBuild 'Viora.exe'
-    $profile = Join-Path $sync 'flutter-profile'
-    if (-not (Test-Path -LiteralPath $legacyExe -PathType Leaf)) { throw 'Expected the legacy alternate UI fixture.' }
-    $legacy = [WindowsReleaseDesktop+Launch]::new($legacyExe,$legacyBuild,$profile)
-    try {
-        $owner = $legacy.Process
-        $profileTemp = Join-Path $profile 'Temp'
-        try { $fixturePid = Wait-ReadyPid (Join-Path $profileTemp 'flutter-home-ready') $owner 25 }
-        catch {
-            $seen = @('fixture-started','home-mounted','focus-selected','art-request-rejected','owned-art-served' |
-                Where-Object { Test-Path -LiteralPath (Join-Path $profileTemp $_) })
-            Write-Host "VIORA_LEGACY_FIXTURE_STAGES: $($seen -join ',')"
-            throw
-        }
-        if ($fixturePid -ne $owner.Id) { throw 'Wrong legacy fixture PID.' }
-        Save-OwnedPair $owner 'Viora' 'flutter' $legacySha
-        [IO.File]::WriteAllText((Join-Path $profileTemp 'flutter-home-done'),'captured')
-        if ((Wait-ReadyPid (Join-Path $profileTemp 'flutter-home-confirmed') $owner 6) -ne $owner.Id) {
-            throw 'Expected the same legacy selected item after both captures.'
-        }
-        [void]$owner.CloseMainWindow()
-        [void]$owner.WaitForExit(3000)
-    } finally { $legacy.Dispose() }
-
     $nativeApp = Join-Path $Native 'native\windows\bin\x64\Debug\net10.0-windows10.0.26100.0\win-x64\Viora.Native.Windows.exe'
     if (-not (Test-Path -LiteralPath $nativeApp -PathType Leaf)) { throw 'Expected the exact native Debug fixture.' }
     $env:VIORA_MATCHED_HOME_SYNC = $sync
@@ -231,10 +230,10 @@ try {
     $stdout = Join-Path $sync 'native.stdout'
     $stderr = Join-Path $sync 'native.stderr'
     $options = @{ FilePath=(Get-Command dotnet).Source; ArgumentList=$fixtureArguments; PassThru=$true;
-        WorkingDirectory=$Native; RedirectStandardOutput=$stdout; RedirectStandardError=$stderr }
+        WorkingDirectory=$Native; NoNewWindow=$true; RedirectStandardOutput=$stdout; RedirectStandardError=$stderr }
     $controller = Start-Process @options
     try {
-        $fixturePid = Wait-ReadyPid (Join-Path $sync 'winui-home-ready') $controller 120
+        $fixturePid = Wait-ReadyPid (Join-Path $sync 'winui-home-ready') $controller 120 $nativeApp
         $owner = Get-Process -Id $fixturePid
         try {
             if (-not [string]::Equals($owner.Path,$nativeApp,[StringComparison]::OrdinalIgnoreCase)) {
@@ -248,6 +247,15 @@ try {
             @([IO.File]::ReadAllLines($stdout) | Where-Object { $_ -ceq 'viora_https_winui_home_handoff_jellyfin=passed' }).Count -ne 1) {
             throw 'The original native TLS/ownership fixture did not pass after its screenshot.'
         }
+    } catch {
+        $logs = @(@($stdout,$stderr) | ForEach-Object {
+            if (Test-Path -LiteralPath $_ -PathType Leaf) { [IO.File]::ReadAllText($_) }
+        }) -join [char]10
+        $known = @([regex]::Matches($logs,
+            '(?m)^viora_[a-z0-9_]+=passed\r?$|[A-Z]{2,6}\d{4,5}(?=[:\s])|Unhandled exception\. System\.[A-Za-z]+Exception|Hosted HTTPS fixture window failed \(provider 2, shell-home-smoke, exit=0x[0-9A-F]{8}, proof=\d+|Synthetic HTTPS window failed: (?:\w+Exception|[a-zA-Z -]{8,80})') |
+            ForEach-Object { $_.Value.Trim() } | Sort-Object -Unique)
+        Write-Host "VIORA_NATIVE_MATCHED_FAILURE_STAGES: $($known -join '; ')"
+        throw
     } finally {
         $controller.Refresh()
         if (-not $controller.HasExited) { [void]$controller.WaitForExit(20000) }
@@ -255,9 +263,9 @@ try {
         $controller.Dispose()
         Remove-Item Env:\VIORA_MATCHED_HOME_SYNC -ErrorAction SilentlyContinue
     }
-    if ($manifest.Count -ne 4 -or @($manifest.file_sha256 | Sort-Object -Unique).Count -ne 4) {
-        throw 'Expected exactly four distinct full-client screenshots.'
+    if ($manifest.Count -ne 2 -or @($manifest.file_sha256 | Sort-Object -Unique).Count -ne 2) {
+        throw 'Expected two distinct native full-client screenshots.'
     }
-    ConvertTo-Json -InputObject ([ordered]@{ scenario='populated-home-third-selected-no-progress'; images=$manifest }) -Depth 5 |
+    ConvertTo-Json -InputObject ([ordered]@{ scenario='populated-home-third-selected-no-progress'; counterpart_run=50373550132; counterpart_artifact=17261636093; images=$manifest }) -Depth 5 |
         Set-Content -LiteralPath (Join-Path $out 'populated-home-capture.json') -Encoding ASCII
 } finally { $desktop.Dispose() }
