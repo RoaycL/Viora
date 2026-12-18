@@ -320,20 +320,32 @@ internal object SubtitleShortcutSmoke {
             val gear = checkNotNull(video.findViewById<android.view.View>(androidx.media3.ui.R.id.exo_settings))
             val route = ArrayList<String>(4)
             var downs = 0
+            var rights = 0
             repeat(4) {
-                if (!ui {
-                    val focused = gear.isFocused
-                    route.add(settingsFocus(activity, video, player, gear))
-                    focused
-                }) {
-                    downs++
-                    press(KeyEvent.KEYCODE_DPAD_DOWN)
+                val routeKey = ui {
+                    val key = when {
+                        gear.isFocused -> null
+                        validated && rights == 0 && video.player === player &&
+                            hasSettingsRightNeighbor(activity, video, gear) -> KeyEvent.KEYCODE_DPAD_RIGHT
+                        else -> KeyEvent.KEYCODE_DPAD_DOWN
+                    }
+                    val planned = when (key) {
+                        null -> "AlreadyFocused"
+                        KeyEvent.KEYCODE_DPAD_RIGHT -> "Right"
+                        else -> "Down"
+                    }
+                    route.add("next=$planned " + settingsFocus(activity, video, player, gear))
+                    key
+                }
+                if (routeKey != null) {
+                    if (routeKey == KeyEvent.KEYCODE_DPAD_RIGHT) rights++ else downs++
+                    press(routeKey)
                 }
             }
             var firstWait: String? = null
             var lastWait: String? = null
             await("D-pad reached existing Media3 settings", {
-                "; downs=$downs slots=$route firstWait=$firstWait lastWait=$lastWait"
+                "; downs=$downs rights=$rights slots=$route firstWait=$firstWait lastWait=$lastWait"
             }) {
                 val reached = gear.isFocused && gear.isShown
                 if (!reached) {
@@ -353,6 +365,17 @@ internal object SubtitleShortcutSmoke {
             press(KeyEvent.KEYCODE_BACK)
             await("existing Media3 popup closed") { !popup() }
         }
+
+        // DOWN normally enters the controls; move horizontally only across the live CC/settings neighbor.
+        private fun hasSettingsRightNeighbor(activity: android.app.Activity, video: PlayerView, gear: View) =
+            runCatching {
+                if (!activity.hasWindowFocus() || !video.hasWindowFocus() || !gear.isShown || gear.isFocused) {
+                    return@runCatching false
+                }
+                val subtitle = video.findViewById<View>(androidx.media3.ui.R.id.exo_subtitle) ?: return@runCatching false
+                subtitle.isShown && subtitle.isFocused && video.findFocus() === subtitle &&
+                    subtitle.focusSearch(View.FOCUS_RIGHT) === gear
+            }.getOrDefault(false)
 
         // Read only from the existing gear checks. No view IDs, text, coordinates or actions leave the probe.
         private fun settingsFocus(activity: android.app.Activity, video: PlayerView, player: Player, gear: View) =
