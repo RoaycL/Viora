@@ -18,12 +18,13 @@ internal sealed record LegacyPoster(
 
 internal sealed class LegacyMediaPosterRail : Grid
 {
+    private const double PosterDesignWidth = 220; // Flutter v0.17.8 PosterCard.width / FocusRow.itemExtent
     private readonly List<Card> _cards = [];
     private readonly TextBlock _heading;
     private readonly StackPanel _items;
     private readonly StackPanel _root;
 
-    private sealed record Card(Button Target, Border Art, Brush Fallback, Border Outline, Border Shade, TextBlock Title,
+    private sealed record Card(StackPanel Slot, Button Target, Border Art, Brush Fallback, Border Outline, Border Shade, TextBlock Title,
         TextBlock? Subtitle, TextBlock FallbackTitle, Border? Badge, TextBlock? BadgeText, bool Dimmed);
 
     internal LegacyMediaPosterRail(string heading, IReadOnlyList<LegacyPoster> posters)
@@ -100,11 +101,14 @@ internal sealed class LegacyMediaPosterRail : Grid
         var title = Caption(poster.Title);
         var subtitle = poster.Subtitle is { Length: > 0 } label ? Caption(label) : null;
         if (subtitle is not null) subtitle.Foreground = Paint(0x99FFFFFF);
-        var element = new StackPanel();
+        // The horizontal StackPanel measures children without a width constraint.
+        // Constrain the entire card, not just the poster; otherwise a caption's
+        // intrinsic width determines the card pitch and defeats ellipsis.
+        var element = new StackPanel { Width = PosterDesignWidth * ShellLayout.Scale(XamlRoot?.Size.Width ?? ActualWidth) };
         element.Children.Add(target);
         element.Children.Add(title);
         if (subtitle is not null) element.Children.Add(subtitle);
-        var card = new Card(target, picture, poster.Fallback, outline, shade, title, subtitle, fallbackTitle, badge, badgeText, poster.ResourceCount == 0);
+        var card = new Card(element, target, picture, poster.Fallback, outline, shade, title, subtitle, fallbackTitle, badge, badgeText, poster.ResourceCount == 0);
         _cards.Add(card);
         _items.Children.Add(element);
         PaintFocus(card, false);
@@ -140,7 +144,7 @@ internal sealed class LegacyMediaPosterRail : Grid
         _items.Spacing = 24 * scale;
         foreach (var card in _cards)
         {
-            card.Target.Width = 220 * scale;
+            card.Slot.Width = card.Target.Width = PosterDesignWidth * scale;
             card.Target.Height = 330 * scale;
             card.Target.CornerRadius = card.Outline.CornerRadius = new CornerRadius(16 * scale);
             if (card.Target.Content is Grid artwork)
