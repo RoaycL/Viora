@@ -137,10 +137,50 @@ internal sealed partial class ShellWindow
             _lastSyntheticFocusAttempt = "QueueRejected";
     }
 
+    private static async Task VerifyOwnedArtworkDecoderAsync()
+    {
+        static async Task<byte[]> OwnedJpeg(uint width, uint height)
+        {
+            using var stream = new Windows.Storage.Streams.InMemoryRandomAccessStream();
+            var encoder = await Windows.Graphics.Imaging.BitmapEncoder.CreateAsync(
+                Windows.Graphics.Imaging.BitmapEncoder.JpegEncoderId, stream);
+            var pixels = new byte[checked((int)(width * height * 4))];
+            for (int i = 0; i < pixels.Length; i += 4)
+            {
+                pixels[i] = 220;
+                pixels[i + 1] = 130;
+                pixels[i + 3] = 255;
+            }
+            encoder.SetPixelData(Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8,
+                Windows.Graphics.Imaging.BitmapAlphaMode.Ignore, width, height, 96, 96, pixels);
+            await encoder.FlushAsync();
+            using var reader = new Windows.Storage.Streams.DataReader(stream.GetInputStreamAt(0));
+            var bytes = new byte[checked((int)stream.Size)];
+            if (await reader.LoadAsync((uint)bytes.Length) != (uint)bytes.Length)
+                throw new InvalidOperationException("Owned JPEG was truncated in its in-memory encoder.");
+            reader.ReadBytes(bytes);
+            return bytes;
+        }
+
+        const ProviderDiscovery.HttpsProvider.HomeArtworkRole poster = ProviderDiscovery.HttpsProvider.HomeArtworkRole.Poster;
+        var owned = await OwnedJpeg(16, 24);
+        if (await HomeArtworkDecoder.DecodeAsync(owned, poster, default) is null ||
+            await HomeArtworkDecoder.DecodeAsync(await OwnedJpeg(661, 8), poster, default) is not null ||
+            await HomeArtworkDecoder.DecodeAsync([0xFF, 0xD8, 1, 0xFF, 0xD9], poster, default) is not null)
+            throw new InvalidOperationException("The native artwork decoder did not enforce its JPEG and pixel bounds.");
+
+        using var cancelled = new System.Threading.CancellationTokenSource();
+        cancelled.Cancel();
+        try { await HomeArtworkDecoder.DecodeAsync(owned, poster, cancelled.Token); }
+        catch (OperationCanceledException) when (cancelled.IsCancellationRequested) { return; }
+        throw new InvalidOperationException("The native artwork decoder ignored cancellation.");
+    }
+
     internal async Task VerifySyntheticLibraryAsync()
     {
         static void Click(Button button) =>
             ((IInvokeProvider)new ButtonAutomationPeer(button).GetPattern(PatternInterface.Invoke)).Invoke();
+        await VerifyOwnedArtworkDecoderAsync();
         var elapsed = System.Diagnostics.Stopwatch.StartNew();
         async Task WaitFor(string stage, Func<bool> predicate)
         {
