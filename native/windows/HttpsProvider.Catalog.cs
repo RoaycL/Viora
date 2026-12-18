@@ -58,6 +58,9 @@ internal static partial class ProviderDiscovery
 
         private void ClearCatalog()
         {
+            _latestArtwork = null;
+            _waitingArtwork?.TrySetResult(false);
+            _waitingArtwork = null;
             _catalogViews = null;
             _catalogItems = null;
             _catalogVersion = null;
@@ -220,7 +223,11 @@ internal static partial class ProviderDiscovery
 
         internal enum HomeArtworkRole { Poster = 1, Backdrop = 2 }
         private const int MaxArtworkBytes = 2 * 1024 * 1024;
+        // This lane is for selected artwork, not parallel list prefetch. Allow
+        // one bounded HTTPS operation and at most one pending replacement.
         private bool _artworkInFlight;
+        private TaskCompletionSource<bool>? _latestArtwork;
+        private TaskCompletionSource<bool>? _waitingArtwork;
 
         [DllImport("viora_core", EntryPoint = "viora_home_artwork_target_v1", ExactSpelling = true,
             CallingConvention = CallingConvention.Cdecl)]
@@ -247,9 +254,14 @@ internal static partial class ProviderDiscovery
         internal async Task<byte[]?> ReadHomeArtworkAsync(Account account, CatalogEntry entry, HomeArtworkRole role,
             CancellationToken cancel = default)
         {
+            var turn = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             object scope;
-            Task<byte[]?> pending;
-            void Current() => RequireCatalog(account, scope);
+            void Current()
+            {
+                RequireCatalog(account, scope);
+                cancel.ThrowIfCancellationRequested();
+                if (!ReferenceEquals(_latestArtwork, turn)) throw new Failure(Reason.Stale);
+            }
             lock (_gate)
             {
                 RequireCurrent(account);
@@ -263,23 +275,47 @@ internal static partial class ProviderDiscovery
                     HomeArtworkRole.Backdrop => entry.HasBackdrop,
                     _ => throw new ArgumentOutOfRangeException(nameof(role)),
                 };
+                _latestArtwork = turn;
+                _waitingArtwork?.TrySetResult(false);
+                _waitingArtwork = null;
                 if (!advertised) return null;
-                if (_artworkInFlight) throw new Failure(Reason.Busy);
-                var target = HomeArtworkTarget(account, entry, role);
-                _artworkInFlight = true;
-                pending = ReceiveHomeArtworkAsync(target, _token!, cancel);
+                if (_artworkInFlight) _waitingArtwork = turn;
+                else
+                {
+                    _artworkInFlight = true;
+                    turn.SetResult(true);
+                }
             }
+
+            // Cancellation and permit transfer compete on the same task. If
+            // cancellation wins, the active owner never passes it a permit.
+            using var registration = cancel.Register(() => turn.TrySetCanceled(cancel));
+            if (!await turn.Task) throw new Failure(Reason.Stale);
             try
             {
+                Task<byte[]?> pending;
+                lock (_gate)
+                {
+                    Current();
+                    var target = HomeArtworkTarget(account, entry, role);
+                    pending = ReceiveHomeArtworkAsync(target, _token!, cancel);
+                }
                 var image = await ReadAccountReply(pending, account, require: Current);
                 lock (_gate)
                 {
                     Current();
-                    cancel.ThrowIfCancellationRequested();
                     return image;
                 }
             }
-            finally { lock (_gate) _artworkInFlight = false; }
+            finally
+            {
+                lock (_gate)
+                {
+                    var next = _waitingArtwork;
+                    _waitingArtwork = null;
+                    _artworkInFlight = next?.TrySetResult(true) == true;
+                }
+            }
         }
 
         private async Task<byte[]?> ReceiveHomeArtworkAsync(Uri target, string token, CancellationToken cancel)
