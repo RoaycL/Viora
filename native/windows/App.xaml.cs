@@ -197,7 +197,7 @@ public partial class App : Application
                 host = new Window { Title = "Viora · HTTPS 合成片库" };
                 fixture = new HttpsFixtureCatalog(host, launch, root);
                 root = null; // The catalog owns this process-only root.
-                host.Content = fixture.Surface;
+                host.Content = fixture.DetachedSurface();
             }
             host.Closed += (_, _) =>
             {
