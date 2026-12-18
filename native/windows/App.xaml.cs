@@ -12,6 +12,11 @@ public partial class App : Application
     {
 #if DEBUG
         var arguments = System.Environment.GetCommandLineArgs();
+        if (arguments is [_, "--viora-detail-title-probe"])
+        {
+            RunDetailTitleGeometryProbe();
+            return;
+        }
         if (HttpsFixtureLaunch.Requested(arguments))
         {
             RunHttpsFixtureWindow(arguments);
