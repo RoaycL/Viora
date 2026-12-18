@@ -16,7 +16,7 @@ internal sealed record LegacyHomeRail(string Heading, IReadOnlyList<LegacyHomePo
 // Intentionally separate from the no-server welcome. Shell routing and actual
 // metadata sources choose when to mount it; malformed or absent data never
 // generate a fake populated Home in a normal build.
-internal sealed class LegacyPopulatedHomeSurface : Grid
+internal sealed partial class LegacyPopulatedHomeSurface : Grid
 {
     private readonly Border _backdrop;
     private readonly Border _scrollScrim;
