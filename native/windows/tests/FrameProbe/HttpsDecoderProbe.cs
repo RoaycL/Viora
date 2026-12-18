@@ -47,14 +47,27 @@ internal static class HttpsDecoderProbe
         using var issuer = Certificates.Create();
         using var root = X509CertificateLoader.LoadCertificate(issuer.RawData);
         using var leaf = Certificates.Create(issuer);
-        await using var server = new Fixture(leaf);
-        await server.Start();
         foreach (int provider in new[] { 1, 2 })
-            await RunProvider(server, root, provider, sample);
+        {
+            // WinRT may still unwind an already-admitted HTTP read while the
+            // player/stream disposes. Keep *this* provider's strict handler in
+            // place through Kestrel shutdown; never hand its listener to another
+            // provider or verify a queue that can still receive requests.
+            var server = new Fixture(leaf);
+            double seekMs;
+            await using (server)
+            {
+                await server.Start();
+                seekMs = await RunProvider(server, root, provider, sample);
+            }
+            server.Verify();
+            string product = provider == 1 ? "Emby Server" : "Jellyfin Server";
+            Console.WriteLine($"Windows {product}: blue and red D3D11 frames before and after {seekMs:F0} ms seek; entire fresh authenticated video packet near seek. No window or speaker asserted.");
+        }
         Console.WriteLine("viora_https_decoder=passed");
     }
 
-    private static async Task RunProvider(Fixture server, X509Certificate2 root, int provider, byte[] sample)
+    private static async Task<double> RunProvider(Fixture server, X509Certificate2 root, int provider, byte[] sample)
     {
         const string user = "preview-user", item = "movie", version = "picked";
         const string path = "/decode";
@@ -133,7 +146,7 @@ internal static class HttpsDecoderProbe
             await readCoverage.FreshSeekBytes.Task.WaitAsync(Timeout, healthy.Token);
             if (Volatile.Read(ref validWire) == 0 || Volatile.Read(ref mediaFailed) != 0)
                 throw new InvalidOperationException("Native TLS decoder playback did not remain healthy.");
-            Console.WriteLine($"Windows {product}: blue and red D3D11 frames before and after {actual.TotalMilliseconds:F0} ms seek; entire fresh authenticated video packet near seek. No window or speaker asserted.");
+            return actual.TotalMilliseconds;
         }
         catch (OperationCanceledException) when (Volatile.Read(ref mediaFailed) != 0)
         {
@@ -142,11 +155,10 @@ internal static class HttpsDecoderProbe
         finally
         {
             player.Pause();
-            player.Source = null;
             reader.Dispose();
-            server.SetFallback(null);
+            client.RetireMediaLease(account, media);
+            player.Source = null;
         }
-        server.Verify();
     }
 
     private static async Task MarkerFrame(MediaPlayer player, bool red, CancellationToken cancel)
