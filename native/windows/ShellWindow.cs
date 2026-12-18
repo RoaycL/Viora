@@ -40,7 +40,7 @@ internal sealed partial class ShellWindow : Window
     private long _seekStepMs = 10_000;
 #if DEBUG
     private System.Threading.CancellationTokenSource? _catalogStop;
-    private bool _catalogOpen => _catalogStop is not null;
+    private bool _catalogOpen => _catalogStop is not null || _syntheticCatalog is not null;
     private Button? _catalogCard;
 #else
     private const bool _catalogOpen = false;
@@ -391,6 +391,7 @@ internal sealed partial class ShellWindow : Window
             FontFamily = BodyFont, Foreground = Secondary, TextWrapping = TextWrapping.Wrap,
         });
 #if DEBUG
+        AddSyntheticLibraryCard();
         if (Environment.GetEnvironmentVariable("VIORA_DEBUG_CATALOG") == "1")
         {
             _catalogCard = new Button { Content = "服务器片库 · 测试预览", FontFamily = BodyFont };
@@ -426,6 +427,9 @@ internal sealed partial class ShellWindow : Window
 
         add.Click += async (_, _) =>
         {
+#if DEBUG
+            if (_syntheticLaunch is not null) return; // No local file chooser in the hosted HTTPS proof.
+#endif
             if (_choosingLibraryFile) return;
             _choosingLibraryFile = true;
             add.IsEnabled = false;
@@ -462,6 +466,7 @@ internal sealed partial class ShellWindow : Window
 #if DEBUG
     private void CancelPreview()
     {
+        RetireSyntheticLibrary();
         if (_selected == ShellPage.Downloads && DownloadsTransfer is { State: not DownloadRangeLoopback.Phase.Paused } transfer)
             transfer.Cancel();
         _clearSearch = null;
@@ -673,6 +678,9 @@ internal sealed partial class ShellWindow : Window
 
     private void OpenPlayer(string? path = null, LocalHistory.Video? replay = null)
     {
+#if DEBUG
+        if (_syntheticLaunch is not null) return; // Local playback uses the ordinary resume store.
+#endif
         var window = _playerWindow ?? CreatePlayerWindow();
 #if VIORA_CI_LOCAL_PLAYER_STAGES
         LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.ActivateEnter);
@@ -750,7 +758,8 @@ internal sealed partial class ShellWindow : Window
                 break;
 #if DEBUG
             case ShellDestination.Parent:
-                ClosePreviewCatalog();
+                if (_syntheticCatalog is not null) CloseSyntheticLibrary();
+                else ClosePreviewCatalog();
                 break;
 #endif
             case ShellDestination.Home:

@@ -11,7 +11,7 @@ using Client = Viora.WinUI.ProviderDiscovery.HttpsProvider;
 
 namespace Viora.WinUI;
 
-internal sealed partial class HttpsFixtureWindow
+internal sealed partial class HttpsFixtureCatalog
 {
     private Button? _continueChoice, _startChoice, _resumeItem;
     private HttpsFixtureResume? _resumeRun;
@@ -86,7 +86,7 @@ internal sealed partial class HttpsFixtureWindow
         }
 
         await WaitFor("distinct paused fixture player", () => _player is { } p && Hwnd(p) != IntPtr.Zero &&
-            Hwnd(p) != Hwnd(this) && p.AppWindow.IsVisible && _resumeRun is not null);
+            Hwnd(p) != Hwnd(_host) && p.AppWindow.IsVisible && _resumeRun is not null);
         var player = _player!;
         var evidence = await _resumeRun!.Observed.Task.WaitAsync(TimeSpan.FromSeconds(15));
         if (which == "resume-continue")

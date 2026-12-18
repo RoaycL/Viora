@@ -26,9 +26,20 @@ internal static class HttpsFixtureWindowCases
             throw new InvalidOperationException("Normal startup could enter the synthetic window.");
         var launch = HttpsFixtureLaunch.Parse(request);
         using var accepted = launch.LoadRoot();
-        if (launch.Provider != 1 || launch.Port != server.Port || !launch.Smoke ||
+        if (launch.Provider != 1 || launch.Port != server.Port || !launch.Smoke || launch.InShell ||
             launch.Base != server.Origin + "/fixture" || !accepted.RawData.SequenceEqual(root.RawData))
             throw new InvalidOperationException("Synthetic launch did not bind the assigned endpoint and root.");
+
+        foreach (var (mode, inShell, smoke) in new[]
+                 { ("browse", false, false), ("shell-smoke", true, true), ("resume-continue", false, true) })
+        {
+            var selected = (string[])request.Clone();
+            selected[5] = mode;
+            var parsed = HttpsFixtureLaunch.Parse(selected);
+            if (parsed.InShell != inShell || parsed.Smoke != smoke || parsed.Base != launch.Base ||
+                (parsed.ResumeCase is not null) != (mode == "resume-continue"))
+                throw new InvalidOperationException("A synthetic mode changed its host, route or resume contract.");
+        }
 
         void Reject(int index, string replacement, bool parseOnly = true)
         {
@@ -89,7 +100,7 @@ internal static class HttpsFixtureWindowCases
         (int Provider, string Mode)[] cases = verifyResume
             ? [(1, "resume-continue"), (2, "resume-continue"), (1, "resume-start"), (2, "resume-zero"),
                (1, "resume-unavailable"), (2, "resume-out-of-range"), (1, "resume-denied")]
-            : [(1, "smoke"), (2, "smoke")];
+            : [(1, "shell-smoke"), (2, "smoke")];
         foreach (var (provider, mode) in cases)
         {
             string prefix = provider == 1 ? "/fixture/emby" : "/fixture";
@@ -136,8 +147,10 @@ internal static class HttpsFixtureWindowCases
             string output = await stdout;
             string errors = await stderr;
             string marker = verifyResume ? "viora_https_winui_resume=passed" : "viora_https_winui_window=passed";
+            string[] markers = output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
             if (process.ExitCode != 0 || !string.IsNullOrEmpty(errors) || (!noMedia && Volatile.Read(ref ranges) == 0) ||
-                output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Count(row => row == marker) != 1)
+                markers.Count(row => row == marker) != 1 ||
+                markers.Count(row => row == "viora_https_winui_shell_library=passed") != (mode == "shell-smoke" ? 1 : 0))
                 throw new InvalidOperationException($"Hosted HTTPS fixture window failed (provider {provider}, {mode}): {errors}");
             server.Verify(); // Rejects wrong accounts, redirects, requests outside Range, all progress writes.
             string name = provider == 1 ? "emby" : "jellyfin";
