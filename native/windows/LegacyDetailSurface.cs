@@ -12,6 +12,7 @@ internal sealed class LegacyDetailSurface : Grid
 {
     private readonly ScrollViewer _scroll;
     private readonly Border _hero;
+    private readonly Border _below;
     private readonly FrameworkElement _info;
     private readonly StackPanel _summary;
     private readonly StackPanel _page;
@@ -53,7 +54,8 @@ internal sealed class LegacyDetailSurface : Grid
         _hero = new Border { Child = _summary };
         _page = new StackPanel();
         _page.Children.Add(_hero);
-        _page.Children.Add(below);
+        _below = new Border { Child = below };
+        _page.Children.Add(_below);
         _scroll = new ScrollViewer
         {
             Content = _page, VerticalScrollMode = ScrollMode.Enabled,
@@ -77,6 +79,7 @@ internal sealed class LegacyDetailSurface : Grid
         double minimum = 600 + (textScale - 1) * 280;
         _hero.MinHeight = Math.Clamp(ActualHeight * .68, minimum * scale, Math.Max(minimum, 1100) * scale);
         _hero.Padding = new Thickness(96 * scale, 72 * scale, 96 * scale, 56 * scale);
+        _below.Padding = new Thickness(96 * scale, 0, 0, 0);
         _summary.Spacing = 36 * scale;
         _info.MaxWidth = Math.Min(1000 * scale, Math.Max(0, ActualWidth - 192 * scale));
         _page.Padding = new Thickness(0, 0, 0, 24 * scale);
