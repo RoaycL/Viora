@@ -1,0 +1,59 @@
+name: Viora Windows Detail Play action probe
+
+on:
+  push:
+    branches: [native/windows-detail-explicit-play-v3-ci]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: viora-detail-explicit-play-v3
+  cancel-in-progress: true
+
+jobs:
+  owned-winui:
+    if: github.repository == 'RoaycL/Viora'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Build exact Debug and Release WinUI
+        shell: pwsh
+        run: |
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($configuration in @('Debug', 'Release')) {
+            dotnet build native/windows/Viora.Native.Windows.csproj -c $configuration -p:Platform=x64 -r win-x64
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Verify virtual-clock Home preview model and ownership
+        run: dotnet run --file native/windows/tests/VerifyHomePreviewTiming.cs
+      - name: Verify explicit synthetic catalog Home handoff in the owned window
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          if ((Get-Process -Id $PID).SessionId -le 0 -or -not [Environment]::UserInteractive) {
+            throw 'The Home check requires an interactive hosted Windows desktop.'
+          }
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifyHttpsLogin.cs -- native/core/target/release/viora_core.dll native/fixtures/https-range-sample.mp4.gz.b64 --window $app |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($case in @('window_emby', 'window_jellyfin', 'home_handoff_jellyfin', 'home_pointer_jellyfin', 'home_pointer_ownership_jellyfin', 'home_legacy_copy_jellyfin', 'home_detail_wallpaper_jellyfin', 'home_detail_play_jellyfin')) {
+            if (@($smoke | Where-Object { $_ -ceq "viora_https_winui_${case}=passed" }).Count -ne 1) {
+              throw "Missing exact WinUI proof for $case"
+            }
+          }
