@@ -1,0 +1,62 @@
+name: Isolated native OSD indicators
+
+on:
+  push:
+    branches: [native/windows-osd-live-indications-check]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-osd:
+    if: github.repository == 'RoaycL/Viora'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Pin SDK and verify exact patch ancestry
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF_NAME -ne 'native/windows-osd-live-indications-check' -or
+              (git rev-parse 'HEAD^') -ne '3f81e7268424c32002a91d639aef52c89209d94a' -or
+              (git diff-tree --no-commit-id --name-only -r HEAD) -ne '.github/workflows/native-osd-live-audit.yml') { throw 'Unexpected audit checkout.' }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward disable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check stable player geometry and exact indicator boundaries
+        shell: pwsh
+        run: |
+          dotnet run --file native/windows/tests/VerifyPlayerChrome.cs | Tee-Object -Variable result
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($result | Where-Object { $_ -ceq 'viora_winui_stable_player_chrome=passed' }).Count -ne 1) {
+            throw 'Expected the chrome/indicator proof.'
+          }
+      - name: Build exact Debug and Release WinUI
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($configuration in @('Debug', 'Release')) {
+            dotnet build native/windows/Viora.Native.Windows.csproj -c $configuration -p:Platform=x64 -r win-x64
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Verify real local player operation and mounted OSD indicators
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifyPlaybackRateWindow.cs -- --window $app | Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_winui_debug_local_rate_routed=passed' }).Count -ne 1) {
+            throw 'Expected one exact live-player route and indicator confirmation.'
+          }
