@@ -20,14 +20,8 @@ namespace Viora.WinUI;
 internal sealed partial class ShellWindow : Window
 {
     private readonly Grid _root = new();
-    private readonly Border _rail = new();
-    private readonly StackPanel _pages = new() { Spacing = 14 };
     private readonly StackPanel _view = new() { Spacing = 18 };
-    private readonly StackPanel _top = new() { Orientation = Orientation.Horizontal, Spacing = 16 };
-    private readonly TextBlock _clock = new() { VerticalAlignment = VerticalAlignment.Center };
-    private readonly Button _search = new();
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _timer;
-    private readonly List<(ShellPage Page, Button Button, TextBlock Label)> _nav = [];
     private ShellPage _selected = ShellPage.Home;
     private PlayerWindow? _playerWindow;
     private Control? _pageFocus;
@@ -71,7 +65,7 @@ internal sealed partial class ShellWindow : Window
         _subtitleChoice = _subtitlePreference.Read().Choice;
         _providerDrafts = providerDrafts;
         Title = "Viora · 原生预览";
-        _root.Background = new SolidColorBrush(Color.FromArgb(255, 7, 8, 11));
+        _root.Background = ChromeBackground;
         _root.SizeChanged += (_, _) => Layout();
         _root.Loaded += (_, _) => FocusContent(FocusState.Programmatic);
         _root.PreviewKeyDown += NavigateKeys;
@@ -82,55 +76,9 @@ internal sealed partial class ShellWindow : Window
         {
             if (args.OriginalSource is Control control) _lastContent = control;
         };
-        _top.HorizontalAlignment = HorizontalAlignment.Right;
-        _top.VerticalAlignment = VerticalAlignment.Top;
-        _clock.Foreground = Secondary;
-        _clock.FontFamily = BodyFont;
-        _clock.FontSize = 19;
-        _search.Content = new SymbolIcon(Symbol.Find);
-        _search.Foreground = White;
-        AutomationProperties.SetName(_search, ShellLayout.Label(ShellPage.Search));
-        _search.Click += (_, _) => SelectPage(ShellPage.Search);
-        AddAccelerator(_search, VirtualKey.F, VirtualKeyModifiers.Control, () => SelectPage(ShellPage.Search));
-        _top.Children.Add(_clock);
-        _top.Children.Add(_search);
-
-        _rail.HorizontalAlignment = HorizontalAlignment.Left;
-        _rail.Background = new SolidColorBrush(Color.FromArgb(255, 0x14, 0x16, 0x1E));
-        _rail.BorderBrush = new SolidColorBrush(Color.FromArgb(0x17, 255, 255, 255));
-        _rail.BorderThickness = new Thickness(1);
-        _rail.PointerEntered += (_, _) => { _hover = true; Layout(); };
-        _rail.PointerExited += (_, _) =>
-        {
-            _hover = false;
-            if (!_exiting && !_keyboard && OnRail()) FocusContent(FocusState.Programmatic);
-            Layout();
-        };
-        _rail.GotFocus += (_, _) => Layout();
-        _rail.LostFocus += (_, _) => DispatcherQueue.TryEnqueue(Layout);
-
-        var navGrid = new Grid();
-        navGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        navGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        _pages.Children.Add(new Image
-        {
-            Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri("ms-appx:///Assets/Images/app_icon.png")),
-            Width = 44, Height = 44, HorizontalAlignment = HorizontalAlignment.Center,
-            Margin = new Thickness(0, 0, 0, 18),
-        });
-        AddPage(_pages, ShellPage.Home, Symbol.Home);
-        AddPage(_pages, ShellPage.Library, Symbol.Library);
-        AddPage(_pages, ShellPage.Favorites, Symbol.Favorite);
-        AddPage(_pages, ShellPage.History, Symbol.Clock);
-        AddPage(_pages, ShellPage.Downloads, Symbol.Download);
-        navGrid.Children.Add(new ScrollViewer { Content = _pages, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden });
-        var bottom = new StackPanel();
-        AddPage(bottom, ShellPage.Settings, Symbol.Setting);
-        Grid.SetRow(bottom, 1);
-        navGrid.Children.Add(bottom);
-        _rail.Child = navGrid;
-
+        InitializeChrome();
         _root.Children.Add(_view);
+        _root.Children.Add(_railShade);
         _root.Children.Add(_rail);
         _root.Children.Add(_top);
         Content = _root;
@@ -153,19 +101,6 @@ internal sealed partial class ShellWindow : Window
 #if VIORA_CI_LOCAL_PLAYER_STAGES
         LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.ShellReady);
 #endif
-    }
-
-    private void AddPage(Panel parent, ShellPage page, Symbol glyph)
-    {
-        var label = new TextBlock { Text = ShellLayout.Label(page), FontFamily = BodyFont, FontSize = 20 };
-        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
-        row.Children.Add(new SymbolIcon(glyph));
-        row.Children.Add(label);
-        var button = new Button { Content = row, HorizontalAlignment = HorizontalAlignment.Stretch, BorderThickness = new Thickness(0) };
-        AutomationProperties.SetName(button, label.Text);
-        button.Click += (_, _) => SelectPage(page);
-        parent.Children.Add(button);
-        _nav.Add((page, button, label));
     }
 
     private void SelectPage(ShellPage page)
@@ -207,12 +142,6 @@ internal sealed partial class ShellWindow : Window
         CancelPreview();
 #endif
         _selected = page;
-        foreach (var item in _nav)
-        {
-            item.Button.Background = item.Page == page ? Active : Neutral;
-            item.Button.Foreground = item.Page == page ? White : Secondary;
-        }
-        _search.Background = page == ShellPage.Search ? Active : Neutral;
         _view.Children.Clear();
         _lastContent = null;
         _localLibraryAdd = null;
@@ -833,14 +762,8 @@ internal sealed partial class ShellWindow : Window
     private void Layout()
     {
         double s = ShellLayout.Scale(_root.ActualWidth), left = ShellLayout.ContentLeft * s;
-        var expanded = _hover || (_keyboard && _root.XamlRoot is not null && OnRail());
-        _rail.Width = (expanded ? ShellLayout.RailExpanded : ShellLayout.RailCollapsed) * s;
-        _rail.Margin = new Thickness(ShellLayout.RailLeft * s, ShellLayout.SafeTop * s, 0, ShellLayout.SafeTop * s);
-        _rail.Padding = new Thickness(16 * s, 28 * s, 16 * s, 28 * s);
-        _rail.CornerRadius = new CornerRadius(24 * s);
-        foreach (var item in _nav) item.Label.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+        LayoutChrome(s, _hover || (_keyboard && OnRail()));
         _view.Margin = new Thickness(left, ShellLayout.PageTop * s, ShellLayout.SafeRight * s, 0);
-        _top.Margin = new Thickness(0, ShellLayout.SafeTop * s, ShellLayout.SafeRight * s, 0);
 #if DEBUG
         if (_searchScroll is { } search)
             search.MaxHeight = Math.Max(100, _root.ActualHeight - _view.Margin.Top - 285);

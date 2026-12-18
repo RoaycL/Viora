@@ -1,0 +1,79 @@
+name: Windows v0.17.8 shell visual parity
+
+on:
+  push:
+    branches: [native/windows-stable-shell-ui]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: viora-windows-stable-shell-ui-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  winui-shell-parity:
+    if: ${{ github.repository == 'RoaycL/Viora' && github.ref == 'refs/heads/native/windows-stable-shell-ui' && github.event_name == 'push' }}
+    runs-on: windows-2025
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scenario: HomeButton
+            marker: viora_winui_release_home_button_playback=passed
+          - scenario: LocalFile
+            marker: viora_winui_release_library_offline=passed
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Select tested .NET SDK
+        run: dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Build native Rust library
+        run: cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+      - name: Verify old Windows shell design dimensions
+        run: dotnet run --file native/windows/tests/VerifyShellLayout.cs
+      - name: Build and verify the old-layout native Release preview
+        id: ui_stage
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'viora-native'
+          if (Test-Path -LiteralPath $out) { throw 'The preview stage must be fresh.' }
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows $out --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- $out 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($report -join "`n") | ConvertFrom-Json -ErrorAction Stop
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.exe_file_version -cne '1.0.0.0' -or $stage.entry_point -cne 'Viora.Native.Windows.exe' -or
+              $stage.signature_verification -cne 'not-verified' -or $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'Expected the independent native Windows Release preview.'
+          }
+          "tree_sha256=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
+      - name: Verify the actual synthetic playback controls and frames survived the UI change
+        shell: pwsh
+        env:
+          VIORA_STAGE_TREE_SHA: ${{ steps.ui_stage.outputs.tree_sha256 }}
+          SCENARIO: ${{ matrix.scenario }}
+          EXPECTED_MARKER: ${{ matrix.marker }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $script = 'scripts/native/VerifyWindowsReleaseUi.ps1'
+          if ($env:SCENARIO -eq 'HomeButton') {
+            powershell.exe -NoProfile -NonInteractive -Sta -File $script -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario HomeButton -PlayHomeFixture | Tee-Object -Variable smoke
+          } else {
+            powershell.exe -NoProfile -NonInteractive -Sta -File $script -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario LocalFile | Tee-Object -Variable smoke
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($smoke | Where-Object { $_ -ceq $env:EXPECTED_MARKER }).Count -ne 1) {
+            throw 'Expected exactly one real visible playback marker.'
+          }

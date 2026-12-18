@@ -11,6 +11,22 @@ Check(ShellLayout.Scale(double.NaN) == .6 && ShellLayout.Scale(double.PositiveIn
 Check(ShellLayout.ContentLeft > ShellLayout.RailLeft + ShellLayout.RailCollapsed, "collapsed rail overlaps content");
 Check(ShellLayout.ContentLeft < ShellLayout.RailLeft + ShellLayout.RailExpanded, "rail must overlay, not reflow");
 Check(ShellLayout.Label(ShellPage.Search) == "搜索", "search identity");
+// Default Windows layout from Flutter v0.17.8, not the TV top tabs or a
+// floating/reflowing redesign. Measurements are native DIPs after design scale.
+double desktop = ShellLayout.Scale(1600);
+Near(ShellLayout.RailCollapsed * desktop, 440d / 7, "collapsed rail at 1600");
+Near(ShellLayout.RailExpanded * desktop, 200, "expanded rail at 1600");
+Near(ShellLayout.RailRow * desktop, 40, "rail row at 1600");
+Near((ShellLayout.RailRow + ShellLayout.RailRowGap) * desktop, 50, "row pitch at 1600");
+Near(ShellLayout.Glyph * desktop, 20, "glyph at 1600");
+Near(ShellLayout.Search * desktop, 250d / 7, "search diameter at 1600");
+Near(ShellLayout.StatusGap * desktop, 10, "clock/search gap at 1600");
+Near(ShellLayout.RailExpanded * ShellLayout.Scale(960), 168, "expanded rail at minimum");
+Check(ShellLayout.GlassBorder == 0x1FFFFFFF && ShellLayout.RailOpen == 0x2914161E &&
+    ShellLayout.RailSelected == 0x29FFFFFF && ShellLayout.RailIdleInk == 0x9EFFFFFF &&
+    ShellLayout.RailFocusInk == 0xFF0B0C10, "stable rail palette");
+Check(ShellLayout.SearchIdle == 0x1FFFFFFF && ShellLayout.SearchSelected == 0x33FFFFFF &&
+    ShellLayout.ClockInk == 0xEBFFFFFF, "stable status and search palette");
 // Stable test/focus_navigation_test.dart: only the first item can escape to
 // the rail, and Right at the end must not wrap or focus another control.
 Check(ShellNavigation.Horizontal(1, 4, left: true) == ShellDestination.Previous, "10 s → 5 s, not rail");
@@ -56,6 +72,9 @@ await ShellLocalOpen.DispatchAsync(canChoose: true, hasMedia: false, explicitSel
 Check(choices == 4, "Home can choose again after closing the previous media");
 Console.WriteLine("Stable Windows shell layout and keyboard navigation contract passed.");
 Console.WriteLine("viora_winui_shell_idle_reopen=passed");
+
+static void Near(double actual, double expected, string label) =>
+    Check(Math.Abs(actual - expected) < .001, label);
 
 static void Check(bool result, string label)
 {
