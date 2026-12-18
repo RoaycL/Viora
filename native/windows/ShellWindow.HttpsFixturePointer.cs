@@ -213,9 +213,24 @@ internal sealed partial class ShellWindow
             if (!rail.Focus(FocusState.Programmatic) || !ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), rail) ||
                 !preview.PointerMode)
                 throw new InvalidOperationException("Outside-card probe did not park focus on the owned rail before a real key.");
-            SendFixtureHomeNavKey();
-            await wait("real keyboard takeover on the rail", () => preview.KeyboardOutsideCards && !preview.PointerMode &&
-                preview.PointerRegion is null && preview.Queued is null && preview.Timing.TimeUntilNextEvent is null);
+            int events = 0;
+            KeyEventHandler trace = (_, args) => { if (args.Key == VirtualKey.Down) events++; };
+            _root.AddHandler(UIElement.KeyDownEvent, trace, handledEventsToo: true);
+            try
+            {
+                SendFixtureHomeNavKey();
+                await wait("real keyboard takeover on the rail", () => preview.KeyboardOutsideCards && !preview.PointerMode &&
+                    preview.PointerRegion is null && preview.Queued is null && preview.Timing.TimeUntilNextEvent is null &&
+                    OnRail() && !ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), rail));
+            }
+            catch (TimeoutException)
+            {
+                throw new TimeoutException($"The real rail Down key did not reach a retired preview (downEvents={events}, " +
+                    $"moved={OnRail() && !ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), rail)}, " +
+                    $"away={preview.KeyboardOutsideCards}, pointer={preview.PointerMode}, " +
+                    $"work={preview.Working}, due={preview.Timing.TimeUntilNextEvent.HasValue}).");
+            }
+            finally { _root.RemoveHandler(UIElement.KeyDownEvent, trace); }
         }
 
         // Intercept one candidate while it is still settling. The synthetic
@@ -273,11 +288,15 @@ internal sealed partial class ShellWindow
     private void SendFixtureHomeNavKey()
     {
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-        if (hwnd == IntPtr.Zero || HomeProbeForeground() != hwnd)
+        RateSmokeInput.RequireHostedProcess();
+        if (!RateSmokeInput.OwnsForeground(hwnd))
             throw new InvalidOperationException("The hosted navigation key target was not our owned window.");
         FixtureHomeInput Key(uint flags) => new() { Type = 1, Value = new FixtureHomeInputValue
-            { Keyboard = new FixtureHomeKeyboard { Key = (ushort)VirtualKey.Home, Flags = flags } } };
-        if (FixtureHomeSendInput(2, [Key(1), Key(3)], Marshal.SizeOf<FixtureHomeInput>()) != 2)
+            { Keyboard = new FixtureHomeKeyboard { Key = (ushort)VirtualKey.Down, Flags = flags } } };
+        uint sent = FixtureHomeSendInput(2, [Key(0), Key(2)], Marshal.SizeOf<FixtureHomeInput>());
+        if (sent == 1 && RateSmokeInput.OwnsForeground(hwnd))
+            _ = FixtureHomeSendInput(1, [Key(2)], Marshal.SizeOf<FixtureHomeInput>());
+        if (sent != 2)
             throw new InvalidOperationException("The hosted owned-window navigation key was rejected.");
     }
 
