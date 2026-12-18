@@ -131,6 +131,9 @@ internal static class HttpsFixtureWindowCases
             foreach (string arg in new[] { HttpsFixtureLaunch.Flag, provider == 1 ? "emby" : "jellyfin",
                 server.Port.ToString(), Convert.ToBase64String(root.RawData), mode })
                 start.ArgumentList.Add(arg);
+            bool detail = mode == "standard" || mode == "smoke";
+            detail = detail && Environment.GetEnvironmentVariable("VIORA_DEBUG_DETAIL_HTTPS") == "1";
+            start.Environment["VIORA_DEBUG_DETAIL_HTTPS"] = detail ? "1" : "";
             using var process = Process.Start(start) ?? throw new InvalidOperationException("Cannot start the hosted fixture UI.");
             var stdout = process.StandardOutput.ReadToEndAsync();
             var stderr = process.StandardError.ReadToEndAsync();
@@ -150,6 +153,7 @@ internal static class HttpsFixtureWindowCases
             string[] markers = output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
             if (process.ExitCode != 0 || !string.IsNullOrEmpty(errors) || (!noMedia && Volatile.Read(ref ranges) == 0) ||
                 markers.Count(row => row == marker) != 1 ||
+                markers.Count(row => row == "VIORA_WINUI_LEGACY_DETAIL_CATALOG: selected exact title, returned focus, and decoded the verified sample.") != (detail ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_shell_library=passed") != (mode == "shell-smoke" ? 1 : 0))
                 throw new InvalidOperationException($"Hosted HTTPS fixture window failed (provider {provider}, {mode}): {errors}");
             server.Verify(); // Rejects wrong accounts, redirects, requests outside Range, all progress writes.
