@@ -773,6 +773,30 @@ public static partial class WindowsReleaseDesktop
             throw new InvalidOperationException("Cannot point at the verified owned Library row.");
     }
 
+    // A single genuine mouse move over the own foreground player reveals its
+    // ordinary playback chrome. No click, focus forcing, or desktop switch.
+    public static void NudgeOverOwnedPlayer(IntPtr window, int pid)
+    {
+        Rect rect;
+        Point cursor;
+        if (!Owns(window, pid) || GetForegroundWindow() != window || !InputDesktopReady() ||
+            !GetClientRect(window, out rect) || !GetCursorPos(out cursor) ||
+            rect.Right - rect.Left < 320 || rect.Bottom - rect.Top < 240)
+            throw new InvalidOperationException("Cannot reveal chrome in an unverified foreground player.");
+
+        foreach (int x in new[] { 43, 57 })
+        {
+            var point = new Point { X = (rect.Right - rect.Left) * x / 100, Y = (rect.Bottom - rect.Top) * 44 / 100 };
+            if (!ClientToScreen(window, ref point) || !OwnsLibraryPoint(window, pid, point.X, point.Y))
+                continue;
+            if (point.X == cursor.X && point.Y == cursor.Y) continue;
+            if (GetAsyncKeyState(1) < 0 || !SetCursorPos(point.X, point.Y))
+                throw new InvalidOperationException("Could not move over the verified player surface.");
+            return;
+        }
+        throw new InvalidOperationException("No verified mouse movement target in the owned player.");
+    }
+
     public static void ClickLibraryRow(IntPtr shell, int pid, int x, int y)
     {
         var point = new Point { X = x, Y = y };
