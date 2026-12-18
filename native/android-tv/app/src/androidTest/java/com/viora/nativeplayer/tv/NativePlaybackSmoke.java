@@ -124,15 +124,22 @@ public final class NativePlaybackSmoke extends Instrumentation {
         var result = new Bundle();
         try {
             if (subtitleShortcutPhase != null) {
-                phase = "Media3 keyboard C and actual subtitle cues";
-                require("verify".equals(subtitleShortcutPhase) && readOnlyLibraryUiPhase == null &&
+                boolean validated = "verify-validated".equals(subtitleShortcutPhase);
+                phase = validated ? "Media3 keyboard C and actual cues from validated snapshots"
+                        : "Media3 keyboard C and actual subtitle cues";
+                require(("verify".equals(subtitleShortcutPhase) || validated) && readOnlyLibraryUiPhase == null &&
                         providerDraftUiPhase == null && seekImportUiPhase == null && httpsPort == null &&
                         handoffPort == null && searchPhase == null && audioPhase == null &&
                         subtitlePhase == null && downloadPhase == null, "expected an isolated subtitle shortcut probe");
+                if (validated) require(httpsPhase == null && httpsCatalogPhase == null && httpsResumePhase == null &&
+                        httpsCaptionPhase == null && httpsCert == null && verifiedLease == null && downloadId == null,
+                        "expected a local validated subtitle shortcut probe");
                 try (var encoded = getContext().getAssets().open("audio-switch.mp4.b64")) {
-                    SubtitleShortcutSmoke.run(this, AudioSwitchSmoke.decode(encoded.readAllBytes()));
+                    var clip = AudioSwitchSmoke.decode(encoded.readAllBytes());
+                    if (validated) SubtitleShortcutSmoke.runValidated(this, clip);
+                    else SubtitleShortcutSmoke.run(this, clip);
                 }
-                result.putString("viora_subtitle_shortcut", "passed");
+                result.putString(validated ? "viora_subtitle_shortcut_validated" : "viora_subtitle_shortcut", "passed");
                 finish(Activity.RESULT_OK, result);
                 return;
             }

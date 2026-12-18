@@ -184,6 +184,36 @@ adb -s "$serial" shell input keyevent KEYCODE_WAKEUP
 adb -s "$serial" shell svc power stayon true
 # Match Android CTS: dismiss the non-secure keyguard on this fresh CI emulator explicitly.
 adb -s "$serial" shell wm dismiss-keyguard
+# Independent, exact-branch complete C scenario with vetted test-only VTT snapshots.
+if [[ ${VIORA_TV_COMPLETE_VALIDATED_C:-0} == 1 ]]; then
+  if [[ ${GITHUB_REPOSITORY:-} != RoaycL/Viora ||
+        ${GITHUB_REF:-} != refs/heads/native/tv-complete-validated-c ||
+        ${GITHUB_EVENT_NAME:-} != push || ${RUNNER_ENVIRONMENT:-} != github-hosted ]]; then
+    fail "validated C requires the exact isolated hosted branch"
+  fi
+  no_preference() {
+    local observed command
+    command='run-as com.viora.nativeplayer.tv --user 0 sh -c "test ! -e files/native_subtitle_v1 && test ! -L files/native_subtitle_v1 && echo VIORA_SUBTITLE_PREF_UNSET"'
+    observed=$(adb_tv 8 shell "$command" 2>/dev/null | tr -d '\r') &&
+      [[ $observed == VIORA_SUBTITLE_PREF_UNSET ]]
+  }
+  no_preference || fail "validated C requires a fresh subtitle profile"
+  complete_c_out="$RUNNER_TEMP/viora-complete-c-$variant.txt"
+  complete_c_rc=0
+  adb_tv 90 shell am instrument --user 0 -w -r -e subtitleShortcutPhase verify-validated \
+    com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke 2>&1 |
+    tr -d '\r' | tee "$complete_c_out" || complete_c_rc=$?
+  if ((complete_c_rc != 0)) ||
+     [[ $(grep -Eic '^[[:space:]]*INSTRUMENTATION_(RESULT|CODE)' "$complete_c_out" || true) != 2 ]] ||
+     [[ $(grep -Fxc 'INSTRUMENTATION_RESULT: viora_subtitle_shortcut_validated=passed' "$complete_c_out" || true) != 1 ]] ||
+     [[ $(grep -Fxc 'INSTRUMENTATION_CODE: -1' "$complete_c_out" || true) != 1 ]] ||
+     grep -Eiq '^[[:space:]]*INSTRUMENTATION_(FAILED|ABORTED)' "$complete_c_out"; then
+    fail "validated C did not prove the complete native shortcut scenario"
+  fi
+  no_preference || fail "validated C left a synthetic subtitle preference behind"
+  printf 'TV validated C: same shortcut, cues, focus and clean profile passed (%s).\n' "$variant"
+  exit 0
+fi
 # The test must own activity creation. Attaching to a pre-launched app kept
 # window focus on Android TV 36 but produced no runner output before timeout.
 out="$RUNNER_TEMP/viora-instrumentation-$variant.txt"

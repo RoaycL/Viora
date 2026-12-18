@@ -10,6 +10,7 @@ import android.view.KeyEvent
 import android.view.inspector.WindowInspector
 import androidx.media3.common.C
 import androidx.media3.common.Format
+import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
 import androidx.media3.common.TrackGroup
@@ -17,8 +18,11 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import java.io.File
 import java.nio.file.Files
+import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.util.concurrent.Callable
 import java.util.concurrent.FutureTask
@@ -28,7 +32,12 @@ import java.util.concurrent.FutureTask
 internal object SubtitleShortcutSmoke {
     @JvmStatic fun run(ins: Instrumentation, clip: ByteArray) {
         verifyAdapter()
-        Scenario(ins).run(clip)
+        Scenario(ins, validated = false).run(clip)
+    }
+
+    @JvmStatic fun runValidated(ins: Instrumentation, clip: ByteArray) {
+        verifyAdapter()
+        Scenario(ins, validated = true).run(clip)
     }
 
     private fun verifyAdapter() {
@@ -63,7 +72,11 @@ internal object SubtitleShortcutSmoke {
         check(nextSubtitleTrackShortcut(Tracks.EMPTY, params) == null) { "C changed an item without tracks" }
     }
 
-    private class Scenario(private val ins: Instrumentation) {
+    private class Scenario(private val ins: Instrumentation, private val validated: Boolean) {
+        private data class Attachment(
+            val primary: MediaItem, val item: MediaItem, val receipt: ValidatedWebVttFixture,
+        )
+
         private data class Text(val group: TrackGroup, val index: Int, val language: String?) {
             val override get() = TrackSelectionOverride(group, index)
         }
@@ -81,6 +94,11 @@ internal object SubtitleShortcutSmoke {
                 val media = Files.write(dir.resolve("clip.mp4"), clip)
                 val captions = SubtitleSmoke.writeCaptions(dir, "00:00:09.000")
                 for (first in listOf(true, false)) {
+                    if (validated && !first) {
+                        check(SubtitleSmoke.writeCaptions(dir, "00:00:09.000") == captions) {
+                            "reopened fixture changed the three caption identities"
+                        }
+                    }
                     val activity = ins.startActivitySync(Intent(app, PlaybackActivity::class.java)
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         .putExtra(VIDEO_URI, Uri.fromFile(media.toFile()).toString())
@@ -98,15 +116,29 @@ internal object SubtitleShortcutSmoke {
                             pressC()
                             check(ui { before == player.trackSelectionParameters }) { "C changed a video without text" }
                         }
+                        val attachment = if (validated) validateSidecars(dir, player, captions, first) else null
                         ui {
                             if (first) sidecars = runCatching { SubtitleCueEventProbe.attach(player, captions) }.getOrNull()
-                            player.setMediaItem(checkNotNull(player.currentMediaItem)
-                                .buildUpon().setSubtitleConfigurations(captions).build())
+                            if (attachment == null) {
+                                player.setMediaItem(checkNotNull(player.currentMediaItem)
+                                    .buildUpon().setSubtitleConfigurations(captions).build())
+                            } else {
+                                check(player.currentMediaItem === attachment.primary)
+                                val source = checkNotNull(attachment.receipt.take(attachment.item))
+                                check(source.mediaItem === attachment.item && attachment.receipt.take(attachment.item) == null) {
+                                    "validated subtitle source lost exact one-shot item identity"
+                                }
+                                (player as ExoPlayer).setMediaSource(source)
+                            }
                             player.prepare()
                             player.play()
                         }
                         val stage = if (first) "initial" else "reopened"
                         awaitOffOnPicture(stage, activity, video, player)
+                        if (validated) check(ui {
+                            val ids = captions.mapIndexed { i, config -> "${i + 1}:${config.id}" to config.language }.toSet()
+                            text(player).map { it.group.getFormat(it.index).id to it.language }.toSet() == ids
+                        }) { "validated fixture lost one of its three exact renderer identities" }
                         if (first) verifyC(activity, video, player, sidecars)
                         check(Files.readAllBytes(setting).contentEquals(saved)) { "C changed the persisted preset" }
                     } finally {
@@ -120,6 +152,50 @@ internal object SubtitleShortcutSmoke {
             } finally {
                 if (seeded) Files.deleteIfExists(setting)
                 dir.toFile().deleteRecursively()
+            }
+        }
+
+        private fun validateSidecars(
+            dir: Path, player: Player, captions: List<MediaItem.SubtitleConfiguration>, first: Boolean,
+        ): Attachment {
+            val primary = ui { checkNotNull(player.currentMediaItem) }
+            val item = primary.buildUpon().setSubtitleConfigurations(captions).build()
+            // The Instrumentation runner is already a worker, and issue() refuses main-thread reads.
+            if (first) verifyReceiptRejections(dir, item, captions)
+            val receipt = checkNotNull(ValidatedWebVttFixture.issue(dir.toFile(), item)) {
+                "could not validate the three owned caption snapshots"
+            }
+            val equalCopy = item.buildUpon().build()
+            check(equalCopy == item && equalCopy !== item && receipt.take(equalCopy) == null) {
+                "an equal MediaItem reused the original subtitle receipt"
+            }
+            // The original file URIs now identify analytics only; Media3 must read owned bytes.
+            for (caption in captions) Files.delete(File(checkNotNull(caption.uri.path)).toPath())
+            return Attachment(primary, item, receipt)
+        }
+
+        private fun verifyReceiptRejections(
+            dir: Path, item: MediaItem, captions: List<MediaItem.SubtitleConfiguration>,
+        ) {
+            check(ui {
+                runCatching { ValidatedWebVttFixture.issue(dir.toFile(), item) }.exceptionOrNull() is IllegalStateException
+            }) { "subtitle validation unexpectedly opened on the main thread" }
+            val repeated = item.buildUpon().setSubtitleConfigurations(listOf(captions[0], captions[0], captions[2])).build()
+            check(ValidatedWebVttFixture.issue(dir.toFile(), repeated) == null) {
+                "duplicate caption identity admitted a subtitle receipt"
+            }
+            val malformed = "WEBVTT\n\n00:00:00.000 --> 00:00:09.000\nValid prefix\n\n" +
+                "STYLE\n::cue { color: red; }\n\n"
+            val broken = Files.write(dir.resolve("invalid.vtt"), malformed.encodeToByteArray())
+            try {
+                val invalid = MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(broken.toFile()))
+                    .setMimeType(MimeTypes.TEXT_VTT).setId("fixture-malformed").build()
+                val mixed = item.buildUpon().setSubtitleConfigurations(captions.take(2) + invalid).build()
+                check(ValidatedWebVttFixture.issue(dir.toFile(), mixed) == null) {
+                    "malformed caption admitted a partial subtitle receipt"
+                }
+            } finally {
+                Files.delete(broken)
             }
         }
 
