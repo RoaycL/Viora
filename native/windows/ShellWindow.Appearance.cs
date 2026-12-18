@@ -41,13 +41,14 @@ internal sealed partial class ShellWindow
             FontFamily = BodyFont, Foreground = Secondary, TextWrapping = TextWrapping.Wrap,
             Text = _appearanceReadable ? "居中时，导航栏随项目高度收起。" : "未能读取原生导航栏设置，当前使用默认布局。",
         };
-        AutomationProperties.SetLiveSetting(notice, AutomationLiveSetting.Polite);
         settings.Section.Children.Add(notice);
         _preferenceNotice = notice;
-        var standard = AddChoice("默认", false);
-        var compact = AddChoice("居中", true);
+        var standard = AddChoice("默认");
+        var compact = AddChoice("居中");
+        WireChoice(standard, false);
+        WireChoice(compact, true);
         Refresh();
-        Button AddChoice(string text, bool value)
+        Button AddChoice(string text)
         {
             var control = new Button
             {
@@ -57,6 +58,12 @@ internal sealed partial class ShellWindow
                 VerticalContentAlignment = VerticalAlignment.Center, HorizontalContentAlignment = HorizontalAlignment.Center,
             };
             AutomationProperties.SetName(control, text);
+            row.Children.Add(control);
+            return control;
+        }
+
+        void WireChoice(Button control, bool value)
+        {
             control.GotFocus += (_, _) => PaintSettingChoice(control, _compactNavigation == value);
             control.LostFocus += (_, _) => DispatcherQueue.TryEnqueue(() => PaintSettingChoice(control, _compactNavigation == value));
             control.Click += async (_, _) =>
@@ -89,8 +96,6 @@ internal sealed partial class ShellWindow
                     }
                 }
             };
-            row.Children.Add(control);
-            return control;
         }
 
         void Refresh()
