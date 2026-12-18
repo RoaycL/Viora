@@ -143,6 +143,15 @@ int32_t viora_items_target_v1(int32_t provider, const uint8_t *prefix,
                                uint32_t library_len, int32_t offset,
                                uint8_t *target, uint32_t capacity);
 
+// Authenticated Home artwork request target (role 1 poster, 2 first backdrop).
+// Positive byte count on success, -1 invalid input, -2 output too short.
+// The host checks account/catalog ownership and TLS before attaching auth.
+int32_t viora_home_artwork_target_v1(int32_t provider, const uint8_t *prefix,
+                                    uint32_t prefix_len, const uint8_t *user,
+                                    uint32_t user_len, const uint8_t *item,
+                                    uint32_t item_len, int32_t role,
+                                    uint8_t *target, uint32_t capacity);
+
 /* Same span and error contract; user and item are UTF-8 IDs (1–256 bytes). */
 int32_t viora_playback_info_target_v1(int32_t provider, const uint8_t *prefix,
                                       uint32_t prefix_len, const uint8_t *user,

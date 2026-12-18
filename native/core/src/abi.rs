@@ -458,6 +458,51 @@ pub unsafe extern "C" fn viora_items_target_v1(
     }
 }
 
+/// Copies the bounded origin-relative target for one advertised artwork role.
+/// Role 1 is poster, role 2 is the first backdrop. Authentication and
+/// current catalog/account ownership must be checked by the host on dispatch.
+///
+/// # Safety
+/// Non-null inputs must be readable for their supplied lengths. The target
+/// must be writable for capacity bytes and is not null-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn viora_home_artwork_target_v1(
+    provider: i32,
+    prefix: *const u8,
+    prefix_len: u32,
+    user: *const u8,
+    user_len: u32,
+    item: *const u8,
+    item_len: u32,
+    role: i32,
+    target: *mut u8,
+    capacity: u32,
+) -> i32 {
+    use crate::emby_requests::HomeArtwork;
+    let role = match role {
+        1 => HomeArtwork::Poster,
+        2 => HomeArtwork::Backdrop,
+        _ => return -1,
+    };
+    // SAFETY: the caller owns and supplies both readable ID spans.
+    let (Some(user_id), Some(item_id)) =
+        (unsafe { (provider_id(user, user_len), provider_id(item, item_len)) })
+    else {
+        return -1;
+    };
+    // SAFETY: forwards caller-owned prefix and target spans unchanged.
+    unsafe {
+        copy_provider_target(
+            provider,
+            prefix,
+            prefix_len,
+            target,
+            capacity,
+            ProviderTarget::HomeArtwork(user_id, item_id, role),
+        )
+    }
+}
+
 /// Copies the origin-relative POST PlaybackInfo target for one selected item.
 /// The caller retains the authenticated session and serializes its user ID.
 ///
@@ -684,6 +729,7 @@ enum ProviderTarget<'a> {
     Login,
     Views(&'a str),
     Items(&'a str, &'a str, i32),
+    HomeArtwork(&'a str, &'a str, crate::emby_requests::HomeArtwork),
     PlaybackInfo(&'a str, &'a str),
     PlaybackMetadata(&'a str, &'a str),
     DirectMp4(&'a str),
@@ -745,6 +791,17 @@ unsafe fn copy_provider_target(
             .and_then(|account| {
                 account
                     .items(library, offset, None)?
+                    .check(&account)
+                    .map(|wire| wire.target.clone())
+            }),
+        ProviderTarget::HomeArtwork(user, item, role) => endpoint
+            .account(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                user,
+            )
+            .and_then(|account| {
+                account
+                    .home_artwork(item, role)?
                     .check(&account)
                     .map(|wire| wire.target.clone())
             }),
@@ -1598,4 +1655,37 @@ mod offline_status_tests {
         assert_eq!(status(1, 0, -1, -1, 2, 2, 0), -3);
         assert_eq!(status(1, 4, 2, i64::MIN, 3, 2, 1), -3);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn home_artwork_abi_only_writes_a_complete_valid_path() {
+    let (prefix, user, item) = (b"/nas/", b"owned", b"title");
+    let mut out = [0xAu8; 256];
+    let call = |role, target: &mut [u8]| {
+        // SAFETY: all spans borrow valid Rust slices for the duration of the call.
+        unsafe {
+            viora_home_artwork_target_v1(
+                2,
+                prefix.as_ptr(),
+                prefix.len() as u32,
+                user.as_ptr(),
+                user.len() as u32,
+                item.as_ptr(),
+                item.len() as u32,
+                role,
+                target.as_mut_ptr(),
+                target.len() as u32,
+            )
+        }
+    };
+    assert_eq!(call(9, &mut out), -1);
+    assert_eq!(call(1, &mut out[..24]), -2);
+    assert_eq!(out, [0xA; 256]);
+    let count = call(2, &mut out);
+    assert!(count > 0);
+    assert_eq!(
+        &out[..count as usize],
+        b"/nas/Items/title/Images/Backdrop/0?MaxWidth=1920&MaxHeight=1080&Format=Jpg"
+    );
 }
