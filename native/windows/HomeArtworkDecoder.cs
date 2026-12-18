@@ -1,5 +1,6 @@
 #if DEBUG
 using System;
+using System.Buffers.Binary;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml.Media.Imaging;
@@ -20,14 +21,18 @@ internal static class HomeArtworkDecoder
             _ => throw new ArgumentOutOfRangeException(nameof(role)),
         };
         cancel.ThrowIfCancellationRequested();
-        if (bytes.Length is < 4 or > 2 * 1024 * 1024) return null;
+        if (bytes.Length is < 4 or > 2 * 1024 * 1024 ||
+            !TryReadJpegFrame(bytes, out uint width, out uint height) ||
+            width > maxWidth || height > maxHeight)
+            return null;
 
         using var input = new InMemoryRandomAccessStream();
         using (var writer = new DataWriter(input))
         {
             writer.WriteBytes(bytes);
-            await writer.StoreAsync();
+            uint written = await writer.StoreAsync();
             writer.DetachStream();
+            if (written != (uint)bytes.Length) return null;
         }
         input.Seek(0);
         cancel.ThrowIfCancellationRequested();
@@ -36,8 +41,7 @@ internal static class HomeArtworkDecoder
             var decoder = await BitmapDecoder.CreateAsync(BitmapDecoder.JpegDecoderId, input);
             // Enforce the decoded pixel budget before allocating the image. The
             // decoder ignores EXIF orientation below, so these are the output axes.
-            if (decoder.PixelWidth == 0 || decoder.PixelWidth > maxWidth ||
-                decoder.PixelHeight == 0 || decoder.PixelHeight > maxHeight)
+            if (decoder.PixelWidth != width || decoder.PixelHeight != height)
                 return null;
             cancel.ThrowIfCancellationRequested();
             using var pixels = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8,
@@ -56,6 +60,44 @@ internal static class HomeArtworkDecoder
             cancel.ThrowIfCancellationRequested();
             return null; // Windows Imaging Component rejected the compressed image.
         }
+    }
+
+    // Inspect only segment headers before the first scan. Some codecs emit
+    // process stderr on header errors. This is not an entropy-data validator.
+    private static bool TryReadJpegFrame(ReadOnlySpan<byte> data, out uint width, out uint height)
+    {
+        width = height = 0;
+        if (data.Length < 4 || data[0] != 0xFF || data[1] != 0xD8 ||
+            data[^2] != 0xFF || data[^1] != 0xD9)
+            return false;
+
+        int offset = 2;
+        while (offset < data.Length)
+        {
+            if (data[offset++] != 0xFF) return false;
+            while (offset < data.Length && data[offset] == 0xFF) offset++;
+            if (offset == data.Length) return false;
+            byte marker = data[offset++];
+            // Reject standalone/reserved markers in the pre-scan header.
+            if (marker is 0x00 or 0x01 or >= 0xD0 and <= 0xD9 || data.Length - offset < 2)
+                return false;
+            int length = BinaryPrimitives.ReadUInt16BigEndian(data[offset..]);
+            if (length < 2 || length > data.Length - offset - 2) return false; // reserve EOI
+
+            if (marker == 0xDA)
+                return width != 0 && height != 0 && length >= 8;
+            if (marker is 0xC0 or 0xC1 or 0xC2)
+            {
+                if (width != 0 || length < 11 || data[offset + 2] != 8) return false;
+                int components = data[offset + 7];
+                if (components is not (1 or 3 or 4) || length != 8 + 3 * components) return false;
+                height = BinaryPrimitives.ReadUInt16BigEndian(data[(offset + 3)..]);
+                width = BinaryPrimitives.ReadUInt16BigEndian(data[(offset + 5)..]);
+                if (width == 0 || height == 0) return false;
+            }
+            offset += length;
+        }
+        return false;
     }
 }
 #endif

@@ -163,9 +163,13 @@ internal sealed partial class ShellWindow
         }
 
         const ProviderDiscovery.HttpsProvider.HomeArtworkRole poster = ProviderDiscovery.HttpsProvider.HomeArtworkRole.Poster;
+        const ProviderDiscovery.HttpsProvider.HomeArtworkRole backdrop = ProviderDiscovery.HttpsProvider.HomeArtworkRole.Backdrop;
         var owned = await OwnedJpeg(16, 24);
+        var wide = await OwnedJpeg(661, 8);
         if (await HomeArtworkDecoder.DecodeAsync(owned, poster, default) is null ||
-            await HomeArtworkDecoder.DecodeAsync(await OwnedJpeg(661, 8), poster, default) is not null ||
+            await HomeArtworkDecoder.DecodeAsync(wide, backdrop, default) is null ||
+            await HomeArtworkDecoder.DecodeAsync(wide, poster, default) is not null ||
+            await HomeArtworkDecoder.DecodeAsync(await OwnedJpeg(8, 991), poster, default) is not null ||
             await HomeArtworkDecoder.DecodeAsync([0xFF, 0xD8, 1, 0xFF, 0xD9], poster, default) is not null)
             throw new InvalidOperationException("The native artwork decoder did not enforce its JPEG and pixel bounds.");
 
