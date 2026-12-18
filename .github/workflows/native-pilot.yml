@@ -367,6 +367,8 @@ jobs:
         run: dotnet run --file native/windows/tests/VerifyShellLayout.cs
       - name: Check Windows player chrome geometry
         run: dotnet run --file native/windows/tests/VerifyPlayerChrome.cs
+      - name: Check Home preview timing with a virtual clock
+        run: dotnet run --file native/windows/tests/VerifyHomePreviewTiming.cs
       - name: Check Windows local video library
         run: dotnet run --file native/windows/tests/VerifyLocalLibrary.cs
       - name: Check Windows local playback rate rules
