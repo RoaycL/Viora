@@ -231,7 +231,7 @@ internal sealed partial class ShellWindow
             _root.AddHandler(UIElement.KeyDownEvent, trace, handledEventsToo: true);
             try
             {
-                SendFixtureHomeNavKey();
+                SendFixtureHomeNavKey(VirtualKey.Down);
                 await wait("real keyboard takeover on the rail", () => preview.KeyboardOutsideCards && !preview.PointerMode &&
                     preview.PointerRegion is null && preview.Queued is null && preview.Timing.TimeUntilNextEvent is null &&
                     OnRail() && !ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), rail));
@@ -268,9 +268,19 @@ internal sealed partial class ShellWindow
         if (!ReferenceEquals(preview.Applied?.Target, first) || preview.Applied?.Artwork is not null || !pixel(false))
             throw new TimeoutException("An in-flight pointer backdrop replaced the idle snapshot after keyboard takeover.");
 
-        if (!buttons[0].Focus(FocusState.Keyboard) || preview.KeyboardOutsideCards ||
-            !ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[0]) || !selection.CurrentBatch)
-            throw new TimeoutException("A legitimate keyboard card did not reactivate the Home preview.");
+        SendFixtureHomeNavKey(VirtualKey.Right);
+        try
+        {
+            await wait("real keyboard navigation back into the first Home card", () =>
+                !preview.KeyboardOutsideCards && buttons[0].FocusState == FocusState.Keyboard &&
+                ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[0]) && selection.CurrentBatch);
+        }
+        catch (TimeoutException)
+        {
+            throw new TimeoutException($"A legitimate keyboard card did not reactivate the Home preview " +
+                $"(away={preview.KeyboardOutsideCards}, onRail={OnRail()}, card0={buttons[0].FocusState}, " +
+                $"focusedCard0={ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[0])}).");
+        }
         Console.WriteLine("viora_https_winui_home_pointer_ownership=passed");
     }
 
@@ -298,14 +308,15 @@ internal sealed partial class ShellWindow
             throw new TimeoutException("The hosted desktop rejected the owned mouse move.");
     }
 
-    private void SendFixtureHomeNavKey()
+    private void SendFixtureHomeNavKey(VirtualKey key)
     {
+        if (key is not (VirtualKey.Down or VirtualKey.Right)) throw new ArgumentOutOfRangeException(nameof(key));
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         RateSmokeInput.RequireHostedProcess();
         if (!RateSmokeInput.OwnsForeground(hwnd))
             throw new TimeoutException("The hosted navigation key target was not our owned window.");
         FixtureHomeInput Key(uint flags) => new() { Type = 1, Value = new FixtureHomeInputValue
-            { Keyboard = new FixtureHomeKeyboard { Key = (ushort)VirtualKey.Down, Flags = flags } } };
+            { Keyboard = new FixtureHomeKeyboard { Key = (ushort)key, Flags = flags } } };
         uint sent = FixtureHomeSendInput(2, [Key(0), Key(2)], Marshal.SizeOf<FixtureHomeInput>());
         if (sent == 1 && RateSmokeInput.OwnsForeground(hwnd))
             _ = FixtureHomeSendInput(1, [Key(2)], Marshal.SizeOf<FixtureHomeInput>());
