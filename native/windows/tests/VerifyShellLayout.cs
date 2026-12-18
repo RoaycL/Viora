@@ -2,6 +2,10 @@
 #:include ../ShellLayout.cs
 #:include ../ShellHomeLayout.cs
 #:include ../ShellSettingsLayout.cs
+#:include ../LocalHomeShelves.cs
+#:include ../LocalVideoLibrary.cs
+#:include ../LocalHistory.cs
+#:include ../LocalBookmark.cs
 #:include ../ShellNavigation.cs
 #:include ../ShellLocalOpen.cs
 #:property PublishAot=false
@@ -49,6 +53,49 @@ Near(ShellSettingsLayout.ChoiceHeight * minimum, 26.4, "compact playback choice"
 Check(ShellSettingsLayout.Panel == 0x0DFFFFFF && ShellSettingsLayout.PanelBorder == 0x14FFFFFF &&
     ShellSettingsLayout.ChoiceSelected == 0x29FFFFFF && ShellSettingsLayout.ChoiceSelectedBorder == 0xB3FFFFFF,
     "stable Windows settings panel and selected choice palette");
+Near(LocalHomeShelves.LandscapeWidth * desktop, 2000d / 7, "recent Card width at 1600");
+Near(LocalHomeShelves.LandscapeImage * minimum, 135, "recent Card image at 960");
+Near(LocalHomeShelves.PosterWidth * minimum, 132, "added poster width at 960");
+Near(LocalHomeShelves.PosterImage * desktop, 1650d / 7, "added poster image at 1600");
+Near(LocalHomeShelves.FocusBleed * desktop, 20, "home card focus bleed");
+Check(LocalHomeShelves.RememberedIndex(4, 1, 5) == 4 && LocalHomeShelves.RememberedIndex(-1, 4, 2) == 1 &&
+    LocalHomeShelves.RememberedIndex(-1, 4, 0) == -1, "exact row key wins; empty never focuses");
+var localHistory = new LocalHistory();
+var localLibrary = new LocalVideoLibrary();
+Check(LocalHomeShelves.Snapshot(LocalHomeShelf.Recent, localHistory, localLibrary).Length == 0 &&
+    LocalHomeShelves.Snapshot(LocalHomeShelf.Added, localHistory, localLibrary).Length == 0, "fresh Home emits no cards");
+string sameNameA = Path.Combine(Path.GetTempPath(), "viora-owned-a", "Same.mp4");
+string sameNameB = Path.Combine(Path.GetTempPath(), "viora-owned-b", "Same.mp4");
+Check(localLibrary.Add(sameNameA) == AddVideo.Added && localLibrary.Add(sameNameB) == AddVideo.Added &&
+    localLibrary.Add(sameNameA) == AddVideo.Duplicate, "same titles remain exact selected paths");
+var addedClips = LocalHomeShelves.Snapshot(LocalHomeShelf.Added, localHistory, localLibrary);
+Check(addedClips.Length == 2 && addedClips[0].FilePath == sameNameB && addedClips[1].FilePath == sameNameA &&
+    addedClips[0].Title == addedClips[1].Title && addedClips[0].Replay is null &&
+    LocalHomeShelves.Owns(addedClips[1], localHistory, localLibrary), "actual adds newest first without resume assertion");
+Check(LocalHomeShelves.Snapshot(LocalHomeShelf.Recent, localHistory, localLibrary).Length == 0 && !localHistory.Remember(null),
+    "a library pick or absent play identity never becomes recent");
+var playA = new LocalHistory.Video(sameNameA, 100, 200);
+var playB = new LocalHistory.Video(sameNameB, 100, 200);
+Check(localHistory.Remember(playA) && localHistory.Remember(playB), "admit only original started sources");
+var oldA = LocalHomeShelves.Snapshot(LocalHomeShelf.Recent, localHistory, localLibrary)[1];
+Check(oldA.Replay == playA && LocalHomeShelves.Owns(oldA, localHistory, localLibrary), "recent slot preserves validated identity");
+Check(localHistory.Remember(new LocalHistory.Video(sameNameA, 100, 201)) &&
+    !LocalHomeShelves.Owns(oldA, localHistory, localLibrary), "replaced same-path playback invalidates the old row");
+Check(LocalHomeShelves.Snapshot(LocalHomeShelf.Recent, localHistory, localLibrary)[0].FilePath == sameNameA &&
+    !LocalHomeShelves.Owns(oldA with { FilePath = sameNameB }, localHistory, localLibrary), "recent order and stale cross-file refusal");
+for (int i = 0; i < 40; ++i)
+{
+    string owned = Path.Combine(Path.GetTempPath(), $"viora-owned-bounded-{i}.mp4");
+    _ = localLibrary.Add(owned);
+    _ = localHistory.Remember(new LocalHistory.Video(owned, 100, 202));
+}
+var boundedRecent = LocalHomeShelves.Snapshot(LocalHomeShelf.Recent, localHistory, localLibrary);
+var boundedAdded = LocalHomeShelves.Snapshot(LocalHomeShelf.Added, localHistory, localLibrary);
+Check(boundedRecent.Length == 32 && boundedAdded.Length == 32 &&
+    boundedRecent[0].Title == "viora-owned-bounded-39.mp4" && boundedAdded[0].Title == "viora-owned-bounded-29.mp4",
+    "Home stays bounded by the original two independent session stores");
+Check(!LocalHomeShelves.Owns(boundedAdded[0] with { Shelf = (LocalHomeShelf)(-1) }, localHistory, localLibrary),
+    "unknown row does not grant a local activation");
 Check(ShellLayout.GlassBorder == 0x1FFFFFFF && ShellLayout.RailOpen == 0x2914161E &&
     ShellLayout.RailSelected == 0x29FFFFFF && ShellLayout.RailIdleInk == 0x9EFFFFFF &&
     ShellLayout.RailFocusInk == 0xFF0B0C10, "stable rail palette");

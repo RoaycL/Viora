@@ -83,6 +83,7 @@ internal sealed partial class ShellWindow : Window
         _root.Children.Add(_rail);
         _root.Children.Add(_top);
         Content = _root;
+        InstallStableTitleBar();
         SetStableFirstWindowPlacement();
         ReadSeekStep();
         _timer = DispatcherQueue.CreateTimer();
@@ -123,11 +124,24 @@ internal sealed partial class ShellWindow : Window
         // must not steal focus from a subsequent key press or another page.
         var target = _pageFocus;
         var prior = FocusManager.GetFocusedElement(_root.XamlRoot);
-        DispatcherQueue.TryEnqueue(() =>
+        void RestoreNewPageFocus()
         {
-            if (!_exiting && target == _pageFocus && ReferenceEquals(prior, FocusManager.GetFocusedElement(_root.XamlRoot)))
+            if (!_exiting && ReferenceEquals(target, _pageFocus) &&
+                _root.XamlRoot is { } root && ReferenceEquals(prior, FocusManager.GetFocusedElement(root)))
                 FocusContent(state);
-        });
+        }
+        if (target is { IsLoaded: false })
+        {
+            // Settings mounts controls inside new scroll regions. A queued retry
+            // can arrive before they enter the tree and leave the rail overlay open.
+            target.Loaded += OnTargetLoaded;
+            void OnTargetLoaded(object sender, RoutedEventArgs args)
+            {
+                target.Loaded -= OnTargetLoaded;
+                RestoreNewPageFocus();
+            }
+        }
+        else DispatcherQueue.TryEnqueue(RestoreNewPageFocus);
     }
 
     private bool FocusContent(FocusState state)
@@ -146,6 +160,7 @@ internal sealed partial class ShellWindow : Window
         _selected = page;
         _view.Children.Clear();
         _welcome = null;
+        _homeRows = null;
         _settings = null;
         _lastContent = null;
         _localLibraryAdd = null;

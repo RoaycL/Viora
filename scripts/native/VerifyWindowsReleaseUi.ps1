@@ -1,8 +1,9 @@
 ﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{64}\z')][string]$ExpectedStageTree,
-    [ValidateSet('LocalFile', 'SeekImport', 'HomeButton', 'HomeShortcut')][string]$Scenario = 'LocalFile',
+    [ValidateSet('LocalFile', 'SeekImport', 'HomeButton', 'HomeShortcut', 'HomeShelves')][string]$Scenario = 'LocalFile',
     [switch]$PlayHomeFixture,
+    [switch]$VerifyLocalOverlay,
     [switch]$TraceOwnedLibraryStowed,
     [switch]$TraceOwnedLibraryStages,
     [switch]$TestPreviewFallback,
@@ -23,6 +24,17 @@ if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion.Major 
 if (Get-Process -Name 'Viora.Native.Windows' -ErrorAction SilentlyContinue) { throw 'Expected no other native Viora process.' }
 
 $homeScenario = $Scenario -in @('HomeButton', 'HomeShortcut')
+if ($VerifyLocalOverlay -and ($Scenario -ne 'LocalFile' -or $env:GITHUB_EVENT_NAME -cne 'push' -or
+    $env:GITHUB_REF -cne 'refs/heads/native/windows-stable-shell-ui' -or
+    $env:GITHUB_JOB -cne 'winui-shell-parity')) {
+    throw 'Overlay interaction verification is scoped to isolated hosted Windows playback.'
+}
+$homeShelves = $Scenario -ceq 'HomeShelves'
+if ($homeShelves -and ($PlayHomeFixture -or $TraceOwnedLibraryStages -or $TraceOwnedLibraryStowed -or $TestPreviewFallback -or
+    $env:GITHUB_JOB -cne 'windows-stable-home-shelves' -or $env:GITHUB_EVENT_NAME -cne 'push' -or
+    $env:GITHUB_REF -cne 'refs/heads/native/windows-stable-shell-ui')) {
+    throw 'The Home shelf proof is only for the isolated same-repository hosted Windows stable-shell branch job.'
+}
 if ($PlayHomeFixture -and -not $homeScenario) { throw 'Synthetic Home playback requires an explicit Home scenario.' }
 if ($CaptureSyntheticHome -and ($Scenario -ne 'HomeButton' -or -not $PlayHomeFixture -or
     $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_REF -cne 'refs/heads/native/windows-stable-shell-ui')) {
@@ -58,7 +70,7 @@ if ($stageInfo.configuration -cne 'Release' -or $stageInfo.architecture -cne 'wi
 }
 
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
-if ($Scenario -eq 'LocalFile' -or $PlayHomeFixture) {
+if ($Scenario -eq 'LocalFile' -or $PlayHomeFixture -or $homeShelves) {
     $asset = Join-Path $repo 'native\fixtures\windows-release-ui.mp4.b64'
     if ((Get-Item -LiteralPath $asset).Length -gt 24576) { throw 'Unexpected synthetic fixture length.' }
     $clip = [Convert]::FromBase64String([IO.File]::ReadAllText($asset))
@@ -184,7 +196,7 @@ function Wait-For([string]$Step, [int]$Ms, [scriptblock]$Read) {
                 if ($exitCode -ne 0) { Write-LibraryCrashEvidence $appPid $libraryExe $libraryLaunchUtc }
                 throw "App exited during $Step with native status $status (launch age $($launchAge.ElapsedMilliseconds) ms)."
             }
-        } elseif ($homeScenario) {
+        } elseif ($homeScenario -or $homeShelves) {
             $exitCode = $job.NativeExitCode(0)
             if ($null -ne $exitCode) { throw "Home app exited during $Step with native status $(Format-NativeShellExit $exitCode)." }
         } elseif ($job.Process.HasExited) { throw "App exited during $Step." }
@@ -613,6 +625,25 @@ function Wait-HomeFixtureFrames([IntPtr]$Window, [int]$ExpectedPid) {
     }
     return "$first then $second"
 }
+function Save-LocalOverlayEvidence([IntPtr]$Window, [int]$ExpectedPid) {
+    $first = [WindowsReleaseDesktop]::OwnedClientCaptureBounds($Window, $ExpectedPid)
+    if ($first.Count -ne 4) { throw 'Expected the fully visible owned player client.' }
+    Add-Type -AssemblyName System.Drawing
+    $image = [Drawing.Bitmap]::new($first[2], $first[3], [Drawing.Imaging.PixelFormat]::Format32bppRgb)
+    try {
+        $graphics = [Drawing.Graphics]::FromImage($image)
+        try {
+            $graphics.CopyFromScreen($first[0], $first[1], 0, 0,
+                [Drawing.Size]::new($first[2], $first[3]), [Drawing.CopyPixelOperation]::SourceCopy)
+        } finally { $graphics.Dispose() }
+        $after = [WindowsReleaseDesktop]::OwnedClientCaptureBounds($Window, $ExpectedPid)
+        if (($first -join ',') -cne ($after -join ',')) { throw 'Player changed during visual capture.' }
+        $dir = Join-Path $env:RUNNER_TEMP 'viora-player-ui-evidence'
+        $null = New-Item -ItemType Directory -Path $dir
+        $image.Save((Join-Path $dir 'windows-native-player.png'), [Drawing.Imaging.ImageFormat]::Png)
+        Write-Host "VIORA_NATIVE_PLAYER_IMAGE: $($first[2])x$($first[3]) owned synthetic player"
+    } finally { $image.Dispose() }
+}
 function Assert-Stationary([char]$Color, [int]$Ms) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     while ($watch.ElapsedMilliseconds -lt $Ms) {
@@ -736,6 +767,46 @@ function Close-NativeShell([ValidateSet('First SeekImport shell','Reopened SeekI
     }
     if ($LaunchAge.ElapsedMilliseconds -ge 120000) { throw "$label exit cannot be distinguished from watchdog cleanup." }
     Write-Host "Release UI: $label exited normally with native status $exit after WM_CLOSE in $($closeAge.ElapsedMilliseconds) ms."
+}
+
+
+# Home shelf controls have identical leaf filenames in two real rows after
+# playback. Match their existing accessibility purpose as well as the name,
+# and never accept another process or an ambiguous element.
+function Get-OwnedHomeShelfElement($Type, [string]$Name, [string]$Help = '') {
+    if (-not [WindowsReleaseDesktop]::Owns($shell, $appPid)) { return }
+    $properties = @(
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, $Type),
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $Name)
+    )
+    if ($Help) {
+        $properties += [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::HelpTextProperty, $Help)
+    }
+    $condition = [Windows.Automation.AndCondition]::new([Windows.Automation.Condition[]]$properties)
+    $items = $shellUi.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)
+    if ($items.Count -gt 1) { throw 'Ambiguous owned synthetic Home shelf node.' }
+    if ($items.Count -eq 1) {
+        $node = $items[0]
+        if ($node.Current.ProcessId -ne $appPid -or $node.Current.Name -cne $Name -or
+            ($Help -and $node.Current.HelpText -cne $Help)) {
+            throw 'The synthetic Home shelf node was not exactly process-owned.'
+        }
+        return $node
+    }
+}
+function Get-OwnedHomeShelfCard([ValidateSet('Added','Recent')][string]$Row, [string]$Name) {
+    $help = if ($Row -ceq 'Added') { '打开本次加入的本地视频' } else { '重新打开本次会话的视频' }
+    Get-OwnedHomeShelfElement ([Windows.Automation.ControlType]::Button) $Name $help
+}
+function Test-OwnedHomeShelfFocus($Control, [string]$Id) {
+    if (-not $Control -or -not $Id -or ($Control.GetRuntimeId() -join ',') -cne $Id -or
+        $Control.Current.ProcessId -ne $appPid -or -not $Control.Current.IsKeyboardFocusable -or
+        -not [WindowsReleaseDesktop]::OwnsLibraryKeyboard($shell, $appPid) -or
+        -not (Has-ExactFocus $shell $Control $Id)) { return $false }
+    $focus = [Windows.Automation.AutomationElement]::FocusedElement
+    return $null -ne $focus -and $focus.Current.ProcessId -eq $appPid -and
+        $focus.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and
+        $focus.Current.HasKeyboardFocus -and ($focus.GetRuntimeId() -join ',') -ceq $Id
 }
 
 function Has-EmptyHomePlayer($Root, [int]$ExpectedPid) {
@@ -883,7 +954,17 @@ try {
             $button = [Windows.Automation.ControlType]::Button
 
             Open-SeekSettings
-            if ($CaptureSyntheticSettings) { Save-SyntheticNativeFrame $shell $appPid Settings }
+            if ($CaptureSyntheticSettings) {
+                $null = Wait-For 'Settings naturally sends focus into its playback choices' 3500 {
+                    $initialChoice = Get-Control $shellUi $button '跟随片源'
+                    if ($initialChoice) { Has-ExactFocus $shell $initialChoice ($initialChoice.GetRuntimeId() -join ',') }
+                }
+                $settingsPanel = Get-Control $shellUi $button '导入快进 / 快退步长'
+                $bounds = $settingsPanel.Current.BoundingRectangle
+                [WindowsReleaseDesktop]::PointAtLibraryRow($shell, $appPid,
+                    [int]($bounds.Right + 30), [int]($bounds.Top + $bounds.Height / 2))
+                Save-SyntheticNativeFrame $shell $appPid Settings
+            }
             Wait-SelectedStep 10
             Open-SeekImportPreview $plan
             Assert-NoSeekWrite $roots
@@ -959,7 +1040,15 @@ try {
         $shellUi = [Windows.Automation.AutomationElement]::FromHandle($shell)
         $button = [Windows.Automation.ControlType]::Button
         $open = Wait-For 'localized Home Open Video button' 5000 { Get-Control $shellUi $button '打开视频' }
-        if ($CaptureSyntheticHome) { Save-SyntheticNativeFrame $shell $appPid Home }
+        if ($CaptureSyntheticHome) {
+            $null = [WindowsReleaseDesktop]::ShowWindow($shell, 3)
+            $null = [WindowsReleaseDesktop]::SetForegroundWindow($shell)
+            $null = Wait-For 'maximized owned native Home ready for same-state capture' 4000 {
+                $rect = [WindowsReleaseDesktop]::OwnedClientCaptureBounds($shell, $appPid)
+                $rect.Count -eq 4 -and $null -ne (Get-Control $shellUi $button '打开视频')
+            }
+            Save-SyntheticNativeFrame $shell $appPid Home
+        }
         if ($open.Current.ProcessId -ne $appPid -or (Get-ExactWindow 'Viora · 本地播放预览')) {
             throw 'Expected the owned Home button and no existing local player before input.'
         }
@@ -988,9 +1077,34 @@ try {
             $null = [WindowsReleaseDesktop]::ShowWindow($player, 3)
             $null = [WindowsReleaseDesktop]::SetForegroundWindow($player)
             $chapters = Wait-HomeFixtureFrames $player $appPid
+            # The player chrome hides after five seconds, just like stable. Reveal
+            # it the way a user does, only after the color gate has passed.
+            [WindowsReleaseDesktop]::NudgeOverOwnedPlayer($player, $appPid)
             $playerUi = [Windows.Automation.AutomationElement]::FromHandle($player)
-            $closeVideo = Wait-For 'enabled native Close Video after the decoded chapter transition' 3000 {
-                Get-Control $playerUi $button '关闭视频'
+            try {
+                $closeVideo = Wait-For 'enabled native Close Video after the decoded chapter transition' 3000 {
+                    Get-Control $playerUi $button '关闭视频'
+                }
+            } catch {
+                try {
+                    if ([WindowsReleaseDesktop]::Owns($player, $appPid) -and
+                         [WindowsReleaseDesktop]::GetForegroundWindow() -eq $player) {
+                        $closeId = [Windows.Automation.PropertyCondition]::new(
+                            [Windows.Automation.AutomationElement]::AutomationIdProperty, 'VioraCloseVideo')
+                        $sameProcess = [Windows.Automation.PropertyCondition]::new(
+                            [Windows.Automation.AutomationElement]::ProcessIdProperty, $appPid)
+                        $closeNode = $playerUi.FindFirst([Windows.Automation.TreeScope]::Descendants,
+                            [Windows.Automation.AndCondition]::new($closeId, $sameProcess))
+                        if ($closeNode) {
+                            $props = $closeNode.Current
+                            $usable = -not $props.BoundingRectangle.IsEmpty
+                            Write-Host "Release UI: player chrome probe id=true enabled=$($props.IsEnabled) offscreen=$($props.IsOffscreen) bounds=$usable nameMatch=$($props.Name -ceq '关闭视频')"
+                        } else {
+                            Write-Host 'Release UI: player chrome probe id=false'
+                        }
+                    }
+                } catch {}
+                throw
             }
             if ($closeVideo.Current.ProcessId -ne $appPid) { throw 'Active Home playback is not process-owned.' }
             Write-Host "Release Home UI: decoded visible synthetic $chapters chapters in the owned player"
@@ -1022,6 +1136,91 @@ try {
         if ($PlayHomeFixture) {
             Assert-HomePlaybackProfile @($homeRoots[0], $homeRoots[2]) @($homeRoots[1], $homeRoots[3])
         } else { Assert-UnwrittenHomeProfile $homeRoots 'after normal Home exit' }
+    } elseif ($homeShelves) {
+        $roots = @(
+            (Join-Path $scratch 'Local\Viora.Native.Windows'), (Join-Path $scratch 'Local\Viora.NativePreview'),
+            (Join-Path $known 'Viora.Native.Windows'), (Join-Path $known 'Viora.NativePreview')
+        )
+        Assert-UnwrittenHomeProfile $roots 'before the Home shelf proof'
+        [IO.File]::WriteAllBytes($sample, $clip)
+        $sampleName = [IO.Path]::GetFileName($sample)
+        $exe = Join-Path $stage 'Viora.Native.Windows.exe'
+        $launchAge = [Diagnostics.Stopwatch]::StartNew()
+        $job = [WindowsReleaseDesktop+Launch]::new($exe, $stage, $scratch)
+        $appPid = $job.Process.Id
+        $shell = Wait-For 'ordinary Release Home shelf shell' 20000 { Get-ExactWindow 'Viora · 原生预览' }
+        $null = [WindowsReleaseDesktop]::ShowWindow($shell, 3)
+        $shellUi = [Windows.Automation.AutomationElement]::FromHandle($shell)
+        $button = [Windows.Automation.ControlType]::Button
+        $text = [Windows.Automation.ControlType]::Text
+        $library = Wait-For 'native Library before synthetic Home shelf addition' 5000 { Get-Control $shellUi $button '资源库' }
+        if ((Get-Control $shellUi $text '本次添加 · 本地') -or (Get-Control $shellUi $text '最近播放 · 本地') -or
+            (Get-OwnedHomeShelfCard Added $sampleName) -or (Get-OwnedHomeShelfCard Recent $sampleName)) {
+            throw 'A fresh native Home unexpectedly exposes synthetic shelf content.'
+        }
+        Activate-Button 'native Library for the Home shelf fixture' $shell $library
+        $add = Wait-For 'native Add Local Video for the Home shelf' 5000 { Get-Control $shellUi $button '添加本地视频' }
+        $initial = [WindowsReleaseDesktop]::Windows()
+        Activate-Button 'native Library Add Local Video for the Home shelf' $shell $add
+        Select-OwnedFile $shell $initial $sample -HomePlaybackFixture
+        $null = Wait-For 'exact synthetic fixture added in native Library' 6000 { Get-LocalLibraryRow $sampleName }
+
+        $home = Wait-For 'native Home navigation after explicit fixture addition' 5000 { Get-Control $shellUi $button '首页' }
+        Activate-Button 'native Home after explicit Library addition' $shell $home
+        $open = Wait-For 'visible Home Open Video before Down' 5000 { Get-Control $shellUi $button '打开视频' }
+        $added = Wait-For 'first native Home Added row and exact fixture card' 5000 {
+            if (Get-Control $shellUi $text '本次添加 · 本地') { Get-OwnedHomeShelfCard Added $sampleName }
+        }
+        if ((Get-Control $shellUi $text '最近播放 · 本地') -or (Get-OwnedHomeShelfCard Recent $sampleName) -or
+            (Get-ExactWindow 'Viora · 本地播放预览')) {
+            throw 'Adding a video must not start playback or publish a Recent card.'
+        }
+        Assert-UnwrittenHomeProfile $roots 'after only adding the synthetic video'
+        $addedId = $added.GetRuntimeId() -join ','
+        $openId = $open.GetRuntimeId() -join ','
+        if (-not $addedId -or -not $openId -or $addedId -ceq $openId) { throw 'The two owned Home buttons lack distinct identities.' }
+        Focus-Control 'owned Home Open Video starting the shelf Down route' $shell $open
+        if (-not (Test-OwnedHomeShelfFocus $open $openId)) { throw 'Home Open Video lost exact native focus; no Down sent.' }
+        Write-Host 'Release Home shelves: one real Down from the owned Open Video button'
+        [WindowsReleaseDesktop]::PressHomeShelfKey($shell, $appPid, $false)
+        $null = Wait-For 'the same exact Added card takes focus after Down' 4000 {
+            Test-OwnedHomeShelfFocus (Get-OwnedHomeShelfCard Added $sampleName) $addedId
+        }
+        $initial = [WindowsReleaseDesktop]::Windows()
+        if (Get-ExactWindow 'Viora · 本地播放预览') { throw 'Down alone unexpectedly opened a player.' }
+        $fixtureLock = [WindowsReleaseDesktop]::LockHomePlaybackFixture($sample)
+        try {
+            if (-not (Test-OwnedHomeShelfFocus (Get-OwnedHomeShelfCard Added $sampleName) $addedId)) {
+                throw 'The exact synthetic Added card lost focus; no Enter sent.'
+            }
+            Write-Host 'Release Home shelves: one real Enter on the exact owned Added card'
+            [WindowsReleaseDesktop]::PressHomeShelfKey($shell, $appPid, $true)
+        } finally { $fixtureLock.Dispose() }
+        try { $player = Wait-For 'separate native player opened from the focused Home card' 10000 { Get-ExactWindow 'Viora · 本地播放预览' } }
+        catch { Write-OwnedWindowDiagnostic; throw }
+        if ($player -eq $shell -or $player -in $initial) { throw 'The Home card did not open a new owned player.' }
+        $null = [WindowsReleaseDesktop]::ShowWindow($player, 3)
+        $null = [WindowsReleaseDesktop]::SetForegroundWindow($player)
+        $chapters = Wait-HomeFixtureFrames $player $appPid
+        Write-Host "Release Home shelves: decoded visible synthetic $chapters chapters in the owned native player"
+
+        if ([WindowsReleaseDesktop]::GetForegroundWindow() -ne $player -or
+            -not [WindowsReleaseDesktop]::Close($player, $appPid)) { throw 'Could not close the owned foreground shelf player.' }
+        $null = Wait-For 'natural return to the original Added card, with a different Recent card' 6000 {
+            if ($player -in [WindowsReleaseDesktop]::Windows() -or
+                -not (Test-OwnedHomeShelfFocus (Get-OwnedHomeShelfCard Added $sampleName) $addedId)) { return $false }
+            # Returning to Added can scroll Recent above the viewport. Verify
+            # its separately mounted exact identity without forcing focus or scroll.
+            $recentTitle = Get-OwnedHomeShelfElement $text '最近播放 · 本地'
+            $recentCard = Get-OwnedHomeShelfCard Recent $sampleName
+            if (-not $recentTitle -or -not $recentCard) { return $false }
+            $recentId = $recentCard.GetRuntimeId() -join ','
+            $recentId -and $recentId -cne $addedId -and $recentCard.Current.IsEnabled -and
+                -not $recentCard.Current.HasKeyboardFocus
+        }
+        Write-Host 'Release Home shelves: new Recent identity observed; original exact Added focus restored without intervention'
+        Close-NativeShell 'Home shell' $launchAge
+        Assert-HomePlaybackProfile @($roots[0], $roots[2]) @($roots[1], $roots[3])
     } else {
         [IO.File]::WriteAllBytes($sample, $clip)
         $libraryExe = Join-Path $stage 'Viora.Native.Windows.exe'
@@ -1105,13 +1304,53 @@ try {
         Wait-LibraryFirstBlue
         Wait-Color 'G' 4000
         Write-Host 'Release UI: verify a stationary chapter after pause'
-        [WindowsReleaseDesktop]::Key($player, $appPid, 0x4b) # K: actual Release pause.
+        $playerUi = [Windows.Automation.AutomationElement]::FromHandle($player)
+        if ($VerifyLocalOverlay) {
+            [WindowsReleaseDesktop]::NudgeOverOwnedPlayer($player, $appPid)
+            $pause = Wait-For 'enabled native overlay Pause button' 1700 {
+                Get-Control $playerUi $button '暂停' 'VioraLocalPlay'
+            }
+            Activate-Button 'pause using the custom playback bar' $player $pause
+        } else { [WindowsReleaseDesktop]::Key($player, $appPid, 0x4b) } # K: actual Release pause.
         Assert-Stationary 'G' 3450 # Green is only 3 seconds at natural playback.
         Write-Host 'Release UI: seek at 80 percent and verify a new stationary chapter'
-        [WindowsReleaseDesktop]::Key($player, $appPid, 0x38) # 8: seek to 80% (11.2s).
+        if ($VerifyLocalOverlay) {
+            $track = Wait-For 'enabled custom playback slider' 3000 {
+                Get-Control $playerUi ([Windows.Automation.ControlType]::Slider) '播放进度' 'VioraLocalTimeline'
+            }
+            if ($track.Current.ProcessId -ne $appPid -or [WindowsReleaseDesktop]::GetForegroundWindow() -ne $player) {
+                throw 'The native slider is not in the owned foreground player.'
+            }
+            $range = [Windows.Automation.RangeValuePattern]$track.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern)
+            if ($range.Current.IsReadOnly -or $range.Current.Maximum -lt 13500 -or $range.Current.Maximum -gt 14500) {
+                throw 'Expected a writable overlay slider spanning the actual fixture duration.'
+            }
+            $range.SetValue([Math]::Round($range.Current.Maximum * 0.8))
+        } else { [WindowsReleaseDesktop]::Key($player, $appPid, 0x38) } # 8: seek to 80% (11.2s).
         Wait-Color 'R' 5000
         Assert-Stationary 'R' 2250 # Red is only 2 seconds, seek must remain paused.
-        $playerUi = [Windows.Automation.AutomationElement]::FromHandle($player)
+        if ($VerifyLocalOverlay) {
+            # WinUI's rendered thumb is a template part and this provider does not
+            # expose it as a standalone UIA element. The exact owned Slider exposes
+            # the real selected fraction and bounds; translate those for the single
+            # bounded mouse drag. The unchanged color/stationary gate proves effect.
+            $bar = $track.Current.BoundingRectangle
+            $observed = $range.Current
+            $fraction = ($observed.Value - $observed.Minimum) / ($observed.Maximum - $observed.Minimum)
+            if ($bar.IsEmpty -or $bar.Width -lt 100 -or $bar.Height -lt 12 -or
+                $fraction -lt 0.76 -or $fraction -gt 0.84 -or $track.Current.ProcessId -ne $appPid) {
+                throw 'The owned timeline did not expose the expected paused 80-percent location.'
+            }
+            $travel = $bar.Width - 16
+            $x = [int]($bar.Left + 8 + $travel * $fraction)
+            $y = [int]($bar.Top + $bar.Height / 2)
+            $target = [int]($bar.Left + 8 + $travel * 0.31)
+            [WindowsReleaseDesktop]::DragOwnedTimeline($player, $appPid, $x, $target, $y)
+            Wait-Color 'G' 5000
+            Assert-Stationary 'G' 3450
+            Write-Host 'VIORA_LOCAL_OVERLAY: actual pause, slider seek, and mouse drag verified'
+            Save-LocalOverlayEvidence $player $appPid
+        }
         $close = Wait-For 'Close Video control enabled' 3000 { Get-Control $playerUi $button '关闭视频' }
         Activate-Button 'Close Video' $player $close
         $null = Wait-For 'player returned to file prompt' 5000 {
@@ -1151,6 +1390,7 @@ elseif ($homeScenario) {
     $result = if ($PlayHomeFixture) { 'playback' } else { 'cancel' }
     Write-Output "viora_winui_release_home_${entry}_${result}=passed"
 }
+elseif ($homeShelves) { Write-Output 'viora_winui_release_home_shelves=passed' }
 elseif ($TraceOwnedLibraryStages) {
     if (-not $traceRecorded) { throw 'Expected the exact owned Library entry marker after the diagnostic run.' }
     Write-Output 'viora_winui_library_stage_diagnostic=completed'

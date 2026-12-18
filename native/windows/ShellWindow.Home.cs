@@ -120,6 +120,7 @@ internal sealed partial class ShellWindow
         };
         _welcome = new WelcomePage(scroll, hero, copy, badge, tag, title, description, actions, add, tmdb, local, localLabel, open);
         _view.Children.Add(scroll);
+        MountHomeRows(stack);
         _pageFocus = add.Button;
     }
 
@@ -193,6 +194,7 @@ internal sealed partial class ShellWindow
         home.Local.Margin = new Thickness(0, 24 * s, 0, 40 * s);
         home.Local.Spacing = 8 * s;
         home.LocalLabel.FontSize = ShellHomeLayout.Body * s;
+        LayoutHomeRows(s);
 
         void SetGlow(RadialGradientBrush brush, double x, double y, double radius)
         {
@@ -223,6 +225,6 @@ internal sealed partial class ShellWindow
             return home.Open.Focus(FocusState.Keyboard);
         if (key == VirtualKey.Up && ReferenceEquals(focused, home.Open))
             return home.Add.Button.Focus(FocusState.Keyboard);
-        return false;
+        return NavigateHomeRows(focused, key);
     }
 }

@@ -103,6 +103,7 @@ public static partial class WindowsReleaseDesktop
     [DllImport("user32")] private static extern bool ClientToScreen(IntPtr hwnd, ref Point point);
     [DllImport("user32")] private static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32")] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32")] private static extern int GetSystemMetrics(int index);
     [DllImport("user32")] private static extern bool GetCursorPos(out Point point);
     [DllImport("user32")] private static extern IntPtr GetDC(IntPtr hwnd);
     [DllImport("user32")] private static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
@@ -690,6 +691,13 @@ public static partial class WindowsReleaseDesktop
         SendKey(shell, pid, IntPtr.Zero, 0x4f, 0x11); // Ordinary Ctrl+O only.
     }
 
+    public static void PressHomeShelfKey(IntPtr shell, int pid, bool activate)
+    {
+        if (!OwnsLibraryKeyboard(shell, pid) || Title(shell) != "Viora · 原生预览")
+            throw new InvalidOperationException("The verified Home shell lost native keyboard focus; no shelf key sent.");
+        SendKey(shell, pid, IntPtr.Zero, activate ? (ushort)0x0d : (ushort)0x28, extended: !activate);
+    }
+
     public static void CancelHomePicker(IntPtr picker, int pid, IntPtr player)
     {
         if (!PickerTarget(picker, pid, player) || PickerClass(picker) != "dialog" ||
@@ -790,6 +798,45 @@ public static partial class WindowsReleaseDesktop
             throw new InvalidOperationException("Cannot point at the verified owned Library row.");
     }
 
+    // A single genuine mouse move over the own foreground player reveals its
+    // ordinary playback chrome. No click, focus forcing, or desktop switch.
+    public static void NudgeOverOwnedPlayer(IntPtr window, int pid)
+    {
+        Rect rect;
+        Point cursor;
+        if (!Owns(window, pid) || GetForegroundWindow() != window || !InputDesktopReady() ||
+            !GetClientRect(window, out rect) || !GetCursorPos(out cursor) ||
+            rect.Right - rect.Left < 320 || rect.Bottom - rect.Top < 240)
+            throw new InvalidOperationException("Cannot reveal chrome in an unverified foreground player.");
+
+        foreach (int x in new[] { 43, 57 })
+        {
+            var point = new Point { X = (rect.Right - rect.Left) * x / 100, Y = (rect.Bottom - rect.Top) * 44 / 100 };
+            if (!ClientToScreen(window, ref point) || !OwnsLibraryPoint(window, pid, point.X, point.Y))
+                continue;
+            if (point.X == cursor.X && point.Y == cursor.Y) continue;
+            if (GetAsyncKeyState(1) < 0)
+                throw new InvalidOperationException("A mouse button was held on the isolated desktop.");
+            int left = GetSystemMetrics(76), top = GetSystemMetrics(77);
+            int width = GetSystemMetrics(78), height = GetSystemMetrics(79);
+            if (width <= 0 || height <= 0 || point.X < left || point.X >= (long)left + width ||
+                point.Y < top || point.Y >= (long)top + height)
+                throw new InvalidOperationException("Verified client point is outside the virtual screen.");
+            var mouse = new MouseData
+            {
+                X = (int)((((long)point.X - left) * 65536 + width / 2L) / width),
+                Y = (int)((((long)point.Y - top) * 65536 + height / 2L) / height),
+                Flags = 0x8000 | 0x4000 | 0x2000 | 1, // ABSOLUTE | VIRTUALDESK | MOVE_NOCOALESCE | MOVE
+            };
+            int bytes = Marshal.SizeOf(typeof(Input));
+            if (IntPtr.Size != 8 || bytes != 40 || !OwnsLibraryPoint(window, pid, point.X, point.Y) ||
+                SendInput(1, new[] { new Input { Data = new InputData { Mouse = mouse } } }, bytes) != 1)
+                throw new InvalidOperationException("Could not send a real mouse move over the verified player surface.");
+            return;
+        }
+        throw new InvalidOperationException("No verified mouse movement target in the owned player.");
+    }
+
     public static void ClickLibraryRow(IntPtr shell, int pid, int x, int y)
     {
         var point = new Point { X = x, Y = y };
@@ -822,20 +869,57 @@ public static partial class WindowsReleaseDesktop
         SendKey(picker, pid, owner, 0x4e, 0xa4); // Left Alt+N: English File name mnemonic only.
     }
 
-    private static Input KeyboardInput(ushort key, bool up)
+    public static void DragOwnedTimeline(IntPtr window, int pid, int startX, int endX, int y)
     {
-        return new Input { Type = 1, Data = new InputData { Key = new KeyData { Key = key, Flags = up ? 2u : 0u } } };
+        if (Title(window) != "Viora · 本地播放预览" ||
+            !OwnsLibraryPoint(window, pid, startX, y) || !OwnsLibraryPoint(window, pid, endX, y) ||
+            GetAsyncKeyState(1) < 0 || Math.Abs(startX - endX) < 32)
+            throw new InvalidOperationException("The synthetic playback timeline drag is not on the exact owned player.");
+        for (int i = 1; i <= 4; i++)
+            if (!OwnsLibraryPoint(window, pid, startX + (endX - startX) * i / 4, y))
+                throw new InvalidOperationException("The timeline drag path was not completely owned.");
+        if (!SetCursorPos(startX, y) || !OwnsLibraryPoint(window, pid, startX, y))
+            throw new InvalidOperationException("Cannot position the pointer over the exact owned timeline.");
+        int abi = Marshal.SizeOf(typeof(Input));
+        if (IntPtr.Size != 8 || abi != 40) throw new InvalidOperationException("Unexpected pointer ABI.");
+        var down = new Input { Data = new InputData { Mouse = new MouseData { Flags = 2 } } };
+        var up = new Input { Data = new InputData { Mouse = new MouseData { Flags = 4 } } };
+        if (SendInput(1, new[] { down }, abi) != 1)
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Owned timeline press failed.");
+        try
+        {
+            System.Threading.Thread.Sleep(55);
+            for (int i = 1; i <= 4; i++)
+            {
+                int target = startX + (endX - startX) * i / 4;
+                if (!OwnsLibraryPoint(window, pid, target, y) || !SetCursorPos(target, y))
+                    throw new InvalidOperationException("Owned playback timeline changed during the drag.");
+                System.Threading.Thread.Sleep(55);
+            }
+        }
+        finally
+        {
+            // Release our own button even on a failed move; never retry the press.
+            if (SendInput(1, new[] { up }, abi) != 1)
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Owned timeline release failed.");
+        }
     }
 
-    private static void SendKey(IntPtr hwnd, int pid, IntPtr dialogOwner, ushort key, ushort modifier = 0)
+    private static Input KeyboardInput(ushort key, bool up, bool extended = false)
+    {
+        uint flags = (up ? 2u : 0u) | (extended ? 1u : 0u);
+        return new Input { Type = 1, Data = new InputData { Key = new KeyData { Key = key, Flags = flags } } };
+    }
+
+    private static void SendKey(IntPtr hwnd, int pid, IntPtr dialogOwner, ushort key, ushort modifier = 0, bool extended = false)
     {
         if (!InputTarget(hwnd, pid, dialogOwner) || GetForegroundWindow() != hwnd || !InputDesktopReady())
             throw new InvalidOperationException("The assigned window does not own the interactive foreground.");
         foreach (int candidate in new int[] { 0x10, 0x11, 0x12, 0x5b, 0x5c, key })
             if (GetAsyncKeyState(candidate) < 0)
                 throw new InvalidOperationException("Unexpected held key on the isolated desktop.");
-        var inputs = modifier == 0 ? new[] { KeyboardInput(key, false), KeyboardInput(key, true) } :
-            new[] { KeyboardInput(modifier, false), KeyboardInput(key, false), KeyboardInput(key, true), KeyboardInput(modifier, true) };
+        var inputs = modifier == 0 ? new[] { KeyboardInput(key, false, extended), KeyboardInput(key, true, extended) } :
+            new[] { KeyboardInput(modifier, false), KeyboardInput(key, false, extended), KeyboardInput(key, true, extended), KeyboardInput(modifier, true) };
         int bytes = Marshal.SizeOf(typeof(Input));
         if (IntPtr.Size != 8 || bytes != 40)
             throw new InvalidOperationException("Unexpected keyboard ABI.");
@@ -846,8 +930,8 @@ public static partial class WindowsReleaseDesktop
             if (inserted > 0 && InputTarget(hwnd, pid, dialogOwner) && GetForegroundWindow() == hwnd && InputDesktopReady())
             {
                 // Release just keys from the incomplete chord; never send a second key-down.
-                var release = modifier == 0 ? new[] { KeyboardInput(key, true) } :
-                    inserted == 2 ? new[] { KeyboardInput(key, true), KeyboardInput(modifier, true) } :
+                var release = modifier == 0 ? new[] { KeyboardInput(key, true, extended) } :
+                    inserted == 2 ? new[] { KeyboardInput(key, true, extended), KeyboardInput(modifier, true) } :
                         new[] { KeyboardInput(modifier, true) };
                 SendInput((uint)release.Length, release, bytes);
             }
