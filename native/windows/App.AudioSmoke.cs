@@ -160,10 +160,14 @@ public sealed partial class PlayerWindow
                     string focus = FocusManager.GetFocusedElement(Video.XamlRoot) is FrameworkElement focused
                         ? (ReferenceEquals(focused, Video) ? "video" : ReferenceEquals(focused, OverlayPlay) ? "overlay-play" : "other")
                         : "none";
-                    int popups = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(Video.XamlRoot).Count;
+                    var popups = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(Video.XamlRoot);
+                    var popupTypes = new System.Collections.Generic.List<string>();
+                    foreach (var popup in popups)
+                        popupTypes.Add($"{(popup.IsOpen ? "open" : "closed")}:{popup.Child?.GetType().Name ?? "none"}");
+                    string popupSummary = string.Join(",", popupTypes);
                     throw new InvalidOperationException($"Audio switch did not persist through playback or repeat: " +
                         $"before={beforeRepeat}, after={afterRepeat}, expected={1 - initial}, repeat={repeatAccepted}, " +
-                        $"focus={focus}, player={ReferenceEquals(_player, player)}, started={_progress?.Started}, popups={popups}.");
+                        $"focus={focus}, player={ReferenceEquals(_player, player)}, started={_progress?.Started}, popups={popups.Count} [{popupSummary}].");
                 }
                 Console.WriteLine($"VIORA_WINUI_TRACK: {choice} {initial}:{language} -> {tracks.SelectedIndex}:{alternate}.");
                 return (initial, language);

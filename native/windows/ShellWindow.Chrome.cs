@@ -179,6 +179,12 @@ internal sealed partial class ShellWindow
     private void LayoutChrome(double s, bool expanded)
     {
         _rail.Width = (expanded ? ShellLayout.RailExpanded : ShellLayout.RailCollapsed) * s;
+        _rail.VerticalAlignment = _compactNavigation ? VerticalAlignment.Center : VerticalAlignment.Stretch;
+        // Released v0.17.8 centers the navigation rail in compact mode. A
+        // short screen still uses the original bounded, scrollable stack.
+        _rail.MaxHeight = _compactNavigation
+            ? Math.Max(0, Math.Min(561 * s, _root.ActualHeight - 2 * ShellLayout.SafeTop * s))
+            : double.PositiveInfinity;
         _rail.Margin = new Thickness(ShellLayout.RailLeft * s, ShellLayout.SafeTop * s, 0, ShellLayout.SafeTop * s);
         _rail.Padding = new Thickness(ShellLayout.RailHorizontalPadding * s, ShellLayout.RailVerticalPadding * s,
             ShellLayout.RailHorizontalPadding * s, ShellLayout.RailVerticalPadding * s);

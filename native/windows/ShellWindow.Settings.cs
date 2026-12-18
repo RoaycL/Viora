@@ -17,6 +17,7 @@ internal sealed partial class ShellWindow
         TextBlock SectionTitle)
     {
         internal List<(TextBlock Label, ScrollViewer Scroll, StackPanel Options)> Rows { get; } = [];
+        internal int ActiveCategory { get; set; }
     }
 
     private SettingsView? _settings;
@@ -72,7 +73,7 @@ internal sealed partial class ShellWindow
         AddCategory("媒体服务器", Symbol.Library);
         AddCategory("接口与网络", Symbol.World);
         AddCategory("同步与备份", Symbol.Sync);
-        AddCategory("界面与窗口", Symbol.Setting);
+        AddCategory("界面与窗口", Symbol.Setting, enabled: true);
         AddCategory("家长控制", Symbol.ProtectedDocument);
         AddCategory("关于与更新", Symbol.Help);
         var availability = new TextBlock
@@ -105,6 +106,8 @@ internal sealed partial class ShellWindow
         {
             var row = new StackPanel { Orientation = Orientation.Horizontal };
             var marker = new Border { Background = Accent, VerticalAlignment = VerticalAlignment.Center };
+            int index = categories.Count;
+            bool active = index == 0;
             var ink = enabled ? White : SettingsDisabled;
             var glyph = new Viewbox
             {
@@ -113,7 +116,7 @@ internal sealed partial class ShellWindow
             var label = new TextBlock
             {
                 Text = name, FontFamily = BodyFont, Foreground = ink, VerticalAlignment = VerticalAlignment.Center,
-                FontWeight = new() { Weight = (ushort)(enabled ? 600 : 400) },
+                FontWeight = new() { Weight = (ushort)(active ? 600 : 400) },
             };
             row.Children.Add(marker);
             row.Children.Add(glyph);
@@ -122,14 +125,14 @@ internal sealed partial class ShellWindow
             {
                 Content = row, IsEnabled = enabled, HorizontalAlignment = HorizontalAlignment.Stretch,
                 HorizontalContentAlignment = HorizontalAlignment.Left, VerticalContentAlignment = VerticalAlignment.Center,
-                Background = enabled ? SettingsCategoryFill : Neutral, BorderThickness = new Thickness(0),
+                Background = active ? SettingsCategoryFill : Neutral, BorderThickness = new Thickness(0),
             };
             AutomationProperties.SetName(button, name);
             if (enabled)
             {
                 // Retain the stock keyboard focus indicator for this real category button.
-                AutomationProperties.SetItemStatus(button, "当前分类");
-                button.Click += (_, _) => FocusPlaybackChoices();
+                AutomationProperties.SetItemStatus(button, active ? "当前分类" : "");
+                button.Click += (_, _) => SelectSettingsCategory(index);
             }
             else
             {
@@ -163,14 +166,15 @@ internal sealed partial class ShellWindow
         settings.SearchIcon.Width = settings.SearchIcon.Height = 20 * s;
         settings.SearchLabel.FontSize = ShellSettingsLayout.CategoryFont * s;
         settings.Rail.Spacing = ShellSettingsLayout.CategoryGap * s;
-        foreach (var category in settings.Categories)
+        for (int index = 0; index < settings.Categories.Count; index++)
         {
+            var category = settings.Categories[index];
             category.Button.Height = ShellSettingsLayout.CategoryHeight * s;
             category.Button.CornerRadius = new CornerRadius(ShellLayout.RailRowRadius * s);
             category.Button.Padding = new Thickness(ShellSettingsLayout.CategoryPadding * s, 0, ShellSettingsLayout.CategoryPadding * s, 0);
             category.Row.Spacing = ShellSettingsLayout.CategoryInnerGap * s;
             category.Marker.Width = ShellSettingsLayout.ActiveWidth * s;
-            category.Marker.Height = category.Button.IsEnabled ? ShellSettingsLayout.ActiveHeight * s : 0;
+            category.Marker.Height = index == settings.ActiveCategory ? ShellSettingsLayout.ActiveHeight * s : 0;
             category.Marker.CornerRadius = new CornerRadius(2 * s);
             category.Glyph.Width = category.Glyph.Height = ShellSettingsLayout.CategoryIcon * s;
             category.Label.FontSize = ShellSettingsLayout.CategoryFont * s;
@@ -244,5 +248,34 @@ internal sealed partial class ShellWindow
 
     private bool NavigateSettings(DependencyObject? focused, VirtualKey key) =>
         key == VirtualKey.Right && _settings is { } settings &&
-        ReferenceEquals(focused, settings.Categories[0].Button) && FocusPlaybackChoices();
+        ReferenceEquals(focused, settings.Categories[settings.ActiveCategory].Button) && FocusPlaybackChoices();
+
+    private void SelectSettingsCategory(int index)
+    {
+        if (_settings is not { } settings || _writingPreference || _writingAppearance ||
+            (uint)index >= (uint)settings.Categories.Count || !settings.Categories[index].Button.IsEnabled) return;
+        if (settings.ActiveCategory == index) { FocusPlaybackChoices(); return; }
+        settings.ActiveCategory = index;
+        _lastContent = null;
+        _pageFocus = null;
+        _preferenceNotice = null;
+        _seekImportButton = null;
+        _steps.Clear();
+        _subtitles.Clear();
+        settings.Rows.Clear();
+        settings.Section.Children.Clear();
+        settings.SectionTitle.Text = settings.Categories[index].Label.Text;
+        settings.Section.Children.Add(settings.SectionTitle);
+        for (int i = 0; i < settings.Categories.Count; i++)
+        {
+            var category = settings.Categories[i];
+            bool active = i == index;
+            category.Button.Background = active ? SettingsCategoryFill : Neutral;
+            category.Label.FontWeight = new() { Weight = (ushort)(active ? 600 : 400) };
+            AutomationProperties.SetItemStatus(category.Button, active ? "当前分类" : "");
+        }
+        if (index == 0) PopulatePlaybackSettings(settings);
+        else PopulateAppearanceSettings(settings);
+        Layout();
+    }
 }
