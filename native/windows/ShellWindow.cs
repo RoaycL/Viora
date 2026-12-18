@@ -86,6 +86,7 @@ internal sealed partial class ShellWindow : Window
         InstallStableTitleBar();
         SetStableFirstWindowPlacement();
         ReadSeekStep();
+        ReadAppearancePreference();
         _timer = DispatcherQueue.CreateTimer();
         _timer.Interval = TimeSpan.FromSeconds(1);
         _timer.Tick += (_, _) => UpdateTime();
@@ -232,8 +233,12 @@ internal sealed partial class ShellWindow : Window
 
     private void ShowPlaybackPreferences()
     {
+        PopulatePlaybackSettings(MountSettings());
+    }
+
+    private void PopulatePlaybackSettings(SettingsView settings)
+    {
         const string hint = "仅用于原生预览，下次打开视频时生效。";
-        var settings = MountSettings();
         var subtitle = _subtitlePreference.Read();
         _subtitleChoice = subtitle.Choice;
         bool readable = ReadSeekStep() && subtitle.Readable;

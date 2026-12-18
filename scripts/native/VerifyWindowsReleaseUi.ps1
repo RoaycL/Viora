@@ -8,6 +8,7 @@ param(
     [switch]$TraceOwnedLibraryStages,
     [switch]$TestPreviewFallback,
     [switch]$CaptureSyntheticSettings,
+    [switch]$VerifyCompactRail,
     [switch]$CaptureSyntheticHome
 )
 
@@ -39,6 +40,11 @@ if ($PlayHomeFixture -and -not $homeScenario) { throw 'Synthetic Home playback r
 if ($CaptureSyntheticHome -and ($Scenario -ne 'HomeButton' -or -not $PlayHomeFixture -or
     $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_REF -cne 'refs/heads/native/windows-stable-shell-ui')) {
     throw 'Visual capture requires the exact hosted synthetic Home workflow.'
+}
+if ($VerifyCompactRail -and ($Scenario -ne 'SeekImport' -or -not $CaptureSyntheticSettings -or $TestPreviewFallback -or
+    $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_REF -cne 'refs/heads/native/windows-stable-shell-ui' -or
+    $env:GITHUB_JOB -cne 'winui-shell-parity')) {
+    throw 'Compact rail verification is scoped to the owned Windows Settings job.'
 }
 if ($CaptureSyntheticSettings -and ($Scenario -ne 'SeekImport' -or $TestPreviewFallback -or
     $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_REF -cne 'refs/heads/native/windows-stable-shell-ui' -or
@@ -687,6 +693,29 @@ function Assert-NoSeekWrite([string[]]$Roots) {
         }
     }
 }
+function Open-AppearanceSettings {
+    $category = Wait-For 'enabled native Appearance and Window category' 5000 {
+        Get-Control $shellUi $button '界面与窗口'
+    }
+    Activate-Button 'open native Appearance and Window' $shell $category
+    $null = Wait-For 'real compact and default navigation choices' 5000 {
+        (Get-Control $shellUi $button '居中') -and (Get-Control $shellUi $button '默认')
+    }
+}
+function Read-RailSettingsPosition {
+    $node = Get-Control $shellUi $button '设置'
+    if ($node -and $node.Current.ProcessId -eq $appPid) {
+        $rect = $node.Current.BoundingRectangle
+        if (-not $rect.IsEmpty) { return [int]$rect.Top }
+    }
+}
+function Assert-CompactPreference([string[]]$Roots) {
+    $files = @($Roots | ForEach-Object { Join-Path $_ 'compact-navigation-v1' } |
+        Select-Object -Unique | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+    if ($files.Count -ne 1 -or [BitConverter]::ToString([IO.File]::ReadAllBytes($files[0])) -cne '31-0A') {
+        throw 'Expected one exact native compact preference in the disposable profile.'
+    }
+}
 function Assert-SavedSeek([string[]]$Roots) {
     $found = @()
     foreach ($root in $Roots) {
@@ -995,6 +1024,19 @@ try {
             }
             Wait-SelectedStep 15
             Assert-SavedSeek $roots
+            if ($VerifyCompactRail) {
+                $script:defaultRailTop = Wait-For 'default lower Settings rail anchor' 5000 { Read-RailSettingsPosition }
+                Open-AppearanceSettings
+                $defaultRail = Get-Control $shellUi $button '默认'
+                if ($defaultRail.Current.ItemStatus -cne '已选择') { throw 'Expected the default rail layout in a fresh profile.' }
+                Activate-Button 'select the real centered navigation layout' $shell (Get-Control $shellUi $button '居中')
+                $null = Wait-For 'centered navigation physically moves the Settings anchor upwards' 5000 {
+                    $item = Get-Control $shellUi $button '居中'
+                    $top = Read-RailSettingsPosition
+                    $item -and $item.Current.ItemStatus -ceq '已选择' -and $top -gt 0 -and ($defaultRailTop - $top) -ge 85
+                }
+                Assert-CompactPreference $roots
+            }
             Close-NativeShell 'First SeekImport shell' $launchAge
             $job.Dispose()
             $job = $null
@@ -1018,6 +1060,16 @@ try {
             Open-SeekSettings
             Wait-SelectedStep 15
             Assert-SavedSeek $roots
+            if ($VerifyCompactRail) {
+                Open-AppearanceSettings
+                $null = Wait-For 'centered layout persisted after normal reopen' 5000 {
+                    $item = Get-Control $shellUi $button '居中'
+                    $top = Read-RailSettingsPosition
+                    $item -and $item.Current.ItemStatus -ceq '已选择' -and $top -gt 0 -and ($defaultRailTop - $top) -ge 85
+                }
+                Assert-CompactPreference $roots
+                Write-Host 'VIORA_WINUI_COMPACT_RAIL: physical layout changed and persisted on reopen'
+            }
             Close-NativeShell 'Reopened SeekImport shell' $launchAge
             if ($TestPreviewFallback) { Invoke-PreviewFallbackEvidence 'verify' }
         } catch {

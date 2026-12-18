@@ -80,7 +80,7 @@ jobs:
           if ($env:SCENARIO -eq 'HomeButton') {
             powershell.exe -NoProfile -NonInteractive -Sta -File $script -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario HomeButton -PlayHomeFixture -CaptureSyntheticHome | Tee-Object -Variable smoke
           } elseif ($env:SCENARIO -eq 'SeekImport') {
-            powershell.exe -NoProfile -NonInteractive -Sta -File $script -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario SeekImport -CaptureSyntheticSettings | Tee-Object -Variable smoke
+            powershell.exe -NoProfile -NonInteractive -Sta -File $script -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario SeekImport -CaptureSyntheticSettings -VerifyCompactRail | Tee-Object -Variable smoke
           } elseif ($env:SCENARIO -eq 'HomeShortcut') {
             powershell.exe -NoProfile -NonInteractive -Sta -File $script -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario HomeShortcut -PlayHomeFixture | Tee-Object -Variable smoke
           } elseif ($env:SCENARIO -eq 'LocalOverlay') {
