@@ -114,6 +114,46 @@ public partial class App : Application
                 throw new System.InvalidOperationException("Detail row or background did not follow scroll.");
             await CaptureAsync(layout, "detail-scrolled.png");
             System.Console.WriteLine("VIORA_WINUI_LEGACY_DETAIL: actual window insets, spacing and scroll shade passed.");
+            // Owned artwork only; two vectors exercise both the poster and wallpaper image paths.
+            var teal = await OwnedArtworkAsync("#27534E", "#61B6A4");
+            var blue = await OwnedArtworkAsync("#253754", "#879FDE");
+            var fallback = new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 40, 50, 65));
+            var welcome = new LegacyHomeSpotlight("合成首页 · 海报与背景", "离线生成的图片，仅用于布局测试。", blue, fallback, () => { });
+            int invoked = -1;
+            var posts = new LegacyHomePoster[8];
+            for (int i = 0; i < posts.Length; i++)
+            {
+                int index = i;
+                var tile = new LegacyPoster($"合成影片 {i + 1}", "2026 · 仅测试", i % 2 == 0 ? blue : teal,
+                    fallback, 1, () => invoked = index);
+                posts[i] = new LegacyHomePoster(tile, new LegacyHomeSpotlight($"焦点预览 {i + 1}",
+                    "仅显示本测试生成的背景图。", i % 2 == 0 ? blue : teal, fallback, () => invoked = index));
+            }
+            var home = new LegacyPopulatedHomeSurface(welcome, [new LegacyHomeRail("正在热映 · 合成", posts)]);
+            host.Content = home;
+            await WaitFor(() => home.XamlRoot is { IsHostVisible: true } &&
+                Card("合成影片 1")?.ActualWidth > 0 && Card("合成影片 8")?.IsLoaded == true);
+            var first = Card("合成影片 1")!;
+            var last = Card("合成影片 8")!;
+            var hs = ShellLayout.Scale(home.XamlRoot.Size.Width);
+            if (System.Math.Abs(first.ActualWidth - 220 * hs) > 2 ||
+                System.Math.Abs(first.ActualHeight - 330 * hs) > 2)
+                throw new InvalidOperationException("The populated Home did not render a 2:3 legacy poster.");
+            await CaptureAsync(home, "populated-home-first.png");
+            if (!last.Focus(FocusState.Keyboard))
+                throw new InvalidOperationException("The last poster was not keyboard-focusable.");
+            await WaitFor(() => ReferenceEquals(Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(home.XamlRoot), last) &&
+                Find(home, node => node is Microsoft.UI.Xaml.Controls.TextBlock label && label.Text == "焦点预览 8") is not null &&
+                last.TransformToVisual(home).TransformPoint(new Windows.Foundation.Point()).X < home.ActualWidth - 12);
+            if (invoked != -1)
+                throw new InvalidOperationException("Previewing a poster triggered activation.");
+            await CaptureAsync(home, "populated-home-focused.png");
+            Console.WriteLine("VIORA_WINUI_POPULATED_HOME: poster geometry, keyboard focus, and wallpaper selection passed.");
+
+            Microsoft.UI.Xaml.Controls.Button? Card(string label) =>
+                Find(home, node => node is Microsoft.UI.Xaml.Controls.Button element &&
+                    Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(element) == label) as Microsoft.UI.Xaml.Controls.Button;
+
         }
         catch (System.Exception error)
         {
@@ -124,6 +164,35 @@ public partial class App : Application
         {
             try { host?.Close(); }
             finally { Exit(); }
+        }
+
+        static DependencyObject? Find(DependencyObject root, Func<DependencyObject, bool> match)
+        {
+            if (match(root)) return root;
+            int count = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < count; i++)
+            {
+                var child = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(root, i);
+                if (Find(child, match) is { } result) return result;
+            }
+            return null;
+        }
+
+        static async System.Threading.Tasks.Task<Microsoft.UI.Xaml.Media.Imaging.SvgImageSource> OwnedArtworkAsync(string dark, string light)
+        {
+            string svg = $"<svg xmlns='http://www.w3.org/2000/svg' width='800' height='500' viewBox='0 0 800 500'><rect width='800' height='500' fill='{dark}'/><circle cx='530' cy='174' r='130' fill='{light}'/><path d='M0 500 L425 225 L800 470 L800 500Z' fill='#0f1828'/></svg>";
+            using var stream = new Windows.Storage.Streams.InMemoryRandomAccessStream();
+            using (var writer = new Windows.Storage.Streams.DataWriter(stream))
+            {
+                writer.WriteString(svg);
+                await writer.StoreAsync();
+                writer.DetachStream();
+            }
+            stream.Seek(0);
+            var art = new Microsoft.UI.Xaml.Media.Imaging.SvgImageSource();
+            if (await art.SetSourceAsync(stream) != Microsoft.UI.Xaml.Media.Imaging.SvgImageSourceLoadStatus.Success)
+                throw new InvalidOperationException("Owned SVG artwork did not decode.");
+            return art;
         }
 
         static async System.Threading.Tasks.Task CaptureAsync(UIElement view, string fileName)
