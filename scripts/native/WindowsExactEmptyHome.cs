@@ -53,6 +53,11 @@ public static class WindowsExactEmptyHome
     private static extern int DwmReadFrame(IntPtr window, int attribute, out Rect value, int size);
     [DllImport("user32")] private static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32")] private static extern IntPtr GetAncestor(IntPtr window, uint flags);
+    [DllImport("user32")] private static extern IntPtr GetDC(IntPtr window);
+    [DllImport("user32")] private static extern int ReleaseDC(IntPtr window, IntPtr dc);
+    [DllImport("gdi32", SetLastError = true)]
+    private static extern bool BitBlt(IntPtr destination, int x, int y, int width, int height,
+        IntPtr source, int sourceX, int sourceY, uint raster);
     [DllImport("user32", EntryPoint = "SendMessageTimeoutW")]
     private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, UIntPtr wParam, IntPtr lParam,
         uint flags, uint timeout, out IntPtr result);
@@ -81,7 +86,7 @@ public static class WindowsExactEmptyHome
         using (var pixel = new Bitmap(1, 1)) {
             using (var dc = Graphics.FromImage(pixel))
                 dc.CopyFromScreen(new System.Drawing.Point(p.X, p.Y), System.Drawing.Point.Empty, new Size(1,1),
-                    CopyPixelOperation.SourceCopy | CopyPixelOperation.CaptureBlt);
+                    CopyPixelOperation.SourceCopy);
             return pixel.GetPixel(0, 0).ToArgb() & 0xFFFFFF;
         }
     }
@@ -329,8 +334,28 @@ public static class WindowsExactEmptyHome
         try
         {
             using (var dc = Graphics.FromImage(bitmap))
-                dc.CopyFromScreen(before.Location, System.Drawing.Point.Empty, before.Size, CopyPixelOperation.SourceCopy |
-                    (includeLayered ? CopyPixelOperation.CaptureBlt : 0));
+            {
+                if (!includeLayered)
+                    dc.CopyFromScreen(before.Location, System.Drawing.Point.Empty, before.Size, CopyPixelOperation.SourceCopy);
+                else
+                {
+                    // GDI+ validates the enum before calling BitBlt and rejects
+                    // combined raster flags. Use the Win32 call for this probe.
+                    IntPtr desktopDc = GetDC(IntPtr.Zero);
+                    if (desktopDc == IntPtr.Zero) throw new InvalidOperationException("Desktop device context unavailable.");
+                    try
+                    {
+                        IntPtr bitmapDc = dc.GetHdc();
+                        try
+                        {
+                            if (!BitBlt(bitmapDc, 0, 0, width, height, desktopDc, before.X, before.Y, 0x40CC0020))
+                                throw new Win32Exception(Marshal.GetLastWin32Error(), "Layered desktop capture failed.");
+                        }
+                        finally { dc.ReleaseHdc(bitmapDc); }
+                    }
+                    finally { ReleaseDC(IntPtr.Zero, desktopDc); }
+                }
+            }
             if (before != ClientOnScreen(window, pid, width, height))
                 throw new InvalidOperationException("Client origin changed during capture.");
             var palette = new System.Collections.Generic.HashSet<int>();
