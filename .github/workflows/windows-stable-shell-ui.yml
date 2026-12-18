@@ -120,6 +120,14 @@ jobs:
             if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
             Remove-Item Env:VIORA_DEBUG_DETAIL_LAYOUT -ErrorAction SilentlyContinue
           }
+      - name: Keep both owned native detail captures
+        if: ${{ matrix.scenario == 'HomeButton' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: viora-windows-native-detail-visual
+          path: ${{ runner.temp }}/viora-detail-captures/*.png
+          if-no-files-found: error
+          retention-days: 7
       - name: Verify the legacy detail route with the synthetic HTTPS catalog
         if: ${{ matrix.scenario == 'HomeButton' }}
         timeout-minutes: 5
@@ -139,14 +147,6 @@ jobs:
               throw "Expected one exact hosted catalog/player result for $provider."
             }
           }
-      - name: Keep both owned native detail captures
-        if: ${{ matrix.scenario == 'HomeButton' }}
-        uses: actions/upload-artifact@v6
-        with:
-          name: viora-windows-native-detail-visual
-          path: ${{ runner.temp }}/viora-detail-captures/*.png
-          if-no-files-found: error
-          retention-days: 7
       - name: Keep the synthetic native Home capture for visual comparison
         if: ${{ matrix.scenario == 'HomeButton' }}
         uses: actions/upload-artifact@v6
