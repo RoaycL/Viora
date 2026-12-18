@@ -15,6 +15,7 @@ internal sealed partial class ShellWindow
     private HttpsFixtureLaunch? _syntheticLaunch;
     private HttpsFixtureCatalog? _syntheticCatalog;
     private Button? _syntheticCard;
+    private string _lastSyntheticFocusAttempt = "None";
 
     // The Debug process launcher supplies only an already parsed, fixed loopback capability.
     // There is no provider draft, account, URL, environment setting or persistent enable flag.
@@ -76,17 +77,31 @@ internal sealed partial class ShellWindow
 
     private void FocusSyntheticControl(Button control)
     {
-        if (control.IsLoaded && control.Focus(FocusState.Programmatic)) return;
-        var owner = _syntheticCatalog;
-        if (_root.XamlRoot is not { } root) return;
-        var previous = FocusManager.GetFocusedElement(root);
-        DispatcherQueue.TryEnqueue(() =>
+        if (control.IsLoaded && control.Focus(FocusState.Programmatic))
         {
-            if (!_exiting && _selected == ShellPage.Library && ReferenceEquals(owner, _syntheticCatalog) &&
-                control.IsLoaded && IsDescendant(control, _view) &&
-                ReferenceEquals(previous, FocusManager.GetFocusedElement(root)))
-                control.Focus(FocusState.Programmatic);
-        });
+            _lastSyntheticFocusAttempt = "ImmediateAccepted";
+            return;
+        }
+        var owner = _syntheticCatalog;
+        if (_root.XamlRoot is not { } root)
+        {
+            _lastSyntheticFocusAttempt = "NoXamlRoot";
+            return;
+        }
+        var previous = FocusManager.GetFocusedElement(root);
+        _lastSyntheticFocusAttempt = "Queued";
+        if (!DispatcherQueue.TryEnqueue(() =>
+        {
+            bool currentOwner = !_exiting && _selected == ShellPage.Library && ReferenceEquals(owner, _syntheticCatalog);
+            bool attached = currentOwner && control.IsLoaded && IsDescendant(control, _view);
+            if (!currentOwner) _lastSyntheticFocusAttempt = "StaleOwner";
+            else if (!attached) _lastSyntheticFocusAttempt = "NotAttached";
+            else if (!ReferenceEquals(previous, FocusManager.GetFocusedElement(root)))
+                _lastSyntheticFocusAttempt = "FocusChanged";
+            else
+                _lastSyntheticFocusAttempt = control.Focus(FocusState.Programmatic) ? "QueuedAccepted" : "QueuedRejected";
+        }))
+            _lastSyntheticFocusAttempt = "QueueRejected";
     }
 
     internal async Task VerifySyntheticLibraryAsync()
@@ -119,9 +134,27 @@ internal sealed partial class ShellWindow
             throw new InvalidOperationException("Playback returned to the wrong library owner.");
         elapsed.Restart();
         Click(catalog.ExitLibrary);
-        await WaitFor("return focus to the synthetic library opener", () => _syntheticCatalog is null &&
-            _selected == ShellPage.Library && opener.IsLoaded && ReferenceEquals(opener.Parent, _view) &&
-            ReferenceEquals(FocusManager.GetFocusedElement(_root.XamlRoot), opener));
+        try
+        {
+            await WaitFor("return focus to the synthetic library opener", () => _syntheticCatalog is null &&
+                _selected == ShellPage.Library && opener.IsLoaded && ReferenceEquals(opener.Parent, _view) &&
+                ReferenceEquals(FocusManager.GetFocusedElement(_root.XamlRoot), opener));
+        }
+        catch (TimeoutException failure)
+        {
+            var root = _root.XamlRoot;
+            var focus = root is null ? null : FocusManager.GetFocusedElement(root);
+            var role = ReferenceEquals(focus, opener) ? "Opener" :
+                ReferenceEquals(focus, library) ? "LibraryRail" :
+                ReferenceEquals(focus, _localLibraryAdd) && focus is not null ? "LocalAdd" :
+                focus is DependencyObject element && IsDescendant(element, _view) ? "OtherContent" :
+                focus is null ? "None" : "Other";
+            throw new TimeoutException(failure.Message +
+                $" [catalogClosed={_syntheticCatalog is null} library={_selected == ShellPage.Library}" +
+                $" exactCard={ReferenceEquals(_syntheticCard, opener)} loaded={opener.IsLoaded}" +
+                $" parentIsLibrary={ReferenceEquals(opener.Parent, _view)} shellShown={AppWindow.IsVisible}" +
+                $" focus={role} attempt={_lastSyntheticFocusAttempt}]", failure);
+        }
     }
 }
 #endif
