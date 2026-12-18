@@ -46,6 +46,14 @@ internal class HttpsProvider(
         val port: Int, val anchor: X509Certificate, val verifiedMedia: Boolean = false,
         val catalogCaption: Boolean = false,
     )
+    private object HostedCatalogStart
+
+    companion object {
+        fun hostedCatalog(port: Int, anchor: X509Certificate): HttpsProvider =
+            HttpsProvider("fixture-tv-decoder", fixture = Loopback(port, anchor, verifiedMedia = true))
+                .also { it.state.set(HostedCatalogStart) }
+    }
+
     class Discovery
     class Session
     class View internal constructor(val title: String)
@@ -131,6 +139,10 @@ internal class HttpsProvider(
     fun discover(base: String, provider: Int): Discovery {
         val attempt = Any()
         (replaceAndRetire(attempt) as? Flight)?.call?.cancel()
+        return discoverAttempt(attempt, base, provider)
+    }
+
+    private fun discoverAttempt(attempt: Any, base: String, provider: Int): Discovery {
         val route = route(base, provider)
         val verified = exchange(attempt, request(route, route.publicInfo()).build(), 32_768) {
             Verified(route, ProviderWire.server(it, provider))
@@ -155,6 +167,31 @@ internal class HttpsProvider(
             password.fill('\u0000')
             payload?.fill(0)
         }
+    }
+
+    // These fixed test handoffs never reveal the underlying server or user to the UI.
+    fun discoverHostedCatalog(): Discovery {
+        val loopback = fixture ?: reject(Problem.ENDPOINT)
+        val attempt = Any()
+        // Close removes this prearmed marker. Queued work cannot start on a retired owner.
+        if (!state.compareAndSet(HostedCatalogStart, attempt)) reject(Problem.STALE)
+        val key = discoverAttempt(attempt, "https://127.0.0.1:${loopback.port}/fixture", 1)
+        val current = state.get() as? Verified ?: reject(Problem.STALE)
+        if (current.key !== key) reject(Problem.STALE)
+        if (current.server != "fixture-server-tv") reject(Problem.MALFORMED)
+        return key
+    }
+
+    fun confirmHostedCatalog(key: Discovery): List<View> {
+        if (fixture == null) reject(Problem.ENDPOINT)
+        val current = state.get() as? Verified ?: reject(Problem.STALE)
+        if (current.key !== key) reject(Problem.STALE)
+        if (current.server != "fixture-server-tv") reject(Problem.MALFORMED)
+        val account = login(key, "fixture-user-tv", "fixture-password-tv".toCharArray())
+        val active = state.get() as? Active ?: reject(Problem.STALE)
+        if (active.key !== account || active.verified !== current) reject(Problem.STALE)
+        if (active.login.user != "fixture-user-tv") reject(Problem.MALFORMED)
+        return catalogViews(account)
     }
 
     fun viewCount(key: Session): Int {

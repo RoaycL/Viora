@@ -44,8 +44,23 @@ class FixtureCatalogActivity : ComponentActivity() {
     private class OptIn(
         val port: Int, val ca: X509Certificate, val verifiedMedia: Boolean, val resume: Boolean, val caption: Boolean,
     )
+    private class Hosted(val launch: OptIn, val lease: CatalogPortal.DetailLease)
+
     companion object {
         private val launcher = FixtureActionSlot<OptIn>("com.viora.fixture.catalog.")
+        private val hostedDetail = FixtureActionSlot<Hosted>("com.viora.fixture.catalog.detail.")
+
+        internal fun checkFixtureAnchor(port: Int, ca: X509Certificate) {
+            require(port in 1_024..65_535 && ca.basicConstraints >= 0 && ca.encoded.size <= 4_096)
+            ca.checkValidity()
+        }
+
+        internal fun offerHostedDetail(
+            owner: MainActivity, port: Int, ca: X509Certificate, lease: CatalogPortal.DetailLease,
+        ): String = hostedDetail.offer(owner,
+            Hosted(OptIn(port, ca, verifiedMedia = true, resume = false, caption = false), lease))
+
+        internal fun cancelHostedDetail(owner: MainActivity) = hostedDetail.cancel(owner)
 
         @androidx.annotation.VisibleForTesting
         @JvmStatic fun prepareFixtureLaunch(port: Int, ca: X509Certificate, verifiedMedia: Boolean): String {
@@ -62,17 +77,18 @@ class FixtureCatalogActivity : ComponentActivity() {
         private fun prepareLaunch(port: Int, ca: X509Certificate, verifiedMedia: Boolean, resume: Boolean,
             caption: Boolean = false,
         ): String {
-            require(port in 1_024..65_535 && ca.basicConstraints >= 0 && ca.encoded.size <= 4_096)
-            ca.checkValidity()
+            checkFixtureAnchor(port, ca)
             return launcher.offer(launcher, OptIn(port, ca, verifiedMedia, resume, caption))
         }
     }
 
-    private enum class Page { VIEWS, ITEMS, VERSIONS, RESUME, CAPTION }
+    private enum class Page { VERIFY, CONFIRM, VIEWS, ITEMS, VERSIONS, RESUME, CAPTION }
     private class Row(val title: String, val key: Any, val select: () -> Unit)
 
     private val worker = Executors.newSingleThreadExecutor { task -> Thread(task, "viora-fixture-catalog") }
     private var provider: HttpsProvider? = null
+    private var hostedProbe: HttpsProvider.Discovery? = null
+    private var hostedLease: CatalogPortal.DetailLease? = null
     private var verifiedMedia = false
     private var resume = false
     private var offerCaption = false
@@ -100,7 +116,9 @@ class FixtureCatalogActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val launch = launcher.take(intent.action)
+        val host = if (intent.data == null && intent.extras?.isEmpty != false)
+            hostedDetail.take(intent.action) else null
+        val launch = host?.launch ?: launcher.take(intent.action)
         if (launch == null || (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
             finish()
             return
@@ -118,7 +136,7 @@ class FixtureCatalogActivity : ComponentActivity() {
                 return@addCallback
             }
             when (page) {
-                Page.VIEWS -> finish()
+                Page.VERIFY, Page.CONFIRM, Page.VIEWS -> finish()
                 Page.ITEMS -> renderViews()
                 Page.VERSIONS -> renderItems()
                 Page.CAPTION -> {
@@ -136,6 +154,18 @@ class FixtureCatalogActivity : ComponentActivity() {
         verifiedMedia = launch.verifiedMedia
         resume = launch.resume
         offerCaption = launch.caption
+        if (host != null) {
+            if (!host.lease.claim {
+                    retireTransport()
+                    finish()
+                }) {
+                finish()
+                return
+            }
+            hostedLease = host.lease
+            renderHostedVerification(launch)
+            return
+        }
         val bound = HttpsProvider("fixture-tv-decoder",
             fixture = HttpsProvider.Loopback(launch.port, launch.ca, launch.verifiedMedia, launch.caption))
         provider = bound
@@ -148,6 +178,35 @@ class FixtureCatalogActivity : ComponentActivity() {
             renderViews()
         }
     }
+
+    private fun renderHostedVerification(launch: OptIn) {
+        page = Page.VERIFY
+        val verify = Any()
+        display("模拟 HTTPS 片库", listOf(Row("验证模拟服务", verify) {
+            if (page != Page.VERIFY || provider != null) return@Row
+            val bound = HttpsProvider.hostedCatalog(launch.port, launch.ca)
+            provider = bound
+            read({ bound.discoverHostedCatalog() }) { probe ->
+                hostedProbe = probe
+                page = Page.CONFIRM
+                val confirm = Any()
+                display("模拟服务已验证", listOf(Row("确认使用合成账号登录", confirm) {
+                    if (page != Page.CONFIRM || hostedProbe !== probe) return@Row
+                    hostedProbe = null
+                    read({ bound.confirmHostedCatalog(probe) }) {
+                        views = it
+                        renderViews()
+                    }
+                }), confirm)
+            }
+        }), verify)
+    }
+
+    @androidx.annotation.VisibleForTesting
+    @JvmName("hostedAuthWaiting")
+    internal fun hostedAuthWaiting(confirmedProbe: Boolean): Boolean =
+        hostedLease != null && !busy && if (confirmedProbe) page == Page.CONFIRM && hostedProbe != null
+        else page == Page.VERIFY && provider == null && hostedProbe == null
 
     private fun renderViews() {
         page = Page.VIEWS
@@ -356,12 +415,19 @@ class FixtureCatalogActivity : ComponentActivity() {
         }
     }
 
-    override fun onDestroy() {
+    private fun retireTransport() {
         ++quietEpoch
+        hostedProbe = null
         provider?.close()
         provider = null
         FixtureCatalogPlayback.cancel(this)
         FixtureResumeLaunch.cancel(this)
+    }
+
+    override fun onDestroy() {
+        hostedLease?.disarm()
+        hostedLease = null
+        retireTransport()
         worker.shutdownNow()
         super.onDestroy()
     }

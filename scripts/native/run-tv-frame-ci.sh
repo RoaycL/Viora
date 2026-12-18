@@ -317,7 +317,7 @@ fi
 verify_https_phase() (
   trap - EXIT
   local mode=$1 profile=$2 scenario=${3:-} work host_pid= media_port= cert= mapped=false
-  local phase phase_value=verify deadline first second verified_marker=
+  local phase phase_value=verify deadline first second verified_marker= shell_marker=
   local -a host_args=() instrument_args=()
   case "$mode" in
     decode)
@@ -359,7 +359,11 @@ verify_https_phase() (
       instrument_args+=(-e vioraVerifiedLease 1)
       case "$mode" in
         decode) verified_marker=viora_https_verified_lease=decoder ;;
-        catalog) verified_marker=viora_https_verified_lease=catalog ;;
+        catalog)
+          phase_value=verify-shell
+          verified_marker=viora_https_verified_lease=catalog
+          shell_marker=viora_https_catalog_shell=passed
+          ;;
         caption) verified_marker=viora_https_catalog_caption_video=passed ;;
         resume)
           case "$scenario" in
@@ -453,6 +457,14 @@ PY
     cat "$work/host.err" >&2
     sed -n '2p' "$work/host.jsonl" >&2
     adb_tv 8 logcat -d -t 200 -s VioraTvSmoke AndroidRuntime TestRunner VioraTV MediaCodec ExoPlayerImpl >&2 || true
+    exit 1
+  fi
+  if [[ -n $shell_marker ]] &&
+     { [[ $(grep -Fxc "INSTRUMENTATION_RESULT: $shell_marker" "$work/instrument.txt" || true) != 1 ]] ||
+       [[ $(grep -c '^INSTRUMENTATION_RESULT:' "$work/instrument.txt" || true) != 4 ]] ||
+       [[ $(grep -c '^INSTRUMENTATION_CODE:' "$work/instrument.txt" || true) != 1 ]] ||
+       grep -Eq '^INSTRUMENTATION_(FAILED|ABORTED):' "$work/instrument.txt"; }; then
+    echo "TV verified HTTPS catalog did not show the ordinary Library and return-focus proof ($variant)." >&2
     exit 1
   fi
   if [[ -n $verified_marker ]] &&

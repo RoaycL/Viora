@@ -177,8 +177,9 @@ public final class NativePlaybackSmoke extends Instrumentation {
             }
             if (httpsPort != null) {
                 boolean decoder = "verify".equals(httpsPhase) && httpsCatalogPhase.isEmpty();
-                boolean catalog = "verify".equals(httpsCatalogPhase) && httpsPhase.isEmpty();
                 boolean verified = "1".equals(verifiedLease);
+                boolean catalogShell = verified && "verify-shell".equals(httpsCatalogPhase) && httpsPhase.isEmpty();
+                boolean catalog = ("verify".equals(httpsCatalogPhase) && httpsPhase.isEmpty()) || catalogShell;
                 boolean resume = verified && httpsPhase.isEmpty() && httpsCatalogPhase.isEmpty()
                         && HttpsResumeSmoke.accepts(httpsResumePhase);
                 boolean caption = verified && httpsPhase.isEmpty() && httpsCatalogPhase.isEmpty() &&
@@ -209,7 +210,12 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 }
                 if (catalog) {
                     phase = "synthetic HTTPS catalog, explicit version and Back focus";
-                    HttpsCatalogSmoke.run(this, httpsPort, httpsCert, verified);
+                    if (catalogShell) {
+                        HttpsCatalogSmoke.runFromLibrary(this, httpsPort, httpsCert);
+                        result.putString("viora_https_catalog_shell", "passed");
+                    } else {
+                        HttpsCatalogSmoke.run(this, httpsPort, httpsCert, verified);
+                    }
                     result.putString("viora_https_catalog_playback", "passed");
                     result.putString("viora_https_catalog_focus", "passed");
                 } else {

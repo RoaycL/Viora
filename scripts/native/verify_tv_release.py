@@ -28,7 +28,10 @@ DEBUG_CLASS = re.compile(re.escape(PACKAGE_PREFIX) + (
 ))
 DEBUG_DEX = (b"com.viora.fixture.catalog.", b"com.viora.fixture.play.", b"viora-download-fixture",
              b"libviora_verified_fixture.so", b"Lokhttp3/", b"Lcom/google/gson/",
-             b"Lcom/viora/nativeplayer/tv/NativePlaybackSmoke;")
+             b"Lcom/viora/nativeplayer/tv/NativePlaybackSmoke;",
+             b"Lcom/viora/nativeplayer/tv/CatalogPortal$DetailLease;",
+             b"Lcom/viora/nativeplayer/tv/CatalogPortal$Scope;",
+             b"prepareHostedShell")
 DEBUG_JNI = (b"Java_com_viora_nativeplayer_tv_VerifiedRepresentationNative_",
              b"Java_com_viora_nativeplayer_tv_FixtureProgressNative_")
 DEBUG_FILES = {"libviora_verified_fixture.so", "fixture_network.xml", "catalog_search.xml"}

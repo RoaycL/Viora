@@ -101,6 +101,8 @@ class HttpsProviderTest {
         private val local = HttpsProvider.Loopback(server.address.port, keys.getCertificate("host") as X509Certificate)
         fun client(ms: Long = 5_000, verified: Boolean = false, caption: Boolean = false) =
             HttpsProvider("synthetic", ms, HttpsProvider.Loopback(local.port, local.anchor, verified, caption))
+        fun hostedCatalog() = HttpsProvider.hostedCatalog(local.port, local.anchor)
+
 
         init {
             val factory = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
@@ -904,6 +906,51 @@ class HttpsProviderTest {
         val sources = api.catalogSources(rows.last())
         check(sources.map { it.title } == listOf("备用", "标准"))
         return api.catalogPlayback(sources[selected])
+    }
+
+    @Test fun hostedCatalogRetirementBeforeQueuedDiscoverySendsNoRequest() = Server().use { host ->
+        host.hostedCatalog().use { api ->
+            api.close()
+            assertEquals(Problem.STALE, assertThrows(ProviderFailure::class.java) { api.discoverHostedCatalog() }.problem)
+            assertTrue(host.calls.isEmpty())
+        }
+    }
+
+    @Test fun hostedCatalogRetirementRejectsAnAlreadyIssuedDiscoveryAndReturnedProbe() {
+        val info = """{"ProductName":"Emby Server","Id":"fixture-server-tv"}"""
+        val discoveryRequest = "GET /fixture/emby/System/Info/Public"
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        Server(concurrent = true).use { host ->
+            host.respond = {
+                entered.countDown()
+                check(release.await(5, SECONDS))
+                Reply(info)
+            }
+            host.hostedCatalog().use { api ->
+                val late = CompletableFuture.supplyAsync {
+                    assertThrows(ProviderFailure::class.java) { api.discoverHostedCatalog() }.problem
+                }
+                try {
+                    assertTrue(entered.await(5, SECONDS))
+                    api.close()
+                } finally {
+                    release.countDown()
+                }
+                assertEquals(Problem.STALE, late.get(5, SECONDS))
+                assertEquals(listOf(discoveryRequest), host.calls.toList())
+            }
+        }
+        Server().use { host ->
+            host.respond = { Reply(info) }
+            host.hostedCatalog().use { api ->
+                val probe = api.discoverHostedCatalog()
+                api.close()
+                assertEquals(Problem.STALE,
+                    assertThrows(ProviderFailure::class.java) { api.confirmHostedCatalog(probe) }.problem)
+                assertEquals(listOf(discoveryRequest), host.calls.toList())
+            }
+        }
     }
 
     @Test fun optionalCatalogCaptionFailureKeepsItsExactVerifiedMediaReceipt() {
