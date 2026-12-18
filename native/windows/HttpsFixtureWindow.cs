@@ -35,6 +35,7 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
     private PlayerWindow? _player;
     private HttpsFixtureSource? _source;
     private Button? _versionButton;
+    private Grid? _legacyHost;
     private LegacyDetailSurface? _legacyDetail;
     private Button? _legacyBack;
     private TextBlock? _legacyStatus;
@@ -46,6 +47,15 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
     private int _discoveries, _logins;
     private Client.Probe? _probe;
     internal ScrollViewer Surface { get; }
+
+    internal UIElement DetachedSurface()
+    {
+        if (!UseLegacyDetail) return Surface;
+        if (_legacyHost is { } existing) return existing;
+        var root = _legacyHost = new Grid();
+        root.Children.Add(Surface);
+        return root;
+    }
     internal Button VerifyService { get; } = new() { Content = "验证模拟服务" };
     private readonly Button _login = new() { Content = "确认使用合成账号登录", IsEnabled = false };
     internal Button ExitLibrary { get; } = new() { Content = "返回本地片库" };
@@ -374,12 +384,14 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
         _versionButton = null;
         _resumeItem = _continueChoice = _startChoice = null;
         _versions.Children.Clear();
-        if (_legacyDetail is not null)
+        if (_legacyDetail is { } shown)
         {
             _legacyBack = null;
             _legacyStatus = null;
             _legacyDetail = null;
-            _host.Content = Surface;
+            _legacyHost?.Children.Remove(shown);
+            Surface.Visibility = Visibility.Visible;
+            Surface.UpdateLayout();
         }
     }
 
@@ -409,7 +421,9 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
             if (e.Key != Windows.System.VirtualKey.Escape) return;
             e.Handled = ReturnToCatalog();
         };
-        _host.Content = detail;
+        var root = _legacyHost ?? throw new InvalidOperationException("Detached detail root is not mounted.");
+        root.Children.Add(detail);
+        Surface.Visibility = Visibility.Collapsed;
 
         bool ReturnToCatalog()
         {
@@ -476,17 +490,17 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
         if (_player is not null || _metadataRequests != 0) throw new InvalidOperationException("Browsing started playback.");
         if (UseLegacyDetail)
         {
-            if (!ReferenceEquals(_host.Content, _legacyDetail) || _legacyBack is not { IsLoaded: true } back)
+            if (_legacyDetail is not { IsLoaded: true } || _legacyBack is not { IsLoaded: true } back)
                 throw new InvalidOperationException("The native detail route did not replace the detached HTTPS catalog surface.");
             Click(back);
             await Until("detail Back restores exact source card", () => _versionButton is null &&
-                ReferenceEquals(_host.Content, Surface) && _main.XamlRoot is { } root &&
+                Surface.Visibility == Visibility.Visible && _main.XamlRoot is { } root &&
                 ReferenceEquals(FocusManager.GetFocusedElement(root), selected));
             if (_metadataRequests != 0 || _player is not null)
                 throw new InvalidOperationException("Leaving detail contacted playback.");
             Click(selected);
             await Until("reopen native detail", () => _versionButton is { IsLoaded: true } &&
-                ReferenceEquals(_host.Content, _legacyDetail));
+                _legacyDetail is { IsLoaded: true });
         }
         Click(_versionButton!);
         if (_launch.ResumeCase is { } scenario)
