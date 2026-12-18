@@ -136,8 +136,11 @@ internal object SubtitleShortcutSmoke {
                         val stage = if (first) "initial" else "reopened"
                         awaitOffOnPicture(stage, activity, video, player)
                         if (validated) check(ui {
-                            val ids = captions.mapIndexed { i, config -> "${i + 1}:${config.id}" to config.language }.toSet()
-                            text(player).map { it.group.getFormat(it.index).id to it.language }.toSet() == ids
+                            // Media3 prefixes Format.id, but lowercases only its language tag.
+                            val expected = setOf("1:fixture-en" to "en", "2:fixture-zh-Hans" to "zh-hans",
+                                "3:fixture-zh-Hant" to "zh-hant")
+                            val actual = text(player).map { it.group.getFormat(it.index).id to it.language }
+                            actual.size == expected.size && actual.toSet() == expected
                         }) { "validated fixture lost one of its three exact renderer identities" }
                         if (first) verifyC(activity, video, player, sidecars)
                         check(Files.readAllBytes(setting).contentEquals(saved)) { "C changed the persisted preset" }
