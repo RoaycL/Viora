@@ -113,8 +113,14 @@ jobs:
             $evidence = @(Get-Content -LiteralPath $stdout)
             $evidence | Write-Host
             Get-Content -LiteralPath $stderr | Write-Host
-            if ($app.ExitCode -ne 0 -or @($evidence | Where-Object { $_ -ceq 'VIORA_WINUI_LEGACY_DETAIL: actual window insets, spacing and scroll shade passed.' }).Count -ne 1) {
-              throw 'Expected one successful hosted detail layout result.'
+            $markers = @(
+              'VIORA_WINUI_LEGACY_DETAIL: actual window insets, spacing and scroll shade passed.',
+              'VIORA_WINUI_POPULATED_HOME: poster geometry, keyboard focus, and wallpaper selection passed.'
+            )
+            foreach ($marker in $markers) {
+              if ($app.ExitCode -ne 0 -or @($evidence | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                throw "Missing unique real-window result: $marker"
+              }
             }
           } finally {
             if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
