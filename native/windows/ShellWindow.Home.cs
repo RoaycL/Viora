@@ -11,6 +11,8 @@ namespace Viora.WinUI;
 internal sealed partial class ShellWindow
 {
 #if DEBUG
+    private LegacyPopulatedHomeSurface? _hostedPopulatedHome;
+
     internal FrameworkElement MountLegacyPopulatedHomeForHostedSmoke(LegacyPopulatedHomeSurface surface)
     {
         RateSmokeInput.RequireHostedProcess();
@@ -21,6 +23,7 @@ internal sealed partial class ShellWindow
         int railIndex = _root.Children.IndexOf(_railShade);
         if (railIndex < 0) throw new InvalidOperationException("The navigation rail was not initialized.");
         _root.Children.Insert(railIndex, surface);
+        _hostedPopulatedHome = surface;
         return _root;
     }
 #endif
