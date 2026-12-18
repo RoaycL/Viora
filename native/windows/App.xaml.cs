@@ -61,6 +61,8 @@ public partial class App : Application
     private async void RunLegacyDetailLayoutSmoke()
     {
         Window? host = null;
+        ShellWindow? homeHost = null;
+        System.IO.DirectoryInfo? homeProfile = null;
         try
         {
             RateSmokeInput.RequireHostedProcess();
@@ -130,7 +132,12 @@ public partial class App : Application
                     "仅显示本测试生成的背景图。", i % 2 == 0 ? blue : teal, fallback, () => invoked = index));
             }
             var home = new LegacyPopulatedHomeSurface(welcome, [new LegacyHomeRail("正在热映 · 合成", posts)]);
-            host.Content = home;
+            homeProfile = System.IO.Directory.CreateTempSubdirectory("viora-visual-home-");
+            homeHost = new ShellWindow(new SeekPreference(System.IO.Path.Combine(homeProfile.FullName, "seek")),
+                new ProviderDraftStore(System.IO.Path.Combine(homeProfile.FullName, "drafts")));
+            var homeRoot = homeHost.MountLegacyPopulatedHomeForHostedSmoke(home);
+            homeHost.Activate();
+            homeHost.AppWindow.Resize(new Windows.Graphics.SizeInt32(1020, 690));
             await WaitFor(() => home.XamlRoot is { IsHostVisible: true } &&
                 Card("合成影片 1")?.ActualWidth > 0 && Card("合成影片 8")?.IsLoaded == true);
             var first = Card("合成影片 1")!;
@@ -139,7 +146,7 @@ public partial class App : Application
             if (System.Math.Abs(first.ActualWidth - 220 * hs) > 2 ||
                 System.Math.Abs(first.ActualHeight - 330 * hs) > 2)
                 throw new InvalidOperationException("The populated Home did not render a 2:3 legacy poster.");
-            await CaptureAsync(home, "populated-home-first.png");
+            await CaptureAsync(homeRoot, "populated-home-first.png");
             if (!last.Focus(FocusState.Keyboard))
                 throw new InvalidOperationException("The last poster was not keyboard-focusable.");
             await WaitFor(() => ReferenceEquals(Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(home.XamlRoot), last) &&
@@ -147,7 +154,7 @@ public partial class App : Application
                 last.TransformToVisual(home).TransformPoint(new Windows.Foundation.Point()).X < home.ActualWidth - 12);
             if (invoked != -1)
                 throw new InvalidOperationException("Previewing a poster triggered activation.");
-            await CaptureAsync(home, "populated-home-focused.png");
+            await CaptureAsync(homeRoot, "populated-home-focused.png");
             Console.WriteLine("VIORA_WINUI_POPULATED_HOME: poster geometry, keyboard focus, and wallpaper selection passed.");
 
             Microsoft.UI.Xaml.Controls.Button? Card(string label) =>
@@ -162,8 +169,16 @@ public partial class App : Application
         }
         finally
         {
-            try { host?.Close(); }
-            finally { Exit(); }
+            try
+            {
+                homeHost?.Close();
+                host?.Close();
+            }
+            finally
+            {
+                try { homeProfile?.Delete(recursive: true); }
+                finally { Exit(); }
+            }
         }
 
         static DependencyObject? Find(DependencyObject root, Func<DependencyObject, bool> match)
