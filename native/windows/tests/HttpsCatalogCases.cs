@@ -45,8 +45,7 @@ internal static class HttpsCatalogCases
         server.Expect(provider, prefix + $"/Users/{MainUser}/Views", ViewReply(), token);
         server.Expect(provider, Items(provider, prefix, 0), Page(0, 3, First), token);
         server.Expect(provider, Items(provider, prefix, 2), Page(2, 3, Last), token);
-        if (homeOnly) return; // only metadata from the admitted catalog, no playback or artwork
-        if (artwork)
+        if (artwork || homeOnly)
         {
             // Generated 32x18, flat blue and teal halves; no real catalog or borrowed art.
             byte[] owned = Convert.FromBase64String(
@@ -62,6 +61,7 @@ internal static class HttpsCatalogCases
             server.Expect(provider, prefix + "/Items/film-tv/Images/Backdrop/0?MaxWidth=1920&MaxHeight=1080&Format=Jpg",
                 "", token, raw: owned, contentType: "image/jpeg");
         }
+        if (homeOnly) return; // exact selected backdrop, no poster, metadata or playback
         server.Expect(provider, prefix + "/Items/film-tv/PlaybackInfo?UserId=fixture-user-tv&IsPlayback=false&AutoOpenLiveStream=false",
             """
             {"PlaySessionId":"fixture-session-tv","ItemId":"film-tv","MediaSources":[
