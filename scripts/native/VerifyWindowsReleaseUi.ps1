@@ -1147,21 +1147,21 @@ try {
         Wait-Color 'R' 5000
         Assert-Stationary 'R' 2250 # Red is only 2 seconds, seek must remain paused.
         if ($VerifyLocalOverlay) {
-            $thumbKind = [Windows.Automation.PropertyCondition]::new(
-                [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Thumb)
-            $thumbs = @($track.FindAll([Windows.Automation.TreeScope]::Descendants, $thumbKind) | Where-Object {
-                $_.Current.ProcessId -eq $appPid -and -not $_.Current.IsOffscreen -and
-                    -not $_.Current.BoundingRectangle.IsEmpty
-            })
-            if ($thumbs.Count -ne 1) { throw 'A unique native timeline drag handle was not exposed.' }
+            # WinUI's rendered thumb is a template part and this provider does not
+            # expose it as a standalone UIA element. The exact owned Slider exposes
+            # the real selected fraction and bounds; translate those for the single
+            # bounded mouse drag. The unchanged color/stationary gate proves effect.
             $bar = $track.Current.BoundingRectangle
-            $thumb = $thumbs[0].Current.BoundingRectangle
-            $x = [int]($thumb.Left + $thumb.Width / 2)
-            $y = [int]($thumb.Top + $thumb.Height / 2)
-            $target = [int]($bar.Left + $bar.Width * 0.31)
-            if ($x -le $target -or $y -le $bar.Top -or $y -ge $bar.Bottom -or $x -ge $bar.Right) {
-                throw 'Native timeline drag geometry does not match the 80-to-31-percent test.'
+            $observed = $range.Current
+            $fraction = ($observed.Value - $observed.Minimum) / ($observed.Maximum - $observed.Minimum)
+            if ($bar.IsEmpty -or $bar.Width -lt 100 -or $bar.Height -lt 12 -or
+                $fraction -lt 0.76 -or $fraction -gt 0.84 -or $track.Current.ProcessId -ne $appPid) {
+                throw 'The owned timeline did not expose the expected paused 80-percent location.'
             }
+            $travel = $bar.Width - 16
+            $x = [int]($bar.Left + 8 + $travel * $fraction)
+            $y = [int]($bar.Top + $bar.Height / 2)
+            $target = [int]($bar.Left + 8 + $travel * 0.31)
             [WindowsReleaseDesktop]::DragOwnedTimeline($player, $appPid, $x, $target, $y)
             Wait-Color 'G' 5000
             Assert-Stationary 'G' 3450
