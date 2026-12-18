@@ -7,7 +7,7 @@ if ($PSVersionTable.PSEdition -cne 'Desktop' -or -not [Environment]::UserInterac
     (Get-Process -Id $PID).SessionId -le 0 -or $env:GITHUB_ACTIONS -cne 'true' -or
     $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
     $env:GITHUB_REPOSITORY -cne 'RoaycL/Viora' -or $env:GITHUB_EVENT_NAME -cne 'push' -or
-    $env:GITHUB_REF -cne 'refs/heads/native/review-windows-populated-scroll-evidence' -or
+    $env:GITHUB_REF -cne 'refs/heads/native/review-windows-populated-viewport-measure' -or
     $env:GITHUB_JOB -cne 'populated-home') { throw 'This test only supports the exact isolated hosted Windows job.' }
 
 $legacySha = 'bff4dbf6e10d79bee4f220e919477af76dce3feb'
@@ -90,8 +90,33 @@ if ($Phase -ceq 'Prepare') {
             System.IO.File.WriteAllText(ready, System.Environment.ProcessId.ToString(
                 System.Globalization.CultureInfo.InvariantCulture));
             var evidenceTime = System.Diagnostics.Stopwatch.StartNew();
+            string? lastMeasure = null;
             while (!System.IO.File.Exists(finished) && evidenceTime.Elapsed.TotalSeconds < 15)
+            {
+                if (home.XamlRoot?.Size is { } bounds && scroll.Content is StackPanel content &&
+                    content.Children.OfType<LegacyMediaPosterRail>().SingleOrDefault() is { } shelf &&
+                    scroll.ViewportHeight > 0 && shelf.ActualHeight > 0 && CurrentZero())
+                {
+                    int width = (int)Math.Round(bounds.Width);
+                    int height = (int)Math.Round(bounds.Height);
+                    if ((width == 960 || width == 1600) && (height == 540 || height == 900))
+                    {
+                        var origin = shelf.TransformToVisual(content).TransformPoint(new Windows.Foundation.Point(0, 0));
+                        var scale = ShellLayout.Scale(bounds.Width);
+                        double planned = Math.Clamp(origin.Y - (scroll.ViewportHeight - shelf.ActualHeight) * .32,
+                            0, scroll.ScrollableHeight);
+                        double alphaAtMax = .45 * Math.Clamp(scroll.ScrollableHeight / (scale * 500), 0, 1);
+                        string measure = string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                            $"root={width}x{height} view={scroll.ViewportWidth:F2}x{scroll.ViewportHeight:F2} extent={scroll.ExtentHeight:F2} max={scroll.ScrollableHeight:F2} offset={scroll.VerticalOffset:F2} shelfTop={origin.Y:F2} shelfHeight={shelf.ActualHeight:F2} scale={scale:F5} legacyPlannedDip={planned:F2} legacyAlphaAtNativeMax={alphaAtMax:F5}");
+                        if (measure != lastMeasure)
+                        {
+                            lastMeasure = measure;
+                            System.IO.File.WriteAllText(System.IO.Path.Combine(proof, $"native-viewport-{width}x{height}"), measure);
+                        }
+                    }
+                }
                 await Task.Delay(45);
+            }
             if (!System.IO.File.Exists(finished) || !CurrentZero())
                 throw new InvalidOperationException("Owned selected Home changed before visual evidence completed.");
         }
@@ -232,37 +257,6 @@ function Save-OwnedPair([Diagnostics.Process]$Owner, [string]$Title, [string]$La
 }
 $desktop = [WindowsExactEmptyHome+CaptureDesktop]::new()
 try {
-    $legacyBuild = Join-Path $Stable 'build\windows\x64\runner\Release'
-    $legacyExe = Join-Path $legacyBuild 'Viora.exe'
-    $profile = Join-Path $sync 'flutter-profile'
-    if (-not (Test-Path -LiteralPath $legacyExe -PathType Leaf)) { throw 'Expected legacy populated fixture binary.' }
-    $legacy = [WindowsReleaseDesktop+Launch]::new($legacyExe,$legacyBuild,$profile)
-    try {
-        $owner = $legacy.Process
-        $profileTemp = Join-Path $profile 'Temp'
-        if ((Wait-ReadyPid (Join-Path $profileTemp 'flutter-top-ready') $owner 25) -ne $owner.Id) {
-            throw 'Legacy untouched scene has the wrong owner.'
-        }
-        Save-OwnedPair $owner 'Viora' 'flutter-untouched-top' $legacySha
-        [IO.File]::WriteAllText((Join-Path $profileTemp 'flutter-top-done'),'captured')
-        if ((Wait-ReadyPid (Join-Path $profileTemp 'flutter-top-confirmed') $owner 6) -ne $owner.Id) {
-            throw 'Legacy untouched top offset changed during capture.'
-        }
-        if ((Wait-ReadyPid (Join-Path $profileTemp 'flutter-home-ready') $owner 20) -ne $owner.Id) {
-            throw 'Legacy selected scene has the wrong owner.'
-        }
-        Save-OwnedPair $owner 'Viora' 'flutter-selected-zero' $legacySha
-        [IO.File]::WriteAllText((Join-Path $profileTemp 'flutter-home-done'),'captured')
-        if ((Wait-ReadyPid (Join-Path $profileTemp 'flutter-home-confirmed') $owner 6) -ne $owner.Id) {
-            throw 'Legacy selection or the vertical zero anchor changed during capture.'
-        }
-        $flutterMeasured = [IO.File]::ReadAllText((Join-Path $profileTemp 'flutter-natural-scroll')).Trim()
-        if ($flutterMeasured -cnotmatch '^[0-9]{1,5}\.[0-9]{3}$') { throw 'Legacy natural scroll reading was invalid.' }
-        Write-Host "VIORA_MATCHED_ANCHOR: legacy real focused row original raw offset=$flutterMeasured; forced viewport offset=0"
-        [void]$owner.CloseMainWindow()
-        [void]$owner.WaitForExit(3000)
-    } finally { $legacy.Dispose() }
-
     $nativeApp = Join-Path $Native 'native\windows\bin\x64\Debug\net10.0-windows10.0.26100.0\win-x64\Viora.Native.Windows.exe'
     if (-not (Test-Path -LiteralPath $nativeApp -PathType Leaf)) { throw 'Expected the exact native Debug fixture.' }
     $env:VIORA_MATCHED_HOME_SYNC = $sync
@@ -291,6 +285,11 @@ try {
             }
             $nativeTitle = 'Viora ' + [char]0x00b7 + ' ' + (-join @([char]0x539f,[char]0x751f,[char]0x9884,[char]0x89c8))
             Save-OwnedPair $owner $nativeTitle 'winui-selected-zero' $nativeSha
+            foreach ($viewport in '960x540','1600x900') {
+                $reading = [IO.File]::ReadAllText((Join-Path $sync "native-viewport-$viewport")).Trim()
+                if ($reading -cnotmatch '^root=[0-9xA-Za-z= .]+$') { throw 'Unexpected native viewport measure.' }
+                Write-Host "VIORA_NATIVE_VIEWPORT_REFERENCE: $reading"
+            }
             $nativeMeasured = [IO.File]::ReadAllText((Join-Path $sync 'winui-natural-scroll')).Trim()
             if ($nativeMeasured -cnotmatch '^[0-9]{1,5}\.[0-9]{3}$') { throw 'Native natural scroll reading was invalid.' }
             Write-Host "VIORA_MATCHED_ANCHOR: native real focused row original DIP offset=$nativeMeasured; capture viewport offset=0"
@@ -320,9 +319,9 @@ try {
         $controller.Dispose()
         Remove-Item Env:\VIORA_MATCHED_HOME_SYNC -ErrorAction SilentlyContinue
     }
-    if ($manifest.Count -ne 6 -or @($manifest.file_sha256 | Sort-Object -Unique).Count -ne 6) {
-        throw 'Expected six distinct real screenshots, including the untouched legacy control.'
+    if ($manifest.Count -ne 2 -or @($manifest.file_sha256 | Sort-Object -Unique).Count -ne 2) {
+        throw 'Expected two distinct native screenshot viewport probes.'
     }
-    ConvertTo-Json -InputObject ([ordered]@{ scenario='zero-vertical-anchor-and-untouched-legacy-top-control'; legacy_original_raw_offset=$flutterMeasured; native_original_dip_offset=$nativeMeasured; images=$manifest }) -Depth 5 |
+    ConvertTo-Json -InputObject ([ordered]@{ scenario='stock-native-scroll-extent-observation'; native_original_dip_offset=$nativeMeasured; images=$manifest }) -Depth 5 |
         Set-Content -LiteralPath (Join-Path $out 'populated-home-capture.json') -Encoding ASCII
 } finally { $desktop.Dispose() }
