@@ -32,12 +32,14 @@ internal static class HttpsFixtureWindowCases
             throw new InvalidOperationException("Synthetic launch did not bind the assigned endpoint and root.");
 
         foreach (var (mode, inShell, smoke) in new[]
-                 { ("browse", false, false), ("shell-smoke", true, true), ("resume-continue", false, true) })
+                 { ("browse", false, false), ("shell-smoke", true, true), ("shell-home-smoke", true, true),
+                   ("resume-continue", false, true) })
         {
             var selected = (string[])request.Clone();
             selected[5] = mode;
             var parsed = HttpsFixtureLaunch.Parse(selected);
             if (parsed.InShell != inShell || parsed.Smoke != smoke || parsed.Base != launch.Base ||
+                parsed.HomeSmoke != (mode == "shell-home-smoke") ||
                 (parsed.ResumeCase is not null) != (mode == "resume-continue"))
                 throw new InvalidOperationException("A synthetic mode changed its host, route or resume contract.");
         }
@@ -101,12 +103,13 @@ internal static class HttpsFixtureWindowCases
         (int Provider, string Mode)[] cases = verifyResume
             ? [(1, "resume-continue"), (2, "resume-continue"), (1, "resume-start"), (2, "resume-zero"),
                (1, "resume-unavailable"), (2, "resume-out-of-range"), (1, "resume-denied")]
-            : [(1, "shell-smoke"), (2, "smoke")];
+            : [(1, "shell-smoke"), (2, "smoke"), (2, "shell-home-smoke")];
         foreach (var (provider, mode) in cases)
         {
             string prefix = provider == 1 ? "/fixture/emby" : "/fixture";
             string token = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
-            HttpsCatalogCases.ExpectWindow(server, provider, prefix, token, artwork: mode == "shell-smoke");
+            bool homeOnly = mode == "shell-home-smoke";
+            HttpsCatalogCases.ExpectWindow(server, provider, prefix, token, artwork: mode == "shell-smoke", homeOnly: homeOnly);
             if (verifyResume && mode != "resume-start")
             {
                 var (status, body) = mode switch
@@ -120,7 +123,7 @@ internal static class HttpsFixtureWindowCases
                 string fields = provider == 1 ? "UserData,UserDataPlayCount,UserDataLastPlayedDate" : "UserData";
                 server.Expect(provider, prefix + $"/Users/{User}/Items/film-tv?Fields={fields}", body, token, status: status);
             }
-            bool noMedia = mode is "resume-unavailable" or "resume-denied";
+            bool noMedia = homeOnly || mode is "resume-unavailable" or "resume-denied";
             int ranges = 0;
             if (!noMedia) server.ServeVerifiedRanges(provider, prefix + "/Videos/film-tv/stream.mp4?Static=true&MediaSourceId=clip-tv",
                 token, sample, (_, _) => Interlocked.Increment(ref ranges));
@@ -149,11 +152,13 @@ internal static class HttpsFixtureWindowCases
             string errors = await stderr;
             string marker = verifyResume ? "viora_https_winui_resume=passed" : "viora_https_winui_window=passed";
             string[] markers = output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
-            if (process.ExitCode != 0 || !string.IsNullOrEmpty(errors) || (!noMedia && Volatile.Read(ref ranges) == 0) ||
+            if (process.ExitCode != 0 || !string.IsNullOrEmpty(errors) ||
+                (noMedia ? Volatile.Read(ref ranges) != 0 : Volatile.Read(ref ranges) == 0) ||
                 markers.Count(row => row == marker) != 1 ||
                 markers.Count(row => row == "viora_winui_home_artwork_focus=passed") != (mode == "shell-smoke" ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_artwork_loaded=passed") != (mode == "shell-smoke" ? 1 : 0) ||
-                markers.Count(row => row == "viora_https_winui_shell_library=passed") != (mode == "shell-smoke" ? 1 : 0))
+                markers.Count(row => row == "viora_https_winui_home_handoff=passed") != (homeOnly ? 1 : 0) ||
+                markers.Count(row => row == "viora_https_winui_shell_library=passed") != ((mode == "shell-smoke" || homeOnly) ? 1 : 0))
             {
                 var allowedStages = new HashSet<string>(StringComparer.Ordinal)
                 {
@@ -172,8 +177,8 @@ internal static class HttpsFixtureWindowCases
             }
             server.Verify(); // Rejects wrong accounts, redirects, requests outside Range, all progress writes.
             string name = provider == 1 ? "emby" : "jellyfin";
-            Console.WriteLine(verifyResume ? $"viora_https_winui_{mode.Replace('-', '_')}_{name}=passed" :
-                $"viora_https_winui_window_{name}=passed");
+            Console.WriteLine(homeOnly ? $"viora_https_winui_home_handoff_{name}=passed" : verifyResume
+                ? $"viora_https_winui_{mode.Replace('-', '_')}_{name}=passed" : $"viora_https_winui_window_{name}=passed");
         }
     }
 }
