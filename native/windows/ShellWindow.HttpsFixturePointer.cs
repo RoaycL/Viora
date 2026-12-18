@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
-using Microsoft.UI.Dispatching;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -74,7 +73,7 @@ internal sealed partial class ShellWindow
                     VirtualKey.Home or VirtualKey.End or VirtualKey.Tab)) return;
             long revision = ++backdrop.InputRevision;
             backdrop.Timer.Stop(); // don't dispatch a settling hover before resolving the key
-            if (!DispatcherQueue.TryEnqueue(DispatcherQueuePriority.High, () =>
+            if (!DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.High, () =>
             {
                 if (revision != backdrop.InputRevision || !CanPaintFixtureBackdrop(backdrop)) return;
                 int index = Array.IndexOf(targets, FocusManager.GetFocusedElement(surface.XamlRoot) as Button);
