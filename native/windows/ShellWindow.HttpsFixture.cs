@@ -232,10 +232,13 @@ internal sealed partial class ShellWindow
                 "A late Home artwork update replaced the active green fallback.");
         }
 
+        Console.WriteLine("viora_home_probe=mounting");
         MountPopulatedHome(home);
         try
         {
-            home.UpdateLayout();
+            // Wait for the dispatcher layout/composition pass after mounting;
+            // don't force synchronous layout while the shell is attaching visuals.
+            await Task.Delay(40);
             var clock = System.Diagnostics.Stopwatch.StartNew();
             Button[] buttons;
             do
@@ -246,10 +249,12 @@ internal sealed partial class ShellWindow
                 await Task.Delay(30);
             } while (true);
 
+            Console.WriteLine("viora_home_probe=cards-loaded");
             if (!buttons[0].Focus(FocusState.Keyboard) || !buttons[1].Focus(FocusState.Keyboard) ||
                 !ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[1]))
                 throw new InvalidOperationException("The test could not move focus between the same-title cards.");
 
+            Console.WriteLine("viora_home_probe=second-focused");
             if (home.TrySetPosterArtwork(first with { }, decoded) || home.TrySetBackdrop(old with { }, decoded) ||
                 !home.TrySetPosterArtwork(first, decoded) || !home.TrySetBackdrop(old, decoded))
                 throw new InvalidOperationException("Home did not enforce exact artwork identities.");
@@ -260,11 +265,15 @@ internal sealed partial class ShellWindow
                 throw new InvalidOperationException("A same-title card received the other item's poster.");
 
             var wallpaper = (Border)home.Children[0];
+            Console.WriteLine("viora_home_probe=late-art-assigned");
             await AssertPaintAsync(wallpaper, expectBlue: false);
+            Console.WriteLine("viora_home_probe=green-pixels");
             if (!ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[1]) ||
                 !buttons[0].Focus(FocusState.Keyboard))
                 throw new InvalidOperationException("Artwork replacement moved keyboard focus.");
+            Console.WriteLine("viora_home_probe=first-refocused");
             await AssertPaintAsync(wallpaper, expectBlue: true);
+            Console.WriteLine("viora_home_probe=blue-pixels");
 
             if (!home.TrySetPosterArtwork(first, null) || !home.TrySetBackdrop(old, null) ||
                 !ReferenceEquals(firstArt.Background, old.Fallback) || !ReferenceEquals(wallpaper.Background, old.Fallback))
@@ -272,6 +281,7 @@ internal sealed partial class ShellWindow
         }
         finally
         {
+            Console.WriteLine("viora_home_probe=unmounting");
             ClearPopulatedHome();
             _welcomeBackdrop.Visibility = Visibility.Visible;
         }

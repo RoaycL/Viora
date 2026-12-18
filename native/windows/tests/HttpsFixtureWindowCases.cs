@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -153,7 +154,22 @@ internal static class HttpsFixtureWindowCases
                 markers.Count(row => row == "viora_winui_home_artwork_focus=passed") != (mode == "shell-smoke" ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_artwork_loaded=passed") != (mode == "shell-smoke" ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_shell_library=passed") != (mode == "shell-smoke" ? 1 : 0))
-                throw new InvalidOperationException($"Hosted HTTPS fixture window failed (provider {provider}, {mode}): {errors}");
+            {
+                var allowedStages = new HashSet<string>(StringComparer.Ordinal)
+                {
+                    "viora_home_probe=mounting", "viora_home_probe=cards-loaded", "viora_home_probe=second-focused",
+                    "viora_home_probe=late-art-assigned", "viora_home_probe=green-pixels", "viora_home_probe=first-refocused",
+                    "viora_home_probe=blue-pixels", "viora_home_probe=unmounting",
+                };
+                string trace = string.Join(", ", markers.Where(allowedStages.Contains));
+                int proof = markers.Count(row => row == marker);
+                int home = markers.Count(row => row == "viora_winui_home_artwork_focus=passed");
+                int art = markers.Count(row => row == "viora_https_winui_artwork_loaded=passed");
+                int shell = markers.Count(row => row == "viora_https_winui_shell_library=passed");
+                throw new InvalidOperationException($"Hosted HTTPS fixture window failed (provider {provider}, {mode}, " +
+                    $"exit=0x{unchecked((uint)process.ExitCode):X8}, proof={proof}, home={home}, art={art}, shell={shell}, " +
+                    $"ranges={Volatile.Read(ref ranges)}, stages=[{trace}]): {errors}");
+            }
             server.Verify(); // Rejects wrong accounts, redirects, requests outside Range, all progress writes.
             string name = provider == 1 ? "emby" : "jellyfin";
             Console.WriteLine(verifyResume ? $"viora_https_winui_{mode.Replace('-', '_')}_{name}=passed" :
