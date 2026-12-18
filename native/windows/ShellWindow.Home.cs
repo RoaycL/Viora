@@ -10,6 +10,21 @@ namespace Viora.WinUI;
 
 internal sealed partial class ShellWindow
 {
+#if DEBUG
+    internal FrameworkElement MountLegacyPopulatedHomeForHostedSmoke(LegacyPopulatedHomeSurface surface)
+    {
+        RateSmokeInput.RequireHostedProcess();
+        if (_selected != ShellPage.Home || _root.Children.Contains(surface))
+            throw new InvalidOperationException("The hosted populated Home must mount once on the Home shell.");
+        _view.Visibility = Visibility.Collapsed;
+        _welcomeBackdrop.Visibility = Visibility.Collapsed;
+        int railIndex = _root.Children.IndexOf(_railShade);
+        if (railIndex < 0) throw new InvalidOperationException("The navigation rail was not initialized.");
+        _root.Children.Insert(railIndex, surface);
+        return _root;
+    }
+#endif
+
     private sealed record WelcomeAction(Button Button, StackPanel Content, TextBlock Label, SymbolIcon Icon,
         Viewbox Glyph, ScaleTransform Scale);
 
