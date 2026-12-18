@@ -12,8 +12,12 @@ internal sealed class HttpsFixtureLaunch(int provider, int port, string publicCa
     internal int Provider { get; } = provider;
     internal int Port { get; } = port;
     internal bool Smoke => mode != "browse";
-    internal bool InShell => mode is "shell-smoke" or "shell-home-smoke";
-    internal bool HomeSmoke => mode == "shell-home-smoke";
+    internal bool InShell => mode == "shell-smoke" || HomeSmoke;
+    internal bool HomeSmoke => mode == "shell-home-smoke" || HomePlaySmoke;
+    internal bool HomePlaySmoke => mode is "shell-home-play-keyboard-smoke" or "shell-home-play-mouse-smoke" ||
+        HomePlayLifecycleSmoke;
+    internal bool HomePlayLifecycleSmoke => mode == "shell-home-play-lifecycle-smoke";
+    internal bool HomePlayByMouse => mode == "shell-home-play-mouse-smoke";
     internal string? ResumeCase => mode switch
     {
         "resume-continue" or "resume-start" or "resume-zero" or "resume-unavailable" or "resume-out-of-range" or "resume-denied" => mode,
@@ -25,7 +29,7 @@ internal sealed class HttpsFixtureLaunch(int provider, int port, string publicCa
 
     internal static HttpsFixtureLaunch Parse(string[] args)
     {
-        if (args is not [_, Flag, "emby" or "jellyfin", var port, var ca, "browse" or "smoke" or "shell-smoke" or "shell-home-smoke" or "resume-continue" or "resume-start" or "resume-zero" or
+        if (args is not [_, Flag, "emby" or "jellyfin", var port, var ca, "browse" or "smoke" or "shell-smoke" or "shell-home-smoke" or "shell-home-play-keyboard-smoke" or "shell-home-play-mouse-smoke" or "shell-home-play-lifecycle-smoke" or "resume-continue" or "resume-start" or "resume-zero" or
                 "resume-unavailable" or "resume-out-of-range" or "resume-denied"] ||
             !int.TryParse(port, NumberStyles.None, CultureInfo.InvariantCulture, out int value) ||
             value is < 1024 or > 65535 || port != value.ToString(CultureInfo.InvariantCulture) ||

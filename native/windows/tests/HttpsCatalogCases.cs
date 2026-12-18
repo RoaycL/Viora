@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Http;
 using System;
 using System.Linq;
 using System.Text;
@@ -36,7 +37,8 @@ internal static class HttpsCatalogCases
         (provider == 1 ? ",UserDataPlayCount,UserDataLastPlayedDate" : "") +
         "&EnableImageTypes=Primary,Backdrop,Thumb,Logo&ImageTypeLimit=1";
 
-    internal static void ExpectWindow(Fixture server, int provider, string prefix, string token, bool artwork = false, bool homeOnly = false, Action? onRetiredHomePointer = null)
+    internal static void ExpectWindow(Fixture server, int provider, string prefix, string token, bool artwork = false, bool homeOnly = false, Action? onRetiredHomePointer = null,
+        bool homeDetailPlay = false, Func<HttpContext, Task>? holdHomeMetadata = null)
     {
         string product = provider == 1 ? "Emby Server" : "Jellyfin Server";
         server.Expect(provider, prefix + "/System/Info/Public", JsonSerializer.Serialize(new { Id = Server, ProductName = product }));
@@ -60,7 +62,7 @@ internal static class HttpsCatalogCases
                 "8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDzWiiiv1U/Oj0eiiivyo+UPOKKKK/VT6s9Hooor8qPlD//2Q==");
             string backdrop = prefix + "/Items/film-tv/Images/Backdrop/0?MaxWidth=1920&MaxHeight=1080&Format=Jpg";
             server.Expect(provider, backdrop, "", token, raw: owned, contentType: "image/jpeg");
-            if (homeOnly)
+            if (homeOnly && !homeDetailPlay)
             {
                 server.Expect(provider, backdrop, "", token, raw: owned, contentType: "image/jpeg");
                 if (onRetiredHomePointer is not null)
@@ -74,14 +76,22 @@ internal static class HttpsCatalogCases
                     });
             }
         }
-        if (homeOnly) return; // exact keyboard and pointer backdrops; no poster/metadata/playback
+        // Read-only Home still allows neither metadata nor Range. Each
+        // explicit play case expects one metadata request, then the Range
+        // fallback can handle that player's lifetime. The route queue is FIFO.
+        if (!homeOnly || homeDetailPlay) ExpectFixturePlaybackInfo(server, provider, prefix, token, holdHomeMetadata);
+    }
+
+    internal static void ExpectFixturePlaybackInfo(Fixture server, int provider, string prefix, string token,
+        Func<HttpContext, Task>? hold = null)
+    {
         server.Expect(provider, prefix + "/Items/film-tv/PlaybackInfo?UserId=fixture-user-tv&IsPlayback=false&AutoOpenLiveStream=false",
             """
             {"PlaySessionId":"fixture-session-tv","ItemId":"film-tv","MediaSources":[
               {"Id":"clip-other","Container":"mp4","Protocol":"Http","SupportsDirectPlay":false},
               {"Id":"clip-tv","Container":"mp4","Protocol":"File","SupportsDirectPlay":true,
                "MediaStreams":[{"Type":"Video","Codec":"h264"},{"Type":"Audio","Codec":"aac"}]}]}
-            """, token, postBody: """{"UserId":"fixture-user-tv"}""");
+            """, token, hold: hold, postBody: """{"UserId":"fixture-user-tv"}""");
     }
 
     internal static async Task Run(Fixture server, Fixture alternate, X509Certificate2 root)
@@ -207,18 +217,25 @@ internal static class HttpsCatalogCases
             await Reject(() => Task.FromResult(client.OfferCatalogVersion(account,
                 new Client.CatalogEntry(view, "film-tv", "夜航", "Movie"))), Reason.Stale);
             var version = client.OfferCatalogVersion(account, rows[2]);
-            server.Verify(); // Offering a version is a local operation.
+            Check(client.CanOfferCatalogVersion(account, rows[2]) &&
+                !client.CanOfferCatalogVersion(account, rows[0]) &&
+                !client.CanOfferCatalogVersion(account, rows[1]) &&
+                !client.CanOfferCatalogVersion(account, new Client.CatalogEntry(view, "film-tv", "夜航", "Movie")));
+            server.Verify(); // Neither availability nor offering is a network operation.
             await Reject(() => client.OpenCatalogPlaybackAsync(account, new Client.CatalogVersion(rows[2])), Reason.Stale);
             server.Expect(provider, prefix + metadataPath, Metadata(firstChoice), token, postBody: """{"UserId":"fixture-user-tv"}""");
             await Reject(() => client.OpenCatalogPlaybackAsync(account, version), Reason.SourceUnavailable);
             server.Expect(provider, prefix + metadataPath, Metadata(firstChoice + "," + mediaSource), token,
                 postBody: """{"UserId":"fixture-user-tv"}""");
             var playback = await client.OpenCatalogPlaybackAsync(account, version);
-            Check(playback.Matches("film-tv", "clip-tv", "fixture-session-tv") && client.OwnsPlayback(account, playback));
+            Check(playback.Matches("film-tv", "clip-tv", "fixture-session-tv") &&
+                client.CanOfferCatalogVersion(account, rows[2]) && !client.CanOfferCatalogVersion(account, rows[0]) &&
+                client.OwnsPlayback(account, playback));
             client.DismissCatalogVersion(account, version);
             Check(!client.OwnsPlayback(account, playback));
             var newer = await Show(client, account, provider, prefix);
-            Check(!ReferenceEquals(view, newer) && !client.OwnsPlayback(account, playback));
+            Check(!ReferenceEquals(view, newer) && !client.OwnsPlayback(account, playback) &&
+                !client.CanOfferCatalogVersion(account, rows[2]));
             await Reject(() => client.ListCatalogItemsAsync(account, view), Reason.Stale);
             await Reject(() => client.OpenCatalogPlaybackAsync(account, version), Reason.Stale);
             server.Verify();

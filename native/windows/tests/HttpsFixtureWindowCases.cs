@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Http;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -34,13 +35,17 @@ internal static class HttpsFixtureWindowCases
 
         foreach (var (mode, inShell, smoke) in new[]
                  { ("browse", false, false), ("shell-smoke", true, true), ("shell-home-smoke", true, true),
-                   ("resume-continue", false, true) })
+                   ("shell-home-play-keyboard-smoke", true, true), ("shell-home-play-mouse-smoke", true, true),
+                   ("shell-home-play-lifecycle-smoke", true, true), ("resume-continue", false, true) })
         {
             var selected = (string[])request.Clone();
             selected[5] = mode;
             var parsed = HttpsFixtureLaunch.Parse(selected);
             if (parsed.InShell != inShell || parsed.Smoke != smoke || parsed.Base != launch.Base ||
-                parsed.HomeSmoke != (mode == "shell-home-smoke") ||
+                parsed.HomeSmoke != (mode.StartsWith("shell-home-", StringComparison.Ordinal)) ||
+                parsed.HomePlaySmoke != (mode.StartsWith("shell-home-play-", StringComparison.Ordinal)) ||
+                parsed.HomePlayByMouse != (mode == "shell-home-play-mouse-smoke") ||
+                parsed.HomePlayLifecycleSmoke != (mode == "shell-home-play-lifecycle-smoke") ||
                 (parsed.ResumeCase is not null) != (mode == "resume-continue"))
                 throw new InvalidOperationException("A synthetic mode changed its host, route or resume contract.");
         }
@@ -106,7 +111,9 @@ internal static class HttpsFixtureWindowCases
             ? [(1, "resume-continue", false), (2, "resume-continue", false), (1, "resume-start", false),
                (2, "resume-zero", false), (1, "resume-unavailable", false),
                (2, "resume-out-of-range", false), (1, "resume-denied", false)]
-            : [(1, "shell-smoke", false), (1, "shell-smoke", true), (2, "smoke", false), (2, "shell-home-smoke", false)];
+            : [(1, "shell-smoke", false), (1, "shell-smoke", true), (2, "smoke", false),
+                (2, "shell-home-smoke", false), (2, "shell-home-play-keyboard-smoke", false),
+                (2, "shell-home-play-mouse-smoke", false), (2, "shell-home-play-lifecycle-smoke", false)];
         foreach (var (provider, mode, relogin) in cases)
         {
             string prefix = provider == 1 ? "/fixture/emby" : "/fixture";
@@ -116,10 +123,35 @@ internal static class HttpsFixtureWindowCases
                 ExpectCurrentArtworkDenial(server, prefix, token);
                 token = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
             }
-            bool homeOnly = mode == "shell-home-smoke";
-            var pointerAbort = homeOnly ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+            bool homeLifecycle = mode == "shell-home-play-lifecycle-smoke";
+            bool homePlay = mode is "shell-home-play-keyboard-smoke" or "shell-home-play-mouse-smoke" || homeLifecycle;
+            bool homeMouse = mode == "shell-home-play-mouse-smoke";
+            bool homePointer = mode == "shell-home-smoke";
+            bool homeOnly = homePointer || homePlay;
+            var pointerAbort = homePointer ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+            var metadataAbort = homeLifecycle ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+            var mediaTarget = prefix + "/Videos/film-tv/stream.mp4?Static=true&MediaSourceId=clip-tv";
+            async Task HoldRetiredMetadata(HttpContext ctx)
+            {
+                try { await Task.Delay(TimeSpan.FromSeconds(5), ctx.RequestAborted); }
+                catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
+                {
+                    metadataAbort?.TrySetResult(true);
+                    throw;
+                }
+            }
             HttpsCatalogCases.ExpectWindow(server, provider, prefix, token, artwork: mode == "shell-smoke", homeOnly: homeOnly,
-                onRetiredHomePointer: pointerAbort is not null ? () => pointerAbort.TrySetResult(true) : null);
+                onRetiredHomePointer: pointerAbort is not null ? () => pointerAbort.TrySetResult(true) : null,
+                homeDetailPlay: homePlay, holdHomeMetadata: homeLifecycle ? HoldRetiredMetadata : null);
+            if (homeLifecycle)
+            {
+                // First confirmation stops at the held metadata. The second
+                // reaches only an exact lease probe before synthetic activation
+                // failure. Only the retry reaches the verified decoder fallback.
+                HttpsCatalogCases.ExpectFixturePlaybackInfo(server, provider, prefix, token);
+                server.ExpectRange(provider, mediaTarget, token, 0, 0, sample, ifRange: null);
+                HttpsCatalogCases.ExpectFixturePlaybackInfo(server, provider, prefix, token);
+            }
             if (verifyResume && mode != "resume-start")
             {
                 var (status, body) = mode switch
@@ -133,9 +165,9 @@ internal static class HttpsFixtureWindowCases
                 string fields = provider == 1 ? "UserData,UserDataPlayCount,UserDataLastPlayedDate" : "UserData";
                 server.Expect(provider, prefix + $"/Users/{User}/Items/film-tv?Fields={fields}", body, token, status: status);
             }
-            bool noMedia = homeOnly || mode is "resume-unavailable" or "resume-denied";
+            bool noMedia = (homeOnly && !homePlay) || mode is "resume-unavailable" or "resume-denied";
             int ranges = 0;
-            if (!noMedia) server.ServeVerifiedRanges(provider, prefix + "/Videos/film-tv/stream.mp4?Static=true&MediaSourceId=clip-tv",
+            if (!noMedia) server.ServeVerifiedRanges(provider, mediaTarget,
                 token, sample, (_, _) => Interlocked.Increment(ref ranges));
             var start = new ProcessStartInfo(path)
             {
@@ -150,7 +182,7 @@ internal static class HttpsFixtureWindowCases
             var stderr = process.StandardError.ReadToEndAsync();
             try
             {
-                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(homePlay ? 60 : 40));
                 await process.WaitForExitAsync(timeout.Token);
             }
             finally
@@ -172,8 +204,12 @@ internal static class HttpsFixtureWindowCases
                 markers.Count(row => row == "viora_https_winui_home_backdrop=passed") != (homeOnly ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_home_legacy_copy=passed") != (homeOnly ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_home_detail_wallpaper=passed") != (homeOnly ? 1 : 0) ||
-                markers.Count(row => row == "viora_https_winui_home_pointer=passed") != (homeOnly ? 1 : 0) ||
-                markers.Count(row => row == "viora_https_winui_home_pointer_ownership=passed") != (homeOnly ? 1 : 0) ||
+                markers.Count(row => row == "viora_https_winui_home_detail_play=passed") != (homePlay ? 1 : 0) ||
+                markers.Count(row => row == "viora_https_winui_home_detail_play_keyboard=passed") != (homePlay && !homeMouse && !homeLifecycle ? 1 : 0) ||
+                markers.Count(row => row == "viora_https_winui_home_detail_play_mouse=passed") != (homeMouse ? 1 : 0) ||
+                markers.Count(row => row == "viora_https_winui_home_detail_play_lifecycle=passed") != (homeLifecycle ? 1 : 0) ||
+                markers.Count(row => row == "viora_https_winui_home_pointer=passed") != (homePointer ? 1 : 0) ||
+                markers.Count(row => row == "viora_https_winui_home_pointer_ownership=passed") != (homePointer ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_shell_library=passed") != ((mode == "shell-smoke" || homeOnly) ? 1 : 0))
             {
                 var allowedStages = new HashSet<string>(StringComparer.Ordinal)
@@ -194,6 +230,8 @@ internal static class HttpsFixtureWindowCases
             }
             if (pointerAbort is not null)
                 await pointerAbort.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            if (metadataAbort is not null)
+                await metadataAbort.Task.WaitAsync(TimeSpan.FromSeconds(2));
             server.Verify(); // Rejects wrong accounts, redirects, requests outside Range, all progress writes.
             if (relogin)
             {
@@ -203,6 +241,12 @@ internal static class HttpsFixtureWindowCases
                 continue;
             }
             string name = provider == 1 ? "emby" : "jellyfin";
+            if (homePlay)
+            {
+                Console.WriteLine($"viora_https_winui_home_detail_play_{(homeLifecycle ? "lifecycle" : homeMouse ? "mouse" : "keyboard")}_{name}=passed");
+                if (homeMouse) Console.WriteLine($"viora_https_winui_home_detail_play_{name}=passed");
+                continue;
+            }
             if (homeOnly)
             {
                 Console.WriteLine($"viora_https_winui_home_legacy_copy_{name}=passed");

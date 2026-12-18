@@ -86,6 +86,7 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
         if (_closed) return;
         _closed = true;
         _probe = null;
+        _playingDetail = null;
         _lifetime.Cancel();
         _source?.Dispose();
         try { _player?.Close(); }
@@ -349,9 +350,10 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
     }
 
     private async Task PlayAsync(Client.Account account, Client.CatalogVersion version, Button selected, Button choice,
-        bool? continueChoice = null)
+        bool? continueChoice = null, FixtureDetailPlay? detail = null)
     {
-        if (_closed || _player is not null || !ReferenceEquals(_version, version) || !choice.IsEnabled) return;
+        if (_closed || _player is not null || !ReferenceEquals(_version, version) || !choice.IsEnabled ||
+            (detail is not null && (!ReferenceEquals(_playingDetail, detail) || !detail.Attached()))) return;
         if (continueChoice.HasValue)
         {
             if (!ReferenceEquals(choice, continueChoice.Value ? _continueChoice : _startChoice)) return;
@@ -362,11 +364,23 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
         }
         choice.IsEnabled = false;
         var token = Begin();
-        _status.Text = "正在验证确切版本…";
+        TaskCompletionSource? attemptFrame = null;
+        bool CurrentPlayback() => IsActive(token) && ReferenceEquals(_version, version) &&
+            (detail is null || (ReferenceEquals(_playingDetail, detail) && detail.Attached() &&
+                _client.OwnsCatalogEntry(account, version.Item)));
+        void ReportLaunchFailure()
+        {
+            if (attemptFrame is not null && ReferenceEquals(_frame, attemptFrame) && CurrentPlayback())
+                attemptFrame.TrySetException(new InvalidOperationException(detail is null
+                    ? "The fixture player did not open." : "The fixture Detail player did not open."));
+        }
+        if (detail is null) _status.Text = "正在验证确切版本…";
+        else detail.ShowStatus("正在验证测试版本…");
         try
         {
             _metadataRequests++;
             var receipt = await _client.OpenCatalogPlaybackAsync(account, version, token);
+            if (detail is not null && !CurrentPlayback()) return;
             Client.ProgressObservation? observed = null;
             if (continueChoice == true)
             {
@@ -381,7 +395,7 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
                 }
             }
             var media = await _client.OpenMediaLeaseAsync(account, receipt, token);
-            if (!IsActive(token) || !ReferenceEquals(_version, version))
+            if (!CurrentPlayback())
             {
                 _client.RetireMediaLease(account, media);
                 return;
@@ -399,35 +413,74 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
                 }
                 resume = _resumeRun = new HttpsFixtureResume(observed?.Ticks, !continueChoice.Value, Owns);
             }
-            var frame = _launch.Smoke && resume is null ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) : null;
-            var player = new PlayerWindow(static () => SeekPreference.Default * 1000L) { CatalogSmokeFrame = frame };
-            var lease = _source = new HttpsFixtureSource(_client, account, media);
-            _frame = frame;
-            _player = player;
-            player.Closed += (_, _) =>
+            PlayerWindow? candidate = null;
+            HttpsFixtureSource? candidateLease = null;
+            try
             {
-                lease.Dispose();
-                if (!ReferenceEquals(_player, player)) return;
-                _player = null;
-                _source = null;
-                if (_closed) return;
-                ClearVersion(account);
-                _status.Text = "已返回所选影片。";
-                _host.Activate();
-                FocusLater(selected);
-            };
-            player.Activate();
-            try { player.PlayHttpsFixture(lease, resume); }
+                attemptFrame = _launch.Smoke && resume is null
+                    ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+                var player = candidate = new PlayerWindow(static () => SeekPreference.Default * 1000L)
+                    { CatalogSmokeFrame = attemptFrame };
+                var lease = candidateLease = new HttpsFixtureSource(_client, account, media);
+                _source = lease;
+                _frame = attemptFrame;
+                _player = player;
+                player.Closed += (_, _) =>
+                {
+                    if (!ReferenceEquals(_player, player)) return; // a failed launch owns its own cleanup
+                    _player = null;
+                    _source = null;
+                    lease.Dispose();
+                    if (_closed) return;
+                    if (detail is not null)
+                    {
+                        ReturnFromHomeDetailPlay(account, version, detail, token);
+                        return;
+                    }
+                    ClearVersion(account);
+                    _status.Text = "已返回所选影片。";
+                    _host.Activate();
+                    FocusLater(selected);
+                };
+                detail?.ShowStatus(null);
+                if (detail is not null && _launch.HomePlayLifecycleSmoke && _metadataRequests == 2)
+                    throw new InvalidOperationException("Owned fixture injected an activation failure.");
+                player.Activate();
+                player.PlayHttpsFixture(lease, resume);
+            }
             catch
             {
-                lease.Dispose();
-                player.Close();
+                // Do not interpret abandoning a failed launch as a successful
+                // player return. Unpublish before Close so it cannot move focus.
+                if (ReferenceEquals(_player, candidate)) _player = null;
+                if (ReferenceEquals(_source, candidateLease)) _source = null;
+                try
+                {
+                    if (candidateLease is { } owned) owned.Dispose();
+                    else _client.RetireMediaLease(account, media);
+                }
+                finally { candidate?.Close(); }
                 throw;
             }
         }
         catch (OperationCanceledException) when (!IsActive(token)) { }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
+            ReportLaunchFailure();
+            if (detail is not null)
+            {
+                if (IsActive(token) && detail.Attached())
+                {
+                    if (!_client.OwnsCatalogEntry(account, version.Item)) detail.Expire();
+                    else
+                    {
+                        detail.ShowStatus(error is Client.Failure failure
+                            ? $"无法打开测试版本（{failure.Code}）。" : "无法打开测试播放器。");
+                        choice.IsEnabled = true;
+                    }
+                }
+                return;
+            }
             if (error is Client.Failure { Code: Client.Reason.Unauthorized or Client.Reason.Stale } &&
                 TryRestoreSyntheticSignIn(account, token)) return;
             if (IsActive(token))
@@ -442,7 +495,6 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
                     choice.IsEnabled = true;
                 }
             }
-            _frame?.TrySetException(new InvalidOperationException("The fixture player did not open."));
         }
     }
 
