@@ -102,6 +102,13 @@ internal sealed class LegacyPopulatedHomeSurface : Grid
         return _details.Focus(state);
     }
 
+#if DEBUG
+    internal Button? FixturePointerTarget(LegacyHomePoster model) =>
+        _posterSlots.TryGetValue(model, out var slots) && slots.Count == 1
+            ? slots[0].Rail.FixturePointerTarget(slots[0].Index)
+            : null;
+#endif
+
     // The catalog owner validates its generation before publication. Reject
     // detached surfaces and structurally equal but unrelated records here.
     internal bool TrySetPosterArtwork(LegacyHomePoster model, ImageSource? artwork)
