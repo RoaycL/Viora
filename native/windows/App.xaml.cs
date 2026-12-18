@@ -61,12 +61,19 @@ public partial class App : Application
         try
         {
             RateSmokeInput.RequireHostedProcess();
-            var info = new Microsoft.UI.Xaml.Controls.TextBlock
+            var info = new Microsoft.UI.Xaml.Controls.StackPanel { Spacing = 10 };
+            info.Children.Add(Text("合成片名 · 仅验证布局", 42));
+            info.Children.Add(Text("测试影片  ·  2026  ·  2 小时 8 分", 15));
+            info.Children.Add(Text("这段简介、色块和标题专为验证窗口排版生成，不来自真实片库。", 16));
+            var action = new Microsoft.UI.Xaml.Controls.Button
             {
-                Text = "合成片名 · 仅验证布局", FontSize = 36,
-                TextWrapping = TextWrapping.Wrap,
+                Content = "重新搜索", CornerRadius = new CornerRadius(25),
+                Height = 48, Padding = new Thickness(20, 0, 20, 0),
+                Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 248, 248, 248)),
+                Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 15, 15, 15)),
             };
-            var action = new Microsoft.UI.Xaml.Controls.Button { Content = "重新搜索" };
+            static Microsoft.UI.Xaml.Controls.TextBlock Text(string value, double size) =>
+                new() { Text = value, FontSize = size, TextWrapping = TextWrapping.Wrap };
             var below = new Microsoft.UI.Xaml.Controls.Border
             {
                 Height = 820,
@@ -95,12 +102,14 @@ public partial class App : Application
                 System.Math.Abs(row.Y - start.Y - action.ActualHeight - 56 * scale) > 2 ||
                 shade.Opacity != 0)
                 throw new System.InvalidOperationException("Detail initial inset, action spacing or scroll shading differed.");
+            await CaptureAsync(layout, "detail-first.png");
             if (!scroll.ChangeView(null, 200, null, disableAnimation: true))
                 throw new System.InvalidOperationException("Detail could not scroll.");
             await WaitFor(() => System.Math.Abs(scroll.VerticalOffset - 200) < 2 && shade.Opacity > 0);
             if (System.Math.Abs(Position(below).Y - (row.Y - 200)) > 3 ||
                 System.Math.Abs(shade.Opacity - .5 * System.Math.Min(1, 200 / (500 * scale))) > .02)
                 throw new System.InvalidOperationException("Detail row or background did not follow scroll.");
+            await CaptureAsync(layout, "detail-scrolled.png");
             System.Console.WriteLine("VIORA_WINUI_LEGACY_DETAIL: actual window insets, spacing and scroll shade passed.");
         }
         catch (System.Exception error)
@@ -112,6 +121,28 @@ public partial class App : Application
         {
             try { host?.Close(); }
             finally { Exit(); }
+        }
+
+        static async System.Threading.Tasks.Task CaptureAsync(UIElement view, string fileName)
+        {
+            var target = new Microsoft.UI.Xaml.Media.Imaging.RenderTargetBitmap();
+            await target.RenderAsync(view);
+            if (target.PixelWidth is < 600 or > 1800 || target.PixelHeight is < 350 or > 1100)
+                throw new System.InvalidOperationException("Unexpected detail capture dimensions.");
+            var pixels = await target.GetPixelsAsync();
+            using var reader = Windows.Storage.Streams.DataReader.FromBuffer(pixels);
+            var data = new byte[pixels.Length];
+            reader.ReadBytes(data);
+            var path = System.Environment.GetEnvironmentVariable("RUNNER_TEMP")
+                ?? throw new System.InvalidOperationException("No hosted capture directory.");
+            var temp = await Windows.Storage.StorageFolder.GetFolderFromPathAsync(path);
+            var folder = await temp.CreateFolderAsync("viora-detail-captures", Windows.Storage.CreationCollisionOption.OpenIfExists);
+            var file = await folder.CreateFileAsync(fileName, Windows.Storage.CreationCollisionOption.FailIfExists);
+            using var stream = await file.OpenAsync(Windows.Storage.FileAccessMode.ReadWrite);
+            var encoder = await Windows.Graphics.Imaging.BitmapEncoder.CreateAsync(Windows.Graphics.Imaging.BitmapEncoder.PngEncoderId, stream);
+            encoder.SetPixelData(Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8, Windows.Graphics.Imaging.BitmapAlphaMode.Ignore,
+                (uint)target.PixelWidth, (uint)target.PixelHeight, 96, 96, data);
+            await encoder.FlushAsync();
         }
 
         static async System.Threading.Tasks.Task WaitFor(System.Func<bool> ready)
