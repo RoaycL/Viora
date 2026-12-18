@@ -204,6 +204,63 @@ static void ReturnToTimedOutTargetBeforeReplacementSettles()
     Check(model.TimeUntilNextEvent is null, "already painted A does not restart the lookup");
 }
 
+static void KeyboardOutsideCardsBeforeDispatch()
+{
+    var (clock, model, home) = Start("complete default image");
+    var hovered = new Card("同名", true);
+    var keyboard = new Card("同名", true);
+    var region = new object();
+    model.SetPointerMode(true);
+    model.HoverEntered(region);
+    model.Focus(hovered);
+    clock.Advance(219);
+    model.KeyboardTakeover(null);
+    clock.Advance(1000);
+    model.Focus(hovered); // a delayed programmatic notice cannot reactivate the suspended model
+    Check(model.Pump() is null && model.TimeUntilNextEvent is null &&
+        ReferenceEquals(model.Visible.Target, home) && model.Visible.Artwork == "complete default image",
+        "outside-card keyboard takeover must retire a queued hover without requesting or changing the snapshot");
+
+    model.KeyboardTakeover(keyboard);
+    clock.Advance(219);
+    Check(model.Pump() is null, "a real keyboard card still gets the full settle interval");
+    clock.Advance(1);
+    var work = Next(model);
+    Check(ReferenceEquals(work.Target, keyboard) && model.Complete(work, "keyboard image"),
+        "a legitimate same-title keyboard target can reactivate and publish");
+}
+
+static void KeyboardOutsideCardsDuringFetch()
+{
+    var (clock, model, home) = Start("complete default image");
+    var hovered = new Card("共同标题", true);
+    var alias = new Card("共同标题", true);
+    var region = new object();
+    model.SetPointerMode(true);
+    model.HoverEntered(region);
+    model.Focus(hovered);
+    clock.Advance(220);
+    var old = Next(model);
+    model.HoverExited(region); // also leave a pending idle recovery
+    model.KeyboardTakeover(null);
+    Check(old.Token.IsCancellationRequested && model.TimeUntilNextEvent is null &&
+        !model.Complete(old, "late pixels") && ReferenceEquals(model.Visible.Target, home) &&
+        model.Visible.Artwork == "complete default image", "outside-card keyboard takeover cancels an active pointer ticket");
+    clock.Advance(5500);
+    Check(model.Pump() is null && !model.Complete(old, "late pixels"),
+        "no retired network or recovery result can paint after its deadlines");
+
+    model.SetActive(true);
+    model.SetPointerMode(true);
+    model.HoverEntered(region);
+    model.Focus(alias);
+    clock.Advance(220);
+    var work = Next(model);
+    Check(ReferenceEquals(work.Target, alias) && !work.Token.IsCancellationRequested &&
+        !model.Complete(old, "late pixels") && model.Complete(work, "fresh pointer image"),
+        "a new owned pointer move can reactivate only its exact new ticket");
+}
+
 FastFocusAndAtomicReady();
 SupersededRequestAndFailure();
 HoverRecoveryAndKeyboardTakeover();
@@ -211,7 +268,9 @@ ArtworkDeadlineAndLateCurrent();
 PageExitAndOwnerChange();
 LateImageAfterDeadlineIsRetiredOnFocus();
 ReturnToTimedOutTargetBeforeReplacementSettles();
-Console.WriteLine("Viora Home preview timing: seven virtual-clock cases passed.");
+KeyboardOutsideCardsBeforeDispatch();
+KeyboardOutsideCardsDuringFetch();
+Console.WriteLine("Viora Home preview timing: nine virtual-clock cases passed.");
 
 internal sealed record Card(string Title, bool HasArtwork);
 internal sealed class VirtualClock : TimeProvider

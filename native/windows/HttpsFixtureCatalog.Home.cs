@@ -84,6 +84,9 @@ internal sealed partial class ShellWindow
         internal Action? DisconnectPointer;
         internal Button? PointerRegion;
         internal bool PointerMode;
+        internal bool KeyboardOutsideCards;
+        internal long InputRevision;
+        internal Windows.Foundation.Point? LastPointerPosition;
         internal long PointerChangedAt;
         internal Preview.Presentation? Applied;
         internal Preview.ArtworkRequest? Queued;
@@ -195,8 +198,11 @@ internal sealed partial class ShellWindow
     {
         backdrop.Timer.Stop();
         backdrop.Queued = null;
+        ++backdrop.InputRevision;
+        backdrop.LastPointerPosition = null;
         backdrop.PointerRegion = null;
         backdrop.PointerMode = false;
+        backdrop.KeyboardOutsideCards = false;
         backdrop.Timing.SetPointerMode(false);
         backdrop.Timing.SetActive(false);
     }
@@ -204,14 +210,10 @@ internal sealed partial class ShellWindow
     private void SelectFixtureBackdrop(FixtureBackdrop backdrop, int index)
     {
         if (!CanPaintFixtureBackdrop(backdrop)) return;
-        // Existing keyboard intent wins; a programmatic restoration while
-        // the pointer owns a Home preview must not schedule a second image.
-        if (backdrop.PointerMode)
-        {
-            if (FocusManager.GetFocusedElement(backdrop.Surface!.XamlRoot) is not Control { FocusState: FocusState.Keyboard })
-                return;
-            StopFixturePointerMode(backdrop);
-        }
+        // WinUI can project the previous input modality onto a programmatic
+        // Focus call. Only routed keyboard input (or an actual mouse move)
+        // transfers a pointer-owned or paused preview, never a bare GotFocus.
+        if (backdrop.PointerMode || backdrop.KeyboardOutsideCards) return;
         backdrop.Timing.SetActive(true); // a restored tile focus may follow Detail
         backdrop.Timing.Focus(backdrop.Selection.Entries[index]);
         AdvanceFixtureBackdrop(backdrop);

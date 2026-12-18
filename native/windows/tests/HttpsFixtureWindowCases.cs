@@ -117,7 +117,9 @@ internal static class HttpsFixtureWindowCases
                 token = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
             }
             bool homeOnly = mode == "shell-home-smoke";
-            HttpsCatalogCases.ExpectWindow(server, provider, prefix, token, artwork: mode == "shell-smoke", homeOnly: homeOnly);
+            var pointerAbort = homeOnly ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+            HttpsCatalogCases.ExpectWindow(server, provider, prefix, token, artwork: mode == "shell-smoke", homeOnly: homeOnly,
+                onRetiredHomePointer: pointerAbort is not null ? () => pointerAbort.TrySetResult(true) : null);
             if (verifyResume && mode != "resume-start")
             {
                 var (status, body) = mode switch
@@ -169,6 +171,7 @@ internal static class HttpsFixtureWindowCases
                 markers.Count(row => row == "viora_https_winui_home_handoff=passed") != (homeOnly ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_home_backdrop=passed") != (homeOnly ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_home_pointer=passed") != (homeOnly ? 1 : 0) ||
+                markers.Count(row => row == "viora_https_winui_home_pointer_ownership=passed") != (homeOnly ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_shell_library=passed") != ((mode == "shell-smoke" || homeOnly) ? 1 : 0))
             {
                 var allowedStages = new HashSet<string>(StringComparer.Ordinal)
@@ -187,6 +190,8 @@ internal static class HttpsFixtureWindowCases
                     $"home={home}, art={art}, shell={shell}, " +
                     $"ranges={Volatile.Read(ref ranges)}, stages=[{trace}]): {errors}");
             }
+            if (pointerAbort is not null)
+                await pointerAbort.Task.WaitAsync(TimeSpan.FromSeconds(2));
             server.Verify(); // Rejects wrong accounts, redirects, requests outside Range, all progress writes.
             if (relogin)
             {
@@ -196,7 +201,11 @@ internal static class HttpsFixtureWindowCases
                 continue;
             }
             string name = provider == 1 ? "emby" : "jellyfin";
-            if (homeOnly) Console.WriteLine($"viora_https_winui_home_pointer_{name}=passed");
+            if (homeOnly)
+            {
+                Console.WriteLine($"viora_https_winui_home_pointer_{name}=passed");
+                Console.WriteLine($"viora_https_winui_home_pointer_ownership_{name}=passed");
+            }
             Console.WriteLine(homeOnly ? $"viora_https_winui_home_handoff_{name}=passed" : verifyResume
                 ? $"viora_https_winui_{mode.Replace('-', '_')}_{name}=passed" : $"viora_https_winui_window_{name}=passed");
         }

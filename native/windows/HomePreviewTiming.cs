@@ -103,6 +103,23 @@ internal sealed class HomePreviewTiming<TTarget, TArtwork>
         if (_active) QueueFocus(target, Now);
     }
 
+    // A keyboard move out of the card deck suspends the pointer generation,
+    // rather than merely disabling its idle recovery timer. A keyboard card
+    // choice transfers directly to that exact target and can reactivate Home.
+    internal void KeyboardTakeover(TTarget? target)
+    {
+        _pointerMode = false;
+        _hovered.Clear();
+        _hoverDue = null;
+        if (target is null)
+        {
+            SetActive(false);
+            return;
+        }
+        SetActive(true);
+        QueueFocus(target, Now);
+    }
+
     internal void SetActive(bool active)
     {
         if (_active == active) return;
