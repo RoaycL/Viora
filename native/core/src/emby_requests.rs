@@ -31,6 +31,13 @@ pub enum Auth {
     StreamQueryOnly,
 }
 
+/// Intentionally bounded image roles used by the native media Home.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeArtwork {
+    Poster,
+    Backdrop,
+}
+
 /// Host serializes the indicated body. Login fields come from the platform's
 /// credential store. Only UserId is sent in the PlaybackInfo JSON body.
 pub enum Method<'a> {
@@ -215,6 +222,25 @@ impl<'a> Account<'a> {
 
     pub fn views(&'a self) -> Plan<'a, Self> {
         self.api(&format!("/Users/{}/Views", encode(self.user)), Method::Get)
+    }
+
+    /// Plan a same-prefix image read for a catalog item whose advertised
+    /// artwork is present. Do not accept an image URL from server metadata.
+    /// The host must verify the current account and catalog entry before
+    /// dispatch, reject redirects, and bound response bytes and decoded size.
+    pub fn home_artwork(&'a self, item: &str, kind: HomeArtwork) -> Result<Plan<'a, Self>, Error> {
+        segment(item)?;
+        let (tail, width, height) = match kind {
+            HomeArtwork::Poster => ("Primary", 660, 990),
+            HomeArtwork::Backdrop => ("Backdrop/0", 1920, 1080),
+        };
+        Ok(self.api(
+            &format!(
+                "/Items/{}/Images/{tail}?MaxWidth={width}&MaxHeight={height}&Format=Jpg",
+                encode(item)
+            ),
+            Method::Get,
+        ))
     }
 
     /// Shared path builder. The caller must keep the item and version bound

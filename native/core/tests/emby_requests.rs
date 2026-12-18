@@ -1,7 +1,7 @@
 //! Synthetic host values only. Exercise the public API, no network or tokens.
 use viora_core::catalog::next_page;
 use viora_core::emby_playback::{classify_status, PlaybackInfo, ResolveError, Response, Version};
-use viora_core::emby_requests::{Auth, Endpoint, Error, Method};
+use viora_core::emby_requests::{Auth, Endpoint, Error, HomeArtwork, Method};
 use viora_core::progress::{PendingStops, StopReadback};
 use viora_core::provider_config::{Provider, ProviderRouteV1};
 
@@ -365,4 +365,68 @@ fn two_in_flight_responses_keep_their_own_item_copy_and_session() {
             }
         ));
     });
+}
+
+#[test]
+fn home_artwork_paths_are_bounded_origin_relative_and_owned_by_the_account() {
+    for (provider, prefix, base, auth) in [
+        ("emby", "/NAS/eMBy/", "/NAS/eMBy", Auth::EmbyApi),
+        (
+            "jellyfin",
+            "/家庭 TV/",
+            "/%E5%AE%B6%E5%BA%AD%20TV",
+            Auth::JellyfinApi,
+        ),
+    ] {
+        let endpoint = Endpoint::new(&route(provider), "library", "lan", prefix).unwrap();
+        let account = endpoint.account(SCOPE, "local user").unwrap();
+        for (kind, tail) in [
+            (
+                HomeArtwork::Poster,
+                "Primary?MaxWidth=660&MaxHeight=990&Format=Jpg",
+            ),
+            (
+                HomeArtwork::Backdrop,
+                "Backdrop/0?MaxWidth=1920&MaxHeight=1080&Format=Jpg",
+            ),
+        ] {
+            let plan = account.home_artwork("film?&+#1", kind).unwrap();
+            let wire = plan.check(&account).unwrap();
+            assert_eq!(
+                wire.target,
+                format!("{base}/Items/film%3F%26%2B%231/Images/{tail}")
+            );
+            assert_eq!(wire.auth, auth);
+            assert!(matches!(wire.method, Method::Get));
+            assert!(!wire.target.contains("token"));
+            let same_label_reentry = endpoint.account(SCOPE, "local user").unwrap();
+            assert_eq!(
+                plan.check(&same_label_reentry).err(),
+                Some(Error::StaleOwner)
+            );
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../film",
+            "a/b",
+            "a\\b",
+            "a%2fb",
+            "https://other.test/a",
+            "a\n",
+        ] {
+            assert_eq!(
+                account.home_artwork(bad, HomeArtwork::Poster).err(),
+                Some(Error::InvalidId)
+            );
+        }
+        let oversized = "a".repeat(257);
+        assert_eq!(
+            account
+                .home_artwork(&oversized, HomeArtwork::Backdrop)
+                .err(),
+            Some(Error::InvalidId)
+        );
+    }
 }
