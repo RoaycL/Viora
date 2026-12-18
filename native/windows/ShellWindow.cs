@@ -83,6 +83,7 @@ internal sealed partial class ShellWindow : Window
         _root.Children.Add(_rail);
         _root.Children.Add(_top);
         Content = _root;
+        SetStableFirstWindowPlacement();
         ReadSeekStep();
         _timer = DispatcherQueue.CreateTimer();
         _timer.Interval = TimeSpan.FromSeconds(1);

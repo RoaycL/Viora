@@ -72,6 +72,8 @@ jobs:
           $script = 'scripts/native/VerifyWindowsReleaseUi.ps1'
           if ($env:SCENARIO -eq 'HomeButton') {
             powershell.exe -NoProfile -NonInteractive -Sta -File $script -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario HomeButton -PlayHomeFixture -CaptureSyntheticHome | Tee-Object -Variable smoke
+          } elseif ($env:SCENARIO -eq 'SeekImport') {
+            powershell.exe -NoProfile -NonInteractive -Sta -File $script -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario SeekImport -CaptureSyntheticSettings | Tee-Object -Variable smoke
           } else {
             powershell.exe -NoProfile -NonInteractive -Sta -File $script -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario $env:SCENARIO | Tee-Object -Variable smoke
           }
@@ -85,5 +87,13 @@ jobs:
         with:
           name: viora-windows-native-home-visual
           path: ${{ runner.temp }}/viora-native-ui-evidence/windows-native-home.png
+          if-no-files-found: error
+          retention-days: 7
+      - name: Keep the synthetic native Settings capture for visual comparison
+        if: ${{ matrix.scenario == 'SeekImport' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: viora-windows-native-settings-visual
+          path: ${{ runner.temp }}/viora-native-ui-evidence/windows-native-settings.png
           if-no-files-found: error
           retention-days: 7

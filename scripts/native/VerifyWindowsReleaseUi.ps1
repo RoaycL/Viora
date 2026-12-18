@@ -6,6 +6,7 @@ param(
     [switch]$TraceOwnedLibraryStowed,
     [switch]$TraceOwnedLibraryStages,
     [switch]$TestPreviewFallback,
+    [switch]$CaptureSyntheticSettings,
     [switch]$CaptureSyntheticHome
 )
 
@@ -26,6 +27,11 @@ if ($PlayHomeFixture -and -not $homeScenario) { throw 'Synthetic Home playback r
 if ($CaptureSyntheticHome -and ($Scenario -ne 'HomeButton' -or -not $PlayHomeFixture -or
     $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_REF -cne 'refs/heads/native/windows-stable-shell-ui')) {
     throw 'Visual capture requires the exact hosted synthetic Home workflow.'
+}
+if ($CaptureSyntheticSettings -and ($Scenario -ne 'SeekImport' -or $TestPreviewFallback -or
+    $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_REF -cne 'refs/heads/native/windows-stable-shell-ui' -or
+    $env:GITHUB_JOB -cne 'winui-shell-parity')) {
+    throw 'Settings capture requires the exact hosted synthetic SeekImport workflow.'
 }
 if ($TestPreviewFallback -and ($Scenario -ne 'SeekImport' -or $TraceOwnedLibraryStages -or $TraceOwnedLibraryStowed -or
     $env:GITHUB_JOB -cne 'windows-preview-fallback' -or $env:GITHUB_EVENT_NAME -cne 'pull_request' -or
@@ -446,9 +452,9 @@ function Get-LocalLibraryRow([string]$FixtureName) {
             $item.Current.IsEnabled -and -not $item.Current.IsOffscreen) { return $item }
     }
 }
-function Save-SyntheticHomeFrame([IntPtr]$Window, [int]$ExpectedPid) {
+function Save-SyntheticNativeFrame([IntPtr]$Window, [int]$ExpectedPid, [ValidateSet("Home", "Settings")][string]$Page) {
     $first = [WindowsReleaseDesktop]::OwnedClientCaptureBounds($Window, $ExpectedPid)
-    if ($first.Count -ne 4) { throw 'Expected the fully visible owned Home client for the visual capture.' }
+    if ($first.Count -ne 4) { throw 'Expected the fully visible owned app client for the visual capture.' }
     Add-Type -AssemblyName System.Drawing
     $image = [Drawing.Bitmap]::new($first[2], $first[3], [Drawing.Imaging.PixelFormat]::Format32bppRgb)
     try {
@@ -458,12 +464,12 @@ function Save-SyntheticHomeFrame([IntPtr]$Window, [int]$ExpectedPid) {
                 [Drawing.Size]::new($first[2], $first[3]), [Drawing.CopyPixelOperation]::SourceCopy)
         } finally { $graphics.Dispose() }
         $after = [WindowsReleaseDesktop]::OwnedClientCaptureBounds($Window, $ExpectedPid)
-        if (($first -join ',') -cne ($after -join ',')) { throw 'Home client changed while sampling its visual frame.' }
+        if (($first -join ',') -cne ($after -join ',')) { throw 'App client changed while sampling its visual frame.' }
         $directory = Join-Path $env:RUNNER_TEMP 'viora-native-ui-evidence'
         if (Test-Path -LiteralPath $directory) { throw 'Expected a fresh visual evidence directory.' }
         $null = New-Item -Path $directory -ItemType Directory
-        $image.Save((Join-Path $directory 'windows-native-home.png'), [Drawing.Imaging.ImageFormat]::Png)
-        Write-Output "VIORA_NATIVE_HOME_IMAGE: $($first[2])x$($first[3]) owned client, synthetic session"
+        $image.Save((Join-Path $directory "windows-native-$($Page.ToLowerInvariant()).png"), [Drawing.Imaging.ImageFormat]::Png)
+        Write-Output "VIORA_NATIVE_$($Page.ToUpperInvariant())_IMAGE: $($first[2])x$($first[3]) owned client, synthetic session"
     } finally { $image.Dispose() }
 }
 
@@ -877,6 +883,7 @@ try {
             $button = [Windows.Automation.ControlType]::Button
 
             Open-SeekSettings
+            if ($CaptureSyntheticSettings) { Save-SyntheticNativeFrame $shell $appPid Settings }
             Wait-SelectedStep 10
             Open-SeekImportPreview $plan
             Assert-NoSeekWrite $roots
@@ -952,7 +959,7 @@ try {
         $shellUi = [Windows.Automation.AutomationElement]::FromHandle($shell)
         $button = [Windows.Automation.ControlType]::Button
         $open = Wait-For 'localized Home Open Video button' 5000 { Get-Control $shellUi $button '打开视频' }
-        if ($CaptureSyntheticHome) { Save-SyntheticHomeFrame $shell $appPid }
+        if ($CaptureSyntheticHome) { Save-SyntheticNativeFrame $shell $appPid Home }
         if ($open.Current.ProcessId -ne $appPid -or (Get-ExactWindow 'Viora · 本地播放预览')) {
             throw 'Expected the owned Home button and no existing local player before input.'
         }

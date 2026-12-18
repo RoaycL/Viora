@@ -7,6 +7,13 @@
 #:property PublishAot=false
 using Viora.WinUI;
 
+if (ShellLayout.FirstWindow(0, 0, 1920, 1040, 96) != (160, 70, 1600, 900) ||
+    ShellLayout.FirstWindow(-2560, 16, 2560, 1360, 144) != (-2480, 21, 2400, 1350) ||
+    ShellLayout.FirstWindow(0, 0, 1024, 728, 96) != (0, 76, 1024, 576) ||
+    ShellLayout.FirstWindow(12, 20, 0, 100, 0) != (12, 20, 0, 0))
+    throw new InvalidOperationException("Windows placement must preserve stable desktop proportions, DPI and work-area bounds.");
+
+
 Check(ShellLayout.Scale(0) == .6 && ShellLayout.Scale(740) == .6, "narrow window");
 Check(ShellLayout.Scale(2240) == 1 && ShellLayout.Scale(4480) == 2, "drawing scale");
 Check(ShellLayout.Scale(double.NaN) == .6 && ShellLayout.Scale(double.PositiveInfinity) == .6, "unavailable measurement");

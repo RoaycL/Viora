@@ -1,0 +1,62 @@
+name: Windows v0.17.8 empty Home reference
+
+on:
+  push:
+    branches: [native/windows-stable-shell-ui]
+    paths: [.github/workflows/windows-stable-reference.yml, scripts/native/CaptureWindowsStableHome.ps1]
+
+permissions:
+  contents: read
+
+jobs:
+  flutter-windows-empty-home-reference:
+    if: ${{ github.repository == 'RoaycL/Viora' }}
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: bff4dbf6e10d79bee4f220e919477af76dce3feb
+          path: stable-reference
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.7'
+          channel: stable
+          cache: true
+      - name: Build exact stable UI with no service keys and background services disabled
+        shell: pwsh
+        working-directory: stable-reference
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stable = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $stable -cne 'bff4dbf6e10d79bee4f220e919477af76dce3feb') {
+            throw 'The stable UI commit did not match.'
+          }
+          @'
+          import 'package:viora/app/app.dart';
+          import 'package:viora/main.dart' as stable;
+
+          Future<void> main() async {
+            autoCheckUpdatesOnLaunch = false; // Suppress updates and background sharing in this CI fixture.
+            await stable.main();
+          }
+          '@ | Set-Content -Encoding utf8 lib/ci_offline_reference.dart
+          flutter pub get
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          flutter build windows --release --target lib/ci_offline_reference.dart
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Capture only the stable app window on the fresh desktop
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureWindowsStableHome.ps1 -StableBuild "$PWD/stable-reference/build/windows/x64/runner/Release"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: viora-windows-flutter-v0178-empty-home-visual
+          path: ${{ runner.temp }}/viora-stable-ui-evidence/windows-flutter-v0178-empty-home.png
+          if-no-files-found: error
+          retention-days: 7

@@ -56,6 +56,23 @@ internal static class ShellLayout
     public const uint SearchBorder = 0x1AFFFFFF;
     public const uint SearchIdleInk = 0xD9FFFFFF;
 
+    public const int StartupWidth = 1600;
+    public const int StartupHeight = 900;
+
+    // WorkArea and AppWindow are in physical pixels; the stable default is in DIPs.
+    public static (int X, int Y, int Width, int Height) FirstWindow(
+        int x, int y, int width, int height, uint dpi)
+    {
+        double scale = dpi is >= 96 and <= 768 ? dpi / 96d : 1;
+        if (width <= 0 || height <= 0) return (x, y, 0, 0);
+        int wide = (int)(StartupWidth * scale);
+        int high = (int)(StartupHeight * scale);
+        double fit = Math.Min(1, Math.Min(width / (double)wide, height / (double)high));
+        wide = Math.Max(1, (int)Math.Floor(wide * fit));
+        high = Math.Max(1, (int)Math.Floor(high * fit));
+        return (x + (width - wide) / 2, y + (height - high) / 2, wide, high);
+    }
+
     public static double Scale(double width) =>
         double.IsFinite(width) ? Math.Max(MinimumScale, width / Width) : MinimumScale;
 
