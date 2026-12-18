@@ -34,13 +34,14 @@ internal static class HttpsFixtureWindowCases
 
         foreach (var (mode, inShell, smoke) in new[]
                  { ("browse", false, false), ("shell-smoke", true, true), ("shell-home-smoke", true, true),
-                   ("resume-continue", false, true) })
+                   ("shell-home-play-smoke", true, true), ("resume-continue", false, true) })
         {
             var selected = (string[])request.Clone();
             selected[5] = mode;
             var parsed = HttpsFixtureLaunch.Parse(selected);
             if (parsed.InShell != inShell || parsed.Smoke != smoke || parsed.Base != launch.Base ||
-                parsed.HomeSmoke != (mode == "shell-home-smoke") ||
+                parsed.HomeSmoke != (mode is "shell-home-smoke" or "shell-home-play-smoke") ||
+                parsed.HomePlaySmoke != (mode == "shell-home-play-smoke") ||
                 (parsed.ResumeCase is not null) != (mode == "resume-continue"))
                 throw new InvalidOperationException("A synthetic mode changed its host, route or resume contract.");
         }
@@ -106,7 +107,8 @@ internal static class HttpsFixtureWindowCases
             ? [(1, "resume-continue", false), (2, "resume-continue", false), (1, "resume-start", false),
                (2, "resume-zero", false), (1, "resume-unavailable", false),
                (2, "resume-out-of-range", false), (1, "resume-denied", false)]
-            : [(1, "shell-smoke", false), (1, "shell-smoke", true), (2, "smoke", false), (2, "shell-home-smoke", false)];
+            : [(1, "shell-smoke", false), (1, "shell-smoke", true), (2, "smoke", false),
+                (2, "shell-home-smoke", false), (2, "shell-home-play-smoke", false)];
         foreach (var (provider, mode, relogin) in cases)
         {
             string prefix = provider == 1 ? "/fixture/emby" : "/fixture";
@@ -116,10 +118,12 @@ internal static class HttpsFixtureWindowCases
                 ExpectCurrentArtworkDenial(server, prefix, token);
                 token = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
             }
-            bool homeOnly = mode == "shell-home-smoke";
+            bool homePlay = mode == "shell-home-play-smoke";
+            bool homeOnly = mode == "shell-home-smoke" || homePlay;
             var pointerAbort = homeOnly ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously) : null;
             HttpsCatalogCases.ExpectWindow(server, provider, prefix, token, artwork: mode == "shell-smoke", homeOnly: homeOnly,
-                onRetiredHomePointer: pointerAbort is not null ? () => pointerAbort.TrySetResult(true) : null);
+                onRetiredHomePointer: pointerAbort is not null ? () => pointerAbort.TrySetResult(true) : null,
+                 homeDetailPlays: homePlay ? 2 : 0);
             if (verifyResume && mode != "resume-start")
             {
                 var (status, body) = mode switch
@@ -133,7 +137,7 @@ internal static class HttpsFixtureWindowCases
                 string fields = provider == 1 ? "UserData,UserDataPlayCount,UserDataLastPlayedDate" : "UserData";
                 server.Expect(provider, prefix + $"/Users/{User}/Items/film-tv?Fields={fields}", body, token, status: status);
             }
-            bool noMedia = homeOnly || mode is "resume-unavailable" or "resume-denied";
+            bool noMedia = (homeOnly && !homePlay) || mode is "resume-unavailable" or "resume-denied";
             int ranges = 0;
             if (!noMedia) server.ServeVerifiedRanges(provider, prefix + "/Videos/film-tv/stream.mp4?Static=true&MediaSourceId=clip-tv",
                 token, sample, (_, _) => Interlocked.Increment(ref ranges));
@@ -150,7 +154,7 @@ internal static class HttpsFixtureWindowCases
             var stderr = process.StandardError.ReadToEndAsync();
             try
             {
-                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(homePlay ? 60 : 40));
                 await process.WaitForExitAsync(timeout.Token);
             }
             finally
@@ -172,6 +176,9 @@ internal static class HttpsFixtureWindowCases
                 markers.Count(row => row == "viora_https_winui_home_backdrop=passed") != (homeOnly ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_home_legacy_copy=passed") != (homeOnly ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_home_detail_wallpaper=passed") != (homeOnly ? 1 : 0) ||
+                markers.Count(row => row == "viora_https_winui_home_detail_play=passed") != (homePlay ? 1 : 0) ||
+                markers.Count(row => row == "viora_https_winui_home_detail_play_keyboard=passed") != (homePlay ? 1 : 0) ||
+                markers.Count(row => row == "viora_https_winui_home_detail_play_mouse=passed") != (homePlay ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_home_pointer=passed") != (homeOnly ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_home_pointer_ownership=passed") != (homeOnly ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_shell_library=passed") != ((mode == "shell-smoke" || homeOnly) ? 1 : 0))
@@ -203,6 +210,11 @@ internal static class HttpsFixtureWindowCases
                 continue;
             }
             string name = provider == 1 ? "emby" : "jellyfin";
+            if (homePlay)
+            {
+                Console.WriteLine($"viora_https_winui_home_detail_play_{name}=passed");
+                continue;
+            }
             if (homeOnly)
             {
                 Console.WriteLine($"viora_https_winui_home_legacy_copy_{name}=passed");

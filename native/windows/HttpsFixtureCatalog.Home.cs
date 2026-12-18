@@ -12,6 +12,7 @@ using Microsoft.UI.Xaml.Automation.Provider;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using VirtualKey = Windows.System.VirtualKey;
 using Client = Viora.WinUI.ProviderDiscovery.HttpsProvider;
 using Preview = Viora.WinUI.HomePreviewTiming<Viora.WinUI.ProviderDiscovery.HttpsProvider.CatalogEntry, Microsoft.UI.Xaml.Media.ImageSource>;
 
@@ -31,6 +32,17 @@ internal sealed partial class HttpsFixtureCatalog
         internal bool Current(Client.CatalogEntry entry) =>
             !Owner._closed && ReferenceEquals(Owner._account, account) && Owner._client.OwnsCatalogEntry(account, entry);
         internal bool CurrentBatch => Entries.Count != 0 && Entries.All(Current);
+
+        internal bool CanPlayDetail(Client.CatalogEntry entry) =>
+            Current(entry) && Owner._client.CanOfferCatalogVersion(account, entry);
+
+        internal Task PlayDetailAsync(Client.CatalogEntry entry, FixtureDetailPlay context) =>
+            Current(entry) ? Owner.PlayHomeDetailAsync(account, entry, context) : Task.CompletedTask;
+
+        internal void RetireDetailPlay(FixtureDetailPlay context) => Owner.RetireHomeDetailPlay(account, context);
+
+        internal (PlayerWindow? Window, Task? Frame, int Requests) PlaybackProbe =>
+            (Owner._player, Owner._frame?.Task, Owner._metadataRequests);
 
         internal Task<byte[]?> ReadBackdropAsync(Client.CatalogEntry entry, CancellationToken cancel)
         {
@@ -314,10 +326,12 @@ internal sealed partial class ShellWindow
         if (!selection.Current(entry)) return;
         var close = new Button { Content = "返回首页" };
         close.Click += (_, _) => ClosePopulatedDetail();
-        var detail = new LegacyDetailSurface(wallpaper, fallback, entry.Label, close,
-            new TextBlock { Text = entry.Kind == "Series" ? "剧集 · 只读片库" : "电影 · 只读片库" });
+        var below = new TextBlock { Text = entry.Kind == "Series" ? "剧集 · 只读片库" : "电影 · 只读片库" };
+        var detail = selection.CanPlayDetail(entry)
+            ? MakeFixtureDetailWithPlay(selection, entry, wallpaper, fallback, close, below)
+            : new LegacyDetailSurface(wallpaper, fallback, entry.Label, close, below);
         AutomationProperties.SetAutomationId(detail, $"SyntheticHomeDetail-{index}");
-        OpenPopulatedDetail(detail, close);
+        OpenPopulatedDetail(detail, _fixtureDetailPlay is { } owner && ReferenceEquals(owner.Detail, detail) ? owner.Play : close);
     }
 
     internal async Task VerifyFixtureHomeHandoffAsync(HttpsFixtureCatalog owner, Button control)
@@ -422,7 +436,9 @@ internal sealed partial class ShellWindow
                 home.Visibility != Visibility.Collapsed || detail.XamlRoot != home.XamlRoot ||
                 AutomationProperties.GetAutomationId(detail) != $"SyntheticHomeDetail-{index}") return false;
             var image = detail.Children.OfType<Image>().SingleOrDefault();
-            return (expected is null ? image is null
+            bool hasPlay = _fixtureDetailPlay is { Play.IsLoaded: true, Play.IsEnabled: true } play &&
+                ReferenceEquals(play.Detail, detail);
+            return hasPlay == (index == 2) && (expected is null ? image is null
                 : image is { IsLoaded: true, ActualWidth: > 0, ActualHeight: > 0 } && ReferenceEquals(image.Source, expected)) &&
                 Pixel(artwork: expected is not null);
         }
@@ -435,7 +451,25 @@ internal sealed partial class ShellWindow
 
         Invoke(buttons[2]);
         await WaitFor("matching Detail renders the committed Home image", () => Detail(2, committedImage));
-        BackTo(2);
+        if (selection.PlaybackProbe is not (null, null, 0))
+            throw new InvalidOperationException("Opening Detail must not prefetch a metadata request or a player.");
+        if (_syntheticLaunch is { HomePlaySmoke: true })
+        {
+            var opened = _fixtureDetailPlay ?? throw new InvalidOperationException("The exact test version has no Play action.");
+            await VerifyFixtureDetailPlayAsync(opened, WaitFor);
+            if (selection.PlaybackProbe.Requests != 2 || !Detail(2, committedImage))
+                throw new InvalidOperationException("Two confirmations did not return to the exact painted Detail.");
+            SendOwnedHomeKeyboard([FixtureKey(VirtualKey.Escape, 0), FixtureKey(VirtualKey.Escape, 2)],
+                [FixtureKey(VirtualKey.Escape, 2)]);
+            await WaitFor("actual Detail Back restores the same-name exact Home card", () =>
+                _populatedDetail is null && _fixtureDetailPlay is null &&
+                ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[2]));
+            await selection.PlayDetailAsync(selection.Entries[2], opened.Context);
+            if (selection.PlaybackProbe.Requests != 2 || selection.PlaybackProbe.Window is not null)
+                throw new InvalidOperationException("A retired Detail action reached playback.");
+            Console.WriteLine("viora_https_winui_home_detail_play=passed");
+        }
+        else BackTo(2);
         await WaitFor("returning leaves the owned Home ImageSource intact", () =>
             ReferenceEquals(preview.Applied, committed) && Pixel(artwork: true));
 
@@ -461,7 +495,7 @@ internal sealed partial class ShellWindow
         SelectPage(ShellPage.Library);
         OpenVerifiedFixtureDetail(selection, selection.Entries[2], 2, Brush(0xFF172336));
         if (selection.CurrentBatch || _verifiedFixtureHome is not null || _fixtureBackdrop is not null || _populatedHome is not null ||
-            _populatedDetail is not null || _syntheticCatalog is not null)
+            _populatedDetail is not null || _fixtureDetailPlay is not null || _syntheticCatalog is not null)
             throw new InvalidOperationException("Navigation did not retire ownership of the Home catalog and Detail.");
         Console.WriteLine("viora_https_winui_home_detail_wallpaper=passed");
         Console.WriteLine("viora_https_winui_home_handoff=passed");
