@@ -954,6 +954,8 @@ try {
             $null = [WindowsReleaseDesktop]::ShowWindow($player, 3)
             $null = [WindowsReleaseDesktop]::SetForegroundWindow($player)
             $chapters = Wait-HomeFixtureFrames $player $appPid
+            # The native chrome can hide while playback advances. Reveal it by ordinary owned mouse movement.
+            [WindowsReleaseDesktop]::NudgeOverOwnedPlayer($player, $appPid)
             $playerUi = [Windows.Automation.AutomationElement]::FromHandle($player)
             $closeVideo = Wait-For 'enabled native Close Video after the decoded chapter transition' 3000 {
                 Get-Control $playerUi $button '关闭视频'

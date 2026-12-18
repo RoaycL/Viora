@@ -12,7 +12,7 @@ internal sealed partial class ShellWindow
 {
     private Button? _seekImportButton;
 
-    private void AddSeekImport()
+    private void AddSeekImport(Panel parent)
     {
         var button = new Button
         {
@@ -20,7 +20,7 @@ internal sealed partial class ShellWindow
         };
         _seekImportButton = button;
         button.Click += async (_, _) => await SelectSeekImport(button);
-        _view.Children.Add(button);
+        parent.Children.Add(button);
     }
 
     private async Task SelectSeekImport(Button button)

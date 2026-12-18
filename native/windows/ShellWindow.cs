@@ -20,14 +20,8 @@ namespace Viora.WinUI;
 internal sealed partial class ShellWindow : Window
 {
     private readonly Grid _root = new();
-    private readonly Border _rail = new();
-    private readonly StackPanel _pages = new() { Spacing = 14 };
     private readonly StackPanel _view = new() { Spacing = 18 };
-    private readonly StackPanel _top = new() { Orientation = Orientation.Horizontal, Spacing = 16 };
-    private readonly TextBlock _clock = new() { VerticalAlignment = VerticalAlignment.Center };
-    private readonly Button _search = new();
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _timer;
-    private readonly List<(ShellPage Page, Button Button, TextBlock Label)> _nav = [];
     private ShellPage _selected = ShellPage.Home;
     private PlayerWindow? _playerWindow;
     private Control? _pageFocus;
@@ -58,7 +52,6 @@ internal sealed partial class ShellWindow : Window
     private static readonly SolidColorBrush White = new(Colors.White);
     private static readonly SolidColorBrush Secondary = new(Color.FromArgb(0xC7, 255, 255, 255));
     private static readonly SolidColorBrush Accent = new(Color.FromArgb(255, 0xA9, 0xB6, 0xFF));
-    private static readonly SolidColorBrush Active = new(Color.FromArgb(0x26, 255, 255, 255));
     private static readonly SolidColorBrush Neutral = new(Colors.Transparent);
     private static readonly FontFamily BodyFont = new("ms-appx:///Assets/Fonts/MiSans-400.ttf#MiSans");
 
@@ -71,7 +64,7 @@ internal sealed partial class ShellWindow : Window
         _subtitleChoice = _subtitlePreference.Read().Choice;
         _providerDrafts = providerDrafts;
         Title = "Viora · 原生预览";
-        _root.Background = new SolidColorBrush(Color.FromArgb(255, 7, 8, 11));
+        _root.Background = ChromeBackground;
         _root.SizeChanged += (_, _) => Layout();
         _root.Loaded += (_, _) => FocusContent(FocusState.Programmatic);
         _root.PreviewKeyDown += NavigateKeys;
@@ -82,58 +75,16 @@ internal sealed partial class ShellWindow : Window
         {
             if (args.OriginalSource is Control control) _lastContent = control;
         };
-        _top.HorizontalAlignment = HorizontalAlignment.Right;
-        _top.VerticalAlignment = VerticalAlignment.Top;
-        _clock.Foreground = Secondary;
-        _clock.FontFamily = BodyFont;
-        _clock.FontSize = 19;
-        _search.Content = new SymbolIcon(Symbol.Find);
-        _search.Foreground = White;
-        AutomationProperties.SetName(_search, ShellLayout.Label(ShellPage.Search));
-        _search.Click += (_, _) => SelectPage(ShellPage.Search);
-        AddAccelerator(_search, VirtualKey.F, VirtualKeyModifiers.Control, () => SelectPage(ShellPage.Search));
-        _top.Children.Add(_clock);
-        _top.Children.Add(_search);
-
-        _rail.HorizontalAlignment = HorizontalAlignment.Left;
-        _rail.Background = new SolidColorBrush(Color.FromArgb(255, 0x14, 0x16, 0x1E));
-        _rail.BorderBrush = new SolidColorBrush(Color.FromArgb(0x17, 255, 255, 255));
-        _rail.BorderThickness = new Thickness(1);
-        _rail.PointerEntered += (_, _) => { _hover = true; Layout(); };
-        _rail.PointerExited += (_, _) =>
-        {
-            _hover = false;
-            if (!_exiting && !_keyboard && OnRail()) FocusContent(FocusState.Programmatic);
-            Layout();
-        };
-        _rail.GotFocus += (_, _) => Layout();
-        _rail.LostFocus += (_, _) => DispatcherQueue.TryEnqueue(Layout);
-
-        var navGrid = new Grid();
-        navGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        navGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        _pages.Children.Add(new Image
-        {
-            Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri("ms-appx:///Assets/Images/app_icon.png")),
-            Width = 44, Height = 44, HorizontalAlignment = HorizontalAlignment.Center,
-            Margin = new Thickness(0, 0, 0, 18),
-        });
-        AddPage(_pages, ShellPage.Home, Symbol.Home);
-        AddPage(_pages, ShellPage.Library, Symbol.Library);
-        AddPage(_pages, ShellPage.Favorites, Symbol.Favorite);
-        AddPage(_pages, ShellPage.History, Symbol.Clock);
-        AddPage(_pages, ShellPage.Downloads, Symbol.Download);
-        navGrid.Children.Add(new ScrollViewer { Content = _pages, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden });
-        var bottom = new StackPanel();
-        AddPage(bottom, ShellPage.Settings, Symbol.Setting);
-        Grid.SetRow(bottom, 1);
-        navGrid.Children.Add(bottom);
-        _rail.Child = navGrid;
-
+        InitializeChrome();
+        InitializeWelcomeBackdrop();
+        _root.Children.Add(_welcomeBackdrop);
         _root.Children.Add(_view);
+        _root.Children.Add(_railShade);
         _root.Children.Add(_rail);
         _root.Children.Add(_top);
         Content = _root;
+        InstallStableTitleBar();
+        SetStableFirstWindowPlacement();
         ReadSeekStep();
         _timer = DispatcherQueue.CreateTimer();
         _timer.Interval = TimeSpan.FromSeconds(1);
@@ -155,19 +106,6 @@ internal sealed partial class ShellWindow : Window
 #endif
     }
 
-    private void AddPage(Panel parent, ShellPage page, Symbol glyph)
-    {
-        var label = new TextBlock { Text = ShellLayout.Label(page), FontFamily = BodyFont, FontSize = 20 };
-        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
-        row.Children.Add(new SymbolIcon(glyph));
-        row.Children.Add(label);
-        var button = new Button { Content = row, HorizontalAlignment = HorizontalAlignment.Stretch, BorderThickness = new Thickness(0) };
-        AutomationProperties.SetName(button, label.Text);
-        button.Click += (_, _) => SelectPage(page);
-        parent.Children.Add(button);
-        _nav.Add((page, button, label));
-    }
-
     private void SelectPage(ShellPage page)
     {
         if (page != _selected || _catalogOpen) Show(page);
@@ -186,11 +124,24 @@ internal sealed partial class ShellWindow : Window
         // must not steal focus from a subsequent key press or another page.
         var target = _pageFocus;
         var prior = FocusManager.GetFocusedElement(_root.XamlRoot);
-        DispatcherQueue.TryEnqueue(() =>
+        void RestoreNewPageFocus()
         {
-            if (!_exiting && target == _pageFocus && ReferenceEquals(prior, FocusManager.GetFocusedElement(_root.XamlRoot)))
+            if (!_exiting && ReferenceEquals(target, _pageFocus) &&
+                _root.XamlRoot is { } root && ReferenceEquals(prior, FocusManager.GetFocusedElement(root)))
                 FocusContent(state);
-        });
+        }
+        if (target is { IsLoaded: false })
+        {
+            // Settings mounts controls inside new scroll regions. A queued retry
+            // can arrive before they enter the tree and leave the rail overlay open.
+            target.Loaded += OnTargetLoaded;
+            void OnTargetLoaded(object sender, RoutedEventArgs args)
+            {
+                target.Loaded -= OnTargetLoaded;
+                RestoreNewPageFocus();
+            }
+        }
+        else DispatcherQueue.TryEnqueue(RestoreNewPageFocus);
     }
 
     private bool FocusContent(FocusState state)
@@ -207,13 +158,11 @@ internal sealed partial class ShellWindow : Window
         CancelPreview();
 #endif
         _selected = page;
-        foreach (var item in _nav)
-        {
-            item.Button.Background = item.Page == page ? Active : Neutral;
-            item.Button.Foreground = item.Page == page ? White : Secondary;
-        }
-        _search.Background = page == ShellPage.Search ? Active : Neutral;
         _view.Children.Clear();
+        _welcome = null;
+        _libraryChrome = null;
+        _homeRows = null;
+        _settings = null;
         _lastContent = null;
         _localLibraryAdd = null;
         _refreshHistory = null;
@@ -221,16 +170,12 @@ internal sealed partial class ShellWindow : Window
         _subtitles.Clear();
         _preferenceNotice = null;
         _seekImportButton = null;
-        _view.Children.Add(new TextBlock { Text = ShellLayout.Label(page), FontFamily = BodyFont, Foreground = White, FontSize = 40 });
+        if (page is not (ShellPage.Home or ShellPage.Settings or ShellPage.Library))
+            _view.Children.Add(new TextBlock { Text = ShellLayout.Label(page), FontFamily = BodyFont, Foreground = White, FontSize = 40 });
         _pageFocus = null;
         if (page == ShellPage.Home)
         {
-            _view.Children.Add(new TextBlock { Text = "本地播放", FontFamily = BodyFont, Foreground = Secondary, FontSize = 24 });
-            var play = new Button { Content = "打开视频", FontFamily = BodyFont };
-            play.Click += (_, _) => OpenPlayer();
-            AddAccelerator(play, VirtualKey.O, VirtualKeyModifiers.Control, () => OpenPlayer());
-            _view.Children.Add(play);
-            _pageFocus = play;
+            ShowWelcome();
         }
         else if (page == ShellPage.Library)
         {
@@ -288,6 +233,7 @@ internal sealed partial class ShellWindow : Window
     private void ShowPlaybackPreferences()
     {
         const string hint = "仅用于原生预览，下次打开视频时生效。";
+        var settings = MountSettings();
         var subtitle = _subtitlePreference.Read();
         _subtitleChoice = subtitle.Choice;
         bool readable = ReadSeekStep() && subtitle.Readable;
@@ -298,17 +244,18 @@ internal sealed partial class ShellWindow : Window
         AutomationProperties.SetLiveSetting(_preferenceNotice, AutomationLiveSetting.Polite);
         _preferenceNotice.Text = _writingPreference ? "正在保存设置…" :
             readable ? hint : "部分预览设置无法读取，已使用默认值。";
-        _view.Children.Add(_preferenceNotice);
-        AddSeekImport();
+        settings.Section.Children.Add(_preferenceNotice);
+        AddSeekImport(settings.Section);
         RefreshChoices();
 
         void AddChoices(string label, List<(int Value, Button Button)> row, (int Value, string Text)[] options)
         {
-            _view.Children.Add(new TextBlock { Text = label, FontFamily = BodyFont, Foreground = Secondary, FontSize = 24 });
-            var choices = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
+            var heading = new TextBlock { Text = label, FontFamily = BodyFont, Foreground = SettingsMuted };
+            settings.Section.Children.Add(heading);
+            var choices = new StackPanel { Orientation = Orientation.Horizontal };
             foreach (var (value, text) in options)
             {
-                var button = new Button { Content = text, FontFamily = BodyFont, AllowFocusWhenDisabled = true };
+                var button = MakeSettingChoice(text, row, value);
                 row.Add((value, button));
                 button.Click += async (_, _) =>
                 {
@@ -349,12 +296,14 @@ internal sealed partial class ShellWindow : Window
                 };
                 choices.Children.Add(button);
             }
-            _view.Children.Add(new ScrollViewer
+            var scroll = new ScrollViewer
             {
                 HorizontalScrollMode = ScrollMode.Enabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
                 VerticalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
                 Content = choices,
-            });
+            };
+            settings.Rows.Add((heading, scroll, choices));
+            settings.Section.Children.Add(scroll);
         }
     }
 
@@ -365,12 +314,8 @@ internal sealed partial class ShellWindow : Window
             foreach (var (value, button) in row)
             {
                 button.IsEnabled = !_writingPreference;
-                if (value == selected)
-                {
-                    button.Background = Active;
-                    if (row == _subtitles) _pageFocus = button;
-                }
-                else button.ClearValue(Control.BackgroundProperty);
+                PaintSettingChoice(button, value == selected);
+                if (value == selected && row == _subtitles) _pageFocus = button;
                 AutomationProperties.SetItemStatus(button, value == selected ? "已选择" : "");
             }
         }
@@ -382,7 +327,7 @@ internal sealed partial class ShellWindow : Window
     private void ShowLocalLibrary()
     {
         var add = new Button { Content = "添加本地视频", FontFamily = BodyFont, IsEnabled = !_choosingLibraryFile };
-        _pageFocus = AddServerDrafts();
+        _pageFocus = MountLibraryChrome();
         _localLibraryAdd = add;
         _view.Children.Add(add);
         _view.Children.Add(new TextBlock
@@ -721,7 +666,20 @@ internal sealed partial class ShellWindow : Window
             if (window.CatalogStopReport is not null) _reloadResume?.Invoke();
 #endif
             Activate();
-            FocusContent(FocusState.Programmatic);
+            if (FocusContent(FocusState.Programmatic) && _selected == ShellPage.Home &&
+                _homeRows is { } rows && _lastContent is Control card &&
+                (FindCard(rows.Added, card) >= 0 || FindCard(rows.Recent, card) >= 0))
+            {
+                // Playing adds a Recent shelf above Added. An already-focused
+                // card does not automatically scroll back into the viewport.
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (!_exiting && _playerWindow is null && _selected == ShellPage.Home &&
+                        ReferenceEquals(_homeRows, rows) && ReferenceEquals(_lastContent, card) &&
+                        _root.XamlRoot is { } root && ReferenceEquals(FocusManager.GetFocusedElement(root), card))
+                        card.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
+                });
+            }
         };
         return window;
     }
@@ -803,6 +761,10 @@ internal sealed partial class ShellWindow : Window
                 }
             }
         }
+        else if (NavigateWelcome(focused as DependencyObject, key) || NavigateSettings(focused as DependencyObject, key))
+        {
+            args.Handled = true;
+        }
         else if (focused is Button or ListView or ListViewItem)
         {
             int index = _subtitles.FindIndex(x => ReferenceEquals(x.Button, focused));
@@ -833,14 +795,11 @@ internal sealed partial class ShellWindow : Window
     private void Layout()
     {
         double s = ShellLayout.Scale(_root.ActualWidth), left = ShellLayout.ContentLeft * s;
-        var expanded = _hover || (_keyboard && _root.XamlRoot is not null && OnRail());
-        _rail.Width = (expanded ? ShellLayout.RailExpanded : ShellLayout.RailCollapsed) * s;
-        _rail.Margin = new Thickness(ShellLayout.RailLeft * s, ShellLayout.SafeTop * s, 0, ShellLayout.SafeTop * s);
-        _rail.Padding = new Thickness(16 * s, 28 * s, 16 * s, 28 * s);
-        _rail.CornerRadius = new CornerRadius(24 * s);
-        foreach (var item in _nav) item.Label.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
-        _view.Margin = new Thickness(left, ShellLayout.PageTop * s, ShellLayout.SafeRight * s, 0);
-        _top.Margin = new Thickness(0, ShellLayout.SafeTop * s, ShellLayout.SafeRight * s, 0);
+        LayoutChrome(s, _hover || (_keyboard && OnRail()));
+        _view.Margin = new Thickness(left, _welcome is null ? ShellLayout.PageTop * s : 0, ShellLayout.SafeRight * s, 0);
+        LayoutWelcome(s);
+        LayoutSettings(s);
+        LayoutLibraryChrome(s);
 #if DEBUG
         if (_searchScroll is { } search)
             search.MaxHeight = Math.Max(100, _root.ActualHeight - _view.Margin.Top - 285);
