@@ -81,6 +81,11 @@ internal sealed class LegacyMediaPosterRail : Grid
 
     internal bool FocusFirst(FocusState state) => _cards.Count != 0 && _cards[0].Target.Focus(state);
 
+#if DEBUG
+    // The opt-in owned fixture binds to the real input region, not a second overlay.
+    internal Button FixturePointerTarget(int index) => _cards[index].Target;
+#endif
+
     internal void SetArtwork(int index, ImageSource? artwork)
     {
         var card = _cards[index];

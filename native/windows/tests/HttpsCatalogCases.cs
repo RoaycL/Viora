@@ -58,10 +58,12 @@ internal static class HttpsCatalogCases
                 "AxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVm" +
                 "Z2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq" +
                 "8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDzWiiiv1U/Oj0eiiivyo+UPOKKKK/VT6s9Hooor8qPlD//2Q==");
-            server.Expect(provider, prefix + "/Items/film-tv/Images/Backdrop/0?MaxWidth=1920&MaxHeight=1080&Format=Jpg",
-                "", token, raw: owned, contentType: "image/jpeg");
+            string backdrop = prefix + "/Items/film-tv/Images/Backdrop/0?MaxWidth=1920&MaxHeight=1080&Format=Jpg";
+            server.Expect(provider, backdrop, "", token, raw: owned, contentType: "image/jpeg");
+            if (homeOnly)
+                server.Expect(provider, backdrop, "", token, raw: owned, contentType: "image/jpeg");
         }
-        if (homeOnly) return; // exact selected backdrop, no poster, metadata or playback
+        if (homeOnly) return; // one keyboard and one pointer backdrop, no poster, metadata or playback
         server.Expect(provider, prefix + "/Items/film-tv/PlaybackInfo?UserId=fixture-user-tv&IsPlayback=false&AutoOpenLiveStream=false",
             """
             {"PlaySessionId":"fixture-session-tv","ItemId":"film-tv","MediaSources":[
