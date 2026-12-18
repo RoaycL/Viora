@@ -103,7 +103,7 @@ if ($Phase -ceq 'Prepare') {
 '@
     $argsAnchor = '            foreach (string arg in new[] { HttpsFixtureLaunch.Flag,'
     $src = Replace-Exact $src $argsAnchor @'
-            if (Environment.GetEnvironmentVariable("VIORA_MATCHED_HOME_SYNC") is { } proof)
+            if (Environment.GetEnvironmentVariable("VIORA_MATCHED_HOME_SYNC") is { } evidenceDirectory)
             {
                 start.Environment.Clear();
                 foreach (string key in new[] { "SystemRoot", "SystemDrive", "windir", "PATH", "PATHEXT",
@@ -111,11 +111,11 @@ if ($Phase -ceq 'Prepare') {
                     "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "CommonProgramFiles", "CommonProgramFiles(x86)",
                     "GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "RUNNER_OS", "GITHUB_REPOSITORY" })
                     if (Environment.GetEnvironmentVariable(key) is { } value) start.Environment[key] = value;
-                start.Environment["VIORA_MATCHED_HOME_SYNC"] = proof;
-                start.Environment["APPDATA"] = Directory.CreateDirectory(Path.Combine(proof, "Roaming")).FullName;
-                start.Environment["LOCALAPPDATA"] = Directory.CreateDirectory(Path.Combine(proof, "Local")).FullName;
+                start.Environment["VIORA_MATCHED_HOME_SYNC"] = evidenceDirectory;
+                start.Environment["APPDATA"] = Directory.CreateDirectory(Path.Combine(evidenceDirectory, "Roaming")).FullName;
+                start.Environment["LOCALAPPDATA"] = Directory.CreateDirectory(Path.Combine(evidenceDirectory, "Local")).FullName;
                 start.Environment["TEMP"] = start.Environment["TMP"] =
-                    Directory.CreateDirectory(Path.Combine(proof, "Temp")).FullName;
+                    Directory.CreateDirectory(Path.Combine(evidenceDirectory, "Temp")).FullName;
             }
             foreach (string arg in new[] { HttpsFixtureLaunch.Flag,
 '@
