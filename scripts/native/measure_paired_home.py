@@ -1,5 +1,6 @@
 """Measure exact owned synthetic Home evidence without resizing or embedding PNGs."""
 import hashlib
+import re
 import struct
 import sys
 import zlib
@@ -150,20 +151,57 @@ def differences(old, new, width, height):
         print(f"DIFFERENCE_GT24 quartile-y={y_part}: {out}")
 
 
+def at(rows, width, height, x_percent, y_percent):
+    y = y_percent*height//100
+    x = x_percent*width//100
+    return tuple(rows[y][x*3:x*3+3])
+
+
+def compare_backdrop(a,b,width,height, label):
+    points = []
+    for yp in (12,16,20,25,30,35):
+        for xp in (65,72,80,86,92):
+            start, end = at(a,width,height,xp,yp), at(b,width,height,xp,yp)
+            points.append([end[i]-start[i] for i in range(3)])
+    if len(points) != 30:
+        raise AssertionError("The upper-right static backdrop comparison was incomplete.")
+    midpoint = [round(sum(p[i] for p in points)/len(points), 2) for i in range(3)]
+    largest = [max(abs(p[i]) for p in points) for i in range(3)]
+    print(f"STATIC_ROI {label} mean signed RGB delta={midpoint}, channel-max abs={largest}, thirty points")
+    for xp,yp in ((65,15),(80,15),(92,15),(80,35),(80,55),(80,90)):
+        a_rgb, b_rgb = at(a,width,height,xp,yp), at(b,width,height,xp,yp)
+        print(f"ANCHOR_PAIR {label} x={xp*width//100} y={yp*height//100}: {a_rgb} -> {b_rgb}")
+
+
 def main():
-    old_dir, new_dir = [Path(s) for s in sys.argv[1:]]
-    for width, height in [(1600,900), (960,540)]:
+    directory = Path(sys.argv[1])
+    log = Path(sys.argv[2]).read_text(encoding="utf-8-sig")
+    allowed = {'flutter-untouched-top','flutter-selected-zero','winui-selected-zero'}
+    original = re.search(r"VIORA_MATCHED_ANCHOR: legacy real focused row original raw offset=([0-9]+\.[0-9]{3}); forced viewport offset=0",log)
+    current = re.search(r"VIORA_MATCHED_ANCHOR: native real focused row original DIP offset=([0-9]+\.[0-9]{3}); capture viewport offset=0",log)
+    # The later pointer-only failure means the prior post-capture CurrentZero
+    # assertion was passed. Never treat a different early timeout as comparable.
+    later = "Synthetic HTTPS window failed: last pointer coordinate routed before keyboard takeover"
+    actual = re.findall(r"VIORA_SELECTED_HOME_CLIENT: ([-a-z]+) (1600x900|960x540), 96 DPI, third card and owned backdrop",log)
+    if not original or not current or later not in log or len(actual)!=6 or set(actual) != {
+            (phase,viewport) for phase in allowed for viewport in ('1600x900','960x540')}:
+        raise ValueError("Missing exact focus, viewport and anchor attestations in the pinned capture job.")
+    print(f"NATURAL_OFFSETS legacy design units={original.group(1)} native DIP={current.group(1)}; compared anchors all zero")
+    for width,height in [(1600,900),(960,540)]:
         batches = []
-        for renderer, folder in [('flutter',old_dir),('winui',new_dir)]:
-            image = folder / f"{renderer}-home-populated-{width}x{height}.png"
-            result = read_png(image, width, height)
-            digest = next(result)
-            print(f"ACTUAL_VIEWPORT {renderer} {width}x{height} SHA256={digest}")
-            rows = list(result)
+        for phase in ('flutter-untouched-top','flutter-selected-zero','winui-selected-zero'):
+            name = f"{phase}-home-populated-{width}x{height}.png"
+            pp = read_png(directory / name,width,height)
+            digest = next(pp)
+            print(f"ACTUAL_VIEWPORT {phase} {width}x{height} SHA256={digest}")
+            rows = list(pp)
             batches.append(rows)
-            measure(rows, width, height)
-        print(f"PIXEL_DIFFERENCE {width}x{height}, threshold=max-channel-delta>24")
-        differences(*batches, width, height)
+            measure(rows,width,height)
+        control,old,new=batches
+        compare_backdrop(control,old,width,height,"legacy untouched-to-selected-zero")
+        compare_backdrop(old,new,width,height,"true selected equal zero")
+        print(f"ZERO_MATCH_PIXEL_DIFFERENCE {width}x{height}, threshold=max-channel-delta>24")
+        differences(old,new,width,height)
 
 
 if __name__ == '__main__':

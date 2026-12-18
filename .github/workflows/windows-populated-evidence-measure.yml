@@ -1,4 +1,4 @@
-name: Measure archived synthetic Home comparison
+name: Measure zero-anchor Home and untouched control pixels
 on:
   push:
     branches: [native/review-windows-populated-diff-evidence]
@@ -23,16 +23,13 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           repository: RoaycL/Viora
-          run-id: '50373550132'
-          artifact-ids: '17261636093'
-          path: ${{ runner.temp }}/frozen-legacy
+          run-id: '50404155398'
+          artifact-ids: '17274572060'
+          path: ${{ runner.temp }}/zero-anchor
           github-token: ${{ github.token }}
-      - uses: actions/download-artifact@v8
-        with:
-          repository: RoaycL/Viora
-          run-id: '50384443353'
-          artifact-ids: '17265264838'
-          path: ${{ runner.temp }}/frozen-native
-          github-token: ${{ github.token }}
-      - name: Measure original paired-view pixels only
-        run: python3 -B scripts/native/measure_paired_home.py "$RUNNER_TEMP/frozen-legacy" "$RUNNER_TEMP/frozen-native"
+      - name: Verify capture state from its exact job and measure immutable original pixels
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/RoaycL/Viora/actions/jobs/155513919711/logs > "$RUNNER_TEMP/capture.log"
+          python3 -B scripts/native/measure_paired_home.py "$RUNNER_TEMP/zero-anchor" "$RUNNER_TEMP/capture.log"
