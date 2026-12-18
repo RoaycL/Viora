@@ -1,0 +1,88 @@
+name: TV native Library HTTPS fixture control
+
+on:
+  push:
+    branches: [native/tv-https-library-shell-control]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: viora-tv-https-library-shell-control-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  tv-library:
+    if: ${{ github.repository == 'RoaycL/Viora' && github.ref == 'refs/heads/native/tv-https-library-shell-control' && github.event_name == 'push' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [android-tv, google-tv]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Cross-build Rust for ARM64, ARMv7 and x64 Android
+        run: |
+          set -e
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          rustup target add --toolchain 1.100.1 aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          # The hosted SDK has platforms but doesn't guarantee sdkmanager on PATH.
+          # Pin the Linux archive and verified SHA-256, as in the local build.
+          ndk="$RUNNER_TEMP/viora-ndk"
+          mkdir -p "$ndk"
+          curl --fail --location --retry 3 --connect-timeout 15 --max-time 300 \
+            --output "$ndk/ndk.zip" https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+          printf '%s  %s\n' 59c2f6dc96743b5daf5d1626684640b20a6bd2b1d85b13156b90333741bad5cc "$ndk/ndk.zip" | sha256sum --check
+          unzip -q "$ndk/ndk.zip" 'android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/*' -d "$ndk"
+          scripts/native/build-tv-rust.sh "$ndk/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64"
+      - name: Test and build native TV debug APK
+        working-directory: native/android-tv
+        env:
+          VIORA_MAVEN_CENTRAL_MIRROR: google-cloud
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/viora-gradle.log"
+          for attempt in 1 2 3; do
+            if gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest 2>&1 | tee "$log"; then
+              exit 0
+            fi
+            # Maven Central occasionally rate-limits CI; never retry a test assertion.
+            if [[ "$attempt" == 3 ]] || ! grep -Eq "(repo\.maven\.apache\.org|maven-central\.storage-download\.googleapis\.com).*Received status code (429|50[0234])" "$log"; then
+              exit 1
+            fi
+            sleep "$((15 * attempt))"
+          done
+      - name: Verify Android Debug package contents
+        id: tv_artifact
+        run: python3 -B scripts/native/verify_artifact.py android-tv native/android-tv/app/build/outputs/apk/debug/app-debug.apk --require-rust
+      - name: Verify native Library to scoped HTTPS detail and return focus
+        env:
+          VIORA_TV_IMAGE: ${{ matrix.image }}
+          VIORA_TV_READONLY_LIBRARY_UI: '1'
+          # The hard stock subtitle check stays on the regular PR, independent of this experiment.
+          VIORA_TV_SUBTITLE_SHORTCUT: '0'
+        run: bash scripts/native/run-tv-frame-ci.sh
+      - name: Build and check the unsigned native Release package
+        if: ${{ !cancelled() && steps.tv_artifact.outcome == 'success' && matrix.image == 'android-tv' }}
+        working-directory: native/android-tv
+        env:
+          VIORA_MAVEN_CENTRAL_MIRROR: google-cloud
+        run: |
+          set -euo pipefail
+          gradle --no-daemon :app:assembleRelease
+          python3 -B ../../scripts/native/verify_tv_release.py app/build/outputs/apk/release/app-release-unsigned.apk \
+            --build-tools "$ANDROID_HOME/build-tools/36.0.0"

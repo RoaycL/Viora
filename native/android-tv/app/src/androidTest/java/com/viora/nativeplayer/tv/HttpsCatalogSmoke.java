@@ -22,25 +22,48 @@ import java.util.function.BooleanSupplier;
 @androidx.annotation.OptIn(markerClass = UnstableApi.class)
 final class HttpsCatalogSmoke {
     static void run(Instrumentation ins, String port, String cert, boolean verified) throws Exception {
-        run(ins, port, cert, verified, null);
+        run(ins, port, cert, verified, null, false);
+    }
+
+    static void runFromLibrary(Instrumentation ins, String port, String cert) throws Exception {
+        run(ins, port, cert, true, null, true);
     }
 
     static void runCaption(Instrumentation ins, String port, String cert, boolean valid) throws Exception {
-        run(ins, port, cert, true, valid);
+        run(ins, port, cert, true, valid, false);
     }
 
     private static void run(Instrumentation ins, String port, String cert, boolean verified,
-                            Boolean validCaption) throws Exception {
+                            Boolean validCaption, boolean throughLibrary) throws Exception {
         var host = HttpsDecodeSmoke.fixtureHost(port, cert);
-        String action = validCaption == null
-                ? FixtureCatalogActivity.prepareFixtureLaunch(host.port(), host.anchor(), verified)
-                : FixtureCatalogActivity.prepareFixtureCaptionLaunch(host.port(), host.anchor());
-        Activity shelf = ins.startActivitySync(new Intent(ins.getTargetContext(), FixtureCatalogActivity.class)
-                .setAction(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+        ShellEntry shell = throughLibrary ? openLibrary(ins, host) : null;
+        Activity shelf;
+        if (shell != null) {
+            shelf = shell.detail();
+        } else {
+            String action = validCaption == null
+                    ? FixtureCatalogActivity.prepareFixtureLaunch(host.port(), host.anchor(), verified)
+                    : FixtureCatalogActivity.prepareFixtureCaptionLaunch(host.port(), host.anchor());
+            shelf = ins.startActivitySync(new Intent(ins.getTargetContext(), FixtureCatalogActivity.class)
+                    .setAction(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+        }
         var playback = new AtomicReference<Activity>();
         var row = new AtomicReference<Object>();
         var monitor = ins.addMonitor(PlaybackActivity.class.getName(), null, false);
         try {
+            if (shell != null) {
+                var detail = (FixtureCatalogActivity) shelf;
+                await(ins, () -> detail.hasWindowFocus() && focusedSlot(detail, 0, 1) &&
+                        detail.hostedAuthWaiting(false) && text(detail.getCurrentFocus()).equals("验证模拟服务"),
+                        "opening the Debug Library did not stay in the idle verification stage");
+                check(monitor.getHits() == 0, "opening the Debug Library launched a player");
+                ins.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+                await(ins, () -> detail.hasWindowFocus() && focusedSlot(detail, 0, 1) &&
+                        detail.hostedAuthWaiting(true) && text(detail.getCurrentFocus()).equals("确认使用合成账号登录"),
+                        "verified service did not wait for explicit login");
+                check(monitor.getHits() == 0, "verification launched a player");
+                ins.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            }
             await(ins, () -> focusedSlot(shelf, 0, 1) && text(shelf.getCurrentFocus()).equals("测试电影"),
                     "catalog view did not gain D-pad focus");
             ins.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
@@ -106,13 +129,78 @@ final class HttpsCatalogSmoke {
             await(ins, () -> shelf.hasWindowFocus() && focusedSlot(shelf, 2, 3) &&
                             shelf.getCurrentFocus().getTag() == row.get(),
                     "Back did not restore the exact same-title catalog item");
+            if (shell != null) {
+                ins.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+                await(ins, () -> shelf.hasWindowFocus() && focusedSlot(shelf, 0, 1) &&
+                        text(shelf.getCurrentFocus()).equals("测试电影"), "Back did not restore the catalog view");
+                ins.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+                await(ins, () -> shell.main().hasWindowFocus() && shell.main().getCurrentFocus() == shell.opener() &&
+                        shell.opener().getParent() == list(shell.main()) && shell.opener().isShown(),
+                        "Back did not restore the same Debug Library card");
+            }
         } finally {
             ins.removeMonitor(monitor);
             ins.runOnMainSync(() -> {
                 Activity watching = playback.get();
                 if (watching != null && !watching.isFinishing()) watching.finish();
                 if (!shelf.isFinishing()) shelf.finish();
+                if (shell != null && !shell.main().isFinishing()) shell.main().finish();
             });
+        }
+    }
+
+    private record ShellEntry(MainActivity main, FixtureCatalogActivity detail, View opener) {}
+
+    private static ShellEntry openLibrary(Instrumentation ins, HttpsDecodeSmoke.FixtureHost fixture) {
+        var entry = CatalogPortal.prepareHostedShell(ins, fixture.port(), fixture.anchor());
+        var monitor = ins.addMonitor(FixtureCatalogActivity.class.getName(), null, false);
+        MainActivity main = null;
+        Activity detail = null;
+        boolean retained = false;
+        try {
+            main = (MainActivity) ins.startActivitySync(new Intent(ins.getTargetContext(), MainActivity.class)
+                    .setAction(entry).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+            MainActivity shell = main;
+            await(ins, () -> shell.hasWindowFocus() && shell.getCurrentFocus() != null &&
+                    shell.getCurrentFocus().getId() == R.id.open, "the ordinary TV launcher was not focused");
+            ins.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+            ins.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+            await(ins, () -> text(shell.getCurrentFocus()).equals(shell.getString(R.string.nav_library)),
+                    "D-pad did not reach the ordinary Library tab");
+            ins.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            await(ins, () -> focusedSlot(shell, 0, 3) && shell.getCurrentFocus().getId() == R.id.local_library_add,
+                    "local Library controls did not retain their layout");
+            ins.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            await(ins, () -> focusedSlot(shell, 1, 3) && shell.getCurrentFocus().getId() == R.id.local_library_sample,
+                    "D-pad did not reach the original sample row");
+            ins.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            var opener = new AtomicReference<View>();
+            await(ins, () -> {
+                if (!focusedSlot(shell, 2, 3) || !text(shell.getCurrentFocus()).equals("模拟 HTTPS 片库")) return false;
+                opener.set(shell.getCurrentFocus());
+                return true;
+            }, "D-pad did not reach the opted-in Debug Library card");
+            check(monitor.getHits() == 0, "the ordinary Library entered a detail before the card click");
+            ins.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            detail = ins.waitForMonitorWithTimeout(monitor, 12_000L);
+            check(detail instanceof FixtureCatalogActivity, "Debug Library did not open its owned catalog detail");
+            var launch = detail.getIntent();
+            check(launch.getData() == null && (launch.getExtras() == null || launch.getExtras().isEmpty()) &&
+                    launch.getAction().matches("com\\.viora\\.fixture\\.catalog\\.detail\\.[0-9a-f-]{36}"),
+                    "catalog detail received something other than the one-time private action");
+            retained = true;
+            return new ShellEntry(shell, (FixtureCatalogActivity) detail, opener.get());
+        } finally {
+            CatalogPortal.cancelHostedShell(ins);
+            ins.removeMonitor(monitor);
+            if (!retained) {
+                MainActivity owner = main;
+                Activity child = detail;
+                ins.runOnMainSync(() -> {
+                    if (child != null && !child.isFinishing()) child.finish();
+                    if (owner != null && !owner.isFinishing()) owner.finish();
+                });
+            }
         }
     }
 

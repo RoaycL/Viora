@@ -18,6 +18,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.addCallback
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -127,6 +128,10 @@ class MainActivity : ComponentActivity() {
     private var favoriteShelf: FavoriteShelf? = null
     private val libraryItems: LinearLayout get() = findViewById(R.id.local_library_items)
     private val previewItems: LinearLayout get() = findViewById(R.id.preview_catalog_items)
+    private var catalogPortal: CatalogPortal? = null
+    private var catalogOpener: View? = null
+    private var catalogReturning = false
+    private var catalogDetail: ActivityResultLauncher<Intent>? = null
     private val selectLibraryVideo = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
@@ -189,6 +194,17 @@ class MainActivity : ComponentActivity() {
         val choose = findViewById<Button>(R.id.open)
         val sample = findViewById<Button>(R.id.sample)
         bindNavigation(choose, sample)
+        if (savedInstanceState == null && !previewCatalogEnabled &&
+            (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            catalogPortal = CatalogPortal.take(intent)
+            catalogDetail = catalogPortal?.register(this) {
+                if (catalogOpener != null) {
+                    catalogPortal?.close(this)
+                    catalogReturning = true
+                    restoreCatalogOpener()
+                }
+            }
+        }
         bindLibrary()
         PlaybackSetting.load(filesDir) { choices ->
             runOnUiThread {
@@ -202,6 +218,7 @@ class MainActivity : ComponentActivity() {
             R.id.sample
         } else R.id.open
         choose.setOnClickListener {
+            if (catalogPortal != null) return@setOnClickListener
             status.setText(R.string.instructions)
             try {
                 selectVideo.launch(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -403,6 +420,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openSample() {
+        if (catalogPortal != null) return
         val movies = getExternalFilesDir(Environment.DIRECTORY_MOVIES)
         if (movies == null) {
             status.setText(R.string.no_storage)
@@ -427,7 +445,7 @@ class MainActivity : ComponentActivity() {
         val add = catalogButton(R.id.local_library_add, getString(R.string.local_library_add)).apply {
             setOnClickListener {
                 // Keep the button focusable while the system picker/result is pending.
-                if (libraryPickerBusy) return@setOnClickListener
+                if (libraryPickerBusy || catalogPortal != null) return@setOnClickListener
                 libraryPickerBusy = true
                 try {
                     selectLibraryVideo.launch(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -453,6 +471,25 @@ class MainActivity : ComponentActivity() {
                 setOnClickListener { openPreviewCatalog() }
             })
         }
+        catalogPortal?.let { portal ->
+            val card = catalogButton(View.generateViewId(), portal.label)
+            card.setOnClickListener {
+                if (selection != TvShellPage.LIBRARY || card.parent !== libraryItems || !card.isShown ||
+                    !hasWindowFocus() || currentFocus !== card || isFinishing || isDestroyed ||
+                    catalogPortal !== portal || catalogOpener != null) return@setOnClickListener
+                val launcher = catalogDetail ?: return@setOnClickListener
+                try {
+                    val detail = portal.detail(this) ?: return@setOnClickListener
+                    catalogOpener = card
+                    launcher.launch(detail)
+                } catch (_: RuntimeException) {
+                    catalogOpener = null
+                    portal.close(this)
+                    status.setText(R.string.native_unavailable)
+                }
+            }
+            addLibraryRow(card)
+        }
         val content = findViewById<LinearLayout>(R.id.home_content)
         providerDraftEntry = catalogButton(R.id.provider_drafts_entry, getString(R.string.provider_drafts_title)).apply {
             visibility = View.GONE
@@ -463,6 +500,25 @@ class MainActivity : ComponentActivity() {
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
         ))
         syncProviderDraftEntry()
+    }
+
+    private fun restoreCatalogOpener() {
+        if (!catalogReturning) return
+        val opener = catalogOpener
+        if (opener == null || isFinishing || isDestroyed || selection != TvShellPage.LIBRARY ||
+            opener.parent !== libraryItems || !opener.isShown) {
+            catalogOpener = null
+            catalogReturning = false
+        } else if (hasWindowFocus()) {
+            catalogOpener = null
+            catalogReturning = false
+            opener.requestFocus()
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) restoreCatalogOpener()
     }
 
     private fun syncProviderDraftEntry() {
@@ -1156,6 +1212,11 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        catalogPortal?.close(this)
+        catalogPortal = null
+        catalogDetail = null
+        catalogOpener = null
+        catalogReturning = false
         readOnlyCatalog?.close()
         readOnlyCatalog = null
         providerDrafts.hide()
@@ -1183,6 +1244,7 @@ class MainActivity : ComponentActivity() {
 
     // Never pass a file:// URI outside the app. Only this screen chooses the source.
     private fun open(uri: Uri) {
+        if (catalogPortal != null) return
         startActivity(Intent(this, PlaybackActivity::class.java).putExtra(VIDEO_URI, uri.toString()))
     }
 }
