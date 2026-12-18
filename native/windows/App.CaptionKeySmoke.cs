@@ -183,7 +183,9 @@ public sealed partial class PlayerWindow
                 throw new InvalidOperationException("A queued default is still able to replace a confirmed C.");
             if (!HandleCaptionKey(true, false) || !Modes(0))
                 throw new InvalidOperationException("The exact routed-handler repeat branch changed native mode.");
-            await Route("C plus queued repeat advances first→second once", () => Modes(1), handled: true, repeat: true);
+            await Route("second physical C advances first→second", () => Modes(1), handled: true);
+            if (!HandleCaptionKey(true, false) || !Modes(1))
+                throw new InvalidOperationException("The repeat branch changed the second live mode.");
             await Route("C advances second→Off", () => Modes(-1), handled: true);
             var order = string.Join(",", choices.Select(i => tracks[(int)i].Id));
             Console.WriteLine($"VIORA_WINUI_TRACK: routed Off,{order},Off; non-caption held at {dataMode}");
@@ -263,7 +265,7 @@ public sealed partial class PlayerWindow
             title = Status.Text;
             await Route("non-local activation has no select owner and does not handle C", () =>
                 _localRateOwner is null && nonOwner.Source is MediaSource && Status.Text == title, handled: false);
-            Console.WriteLine("VIORA_WINUI_TRACK: Shift/Ctrl/Alt, repeat, slider, menu, modal, replaced owner, empty and non-local input verified");
+            Console.WriteLine("VIORA_WINUI_TRACK: Shift/Ctrl/Alt, repeat-handler no-op, slider, menu, modal, replaced owner, empty and non-local input verified");
         }
         finally { Stop(); }
     }
