@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -9,6 +10,7 @@ using Windows.System;
 using Windows.UI;
 using Windows.UI.Text;
 using ShapePath = Microsoft.UI.Xaml.Shapes.Path;
+using ThemeSettings = Microsoft.UI.System.ThemeSettings;
 
 namespace Viora.WinUI;
 
@@ -30,6 +32,18 @@ internal sealed partial class ShellWindow
 
     private static readonly SolidColorBrush ChromeBackground = Brush(ShellLayout.Background);
     private static readonly SolidColorBrush ChromeGlass = Brush(ShellLayout.Glass);
+    // The Flutter glass has a white highlight within the top 2% of the rail.
+    // Combine that highlight and base tint in a single static, blur-free brush.
+    private static readonly LinearGradientBrush CollapsedRailGlass = new()
+    {
+        StartPoint = new Windows.Foundation.Point(.5, 0), EndPoint = new Windows.Foundation.Point(.5, 1),
+        GradientStops = new GradientStopCollection
+        {
+            new() { Color = Argb(0x31FFFFFF), Offset = 0 },
+            new() { Color = Argb(ShellLayout.Glass), Offset = .02 },
+            new() { Color = Argb(ShellLayout.Glass), Offset = 1 },
+        },
+    };
     private static readonly SolidColorBrush ChromeBorder = Brush(ShellLayout.GlassBorder);
     private static readonly SolidColorBrush RailOpen = Brush(ShellLayout.RailOpen);
     private static readonly SolidColorBrush RailSelected = Brush(ShellLayout.RailSelected);
@@ -63,7 +77,8 @@ internal sealed partial class ShellWindow
     private readonly Button _search = new();
     private readonly SymbolIcon _searchIcon = new(Symbol.Find);
     private readonly Viewbox _searchGlyph = new();
-    private bool _searchHovered;
+    private bool _searchHovered, _railHighlightAllowed;
+    private ThemeSettings? _chromeThemeSettings;
 
     private static Color Argb(uint value) => Color.FromArgb((byte)(value >> 24),
         (byte)(value >> 16), (byte)(value >> 8), (byte)value);
@@ -83,6 +98,7 @@ internal sealed partial class ShellWindow
             },
         };
         _rail.BorderBrush = ChromeBorder;
+        _rail.Loaded += InitializeRailContrast;
         _rail.PointerEntered += (_, _) => { _hover = true; Layout(); };
         _rail.PointerExited += (_, _) =>
         {
@@ -176,6 +192,41 @@ internal sealed partial class ShellWindow
         _nav.Add((page, button, nav));
     }
 
+    private void InitializeRailContrast(object sender, RoutedEventArgs args)
+    {
+        _rail.Loaded -= InitializeRailContrast;
+        try
+        {
+            var theme = ThemeSettings.CreateForWindowId(AppWindow.Id);
+            _railHighlightAllowed = !theme.HighContrast;
+            _chromeThemeSettings = theme;
+            theme.Changed += OnRailContrastChanged;
+            Closed += (_, _) =>
+            {
+                theme.Changed -= OnRailContrastChanged;
+                _chromeThemeSettings = null;
+            };
+        }
+        catch (COMException)
+        {
+            // Do not introduce a decorative effect when contrast cannot be read.
+            _railHighlightAllowed = false;
+        }
+        Layout();
+    }
+
+    private void OnRailContrastChanged(ThemeSettings sender, object args)
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_exiting || _chromeThemeSettings is not { } theme) return;
+            bool allowed = !theme.HighContrast;
+            if (_railHighlightAllowed == allowed) return;
+            _railHighlightAllowed = allowed;
+            Layout();
+        });
+    }
+
     private void LayoutChrome(double s, bool expanded)
     {
         _rail.Width = (expanded ? ShellLayout.RailExpanded : ShellLayout.RailCollapsed) * s;
@@ -190,7 +241,7 @@ internal sealed partial class ShellWindow
             ShellLayout.RailHorizontalPadding * s, ShellLayout.RailVerticalPadding * s);
         _rail.CornerRadius = new CornerRadius(ShellLayout.RailRadius * s);
         _rail.BorderThickness = new Thickness(s);
-        _rail.Background = expanded ? RailOpen : ChromeGlass;
+        _rail.Background = expanded ? RailOpen : _railHighlightAllowed ? CollapsedRailGlass : ChromeGlass;
         _railShade.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
 
         _pages.Spacing = ShellLayout.RailRowGap * s;
