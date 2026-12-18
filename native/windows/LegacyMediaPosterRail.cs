@@ -23,8 +23,8 @@ internal sealed class LegacyMediaPosterRail : Grid
     private readonly StackPanel _items;
     private readonly StackPanel _root;
 
-    private sealed record Card(Button Target, Border Outline, Border Shade, TextBlock Title, TextBlock? Subtitle,
-        TextBlock? FallbackTitle, Border? Badge, TextBlock? BadgeText, bool Dimmed);
+    private sealed record Card(Button Target, Border Art, Brush Fallback, Border Outline, Border Shade, TextBlock Title,
+        TextBlock? Subtitle, TextBlock FallbackTitle, Border? Badge, TextBlock? BadgeText, bool Dimmed);
 
     internal LegacyMediaPosterRail(string heading, IReadOnlyList<LegacyPoster> posters)
     {
@@ -48,24 +48,31 @@ internal sealed class LegacyMediaPosterRail : Grid
 
     internal bool FocusFirst(FocusState state) => _cards.Count != 0 && _cards[0].Target.Focus(state);
 
+    internal void SetArtwork(int index, ImageSource? artwork)
+    {
+        var card = _cards[index];
+        card.Art.Background = ArtworkBrush(artwork, card.Fallback);
+        card.FallbackTitle.Visibility = artwork is null ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private static Brush ArtworkBrush(ImageSource? artwork, Brush fallback) => artwork is null
+        ? fallback : new ImageBrush { ImageSource = artwork, Stretch = Stretch.UniformToFill };
+
     private void AddPoster(LegacyPoster poster, int index)
     {
         var art = new Grid();
-        art.Children.Add(new Border { IsHitTestVisible = false, Background = poster.Artwork is { } bitmap
-            ? new ImageBrush { ImageSource = bitmap, Stretch = Stretch.UniformToFill }
-            : poster.Fallback });
-        TextBlock? fallbackTitle = null, badgeText = null;
+        var picture = new Border { IsHitTestVisible = false, Background = ArtworkBrush(poster.Artwork, poster.Fallback) };
+        art.Children.Add(picture);
+        TextBlock? badgeText = null;
         Border? badge = null;
-        if (poster.Artwork is null)
+        var fallbackTitle = new TextBlock
         {
-            fallbackTitle = new TextBlock
-            {
-                Text = poster.Title, MaxLines = 2, TextTrimming = TextTrimming.CharacterEllipsis,
-                TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Bottom,
-                FontWeight = Microsoft.UI.Text.FontWeights.Bold, IsHitTestVisible = false,
-            };
-            art.Children.Add(fallbackTitle);
-        }
+            Text = poster.Title, MaxLines = 2, TextTrimming = TextTrimming.CharacterEllipsis,
+            TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Bottom,
+            FontWeight = Microsoft.UI.Text.FontWeights.Bold, IsHitTestVisible = false,
+            Visibility = poster.Artwork is null ? Visibility.Visible : Visibility.Collapsed,
+        };
+        art.Children.Add(fallbackTitle);
         var shade = new Border { Background = Paint(0xFF090A0D), IsHitTestVisible = false };
         art.Children.Add(shade);
         if (poster.ResourceCount is { } sources)
@@ -97,7 +104,7 @@ internal sealed class LegacyMediaPosterRail : Grid
         element.Children.Add(target);
         element.Children.Add(title);
         if (subtitle is not null) element.Children.Add(subtitle);
-        var card = new Card(target, outline, shade, title, subtitle, fallbackTitle, badge, badgeText, poster.ResourceCount == 0);
+        var card = new Card(target, picture, poster.Fallback, outline, shade, title, subtitle, fallbackTitle, badge, badgeText, poster.ResourceCount == 0);
         _cards.Add(card);
         _items.Children.Add(element);
         PaintFocus(card, false);

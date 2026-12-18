@@ -25,6 +25,9 @@ internal sealed class LegacyPopulatedHomeSurface : Grid
     private readonly StackPanel _rows;
     private readonly Button _details;
     private readonly ImageBrush _wallpaper = new() { Stretch = Stretch.UniformToFill };
+    private readonly Dictionary<LegacyHomePoster, List<(LegacyMediaPosterRail Rail, int Index)>> _posterSlots =
+        new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<LegacyHomeSpotlight, ImageSource?> _spotlightArt = new(ReferenceEqualityComparer.Instance);
     private LegacyHomeSpotlight? _current;
 
     internal LegacyPopulatedHomeSurface(LegacyHomeSpotlight initial, IReadOnlyList<LegacyHomeRail> sections)
@@ -51,6 +54,7 @@ internal sealed class LegacyPopulatedHomeSurface : Grid
         _hero = new Border { Child = _copy };
         _rows = new StackPanel();
         _rows.Children.Add(_hero);
+        _spotlightArt.Add(initial, initial.Backdrop);
         foreach (var section in sections)
         {
             if (section.Posters.Count == 0) continue;
@@ -64,7 +68,19 @@ internal sealed class LegacyPopulatedHomeSurface : Grid
                     model.Tile.Preview?.Invoke();
                 } };
             }
-            _rows.Children.Add(new LegacyMediaPosterRail(section.Heading, cards));
+            var rail = new LegacyMediaPosterRail(section.Heading, cards);
+            _rows.Children.Add(rail);
+            for (int i = 0; i < section.Posters.Count; i++)
+            {
+                var model = section.Posters[i];
+                _spotlightArt.TryAdd(model.Spotlight, model.Spotlight.Backdrop);
+                if (!_posterSlots.TryGetValue(model, out var slots))
+                {
+                    slots = [];
+                    _posterSlots.Add(model, slots);
+                }
+                slots.Add((rail, i));
+            }
         }
         Children.Add(new ScrollViewer
         {
@@ -85,6 +101,23 @@ internal sealed class LegacyPopulatedHomeSurface : Grid
         return _details.Focus(state);
     }
 
+    // The catalog owner validates its generation before publication. Reject
+    // detached surfaces and structurally equal but unrelated records here.
+    internal bool TrySetPosterArtwork(LegacyHomePoster model, ImageSource? artwork)
+    {
+        if (!IsLoaded || XamlRoot is null || !_posterSlots.TryGetValue(model, out var slots)) return false;
+        foreach (var slot in slots) slot.Rail.SetArtwork(slot.Index, artwork);
+        return true;
+    }
+
+    internal bool TrySetBackdrop(LegacyHomeSpotlight model, ImageSource? artwork)
+    {
+        if (!IsLoaded || XamlRoot is null || !_spotlightArt.ContainsKey(model)) return false;
+        _spotlightArt[model] = artwork;
+        if (ReferenceEquals(_current, model)) PaintBackdrop(model);
+        return true;
+    }
+
     private void UpdateSpotlight(LegacyHomeSpotlight value)
     {
         if (ReferenceEquals(_current, value)) return;
@@ -92,8 +125,14 @@ internal sealed class LegacyPopulatedHomeSurface : Grid
         _title.Text = value.Title;
         _summary.Text = value.Summary ?? string.Empty;
         _summary.Visibility = string.IsNullOrEmpty(value.Summary) ? Visibility.Collapsed : Visibility.Visible;
-        _wallpaper.ImageSource = value.Backdrop;
-        _backdrop.Background = value.Backdrop is null ? value.Fallback : _wallpaper;
+        PaintBackdrop(value);
+    }
+
+    private void PaintBackdrop(LegacyHomeSpotlight value)
+    {
+        var artwork = _spotlightArt[value];
+        _wallpaper.ImageSource = artwork;
+        _backdrop.Background = artwork is null ? value.Fallback : _wallpaper;
     }
 
     private void SetViewport()
