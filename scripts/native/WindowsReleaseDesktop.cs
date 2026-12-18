@@ -760,6 +760,23 @@ public static partial class WindowsReleaseDesktop
             x >= clip.Left && x <= clip.Right && y >= clip.Top && y <= clip.Bottom;
     }
 
+    // CI screenshots cover only the verified, fully visible owned client, not the desktop.
+    public static int[] OwnedClientCaptureBounds(IntPtr window, int pid)
+    {
+        Rect r;
+        if (!Owns(window, pid) || GetForegroundWindow() != window || !InputDesktopReady() ||
+            !GetClientRect(window, out r)) return new int[0];
+        var first = new Point { X = r.Left + 2, Y = r.Top + 2 };
+        var last = new Point { X = r.Right - 3, Y = r.Bottom - 3 };
+        if (!ClientToScreen(window, ref first) || !ClientToScreen(window, ref last)) return new int[0];
+        int width = last.X - first.X + 1, height = last.Y - first.Y + 1;
+        if (width < 320 || height < 240 || width > 3840 || height > 2160) return new int[0];
+        foreach (int x in new[] { first.X, first.X + width / 2, last.X })
+        foreach (int y in new[] { first.Y, first.Y + height / 2, last.Y })
+            if (!OwnsLibraryPoint(window, pid, x, y)) return new int[0];
+        return new[] { first.X, first.Y, width, height };
+    }
+
     public static bool OwnsLibraryPoint(IntPtr shell, int pid, int x, int y)
     {
         var point = new Point { X = x, Y = y };

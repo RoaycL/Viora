@@ -69,7 +69,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $script = 'scripts/native/VerifyWindowsReleaseUi.ps1'
           if ($env:SCENARIO -eq 'HomeButton') {
-            powershell.exe -NoProfile -NonInteractive -Sta -File $script -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario HomeButton -PlayHomeFixture | Tee-Object -Variable smoke
+            powershell.exe -NoProfile -NonInteractive -Sta -File $script -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario HomeButton -PlayHomeFixture -CaptureSyntheticHome | Tee-Object -Variable smoke
           } else {
             powershell.exe -NoProfile -NonInteractive -Sta -File $script -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario LocalFile | Tee-Object -Variable smoke
           }
@@ -77,3 +77,11 @@ jobs:
           if (@($smoke | Where-Object { $_ -ceq $env:EXPECTED_MARKER }).Count -ne 1) {
             throw 'Expected exactly one real visible playback marker.'
           }
+      - name: Keep the synthetic native Home capture for visual comparison
+        if: ${{ matrix.scenario == 'HomeButton' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: viora-windows-native-home-visual
+          path: ${{ runner.temp }}/viora-native-ui-evidence/windows-native-home.png
+          if-no-files-found: error
+          retention-days: 7

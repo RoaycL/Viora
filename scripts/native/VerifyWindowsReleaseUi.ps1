@@ -5,7 +5,8 @@ param(
     [switch]$PlayHomeFixture,
     [switch]$TraceOwnedLibraryStowed,
     [switch]$TraceOwnedLibraryStages,
-    [switch]$TestPreviewFallback
+    [switch]$TestPreviewFallback,
+    [switch]$CaptureSyntheticHome
 )
 
 Set-StrictMode -Version Latest
@@ -22,6 +23,10 @@ if (Get-Process -Name 'Viora.Native.Windows' -ErrorAction SilentlyContinue) { th
 
 $homeScenario = $Scenario -in @('HomeButton', 'HomeShortcut')
 if ($PlayHomeFixture -and -not $homeScenario) { throw 'Synthetic Home playback requires an explicit Home scenario.' }
+if ($CaptureSyntheticHome -and ($Scenario -ne 'HomeButton' -or -not $PlayHomeFixture -or
+    $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_REF -cne 'refs/heads/native/windows-stable-shell-ui')) {
+    throw 'Visual capture requires the exact hosted synthetic Home workflow.'
+}
 if ($TestPreviewFallback -and ($Scenario -ne 'SeekImport' -or $TraceOwnedLibraryStages -or $TraceOwnedLibraryStowed -or
     $env:GITHUB_JOB -cne 'windows-preview-fallback' -or $env:GITHUB_EVENT_NAME -cne 'pull_request' -or
     $env:GITHUB_HEAD_REF -cne 'native/windows-android-tv')) {
@@ -441,6 +446,27 @@ function Get-LocalLibraryRow([string]$FixtureName) {
             $item.Current.IsEnabled -and -not $item.Current.IsOffscreen) { return $item }
     }
 }
+function Save-SyntheticHomeFrame([IntPtr]$Window, [int]$ExpectedPid) {
+    $first = [WindowsReleaseDesktop]::OwnedClientCaptureBounds($Window, $ExpectedPid)
+    if ($first.Count -ne 4) { throw 'Expected the fully visible owned Home client for the visual capture.' }
+    Add-Type -AssemblyName System.Drawing
+    $image = [Drawing.Bitmap]::new($first[2], $first[3], [Drawing.Imaging.PixelFormat]::Format32bppRgb)
+    try {
+        $graphics = [Drawing.Graphics]::FromImage($image)
+        try {
+            $graphics.CopyFromScreen($first[0], $first[1], 0, 0,
+                [Drawing.Size]::new($first[2], $first[3]), [Drawing.CopyPixelOperation]::SourceCopy)
+        } finally { $graphics.Dispose() }
+        $after = [WindowsReleaseDesktop]::OwnedClientCaptureBounds($Window, $ExpectedPid)
+        if (($first -join ',') -cne ($after -join ',')) { throw 'Home client changed while sampling its visual frame.' }
+        $directory = Join-Path $env:RUNNER_TEMP 'viora-native-ui-evidence'
+        if (Test-Path -LiteralPath $directory) { throw 'Expected a fresh visual evidence directory.' }
+        $null = New-Item -Path $directory -ItemType Directory
+        $image.Save((Join-Path $directory 'windows-native-home.png'), [Drawing.Imaging.ImageFormat]::Png)
+        Write-Output "VIORA_NATIVE_HOME_IMAGE: $($first[2])x$($first[3]) owned client, synthetic session"
+    } finally { $image.Dispose() }
+}
+
 function Get-PhysicalBounds($Element) {
     $r = $Element.Current.BoundingRectangle
     return ,([double[]]@($r.Left, $r.Top, $r.Right, $r.Bottom))
@@ -926,6 +952,7 @@ try {
         $shellUi = [Windows.Automation.AutomationElement]::FromHandle($shell)
         $button = [Windows.Automation.ControlType]::Button
         $open = Wait-For 'localized Home Open Video button' 5000 { Get-Control $shellUi $button '打开视频' }
+        if ($CaptureSyntheticHome) { Save-SyntheticHomeFrame $shell $appPid }
         if ($open.Current.ProcessId -ne $appPid -or (Get-ExactWindow 'Viora · 本地播放预览')) {
             throw 'Expected the owned Home button and no existing local player before input.'
         }
