@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 3
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.405'
@@ -29,8 +29,11 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$GITHUB_REF_NAME" == native/home-preview-timing-audit-44ebb218 ]]
-          [[ "$(git rev-parse HEAD^)" == 44ebb2180fb741760d33dd53238fac2d31199b0a ]]
-          [[ "$(git diff-tree --no-commit-id --name-only -r HEAD)" == .github/workflows/native-home-timing-audit.yml ]]
+          printf 'Checkout=%s audit-base=%s sdk-before-pin=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse HEAD^^)" "$(dotnet --version)"
+          [[ "$(git rev-parse HEAD^^)" == 44ebb2180fb741760d33dd53238fac2d31199b0a ]]
+          [[ "$(git diff --name-only 44ebb2180fb741760d33dd53238fac2d31199b0a HEAD)" == .github/workflows/native-home-timing-audit.yml ]]
+          printf '%s\n' '{"sdk":{"version":"10.0.405","rollForward":"disable"}}' > global.json
+          printf 'Pinned SDK=%s\n' "$(dotnet --version)"
           [[ "$(dotnet --version)" == 10.0.405 ]]
           dotnet run --file native/windows/tests/VerifyHomePreviewTiming.cs | tee "$RUNNER_TEMP/preview-timing.log"
           [[ "$(grep -Fxc 'Viora Home preview timing: six virtual-clock cases passed.' "$RUNNER_TEMP/preview-timing.log")" == 1 ]]
@@ -41,6 +44,7 @@ jobs:
           scratch="$(mktemp -d "$RUNNER_TEMP/timing-audit.XXXXXXXX")"
           cp native/windows/HomePreviewTiming.cs "$scratch/HomePreviewTiming.cs"
           cd "$scratch"
+          printf '%s\n' '{"sdk":{"version":"10.0.405","rollForward":"disable"}}' > global.json
           cat > ReturnToTimedOutTarget.cs <<'CS'
           #:include HomePreviewTiming.cs
           #:property PublishAot=false
