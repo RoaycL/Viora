@@ -7,11 +7,11 @@ if ($PSVersionTable.PSEdition -cne 'Desktop' -or -not [Environment]::UserInterac
     (Get-Process -Id $PID).SessionId -le 0 -or $env:GITHUB_ACTIONS -cne 'true' -or
     $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
     $env:GITHUB_REPOSITORY -cne 'RoaycL/Viora' -or $env:GITHUB_EVENT_NAME -cne 'push' -or
-    $env:GITHUB_REF -cne 'refs/heads/native/review-windows-populated-native-032f4' -or
+    $env:GITHUB_REF -cne 'refs/heads/native/review-windows-populated-scroll-evidence' -or
     $env:GITHUB_JOB -cne 'populated-home') { throw 'This test only supports the exact isolated hosted Windows job.' }
 
 $legacySha = 'bff4dbf6e10d79bee4f220e919477af76dce3feb'
-$nativeSha = '032f4e18a332d4fd7f5da48ac842ddf1451fcdb8'
+$nativeSha = '078888a2807a515573db1a812bb3d429b5b0caa4'
 function Get-ExactCheckout([string]$Path, [string]$Sha) {
     $full = (Resolve-Path -LiteralPath $Path).Path
     $observed = (git -C $full rev-parse HEAD).Trim()
@@ -58,6 +58,8 @@ if ($Phase -ceq 'Prepare') {
       if (!mounted) return false;
       if (!_anchor.hasFocus) { _anchor.requestFocus(); return false; }
       return _focus.focusRow(2, index: 2);
+    }, () => _scroll.hasClients ? _scroll.offset : null, () {
+      if (_scroll.hasClients) _scroll.jumpTo(0);
     });
 '@
     $src = Replace-Exact $src '                if (!_focus.remember(2, i)) return;' @'
@@ -73,6 +75,16 @@ if ($Phase -ceq 'Prepare') {
     $src = Replace-Exact $src '        Invoke(buttons[2]);' @'
         if (System.Environment.GetEnvironmentVariable("VIORA_MATCHED_HOME_SYNC") is { } proof)
         {
+            var scroll = home.Children.OfType<ScrollViewer>().Single();
+            System.IO.File.WriteAllText(System.IO.Path.Combine(proof, "winui-natural-scroll"),
+                scroll.VerticalOffset.ToString("F3", System.Globalization.CultureInfo.InvariantCulture));
+            if (Math.Abs(scroll.VerticalOffset) > .30)
+                scroll.ChangeView(null, 0, null, disableAnimation: true);
+            bool CurrentZero() => Math.Abs(scroll.VerticalOffset) <= .30 &&
+                ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[2]) &&
+                ReferenceEquals(preview.Applied?.Target, selection.Entries[2]) &&
+                preview.Applied?.Artwork is not null && Pixel(artwork: true);
+            await WaitFor("owned film-tv at the zero-DIP Home anchor", CurrentZero);
             string ready = System.IO.Path.Combine(proof, "winui-home-ready");
             string finished = System.IO.Path.Combine(proof, "winui-home-done");
             System.IO.File.WriteAllText(ready, System.Environment.ProcessId.ToString(
@@ -80,9 +92,7 @@ if ($Phase -ceq 'Prepare') {
             var evidenceTime = System.Diagnostics.Stopwatch.StartNew();
             while (!System.IO.File.Exists(finished) && evidenceTime.Elapsed.TotalSeconds < 15)
                 await Task.Delay(45);
-            if (!System.IO.File.Exists(finished) ||
-                !ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[2]) ||
-                _fixtureBackdrop is not { Painted: 2 } || !Pixel(artwork: true))
+            if (!System.IO.File.Exists(finished) || !CurrentZero())
                 throw new InvalidOperationException("Owned selected Home changed before visual evidence completed.");
         }
         Invoke(buttons[2]);
@@ -96,10 +106,10 @@ if ($Phase -ceq 'Prepare') {
     [IO.File]::WriteAllText($homeSourceFile, $src, $utf8)
     $cases = Join-Path $Native 'native\windows\tests\HttpsFixtureWindowCases.cs'
     $src = [IO.File]::ReadAllText($cases, $utf8)
-    $src = Replace-Exact $src '        foreach (var (provider, mode) in cases)' @'
+    $src = Replace-Exact $src '        foreach (var (provider, mode, relogin) in cases)' @'
         if (Environment.GetEnvironmentVariable("VIORA_MATCHED_HOME_SYNC") is not null)
-            cases = [(2, "shell-home-smoke")];
-        foreach (var (provider, mode) in cases)
+            cases = [(2, "shell-home-smoke", false)];
+        foreach (var (provider, mode, relogin) in cases)
 '@
     $argsAnchor = '            foreach (string arg in new[] { HttpsFixtureLaunch.Flag,'
     $src = Replace-Exact $src $argsAnchor @'
@@ -134,7 +144,7 @@ foreach ($kind in @([Environment+SpecialFolder]::ApplicationData, [Environment+S
 }
 if (Get-Process -Name 'Viora','Viora.Native.Windows' -ErrorAction SilentlyContinue) { throw 'Expected no other Viora windows.' }
 $sync = Join-Path $env:RUNNER_TEMP 'viora-populated-home-control'
-$out = Join-Path $env:RUNNER_TEMP 'viora-populated-home-evidence'
+$out = Join-Path $env:RUNNER_TEMP 'viora-populated-scroll-evidence'
 foreach ($folder in @($sync,$out)) {
     if (Test-Path -LiteralPath $folder) { throw 'Fixture folder is not fresh.' }
     [void](New-Item -ItemType Directory -Path $folder)
@@ -153,7 +163,7 @@ function Wait-ReadyPid([string]$File, $Controller, [int]$Seconds, [string]$Expec
             $id = [IO.File]::ReadAllText($File).Trim()
             if ($id -cmatch '^[1-9][0-9]{0,8}$') { return [int]$id }
         }
-        if (-not $activationTried -and (Test-Path -LiteralPath $started -PathType Leaf)) {
+        if ($ExpectedExe -and -not $activationTried -and (Test-Path -LiteralPath $started -PathType Leaf)) {
             $knownPid = [IO.File]::ReadAllText($started).Trim()
             if ($knownPid -cmatch '^[1-9][0-9]{0,8}$') {
                 $process = Get-Process -Id ([int]$knownPid) -ErrorAction SilentlyContinue
@@ -215,13 +225,44 @@ function Save-OwnedPair([Diagnostics.Process]$Owner, [string]$Title, [string]$La
             if ($reopened.Width -ne $size.w -or $reopened.Height -ne $size.h) { throw 'PNG changed exact dimensions.' }
         } finally { $reopened.Dispose() }
         $manifest.Add([ordered]@{ renderer=$Label; sha=$Sha; width=$size.w; height=$size.h; dpi=96;
-            full_client=$true; selected='film-tv'; backdrop_sha256=$artSha; file=$png;
+            full_client=$true; selected='film-tv'; vertical_anchor_dip=0; backdrop_sha256=$artSha; file=$png;
             file_sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() })
         Write-Host "VIORA_SELECTED_HOME_CLIENT: $Label $($size.w)x$($size.h), 96 DPI, third card and owned backdrop"
     }
 }
 $desktop = [WindowsExactEmptyHome+CaptureDesktop]::new()
 try {
+    $legacyBuild = Join-Path $Stable 'build\windows\x64\runner\Release'
+    $legacyExe = Join-Path $legacyBuild 'Viora.exe'
+    $profile = Join-Path $sync 'flutter-profile'
+    if (-not (Test-Path -LiteralPath $legacyExe -PathType Leaf)) { throw 'Expected legacy populated fixture binary.' }
+    $legacy = [WindowsReleaseDesktop+Launch]::new($legacyExe,$legacyBuild,$profile)
+    try {
+        $owner = $legacy.Process
+        $profileTemp = Join-Path $profile 'Temp'
+        if ((Wait-ReadyPid (Join-Path $profileTemp 'flutter-top-ready') $owner 25) -ne $owner.Id) {
+            throw 'Legacy untouched scene has the wrong owner.'
+        }
+        Save-OwnedPair $owner 'Viora' 'flutter-untouched-top' $legacySha
+        [IO.File]::WriteAllText((Join-Path $profileTemp 'flutter-top-done'),'captured')
+        if ((Wait-ReadyPid (Join-Path $profileTemp 'flutter-top-confirmed') $owner 6) -ne $owner.Id) {
+            throw 'Legacy untouched top offset changed during capture.'
+        }
+        if ((Wait-ReadyPid (Join-Path $profileTemp 'flutter-home-ready') $owner 20) -ne $owner.Id) {
+            throw 'Legacy selected scene has the wrong owner.'
+        }
+        Save-OwnedPair $owner 'Viora' 'flutter-selected-zero' $legacySha
+        [IO.File]::WriteAllText((Join-Path $profileTemp 'flutter-home-done'),'captured')
+        if ((Wait-ReadyPid (Join-Path $profileTemp 'flutter-home-confirmed') $owner 6) -ne $owner.Id) {
+            throw 'Legacy selection or the vertical zero anchor changed during capture.'
+        }
+        $flutterMeasured = [IO.File]::ReadAllText((Join-Path $profileTemp 'flutter-natural-scroll')).Trim()
+        if ($flutterMeasured -cnotmatch '^[0-9]{1,5}\.[0-9]{3}$') { throw 'Legacy natural scroll reading was invalid.' }
+        Write-Host "VIORA_MATCHED_ANCHOR: legacy real focused row original raw offset=$flutterMeasured; forced viewport offset=0"
+        [void]$owner.CloseMainWindow()
+        [void]$owner.WaitForExit(3000)
+    } finally { $legacy.Dispose() }
+
     $nativeApp = Join-Path $Native 'native\windows\bin\x64\Debug\net10.0-windows10.0.26100.0\win-x64\Viora.Native.Windows.exe'
     if (-not (Test-Path -LiteralPath $nativeApp -PathType Leaf)) { throw 'Expected the exact native Debug fixture.' }
     $env:VIORA_MATCHED_HOME_SYNC = $sync
@@ -249,7 +290,10 @@ try {
                 throw 'WinUI marker did not name the exact tested binary.'
             }
             $nativeTitle = 'Viora ' + [char]0x00b7 + ' ' + (-join @([char]0x539f,[char]0x751f,[char]0x9884,[char]0x89c8))
-            Save-OwnedPair $owner $nativeTitle 'winui' $nativeSha
+            Save-OwnedPair $owner $nativeTitle 'winui-selected-zero' $nativeSha
+            $nativeMeasured = [IO.File]::ReadAllText((Join-Path $sync 'winui-natural-scroll')).Trim()
+            if ($nativeMeasured -cnotmatch '^[0-9]{1,5}\.[0-9]{3}$') { throw 'Native natural scroll reading was invalid.' }
+            Write-Host "VIORA_MATCHED_ANCHOR: native real focused row original DIP offset=$nativeMeasured; capture viewport offset=0"
         } finally { $owner.Dispose() }
         [IO.File]::WriteAllText((Join-Path $sync 'winui-home-done'),'captured')
         if (-not $controller.WaitForExit(20000)) { throw 'Native fixture did not finish in time.' }
@@ -276,9 +320,9 @@ try {
         $controller.Dispose()
         Remove-Item Env:\VIORA_MATCHED_HOME_SYNC -ErrorAction SilentlyContinue
     }
-    if ($manifest.Count -ne 2 -or @($manifest.file_sha256 | Sort-Object -Unique).Count -ne 2) {
-        throw 'Expected two distinct native full-client screenshots.'
+    if ($manifest.Count -ne 6 -or @($manifest.file_sha256 | Sort-Object -Unique).Count -ne 6) {
+        throw 'Expected six distinct real screenshots, including the untouched legacy control.'
     }
-    ConvertTo-Json -InputObject ([ordered]@{ scenario='populated-home-third-selected-no-progress'; counterpart_run=50373550132; counterpart_artifact=17261636093; images=$manifest }) -Depth 5 |
+    ConvertTo-Json -InputObject ([ordered]@{ scenario='zero-vertical-anchor-and-untouched-legacy-top-control'; legacy_original_raw_offset=$flutterMeasured; native_original_dip_offset=$nativeMeasured; images=$manifest }) -Depth 5 |
         Set-Content -LiteralPath (Join-Path $out 'populated-home-capture.json') -Encoding ASCII
 } finally { $desktop.Dispose() }

@@ -1,8 +1,8 @@
-name: WinUI populated Home evidence paired to fixed legacy fixture
+name: Windows matched zero-scroll Home and untouched legacy control
 
 on:
   push:
-    branches: [native/review-windows-populated-native-032f4]
+    branches: [native/review-windows-populated-scroll-evidence]
     paths:
       - .github/workflows/windows-matched-populated-home.yml
       - scripts/native/CaptureWindowsPopulatedHome.ps1
@@ -12,14 +12,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-populated-native-032f4
+  group: windows-populated-scroll-evidence
   cancel-in-progress: true
 
 jobs:
   populated-home:
     if: >-
       github.repository == 'RoaycL/Viora' &&
-      github.ref == 'refs/heads/native/review-windows-populated-native-032f4' &&
+      github.ref == 'refs/heads/native/review-windows-populated-scroll-evidence' &&
       github.event_name == 'push'
     runs-on: windows-2025
     timeout-minutes: 30
@@ -34,13 +34,26 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          ref: 032f4e18a332d4fd7f5da48ac842ddf1451fcdb8
+          ref: 078888a2807a515573db1a812bb3d429b5b0caa4
           path: winui-reference
           persist-credentials: false
       - name: Inject only hosted synthetic data/observers into separate pinned build dirs
         shell: pwsh
         run: |
           powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureWindowsPopulatedHome.ps1 -Phase Prepare -Stable stable-reference -Native winui-reference
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.7'
+          channel: stable
+          cache: false
+      - name: Build legacy v0.17.8 Home with only the read-only owned fixture feed
+        shell: pwsh
+        working-directory: stable-reference
+        run: |
+          flutter pub get --enforce-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          flutter build windows --release --no-pub --target lib/ci_populated_reference.dart
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/setup-dotnet@v5
         with:
@@ -60,7 +73,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Capture the owned third card and decoded backdrop at the two exact viewport sizes
+      - name: Capture untouched legacy top and matched selected film-tv at zero offset
         shell: pwsh
         timeout-minutes: 4
         run: |
@@ -69,9 +82,9 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: "${{ !cancelled() }}"
         with:
-          name: viora-populated-home-winui-exact-evidence
+          name: viora-populated-scroll-evidence-check-job-for-completeness
           path: |
-            ${{ runner.temp }}/viora-populated-home-evidence/*-home-populated-*.png
-            ${{ runner.temp }}/viora-populated-home-evidence/populated-home-capture.json
+            ${{ runner.temp }}/viora-populated-scroll-evidence/*-home-populated-*.png
+            ${{ runner.temp }}/viora-populated-scroll-evidence/populated-home-capture.json
           if-no-files-found: warn
           retention-days: 3

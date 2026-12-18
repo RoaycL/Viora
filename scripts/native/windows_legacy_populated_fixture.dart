@@ -42,11 +42,11 @@ void noteSelection(int index, String id) {
   if (_selected) _stage('focus-selected');
 }
 
-void observeHome(bool Function() requestExactFocus) {
+void observeHome(bool Function() requestExactFocus, double? Function() measureScroll, void Function() top) {
   if (_selectionScheduled) return;
   _selectionScheduled = true;
   _stage('home-mounted');
-  WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(_confirm(requestExactFocus)));
+  WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(_confirm(requestExactFocus, measureScroll, top)));
 }
 
 class _FixtureConfig extends ConfigStore {
@@ -102,18 +102,45 @@ Future<ProviderContainer> makeContainer() async {
   ]);
 }
 
-Future<void> _confirm(bool Function() requestExactFocus) async {
+Future<void> _waitDone(String marker, Duration duration) async {
+  final done = File(_proofPath(marker));
+  final elapsed = Stopwatch()..start();
+  while (!await done.exists()) {
+    if (elapsed.elapsed > duration) throw StateError('Owned Home capture acknowledgement timed out.');
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+  }
+}
+bool _atTop(double? offset) => offset != null && offset.abs() <= .30;
+
+Future<void> _confirm(bool Function() requestExactFocus, double? Function() measureScroll, void Function() top) async {
+  final waiting = Stopwatch()..start();
+  while (_served == 0 || !_atTop(measureScroll())) {
+    if (waiting.elapsed > const Duration(seconds: 14)) {
+      throw StateError('Untouched Home did not load the owned backdrop at scroll zero.');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+  }
+  await _writePid('flutter-top-ready');
+  // No fixture request for focus or scrolling has run before either control frame.
+  await _waitDone('flutter-top-done', const Duration(seconds: 12));
+  if (!_atTop(measureScroll()) || _selected) throw StateError('Untouched legacy Home changed during control.');
+  await _writePid('flutter-top-confirmed');
+
   final elapsed = Stopwatch()..start();
   while (elapsed.elapsed < const Duration(seconds: 13)) {
     if (!_selected) requestExactFocus();
     if (_selected && _served > 0) {
-      await _writePid('flutter-home-ready');
-      final finished = File(_proofPath('flutter-home-done'));
-      final capture = Stopwatch()..start();
-      while (!await finished.exists() && capture.elapsed < const Duration(seconds: 10)) {
-        await Future<void>.delayed(const Duration(milliseconds: 50));
+      final original = measureScroll();
+      final data = original?.toStringAsFixed(3) ?? 'invalid';
+      File(_proofPath('flutter-natural-scroll')).writeAsStringSync(data);
+      top();
+      await Future<void>.delayed(const Duration(milliseconds: 450));
+      if (!_selected || !_atTop(measureScroll())) {
+        throw StateError('Legacy film-tv focus did not survive the verified physical top anchor.');
       }
-      if (_selected && await finished.exists()) {
+      await _writePid('flutter-home-ready');
+      await _waitDone('flutter-home-done', const Duration(seconds: 12));
+      if (_selected && _atTop(measureScroll())) {
         await _writePid('flutter-home-confirmed');
         return;
       }
