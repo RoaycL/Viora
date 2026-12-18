@@ -170,6 +170,9 @@ internal sealed partial class ShellWindow
                 throw new InvalidOperationException($"Reopen did not use saved {position} ms: {resumed} ms.");
             Console.WriteLine($"VIORA_WINUI_REOPEN: {resumed} ms");
             // Let this short fixture finish; the verification does not submit a second stop.
+            // The short test clip is held by the fixture only until this
+            // observation. Finish the reopened source naturally as before.
+            reopened.CatalogSmokeAllowNaturalEnd();
             await WaitFor("reopened sample finished", () => !reopened.CatalogSmokeHasSource);
             reopened.Close();
             await WaitFor("reopened window closed", () => _playerWindow is null);

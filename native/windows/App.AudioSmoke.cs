@@ -151,9 +151,20 @@ public sealed partial class PlayerWindow
                 var position = session.Position;
                 await WaitFor("playback after change", () => session.PlaybackState == MediaPlaybackState.Playing &&
                     session.Position > position + TimeSpan.FromMilliseconds(100));
-                if (Language(tracks.SelectedIndex) != alternate || !HandleAudioKey(true, false) ||
-                    tracks.SelectedIndex != 1 - initial)
-                    throw new InvalidOperationException("Audio switch did not persist through playback or repeat.");
+                int beforeRepeat = tracks.SelectedIndex;
+                bool repeatAccepted = HandleAudioKey(true, false);
+                int afterRepeat = tracks.SelectedIndex;
+                if (beforeRepeat != 1 - initial || afterRepeat != 1 - initial ||
+                    Language(afterRepeat) != alternate || !repeatAccepted)
+                {
+                    string focus = FocusManager.GetFocusedElement(Video.XamlRoot) is FrameworkElement focused
+                        ? (ReferenceEquals(focused, Video) ? "video" : ReferenceEquals(focused, OverlayPlay) ? "overlay-play" : "other")
+                        : "none";
+                    int popups = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(Video.XamlRoot).Count;
+                    throw new InvalidOperationException($"Audio switch did not persist through playback or repeat: " +
+                        $"before={beforeRepeat}, after={afterRepeat}, expected={1 - initial}, repeat={repeatAccepted}, " +
+                        $"focus={focus}, player={ReferenceEquals(_player, player)}, started={_progress?.Started}, popups={popups}.");
+                }
                 Console.WriteLine($"VIORA_WINUI_TRACK: {choice} {initial}:{language} -> {tracks.SelectedIndex}:{alternate}.");
                 return (initial, language);
             }

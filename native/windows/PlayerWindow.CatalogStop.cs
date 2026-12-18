@@ -52,6 +52,13 @@ public sealed partial class PlayerWindow
     internal bool CatalogSmokeHasSource => _player is not null;
     internal void CatalogSmokeCloseFile() => CloseCurrentFile();
 
+    internal void CatalogSmokeAllowNaturalEnd()
+    {
+        if (CatalogSmokeResume is null || _sampleStream is null || _player is not { } player)
+            throw new InvalidOperationException("Only the reopened History fixture may release its playback loop.");
+        player.IsLoopingEnabled = false;
+    }
+
     internal void VerifyWindowKeys()
     {
         var player = _player ?? throw new InvalidOperationException("Missing paused test player.");
