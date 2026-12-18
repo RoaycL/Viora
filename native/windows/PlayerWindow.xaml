@@ -30,7 +30,8 @@
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
             <Button x:Name="CloseButton" Click="CloseFile" IsEnabled="False"
-                    AutomationProperties.Name="关闭视频" ToolTipService.ToolTip="关闭视频"
+                    AutomationProperties.Name="关闭视频" AutomationProperties.AutomationId="VioraCloseVideo"
+                    ToolTipService.ToolTip="关闭视频"
                     Background="Transparent" BorderThickness="0" Padding="0" Foreground="White">
                 <FontIcon Glyph="&#xE711;" />
             </Button>

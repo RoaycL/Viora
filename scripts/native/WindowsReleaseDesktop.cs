@@ -103,6 +103,7 @@ public static partial class WindowsReleaseDesktop
     [DllImport("user32")] private static extern bool ClientToScreen(IntPtr hwnd, ref Point point);
     [DllImport("user32")] private static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32")] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32")] private static extern int GetSystemMetrics(int index);
     [DllImport("user32")] private static extern bool GetCursorPos(out Point point);
     [DllImport("user32")] private static extern IntPtr GetDC(IntPtr hwnd);
     [DllImport("user32")] private static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
@@ -790,8 +791,23 @@ public static partial class WindowsReleaseDesktop
             if (!ClientToScreen(window, ref point) || !OwnsLibraryPoint(window, pid, point.X, point.Y))
                 continue;
             if (point.X == cursor.X && point.Y == cursor.Y) continue;
-            if (GetAsyncKeyState(1) < 0 || !SetCursorPos(point.X, point.Y))
-                throw new InvalidOperationException("Could not move over the verified player surface.");
+            if (GetAsyncKeyState(1) < 0)
+                throw new InvalidOperationException("A mouse button was held on the isolated desktop.");
+            int left = GetSystemMetrics(76), top = GetSystemMetrics(77);
+            int width = GetSystemMetrics(78), height = GetSystemMetrics(79);
+            if (width <= 0 || height <= 0 || point.X < left || point.X >= (long)left + width ||
+                point.Y < top || point.Y >= (long)top + height)
+                throw new InvalidOperationException("Verified client point is outside the virtual screen.");
+            var mouse = new MouseData
+            {
+                X = (int)((((long)point.X - left) * 65536 + width / 2L) / width),
+                Y = (int)((((long)point.Y - top) * 65536 + height / 2L) / height),
+                Flags = 0x8000 | 0x4000 | 0x2000 | 1, // ABSOLUTE | VIRTUALDESK | MOVE_NOCOALESCE | MOVE
+            };
+            int bytes = Marshal.SizeOf(typeof(Input));
+            if (IntPtr.Size != 8 || bytes != 40 || !OwnsLibraryPoint(window, pid, point.X, point.Y) ||
+                SendInput(1, new[] { new Input { Data = new InputData { Mouse = mouse } } }, bytes) != 1)
+                throw new InvalidOperationException("Could not send a real mouse move over the verified player surface.");
             return;
         }
         throw new InvalidOperationException("No verified mouse movement target in the owned player.");

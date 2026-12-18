@@ -958,8 +958,30 @@ try {
             # it the way a user does, only after the color gate has passed.
             [WindowsReleaseDesktop]::NudgeOverOwnedPlayer($player, $appPid)
             $playerUi = [Windows.Automation.AutomationElement]::FromHandle($player)
-            $closeVideo = Wait-For 'enabled native Close Video after the decoded chapter transition' 3000 {
-                Get-Control $playerUi $button '关闭视频'
+            try {
+                $closeVideo = Wait-For 'enabled native Close Video after the decoded chapter transition' 3000 {
+                    Get-Control $playerUi $button '关闭视频'
+                }
+            } catch {
+                try {
+                    if ([WindowsReleaseDesktop]::Owns($player, $appPid) -and
+                         [WindowsReleaseDesktop]::GetForegroundWindow() -eq $player) {
+                        $closeId = [Windows.Automation.PropertyCondition]::new(
+                            [Windows.Automation.AutomationElement]::AutomationIdProperty, 'VioraCloseVideo')
+                        $sameProcess = [Windows.Automation.PropertyCondition]::new(
+                            [Windows.Automation.AutomationElement]::ProcessIdProperty, $appPid)
+                        $closeNode = $playerUi.FindFirst([Windows.Automation.TreeScope]::Descendants,
+                            [Windows.Automation.AndCondition]::new($closeId, $sameProcess))
+                        if ($closeNode) {
+                            $props = $closeNode.Current
+                            $usable = -not $props.BoundingRectangle.IsEmpty
+                            Write-Host "Release UI: player chrome probe id=true enabled=$($props.IsEnabled) offscreen=$($props.IsOffscreen) bounds=$usable nameMatch=$($props.Name -ceq '关闭视频')"
+                        } else {
+                            Write-Host 'Release UI: player chrome probe id=false'
+                        }
+                    }
+                } catch {}
+                throw
             }
             if ($closeVideo.Current.ProcessId -ne $appPid) { throw 'Active Home playback is not process-owned.' }
             Write-Host "Release Home UI: decoded visible synthetic $chapters chapters in the owned player"

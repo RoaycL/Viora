@@ -24,8 +24,9 @@ public sealed partial class PlayerWindow
         _chromeTimer.IsRepeating = false;
         _chromeTimer.Tick += (_, _) => HideChromeWhenPlaying();
         // A handled transport/pointer event may still keep the desktop OSD visible.
-        PlayerRoot.AddHandler(UIElement.PointerMovedEvent,
-            new PointerEventHandler((_, _) => ShowPlayerChrome()), true);
+        var revealOnPointer = new PointerEventHandler((_, _) => ShowPlayerChrome());
+        PlayerRoot.PointerEntered += revealOnPointer;
+        Video.AddHandler(UIElement.PointerMovedEvent, revealOnPointer, true);
         PlayerHeader.PointerEntered += (_, _) => { _pointerOnHeader = true; ShowPlayerChrome(); };
         PlayerHeader.PointerExited += (_, _) => { _pointerOnHeader = false; ShowPlayerChrome(); };
         Status.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => SyncChromeNotice());
