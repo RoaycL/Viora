@@ -27,6 +27,9 @@ internal sealed class LegacyMediaPosterRail : Grid
     private const double FocusBleed = 28; // v0.17.8 FocusRow.focusBleed
     private static readonly TimeSpan FocusDuration = TimeSpan.FromMilliseconds(150);
     private readonly Windows.UI.ViewManagement.UISettings _motion = new();
+#if DEBUG
+    internal static bool? OwnedFixtureMotion;
+#endif
     private readonly List<Card> _cards = [];
     private readonly ScrollViewer _viewport;
     private Card? _focused, _hovered, _emphasized;
@@ -257,6 +260,9 @@ internal sealed class LegacyMediaPosterRail : Grid
     private void PaintFocus(Card card, bool active, bool animate)
     {
         bool motion = _motion.AnimationsEnabled;
+#if DEBUG
+        motion = OwnedFixtureMotion ?? motion; // transient branch probe policy, not product code
+#endif
         card.Outline.BorderThickness = new Thickness(active ? 2 * _scale : 0);
         card.Shade.Opacity = card.Dimmed && !active ? .5 : 0;
         var captionOpacity = card.Dimmed ? .55 : 1;

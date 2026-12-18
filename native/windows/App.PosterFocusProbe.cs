@@ -28,8 +28,6 @@ public partial class App
                 Environment.GetEnvironmentVariable("GITHUB_REF") != "refs/heads/native/windows-home-poster-focus-ci")
                 throw new InvalidOperationException("POSTER_FOCUS_PROBE_NOT_HOSTED");
 
-            if (!new Windows.UI.ViewManagement.UISettings().AnimationsEnabled)
-                throw new InvalidOperationException("POSTER_FOCUS_PROBE_ANIMATION_DISABLED");
             var fallback = new SolidColorBrush(Color.FromArgb(255, 33, 87, 156));
             static void Noop() { }
             int preview = 0;
@@ -109,6 +107,18 @@ public partial class App
                 uint background = 0;
                 await Await(() => TryPixel(shadowX, midY, out background) && Neutral(background),
                     "POSTER_FOCUS_PROBE_REST_PIXEL");
+                 LegacyMediaPosterRail.OwnedFixtureMotion = false;
+                if (!poster.Focus(FocusState.Keyboard))
+                    throw new InvalidOperationException("POSTER_FOCUS_PROBE_REDUCED_FOCUS");
+                await Await(() => TryFindRestRing() && TryPixel(shadowX, midY, out uint reduced) &&
+                    Neutral(reduced) && Math.Abs(ColorChannel(background) - ColorChannel(reduced)) <= 2,
+                    "POSTER_FOCUS_PROBE_REDUCED_PAINT");
+                if (Math.Abs(((ScaleTransform)frame.RenderTransform).ScaleX - 1) > .002 || TryFindRing(out _))
+                    throw new InvalidOperationException("POSTER_FOCUS_PROBE_REDUCED_SCALE");
+
+                if (!sentinel.Focus(FocusState.Programmatic))
+                    throw new InvalidOperationException("POSTER_FOCUS_PROBE_REDUCED_RESET");
+                LegacyMediaPosterRail.OwnedFixtureMotion = true;
                 if (!poster.Focus(FocusState.Keyboard))
                     throw new InvalidOperationException("POSTER_FOCUS_PROBE_KEYBOARD");
                 await Await(() => Math.Abs(((ScaleTransform)frame.RenderTransform).ScaleX - 1.04) < .002, "POSTER_FOCUS_PROBE_KEYBOARD_SCALE");
@@ -137,7 +147,17 @@ public partial class App
                     "POSTER_FOCUS_PROBE_HOVER_RECOVERY");
 
                 Console.WriteLine(FormattableString.Invariant(
-                    $"VIORA_POSTER_FOCUS {width}x{height} pitch={pitch:F3} ringOverflow={position.X - sampledRingX:F2} shadowDelta={ColorChannel(background) - ColorChannel(paintedShadow)} keyboard=verified hover=visual-only"));
+                    $"VIORA_POSTER_FOCUS {width}x{height} pitch={pitch:F3} ringOverflow={position.X - sampledRingX:F2} shadowDelta={ColorChannel(background) - ColorChannel(paintedShadow)} reduced=verified keyboard=verified hover=visual-only"));
+
+                bool TryFindRestRing()
+                {
+                    for (int step = 0; step < 4; step++)
+                    {
+                        if (TryPixel(position.X + step / dpi, midY, out uint color) && ColorChannel(color) > 216 &&
+                            ColorChannel(color >> 8) > 216 && ColorChannel(color >> 16) > 216) return true;
+                    }
+                    return false;
+                }
 
                 bool TryFindRing(out double x)
                 {
@@ -193,6 +213,7 @@ public partial class App
         }
         finally
         {
+            LegacyMediaPosterRail.OwnedFixtureMotion = null;
             if (subclass) PosterFocusRemoveFixtureBounds(hwnd, PosterFocusFixtureBounds, 1);
             host?.Close();
             Exit();

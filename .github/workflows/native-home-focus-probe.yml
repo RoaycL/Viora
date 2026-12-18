@@ -59,8 +59,8 @@ jobs:
           }
           $rows = $out.GetAwaiter().GetResult() -split '\r?\n' | Where-Object { $_ -like 'VIORA_POSTER_FOCUS *' }
           $rows | Write-Output
-          if (@($rows | Where-Object { $_ -match '^VIORA_POSTER_FOCUS 1600x900 .*keyboard=verified hover=visual-only$' }).Count -ne 2 -or
-              @($rows | Where-Object { $_ -match '^VIORA_POSTER_FOCUS 960x540 .*keyboard=verified hover=visual-only$' }).Count -ne 1) {
+          if (@($rows | Where-Object { $_ -match '^VIORA_POSTER_FOCUS 1600x900 .*reduced=verified keyboard=verified hover=visual-only$' }).Count -ne 2 -or
+              @($rows | Where-Object { $_ -match '^VIORA_POSTER_FOCUS 960x540 .*reduced=verified keyboard=verified hover=visual-only$' }).Count -ne 1) {
             throw 'Expected the exact two target sizes and the resize-back proof.'
           }
       - name: Verify explicit synthetic catalog Home handoff in the owned window
