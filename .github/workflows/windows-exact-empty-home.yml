@@ -1,0 +1,108 @@
+name: Windows exact empty Home evidence (isolated)
+
+on:
+  push:
+    branches: [native/review-windows-parity-evidence-402623c]
+    paths:
+      - .github/workflows/windows-exact-empty-home.yml
+      - scripts/native/CaptureWindowsExactEmptyHome.ps1
+      - scripts/native/WindowsExactEmptyHome.cs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-exact-empty-home-402623c
+  cancel-in-progress: true
+
+jobs:
+  exact-empty-home:
+    if: >-
+      github.repository == 'RoaycL/Viora' &&
+      github.ref == 'refs/heads/native/review-windows-parity-evidence-402623c' &&
+      github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: bff4dbf6e10d79bee4f220e919477af76dce3feb
+          path: stable-reference
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 402623c8135e3347bb64a4f749fa1cdf48cb9a5e
+          path: winui-reference
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.7'
+          channel: stable
+          cache: false
+      - name: Build the exact legacy UI without service credentials or background updates
+        shell: pwsh
+        working-directory: stable-reference
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $head = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne 'bff4dbf6e10d79bee4f220e919477af76dce3feb') {
+            throw 'Pinned Flutter release source did not match.'
+          }
+          @'
+          import 'package:viora/app/app.dart';
+          import 'package:viora/main.dart' as stable;
+
+          Future<void> main() async {
+            autoCheckUpdatesOnLaunch = false;
+            await stable.main();
+          }
+          '@ | Set-Content -Encoding utf8 lib/ci_offline_reference.dart
+          flutter pub get --enforce-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          flutter build windows --release --no-pub --target lib/ci_offline_reference.dart
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Build the pinned WinUI release candidate locally on the runner, without installing
+        shell: pwsh
+        working-directory: winui-reference
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $head = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne '402623c8135e3347bb64a4f749fa1cdf48cb9a5e') {
+            throw 'Pinned native runtime source did not match.'
+          }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o "$env:RUNNER_TEMP/parity-winui"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows "$env:RUNNER_TEMP/parity-winui" --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Capture exact 1600x900 and 960x540 empty Home from both full app clients
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureWindowsExactEmptyHome.ps1 -StableBuild "$PWD/stable-reference/build/windows/x64/runner/Release" -NativeBuild "$env:RUNNER_TEMP/parity-winui"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: viora-exact-empty-home-flutter-and-winui
+          path: |
+            ${{ runner.temp }}/viora-exact-empty-home/flutter-home-empty-1600x900.png
+            ${{ runner.temp }}/viora-exact-empty-home/flutter-home-empty-960x540.png
+            ${{ runner.temp }}/viora-exact-empty-home/winui-home-empty-1600x900.png
+            ${{ runner.temp }}/viora-exact-empty-home/winui-home-empty-960x540.png
+            ${{ runner.temp }}/viora-exact-empty-home/empty-home-capture.json
+          if-no-files-found: error
+          retention-days: 3
