@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Input;
 using Windows.Foundation;
 using Windows.System;
 
@@ -12,6 +13,37 @@ internal sealed partial class ShellWindow
 {
 #if DEBUG
     private LegacyPopulatedHomeSurface? _hostedPopulatedHome;
+    private LegacyDetailSurface? _hostedHomeDetail;
+    private Control? _hostedPosterFocus;
+
+    internal void OpenLegacyDetailForHostedSmoke(LegacyDetailSurface detail, Control firstAction)
+    {
+        RateSmokeInput.RequireHostedProcess();
+        if (_hostedPopulatedHome is not { } current || _hostedHomeDetail is not null ||
+            _root.XamlRoot is not { } root ||
+            FocusManager.GetFocusedElement(root) is not Control poster || !IsDescendant(poster, current))
+            throw new InvalidOperationException("The hosted detail must open from the active owned poster.");
+        _hostedPosterFocus = poster;
+        _hostedHomeDetail = detail;
+        _root.Children.Add(detail);
+        current.Visibility = Visibility.Collapsed;
+        detail.UpdateLayout();
+        firstAction.Focus(FocusState.Keyboard);
+    }
+
+    internal bool CloseLegacyDetailForHostedSmoke()
+    {
+        if (_hostedPopulatedHome is not { } current || _hostedHomeDetail is not { } detail ||
+            _hostedPosterFocus is not { } poster) return false;
+        _hostedHomeDetail = null;
+        _hostedPosterFocus = null;
+        _root.Children.Remove(detail);
+        current.Visibility = Visibility.Visible;
+        current.UpdateLayout();
+        poster.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
+        return poster.Focus(FocusState.Keyboard);
+    }
+
 
     internal FrameworkElement MountLegacyPopulatedHomeForHostedSmoke(LegacyPopulatedHomeSurface surface)
     {
