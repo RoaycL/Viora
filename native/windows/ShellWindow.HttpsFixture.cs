@@ -16,6 +16,7 @@ internal sealed partial class ShellWindow
     private HttpsFixtureCatalog? _syntheticCatalog;
     private Button? _syntheticCard;
     private string _lastSyntheticFocusAttempt = "None";
+    private Action? _cancelSyntheticFocus;
 
     // The Debug process launcher supplies only an already parsed, fixed loopback capability.
     // There is no provider draft, account, URL, environment setting or persistent enable flag.
@@ -63,6 +64,7 @@ internal sealed partial class ShellWindow
 
     private void RetireSyntheticLibrary()
     {
+        CancelSyntheticFocus();
         var retired = _syntheticCatalog;
         _syntheticCatalog = null;
         retired?.Dispose();
@@ -75,9 +77,17 @@ internal sealed partial class ShellWindow
         if (_syntheticCard is { } opener) FocusSyntheticControl(opener);
     }
 
+    private void CancelSyntheticFocus()
+    {
+        var cancel = _cancelSyntheticFocus;
+        _cancelSyntheticFocus = null;
+        cancel?.Invoke();
+    }
+
     private void FocusSyntheticControl(Button control)
     {
-        if (control.IsLoaded && control.Focus(FocusState.Programmatic))
+        CancelSyntheticFocus();
+        if (control.IsLoaded && IsDescendant(control, _view) && control.Focus(FocusState.Programmatic))
         {
             _lastSyntheticFocusAttempt = "ImmediateAccepted";
             return;
@@ -88,11 +98,34 @@ internal sealed partial class ShellWindow
             _lastSyntheticFocusAttempt = "NoXamlRoot";
             return;
         }
+        bool OwnsFocusRequest() => !_exiting && _selected == ShellPage.Library &&
+            ReferenceEquals(owner, _syntheticCatalog) && ReferenceEquals(root, _root.XamlRoot);
+
+        // Clearing and re-adding the exact Library card can load it after the next dispatcher turn.
+        // Restore on that card's real Loaded event rather than trying again on a timer.
+        if (!control.IsLoaded || !IsDescendant(control, _view))
+        {
+            RoutedEventHandler? loaded = null;
+            loaded = (_, _) =>
+            {
+                CancelSyntheticFocus();
+                if (!OwnsFocusRequest()) _lastSyntheticFocusAttempt = "StaleOwnerOnLoaded";
+                else if (!control.IsLoaded || !IsDescendant(control, _view))
+                    _lastSyntheticFocusAttempt = "NotAttachedOnLoaded";
+                else
+                    _lastSyntheticFocusAttempt = control.Focus(FocusState.Programmatic) ? "LoadedAccepted" : "LoadedRejected";
+            };
+            _cancelSyntheticFocus = () => control.Loaded -= loaded;
+            control.Loaded += loaded;
+            _lastSyntheticFocusAttempt = "WaitingForLoaded";
+            return;
+        }
+
         var previous = FocusManager.GetFocusedElement(root);
         _lastSyntheticFocusAttempt = "Queued";
         if (!DispatcherQueue.TryEnqueue(() =>
         {
-            bool currentOwner = !_exiting && _selected == ShellPage.Library && ReferenceEquals(owner, _syntheticCatalog);
+            bool currentOwner = OwnsFocusRequest();
             bool attached = currentOwner && control.IsLoaded && IsDescendant(control, _view);
             if (!currentOwner) _lastSyntheticFocusAttempt = "StaleOwner";
             else if (!attached) _lastSyntheticFocusAttempt = "NotAttached";
