@@ -122,14 +122,28 @@ public partial class App : Application
             var fallback = new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 40, 50, 65));
             var welcome = new LegacyHomeSpotlight("合成首页 · 海报与背景", "离线生成的图片，仅用于布局测试。", blue, fallback, () => { });
             int invoked = -1;
+            LegacyDetailSurface? selectedDetail = null;
+            void OpenFixtureDetail(int index)
+            {
+                if (homeHost is not { } shell) throw new InvalidOperationException("No owned Home window.");
+                if (invoked != -1) throw new InvalidOperationException("Duplicate activation of the hosted poster.");
+                invoked = index;
+                var back = new Microsoft.UI.Xaml.Controls.Button { Content = "返回首页" };
+                back.Click += (_, _) => shell.CloseLegacyDetailForHostedSmoke();
+                var detail = selectedDetail = new LegacyDetailSurface(index % 2 == 0 ? blue : teal, fallback,
+                    Text($"合成影片 {index + 1} · 详情", 40), back,
+                    Text("从首页海报进入的合成详情", 17));
+                shell.OpenLegacyDetailForHostedSmoke(detail, back);
+            }
+
             var posts = new LegacyHomePoster[8];
             for (int i = 0; i < posts.Length; i++)
             {
                 int index = i;
                 var tile = new LegacyPoster($"合成影片 {i + 1}", "2026 · 仅测试", i % 2 == 0 ? blue : teal,
-                    fallback, 1, () => invoked = index);
+                    fallback, 1, () => OpenFixtureDetail(index));
                 posts[i] = new LegacyHomePoster(tile, new LegacyHomeSpotlight($"焦点预览 {i + 1}",
-                    "仅显示本测试生成的背景图。", i % 2 == 0 ? blue : teal, fallback, () => invoked = index));
+                    "仅显示本测试生成的背景图。", i % 2 == 0 ? blue : teal, fallback, () => OpenFixtureDetail(index)));
             }
             var home = new LegacyPopulatedHomeSurface(welcome, [new LegacyHomeRail("正在热映 · 合成", posts)]);
             homeProfile = System.IO.Directory.CreateTempSubdirectory("viora-visual-home-");
@@ -166,8 +180,19 @@ public partial class App : Application
             if (invoked != -1)
                 throw new InvalidOperationException("Previewing a poster triggered activation.");
             await CaptureAsync(homeRoot, "populated-home-focused.png");
+            var priorX = last.TransformToVisual(home).TransformPoint(new Windows.Foundation.Point()).X;
             RateSmokeInput.Press(hwnd, Windows.System.VirtualKey.Enter);
-            await WaitFor(() => invoked == 7);
+            await WaitFor(() => invoked == 7 && selectedDetail is { IsLoaded: true, ActualWidth: > 0 } &&
+                home.Visibility == Visibility.Collapsed && Find(selectedDetail, node =>
+                    node is Microsoft.UI.Xaml.Controls.TextBlock text && text.Text == "合成影片 8 · 详情") is not null);
+            await CaptureAsync(homeRoot, "detail-from-populated-home.png");
+            RateSmokeInput.Press(hwnd, Windows.System.VirtualKey.Escape);
+            await WaitFor(() => home.Visibility == Visibility.Visible && selectedDetail is { IsLoaded: false } &&
+                ReferenceEquals(Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(home.XamlRoot), last));
+            var returnedX = last.TransformToVisual(home).TransformPoint(new Windows.Foundation.Point()).X;
+            if (System.Math.Abs(priorX - returnedX) > 3)
+                throw new InvalidOperationException("Returning from detail shifted the original visible poster.");
+            Console.WriteLine("VIORA_WINUI_HOME_DETAIL_FLOW: real Enter opened the exact title and Escape restored the same visible poster.");
             Console.WriteLine("VIORA_WINUI_POPULATED_HOME: poster geometry, keyboard focus, and wallpaper selection passed.");
 
             Microsoft.UI.Xaml.Controls.Button? Card(string label) =>
