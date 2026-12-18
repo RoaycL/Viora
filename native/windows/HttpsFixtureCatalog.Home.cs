@@ -278,10 +278,9 @@ internal sealed partial class ShellWindow
             FocusManager.GetFocusedElement(root) is not Control control || !IsDescendant(control, home)) return;
         if (_fixtureBackdrop is { } backdrop)
             DeactivateFixtureBackdrop(backdrop); // keep the last complete snapshot, not in-flight work
-        var title = new TextBlock { Text = entry.Label, FontSize = 44, TextWrapping = TextWrapping.Wrap };
         var close = new Button { Content = "返回首页" };
         close.Click += (_, _) => ClosePopulatedDetail();
-        var detail = new LegacyDetailSurface(null, fallback, title, close,
+        var detail = new LegacyDetailSurface(null, fallback, entry.Label, close,
             new TextBlock { Text = entry.Kind == "Series" ? "剧集 · 只读片库" : "电影 · 只读片库" });
         AutomationProperties.SetAutomationId(detail, $"SyntheticHomeDetail-{index}");
         OpenPopulatedDetail(detail, close);
