@@ -1,0 +1,119 @@
+using System;
+using System.Collections.Generic;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Windows.Foundation;
+
+namespace Viora.WinUI;
+
+internal sealed record LegacyHomeSpotlight(string Title, string? Summary,
+    ImageSource? Backdrop, Brush Fallback, Action OpenDetails);
+internal sealed record LegacyHomePoster(LegacyPoster Tile, LegacyHomeSpotlight Spotlight);
+internal sealed record LegacyHomeRail(string Heading, IReadOnlyList<LegacyHomePoster> Posters);
+
+// Intentionally separate from the no-server welcome. Shell routing and actual
+// metadata sources choose when to mount it; malformed or absent data never
+// generate a fake populated Home in a normal build.
+internal sealed class LegacyPopulatedHomeSurface : Grid
+{
+    private readonly Border _backdrop;
+    private readonly Border _hero;
+    private readonly TextBlock _title;
+    private readonly TextBlock _summary;
+    private readonly StackPanel _copy;
+    private readonly StackPanel _rows;
+    private readonly Button _details;
+    private readonly ImageBrush _wallpaper = new() { Stretch = Stretch.UniformToFill };
+    private LegacyHomeSpotlight? _current;
+
+    internal LegacyPopulatedHomeSurface(LegacyHomeSpotlight initial, IReadOnlyList<LegacyHomeRail> sections)
+    {
+        _backdrop = new Border { IsHitTestVisible = false };
+        Children.Add(_backdrop);
+        Children.Add(Gradient(new(0, 0), new(1, 0), (0, 0x9907080B), (.32, 0x8007080B), (.65, 0x1F07080B), (1, 0x0007080B)));
+        Children.Add(Gradient(new(.5, 0), new(.5, 1), (.4, 0x0007080B), (.66, 0xD907080B), (.82, 0xFF090A0D)));
+
+        _title = new TextBlock { MaxLines = 2, TextWrapping = TextWrapping.Wrap,
+            FontWeight = Microsoft.UI.Text.FontWeights.Bold, TextTrimming = TextTrimming.CharacterEllipsis };
+        _summary = new TextBlock { MaxLines = 2, TextWrapping = TextWrapping.Wrap,
+            TextTrimming = TextTrimming.CharacterEllipsis };
+        _details = new Button
+        {
+            Content = "详情", Background = Paint(0xFFF8F8F8), Foreground = Paint(0xFF141414),
+            HorizontalAlignment = HorizontalAlignment.Left,
+        };
+        _details.Click += (_, _) => _current?.OpenDetails();
+        _copy = new StackPanel { VerticalAlignment = VerticalAlignment.Bottom };
+        _copy.Children.Add(_title);
+        _copy.Children.Add(_summary);
+        _copy.Children.Add(_details);
+        _hero = new Border { Child = _copy };
+        _rows = new StackPanel();
+        _rows.Children.Add(_hero);
+        foreach (var section in sections)
+        {
+            if (section.Posters.Count == 0) continue;
+            var cards = new LegacyPoster[section.Posters.Count];
+            for (int i = 0; i < cards.Length; i++)
+            {
+                var model = section.Posters[i];
+                cards[i] = model.Tile with { Preview = () =>
+                {
+                    UpdateSpotlight(model.Spotlight);
+                    model.Tile.Preview?.Invoke();
+                } };
+            }
+            _rows.Children.Add(new LegacyMediaPosterRail(section.Heading, cards));
+        }
+        Children.Add(new ScrollViewer
+        {
+            Content = _rows, IsTabStop = false, VerticalScrollMode = ScrollMode.Enabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
+            HorizontalScrollMode = ScrollMode.Disabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+        });
+        UpdateSpotlight(initial);
+        SizeChanged += (_, _) => SetViewport();
+    }
+
+    private void UpdateSpotlight(LegacyHomeSpotlight value)
+    {
+        if (ReferenceEquals(_current, value)) return;
+        _current = value;
+        _title.Text = value.Title;
+        _summary.Text = value.Summary ?? string.Empty;
+        _summary.Visibility = string.IsNullOrEmpty(value.Summary) ? Visibility.Collapsed : Visibility.Visible;
+        _wallpaper.ImageSource = value.Backdrop;
+        _backdrop.Background = value.Backdrop is null ? value.Fallback : _wallpaper;
+    }
+
+    private void SetViewport()
+    {
+        var scale = ShellLayout.Scale(XamlRoot?.Size.Width ?? ActualWidth);
+        _rows.Margin = new Thickness(176 * scale, 0, 0, 24 * scale);
+        _rows.Spacing = 36 * scale;
+        _hero.MinHeight = Math.Clamp(ActualHeight * .68, 600 * scale, 1100 * scale);
+        _hero.Padding = new Thickness(0, 72 * scale, 76 * scale, 56 * scale);
+        _copy.Spacing = 20 * scale;
+        _copy.MaxWidth = Math.Max(0, Math.Min(900 * scale, ActualWidth - 252 * scale));
+        _copy.HorizontalAlignment = HorizontalAlignment.Left;
+        _title.FontSize = 72 * scale;
+        _summary.FontSize = 22 * scale;
+        _details.Height = 70 * scale;
+        _details.CornerRadius = new CornerRadius(35 * scale);
+        _details.Padding = new Thickness(28 * scale, 0, 28 * scale, 0);
+    }
+
+    private static Border Gradient(Point from, Point to, params (double Offset, uint Argb)[] stops)
+    {
+        var brush = new LinearGradientBrush { StartPoint = from, EndPoint = to };
+        foreach (var (offset, argb) in stops)
+            brush.GradientStops.Add(new GradientStop { Offset = offset, Color = ColorOf(argb) });
+        return new Border { Background = brush, IsHitTestVisible = false };
+    }
+
+    private static Windows.UI.Color ColorOf(uint argb) =>
+        Windows.UI.Color.FromArgb((byte)(argb >> 24), (byte)(argb >> 16), (byte)(argb >> 8), (byte)argb);
+
+    private static SolidColorBrush Paint(uint argb) => new(ColorOf(argb));
+}
