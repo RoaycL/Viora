@@ -8,6 +8,7 @@ using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Windows.Foundation;
 using Windows.System;
 
@@ -106,8 +107,29 @@ internal sealed partial class ShellWindow
             throw new InvalidOperationException("The owned pointer probe did not start on the artless default row.");
 
         var card = buttons[2];
-        var point = card.TransformToVisual(_root).TransformPoint(new Point(card.ActualWidth / 2, card.ActualHeight / 3));
+        // The previous keyboard check brought row 0 into view. Keep its focus
+        // but expose the target before simulating real input on the scroll viewport.
+        card.StartBringIntoView(new BringIntoViewOptions
+        {
+            AnimationDesired = false, HorizontalAlignmentRatio = .5, VerticalAlignmentRatio = .5,
+        });
+        Point point = default, secondMotion = default;
+        bool HitsCard(Point probe) => VisualTreeHelper.FindElementsInHostCoordinates(probe, _root)
+            .Take(1).Any(hit => IsDescendant(hit, card));
+        await wait("hittable same-title card in the clipped Home viewport", () =>
+        {
+            var transform = card.TransformToVisual(_root);
+            foreach (double y in new[] { .25, .4, .55, .7 })
+            {
+                point = transform.TransformPoint(new Point(card.ActualWidth * .4, card.ActualHeight * y));
+                secondMotion = transform.TransformPoint(new Point(card.ActualWidth * .45, card.ActualHeight * y));
+                if (HitsCard(point) && HitsCard(secondMotion)) return true;
+            }
+            return false;
+        });
         MoveFixtureHomePointer(point);
+        await Task.Delay(35); // subsequent OS motion within the same card, not just entry
+        MoveFixtureHomePointer(secondMotion);
         await wait("real pointer move inside the same-title Home card", () => ReferenceEquals(preview.PointerRegion, card));
         var enteredAt = preview.PointerChangedAt;
         if (!ReferenceEquals(preview.Applied?.Target, first) ||
