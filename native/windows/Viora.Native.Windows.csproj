@@ -37,6 +37,8 @@
              CopyToPublishDirectory="PreserveNewest" />
     <Content Include="../../assets/images/app_icon.png" Link="Assets/Images/app_icon.png"
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="../../assets/icons/MaterialIcons-LICENSE.txt" Link="Assets/Icons/MaterialIcons-LICENSE.txt"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.2" />
   </ItemGroup>
   <!-- Some WinUI 2.7.2 resources are built but absent from the unpackaged SDK

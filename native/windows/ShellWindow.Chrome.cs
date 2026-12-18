@@ -8,20 +8,21 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.System;
 using Windows.UI;
 using Windows.UI.Text;
+using ShapePath = Microsoft.UI.Xaml.Shapes.Path;
 
 namespace Viora.WinUI;
 
 internal sealed partial class ShellWindow
 {
     private sealed class NavigationRow(ShellPage page, Button button, TextBlock label, StackPanel content,
-        Grid iconSlot, SymbolIcon icon, Viewbox glyph, ScaleTransform scale)
+        Grid iconSlot, ShapePath icon, Viewbox glyph, ScaleTransform scale)
     {
         internal ShellPage Page { get; } = page;
         internal Button Button { get; } = button;
         internal TextBlock Label { get; } = label;
         internal StackPanel Content { get; } = content;
         internal Grid IconSlot { get; } = iconSlot;
-        internal SymbolIcon Icon { get; } = icon;
+        internal ShapePath Icon { get; } = icon;
         internal Viewbox Glyph { get; } = glyph;
         internal ScaleTransform Scale { get; } = scale;
         internal bool Hovered { get; set; }
@@ -103,11 +104,11 @@ internal sealed partial class ShellWindow
         _logoRow.Children.Add(_logoSlot);
         _logoRow.Children.Add(_logoWordmark);
         _pages.Children.Add(_logoRow);
-        AddPage(_pages, ShellPage.Home, Symbol.Home, style);
-        AddPage(_pages, ShellPage.Library, Symbol.Library, style);
-        AddPage(_pages, ShellPage.Favorites, Symbol.Favorite, style);
-        AddPage(_pages, ShellPage.History, Symbol.Clock, style);
-        AddPage(_pages, ShellPage.Downloads, Symbol.Download, style);
+        AddPage(_pages, ShellPage.Home, style);
+        AddPage(_pages, ShellPage.Library, style);
+        AddPage(_pages, ShellPage.Favorites, style);
+        AddPage(_pages, ShellPage.History, style);
+        AddPage(_pages, ShellPage.Downloads, style);
         navGrid.Children.Add(new ScrollViewer
         {
             Content = _pages, HorizontalContentAlignment = HorizontalAlignment.Stretch,
@@ -116,7 +117,7 @@ internal sealed partial class ShellWindow
         var bottom = new StackPanel();
         _railRule.Background = Brush(ShellLayout.RailRule);
         bottom.Children.Add(_railRule);
-        AddPage(bottom, ShellPage.Settings, Symbol.Setting, style);
+        AddPage(bottom, ShellPage.Settings, style);
         Grid.SetRow(bottom, 1);
         navGrid.Children.Add(bottom);
         _rail.Child = navGrid;
@@ -146,11 +147,13 @@ internal sealed partial class ShellWindow
         _top.Children.Add(_search);
     }
 
-    private void AddPage(Panel parent, ShellPage page, Symbol symbol, Style style)
+    private void AddPage(Panel parent, ShellPage page, Style style)
     {
         var label = new TextBlock { Text = ShellLayout.Label(page), VerticalAlignment = VerticalAlignment.Center };
         var row = new StackPanel { Orientation = Orientation.Horizontal };
-        var icon = new SymbolIcon(symbol);
+        // Released Flutter chooses its glyph by page, not by selection/focus.
+        var template = (DataTemplate)Application.Current.Resources[$"VioraRail{page}"];
+        var icon = (ShapePath)template.LoadContent();
         var glyph = new Viewbox { Child = icon, HorizontalAlignment = HorizontalAlignment.Center };
         var iconSlot = new Grid();
         iconSlot.Children.Add(glyph);
@@ -225,7 +228,7 @@ internal sealed partial class ShellWindow
         bool active = nav.Page == _selected;
         bool focused = nav.Hovered || (_keyboard && nav.Button.FocusState != FocusState.Unfocused);
         nav.Button.Background = focused ? White : active ? RailSelected : Neutral;
-        nav.Label.Foreground = nav.Icon.Foreground = focused ? RailFocusInk : active ? White : RailIdleInk;
+        nav.Label.Foreground = nav.Icon.Fill = focused ? RailFocusInk : active ? White : RailIdleInk;
         nav.Label.FontFamily = active ? ChromeBold : BodyFont;
         nav.Scale.ScaleX = nav.Scale.ScaleY = focused ? ShellLayout.RailFocusScale : 1;
     }

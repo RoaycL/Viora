@@ -666,7 +666,20 @@ internal sealed partial class ShellWindow : Window
             if (window.CatalogStopReport is not null) _reloadResume?.Invoke();
 #endif
             Activate();
-            FocusContent(FocusState.Programmatic);
+            if (FocusContent(FocusState.Programmatic) && _selected == ShellPage.Home &&
+                _homeRows is { } rows && _lastContent is Control card &&
+                (FindCard(rows.Added, card) >= 0 || FindCard(rows.Recent, card) >= 0))
+            {
+                // Playing adds a Recent shelf above Added. An already-focused
+                // card does not automatically scroll back into the viewport.
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (!_exiting && _playerWindow is null && _selected == ShellPage.Home &&
+                        ReferenceEquals(_homeRows, rows) && ReferenceEquals(_lastContent, card) &&
+                        _root.XamlRoot is { } root && ReferenceEquals(FocusManager.GetFocusedElement(root), card))
+                        card.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
+                });
+            }
         };
         return window;
     }
