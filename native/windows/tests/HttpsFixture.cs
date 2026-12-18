@@ -39,6 +39,7 @@ sealed partial class Fixture : IAsyncDisposable
     private X509Certificate2 _leaf;
     private readonly ConcurrentQueue<Func<HttpContext, Task>> _steps = new();
     private int _unexpected;
+    private int _noDispatch;
     private Func<HttpContext, Task>? _fallback;
 
     internal void SetFallback(Func<HttpContext, Task>? fallback) => Volatile.Write(ref _fallback, fallback);
@@ -70,7 +71,11 @@ sealed partial class Fixture : IAsyncDisposable
             if (!_steps.TryDequeue(out var step))
             {
                 var fallback = Volatile.Read(ref _fallback);
-                if (fallback is null) Unexpected(ctx);
+                if (fallback is null)
+                {
+                    Interlocked.Increment(ref _noDispatch);
+                    Unexpected(ctx);
+                }
                 else await fallback(ctx);
                 return;
             }
@@ -122,8 +127,9 @@ sealed partial class Fixture : IAsyncDisposable
 
     internal void Verify()
     {
-        if (!_steps.IsEmpty || Volatile.Read(ref _unexpected) != 0)
-            throw new InvalidOperationException("Incorrect HTTPS route, headers, body or dispatch count.");
+        int pending = _steps.Count, rejected = Volatile.Read(ref _unexpected), noDispatch = Volatile.Read(ref _noDispatch);
+        if (pending != 0 || rejected != 0)
+            throw new InvalidOperationException($"Incorrect HTTPS fixture exchange: pending={pending}, rejected={rejected}, withoutHandler={noDispatch}.");
     }
 
     public async ValueTask DisposeAsync()
