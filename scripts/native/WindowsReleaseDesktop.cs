@@ -878,7 +878,11 @@ public static partial class WindowsReleaseDesktop
         for (int i = 1; i <= 4; i++)
             if (!OwnsLibraryPoint(window, pid, startX + (endX - startX) * i / 4, y))
                 throw new InvalidOperationException("The timeline drag path was not completely owned.");
-        if (!SetCursorPos(startX, y) || !OwnsLibraryPoint(window, pid, startX, y))
+        SendTimelineMove(window, pid, startX, y);
+        System.Threading.Thread.Sleep(55);
+        Point cursor;
+        if (!GetCursorPos(out cursor) || Math.Abs(cursor.X - startX) > 1 || Math.Abs(cursor.Y - y) > 1 ||
+            !OwnsLibraryPoint(window, pid, cursor.X, cursor.Y))
             throw new InvalidOperationException("Cannot position the pointer over the exact owned timeline.");
         int abi = Marshal.SizeOf(typeof(Input));
         if (IntPtr.Size != 8 || abi != 40) throw new InvalidOperationException("Unexpected pointer ABI.");
@@ -892,8 +896,7 @@ public static partial class WindowsReleaseDesktop
             for (int i = 1; i <= 4; i++)
             {
                 int target = startX + (endX - startX) * i / 4;
-                if (!OwnsLibraryPoint(window, pid, target, y) || !SetCursorPos(target, y))
-                    throw new InvalidOperationException("Owned playback timeline changed during the drag.");
+                SendTimelineMove(window, pid, target, y);
                 System.Threading.Thread.Sleep(55);
             }
         }
@@ -903,6 +906,25 @@ public static partial class WindowsReleaseDesktop
             if (SendInput(1, new[] { up }, abi) != 1)
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "Owned timeline release failed.");
         }
+    }
+
+    private static void SendTimelineMove(IntPtr window, int pid, int x, int y)
+    {
+        int left = GetSystemMetrics(76), top = GetSystemMetrics(77);
+        int width = GetSystemMetrics(78), height = GetSystemMetrics(79);
+        int abi = Marshal.SizeOf(typeof(Input));
+        if (IntPtr.Size != 8 || abi != 40 || width <= 0 || height <= 0 ||
+            x < left || x >= (long)left + width || y < top || y >= (long)top + height ||
+            !OwnsLibraryPoint(window, pid, x, y))
+            throw new InvalidOperationException("The timeline motion was not over the exact owned player.");
+        var move = new Input { Data = new InputData { Mouse = new MouseData
+        {
+            X = (int)((((long)x - left) * 65536 + width / 2L) / width),
+            Y = (int)((((long)y - top) * 65536 + height / 2L) / height),
+            Flags = 0x8000 | 0x4000 | 0x2000 | 1,
+        } } };
+        if (SendInput(1, new[] { move }, abi) != 1)
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Owned timeline mouse movement failed.");
     }
 
     private static Input KeyboardInput(ushort key, bool up, bool extended = false)

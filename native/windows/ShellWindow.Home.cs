@@ -15,7 +15,8 @@ internal sealed partial class ShellWindow
 
     private sealed record WelcomePage(ScrollViewer Scroll, Grid Hero, StackPanel Copy, Border Badge,
         TextBlock Tag, TextBlock Title, TextBlock Description, StackPanel Actions, WelcomeAction Add,
-        WelcomeAction Tmdb, StackPanel Local, TextBlock LocalLabel, Button Open);
+        WelcomeAction Tmdb, StackPanel Offline, TextBlock OfflineTitle, TextBlock OfflineNote,
+        StackPanel Local, TextBlock LocalLabel, Button Open);
 
     private WelcomePage? _welcome;
     private readonly Grid _welcomeBackdrop = new() { IsHitTestVisible = false, Visibility = Visibility.Collapsed };
@@ -101,10 +102,27 @@ internal sealed partial class ShellWindow
         copy.Children.Add(actions);
         hero.Children.Add(copy);
 
-        // Keep the existing real local player and Home command. Neither is an
-        // ersatz stable server action or a pre-populated media recommendation.
-        var local = new StackPanel();
-        var localLabel = new TextBlock { Text = "本地播放", FontFamily = BodyFont, Foreground = Secondary };
+        // v0.17.8 shows the first recommendation's unconfigured status here,
+        // not a row of placeholder films. This preview has no TMDB editor.
+        var offline = new StackPanel();
+        var offlineTitle = new TextBlock
+        {
+            Text = "正在热映", FontFamily = ChromeBold, Foreground = White, TextWrapping = TextWrapping.Wrap,
+        };
+        var offlineNote = new TextBlock
+        {
+            Text = "配置 TMDB 后显示（原生预览尚未接入）",
+            FontFamily = BodyFont, Foreground = Secondary, TextWrapping = TextWrapping.Wrap,
+        };
+        offline.Children.Add(offlineTitle);
+        offline.Children.Add(offlineNote);
+
+        // Keep the real local action distinctly labeled; no fake settings action.
+        var local = new StackPanel { Orientation = Orientation.Horizontal };
+        var localLabel = new TextBlock
+        {
+            Text = "本地播放", FontFamily = BodyFont, Foreground = Secondary, VerticalAlignment = VerticalAlignment.Center,
+        };
         var open = new Button { Content = "打开视频", FontFamily = BodyFont };
         open.Click += (_, _) => OpenPlayer();
         AddAccelerator(open, VirtualKey.O, VirtualKeyModifiers.Control, () => OpenPlayer());
@@ -112,13 +130,15 @@ internal sealed partial class ShellWindow
         local.Children.Add(open);
         var stack = new StackPanel();
         stack.Children.Add(hero);
+        stack.Children.Add(offline);
         stack.Children.Add(local);
         var scroll = new ScrollViewer
         {
             Content = stack, HorizontalContentAlignment = HorizontalAlignment.Stretch,
             HorizontalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
         };
-        _welcome = new WelcomePage(scroll, hero, copy, badge, tag, title, description, actions, add, tmdb, local, localLabel, open);
+        _welcome = new WelcomePage(scroll, hero, copy, badge, tag, title, description, actions, add, tmdb,
+            offline, offlineTitle, offlineNote, local, localLabel, open);
         _view.Children.Add(scroll);
         MountHomeRows(stack);
         _pageFocus = add.Button;
@@ -191,9 +211,18 @@ internal sealed partial class ShellWindow
         SizeAction(home.Add, large: true);
         SizeAction(home.Tmdb, large: false);
 
-        home.Local.Margin = new Thickness(0, 24 * s, 0, 40 * s);
-        home.Local.Spacing = 8 * s;
-        home.LocalLabel.FontSize = ShellHomeLayout.Body * s;
+        // Reserve the old action origin, but let system text scaling grow the section as needed.
+        home.Offline.MinHeight = ShellHomeLayout.OfflineActionTop * s;
+        home.Offline.Padding = new Thickness(0, ShellHomeLayout.OfflineStatusTop * s, 0, ShellHomeLayout.OfflineStatusTop * s);
+        home.OfflineTitle.FontSize = ShellHomeLayout.OfflineStatusTitle * s;
+        home.OfflineTitle.Margin = new Thickness(0, 0, 0, ShellHomeLayout.OfflineStatusGap * s);
+        home.OfflineNote.FontSize = ShellHomeLayout.OfflineStatusNote * s;
+        home.Local.Margin = new Thickness(0, 0, 0, 40 * s);
+        home.Local.Spacing = 14 * s;
+        home.LocalLabel.FontSize = ShellHomeLayout.OfflineStatusNote * s;
+        home.Open.MinHeight = ShellHomeLayout.OfflineActionHeight * s;
+        home.Open.CornerRadius = new CornerRadius(ShellHomeLayout.OfflineActionHeight * s / 2);
+        home.Open.FontSize = ShellHomeLayout.Body * s;
         LayoutHomeRows(s);
 
         void SetGlow(RadialGradientBrush brush, double x, double y, double radius)

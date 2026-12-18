@@ -160,6 +160,7 @@ internal sealed partial class ShellWindow : Window
         _selected = page;
         _view.Children.Clear();
         _welcome = null;
+        _libraryChrome = null;
         _homeRows = null;
         _settings = null;
         _lastContent = null;
@@ -169,7 +170,7 @@ internal sealed partial class ShellWindow : Window
         _subtitles.Clear();
         _preferenceNotice = null;
         _seekImportButton = null;
-        if (page is not (ShellPage.Home or ShellPage.Settings))
+        if (page is not (ShellPage.Home or ShellPage.Settings or ShellPage.Library))
             _view.Children.Add(new TextBlock { Text = ShellLayout.Label(page), FontFamily = BodyFont, Foreground = White, FontSize = 40 });
         _pageFocus = null;
         if (page == ShellPage.Home)
@@ -326,7 +327,7 @@ internal sealed partial class ShellWindow : Window
     private void ShowLocalLibrary()
     {
         var add = new Button { Content = "添加本地视频", FontFamily = BodyFont, IsEnabled = !_choosingLibraryFile };
-        _pageFocus = AddServerDrafts();
+        _pageFocus = MountLibraryChrome();
         _localLibraryAdd = add;
         _view.Children.Add(add);
         _view.Children.Add(new TextBlock
@@ -785,6 +786,7 @@ internal sealed partial class ShellWindow : Window
         _view.Margin = new Thickness(left, _welcome is null ? ShellLayout.PageTop * s : 0, ShellLayout.SafeRight * s, 0);
         LayoutWelcome(s);
         LayoutSettings(s);
+        LayoutLibraryChrome(s);
 #if DEBUG
         if (_searchScroll is { } search)
             search.MaxHeight = Math.Max(100, _root.ActualHeight - _view.Margin.Top - 285);

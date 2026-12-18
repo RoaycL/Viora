@@ -13,7 +13,7 @@ internal sealed partial class ShellWindow
     private readonly ProviderDraftStore _providerDrafts;
     private bool _draftDialogOpen;
 
-    private Button AddServerDrafts()
+    private Button AddServerDrafts(Grid header, Action<int?> showDraftCount)
     {
         var section = new StackPanel { Spacing = 8 };
         var add = new Button
@@ -28,7 +28,9 @@ internal sealed partial class ShellWindow
         };
         AutomationProperties.SetLiveSetting(status, AutomationLiveSetting.Polite);
         var items = new StackPanel { Spacing = 4 };
-        section.Children.Add(add);
+        AutomationProperties.SetName(add, "添加服务器");
+        Grid.SetColumn(add, 1);
+        header.Children.Add(add);
         section.Children.Add(status);
         var scroll = new ScrollViewer
         {
@@ -48,6 +50,7 @@ internal sealed partial class ShellWindow
                 var drafts = await Task.Run(_providerDrafts.Read);
                 if (!IsCurrent()) return;
                 items.Children.Clear();
+                showDraftCount(drafts.Count);
                 status.Text = drafts.Count >= ProviderDraftStore.Capacity
                     ? "服务器草稿已达上限。仍可编辑已保存的草稿。"
                     : feedback ?? "仅保存服务器类型与显示名称，不连接服务器。";
@@ -85,6 +88,7 @@ internal sealed partial class ShellWindow
             {
                 if (!IsCurrent()) return;
                 items.Children.Clear();
+                showDraftCount(null);
                 status.Text = "无法读取服务器草稿，未修改原文件。请检查应用数据目录后重新进入资源库。";
             }
         }

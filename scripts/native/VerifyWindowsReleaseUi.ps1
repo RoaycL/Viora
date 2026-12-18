@@ -1165,8 +1165,8 @@ try {
         Select-OwnedFile $shell $initial $sample -HomePlaybackFixture
         $null = Wait-For 'exact synthetic fixture added in native Library' 6000 { Get-LocalLibraryRow $sampleName }
 
-        $home = Wait-For 'native Home navigation after explicit fixture addition' 5000 { Get-Control $shellUi $button '首页' }
-        Activate-Button 'native Home after explicit Library addition' $shell $home
+        $homeShelfTab = Wait-For 'native Home navigation after explicit fixture addition' 5000 { Get-Control $shellUi $button '首页' }
+        Activate-Button 'native Home after explicit Library addition' $shell $homeShelfTab
         $open = Wait-For 'visible Home Open Video before Down' 5000 { Get-Control $shellUi $button '打开视频' }
         $added = Wait-For 'first native Home Added row and exact fixture card' 5000 {
             if (Get-Control $shellUi $text '本次添加 · 本地') { Get-OwnedHomeShelfCard Added $sampleName }
@@ -1346,7 +1346,15 @@ try {
             $y = [int]($bar.Top + $bar.Height / 2)
             $target = [int]($bar.Left + 8 + $travel * 0.31)
             [WindowsReleaseDesktop]::DragOwnedTimeline($player, $appPid, $x, $target, $y)
-            Wait-Color 'G' 5000
+            try { Wait-Color 'G' 5000 }
+            catch {
+                try {
+                    $afterDrag = $range.Current
+                    Write-Host ("Release UI: owned slider ratio after drag={0:0.000}; elapsed fixture feedback unavailable" -f
+                        (($afterDrag.Value - $afterDrag.Minimum) / ($afterDrag.Maximum - $afterDrag.Minimum)))
+                } catch {}
+                throw
+            }
             Assert-Stationary 'G' 3450
             Write-Host 'VIORA_LOCAL_OVERLAY: actual pause, slider seek, and mouse drag verified'
             Save-LocalOverlayEvidence $player $appPid

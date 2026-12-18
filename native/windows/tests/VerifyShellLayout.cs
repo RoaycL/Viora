@@ -41,6 +41,15 @@ Near(ShellHomeLayout.CopyWidth * desktop, 700, "welcome copy width");
 Near(ShellHomeLayout.Title * desktop, 80, "welcome display font");
 double minimum = ShellLayout.Scale(960);
 Near(ShellHomeLayout.HeroHeight(540, minimum) - ShellHomeLayout.ButtonBottom * minimum, 333.6, "welcome anchor at 960×540");
+Near(ShellHomeLayout.HeroHeight(540, minimum) + ShellHomeLayout.OfflineStatusTop * minimum, 374.4,
+    "first offline section heading at 960×540");
+Near(ShellHomeLayout.HeroHeight(540, minimum) + ShellHomeLayout.OfflineActionTop * minimum, 439.2,
+    "real local action occupies the first offline row action mark");
+Near(ShellHomeLayout.HeroHeight(900, desktop) + ShellHomeLayout.OfflineStatusTop * desktop, 4344d / 7,
+    "first offline section heading at 1600×900");
+Check(ShellHomeLayout.HeroHeight(540, minimum) +
+    (ShellHomeLayout.OfflineActionTop + ShellHomeLayout.OfflineActionHeight) * minimum < 540,
+    "real local action remains inside the normal small viewport");
 Near(ShellHomeLayout.HeroHeight(250, minimum), 360, "welcome can scroll past a tiny viewport");
 Near(ShellHomeLayout.HeroHeight(1440, desktop), 5500d / 7, "welcome tall-window design maximum");
 Near((ShellHomeLayout.PrimaryHeight - ShellHomeLayout.SecondaryHeight) * desktop, 40d / 7, "welcome pill height difference");
