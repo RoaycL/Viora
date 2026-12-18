@@ -1,6 +1,7 @@
 #if DEBUG
 using System;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -16,6 +17,8 @@ public partial class App
     private async void VerifyCaptionLayout()
     {
         Window? host = null;
+        IntPtr hwnd = IntPtr.Zero;
+        bool subclass = false;
         try
         {
             if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true" ||
@@ -38,6 +41,9 @@ public partial class App
             surface.Children.Add(rail);
             host = new Window { Title = "Viora synthetic caption layout", Content = surface };
             _window = host;
+            hwnd = WinRT.Interop.WindowNative.GetWindowHandle(host);
+            subclass = CaptionAllowFixtureBounds(hwnd, CaptionFixtureBounds, 1, 0);
+            if (!subclass) throw new InvalidOperationException("CAPTION_PROBE_NATIVE_SIZING");
             host.Activate();
 
             var elements = (StackPanel)((ScrollViewer)((StackPanel)rail.Children[0]).Children[1]).Content;
@@ -49,7 +55,16 @@ public partial class App
                 bool sized = false;
                 for (int attempt = 0; attempt < 5; attempt++)
                 {
-                    host.AppWindow.ResizeClient(new SizeInt32(requestedWidth, requestedHeight));
+                    var outerPx = host.AppWindow.Size;
+                    var clientPx = host.AppWindow.ClientSize;
+                    int clientDecorationW = outerPx.Width - clientPx.Width;
+                    int clientDecorationH = outerPx.Height - clientPx.Height;
+                    // Only the owned HWND is resized. Our private test subclass
+                    // allows layout wider than the hosted runner's 1024px display.
+                    if (!CaptionResizeOwnedWindow(hwnd, IntPtr.Zero, 0, 0,
+                        requestedWidth + clientDecorationW, requestedHeight + clientDecorationH,
+                        0x0016 /* NOSENDCHANGING absent; NOMOVE | NOZORDER | NOACTIVATE */))
+                        throw new InvalidOperationException("CAPTION_PROBE_NATIVE_RESIZE");
                     await Task.Delay(250);
                     Size measured = rail.XamlRoot!.Size;
                     if (Math.Abs(measured.Width - width) < 1 && Math.Abs(measured.Height - height) < 1)
@@ -101,6 +116,7 @@ public partial class App
         }
         finally
         {
+            if (subclass) CaptionRemoveFixtureBounds(hwnd, CaptionFixtureBounds, 1);
             host?.Close();
             Exit();
         }
@@ -116,5 +132,45 @@ public partial class App
             throw new TimeoutException(problem);
         }
     }
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate IntPtr CaptionNativeSubclass(IntPtr hwnd, uint message, UIntPtr wparam, IntPtr lparam,
+        nuint id, nuint state);
+
+    private static readonly CaptionNativeSubclass CaptionFixtureBounds = KeepCaptionWindowLargeEnough;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CaptionPoint { internal int X, Y; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CaptionMinMax
+    {
+        internal CaptionPoint Reserved, MaxSize, MaxPosition, MinTrackSize, MaxTrackSize;
+    }
+
+    private static IntPtr KeepCaptionWindowLargeEnough(IntPtr hwnd, uint message, UIntPtr wparam, IntPtr lparam,
+        nuint id, nuint state)
+    {
+        var result = CaptionDefaultProc(hwnd, message, wparam, lparam);
+        if (message == 0x0024 && lparam != IntPtr.Zero) // WM_GETMINMAXINFO
+        {
+            var limits = Marshal.PtrToStructure<CaptionMinMax>(lparam);
+            limits.MaxTrackSize.X = Math.Max(limits.MaxTrackSize.X, 4096);
+            limits.MaxTrackSize.Y = Math.Max(limits.MaxTrackSize.Y, 4096);
+            Marshal.StructureToPtr(limits, lparam, false);
+        }
+        return result;
+    }
+
+    [DllImport("comctl32.dll", EntryPoint = "SetWindowSubclass", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CaptionAllowFixtureBounds(IntPtr hwnd, CaptionNativeSubclass callback, nuint id, nuint state);
+    [DllImport("comctl32.dll", EntryPoint = "RemoveWindowSubclass", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CaptionRemoveFixtureBounds(IntPtr hwnd, CaptionNativeSubclass callback, nuint id);
+    [DllImport("comctl32.dll", EntryPoint = "DefSubclassProc", ExactSpelling = true)]
+    private static extern IntPtr CaptionDefaultProc(IntPtr hwnd, uint message, UIntPtr wparam, IntPtr lparam);
+    [DllImport("user32.dll", EntryPoint = "SetWindowPos", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CaptionResizeOwnedWindow(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
 }
 #endif
