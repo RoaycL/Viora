@@ -67,6 +67,7 @@ internal sealed partial class HttpsFixtureCatalog
 
 internal sealed partial class ShellWindow
 {
+    private const string FixtureRecentLibraryHeading = "最近入库";
     private HttpsFixtureCatalog.HomeSelection? _verifiedFixtureHome;
     private FixtureBackdrop? _fixtureBackdrop;
 
@@ -122,11 +123,11 @@ internal sealed partial class ShellWindow
             // The selected hero can add a verified backdrop after mount.
             cards[i] = new LegacyHomePoster(new LegacyPoster(entry.Label, null, null, fallback, null, Open,
                 Preview: () => SelectFixtureBackdrop(backdrop, index)),
-                new LegacyHomeSpotlight(entry.Label, null, null, fallback, Open));
+                new LegacyHomeSpotlight(entry.Label, null, null, fallback, Open, SourceBadge: FixtureRecentLibraryHeading));
         }
 
         var home = new LegacyPopulatedHomeSurface(cards[0].Spotlight,
-            [new LegacyHomeRail("最近添加", cards)], deferSpotlight: true);
+            [new LegacyHomeRail(FixtureRecentLibraryHeading, cards)], deferSpotlight: true);
         _syntheticCatalog = null;
         try
         {
@@ -319,6 +320,22 @@ internal sealed partial class ShellWindow
                 foreach (var child in OwnedCards(VisualTreeHelper.GetChild(node, i))) yield return child;
         }
 
+        static IEnumerable<TextBlock> MountedText(DependencyObject node)
+        {
+            if (node is TextBlock { IsLoaded: true, Visibility: Visibility.Visible, ActualWidth: > 0, ActualHeight: > 0 } text)
+                yield return text;
+            for (int i = 0; i < VisualTreeHelper.GetChildrenCount(node); i++)
+                foreach (var child in MountedText(VisualTreeHelper.GetChild(node, i))) yield return child;
+        }
+
+        static bool HasLegacyLibraryCopy(LegacyPopulatedHomeSurface surface)
+        {
+            var text = MountedText(surface).ToArray();
+            return text.Count(t => t.Text == "最近入库" && AutomationProperties.GetHeadingLevel(t) == AutomationHeadingLevel.Level2) == 1 &&
+                text.Count(t => t.Text == "最近入库" && AutomationProperties.GetAutomationId(t) == "HomeSpotlightSourceBadge") == 1 &&
+                !text.Any(t => t.Text == "最近添加");
+        }
+
         async Task WaitFor(string stage, Func<bool> ready)
         {
             var clock = System.Diagnostics.Stopwatch.StartNew();
@@ -350,6 +367,7 @@ internal sealed partial class ShellWindow
             ReferenceEquals(selection.Entries[0], selection.Entries[2]))
             throw new InvalidOperationException("Home did not preserve the exact admitted row order and identity.");
 
+        await WaitFor("legacy copy on the mounted catalog Home row and initial hero", () => HasLegacyLibraryCopy(home));
         if (_fixtureBackdrop is not { } preview || !selection.Entries[1].HasBackdrop ||
             !selection.Entries[2].HasBackdrop || !buttons[1].Focus(FocusState.Keyboard) ||
             !buttons[2].Focus(FocusState.Keyboard))
@@ -374,6 +392,8 @@ internal sealed partial class ShellWindow
             preview.Applied?.Artwork is not null && Pixel(artwork: true));
         if (!ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[2]))
             throw new InvalidOperationException("Backdrop publication stole focus from the selected card.");
+        if (!HasLegacyLibraryCopy(home))
+            throw new InvalidOperationException("Selecting the second same-title item lost the focused hero's legacy source badge.");
 
         Invoke(buttons[2]);
         await WaitFor("exact fixture Home detail", () => _populatedDetail is { IsLoaded: true } detail &&
@@ -399,6 +419,7 @@ internal sealed partial class ShellWindow
         Console.WriteLine("viora_https_winui_home_handoff=passed");
         Console.WriteLine("viora_https_winui_home_backdrop=passed");
         Console.WriteLine("viora_https_winui_home_timing=passed");
+        Console.WriteLine("viora_https_winui_home_legacy_copy=passed");
     }
 }
 #endif

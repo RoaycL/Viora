@@ -170,6 +170,7 @@ internal static class HttpsFixtureWindowCases
                 markers.Count(row => row == "viora_https_winui_artwork_loaded=passed") != (mode == "shell-smoke" ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_home_handoff=passed") != (homeOnly ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_home_backdrop=passed") != (homeOnly ? 1 : 0) ||
+                markers.Count(row => row == "viora_https_winui_home_legacy_copy=passed") != (homeOnly ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_home_pointer=passed") != (homeOnly ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_home_pointer_ownership=passed") != (homeOnly ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_shell_library=passed") != ((mode == "shell-smoke" || homeOnly) ? 1 : 0))
@@ -203,6 +204,7 @@ internal static class HttpsFixtureWindowCases
             string name = provider == 1 ? "emby" : "jellyfin";
             if (homeOnly)
             {
+                Console.WriteLine($"viora_https_winui_home_legacy_copy_{name}=passed");
                 Console.WriteLine($"viora_https_winui_home_pointer_{name}=passed");
                 Console.WriteLine($"viora_https_winui_home_pointer_ownership_{name}=passed");
             }

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Windows.Foundation;
@@ -8,7 +9,7 @@ using Windows.Foundation;
 namespace Viora.WinUI;
 
 internal sealed record LegacyHomeSpotlight(string Title, string? Summary,
-    ImageSource? Backdrop, Brush Fallback, Action OpenDetails);
+    ImageSource? Backdrop, Brush Fallback, Action OpenDetails, string? SourceBadge = null);
 internal sealed record LegacyHomePoster(LegacyPoster Tile, LegacyHomeSpotlight Spotlight);
 internal sealed record LegacyHomeRail(string Heading, IReadOnlyList<LegacyHomePoster> Posters);
 
@@ -19,6 +20,9 @@ internal sealed class LegacyPopulatedHomeSurface : Grid
 {
     private readonly Border _backdrop;
     private readonly Border _hero;
+    private readonly Border _sourceBadge;
+    private readonly TextBlock _sourceBadgeText;
+    private readonly StackPanel _heading;
     private readonly TextBlock _title;
     private readonly TextBlock _summary;
     private readonly StackPanel _copy;
@@ -38,6 +42,13 @@ internal sealed class LegacyPopulatedHomeSurface : Grid
         Children.Add(Gradient(new(0, 0), new(1, 0), (0, 0x9907080B), (.32, 0x8007080B), (.65, 0x1F07080B), (1, 0x0007080B)));
         Children.Add(Gradient(new(.5, 0), new(.5, 1), (.4, 0x0007080B), (.66, 0xD907080B), (.82, 0xFF090A0D)));
 
+        _sourceBadgeText = new TextBlock { CharacterSpacing = 50 };
+        _sourceBadge = new Border
+        {
+            Background = Paint(0x24FFFFFF), Child = _sourceBadgeText,
+            HorizontalAlignment = HorizontalAlignment.Left, IsHitTestVisible = false,
+        };
+        AutomationProperties.SetAutomationId(_sourceBadgeText, "HomeSpotlightSourceBadge");
         _title = new TextBlock { MaxLines = 2, TextWrapping = TextWrapping.Wrap,
             FontWeight = Microsoft.UI.Text.FontWeights.Bold, TextTrimming = TextTrimming.CharacterEllipsis };
         _summary = new TextBlock { MaxLines = 2, TextWrapping = TextWrapping.Wrap,
@@ -49,7 +60,10 @@ internal sealed class LegacyPopulatedHomeSurface : Grid
         };
         _details.Click += (_, _) => _current?.OpenDetails();
         _copy = new StackPanel { VerticalAlignment = VerticalAlignment.Bottom };
-        _copy.Children.Add(_title);
+        _heading = new StackPanel();
+        _heading.Children.Add(_sourceBadge);
+        _heading.Children.Add(_title);
+        _copy.Children.Add(_heading);
         _copy.Children.Add(_summary);
         _copy.Children.Add(_details);
         _hero = new Border { Child = _copy };
@@ -144,6 +158,8 @@ internal sealed class LegacyPopulatedHomeSurface : Grid
     {
         if (ReferenceEquals(_current, value)) return;
         _current = value;
+        _sourceBadgeText.Text = value.SourceBadge ?? string.Empty;
+        _sourceBadge.Visibility = string.IsNullOrEmpty(value.SourceBadge) ? Visibility.Collapsed : Visibility.Visible;
         _title.Text = value.Title;
         _summary.Text = value.Summary ?? string.Empty;
         _summary.Visibility = string.IsNullOrEmpty(value.Summary) ? Visibility.Collapsed : Visibility.Visible;
@@ -167,6 +183,11 @@ internal sealed class LegacyPopulatedHomeSurface : Grid
         _copy.Spacing = 20 * scale;
         _copy.MaxWidth = Math.Max(0, Math.Min(900 * scale, ActualWidth - 252 * scale));
         _copy.HorizontalAlignment = HorizontalAlignment.Left;
+        // v0.17.8: the source chip sits above the title, not in the card caption.
+        _heading.Spacing = (_hero.MinHeight < 740 * scale ? 16 : 22) * scale;
+        _sourceBadge.Padding = new Thickness(12 * scale, 4 * scale, 12 * scale, 4 * scale);
+        _sourceBadge.CornerRadius = new CornerRadius(6 * scale);
+        _sourceBadgeText.FontSize = 20 * scale;
         _title.FontSize = 72 * scale;
         _summary.FontSize = 22 * scale;
         _details.Height = 70 * scale;
