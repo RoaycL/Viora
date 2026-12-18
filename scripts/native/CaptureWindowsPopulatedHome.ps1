@@ -99,7 +99,9 @@ if ($Phase -ceq 'Prepare') {
                 {
                     int width = (int)Math.Round(bounds.Width);
                     int height = (int)Math.Round(bounds.Height);
-                    if ((width == 960 || width == 1600) && (height == 540 || height == 900))
+                    string request = System.IO.Path.Combine(proof, "native-viewport-requested");
+                    string? tag = System.IO.File.Exists(request) ? System.IO.File.ReadAllText(request) : null;
+                    if (tag is "960x540" or "1600x900")
                     {
                         var origin = shelf.TransformToVisual(content).TransformPoint(new Windows.Foundation.Point(0, 0));
                         var scale = ShellLayout.Scale(bounds.Width);
@@ -107,11 +109,11 @@ if ($Phase -ceq 'Prepare') {
                             0, scroll.ScrollableHeight);
                         double alphaAtMax = .45 * Math.Clamp(scroll.ScrollableHeight / (scale * 500), 0, 1);
                         string measure = string.Create(System.Globalization.CultureInfo.InvariantCulture,
-                            $"root={width}x{height} view={scroll.ViewportWidth:F2}x{scroll.ViewportHeight:F2} extent={scroll.ExtentHeight:F2} max={scroll.ScrollableHeight:F2} offset={scroll.VerticalOffset:F2} shelfTop={origin.Y:F2} shelfHeight={shelf.ActualHeight:F2} scale={scale:F5} legacyPlannedDip={planned:F2} legacyAlphaAtNativeMax={alphaAtMax:F5}");
+                            $"client={tag} root={bounds.Width:F2}x{bounds.Height:F2} view={scroll.ViewportWidth:F2}x{scroll.ViewportHeight:F2} extent={scroll.ExtentHeight:F2} max={scroll.ScrollableHeight:F2} offset={scroll.VerticalOffset:F2} shelfTop={origin.Y:F2} shelfHeight={shelf.ActualHeight:F2} scale={scale:F5} legacyPlannedDip={planned:F2} legacyAlphaAtNativeMax={alphaAtMax:F5}");
                         if (measure != lastMeasure)
                         {
                             lastMeasure = measure;
-                            System.IO.File.WriteAllText(System.IO.Path.Combine(proof, $"native-viewport-{width}x{height}"), measure);
+                            System.IO.File.WriteAllText(System.IO.Path.Combine(proof, $"native-viewport-{tag}"), measure);
                         }
                     }
                 }
@@ -230,6 +232,18 @@ function Save-OwnedPair([Diagnostics.Process]$Owner, [string]$Title, [string]$La
         }
         if (-not $exact) { throw "Exact viewport unavailable for $Label." }
         Start-Sleep -Milliseconds 650
+        $viewport = "$($size.w)x$($size.h)"
+        $request = Join-Path $sync 'native-viewport-requested'
+        $scratchRequest = "$request.tmp"
+        [IO.File]::WriteAllText($scratchRequest, $viewport)
+        Move-Item -LiteralPath $scratchRequest -Destination $request -Force
+        $measurementFile = Join-Path $sync "native-viewport-$viewport"
+        $observe = [Diagnostics.Stopwatch]::StartNew()
+        while (-not (Test-Path -LiteralPath $measurementFile -PathType Leaf) -and
+            $observe.Elapsed.TotalSeconds -lt 3) { Start-Sleep -Milliseconds 100 }
+        if (-not (Test-Path -LiteralPath $measurementFile -PathType Leaf)) {
+            throw 'No visible WinUI layout measurement for the verified client viewport.'
+        }
         $image = [WindowsExactEmptyHome]::Capture($win, $Owner.Id, $size.w, $size.h)
         $png = "$Label-home-populated-$($size.w)x$($size.h).png"
         $path = Join-Path $out $png
@@ -287,7 +301,7 @@ try {
             Save-OwnedPair $owner $nativeTitle 'winui-selected-zero' $nativeSha
             foreach ($viewport in '960x540','1600x900') {
                 $reading = [IO.File]::ReadAllText((Join-Path $sync "native-viewport-$viewport")).Trim()
-                if ($reading -cnotmatch '^root=[0-9xA-Za-z= .]+$') { throw 'Unexpected native viewport measure.' }
+                if ($reading -cnotmatch '^client=[0-9xA-Za-z= .]+$') { throw 'Unexpected native viewport measure.' }
                 Write-Host "VIORA_NATIVE_VIEWPORT_REFERENCE: $reading"
             }
             $nativeMeasured = [IO.File]::ReadAllText((Join-Path $sync 'winui-natural-scroll')).Trim()
