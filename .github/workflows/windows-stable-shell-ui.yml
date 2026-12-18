@@ -120,6 +120,25 @@ jobs:
             if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
             Remove-Item Env:VIORA_DEBUG_DETAIL_LAYOUT -ErrorAction SilentlyContinue
           }
+      - name: Verify the legacy detail route with the synthetic HTTPS catalog
+        if: ${{ matrix.scenario == 'HomeButton' }}
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          VIORA_DEBUG_DETAIL_HTTPS: '1'
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $app = Join-Path $env:RUNNER_TEMP 'viora-detail-debug/Viora.Native.Windows.exe'
+          dotnet run --file native/windows/tests/VerifyHttpsLogin.cs -- native/core/target/release/viora_core.dll native/fixtures/https-range-sample.mp4.gz.b64 --window $app |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($provider in @('emby', 'jellyfin')) {
+            $marker = "viora_https_winui_window_${provider}=passed"
+            if (@($smoke | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+              throw "Expected one exact hosted catalog/player result for $provider."
+            }
+          }
       - name: Keep both owned native detail captures
         if: ${{ matrix.scenario == 'HomeButton' }}
         uses: actions/upload-artifact@v6
