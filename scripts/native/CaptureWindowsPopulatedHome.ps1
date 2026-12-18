@@ -53,8 +53,8 @@ if ($Phase -ceq 'Prepare') {
 
     # Observe the stock Debug fixture only after existing focus and visible artwork assertions.
     # Write these source changes only to the otherwise untouched disposable checkouts.
-    $home = Join-Path $Native 'native\windows\HttpsFixtureCatalog.Home.cs'
-    $src = [IO.File]::ReadAllText($home, $utf8)
+    $homeSourceFile = Join-Path $Native 'native\windows\HttpsFixtureCatalog.Home.cs'
+    $src = [IO.File]::ReadAllText($homeSourceFile, $utf8)
     $src = Replace-Exact $src '        Invoke(buttons[2]);' @'
         if (System.Environment.GetEnvironmentVariable("VIORA_MATCHED_HOME_SYNC") is { } proof)
         {
@@ -72,7 +72,7 @@ if ($Phase -ceq 'Prepare') {
         }
         Invoke(buttons[2]);
 '@
-    [IO.File]::WriteAllText($home, $src, $utf8)
+    [IO.File]::WriteAllText($homeSourceFile, $src, $utf8)
     $cases = Join-Path $Native 'native\windows\tests\HttpsFixtureWindowCases.cs'
     $src = [IO.File]::ReadAllText($cases, $utf8)
     $src = Replace-Exact $src '        foreach (var (provider, mode) in cases)' @'
@@ -200,11 +200,11 @@ try {
     $nativeApp = Join-Path $Native 'native\windows\bin\x64\Debug\net10.0-windows10.0.26100.0\win-x64\Viora.Native.Windows.exe'
     if (-not (Test-Path -LiteralPath $nativeApp -PathType Leaf)) { throw 'Expected the exact native Debug fixture.' }
     $env:VIORA_MATCHED_HOME_SYNC = $sync
-    $args = @('run','--file','native/windows/tests/VerifyHttpsLogin.cs','--',
+    $fixtureArguments = @('run','--file','native/windows/tests/VerifyHttpsLogin.cs','--',
         'native/core/target/release/viora_core.dll','native/fixtures/https-range-sample.mp4.gz.b64','--window', ('"' + $nativeApp + '"'))
     $stdout = Join-Path $sync 'native.stdout'
     $stderr = Join-Path $sync 'native.stderr'
-    $options = @{ FilePath=(Get-Command dotnet).Source; ArgumentList=$args; PassThru=$true;
+    $options = @{ FilePath=(Get-Command dotnet).Source; ArgumentList=$fixtureArguments; PassThru=$true;
         WorkingDirectory=$Native; RedirectStandardOutput=$stdout; RedirectStandardError=$stderr }
     $controller = Start-Process @options
     try {
