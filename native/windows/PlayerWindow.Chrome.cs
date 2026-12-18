@@ -40,14 +40,25 @@ public sealed partial class PlayerWindow
         var layout = PlayerChrome.AtWidth(width);
         PlayerHeader.Margin = new Thickness(layout.HorizontalInset, layout.TopInset, layout.HorizontalInset, 0);
         PlayerNotice.Margin = new Thickness(layout.HorizontalInset, 0, layout.HorizontalInset, layout.NoticeBottom);
-        PlayerTitle.Margin = new Thickness(layout.TitleGap, 0, layout.TitleGap, 0);
+        PlayerTitle.Margin = new Thickness(layout.TitleLeadingGap, 0, layout.TitleTrailingGap, 0);
         PlayerTitle.FontSize = layout.TitleSize;
-        CloseButton.Width = CloseButton.Height = layout.TopButton;
+        LayoutHeaderIcon(CloseButton, layout);
+        LayoutHeaderIcon(PlayerFullscreen, layout);
+        LayoutHeaderIcon(PlayerAudio, layout);
+        LayoutHeaderIcon(PlayerCaptions, layout);
+        LayoutHeaderIcon(PlayerMore, layout);
         OpenButton.MinHeight = layout.TopButton;
         OpenButton.FontSize = PlayerClock.FontSize = Status.FontSize = ResumeNotice.FontSize = layout.StatusSize;
-        PlayerClock.Margin = new Thickness(layout.TitleGap, 0, 0, 0);
+        PlayerClock.Margin = new Thickness(layout.ClockLeadingGap, 0, 0, 0);
         PreviewScale.ScaleX = PreviewScale.ScaleY = layout.SeekPreviewScale;
         LayoutBottomChrome(layout);
+    }
+
+    private static void LayoutHeaderIcon(Button button, PlayerChrome layout)
+    {
+        button.Width = button.Height = layout.TopButton;
+        button.Margin = new Thickness(layout.TopButtonSideInset, 0, layout.TopButtonSideInset, 0);
+        button.Padding = new Thickness(0);
     }
 
     private void SetPlayerChromeTitle(LocalHistory.Video? video)

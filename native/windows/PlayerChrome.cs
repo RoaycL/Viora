@@ -5,8 +5,13 @@ namespace Viora.WinUI;
 /// <summary>Desktop player metrics from Viora v0.17.8's theme and PlayerOsd.</summary>
 internal readonly record struct PlayerChrome(
     double HorizontalInset, double TopInset, double TitleSize, double TopButton,
-    double TitleGap, double StatusSize, double NoticeBottom, double SeekPreviewScale)
+    double TitleLeadingGap, double StatusSize, double NoticeBottom, double SeekPreviewScale)
 {
+    // PlayerOsd: the icon inset is outside the button, not part of its hit area.
+    internal double TitleTrailingGap => 24 * SeekPreviewScale;
+    internal double ClockLeadingGap => 20 * SeekPreviewScale;
+    internal double TopButtonSideInset => 4 * SeekPreviewScale;
+
     internal double TimeColumn => 120 * SeekPreviewScale;
     internal double TimeText => 24 * SeekPreviewScale;
     internal double BottomRowGap => 14 * SeekPreviewScale;

@@ -365,6 +365,8 @@ jobs:
         run: dotnet run --file native/windows/tests/VerifyResume.cs
       - name: Check Windows shell layout tokens
         run: dotnet run --file native/windows/tests/VerifyShellLayout.cs
+      - name: Check Windows player chrome geometry
+        run: dotnet run --file native/windows/tests/VerifyPlayerChrome.cs
       - name: Check Windows local video library
         run: dotnet run --file native/windows/tests/VerifyLocalLibrary.cs
       - name: Check Windows local playback rate rules
