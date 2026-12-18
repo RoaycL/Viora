@@ -30,8 +30,8 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           repository: RoaycL/Viora
-          run-id: '50377623599'
-          artifact-ids: '17263780807'
+          run-id: '50384443353'
+          artifact-ids: '17265264838'
           path: ${{ runner.temp }}/frozen-native
           github-token: ${{ github.token }}
       - name: Measure original paired-view pixels only

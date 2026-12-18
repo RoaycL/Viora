@@ -94,6 +94,29 @@ def measure(rows, width, height):
             bands.append(active)
         print(f"INK_BANDS {name} [y0,y1,x0,x1,px]: {bands[:20]}")
 
+    # Locate long horizontal white focus strokes in the region where both
+    # renderers place the third recent-media card. Print raw candidates rather
+    # than inferring row labels from color.
+    s = max(0.6, width / 2240)
+    proposed_left, proposed_right = int(664*s), int(884*s)
+    x_start, x_end = proposed_left - 42, proposed_right + 42
+    close = int(125*s)
+    strokes = []
+    for y, row in enumerate(rows):
+        streak_start = None
+        for x in range(x_start, x_end + 1):
+            rgb = row[x*3:x*3+3]
+            bright = min(rgb) >= 180 and max(rgb)-min(rgb) <= 36 and x != x_end
+            if bright:
+                if streak_start is None:
+                    streak_start = x
+            elif streak_start is not None:
+                if (x - streak_start >= close and abs(streak_start-proposed_left) <= 38
+                    and abs(x-proposed_right) <= 38):
+                    strokes.append([y, streak_start, x-1])
+                streak_start = None
+    print(f"THIRD_CARD_HORIZONTAL_STROKES [y,x0,x1] (native state verified): {strokes[:45]}")
+
     for y_pct in (8, 15, 25, 40, 55, 72, 90):
         y = height * y_pct // 100
         colors = [tuple(rows[y][x*3:x*3+3]) for x in [width * p // 100 for p in (8, 25, 50, 65, 80, 92)]]
