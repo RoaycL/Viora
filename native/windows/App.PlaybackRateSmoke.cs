@@ -194,7 +194,7 @@ internal static class RateSmokeInput
     {
         int vk = (int)key;
         uint expected = vk switch { 0x4B => 'K', 0xDD => ']', 0xDC => '\\',
-            0x27 or 0x0D => 0u, // Right and Enter project no printable character.
+            0x27 => 0u, 0x0D => '\r', // Non-printing arrow and the Enter control code.
             _ => throw new ArgumentOutOfRangeException(nameof(key)) };
         RequireHostedProcess();
         uint thread = GetWindowThreadProcessId(window, out uint pid);
