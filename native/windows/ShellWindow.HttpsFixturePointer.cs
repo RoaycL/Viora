@@ -41,6 +41,7 @@ internal sealed partial class ShellWindow
                 // Real movement, not layout-driven Enter. This never asks
                 // WinUI for keyboard focus or triggers the card's button.
                 backdrop.Timing.SetActive(true);
+                backdrop.KeyboardOutsideCards = false;
                 backdrop.PointerMode = true;
                 backdrop.Timing.SetPointerMode(true);
                 backdrop.Timing.HoverEntered(target);
@@ -60,33 +61,49 @@ internal sealed partial class ShellWindow
         _root.AddHandler(UIElement.PointerMovedEvent, motion, handledEventsToo: true);
         _root.PointerExited += exit;
 
-        // Handle movement at the edge of a row too, when a real key is
-        // consumed without a GotFocus event. No input is marked handled here.
+        // At the shell, observe a real key even after focus moved to the
+        // sibling rail, or when movement was consumed without GotFocus.
         KeyEventHandler keyboard = (_, args) =>
         {
-            if (!backdrop.PointerMode || !CanPaintFixtureBackdrop(backdrop) ||
+            if ((!backdrop.PointerMode && !backdrop.KeyboardOutsideCards) || !CanPaintFixtureBackdrop(backdrop) ||
                 args.Key is not (VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down or
                     VirtualKey.Home or VirtualKey.End or VirtualKey.Tab)) return;
-            StopFixturePointerMode(backdrop);
             int index = Array.IndexOf(targets, FocusManager.GetFocusedElement(surface.XamlRoot) as Button);
-            if (index >= 0) SelectFixtureBackdrop(backdrop, index);
-            else AdvanceFixtureBackdrop(backdrop);
+            TransferFixtureKeyboardOwnership(backdrop, index);
         };
-        surface.AddHandler(UIElement.KeyDownEvent, keyboard, handledEventsToo: true);
+        RoutedEventHandler focusArrival = (_, _) =>
+        {
+            // WinUI can resolve its own Tab destination after the routed key
+            // handler. Observe actual keyboard-state focus on sibling controls
+            // as well, without treating Programmatic focus as a user takeover.
+            if (backdrop.PointerMode && CanPaintFixtureBackdrop(backdrop) &&
+                FocusManager.GetFocusedElement(surface.XamlRoot) is Control { FocusState: FocusState.Keyboard } next &&
+                Array.IndexOf(targets, next as Button) < 0)
+                TransferFixtureKeyboardOwnership(backdrop, -1);
+        };
+        _root.AddHandler(UIElement.KeyDownEvent, keyboard, handledEventsToo: true);
+        _root.GotFocus += focusArrival;
         return () =>
         {
-            surface.RemoveHandler(UIElement.KeyDownEvent, keyboard);
+            _root.RemoveHandler(UIElement.KeyDownEvent, keyboard);
+            _root.GotFocus -= focusArrival;
             _root.RemoveHandler(UIElement.PointerMovedEvent, motion);
             _root.PointerExited -= exit;
         };
     }
 
-    private static void StopFixturePointerMode(FixtureBackdrop backdrop)
+    private void TransferFixtureKeyboardOwnership(FixtureBackdrop backdrop, int index)
     {
-        if (backdrop.PointerRegion is { } region) backdrop.Timing.HoverExited(region);
         backdrop.PointerRegion = null;
         backdrop.PointerMode = false;
-        backdrop.Timing.SetPointerMode(false);
+        backdrop.KeyboardOutsideCards = index < 0;
+        if (backdrop.KeyboardOutsideCards)
+        {
+            backdrop.Timer.Stop();
+            backdrop.Queued = null;
+        }
+        backdrop.Timing.KeyboardTakeover(index < 0 ? null : backdrop.Selection.Entries[index]);
+        AdvanceFixtureBackdrop(backdrop);
     }
 
     private async Task VerifyFixtureHomePointerAsync(FixtureBackdrop preview,
@@ -173,6 +190,60 @@ internal sealed partial class ShellWindow
             throw new InvalidOperationException("Pointer recovery bypassed its legacy delay or moved focus.");
 
         Console.WriteLine("viora_https_winui_home_pointer=passed");
+
+        async Task HoverForKeyboardTakeover()
+        {
+            MoveFixtureHomePointer(blank);
+            await wait("pointer clear before keyboard takeover probe", () => preview.PointerRegion is null);
+            var t = card.TransformToVisual(_root);
+            var a = t.TransformPoint(new Point(card.ActualWidth * .4, card.ActualHeight / 3));
+            var b = t.TransformPoint(new Point(card.ActualWidth * .45, card.ActualHeight / 3));
+            if (!HitsCard(a) || !HitsCard(b))
+                throw new InvalidOperationException("The keyboard takeover poster was clipped.");
+            MoveFixtureHomePointer(a);
+            await Task.Delay(30);
+            MoveFixtureHomePointer(b);
+            await wait("pointer preview eligible for keyboard takeover", () =>
+                !preview.KeyboardOutsideCards && ReferenceEquals(preview.PointerRegion, card));
+        }
+
+        async Task KeyboardOnRail()
+        {
+            var rail = SelectedRailButton();
+            if (!rail.Focus(FocusState.Programmatic) || !ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), rail) ||
+                !preview.PointerMode)
+                throw new InvalidOperationException("Outside-card probe did not park focus on the owned rail before a real key.");
+            SendFixtureHomeNavKey();
+            await wait("real keyboard takeover on the rail", () => preview.KeyboardOutsideCards && !preview.PointerMode &&
+                preview.PointerRegion is null && preview.Queued is null && preview.Timing.TimeUntilNextEvent is null);
+        }
+
+        // Intercept one candidate while it is still settling. The synthetic
+        // server will only admit the later, separate, held request.
+        await HoverForKeyboardTakeover();
+        if (preview.Working) throw new InvalidOperationException("The queued pointer probe already dispatched.");
+        await KeyboardOnRail();
+        if (!buttons[1].Focus(FocusState.Programmatic))
+            throw new InvalidOperationException("Programmatic focus restore did not reach its decoy.");
+        await Task.Delay(260);
+        if (!preview.KeyboardOutsideCards || preview.Working || !ReferenceEquals(preview.Applied?.Target, first) || !pixel(false))
+            throw new InvalidOperationException("A suspended pointer candidate was revived by a programmatic restore.");
+
+        // Start fresh pointer work, wait for its exact loopback request to be
+        // held and let the shell cancel it. The harness requires wire abort.
+        await HoverForKeyboardTakeover();
+        await wait("owned pointer request in flight", () => preview.Working);
+        await Task.Delay(260); // allow the loopback TLS server to hold the body
+        if (!preview.Working) throw new InvalidOperationException("The in-flight cancellation probe did not hold its request.");
+        await KeyboardOnRail();
+        await wait("canceled pointer request drained before leaving Home", () => !preview.Working);
+        if (!ReferenceEquals(preview.Applied?.Target, first) || preview.Applied?.Artwork is not null || !pixel(false))
+            throw new InvalidOperationException("An in-flight pointer backdrop replaced the idle snapshot after keyboard takeover.");
+
+        if (!buttons[0].Focus(FocusState.Keyboard) || preview.KeyboardOutsideCards ||
+            !ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[0]) || !selection.CurrentBatch)
+            throw new InvalidOperationException("A legitimate keyboard card did not reactivate the Home preview.");
+        Console.WriteLine("viora_https_winui_home_pointer_ownership=passed");
     }
 
     private void MoveFixtureHomePointer(Point dip)
@@ -189,21 +260,47 @@ internal sealed partial class ShellWindow
         int width = FixtureHomeScreenMetric(78), height = FixtureHomeScreenMetric(79);
         if (width <= 0 || height <= 0 || point.X < left || point.X >= left + width || point.Y < top || point.Y >= top + height)
             throw new InvalidOperationException("The owned test point was outside the hosted desktops.");
-        var input = new FixtureHomeInput { Mouse = new FixtureHomeMouse
+        var input = new FixtureHomeInput { Value = new FixtureHomeInputValue { Mouse = new FixtureHomeMouse
         {
             X = (int)(((point.X - left) * 65536L + width / 2) / width),
             Y = (int)(((point.Y - top) * 65536L + height / 2) / height),
             Flags = 0xC001, // absolute mouse move on the virtual desktop; never a click
-        } };
+        } } };
         if (FixtureHomeSendInput(1, [input], Marshal.SizeOf<FixtureHomeInput>()) != 1)
             throw new InvalidOperationException("The hosted desktop rejected the owned mouse move.");
+    }
+
+    private void SendFixtureHomeNavKey()
+    {
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        if (hwnd == IntPtr.Zero || HomeProbeForeground() != hwnd)
+            throw new InvalidOperationException("The hosted navigation key target was not our owned window.");
+        FixtureHomeInput Key(uint flags) => new() { Type = 1, Value = new FixtureHomeInputValue
+            { Keyboard = new FixtureHomeKeyboard { Key = (ushort)VirtualKey.Home, Flags = flags } } };
+        if (FixtureHomeSendInput(2, [Key(1), Key(3)], Marshal.SizeOf<FixtureHomeInput>()) != 2)
+            throw new InvalidOperationException("The hosted owned-window navigation key was rejected.");
     }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct FixtureHomeInput
     {
         internal uint Type;
-        internal FixtureHomeMouse Mouse;
+        internal FixtureHomeInputValue Value;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct FixtureHomeInputValue
+    {
+        [FieldOffset(0)] internal FixtureHomeMouse Mouse;
+        [FieldOffset(0)] internal FixtureHomeKeyboard Keyboard;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FixtureHomeKeyboard
+    {
+        internal ushort Key, Scan;
+        internal uint Flags, Time;
+        internal UIntPtr Extra;
     }
 
     [StructLayout(LayoutKind.Sequential)]

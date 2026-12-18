@@ -36,7 +36,7 @@ internal static class HttpsCatalogCases
         (provider == 1 ? ",UserDataPlayCount,UserDataLastPlayedDate" : "") +
         "&EnableImageTypes=Primary,Backdrop,Thumb,Logo&ImageTypeLimit=1";
 
-    internal static void ExpectWindow(Fixture server, int provider, string prefix, string token, bool artwork = false, bool homeOnly = false)
+    internal static void ExpectWindow(Fixture server, int provider, string prefix, string token, bool artwork = false, bool homeOnly = false, Action? onRetiredHomePointer = null)
     {
         string product = provider == 1 ? "Emby Server" : "Jellyfin Server";
         server.Expect(provider, prefix + "/System/Info/Public", JsonSerializer.Serialize(new { Id = Server, ProductName = product }));
@@ -61,9 +61,20 @@ internal static class HttpsCatalogCases
             string backdrop = prefix + "/Items/film-tv/Images/Backdrop/0?MaxWidth=1920&MaxHeight=1080&Format=Jpg";
             server.Expect(provider, backdrop, "", token, raw: owned, contentType: "image/jpeg");
             if (homeOnly)
+            {
                 server.Expect(provider, backdrop, "", token, raw: owned, contentType: "image/jpeg");
+                if (onRetiredHomePointer is not null)
+                    server.Expect(provider, backdrop, "", token, raw: owned, contentType: "image/jpeg", hold: async ctx =>
+                    {
+                        try { await Task.Delay(TimeSpan.FromSeconds(3), ctx.RequestAborted); }
+                        catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
+                        {
+                            onRetiredHomePointer();
+                        }
+                    });
+            }
         }
-        if (homeOnly) return; // one keyboard and one pointer backdrop, no poster, metadata or playback
+        if (homeOnly) return; // exact keyboard and pointer backdrops; no poster/metadata/playback
         server.Expect(provider, prefix + "/Items/film-tv/PlaybackInfo?UserId=fixture-user-tv&IsPlayback=false&AutoOpenLiveStream=false",
             """
             {"PlaySessionId":"fixture-session-tv","ItemId":"film-tv","MediaSources":[
