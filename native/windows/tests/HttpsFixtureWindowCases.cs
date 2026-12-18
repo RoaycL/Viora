@@ -11,6 +11,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Viora.WinUI;
+using Client = Viora.WinUI.ProviderDiscovery.HttpsProvider;
 
 internal static class HttpsFixtureWindowCases
 {
@@ -97,15 +98,22 @@ internal static class HttpsFixtureWindowCases
                 "RunHttpsFixtureWindow")))
                 throw new InvalidOperationException("Synthetic window unavailable in this build.");
         }
+        if (!verifyResume) await VerifyRetiredArtwork401Async(server, root);
         byte[] sample = HttpsRangeCases.Sample(samplePath);
-        (int Provider, string Mode)[] cases = verifyResume
-            ? [(1, "resume-continue"), (2, "resume-continue"), (1, "resume-start"), (2, "resume-zero"),
-               (1, "resume-unavailable"), (2, "resume-out-of-range"), (1, "resume-denied")]
-            : [(1, "shell-smoke"), (2, "smoke")];
-        foreach (var (provider, mode) in cases)
+        (int Provider, string Mode, bool Relogin)[] cases = verifyResume
+            ? [(1, "resume-continue", false), (2, "resume-continue", false), (1, "resume-start", false),
+               (2, "resume-zero", false), (1, "resume-unavailable", false),
+               (2, "resume-out-of-range", false), (1, "resume-denied", false)]
+            : [(1, "shell-smoke", false), (1, "shell-smoke", true), (2, "smoke", false)];
+        foreach (var (provider, mode, relogin) in cases)
         {
             string prefix = provider == 1 ? "/fixture/emby" : "/fixture";
             string token = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+            if (relogin)
+            {
+                ExpectCurrentArtworkDenial(server, prefix, token);
+                token = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+            }
             HttpsCatalogCases.ExpectWindow(server, provider, prefix, token, artwork: mode == "shell-smoke");
             if (verifyResume && mode != "resume-start")
             {
@@ -151,6 +159,7 @@ internal static class HttpsFixtureWindowCases
             string[] markers = output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
             if (process.ExitCode != 0 || !string.IsNullOrEmpty(errors) || (!noMedia && Volatile.Read(ref ranges) == 0) ||
                 markers.Count(row => row == marker) != 1 ||
+                markers.Count(row => row == "viora_https_winui_artwork_relogin=passed") != (relogin ? 1 : 0) ||
                 markers.Count(row => row == "viora_winui_home_artwork_focus=passed") != (mode == "shell-smoke" ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_artwork_loaded=passed") != (mode == "shell-smoke" ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_shell_library=passed") != (mode == "shell-smoke" ? 1 : 0))
@@ -167,13 +176,107 @@ internal static class HttpsFixtureWindowCases
                 int art = markers.Count(row => row == "viora_https_winui_artwork_loaded=passed");
                 int shell = markers.Count(row => row == "viora_https_winui_shell_library=passed");
                 throw new InvalidOperationException($"Hosted HTTPS fixture window failed (provider {provider}, {mode}, " +
-                    $"exit=0x{unchecked((uint)process.ExitCode):X8}, proof={proof}, home={home}, art={art}, shell={shell}, " +
+                    $"relogin={relogin}, exit=0x{unchecked((uint)process.ExitCode):X8}, proof={proof}, " +
+                    $"home={home}, art={art}, shell={shell}, " +
                     $"ranges={Volatile.Read(ref ranges)}, stages=[{trace}]): {errors}");
             }
             server.Verify(); // Rejects wrong accounts, redirects, requests outside Range, all progress writes.
+            if (relogin)
+            {
+                // Keep the original one-per-provider marker contract for the
+                // workflow; this extra case is required above, not advisory.
+                Console.WriteLine("viora_https_winui_current_artwork_401=passed");
+                continue;
+            }
             string name = provider == 1 ? "emby" : "jellyfin";
             Console.WriteLine(verifyResume ? $"viora_https_winui_{mode.Replace('-', '_')}_{name}=passed" :
                 $"viora_https_winui_window_{name}=passed");
         }
     }
+
+    private const int Emby = 1;
+    private const string ArtPath = "/Items/film-tv/Images/Backdrop/0?MaxWidth=1920&MaxHeight=1080&Format=Jpg";
+
+    // Hold a real fixture 401 while the same still-authorized account
+    // replaces its catalog generation. The previous request is not cancelled
+    // by the caller; the transport must discard the actual late reply.
+    private static async Task VerifyRetiredArtwork401Async(Fixture server, X509Certificate2 root)
+    {
+        const string prefix = "/fixture/emby";
+        string token = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+        ExpectFirstCatalog(server, prefix, token);
+        using var client = new Client(server.Origin + "/fixture", Emby, server.Port, root);
+        var probe = await client.DiscoverAsync();
+        var account = await client.LoginAsync(probe);
+        var view = (await client.ListCatalogViewsAsync(account)).Single();
+        var old = (await client.ListCatalogItemsAsync(account, view))[2];
+
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.Expect(Emby, prefix + ArtPath, "", token, status: 401, beforeReply: async _ =>
+        {
+            entered.TrySetResult();
+            await release.Task;
+        });
+        var delayed = client.ReadHomeArtworkAsync(account, old, Client.HomeArtworkRole.Backdrop);
+        Client.CatalogEntry fresh;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            ExpectCatalogRows(server, prefix, token);
+            fresh = (await client.ListCatalogItemsAsync(account, view))[2];
+        }
+        finally { release.TrySetResult(); }
+
+        try
+        {
+            await delayed;
+            throw new InvalidOperationException("A retired artwork 401 was treated as success.");
+        }
+        catch (Client.Failure ex) when (ex.Code == Client.Reason.Stale) { }
+        if (client.OwnsCatalogEntry(account, old) || !client.OwnsCatalogEntry(account, fresh))
+            throw new InvalidOperationException("A retired artwork 401 invalidated the new catalog.");
+
+        server.Expect(Emby, prefix + ArtPath, "", token, status: 404);
+        if (await client.ReadHomeArtworkAsync(account, fresh, Client.HomeArtworkRole.Backdrop) is not null)
+            throw new InvalidOperationException("An absent current image returned content.");
+        server.Verify();
+        Console.WriteLine("viora_https_winui_retired_artwork_401=passed");
+    }
+
+    // The old account gets exactly one current artwork 401. A retry, metadata
+    // request, or byte range is unexpected until explicit re-verification and login.
+    private static void ExpectCurrentArtworkDenial(Fixture server, string prefix, string token)
+    {
+        ExpectFirstCatalog(server, prefix, token);
+        server.Expect(Emby, prefix + ArtPath, "", token, status: 401);
+    }
+
+    private static void ExpectFirstCatalog(Fixture server, string prefix, string token)
+    {
+        server.Expect(Emby, prefix + "/System/Info/Public",
+            JsonSerializer.Serialize(new { Id = Server, ProductName = "Emby Server" }));
+        server.Expect(Emby, prefix + "/Users/AuthenticateByName",
+            JsonSerializer.Serialize(new { ServerId = Server, User = new { Id = User }, AccessToken = token }));
+        server.Expect(Emby, prefix + $"/Users/{User}/Views",
+            """
+            {"UserId":"fixture-user-tv","ServerId":"fixture-server-tv","StartIndex":0,"TotalRecordCount":1,
+             "Items":[{"Id":"films","Name":"测试电影"}]}
+            """, token);
+        ExpectCatalogRows(server, prefix, token);
+    }
+
+    private static void ExpectCatalogRows(Fixture server, string prefix, string token) =>
+        server.Expect(Emby, prefix + $"/Users/{User}/Items?ParentId=films&Recursive=true&IncludeItemTypes=Movie,Series" +
+            "&StartIndex=0&Limit=100&EnableTotalRecordCount=true&SortBy=DateCreated,SortName&SortOrder=Descending" +
+            "&Fields=ProductionYear,PremiereDate,ProviderIds,Overview,Genres,CommunityRating,OfficialRating,DateCreated," +
+            "ChildCount,OriginalTitle,CriticRating,UserData,UserDataPlayCount,UserDataLastPlayedDate" +
+            "&EnableImageTypes=Primary,Backdrop,Thumb,Logo&ImageTypeLimit=1",
+            """
+            {"UserId":"fixture-user-tv","ServerId":"fixture-server-tv","ParentId":"films",
+             "StartIndex":0,"TotalRecordCount":3,"Items":[
+              {"Id":"film-decoy-a","Name":"夜航","Type":"Movie"},
+              {"Id":"film-decoy-b","Name":"星图","Type":"Movie"},
+              {"Id":"film-tv","Name":"夜航","Type":"Movie","ParentId":"films","BackdropImageTags":["owned-wide"]}]}
+            """, token);
 }

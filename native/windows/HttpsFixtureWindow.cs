@@ -18,6 +18,7 @@ namespace Viora.WinUI;
 // One synthetic catalog, mounted in the normal Debug Library or the existing detached smoke host.
 internal sealed partial class HttpsFixtureCatalog : IDisposable
 {
+    private const string FixtureSignInExpired = "合成会话已失效。请重新验证模拟服务并登录。";
     private readonly Window _host;
     private readonly HttpsFixtureLaunch _launch;
     private readonly X509Certificate2 _root;
@@ -260,6 +261,9 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
         }
         catch (Client.Failure error)
         {
+            if (!IsActive(token)) return;
+            if (error.Code is Client.Reason.Unauthorized or Client.Reason.Stale &&
+                TryRestoreSyntheticSignIn(account, token)) return;
             _status.Text = error.Code == Client.Reason.UnsupportedSource ? "此影片没有合成样片。" : "影片已过期，请重新打开片库。";
         }
     }
@@ -295,11 +299,49 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
         catch (OperationCanceledException) when (!Current()) { }
         catch (Client.Failure failure)
         {
-            if (IsActive(token) && ReferenceEquals(_version, version))
-                _previewArtworkStage = failure.Code.ToString();
-            // Optional fixture art cannot silently overwrite the selected
-            // item's error/status or prevent opening its playback choices.
+            if (!IsActive(token) || !ReferenceEquals(_version, version)) return;
+            if (failure.Code == Client.Reason.Unauthorized && TryRestoreSyntheticSignIn(account, token)) return;
+            // Optional image failures don't replace the currently selected
+            // version's status. A retired account, unlike an absent image, must.
+            _previewArtworkStage = failure.Code.ToString();
         }
+    }
+
+    private bool TryRestoreSyntheticSignIn(Client.Account account, CancellationToken token)
+    {
+        // The provider owns auth state. A late, cancelled, or per-image failure
+        // must not make a currently authorized user sign in again.
+        if (!_launch.InShell || _player is not null || !IsActive(token) ||
+            !ReferenceEquals(_account, account) || _client.HasActiveAccount(account))
+            return false;
+
+        var recovery = Begin();
+        _account = null;
+        _views = null;
+        _probe = null;
+        ClearVersion(account);
+        _rows.Children.Clear();
+        _itemButtons.Clear();
+        _viewButtons.Clear();
+        VerifyService.IsEnabled = true;
+        _login.IsEnabled = false;
+        if (!_main.Children.Contains(VerifyService))
+            _main.Children.Insert(_main.Children.IndexOf(_status), VerifyService);
+        if (!_main.Children.Contains(_login))
+            _main.Children.Insert(_main.Children.IndexOf(_status), _login);
+        _status.Text = FixtureSignInExpired;
+
+        if (VerifyService.IsLoaded) FocusLater(VerifyService);
+        else
+        {
+            void WhenLoaded(object sender, RoutedEventArgs args)
+            {
+                VerifyService.Loaded -= WhenLoaded;
+                if (IsActive(recovery)) FocusLater(VerifyService);
+            }
+            VerifyService.Loaded += WhenLoaded;
+        }
+        return true;
     }
 
     private async Task PlayAsync(Client.Account account, Client.CatalogVersion version, Button selected, Button choice,
@@ -382,6 +424,8 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
         catch (OperationCanceledException) when (!IsActive(token)) { }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
+            if (error is Client.Failure { Code: Client.Reason.Unauthorized or Client.Reason.Stale } &&
+                TryRestoreSyntheticSignIn(account, token)) return;
             if (IsActive(token))
             {
                 string message = error is Client.Failure failure
@@ -470,35 +514,77 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
             }
         }
         static IntPtr Hwnd(Window window) => WinRT.Interop.WindowNative.GetWindowHandle(window);
-        if (_launch.InShell)
+        async Task SignInShellAsync(int previousLogins)
         {
             await Until("owned synthetic verification control", () => VerifyService.IsLoaded && VerifyService.IsEnabled);
-            if (_discoveries != 0 || _logins != 0 || _login.IsEnabled || _probe is not null || _account is not null)
-                throw new InvalidOperationException("Opening the Library card contacted the fixture.");
+            if (_discoveries != previousLogins || _logins != previousLogins ||
+                _login.IsEnabled || _probe is not null || _account is not null)
+                throw new InvalidOperationException("An unconfirmed synthetic login contacted the fixture.");
             Click(VerifyService);
             await Until("explicit fixture login action", () => _login.IsLoaded && _login.IsEnabled);
-            if (_discoveries != 1 || _logins != 0 || _probe is null || _account is not null)
+            if (_discoveries != previousLogins + 1 || _logins != previousLogins || _probe is null || _account is not null)
                 throw new InvalidOperationException("Synthetic login occurred before explicit confirmation.");
             Click(_login);
         }
-        await Until("fixture catalog window", () => Hwnd(_host) != IntPtr.Zero && _host.AppWindow.IsVisible &&
-            _main.XamlRoot is { IsHostVisible: true } && _viewButtons.Count == 1 && _viewButtons[0].IsLoaded);
-        if (_launch.InShell && (_discoveries != 1 || _logins != 1 || _probe is not null))
-            throw new InvalidOperationException("Synthetic login did not consume one current discovery.");
-        Click(_viewButtons[0]);
-        await Until("complete fixture catalog", () => _itemButtons.Count == 3 && _itemButtons.All(button => button.IsLoaded));
-        if (_itemButtons[0].Content as string != "夜航" || _itemButtons[2].Content as string != "夜航")
-            throw new InvalidOperationException("Expected two distinct rows with the same title.");
-        Click(_itemButtons[0]);
-        await Until("same-title decoy rejection", () => _status.Text == "此影片没有合成样片。");
-        if (_versionButton is not null || _player is not null || _metadataRequests != 0)
-            throw new InvalidOperationException("A same-title decoy was allowed to open.");
-        var selected = _itemButtons[2];
-        Click(selected);
-        await Until("explicit version offer", () => _versionButton is { IsLoaded: true });
-        if (_player is not null || _metadataRequests != 0) throw new InvalidOperationException("Browsing started playback.");
+
+        async Task<(Button Film, Client.Account Owner)> SelectFixtureFilmAsync(int expectedLogins)
+        {
+            await Until("fixture catalog window", () => Hwnd(_host) != IntPtr.Zero && _host.AppWindow.IsVisible &&
+                _main.XamlRoot is { IsHostVisible: true } && _viewButtons.Count == 1 && _viewButtons[0].IsLoaded);
+            if (_launch.InShell && (_discoveries != expectedLogins || _logins != expectedLogins || _probe is not null))
+                throw new InvalidOperationException("Synthetic login did not consume one current discovery.");
+            Click(_viewButtons[0]);
+            await Until("complete fixture catalog", () => _itemButtons.Count == 3 && _itemButtons.All(button => button.IsLoaded));
+            if (_itemButtons[0].Content as string != "夜航" || _itemButtons[2].Content as string != "夜航")
+                throw new InvalidOperationException("Expected two distinct rows with the same title.");
+            Click(_itemButtons[0]);
+            await Until("same-title decoy rejection", () => _status.Text == "此影片没有合成样片。");
+            if (_versionButton is not null || _player is not null || _metadataRequests != 0)
+                throw new InvalidOperationException("A same-title decoy was allowed to open.");
+            var film = _itemButtons[2];
+            var owner = _account ?? throw new InvalidOperationException("Expected an owned catalog selection.");
+            Click(film);
+            await Until("explicit version offer or relogin", () =>
+                _versionButton is { IsLoaded: true } || _status.Text == FixtureSignInExpired);
+            if (_player is not null || _metadataRequests != 0)
+                throw new InvalidOperationException("Browsing started playback.");
+            return (film, owner);
+        }
+
+        if (_launch.InShell) await SignInShellAsync(0);
+        var (selected, firstOwner) = await SelectFixtureFilmAsync(1);
         if (_launch.InShell)
         {
+            await Until("shell artwork or explicit relogin", () =>
+                _previewArtwork is { IsLoaded: true } || _status.Text == FixtureSignInExpired);
+            if (_status.Text == FixtureSignInExpired)
+            {
+                // The exact 401 fixture leaves no playable button or stale
+                // catalog state. Recovery starts only by explicit interaction.
+                if (_account is not null || _views is not null || _versionButton is not null ||
+                    _version is not null || _rows.Children.Count != 0 || _versions.Children.Count != 0 ||
+                    _previewArtwork is not null || _metadataRequests != 0 || _player is not null)
+                    throw new InvalidOperationException("Artwork denial left a stale playable selection.");
+                await Until("keyboard focus on synthetic re-verification", () =>
+                    VerifyService.IsLoaded && VerifyService.IsEnabled &&
+                    ReferenceEquals(FocusManager.GetFocusedElement(_main.XamlRoot), VerifyService));
+                await SignInShellAsync(1);
+                var (freshFilm, fresh) = await SelectFixtureFilmAsync(2);
+                selected = freshFilm;
+                if (ReferenceEquals(firstOwner, fresh) || !_client.HasActiveAccount(fresh) || _pending is null)
+                    throw new InvalidOperationException("Explicit relogin did not produce a fresh owned account.");
+
+                // Exercise the view transition guard for retired action tokens
+                // independently from the transport's held stale-401 wire case.
+                using var retired = new CancellationTokenSource();
+                retired.Cancel();
+                if (TryRestoreSyntheticSignIn(fresh, retired.Token) ||
+                    TryRestoreSyntheticSignIn(firstOwner, _pending.Token) ||
+                    TryRestoreSyntheticSignIn(fresh, _pending.Token) ||
+                    _status.Text == FixtureSignInExpired)
+                    throw new InvalidOperationException("A stale or non-invalidating artwork failure signed out the fresh account.");
+                Console.WriteLine("viora_https_winui_artwork_relogin=passed");
+            }
             await VerifyFixtureBackdropPixelsAsync();
             Console.WriteLine("viora_https_winui_artwork_loaded=passed");
         }
