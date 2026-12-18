@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -203,33 +204,27 @@ internal sealed partial class ShellWindow
                 foreach (var child in CardButtons(VisualTreeHelper.GetChild(root, i))) yield return child;
         }
 
-        async Task AssertPaintAsync(Border layer, bool expectBlue)
+        async Task AssertPaintAsync(bool expectBlue)
         {
+            // The owned Debug test window is foreground on the hosted runner.
+            // Sample its composed desktop pixels. Rendering the backdrop Border
+            // offscreen caused a native XAML termination on this runtime.
             var clock = System.Diagnostics.Stopwatch.StartNew();
-            var bitmap = new RenderTargetBitmap();
+            string last = "window not sampled";
             while (clock.Elapsed < TimeSpan.FromSeconds(3))
             {
-                await bitmap.RenderAsync(layer, 16, 16);
-                int width = bitmap.PixelWidth, height = bitmap.PixelHeight;
-                if (width > 0 && height > 0)
+                if (TryReadOwnedHomePixel(out var pixel))
                 {
-                    var buffer = await bitmap.GetPixelsAsync();
-                    if (buffer.Length == (uint)(width * height * 4))
-                    {
-                        using var reader = Windows.Storage.Streams.DataReader.FromBuffer(buffer);
-                        var bytes = new byte[checked((int)buffer.Length)];
-                        reader.ReadBytes(bytes);
-                        int i = ((height / 2) * width + width / 2) * 4;
-                        bool matched = expectBlue
-                            ? bytes[i] > 185 && bytes[i + 1] > 95 && bytes[i + 2] < 50
-                            : bytes[i] < 110 && bytes[i + 1] > 125 && bytes[i + 2] < 65;
-                        if (matched && bytes[i + 3] > 245) return;
-                    }
+                    int red = (int)(pixel & 255), green = (int)((pixel >> 8) & 255), blue = (int)((pixel >> 16) & 255);
+                    bool matched = expectBlue
+                        ? blue > red + 30 && blue > green + 22
+                        : green > red + 26 && green > blue + 22;
+                    if (matched) return;
+                    last = $"r={red}, g={green}, b={blue}";
                 }
                 await Task.Delay(40);
             }
-            throw new TimeoutException(expectBlue ? "Home wallpaper did not render updated blue art." :
-                "A late Home artwork update replaced the active green fallback.");
+            throw new TimeoutException($"Home wallpaper did not show {(expectBlue ? "blue artwork" : "green fallback")} ({last}).");
         }
 
         Console.WriteLine("viora_home_probe=mounting");
@@ -266,7 +261,7 @@ internal sealed partial class ShellWindow
 
             var wallpaper = (Border)home.Children[0];
             Console.WriteLine("viora_home_probe=late-art-assigned");
-            await AssertPaintAsync(wallpaper, expectBlue: false);
+            await AssertPaintAsync(expectBlue: false);
             Console.WriteLine("viora_home_probe=green-pixels");
             if (!ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[1]) ||
                 !buttons[0].Focus(FocusState.Keyboard))
@@ -287,6 +282,53 @@ internal sealed partial class ShellWindow
         }
         Console.WriteLine("viora_winui_home_artwork_focus=passed");
     }
+
+    private bool TryReadOwnedHomePixel(out uint color)
+    {
+        color = 0;
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        if (hwnd == IntPtr.Zero || HomeProbeForeground() != hwnd || !HomeProbeClientRect(hwnd, out var rect) ||
+            rect.Right < 200 || rect.Bottom < 150) return false;
+
+        // Upper-right inside the app's own client area, clear of the Home text,
+        // navigation and vertical fade. Check foreground and point ownership.
+        var point = new HomeProbePoint { X = rect.Right * 77 / 100, Y = rect.Bottom * 19 / 100 };
+        if (!HomeProbeClientToScreen(hwnd, ref point) ||
+            HomeProbeRoot(HomeProbeWindowAt(point), 2 /* GA_ROOT */) != hwnd) return false;
+        var dc = HomeProbeGetDC(IntPtr.Zero);
+        if (dc == IntPtr.Zero) return false;
+        try
+        {
+            if (HomeProbeForeground() != hwnd || HomeProbeRoot(HomeProbeWindowAt(point), 2) != hwnd) return false;
+            color = HomeProbeGetPixel(dc, point.X, point.Y);
+            return color != uint.MaxValue;
+        }
+        finally { HomeProbeReleaseDC(IntPtr.Zero, dc); }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct HomeProbePoint { internal int X, Y; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct HomeProbeRect { internal int Left, Top, Right, Bottom; }
+
+    [DllImport("user32.dll", EntryPoint = "GetForegroundWindow", ExactSpelling = true)]
+    private static extern IntPtr HomeProbeForeground();
+    [DllImport("user32.dll", EntryPoint = "GetClientRect", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool HomeProbeClientRect(IntPtr hwnd, out HomeProbeRect rect);
+    [DllImport("user32.dll", EntryPoint = "ClientToScreen", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool HomeProbeClientToScreen(IntPtr hwnd, ref HomeProbePoint point);
+    [DllImport("user32.dll", EntryPoint = "WindowFromPoint", ExactSpelling = true)]
+    private static extern IntPtr HomeProbeWindowAt(HomeProbePoint point);
+    [DllImport("user32.dll", EntryPoint = "GetAncestor", ExactSpelling = true)]
+    private static extern IntPtr HomeProbeRoot(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll", EntryPoint = "GetDC", ExactSpelling = true)]
+    private static extern IntPtr HomeProbeGetDC(IntPtr hwnd);
+    [DllImport("user32.dll", EntryPoint = "ReleaseDC", ExactSpelling = true)]
+    private static extern int HomeProbeReleaseDC(IntPtr hwnd, IntPtr dc);
+    [DllImport("gdi32.dll", EntryPoint = "GetPixel", ExactSpelling = true)]
+    private static extern uint HomeProbeGetPixel(IntPtr dc, int x, int y);
 
     internal async Task VerifySyntheticLibraryAsync()
     {
