@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Input;
 using Windows.Foundation;
 using Windows.System;
 
@@ -10,6 +11,64 @@ namespace Viora.WinUI;
 
 internal sealed partial class ShellWindow
 {
+    private LegacyPopulatedHomeSurface? _populatedHome;
+    private LegacyDetailSurface? _populatedDetail;
+    private Control? _returnPosterFocus;
+
+    private void OpenPopulatedDetail(LegacyDetailSurface detail, Control firstAction)
+    {
+        if (_populatedHome is not { } current || _populatedDetail is not null ||
+            _root.XamlRoot is not { } root ||
+            FocusManager.GetFocusedElement(root) is not Control poster || !IsDescendant(poster, current))
+            throw new InvalidOperationException("The detail must open from the active Home poster.");
+        _returnPosterFocus = poster;
+        _populatedDetail = detail;
+        _root.Children.Add(detail);
+        current.Visibility = Visibility.Collapsed;
+        detail.UpdateLayout();
+        firstAction.Focus(FocusState.Keyboard);
+    }
+
+    private bool ClosePopulatedDetail()
+    {
+        if (_populatedHome is not { } current || _populatedDetail is not { } detail ||
+            _returnPosterFocus is not { } poster) return false;
+        _populatedDetail = null;
+        _returnPosterFocus = null;
+        _root.Children.Remove(detail);
+        current.Visibility = Visibility.Visible;
+        current.UpdateLayout();
+        poster.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
+        return poster.Focus(FocusState.Keyboard);
+    }
+
+
+    private FrameworkElement MountPopulatedHome(LegacyPopulatedHomeSurface surface)
+    {
+        if (_selected != ShellPage.Home || _populatedHome is not null || _root.Children.Contains(surface))
+            throw new InvalidOperationException("Populated Home must mount once on the Home shell.");
+        _view.Visibility = Visibility.Collapsed;
+        _welcomeBackdrop.Visibility = Visibility.Collapsed;
+        int railIndex = _root.Children.IndexOf(_railShade);
+        if (railIndex < 0) throw new InvalidOperationException("The navigation rail was not initialized.");
+        _root.Children.Insert(railIndex, surface);
+        _populatedHome = surface;
+        return _root;
+    }
+
+    private void ClearPopulatedHome()
+    {
+        if (_populatedDetail is { } detail) _root.Children.Remove(detail);
+        if (_populatedHome is { } home)
+        {
+            _root.Children.Remove(home);
+            _view.Visibility = Visibility.Visible;
+        }
+        _populatedDetail = null;
+        _populatedHome = null;
+        _returnPosterFocus = null;
+    }
+
     private sealed record WelcomeAction(Button Button, StackPanel Content, TextBlock Label, SymbolIcon Icon,
         Viewbox Glyph, ScaleTransform Scale);
 

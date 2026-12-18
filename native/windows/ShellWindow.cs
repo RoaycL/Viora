@@ -147,6 +147,7 @@ internal sealed partial class ShellWindow : Window
 
     private bool FocusContent(FocusState state)
     {
+        if (_populatedDetail is null && _populatedHome is { } home) return home.FocusFirstPoster(state);
         if (_lastContent is { } last && IsDescendant(last, _view) && last.Focus(state)) return true;
         return _pageFocus?.Focus(state) == true;
     }
@@ -158,6 +159,7 @@ internal sealed partial class ShellWindow : Window
 #if DEBUG
         CancelPreview();
 #endif
+        ClearPopulatedHome();
         _selected = page;
         _view.Children.Clear();
         _welcome = null;
@@ -742,6 +744,14 @@ internal sealed partial class ShellWindow : Window
             VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down)) return;
         if (ModifierDown(VirtualKey.Control) || ModifierDown(VirtualKey.Shift)) return;
         bool alt = args.KeyStatus.IsMenuKeyDown;
+        if (!alt && key == VirtualKey.Escape && _populatedDetail is not null)
+        {
+            args.Handled = true;
+            _keyboard = true;
+            if (!args.KeyStatus.WasKeyDown) ClosePopulatedDetail();
+            Layout();
+            return;
+        }
         if (alt ? key == VirtualKey.Left : key is VirtualKey.Escape or VirtualKey.GoBack)
         {
             args.Handled = true;
@@ -752,6 +762,14 @@ internal sealed partial class ShellWindow : Window
         if (alt) return;
         _keyboard = true;
         var focused = FocusManager.GetFocusedElement(_root.XamlRoot);
+        // Let the mounted native media rail receive horizontal input after shell preview.
+        if (key is VirtualKey.Left or VirtualKey.Right &&
+            _populatedHome is { } populated && focused is DependencyObject element &&
+            IsDescendant(element, populated))
+        {
+            Layout();
+            return;
+        }
         if (OnRail())
         {
             args.Handled = true;
