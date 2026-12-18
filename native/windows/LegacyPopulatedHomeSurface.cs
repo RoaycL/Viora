@@ -30,7 +30,8 @@ internal sealed class LegacyPopulatedHomeSurface : Grid
     private readonly Dictionary<LegacyHomeSpotlight, ImageSource?> _spotlightArt = new(ReferenceEqualityComparer.Instance);
     private LegacyHomeSpotlight? _current;
 
-    internal LegacyPopulatedHomeSurface(LegacyHomeSpotlight initial, IReadOnlyList<LegacyHomeRail> sections)
+    internal LegacyPopulatedHomeSurface(LegacyHomeSpotlight initial, IReadOnlyList<LegacyHomeRail> sections,
+        bool deferSpotlight = false)
     {
         _backdrop = new Border { IsHitTestVisible = false };
         Children.Add(_backdrop);
@@ -64,7 +65,7 @@ internal sealed class LegacyPopulatedHomeSurface : Grid
                 var model = section.Posters[i];
                 cards[i] = model.Tile with { Preview = () =>
                 {
-                    UpdateSpotlight(model.Spotlight);
+                    if (!deferSpotlight) UpdateSpotlight(model.Spotlight);
                     model.Tile.Preview?.Invoke();
                 } };
             }
@@ -115,6 +116,20 @@ internal sealed class LegacyPopulatedHomeSurface : Grid
         if (!IsLoaded || XamlRoot is null || !_spotlightArt.ContainsKey(model)) return false;
         _spotlightArt[model] = artwork;
         if (ReferenceEquals(_current, model)) PaintBackdrop(model);
+        return true;
+    }
+
+    // The opted-in preview driver commits an entire presentation, not an
+    // image from one item and copy/actions from another. Do not retain art
+    // for inactive items in this lane.
+    internal bool TryPresentSpotlight(LegacyHomeSpotlight model, ImageSource? artwork)
+    {
+        if (!IsLoaded || XamlRoot is null || !_spotlightArt.ContainsKey(model)) return false;
+        if (_current is { } previous && !ReferenceEquals(previous, model))
+            _spotlightArt[previous] = null;
+        _spotlightArt[model] = artwork;
+        if (ReferenceEquals(_current, model)) PaintBackdrop(model);
+        else UpdateSpotlight(model);
         return true;
     }
 
