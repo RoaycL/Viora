@@ -94,6 +94,28 @@ internal object SubtitleShortcutSmoke {
                 seeded = true
                 val media = Files.write(dir.resolve("clip.mp4"), clip)
                 val captions = SubtitleSmoke.writeCaptions(dir, "00:00:09.000")
+                if (!validated) {
+                    // Stock sidecars may not replay an already-started cue when a
+                    // renderer is re-enabled after Off. Give the stock lane future
+                    // cue boundaries to verify actual scheduled rendering as the
+                    // timeline advances; the validated lane retains its one continuous
+                    // 0–9 s cue and independently checks active-cue restoration.
+                    for (caption in captions) {
+                        val language = checkNotNull(caption.language)
+                        check(language in setOf("en", "zh-Hans", "zh-Hant"))
+                        val path = dir.resolve("$language.vtt")
+                        check(caption.uri == Uri.fromFile(path.toFile()))
+                        val schedule = buildString {
+                            append("WEBVTT\n\n")
+                            for (second in 0..8) {
+                                append("00:00:0").append(second).append(".000 --> 00:00:0")
+                                    .append(second).append(".900\nTV-").append(language).append("\n\n")
+                            }
+                        }
+                        Files.write(path, schedule.encodeToByteArray(), StandardOpenOption.WRITE,
+                            StandardOpenOption.TRUNCATE_EXISTING)
+                    }
+                }
                 for (first in listOf(true, false)) {
                     if (validated && !first) {
                         check(SubtitleSmoke.writeCaptions(dir, "00:00:09.000") == captions) {
