@@ -25,7 +25,7 @@ jobs:
         run: |
           if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
               $env:RUNNER_OS -cne 'Windows' -or $env:GITHUB_REPOSITORY -cne 'RoaycL/Viora' -or
-              $env:GITHUB_REF -cne 'refs/heads/native/windows-artwork-fixture-relogin-verify') {
+              $env:GITHUB_JOB -cne 'isolated-relogin' -or $env:GITHUB_REF -cne 'refs/heads/native/windows-artwork-fixture-relogin-verify') {
             throw 'Expected only the exact GitHub-hosted artwork relogin verification branch.'
           }
       - uses: actions/checkout@v5
