@@ -1,6 +1,7 @@
 #!/usr/bin/env dotnet
 #:include ../ShellLayout.cs
 #:include ../ShellHomeLayout.cs
+#:include ../ShellSettingsLayout.cs
 #:include ../ShellNavigation.cs
 #:include ../ShellLocalOpen.cs
 #:property PublishAot=false
@@ -32,6 +33,15 @@ Near(ShellHomeLayout.HeroHeight(540, minimum) - ShellHomeLayout.ButtonBottom * m
 Near(ShellHomeLayout.HeroHeight(250, minimum), 360, "welcome can scroll past a tiny viewport");
 Near(ShellHomeLayout.HeroHeight(1440, desktop), 5500d / 7, "welcome tall-window design maximum");
 Near((ShellHomeLayout.PrimaryHeight - ShellHomeLayout.SecondaryHeight) * desktop, 40d / 7, "welcome pill height difference");
+double settingsPanelX = ShellLayout.ContentLeft + ShellSettingsLayout.CategoryWidth + ShellSettingsLayout.Gutter;
+Near(settingsPanelX * desktop, 2820d / 7, "settings playback panel at 1600×900");
+Near(ShellSettingsLayout.PanelHeight(900, desktop), 5380d / 7, "settings viewport top and bottom safety");
+Near((settingsPanelX + ShellSettingsLayout.PanelPadding) * minimum, 360, "settings panel content at 960×540");
+Near(ShellSettingsLayout.PanelHeight(540, minimum), 429.6, "settings minimum-window independent scroll viewport");
+Near(ShellSettingsLayout.ChoiceHeight * minimum, 26.4, "compact playback choice");
+Check(ShellSettingsLayout.Panel == 0x0DFFFFFF && ShellSettingsLayout.PanelBorder == 0x14FFFFFF &&
+    ShellSettingsLayout.ChoiceSelected == 0x29FFFFFF && ShellSettingsLayout.ChoiceSelectedBorder == 0xB3FFFFFF,
+    "stable Windows settings panel and selected choice palette");
 Check(ShellLayout.GlassBorder == 0x1FFFFFFF && ShellLayout.RailOpen == 0x2914161E &&
     ShellLayout.RailSelected == 0x29FFFFFF && ShellLayout.RailIdleInk == 0x9EFFFFFF &&
     ShellLayout.RailFocusInk == 0xFF0B0C10, "stable rail palette");

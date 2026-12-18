@@ -1,0 +1,248 @@
+using System.Collections.Generic;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Windows.System;
+
+namespace Viora.WinUI;
+
+internal sealed partial class ShellWindow
+{
+    private sealed record SettingsCategory(Button Button, StackPanel Row, Border Marker, Viewbox Glyph, TextBlock Label);
+
+    private sealed record SettingsView(Grid Root, ColumnDefinition RailColumn, ColumnDefinition Gutter,
+        TextBlock Title, Border Search, StackPanel SearchRow, Viewbox SearchIcon, TextBlock SearchLabel,
+        StackPanel Rail, List<SettingsCategory> Categories, TextBlock Availability, Border Panel, StackPanel Section,
+        TextBlock SectionTitle)
+    {
+        internal List<(TextBlock Label, ScrollViewer Scroll, StackPanel Options)> Rows { get; } = [];
+    }
+
+    private SettingsView? _settings;
+
+    private static readonly SolidColorBrush SettingsPanelFill = Brush(ShellSettingsLayout.Panel);
+    private static readonly SolidColorBrush SettingsPanelBorder = Brush(ShellSettingsLayout.PanelBorder);
+    private static readonly SolidColorBrush SettingsCategoryFill = Brush(ShellSettingsLayout.CategorySelected);
+    private static readonly SolidColorBrush SettingsSearchFill = Brush(ShellSettingsLayout.Search);
+    private static readonly SolidColorBrush SettingsMuted = Brush(0x8CFFFFFF);
+    private static readonly SolidColorBrush SettingsDisabled = Brush(0x66FFFFFF);
+    private static readonly SolidColorBrush SettingsChoiceFill = Brush(ShellSettingsLayout.ChoiceIdle);
+    private static readonly SolidColorBrush SettingsSelectedFill = Brush(ShellSettingsLayout.ChoiceSelected);
+    private static readonly SolidColorBrush SettingsSelectedBorder = Brush(ShellSettingsLayout.ChoiceSelectedBorder);
+
+    private SettingsView MountSettings()
+    {
+        var root = new Grid();
+        var leftColumn = new ColumnDefinition();
+        var gutter = new ColumnDefinition();
+        root.ColumnDefinitions.Add(leftColumn);
+        root.ColumnDefinitions.Add(gutter);
+        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var left = new Grid();
+        left.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        left.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        left.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        var title = new TextBlock { Text = "设置", FontFamily = ChromeBold, Foreground = White, CharacterSpacing = 50 };
+        left.Children.Add(title);
+
+        // An explicitly unavailable label, not a fake editor or an app-wide search shortcut.
+        var search = new Border { Background = SettingsSearchFill };
+        var searchRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var searchIcon = new Viewbox
+        {
+            Child = new SymbolIcon(Symbol.Find) { Foreground = SettingsMuted }, VerticalAlignment = VerticalAlignment.Center,
+        };
+        var searchLabel = new TextBlock
+        {
+            Text = "搜索设置（尚未接入）", FontFamily = BodyFont, Foreground = SettingsMuted,
+            VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+        searchRow.Children.Add(searchIcon);
+        searchRow.Children.Add(searchLabel);
+        search.Child = searchRow;
+        Grid.SetRow(search, 1);
+        left.Children.Add(search);
+
+        var categories = new List<SettingsCategory>();
+        var rail = new StackPanel();
+        AddCategory("播放", Symbol.Play, enabled: true);
+        AddCategory("片头片尾", Symbol.Forward);
+        AddCategory("弹幕", Symbol.Comment);
+        AddCategory("媒体服务器", Symbol.Library);
+        AddCategory("接口与网络", Symbol.World);
+        AddCategory("同步与备份", Symbol.Sync);
+        AddCategory("界面与窗口", Symbol.Setting);
+        AddCategory("家长控制", Symbol.ProtectedDocument);
+        AddCategory("关于与更新", Symbol.Help);
+        var availability = new TextBlock
+        {
+            Text = "灰色分类尚未接入", FontFamily = BodyFont, Foreground = SettingsMuted,
+        };
+        rail.Children.Add(availability);
+        var railScroll = SettingsScroll(rail);
+        Grid.SetRow(railScroll, 2);
+        left.Children.Add(railScroll);
+        root.Children.Add(left);
+
+        var section = new StackPanel();
+        var sectionTitle = new TextBlock
+        {
+            Text = "播放", FontFamily = BodyFont, FontWeight = new() { Weight = 600 }, Foreground = White,
+        };
+        section.Children.Add(sectionTitle);
+        var panel = new Border
+        {
+            Background = SettingsPanelFill, BorderBrush = SettingsPanelBorder, Child = SettingsScroll(section),
+        };
+        Grid.SetColumn(panel, 2);
+        root.Children.Add(panel);
+        _view.Children.Add(root);
+        return _settings = new SettingsView(root, leftColumn, gutter, title, search, searchRow, searchIcon, searchLabel,
+            rail, categories, availability, panel, section, sectionTitle);
+
+        void AddCategory(string name, Symbol symbol, bool enabled = false)
+        {
+            var row = new StackPanel { Orientation = Orientation.Horizontal };
+            var marker = new Border { Background = Accent, VerticalAlignment = VerticalAlignment.Center };
+            var ink = enabled ? White : SettingsDisabled;
+            var glyph = new Viewbox
+            {
+                Child = new SymbolIcon(symbol) { Foreground = ink }, VerticalAlignment = VerticalAlignment.Center,
+            };
+            var label = new TextBlock
+            {
+                Text = name, FontFamily = BodyFont, Foreground = ink, VerticalAlignment = VerticalAlignment.Center,
+                FontWeight = new() { Weight = (ushort)(enabled ? 600 : 400) },
+            };
+            row.Children.Add(marker);
+            row.Children.Add(glyph);
+            row.Children.Add(label);
+            var button = new Button
+            {
+                Content = row, IsEnabled = enabled, HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Left, VerticalContentAlignment = VerticalAlignment.Center,
+                Background = enabled ? SettingsCategoryFill : Neutral, BorderThickness = new Thickness(0),
+            };
+            AutomationProperties.SetName(button, name);
+            if (enabled)
+            {
+                // Retain the stock keyboard focus indicator for this real category button.
+                AutomationProperties.SetItemStatus(button, "当前分类");
+                button.Click += (_, _) => FocusPlaybackChoices();
+            }
+            else
+            {
+                AutomationProperties.SetHelpText(button, "原生预览尚未接入此分类。");
+            }
+            rail.Children.Add(button);
+            categories.Add(new SettingsCategory(button, row, marker, glyph, label));
+        }
+
+        static ScrollViewer SettingsScroll(StackPanel content) => new()
+        {
+            Content = content, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            HorizontalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
+            IsTabStop = false,
+        };
+    }
+
+    private void LayoutSettings(double s)
+    {
+        if (_settings is not { } settings) return;
+        settings.Root.Height = ShellSettingsLayout.PanelHeight(_root.ActualHeight, s);
+        settings.RailColumn.Width = new GridLength(ShellSettingsLayout.CategoryWidth * s);
+        settings.Gutter.Width = new GridLength(ShellSettingsLayout.Gutter * s);
+        settings.Title.FontSize = ShellSettingsLayout.Title * s;
+        settings.Title.Margin = new Thickness(0, 0, 0, ShellSettingsLayout.TitleGap * s);
+        settings.Search.Height = ShellSettingsLayout.SearchHeight * s;
+        settings.Search.CornerRadius = new CornerRadius(ShellLayout.RailRowRadius * s);
+        settings.Search.Padding = new Thickness(ShellSettingsLayout.CategoryPadding * s, 0, ShellSettingsLayout.CategoryPadding * s, 0);
+        settings.Search.Margin = new Thickness(0, 0, 0, ShellSettingsLayout.SearchGap * s);
+        settings.SearchRow.Spacing = ShellSettingsLayout.CategoryGap * s;
+        settings.SearchIcon.Width = settings.SearchIcon.Height = 20 * s;
+        settings.SearchLabel.FontSize = ShellSettingsLayout.CategoryFont * s;
+        settings.Rail.Spacing = ShellSettingsLayout.CategoryGap * s;
+        foreach (var category in settings.Categories)
+        {
+            category.Button.Height = ShellSettingsLayout.CategoryHeight * s;
+            category.Button.CornerRadius = new CornerRadius(ShellLayout.RailRowRadius * s);
+            category.Button.Padding = new Thickness(ShellSettingsLayout.CategoryPadding * s, 0, ShellSettingsLayout.CategoryPadding * s, 0);
+            category.Row.Spacing = ShellSettingsLayout.CategoryInnerGap * s;
+            category.Marker.Width = ShellSettingsLayout.ActiveWidth * s;
+            category.Marker.Height = category.Button.IsEnabled ? ShellSettingsLayout.ActiveHeight * s : 0;
+            category.Marker.CornerRadius = new CornerRadius(2 * s);
+            category.Glyph.Width = category.Glyph.Height = ShellSettingsLayout.CategoryIcon * s;
+            category.Label.FontSize = ShellSettingsLayout.CategoryFont * s;
+        }
+        settings.Availability.FontSize = ShellSettingsLayout.Label * s;
+        settings.Availability.Margin = new Thickness(ShellSettingsLayout.CategoryPadding * s, 0, 0, 0);
+        settings.Panel.CornerRadius = new CornerRadius(ShellSettingsLayout.PanelRadius * s);
+        settings.Panel.BorderThickness = new Thickness(s);
+        settings.Section.Padding = new Thickness(ShellSettingsLayout.PanelPadding * s);
+        settings.SectionTitle.FontSize = ShellSettingsLayout.SectionTitle * s;
+        settings.SectionTitle.Margin = new Thickness(0, 0, 0, ShellSettingsLayout.SectionGap * s);
+        foreach (var (label, scroll, options) in settings.Rows)
+        {
+            label.FontSize = ShellSettingsLayout.Label * s;
+            label.Margin = new Thickness(0, 0, 0, ShellSettingsLayout.LabelGap * s);
+            scroll.Margin = new Thickness(0, 0, 0, ShellSettingsLayout.GroupGap * s);
+            options.Spacing = ShellSettingsLayout.ChoiceGap * s;
+            foreach (Button button in options.Children)
+            {
+                button.Height = ShellSettingsLayout.ChoiceHeight * s;
+                button.CornerRadius = new CornerRadius(button.Height / 2);
+                button.Padding = new Thickness(ShellSettingsLayout.ChoicePadding * s, 0, ShellSettingsLayout.ChoicePadding * s, 0);
+                button.BorderThickness = new Thickness(1.5 * s);
+                ((TextBlock)button.Content).FontSize = ShellSettingsLayout.ChoiceFont * s;
+            }
+        }
+        if (_preferenceNotice is { } notice)
+        {
+            notice.FontSize = ShellSettingsLayout.Label * s;
+            notice.Margin = new Thickness(0, 0, 0, ShellSettingsLayout.SectionGap * s);
+        }
+        if (_seekImportButton is { } import)
+        {
+            import.Height = ShellSettingsLayout.SearchHeight * s;
+            import.CornerRadius = new CornerRadius(import.Height / 2);
+            import.FontSize = ShellSettingsLayout.CategoryFont * s;
+            import.Padding = new Thickness(24 * s, 0, 24 * s, 0);
+        }
+    }
+
+    private Button MakeSettingChoice(string text, List<(int Value, Button Button)> row, int value)
+    {
+        var button = new Button
+        {
+            Style = (Style)Application.Current.Resources["VioraShellChromeButton"],
+            Content = new TextBlock { Text = text, FontFamily = BodyFont }, AllowFocusWhenDisabled = true,
+            VerticalContentAlignment = VerticalAlignment.Center, HorizontalContentAlignment = HorizontalAlignment.Center,
+        };
+        AutomationProperties.SetName(button, text);
+        button.GotFocus += (_, _) => PaintSettingChoice(button, Selected());
+        button.LostFocus += (_, _) => DispatcherQueue.TryEnqueue(() => PaintSettingChoice(button, Selected()));
+        return button;
+
+        bool Selected() => row == _subtitles ? value == (int)_subtitleChoice : value == _seekStepMs / 1000;
+    }
+
+    private static void PaintSettingChoice(Button button, bool selected)
+    {
+        bool focused = button.IsEnabled && button.FocusState != FocusState.Unfocused;
+        button.Background = focused ? White : selected ? SettingsSelectedFill : SettingsChoiceFill;
+        button.BorderBrush = selected && !focused ? SettingsSelectedBorder : Neutral;
+        if (button.Content is TextBlock label)
+        {
+            label.Foreground = !button.IsEnabled ? SettingsMuted : focused ? RailFocusInk : White;
+            label.FontWeight = new() { Weight = (ushort)(selected ? 600 : 400) };
+        }
+    }
+
+    private bool FocusPlaybackChoices() =>
+        _settings is not null && _pageFocus?.Focus(_keyboard ? FocusState.Keyboard : FocusState.Programmatic) == true;
+
+    private bool NavigateSettings(DependencyObject? focused, VirtualKey key) =>
+        key == VirtualKey.Right && _settings is { } settings &&
+        ReferenceEquals(focused, settings.Categories[0].Button) && FocusPlaybackChoices();
+}

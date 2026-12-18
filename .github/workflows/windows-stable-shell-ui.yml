@@ -24,6 +24,8 @@ jobs:
             marker: viora_winui_release_home_button_playback=passed
           - scenario: LocalFile
             marker: viora_winui_release_library_offline=passed
+          - scenario: SeekImport
+            marker: viora_winui_release_seek_import=passed
     steps:
       - uses: actions/checkout@v5
         with:
@@ -71,11 +73,11 @@ jobs:
           if ($env:SCENARIO -eq 'HomeButton') {
             powershell.exe -NoProfile -NonInteractive -Sta -File $script -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario HomeButton -PlayHomeFixture -CaptureSyntheticHome | Tee-Object -Variable smoke
           } else {
-            powershell.exe -NoProfile -NonInteractive -Sta -File $script -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario LocalFile | Tee-Object -Variable smoke
+            powershell.exe -NoProfile -NonInteractive -Sta -File $script -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario $env:SCENARIO | Tee-Object -Variable smoke
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (@($smoke | Where-Object { $_ -ceq $env:EXPECTED_MARKER }).Count -ne 1) {
-            throw 'Expected exactly one real visible playback marker.'
+            throw 'Expected exactly one Windows UI result marker.'
           }
       - name: Keep the synthetic native Home capture for visual comparison
         if: ${{ matrix.scenario == 'HomeButton' }}

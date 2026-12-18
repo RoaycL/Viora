@@ -52,7 +52,6 @@ internal sealed partial class ShellWindow : Window
     private static readonly SolidColorBrush White = new(Colors.White);
     private static readonly SolidColorBrush Secondary = new(Color.FromArgb(0xC7, 255, 255, 255));
     private static readonly SolidColorBrush Accent = new(Color.FromArgb(255, 0xA9, 0xB6, 0xFF));
-    private static readonly SolidColorBrush Active = new(Color.FromArgb(0x26, 255, 255, 255));
     private static readonly SolidColorBrush Neutral = new(Colors.Transparent);
     private static readonly FontFamily BodyFont = new("ms-appx:///Assets/Fonts/MiSans-400.ttf#MiSans");
 
@@ -146,6 +145,7 @@ internal sealed partial class ShellWindow : Window
         _selected = page;
         _view.Children.Clear();
         _welcome = null;
+        _settings = null;
         _lastContent = null;
         _localLibraryAdd = null;
         _refreshHistory = null;
@@ -153,7 +153,7 @@ internal sealed partial class ShellWindow : Window
         _subtitles.Clear();
         _preferenceNotice = null;
         _seekImportButton = null;
-        if (page != ShellPage.Home)
+        if (page is not (ShellPage.Home or ShellPage.Settings))
             _view.Children.Add(new TextBlock { Text = ShellLayout.Label(page), FontFamily = BodyFont, Foreground = White, FontSize = 40 });
         _pageFocus = null;
         if (page == ShellPage.Home)
@@ -216,6 +216,7 @@ internal sealed partial class ShellWindow : Window
     private void ShowPlaybackPreferences()
     {
         const string hint = "仅用于原生预览，下次打开视频时生效。";
+        var settings = MountSettings();
         var subtitle = _subtitlePreference.Read();
         _subtitleChoice = subtitle.Choice;
         bool readable = ReadSeekStep() && subtitle.Readable;
@@ -226,17 +227,18 @@ internal sealed partial class ShellWindow : Window
         AutomationProperties.SetLiveSetting(_preferenceNotice, AutomationLiveSetting.Polite);
         _preferenceNotice.Text = _writingPreference ? "正在保存设置…" :
             readable ? hint : "部分预览设置无法读取，已使用默认值。";
-        _view.Children.Add(_preferenceNotice);
-        AddSeekImport();
+        settings.Section.Children.Add(_preferenceNotice);
+        AddSeekImport(settings.Section);
         RefreshChoices();
 
         void AddChoices(string label, List<(int Value, Button Button)> row, (int Value, string Text)[] options)
         {
-            _view.Children.Add(new TextBlock { Text = label, FontFamily = BodyFont, Foreground = Secondary, FontSize = 24 });
-            var choices = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
+            var heading = new TextBlock { Text = label, FontFamily = BodyFont, Foreground = SettingsMuted };
+            settings.Section.Children.Add(heading);
+            var choices = new StackPanel { Orientation = Orientation.Horizontal };
             foreach (var (value, text) in options)
             {
-                var button = new Button { Content = text, FontFamily = BodyFont, AllowFocusWhenDisabled = true };
+                var button = MakeSettingChoice(text, row, value);
                 row.Add((value, button));
                 button.Click += async (_, _) =>
                 {
@@ -277,12 +279,14 @@ internal sealed partial class ShellWindow : Window
                 };
                 choices.Children.Add(button);
             }
-            _view.Children.Add(new ScrollViewer
+            var scroll = new ScrollViewer
             {
                 HorizontalScrollMode = ScrollMode.Enabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
                 VerticalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
                 Content = choices,
-            });
+            };
+            settings.Rows.Add((heading, scroll, choices));
+            settings.Section.Children.Add(scroll);
         }
     }
 
@@ -293,12 +297,8 @@ internal sealed partial class ShellWindow : Window
             foreach (var (value, button) in row)
             {
                 button.IsEnabled = !_writingPreference;
-                if (value == selected)
-                {
-                    button.Background = Active;
-                    if (row == _subtitles) _pageFocus = button;
-                }
-                else button.ClearValue(Control.BackgroundProperty);
+                PaintSettingChoice(button, value == selected);
+                if (value == selected && row == _subtitles) _pageFocus = button;
                 AutomationProperties.SetItemStatus(button, value == selected ? "已选择" : "");
             }
         }
@@ -731,7 +731,7 @@ internal sealed partial class ShellWindow : Window
                 }
             }
         }
-        else if (NavigateWelcome(focused as DependencyObject, key))
+        else if (NavigateWelcome(focused as DependencyObject, key) || NavigateSettings(focused as DependencyObject, key))
         {
             args.Handled = true;
         }
@@ -768,6 +768,7 @@ internal sealed partial class ShellWindow : Window
         LayoutChrome(s, _hover || (_keyboard && OnRail()));
         _view.Margin = new Thickness(left, _welcome is null ? ShellLayout.PageTop * s : 0, ShellLayout.SafeRight * s, 0);
         LayoutWelcome(s);
+        LayoutSettings(s);
 #if DEBUG
         if (_searchScroll is { } search)
             search.MaxHeight = Math.Max(100, _root.ActualHeight - _view.Margin.Top - 285);
