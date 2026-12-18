@@ -241,8 +241,13 @@ internal sealed partial class ShellWindow
             MoveFixtureHomePointer(a);
             await Task.Delay(30);
             MoveFixtureHomePointer(b);
-            await wait("pointer preview eligible for keyboard takeover", () =>
-                !preview.KeyboardOutsideCards && ReferenceEquals(preview.PointerRegion, card));
+            // Observing the region alone could still be the first OS move.
+            // Wait for the second, distinct coordinate to reach the shell
+            // before injecting the next input modality.
+            await wait("last pointer coordinate routed before keyboard takeover", () =>
+                !preview.KeyboardOutsideCards && ReferenceEquals(preview.PointerRegion, card) &&
+                preview.LastPointerPosition is { } seen &&
+                Math.Abs(seen.X - b.X) < 2 && Math.Abs(seen.Y - b.Y) < 2);
         }
 
         async Task KeyboardOnRail()
