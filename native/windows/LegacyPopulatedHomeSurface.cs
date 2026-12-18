@@ -76,6 +76,15 @@ internal sealed class LegacyPopulatedHomeSurface : Grid
         SizeChanged += (_, _) => SetViewport();
     }
 
+    internal bool FocusFirstPoster(FocusState state)
+    {
+        foreach (var child in _rows.Children)
+        {
+            if (child is LegacyMediaPosterRail rail && rail.FocusFirst(state)) return true;
+        }
+        return _details.Focus(state);
+    }
+
     private void UpdateSpotlight(LegacyHomeSpotlight value)
     {
         if (ReferenceEquals(_current, value)) return;

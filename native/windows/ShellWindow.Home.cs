@@ -11,32 +11,30 @@ namespace Viora.WinUI;
 
 internal sealed partial class ShellWindow
 {
-#if DEBUG
-    private LegacyPopulatedHomeSurface? _hostedPopulatedHome;
-    private LegacyDetailSurface? _hostedHomeDetail;
-    private Control? _hostedPosterFocus;
+    private LegacyPopulatedHomeSurface? _populatedHome;
+    private LegacyDetailSurface? _populatedDetail;
+    private Control? _returnPosterFocus;
 
-    internal void OpenLegacyDetailForHostedSmoke(LegacyDetailSurface detail, Control firstAction)
+    private void OpenPopulatedDetail(LegacyDetailSurface detail, Control firstAction)
     {
-        RateSmokeInput.RequireHostedProcess();
-        if (_hostedPopulatedHome is not { } current || _hostedHomeDetail is not null ||
+        if (_populatedHome is not { } current || _populatedDetail is not null ||
             _root.XamlRoot is not { } root ||
             FocusManager.GetFocusedElement(root) is not Control poster || !IsDescendant(poster, current))
-            throw new InvalidOperationException("The hosted detail must open from the active owned poster.");
-        _hostedPosterFocus = poster;
-        _hostedHomeDetail = detail;
+            throw new InvalidOperationException("The detail must open from the active Home poster.");
+        _returnPosterFocus = poster;
+        _populatedDetail = detail;
         _root.Children.Add(detail);
         current.Visibility = Visibility.Collapsed;
         detail.UpdateLayout();
         firstAction.Focus(FocusState.Keyboard);
     }
 
-    internal bool CloseLegacyDetailForHostedSmoke()
+    private bool ClosePopulatedDetail()
     {
-        if (_hostedPopulatedHome is not { } current || _hostedHomeDetail is not { } detail ||
-            _hostedPosterFocus is not { } poster) return false;
-        _hostedHomeDetail = null;
-        _hostedPosterFocus = null;
+        if (_populatedHome is not { } current || _populatedDetail is not { } detail ||
+            _returnPosterFocus is not { } poster) return false;
+        _populatedDetail = null;
+        _returnPosterFocus = null;
         _root.Children.Remove(detail);
         current.Visibility = Visibility.Visible;
         current.UpdateLayout();
@@ -45,19 +43,46 @@ internal sealed partial class ShellWindow
     }
 
 
-    internal FrameworkElement MountLegacyPopulatedHomeForHostedSmoke(LegacyPopulatedHomeSurface surface)
+    private FrameworkElement MountPopulatedHome(LegacyPopulatedHomeSurface surface)
     {
-        RateSmokeInput.RequireHostedProcess();
         if (_selected != ShellPage.Home || _root.Children.Contains(surface))
-            throw new InvalidOperationException("The hosted populated Home must mount once on the Home shell.");
+            throw new InvalidOperationException("Populated Home must mount once on the Home shell.");
         _view.Visibility = Visibility.Collapsed;
         _welcomeBackdrop.Visibility = Visibility.Collapsed;
         int railIndex = _root.Children.IndexOf(_railShade);
         if (railIndex < 0) throw new InvalidOperationException("The navigation rail was not initialized.");
         _root.Children.Insert(railIndex, surface);
-        _hostedPopulatedHome = surface;
+        _populatedHome = surface;
         return _root;
     }
+
+    private void ClearPopulatedHome()
+    {
+        if (_populatedDetail is { } detail) _root.Children.Remove(detail);
+        if (_populatedHome is { } home)
+        {
+            _root.Children.Remove(home);
+            _view.Visibility = Visibility.Visible;
+        }
+        _populatedDetail = null;
+        _populatedHome = null;
+        _returnPosterFocus = null;
+    }
+
+#if DEBUG
+    internal FrameworkElement MountLegacyPopulatedHomeForHostedSmoke(LegacyPopulatedHomeSurface surface)
+    {
+        RateSmokeInput.RequireHostedProcess();
+        return MountPopulatedHome(surface);
+    }
+
+    internal void OpenLegacyDetailForHostedSmoke(LegacyDetailSurface detail, Control firstAction)
+    {
+        RateSmokeInput.RequireHostedProcess();
+        OpenPopulatedDetail(detail, firstAction);
+    }
+
+    internal bool CloseLegacyDetailForHostedSmoke() => ClosePopulatedDetail();
 #endif
 
     private sealed record WelcomeAction(Button Button, StackPanel Content, TextBlock Label, SymbolIcon Icon,
