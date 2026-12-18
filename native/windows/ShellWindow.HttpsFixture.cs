@@ -73,6 +73,7 @@ internal sealed partial class ShellWindow
         var retired = _syntheticCatalog;
         _syntheticCatalog = null;
         retired?.Dispose();
+        RetireVerifiedFixtureHome();
     }
 
     private void CloseSyntheticLibrary()
@@ -334,7 +335,8 @@ internal sealed partial class ShellWindow
     {
         static void Click(Button button) =>
             ((IInvokeProvider)new ButtonAutomationPeer(button).GetPattern(PatternInterface.Invoke)).Invoke();
-        var decoded = await VerifyOwnedArtworkDecoderAsync();
+        bool homeHandoff = _syntheticLaunch is { HomeSmoke: true };
+        var decoded = homeHandoff ? null : await VerifyOwnedArtworkDecoderAsync();
         var elapsed = System.Diagnostics.Stopwatch.StartNew();
         async Task WaitFor(string stage, Func<bool> predicate)
         {
@@ -348,7 +350,7 @@ internal sealed partial class ShellWindow
         var library = _nav.Find(row => row.Page == ShellPage.Library).Button;
         await WaitFor("normal shell Library rail", () => AppWindow.IsVisible && library.IsLoaded &&
             _selected == ShellPage.Home && _syntheticCatalog is null);
-        await VerifyHomeArtworkUpdatesAsync(decoded);
+        if (decoded is not null) await VerifyHomeArtworkUpdatesAsync(decoded);
         elapsed.Restart();
         Click(library);
         await WaitFor("normal shell synthetic library entry", () => _selected == ShellPage.Library &&
@@ -359,6 +361,7 @@ internal sealed partial class ShellWindow
             ReferenceEquals(mounted.Surface.XamlRoot, _root.XamlRoot) && mounted.Surface.IsLoaded);
         var catalog = _syntheticCatalog!;
         await catalog.VerifyAsync();
+        if (homeHandoff) return;
         if (!ReferenceEquals(catalog, _syntheticCatalog) || !catalog.ExitLibrary.IsLoaded)
             throw new InvalidOperationException("Playback returned to the wrong library owner.");
         elapsed.Restart();

@@ -176,6 +176,7 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
     private void ShowViews()
     {
         if (_views is null || _closed) return;
+        _showFixtureHome = null;
         _rows.Children.Clear();
         _versions.Children.Clear();
         _viewButtons.Clear();
@@ -206,6 +207,7 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
     {
         if (_closed || _player is not null || _account is not { } account) return;
         var token = Begin();
+        _showFixtureHome = null;
         _rows.Children.Clear();
         _itemButtons.Clear();
         ClearVersion(account);
@@ -223,6 +225,7 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
                 _rows.Children.Add(item);
             }
             _status.Text = entries.Count == 0 ? "片库为空。" : "选择影片，再选择要播放的版本。";
+            OfferFixtureHome(account, entries);
             FocusLater(_itemButtons.FirstOrDefault());
         }
         catch (OperationCanceledException) when (!IsActive(token)) { }
@@ -487,6 +490,11 @@ internal sealed partial class HttpsFixtureCatalog : IDisposable
             throw new InvalidOperationException("Synthetic login did not consume one current discovery.");
         Click(_viewButtons[0]);
         await Until("complete fixture catalog", () => _itemButtons.Count == 3 && _itemButtons.All(button => button.IsLoaded));
+        if (_launch.HomeSmoke)
+        {
+            await VerifyFixtureHomeAsync();
+            return;
+        }
         if (_itemButtons[0].Content as string != "夜航" || _itemButtons[2].Content as string != "夜航")
             throw new InvalidOperationException("Expected two distinct rows with the same title.");
         Click(_itemButtons[0]);

@@ -36,7 +36,7 @@ internal static class HttpsCatalogCases
         (provider == 1 ? ",UserDataPlayCount,UserDataLastPlayedDate" : "") +
         "&EnableImageTypes=Primary,Backdrop,Thumb,Logo&ImageTypeLimit=1";
 
-    internal static void ExpectWindow(Fixture server, int provider, string prefix, string token, bool artwork = false)
+    internal static void ExpectWindow(Fixture server, int provider, string prefix, string token, bool artwork = false, bool homeOnly = false)
     {
         string product = provider == 1 ? "Emby Server" : "Jellyfin Server";
         server.Expect(provider, prefix + "/System/Info/Public", JsonSerializer.Serialize(new { Id = Server, ProductName = product }));
@@ -45,6 +45,7 @@ internal static class HttpsCatalogCases
         server.Expect(provider, prefix + $"/Users/{MainUser}/Views", ViewReply(), token);
         server.Expect(provider, Items(provider, prefix, 0), Page(0, 3, First), token);
         server.Expect(provider, Items(provider, prefix, 2), Page(2, 3, Last), token);
+        if (homeOnly) return; // only metadata from the admitted catalog, no playback or artwork
         if (artwork)
         {
             // Generated 32x18, flat blue and teal halves; no real catalog or borrowed art.
