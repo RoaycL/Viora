@@ -25,9 +25,12 @@ internal sealed partial class ShellWindow
         PointerEventHandler motion = (_, args) =>
         {
             if (args.Pointer.PointerDeviceType != PointerDeviceType.Mouse || !CanPaintFixtureBackdrop(backdrop)) return;
-            var point = args.GetCurrentPoint(surface);
+            var point = args.GetCurrentPoint(_root);
             if (point.Properties.IsLeftButtonPressed || point.Properties.IsMiddleButtonPressed ||
                 point.Properties.IsRightButtonPressed) return;
+            if (backdrop.LastPointerPosition is { } previousPoint &&
+                previousPoint.X == point.Position.X && previousPoint.Y == point.Position.Y) return;
+            backdrop.LastPointerPosition = point.Position;
             var hit = args.OriginalSource as DependencyObject;
             int index = Array.FindIndex(targets, target => hit is not null && IsDescendant(hit, target));
             var target = index >= 0 ? targets[index] : null;
@@ -62,28 +65,40 @@ internal sealed partial class ShellWindow
         _root.AddHandler(UIElement.PointerMovedEvent, motion, handledEventsToo: true);
         _root.PointerExited += exit;
 
-        // Capture real input, including a navigation key consumed by Shell.
-        // Tab can change focus after the preview/bubble route. Read the actual
-        // destination at the next high-priority dispatcher turn, never from
-        // a stale GotFocus or from the pre-Tab card.
-        KeyEventHandler keyboard = (_, args) =>
+        void ResolveAfterNativeNavigation()
         {
-            if (!CanPaintFixtureBackdrop(backdrop) ||
-                args.Key is not (VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down or
-                    VirtualKey.Home or VirtualKey.End or VirtualKey.Tab)) return;
+            if (!CanPaintFixtureBackdrop(backdrop)) return;
             long revision = ++backdrop.InputRevision;
-            backdrop.Timer.Stop(); // don't dispatch a settling hover before resolving the key
+            backdrop.Timer.Stop(); // no new hover dispatch while focus is being negotiated
             if (!DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.High, () =>
             {
                 if (revision != backdrop.InputRevision || !CanPaintFixtureBackdrop(backdrop)) return;
                 int index = Array.IndexOf(targets, FocusManager.GetFocusedElement(surface.XamlRoot) as Button);
                 TransferFixtureKeyboardOwnership(backdrop, index);
             }))
-                TransferFixtureKeyboardOwnership(backdrop, -1); // quiesce on shutdown, not a retry
+                TransferFixtureKeyboardOwnership(backdrop, -1); // quiesce on shutdown
+        }
+
+        // Shell's explicit arrow navigation may move focus in its own handler.
+        // Native Tab can be consumed before that route; its synchronous focus
+        // negotiation instead exposes the actual input device. A Programmatic
+        // request is not a keyboard intent, even if its eventual visual state
+        // inherits Keyboard from the last user action.
+        KeyEventHandler keyboard = (_, args) =>
+        {
+            if (args.Key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down or
+                VirtualKey.Home or VirtualKey.End) ResolveAfterNativeNavigation();
+        };
+        Windows.Foundation.TypedEventHandler<UIElement, GettingFocusEventArgs> nativeFocus = (_, args) =>
+        {
+            if (args.InputDevice == FocusInputDeviceKind.Keyboard && args.FocusState != FocusState.Programmatic)
+                ResolveAfterNativeNavigation();
         };
         _root.AddHandler(UIElement.PreviewKeyDownEvent, keyboard, handledEventsToo: true);
+        _root.GettingFocus += nativeFocus;
         return () =>
         {
+            _root.GettingFocus -= nativeFocus;
             _root.RemoveHandler(UIElement.PreviewKeyDownEvent, keyboard);
             _root.RemoveHandler(UIElement.PointerMovedEvent, motion);
             _root.PointerExited -= exit;

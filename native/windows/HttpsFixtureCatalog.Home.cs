@@ -86,6 +86,7 @@ internal sealed partial class ShellWindow
         internal bool PointerMode;
         internal bool KeyboardOutsideCards;
         internal long InputRevision;
+        internal Windows.Foundation.Point? LastPointerPosition;
         internal long PointerChangedAt;
         internal Preview.Presentation? Applied;
         internal Preview.ArtworkRequest? Queued;
@@ -198,6 +199,7 @@ internal sealed partial class ShellWindow
         backdrop.Timer.Stop();
         backdrop.Queued = null;
         ++backdrop.InputRevision;
+        backdrop.LastPointerPosition = null;
         backdrop.PointerRegion = null;
         backdrop.PointerMode = false;
         backdrop.KeyboardOutsideCards = false;
