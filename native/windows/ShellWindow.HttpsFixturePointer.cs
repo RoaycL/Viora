@@ -20,46 +20,45 @@ internal sealed partial class ShellWindow
     {
         var targets = backdrop.Cards.Select(card => surface.FixturePointerTarget(card) ??
             throw new InvalidOperationException("Expected one owned pointer region per fixture row.")).ToArray();
-        var moves = new PointerEventHandler[targets.Length];
-        var exits = new PointerEventHandler[targets.Length];
-
-        for (int i = 0; i < targets.Length; i++)
+        // Observe only routed input reaching the owned shell. Routing at the
+        // shell also catches moves between a card and blank/overlay areas.
+        PointerEventHandler motion = (_, args) =>
         {
-            int index = i;
-            var target = targets[index];
-            moves[index] = (_, args) =>
-            {
-                if (args.Pointer.PointerDeviceType != PointerDeviceType.Mouse ||
-                    !CanPaintFixtureBackdrop(backdrop) || ReferenceEquals(backdrop.PointerRegion, target)) return;
-                var point = args.GetCurrentPoint(target);
-                if (point.Properties.IsLeftButtonPressed || point.Properties.IsMiddleButtonPressed ||
-                    point.Properties.IsRightButtonPressed) return;
+            if (args.Pointer.PointerDeviceType != PointerDeviceType.Mouse || !CanPaintFixtureBackdrop(backdrop)) return;
+            var point = args.GetCurrentPoint(surface);
+            if (point.Properties.IsLeftButtonPressed || point.Properties.IsMiddleButtonPressed ||
+                point.Properties.IsRightButtonPressed) return;
+            var hit = args.OriginalSource as DependencyObject;
+            int index = Array.FindIndex(targets, target => hit is not null && IsDescendant(hit, target));
+            var target = index >= 0 ? targets[index] : null;
+            if (ReferenceEquals(backdrop.PointerRegion, target)) return;
+            if (backdrop.PointerRegion is { } previous) backdrop.Timing.HoverExited(previous);
+            backdrop.PointerRegion = target;
+            backdrop.PointerChangedAt = Stopwatch.GetTimestamp();
 
-                // Do not react to an enter caused only by layout/scroll. A
-                // real mouse move may preview an exact row without requesting
-                // keyboard focus or invoking its button.
+            if (target is not null)
+            {
+                // Real movement, not layout-driven Enter. This never asks
+                // WinUI for keyboard focus or triggers the card's button.
                 backdrop.Timing.SetActive(true);
-                if (backdrop.PointerRegion is { } previous) backdrop.Timing.HoverExited(previous);
                 backdrop.PointerMode = true;
-                backdrop.PointerRegion = target;
-                backdrop.PointerChangedAt = Stopwatch.GetTimestamp();
                 backdrop.Timing.SetPointerMode(true);
                 backdrop.Timing.HoverEntered(target);
                 backdrop.Timing.Focus(backdrop.Selection.Entries[index]);
-                AdvanceFixtureBackdrop(backdrop);
-            };
-            exits[index] = (_, args) =>
-            {
-                if (args.Pointer.PointerDeviceType != PointerDeviceType.Mouse ||
-                    !CanPaintFixtureBackdrop(backdrop) || !ReferenceEquals(backdrop.PointerRegion, target)) return;
-                backdrop.PointerRegion = null;
-                backdrop.PointerChangedAt = Stopwatch.GetTimestamp();
-                backdrop.Timing.HoverExited(target);
-                AdvanceFixtureBackdrop(backdrop);
-            };
-            target.AddHandler(UIElement.PointerMovedEvent, moves[index], handledEventsToo: true);
-            target.PointerExited += exits[index];
-        }
+            }
+            AdvanceFixtureBackdrop(backdrop);
+        };
+        PointerEventHandler exit = (_, args) =>
+        {
+            if (args.Pointer.PointerDeviceType != PointerDeviceType.Mouse || !CanPaintFixtureBackdrop(backdrop) ||
+                backdrop.PointerRegion is not { } target) return;
+            backdrop.PointerRegion = null;
+            backdrop.PointerChangedAt = Stopwatch.GetTimestamp();
+            backdrop.Timing.HoverExited(target);
+            AdvanceFixtureBackdrop(backdrop);
+        };
+        _root.AddHandler(UIElement.PointerMovedEvent, motion, handledEventsToo: true);
+        _root.PointerExited += exit;
 
         // Handle movement at the edge of a row too, when a real key is
         // consumed without a GotFocus event. No input is marked handled here.
@@ -77,11 +76,8 @@ internal sealed partial class ShellWindow
         return () =>
         {
             surface.RemoveHandler(UIElement.KeyDownEvent, keyboard);
-            for (int i = 0; i < targets.Length; i++)
-            {
-                targets[i].RemoveHandler(UIElement.PointerMovedEvent, moves[i]);
-                targets[i].PointerExited -= exits[i];
-            }
+            _root.RemoveHandler(UIElement.PointerMovedEvent, motion);
+            _root.PointerExited -= exit;
         };
     }
 
@@ -127,10 +123,26 @@ internal sealed partial class ShellWindow
             }
             return false;
         });
-        MoveFixtureHomePointer(point);
-        await Task.Delay(35); // subsequent OS motion within the same card, not just entry
-        MoveFixtureHomePointer(secondMotion);
-        await wait("real pointer move inside the same-title Home card", () => ReferenceEquals(preview.PointerRegion, card));
+        int routed = 0, cardRouted = 0;
+        PointerEventHandler trace = (_, args) =>
+        {
+            if (args.Pointer.PointerDeviceType != PointerDeviceType.Mouse) return;
+            routed++;
+            if (args.OriginalSource is DependencyObject source && IsDescendant(source, card)) cardRouted++;
+        };
+        _root.AddHandler(UIElement.PointerMovedEvent, trace, handledEventsToo: true);
+        try
+        {
+            MoveFixtureHomePointer(point);
+            await Task.Delay(35); // subsequent OS motion within the same card, not just entry
+            MoveFixtureHomePointer(secondMotion);
+            await wait("real pointer move inside the same-title Home card", () => ReferenceEquals(preview.PointerRegion, card));
+        }
+        catch (TimeoutException)
+        {
+            throw new TimeoutException($"The owned card did not receive mouse motion (shell={routed}, card={cardRouted}).");
+        }
+        finally { _root.RemoveHandler(UIElement.PointerMovedEvent, trace); }
         var enteredAt = preview.PointerChangedAt;
         if (!ReferenceEquals(preview.Applied?.Target, first) ||
             !ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[0]))
@@ -170,13 +182,42 @@ internal sealed partial class ShellWindow
         var point = new HomeProbePoint { X = (int)Math.Round(dip.X * scale), Y = (int)Math.Round(dip.Y * scale) };
         if (hwnd == IntPtr.Zero || HomeProbeForeground() != hwnd || !HomeProbeClientRect(hwnd, out var bounds) ||
             point.X < 0 || point.Y < 0 || point.X >= bounds.Right || point.Y >= bounds.Bottom ||
-            !HomeProbeClientToScreen(hwnd, ref point) || HomeProbeRoot(HomeProbeWindowAt(point), 2) != hwnd ||
-            !FixtureHomeSetCursorPos(point.X, point.Y))
+            !HomeProbeClientToScreen(hwnd, ref point) || HomeProbeRoot(HomeProbeWindowAt(point), 2) != hwnd)
             throw new InvalidOperationException("The pointer probe target was outside the owned Windows test window.");
+
+        int left = FixtureHomeScreenMetric(76), top = FixtureHomeScreenMetric(77); // virtual desktop origin
+        int width = FixtureHomeScreenMetric(78), height = FixtureHomeScreenMetric(79);
+        if (width <= 0 || height <= 0 || point.X < left || point.X >= left + width || point.Y < top || point.Y >= top + height)
+            throw new InvalidOperationException("The owned test point was outside the hosted desktops.");
+        var input = new FixtureHomeInput { Mouse = new FixtureHomeMouse
+        {
+            X = (int)(((point.X - left) * 65536L + width / 2) / width),
+            Y = (int)(((point.Y - top) * 65536L + height / 2) / height),
+            Flags = 0xC001, // absolute mouse move on the virtual desktop; never a click
+        } };
+        if (FixtureHomeSendInput(1, [input], Marshal.SizeOf<FixtureHomeInput>()) != 1)
+            throw new InvalidOperationException("The hosted desktop rejected the owned mouse move.");
     }
 
-    [DllImport("user32.dll", EntryPoint = "SetCursorPos", ExactSpelling = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool FixtureHomeSetCursorPos(int x, int y);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FixtureHomeInput
+    {
+        internal uint Type;
+        internal FixtureHomeMouse Mouse;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FixtureHomeMouse
+    {
+        internal int X, Y;
+        internal uint Data, Flags, Time;
+        internal UIntPtr Extra;
+    }
+
+    [DllImport("user32.dll", EntryPoint = "GetSystemMetrics", ExactSpelling = true)]
+    private static extern int FixtureHomeScreenMetric(int metric);
+
+    [DllImport("user32.dll", EntryPoint = "SendInput", ExactSpelling = true)]
+    private static extern uint FixtureHomeSendInput(uint count, [In] FixtureHomeInput[] inputs, int size);
 }
 #endif
