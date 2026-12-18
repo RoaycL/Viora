@@ -60,8 +60,8 @@ public sealed partial class PlayerWindow
         OverlayRate.MinHeight = layout.TopButton;
         OverlayRate.FontSize = layout.TimeText;
         PlayerMore.MinHeight = layout.TopButton;
-        PlayerAudio.Width = PlayerCaptions.Width = layout.TopButton;
-        PlayerAudio.Height = PlayerCaptions.Height = layout.TopButton;
+        PlayerFullscreen.Width = PlayerAudio.Width = PlayerCaptions.Width = layout.TopButton;
+        PlayerFullscreen.Height = PlayerAudio.Height = PlayerCaptions.Height = layout.TopButton;
         if (HasLocalOverlay) PlayerNotice.Margin = new Thickness(layout.HorizontalInset, 0, layout.HorizontalInset, 170 * scale);
     }
 
@@ -81,7 +81,7 @@ public sealed partial class PlayerWindow
 
     private void UpdateBottomChromeVisibility()
     {
-        PlayerMore.Visibility = PlayerAudio.Visibility = PlayerCaptions.Visibility =
+        PlayerMore.Visibility = PlayerFullscreen.Visibility = PlayerAudio.Visibility = PlayerCaptions.Visibility =
             HasLocalOverlay ? Visibility.Visible : Visibility.Collapsed;
         var visible = !_closed && HasLocalOverlay && !Video.IsFullWindow && !_useSystemTransport &&
             PlayerHeader.Visibility == Visibility.Visible;
