@@ -698,6 +698,13 @@ public static partial class WindowsReleaseDesktop
         SendKey(shell, pid, IntPtr.Zero, activate ? (ushort)0x0d : (ushort)0x28, extended: !activate);
     }
 
+    public static void LeaveLocalPlayerFullscreen(IntPtr player, int pid)
+    {
+        if (Title(player) != "Viora · 本地播放预览" || !OwnsLibraryKeyboard(player, pid))
+            throw new InvalidOperationException("Expected the foreground owned fullscreen player; no Escape sent.");
+        SendKey(player, pid, IntPtr.Zero, 0x1b);
+    }
+
     public static void CancelHomePicker(IntPtr picker, int pid, IntPtr player)
     {
         if (!PickerTarget(picker, pid, player) || PickerClass(picker) != "dialog" ||

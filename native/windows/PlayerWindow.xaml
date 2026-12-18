@@ -31,6 +31,7 @@
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
             <Button x:Name="CloseButton" Click="CloseFile" IsEnabled="False"
                     AutomationProperties.Name="关闭视频" AutomationProperties.AutomationId="VioraCloseVideo"
@@ -44,19 +45,24 @@
             <Button x:Name="OpenButton" Grid.Column="2" Content="打开视频" Click="OpenFile"
                     Background="Transparent" BorderThickness="0" Foreground="White"
                     FontFamily="ms-appx:///Assets/Fonts/MiSans-400.ttf#MiSans" />
-            <Button x:Name="PlayerAudio" Grid.Column="3" Click="OpenAudioMenu" Visibility="Collapsed"
+            <Button x:Name="PlayerFullscreen" Grid.Column="3" Click="TogglePlayerFullscreen" Visibility="Collapsed"
+                    AutomationProperties.Name="全屏" AutomationProperties.AutomationId="VioraLocalFullscreen"
+                    Background="Transparent" BorderThickness="0" Padding="0" Foreground="White">
+                <FontIcon x:Name="PlayerFullscreenSymbol" Glyph="&#xE740;" />
+            </Button>
+            <Button x:Name="PlayerAudio" Grid.Column="4" Click="OpenAudioMenu" Visibility="Collapsed"
                     AutomationProperties.Name="音轨" AutomationProperties.AutomationId="VioraLocalAudio"
                     ToolTipService.ToolTip="音轨" Background="Transparent" BorderThickness="0" Padding="0"
                     Foreground="White"><FontIcon Glyph="&#xE9E9;" /></Button>
-            <Button x:Name="PlayerCaptions" Grid.Column="4" Click="OpenCaptionMenu" Visibility="Collapsed"
+            <Button x:Name="PlayerCaptions" Grid.Column="5" Click="OpenCaptionMenu" Visibility="Collapsed"
                     AutomationProperties.Name="字幕" AutomationProperties.AutomationId="VioraLocalCaptions"
                     ToolTipService.ToolTip="字幕" Background="Transparent" BorderThickness="0" Padding="0"
                     Foreground="White"><FontIcon Glyph="&#xED1E;" /></Button>
-            <Button x:Name="PlayerMore" Grid.Column="5" Content="•••" Click="ToggleSystemTransport"
+            <Button x:Name="PlayerMore" Grid.Column="6" Content="•••" Click="ToggleSystemTransport"
                     Visibility="Collapsed" AutomationProperties.Name="更多播放选项"
                     ToolTipService.ToolTip="切换系统播放选项（音轨、字幕）"
                     Background="Transparent" BorderThickness="0" Foreground="White" />
-            <TextBlock x:Name="PlayerClock" Grid.Column="6" VerticalAlignment="Center"
+            <TextBlock x:Name="PlayerClock" Grid.Column="7" VerticalAlignment="Center"
                        Foreground="#D9FFFFFF" Typography.NumeralAlignment="Tabular"
                        FontFamily="ms-appx:///Assets/Fonts/MiSans-400.ttf#MiSans" />
         </Grid>

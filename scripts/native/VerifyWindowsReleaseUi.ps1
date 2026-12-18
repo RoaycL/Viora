@@ -1402,6 +1402,29 @@ try {
             Assert-Stationary 'G' 3450
             Write-Host 'VIORA_LOCAL_OVERLAY: actual pause, slider seek, and mouse drag verified'
             Save-LocalOverlayEvidence $player $appPid
+            $windowedBounds = [WindowsReleaseDesktop]::OwnedClientCaptureBounds($player, $appPid)
+            if ($windowedBounds.Count -ne 4) { throw 'Expected the verified maximized player before fullscreen.' }
+            $enterFull = Wait-For 'native fullscreen button' 3000 {
+                Get-Control $playerUi $button '全屏' 'VioraLocalFullscreen'
+            }
+            Activate-Button 'enter fullscreen without replacing the player' $player $enterFull
+            $null = Wait-For 'same owned fullscreen player expands and keeps its native playback bar' 5000 {
+                $expanded = [WindowsReleaseDesktop]::OwnedClientCaptureBounds($player, $appPid)
+                $expanded.Count -eq 4 -and $expanded[2] -ge ($windowedBounds[2] - 2) -and
+                    $expanded[3] -ge ($windowedBounds[3] + 12) -and
+                    ($null -ne (Get-Control $playerUi $button '退出全屏' 'VioraLocalFullscreen')) -and
+                    ($null -ne (Get-Control $playerUi ([Windows.Automation.ControlType]::Slider) '播放进度' 'VioraLocalTimeline'))
+            }
+            Wait-Color 'G' 3000
+            [WindowsReleaseDesktop]::LeaveLocalPlayerFullscreen($player, $appPid)
+            $null = Wait-For 'one Escape restores the same player and original window size' 5000 {
+                $restored = [WindowsReleaseDesktop]::OwnedClientCaptureBounds($player, $appPid)
+                $restored.Count -eq 4 -and [Math]::Abs($restored[2] - $windowedBounds[2]) -le 2 -and
+                    [Math]::Abs($restored[3] - $windowedBounds[3]) -le 2 -and
+                    ($null -ne (Get-Control $playerUi $button '全屏' 'VioraLocalFullscreen'))
+            }
+            Wait-Color 'G' 3000
+            Write-Host 'VIORA_LOCAL_FULLSCREEN: owned player expanded, kept its overlay, and restored on Escape'
         }
         $close = Wait-For 'Close Video control enabled' 3000 { Get-Control $playerUi $button '关闭视频' }
         Activate-Button 'Close Video' $player $close

@@ -565,13 +565,18 @@ public sealed partial class PlayerWindow : Window
         {
             if (key == VirtualKey.F)
             {
-                if (HasLocalOverlay && !Video.IsFullWindow) Video.AreTransportControlsEnabled = true;
+                if (HasLocalOverlay)
+                {
+                    ChangeLocalFullscreen(!IsLocalFullscreen);
+                    return;
+                }
                 Video.IsFullWindow = !Video.IsFullWindow;
                 SyncSystemTransport();
             }
             else if (key is VirtualKey.Escape or VirtualKey.Back)
             {
-                if (Video.IsFullWindow)
+                if (IsLocalFullscreen) ChangeLocalFullscreen(false);
+                else if (Video.IsFullWindow)
                 {
                     Video.IsFullWindow = false;
                     SyncSystemTransport();
@@ -790,6 +795,8 @@ public sealed partial class PlayerWindow : Window
         _player = null;
         _source = null;
         _localRateOwner = null;
+        if (!_closed && _windowedPresenter is not null)
+            Release("restoreWindowedPresenter", () => ChangeLocalFullscreen(false));
         ResetPlayerChrome();
         if (player is not null)
         {
