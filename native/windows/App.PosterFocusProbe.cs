@@ -126,7 +126,15 @@ public partial class App
                 await Await(() => Math.Abs(((ScaleTransform)frame.RenderTransform).ScaleX - 1.04) < .002, "POSTER_FOCUS_PROBE_KEYBOARD_SCALE");
                 double sampledRingX = 0;
                 uint paintedShadow = 0;
-                await Await(() => TryFindRing(out sampledRingX), "POSTER_FOCUS_PROBE_KEYBOARD_WHITE_RING");
+                try { await Await(() => TryFindRing(out sampledRingX), "POSTER_FOCUS_PROBE_KEYBOARD_WHITE_RING"); }
+                catch (TimeoutException)
+                {
+                    var transformed = frame.TransformToVisual(surface).TransformPoint(new Point());
+                    var observed = Enumerable.Range(-8, 14).Select(step =>
+                        TryPixel(position.X + step / dpi, midY, out uint color) ? color.ToString("X6") : "none");
+                    throw new TimeoutException(FormattableString.Invariant(
+                        $"POSTER_FOCUS_PROBE_KEYBOARD_WHITE_RING {width}x{height} left={position.X:F2} transformed={transformed.X:F2},{transformed.Y:F2} dpi={dpi:F2} scale={((ScaleTransform)frame.RenderTransform).ScaleX:F3} ring={((Border)((Grid)poster.Content).Children.Last()).BorderThickness.Left:F2} colors={string.Join(',', observed)}"));
+                }
                 await Await(() => TryPixel(shadowX, midY, out paintedShadow) && Neutral(paintedShadow) &&
                     ColorChannel(background) - ColorChannel(paintedShadow) >= 3, "POSTER_FOCUS_PROBE_KEYBOARD_SHADOW");
                 if (!ReferenceEquals(FocusManager.GetFocusedElement(rail.XamlRoot), poster) ||

@@ -209,7 +209,7 @@ internal sealed class LegacyMediaPosterRail : Grid
         // Borrow room for the painted overflow without changing the first
         // poster's leading edge, card pitch or total row footprint.
         double bleed = FocusBleed * scale;
-        _viewport.Padding = new Thickness(bleed);
+        _items.Margin = new Thickness(bleed);
         _viewport.Margin = new Thickness(-bleed);
         foreach (var card in _cards)
         {
