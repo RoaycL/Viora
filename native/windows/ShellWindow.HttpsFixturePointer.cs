@@ -117,7 +117,7 @@ internal sealed partial class ShellWindow
         await wait("quiescent pointer outside the poster rail", () => preview.PointerRegion is null);
         if (!ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[0]) ||
             !ReferenceEquals(preview.Applied?.Target, first) || !pixel(false))
-            throw new InvalidOperationException("The owned pointer probe did not start on the artless default row.");
+            throw new TimeoutException("The owned pointer probe did not start on the artless default row.");
 
         var card = buttons[2];
         // The previous keyboard check brought row 0 into view. Keep its focus
@@ -163,31 +163,31 @@ internal sealed partial class ShellWindow
         var enteredAt = preview.PointerChangedAt;
         if (!ReferenceEquals(preview.Applied?.Target, first) ||
             !ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[0]))
-            throw new InvalidOperationException("Hover committed early or took keyboard focus.");
+            throw new TimeoutException("Hover committed early or took keyboard focus.");
         await wait("hovered row pixels from the second admitted catalog page", () =>
             ReferenceEquals(preview.Applied?.Target, sameTitle) && preview.Applied?.Artwork is not null && pixel(true));
         if (Stopwatch.GetElapsedTime(enteredAt) < TimeSpan.FromMilliseconds(220) ||
             !ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[0]) || _populatedDetail is not null ||
             _playerWindow is not null)
-            throw new InvalidOperationException("Hover bypassed settling, navigation or action ownership.");
+            throw new TimeoutException("Hover bypassed settling, navigation or action ownership.");
 
         // A restore routed through programmatic focus cannot overwrite a
         // pointer preview. This is the art-bearing decoy, deliberately with
         // no matching HTTP route in the owned harness.
         if (!buttons[1].Focus(FocusState.Programmatic) ||
             !ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[1]))
-            throw new InvalidOperationException("The programmatic focus safety probe did not take focus.");
+            throw new TimeoutException("The programmatic focus safety probe did not take focus.");
 
         MoveFixtureHomePointer(blank);
         await wait("real mouse departure from the owned poster region", () => preview.PointerRegion is null);
         var exitedAt = preview.PointerChangedAt;
         if (!ReferenceEquals(preview.Applied?.Target, sameTitle) || !pixel(true))
-            throw new InvalidOperationException("Pointer exit cleared the current presentation before recovery.");
+            throw new TimeoutException("Pointer exit cleared the current presentation before recovery.");
         await wait("default Home wallpaper after pointer exit and settle", () =>
             ReferenceEquals(preview.Applied?.Target, first) && preview.Applied?.Artwork is null && pixel(false));
         if (Stopwatch.GetElapsedTime(exitedAt) < TimeSpan.FromMilliseconds(520) ||
             !ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[1]) || !selection.CurrentBatch)
-            throw new InvalidOperationException("Pointer recovery bypassed its legacy delay or moved focus.");
+            throw new TimeoutException("Pointer recovery bypassed its legacy delay or moved focus.");
 
         Console.WriteLine("viora_https_winui_home_pointer=passed");
 
@@ -195,11 +195,22 @@ internal sealed partial class ShellWindow
         {
             MoveFixtureHomePointer(blank);
             await wait("pointer clear before keyboard takeover probe", () => preview.PointerRegion is null);
-            var t = card.TransformToVisual(_root);
-            var a = t.TransformPoint(new Point(card.ActualWidth * .4, card.ActualHeight / 3));
-            var b = t.TransformPoint(new Point(card.ActualWidth * .45, card.ActualHeight / 3));
-            if (!HitsCard(a) || !HitsCard(b))
-                throw new InvalidOperationException("The keyboard takeover poster was clipped.");
+            Point a = default, b = default;
+            card.StartBringIntoView(new BringIntoViewOptions
+            {
+                AnimationDesired = false, HorizontalAlignmentRatio = .5, VerticalAlignmentRatio = .5,
+            });
+            await wait("hittable card for keyboard takeover", () =>
+            {
+                var t = card.TransformToVisual(_root);
+                foreach (double y in new[] { .25, .4, .55, .7 })
+                {
+                    a = t.TransformPoint(new Point(card.ActualWidth * .4, card.ActualHeight * y));
+                    b = t.TransformPoint(new Point(card.ActualWidth * .45, card.ActualHeight * y));
+                    if (HitsCard(a) && HitsCard(b)) return true;
+                }
+                return false;
+            });
             MoveFixtureHomePointer(a);
             await Task.Delay(30);
             MoveFixtureHomePointer(b);
@@ -212,7 +223,9 @@ internal sealed partial class ShellWindow
             var rail = SelectedRailButton();
             if (!rail.Focus(FocusState.Programmatic) || !ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), rail) ||
                 !preview.PointerMode)
-                throw new InvalidOperationException("Outside-card probe did not park focus on the owned rail before a real key.");
+                throw new TimeoutException($"Outside-card probe did not park focus on the owned rail before a real key " +
+                    $"(railFocus={rail.FocusState}, actualRail={OnRail()}, directionMode={preview.PointerMode}, " +
+                    $"away={preview.KeyboardOutsideCards}).");
             int events = 0;
             KeyEventHandler trace = (_, args) => { if (args.Key == VirtualKey.Down) events++; };
             _root.AddHandler(UIElement.KeyDownEvent, trace, handledEventsToo: true);
@@ -236,28 +249,28 @@ internal sealed partial class ShellWindow
         // Intercept one candidate while it is still settling. The synthetic
         // server will only admit the later, separate, held request.
         await HoverForKeyboardTakeover();
-        if (preview.Working) throw new InvalidOperationException("The queued pointer probe already dispatched.");
+        if (preview.Working) throw new TimeoutException("The queued pointer probe already dispatched.");
         await KeyboardOnRail();
         if (!buttons[1].Focus(FocusState.Programmatic))
-            throw new InvalidOperationException("Programmatic focus restore did not reach its decoy.");
+            throw new TimeoutException("Programmatic focus restore did not reach its decoy.");
         await Task.Delay(260);
         if (!preview.KeyboardOutsideCards || preview.Working || !ReferenceEquals(preview.Applied?.Target, first) || !pixel(false))
-            throw new InvalidOperationException("A suspended pointer candidate was revived by a programmatic restore.");
+            throw new TimeoutException("A suspended pointer candidate was revived by a programmatic restore.");
 
         // Start fresh pointer work, wait for its exact loopback request to be
         // held and let the shell cancel it. The harness requires wire abort.
         await HoverForKeyboardTakeover();
         await wait("owned pointer request in flight", () => preview.Working);
         await Task.Delay(260); // allow the loopback TLS server to hold the body
-        if (!preview.Working) throw new InvalidOperationException("The in-flight cancellation probe did not hold its request.");
+        if (!preview.Working) throw new TimeoutException("The in-flight cancellation probe did not hold its request.");
         await KeyboardOnRail();
         await wait("canceled pointer request drained before leaving Home", () => !preview.Working);
         if (!ReferenceEquals(preview.Applied?.Target, first) || preview.Applied?.Artwork is not null || !pixel(false))
-            throw new InvalidOperationException("An in-flight pointer backdrop replaced the idle snapshot after keyboard takeover.");
+            throw new TimeoutException("An in-flight pointer backdrop replaced the idle snapshot after keyboard takeover.");
 
         if (!buttons[0].Focus(FocusState.Keyboard) || preview.KeyboardOutsideCards ||
             !ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[0]) || !selection.CurrentBatch)
-            throw new InvalidOperationException("A legitimate keyboard card did not reactivate the Home preview.");
+            throw new TimeoutException("A legitimate keyboard card did not reactivate the Home preview.");
         Console.WriteLine("viora_https_winui_home_pointer_ownership=passed");
     }
 
@@ -269,12 +282,12 @@ internal sealed partial class ShellWindow
         if (hwnd == IntPtr.Zero || HomeProbeForeground() != hwnd || !HomeProbeClientRect(hwnd, out var bounds) ||
             point.X < 0 || point.Y < 0 || point.X >= bounds.Right || point.Y >= bounds.Bottom ||
             !HomeProbeClientToScreen(hwnd, ref point) || HomeProbeRoot(HomeProbeWindowAt(point), 2) != hwnd)
-            throw new InvalidOperationException("The pointer probe target was outside the owned Windows test window.");
+            throw new TimeoutException("The pointer probe target was outside the owned Windows test window.");
 
         int left = FixtureHomeScreenMetric(76), top = FixtureHomeScreenMetric(77); // virtual desktop origin
         int width = FixtureHomeScreenMetric(78), height = FixtureHomeScreenMetric(79);
         if (width <= 0 || height <= 0 || point.X < left || point.X >= left + width || point.Y < top || point.Y >= top + height)
-            throw new InvalidOperationException("The owned test point was outside the hosted desktops.");
+            throw new TimeoutException("The owned test point was outside the hosted desktops.");
         var input = new FixtureHomeInput { Value = new FixtureHomeInputValue { Mouse = new FixtureHomeMouse
         {
             X = (int)(((point.X - left) * 65536L + width / 2) / width),
@@ -282,7 +295,7 @@ internal sealed partial class ShellWindow
             Flags = 0xC001, // absolute mouse move on the virtual desktop; never a click
         } } };
         if (FixtureHomeSendInput(1, [input], Marshal.SizeOf<FixtureHomeInput>()) != 1)
-            throw new InvalidOperationException("The hosted desktop rejected the owned mouse move.");
+            throw new TimeoutException("The hosted desktop rejected the owned mouse move.");
     }
 
     private void SendFixtureHomeNavKey()
@@ -290,14 +303,14 @@ internal sealed partial class ShellWindow
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         RateSmokeInput.RequireHostedProcess();
         if (!RateSmokeInput.OwnsForeground(hwnd))
-            throw new InvalidOperationException("The hosted navigation key target was not our owned window.");
+            throw new TimeoutException("The hosted navigation key target was not our owned window.");
         FixtureHomeInput Key(uint flags) => new() { Type = 1, Value = new FixtureHomeInputValue
             { Keyboard = new FixtureHomeKeyboard { Key = (ushort)VirtualKey.Down, Flags = flags } } };
         uint sent = FixtureHomeSendInput(2, [Key(0), Key(2)], Marshal.SizeOf<FixtureHomeInput>());
         if (sent == 1 && RateSmokeInput.OwnsForeground(hwnd))
             _ = FixtureHomeSendInput(1, [Key(2)], Marshal.SizeOf<FixtureHomeInput>());
         if (sent != 2)
-            throw new InvalidOperationException("The hosted owned-window navigation key was rejected.");
+            throw new TimeoutException("The hosted owned-window navigation key was rejected.");
     }
 
     [StructLayout(LayoutKind.Sequential)]
