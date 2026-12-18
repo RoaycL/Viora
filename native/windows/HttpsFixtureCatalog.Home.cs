@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
@@ -12,6 +13,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Client = Viora.WinUI.ProviderDiscovery.HttpsProvider;
+using Preview = Viora.WinUI.HomePreviewTiming<Viora.WinUI.ProviderDiscovery.HttpsProvider.CatalogEntry, Microsoft.UI.Xaml.Media.ImageSource>;
 
 namespace Viora.WinUI;
 
@@ -30,9 +32,8 @@ internal sealed partial class HttpsFixtureCatalog
             !Owner._closed && ReferenceEquals(Owner._account, account) && Owner._client.OwnsCatalogEntry(account, entry);
         internal bool CurrentBatch => Entries.Count != 0 && Entries.All(Current);
 
-        internal Task<byte[]?> ReadBackdropAsync(int index, CancellationToken cancel)
+        internal Task<byte[]?> ReadBackdropAsync(Client.CatalogEntry entry, CancellationToken cancel)
         {
-            var entry = Entries[index];
             if (!Current(entry)) throw new Client.Failure(Client.Reason.Stale);
             return Owner._client.ReadHomeArtworkAsync(account, entry, Client.HomeArtworkRole.Backdrop, cancel);
         }
@@ -69,17 +70,27 @@ internal sealed partial class ShellWindow
     private HttpsFixtureCatalog.HomeSelection? _verifiedFixtureHome;
     private FixtureBackdrop? _fixtureBackdrop;
 
-    // Only the selected tile is eligible to load. Keep no prefetch queue or
-    // per-item image cache: at most one published decoded canvas per Home.
-    private sealed class FixtureBackdrop(HttpsFixtureCatalog.HomeSelection selection, LegacyHomePoster[] cards)
+    // All state is dispatcher-owned. Retire stale work before using its
+    // result, and coalesce any replacement waiting behind a draining decode.
+    private sealed class FixtureBackdrop(HttpsFixtureCatalog.HomeSelection selection, LegacyHomePoster[] cards,
+        DispatcherQueueTimer timer)
     {
         internal HttpsFixtureCatalog.HomeSelection Selection { get; } = selection;
         internal LegacyHomePoster[] Cards { get; } = cards;
+        internal Preview Timing { get; } = new(TimeProvider.System, selection.Entries[0], null, entry => entry.HasBackdrop);
+        internal DispatcherQueueTimer Timer { get; } = timer;
         internal LegacyPopulatedHomeSurface? Surface;
-        internal CancellationTokenSource? Request;
-        internal int Wanted = -1, Painted = -1;
-        internal long Revision;
-        internal bool Pumping;
+        internal Action? DisconnectTimer;
+        internal Preview.Presentation? Applied;
+        internal Preview.ArtworkRequest? Queued;
+        internal bool Working;
+
+        internal int IndexOf(Client.CatalogEntry entry)
+        {
+            for (int i = 0; i < Selection.Entries.Count; i++)
+                if (ReferenceEquals(Selection.Entries[i], entry)) return i;
+            return -1;
+        }
     }
 
     // The transition explicitly transfers ownership from the Library to Home.
@@ -92,7 +103,9 @@ internal sealed partial class ShellWindow
 
         var fallback = Brush(0xFF172336);
         var cards = new LegacyHomePoster[selection.Entries.Count];
-        var backdrop = new FixtureBackdrop(selection, cards);
+        var timer = DispatcherQueue.CreateTimer();
+        timer.IsRepeating = false;
+        var backdrop = new FixtureBackdrop(selection, cards, timer);
         for (int i = 0; i < cards.Length; i++)
         {
             int index = i;
@@ -106,7 +119,7 @@ internal sealed partial class ShellWindow
         }
 
         var home = new LegacyPopulatedHomeSurface(cards[0].Spotlight,
-            [new LegacyHomeRail("最近添加", cards)]);
+            [new LegacyHomeRail("最近添加", cards)], deferSpotlight: true);
         _syntheticCatalog = null;
         try
         {
@@ -114,6 +127,10 @@ internal sealed partial class ShellWindow
             _verifiedFixtureHome = selection;
             _fixtureBackdrop = backdrop;
             backdrop.Surface = home;
+            backdrop.Applied = backdrop.Timing.Visible; // the mounted surface already shows the initial fallback
+            timer.Tick += Tick;
+            backdrop.DisconnectTimer = () => timer.Tick -= Tick;
+            void Tick(DispatcherQueueTimer sender, object args) => AdvanceFixtureBackdrop(backdrop);
             MountPopulatedHome(home);
             var before = FocusManager.GetFocusedElement(_root.XamlRoot);
             void RestoreFocus()
@@ -137,7 +154,8 @@ internal sealed partial class ShellWindow
         {
             _verifiedFixtureHome = null;
             _fixtureBackdrop = null;
-            backdrop.Request?.Cancel();
+            DeactivateFixtureBackdrop(backdrop);
+            backdrop.DisconnectTimer?.Invoke();
             selection.Owner.Dispose();
             throw;
         }
@@ -153,7 +171,11 @@ internal sealed partial class ShellWindow
         _verifiedFixtureHome = null;
         var backdrop = _fixtureBackdrop;
         _fixtureBackdrop = null;
-        backdrop?.Request?.Cancel();
+        if (backdrop is not null)
+        {
+            DeactivateFixtureBackdrop(backdrop);
+            backdrop.DisconnectTimer?.Invoke();
+        }
         retired?.Owner.Dispose();
     }
 
@@ -162,67 +184,89 @@ internal sealed partial class ShellWindow
         ReferenceEquals(_populatedHome, backdrop.Surface) &&
         backdrop.Surface is { IsLoaded: true, Visibility: Visibility.Visible } && _populatedDetail is null;
 
-    private void SelectFixtureBackdrop(FixtureBackdrop backdrop, int index)
+    private static void DeactivateFixtureBackdrop(FixtureBackdrop backdrop)
     {
-        if (!CanPaintFixtureBackdrop(backdrop) || backdrop.Wanted == index) return;
-        if (backdrop.Painted >= 0)
-        {
-            backdrop.Surface!.TrySetBackdrop(backdrop.Cards[backdrop.Painted].Spotlight, null);
-            backdrop.Painted = -1;
-        }
-        backdrop.Wanted = index;
-        ++backdrop.Revision;
-        backdrop.Request?.Cancel();
-        if (!backdrop.Pumping && backdrop.Selection.Entries[index].HasBackdrop)
-            _ = PumpFixtureBackdropAsync(backdrop);
+        backdrop.Timer.Stop();
+        backdrop.Queued = null;
+        backdrop.Timing.SetActive(false);
     }
 
-    private async Task PumpFixtureBackdropAsync(FixtureBackdrop backdrop)
+    private void SelectFixtureBackdrop(FixtureBackdrop backdrop, int index)
     {
-        // Dispatcher-owned state. Wait for a superseded read to finish its
-        // cancellation before dispatching the latest selected image.
-        backdrop.Pumping = true;
+        if (!CanPaintFixtureBackdrop(backdrop)) return;
+        backdrop.Timing.SetActive(true); // a restored tile focus may follow Detail
+        backdrop.Timing.Focus(backdrop.Selection.Entries[index]);
+        AdvanceFixtureBackdrop(backdrop);
+    }
+
+    private void AdvanceFixtureBackdrop(FixtureBackdrop backdrop)
+    {
+        if (!CanPaintFixtureBackdrop(backdrop)) return;
+        if (backdrop.Timing.Pump() is { } request)
+            backdrop.Queued = request;
+        if (backdrop.Queued is { Token.IsCancellationRequested: true }) backdrop.Queued = null;
+        PublishFixtureBackdrop(backdrop);
+        if (!backdrop.Working && backdrop.Queued is not null)
+            _ = ReadFixtureBackdropAsync(backdrop);
+    }
+
+    private void PublishFixtureBackdrop(FixtureBackdrop backdrop)
+    {
+        if (!CanPaintFixtureBackdrop(backdrop)) return;
+        var visible = backdrop.Timing.Visible;
+        if (!ReferenceEquals(backdrop.Applied, visible))
+        {
+            int index = backdrop.IndexOf(visible.Target);
+            if (index >= 0 && backdrop.Surface!.TryPresentSpotlight(backdrop.Cards[index].Spotlight, visible.Artwork))
+                backdrop.Applied = visible;
+        }
+
+        backdrop.Timer.Stop();
+        if (backdrop.Timing.TimeUntilNextEvent is { } due)
+        {
+            backdrop.Timer.Interval = due > TimeSpan.Zero ? due : TimeSpan.FromMilliseconds(1);
+            backdrop.Timer.Start();
+        }
+    }
+
+    private async Task ReadFixtureBackdropAsync(FixtureBackdrop backdrop)
+    {
+        backdrop.Working = true;
         try
         {
-            while (CanPaintFixtureBackdrop(backdrop) && backdrop.Wanted >= 0)
+            while (CanPaintFixtureBackdrop(backdrop) && backdrop.Queued is { } request)
             {
-                int index = backdrop.Wanted;
-                long revision = backdrop.Revision;
-                var entry = backdrop.Selection.Entries[index];
-                if (!entry.HasBackdrop) return;
-                using var request = new CancellationTokenSource();
-                backdrop.Request = request;
+                backdrop.Queued = null;
+                var token = request.Token;
+                if (token.IsCancellationRequested) continue;
+                bool Current() => !token.IsCancellationRequested && CanPaintFixtureBackdrop(backdrop) &&
+                    backdrop.Selection.Current(request.Target);
 
-                bool StillSelected() => !request.IsCancellationRequested && CanPaintFixtureBackdrop(backdrop) &&
-                    backdrop.Revision == revision && backdrop.Wanted == index && backdrop.Selection.Current(entry);
-
+                ImageSource? artwork = null;
                 try
                 {
-                    var bytes = await backdrop.Selection.ReadBackdropAsync(index, request.Token);
-                    if (bytes is not null && StillSelected())
-                    {
-                        var image = await HomeArtworkDecoder.DecodeAsync(bytes, Client.HomeArtworkRole.Backdrop, request.Token);
-                        if (image is not null && StillSelected() &&
-                            backdrop.Surface!.TrySetBackdrop(backdrop.Cards[index].Spotlight, image))
-                            backdrop.Painted = index;
-                    }
+                    var bytes = await backdrop.Selection.ReadBackdropAsync(request.Target, token);
+                    if (bytes is not null && Current())
+                        artwork = await HomeArtworkDecoder.DecodeAsync(bytes, Client.HomeArtworkRole.Backdrop, token);
                 }
-                catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { }
                 catch (Client.Failure)
                 {
                     if (!_exiting && ReferenceEquals(_fixtureBackdrop, backdrop) && !backdrop.Selection.CurrentBatch)
-                        SelectPage(ShellPage.Library); // expired scope must leave no stale catalog on screen
+                        SelectPage(ShellPage.Library); // never leave the expired synthetic catalog visible
                 }
-                finally { backdrop.Request = null; }
-                if (revision == backdrop.Revision) return;
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    Console.Error.WriteLine($"Synthetic Home backdrop failed: {ex.GetType().Name} (0x{ex.HResult:X8}).");
+                }
+
+                // Complete validates this exact ticket. Old scope, old focus
+                // and canceled decoding must not replace a current presentation.
+                if (Current() && backdrop.Timing.Complete(request, artwork))
+                    PublishFixtureBackdrop(backdrop);
             }
         }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            // Unexpected platform/decoder errors stay observable without logging data or credentials.
-            Console.Error.WriteLine($"Synthetic Home backdrop failed: {ex.GetType().Name} (0x{ex.HResult:X8}).");
-        }
-        finally { backdrop.Pumping = false; }
+        finally { backdrop.Working = false; }
     }
 
     private void OpenVerifiedFixtureDetail(HttpsFixtureCatalog.HomeSelection selection,
@@ -232,14 +276,8 @@ internal sealed partial class ShellWindow
             _populatedHome is not { } home || _populatedDetail is not null ||
             _root.XamlRoot is not { } root ||
             FocusManager.GetFocusedElement(root) is not Control control || !IsDescendant(control, home)) return;
-        if (_fixtureBackdrop is { Request: { } request } backdrop)
-        {
-            // A hidden Home must not receive an in-flight bitmap. Keep the
-            // one already-published image so return does not fetch it again.
-            backdrop.Wanted = -1;
-            ++backdrop.Revision;
-            request.Cancel();
-        }
+        if (_fixtureBackdrop is { } backdrop)
+            DeactivateFixtureBackdrop(backdrop); // keep the last complete snapshot, not in-flight work
         var title = new TextBlock { Text = entry.Label, FontSize = 44, TextWrapping = TextWrapping.Wrap };
         var close = new Button { Content = "返回首页" };
         close.Click += (_, _) => ClosePopulatedDetail();
@@ -293,8 +331,15 @@ internal sealed partial class ShellWindow
             ReferenceEquals(selection.Entries[0], selection.Entries[2]))
             throw new InvalidOperationException("Home did not preserve the exact admitted row order and identity.");
 
-        if (!buttons[2].Focus(FocusState.Keyboard))
-            throw new InvalidOperationException("The second same-name Home tile did not take focus.");
+        if (_fixtureBackdrop is not { } preview || !selection.Entries[1].HasBackdrop ||
+            !selection.Entries[2].HasBackdrop || !buttons[1].Focus(FocusState.Keyboard) ||
+            !buttons[2].Focus(FocusState.Keyboard))
+            throw new InvalidOperationException("Rapid successive Home tile focus was not accepted.");
+        // Both rows advertise images; the strict fixture admits only row 2's
+        // exact GET. A transient row 1 must not fetch or change title/action.
+        if (!ReferenceEquals(preview.Timing.Visible.Target, selection.Entries[0]) ||
+            preview.Timing.Visible.Artwork is not null || preview.Queued is not null)
+            throw new InvalidOperationException("Home committed a transient focus before it settled.");
 
         // The owned JPEG is blue/teal; at the protected upper-right screen
         // point the actual Home wallpaper is teal after WinUI composition.
@@ -306,7 +351,8 @@ internal sealed partial class ShellWindow
                 : r is >= 8 and <= 45 && g > r + 5 && b > g + 7 && b < 85;
         }
         await WaitFor("selected catalog backdrop in the visible Home hero", () =>
-            _fixtureBackdrop is { Painted: 2 } && Pixel(artwork: true));
+            ReferenceEquals(preview.Applied?.Target, selection.Entries[2]) &&
+            preview.Applied?.Artwork is not null && Pixel(artwork: true));
         if (!ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[2]))
             throw new InvalidOperationException("Backdrop publication stole focus from the selected card.");
 
@@ -322,7 +368,8 @@ internal sealed partial class ShellWindow
             !buttons[0].Focus(FocusState.Keyboard))
             throw new InvalidOperationException("The genuinely artless Home tile did not take focus.");
         await WaitFor("artless catalog tile cleared the previous backdrop", () =>
-            _fixtureBackdrop is { Painted: -1 } && Pixel(artwork: false));
+            ReferenceEquals(preview.Applied?.Target, selection.Entries[0]) &&
+            preview.Applied?.Artwork is null && Pixel(artwork: false));
 
         SelectPage(ShellPage.Library);
         if (selection.CurrentBatch || _verifiedFixtureHome is not null || _fixtureBackdrop is not null || _populatedHome is not null ||
@@ -330,6 +377,7 @@ internal sealed partial class ShellWindow
             throw new InvalidOperationException("Navigation did not retire ownership of the Home catalog.");
         Console.WriteLine("viora_https_winui_home_handoff=passed");
         Console.WriteLine("viora_https_winui_home_backdrop=passed");
+        Console.WriteLine("viora_https_winui_home_timing=passed");
     }
 }
 #endif
