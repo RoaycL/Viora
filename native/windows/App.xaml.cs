@@ -147,14 +147,27 @@ public partial class App : Application
                 System.Math.Abs(first.ActualHeight - 330 * hs) > 2)
                 throw new InvalidOperationException("The populated Home did not render a 2:3 legacy poster.");
             await CaptureAsync(homeRoot, "populated-home-first.png");
-            if (!last.Focus(FocusState.Keyboard))
-                throw new InvalidOperationException("The last poster was not keyboard-focusable.");
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(homeHost);
+            await WaitFor(() => RateSmokeInput.OwnsForeground(hwnd));
+            if (!first.Focus(FocusState.Keyboard))
+                throw new InvalidOperationException("The first poster was not keyboard-focusable.");
+            await WaitFor(() => ReferenceEquals(Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(home.XamlRoot), first));
+            for (var i = 2; i <= posts.Length; i++)
+            {
+                var expectedCard = Card($"合成影片 {i}") ?? throw new InvalidOperationException("Missing owned poster.");
+                RateSmokeInput.Press(hwnd, Windows.System.VirtualKey.Right);
+                await WaitFor(() => ReferenceEquals(Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(home.XamlRoot), expectedCard));
+                if (invoked != -1)
+                    throw new InvalidOperationException("A routed arrow triggered poster activation.");
+            }
             await WaitFor(() => ReferenceEquals(Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(home.XamlRoot), last) &&
                 Find(home, node => node is Microsoft.UI.Xaml.Controls.TextBlock label && label.Text == "焦点预览 8") is not null &&
                 last.TransformToVisual(home).TransformPoint(new Windows.Foundation.Point()).X < home.ActualWidth - 12);
             if (invoked != -1)
                 throw new InvalidOperationException("Previewing a poster triggered activation.");
             await CaptureAsync(homeRoot, "populated-home-focused.png");
+            RateSmokeInput.Press(hwnd, Windows.System.VirtualKey.Enter);
+            await WaitFor(() => invoked == 7);
             Console.WriteLine("VIORA_WINUI_POPULATED_HOME: poster geometry, keyboard focus, and wallpaper selection passed.");
 
             Microsoft.UI.Xaml.Controls.Button? Card(string label) =>
