@@ -63,7 +63,7 @@ public static class WindowsExactEmptyHome
         if (matte == window || mattePid == pid || mattePid != System.Diagnostics.Process.GetCurrentProcess().Id ||
             !WindowsReleaseDesktop.Owns(matte, mattePid) || !IsWindowVisible(matte))
             throw new InvalidOperationException("The probe owns neither the requested visible matte nor both separate HWNDs.");
-        const int gutter = 12;
+        const int gutter = 20;
         if (!SetWindowPos(matte, window, client.X - gutter, client.Y - gutter,
             client.Width + 2 * gutter, client.Height + 2 * gutter, 0x0010))
             throw new Win32Exception(Marshal.GetLastWin32Error(), "Matte could not be positioned below the foreground HWND.");
@@ -74,7 +74,7 @@ public static class WindowsExactEmptyHome
     public static int MatteRgb(IntPtr window, int pid, IntPtr matte, int width, int height)
     {
         Rectangle client = ClientOnScreen(window, pid, width, height);
-        var p = new Point { X = client.X - 4, Y = client.Y + 8 };
+        var p = new Point { X = client.X - 16, Y = client.Y + 8 };
         CheckMatteLayerOrder(window, matte, client);
         if (GetAncestor(WindowFromPoint(p), 2) != matte)
             throw new InvalidOperationException("Matte sample point is not owned by the controlled matte.");
