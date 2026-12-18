@@ -101,7 +101,8 @@ if ($Phase -ceq 'Prepare') {
                     int height = (int)Math.Round(bounds.Height);
                     string request = System.IO.Path.Combine(proof, "native-viewport-requested");
                     string? tag = System.IO.File.Exists(request) ? System.IO.File.ReadAllText(request) : null;
-                    if (tag is "960x540" or "1600x900")
+                    if ((tag == "960x540" && Math.Abs(bounds.Width - 960) <= 1 && Math.Abs(bounds.Height - 540) <= 2) ||
+                        (tag == "1600x900" && Math.Abs(bounds.Width - 1600) <= 1 && Math.Abs(bounds.Height - 900) <= 2))
                     {
                         var origin = shelf.TransformToVisual(content).TransformPoint(new Windows.Foundation.Point(0, 0));
                         var scale = ShellLayout.Scale(bounds.Width);
@@ -244,6 +245,10 @@ function Save-OwnedPair([Diagnostics.Process]$Owner, [string]$Title, [string]$La
         if (-not (Test-Path -LiteralPath $measurementFile -PathType Leaf)) {
             throw 'No visible WinUI layout measurement for the verified client viewport.'
         }
+        $reading = [IO.File]::ReadAllText($measurementFile).Trim()
+        if ($reading -cnotmatch '^client=[0-9xA-Za-z= .]+$') { throw 'Unexpected native viewport measure.' }
+        Write-Host "VIORA_NATIVE_VIEWPORT_REFERENCE: $reading"
+        [IO.File]::Delete($request) # prevent later renders from amending this viewport sample
         $image = [WindowsExactEmptyHome]::Capture($win, $Owner.Id, $size.w, $size.h)
         $png = "$Label-home-populated-$($size.w)x$($size.h).png"
         $path = Join-Path $out $png
@@ -299,11 +304,6 @@ try {
             }
             $nativeTitle = 'Viora ' + [char]0x00b7 + ' ' + (-join @([char]0x539f,[char]0x751f,[char]0x9884,[char]0x89c8))
             Save-OwnedPair $owner $nativeTitle 'winui-selected-zero' $nativeSha
-            foreach ($viewport in '960x540','1600x900') {
-                $reading = [IO.File]::ReadAllText((Join-Path $sync "native-viewport-$viewport")).Trim()
-                if ($reading -cnotmatch '^client=[0-9xA-Za-z= .]+$') { throw 'Unexpected native viewport measure.' }
-                Write-Host "VIORA_NATIVE_VIEWPORT_REFERENCE: $reading"
-            }
             $nativeMeasured = [IO.File]::ReadAllText((Join-Path $sync 'winui-natural-scroll')).Trim()
             if ($nativeMeasured -cnotmatch '^[0-9]{1,5}\.[0-9]{3}$') { throw 'Native natural scroll reading was invalid.' }
             Write-Host "VIORA_MATCHED_ANCHOR: native real focused row original DIP offset=$nativeMeasured; capture viewport offset=0"
