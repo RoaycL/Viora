@@ -23,6 +23,16 @@ Check(PlayerChrome.AutoHideSeconds == 5, "Preserves the stable hide interval.");
 Check(!PlayerChrome.HasVisibleNotice(PlayerChrome.PlayingShortcutHint, true), "No permanent debug footer during playback.");
 Check(PlayerChrome.HasVisibleNotice("解码失败 (0x80004005)", true) &&
     PlayerChrome.HasVisibleNotice(PlayerChrome.PlayingShortcutHint, false), "Keep errors and idle guidance visible.");
+Check(PlayerChrome.VolumeGlyph(0, false) == "\uE74F" &&
+    PlayerChrome.VolumeGlyph(0.8, true) == "\uE74F" &&
+    PlayerChrome.VolumeGlyph(double.Epsilon, false) == "\uE993" &&
+    PlayerChrome.VolumeGlyph(Math.BitDecrement(.5), false) == "\uE993" &&
+    PlayerChrome.VolumeGlyph(.5, false) == "\uE767" &&
+    PlayerChrome.VolumeGlyph(1, false) == "\uE767", "Uses the exact legacy mute and half-volume boundaries.");
+Check(PlayerChrome.RateChoiceLabel(1.25) == "1.25x" &&
+    PlayerChrome.RateChoiceText("1.25x", 1.25, 1.25) == "1.25x  ✓" &&
+    PlayerChrome.RateChoiceText("1.25x", 1.25, Math.BitIncrement(1.25)) == "1.25x" &&
+    PlayerChrome.RateChoiceText("1x", 1, double.NaN) == "1x", "Marks only an exact applied rate, never a rounded guess.");
 Console.WriteLine("viora_winui_stable_player_chrome=passed");
 
 static void CheckHeader(PlayerChrome layout, double closeLeft, double titleLeft, double buttonPitch, double clockGap)

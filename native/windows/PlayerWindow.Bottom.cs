@@ -1,5 +1,4 @@
 using System;
-using System.Globalization;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -19,6 +18,26 @@ public sealed partial class PlayerWindow
     private bool _timelinePointerDown;
     private bool _writingOverlay;
     private bool _useSystemTransport;
+    private OverlayRateMenu? _overlayRateMenu;
+
+    private sealed class OverlayRateMenu(MediaPlayer owner, MenuFlyout flyout,
+        (double Rate, string Label, MenuFlyoutItem Row)[] choices)
+    {
+        internal MediaPlayer Owner { get; } = owner;
+        internal MenuFlyout Flyout { get; } = flyout;
+        internal void Refresh(double applied)
+        {
+            foreach (var (rate, label, row) in choices)
+            {
+                var text = PlayerChrome.RateChoiceText(label, rate, applied);
+                if (row.Text != text)
+                {
+                    row.Text = text;
+                    AutomationProperties.SetItemStatus(row, rate == applied ? "当前倍速" : string.Empty);
+                }
+            }
+        }
+    }
 
     private bool HasLocalOverlay => _localRateOwner is not null && _player is not null;
 
@@ -105,6 +124,7 @@ public sealed partial class PlayerWindow
             long duration = Math.Max(0, session.NaturalDuration.Ticks / TimeSpan.TicksPerMillisecond);
             bool isPlaying = session.PlaybackState == MediaPlaybackState.Playing;
             bool muted = player.IsMuted;
+            double volume = player.Volume;
             _writingOverlay = true;
             DurationLabel.Text = KeyboardSeek.Clock(duration);
             PlayerTimeline.IsEnabled = _progress is { Started: true } && session.CanSeek && duration > 0;
@@ -115,13 +135,15 @@ public sealed partial class PlayerWindow
                 PlayerTimeline.Value = position;
                 PositionLabel.Text = KeyboardSeek.Clock(position);
             }
-            OverlayVolume.Value = muted ? 0 : player.Volume * 100;
+            OverlayVolume.Value = muted ? 0 : volume * 100;
             OverlayPlaySymbol.Glyph = isPlaying ? "\uE769" : "\uE768";
-            OverlayMuteSymbol.Glyph = muted || player.Volume == 0 ? "\uE74F" : "\uE767";
+            OverlayMuteSymbol.Glyph = PlayerChrome.VolumeGlyph(volume, muted);
             AutomationProperties.SetName(OverlayPlay, isPlaying ? "暂停" : "播放");
             AutomationProperties.SetName(OverlayMute, muted ? "取消静音" : "静音");
             var playbackRate = session.PlaybackRate;
-            OverlayRate.Content = playbackRate == 1 ? "倍速" : playbackRate.ToString("0.##", CultureInfo.InvariantCulture) + "x";
+            OverlayRate.Content = playbackRate == 1 ? "倍速" : PlayerChrome.RateChoiceLabel(playbackRate);
+            if (_overlayRateMenu is { } menu && ReferenceEquals(menu.Owner, player))
+                menu.Refresh(playbackRate);
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
@@ -212,11 +234,15 @@ public sealed partial class PlayerWindow
 
     private void OpenOverlayRate(object sender, RoutedEventArgs args)
     {
-        if (!HasLocalOverlay || _player is not { } owner) return;
+        if (_closed || !HasLocalOverlay || _player is not { } owner || _overlayRateMenu is not null) return;
         var menu = new MenuFlyout();
+        var choices = new (double Rate, string Label, MenuFlyoutItem Row)[KeyboardPlaybackRate.Steps.Length];
+        int index = 0;
         foreach (double rate in KeyboardPlaybackRate.Steps)
         {
-            var row = new MenuFlyoutItem { Text = rate.ToString("0.##", CultureInfo.InvariantCulture) + "x" };
+            string label = PlayerChrome.RateChoiceLabel(rate);
+            var row = new MenuFlyoutItem { Text = label };
+            AutomationProperties.SetName(row, label);
             row.Click += (_, _) =>
             {
                 if (_closed || !ReferenceEquals(owner, _player)) return;
@@ -233,10 +259,26 @@ public sealed partial class PlayerWindow
                 }
                 catch (Exception error) when (error is not OutOfMemoryException) { ControlFailed("overlayRate", error); }
             };
+            choices[index++] = (rate, label, row);
             menu.Items.Add(row);
         }
-        try { ShowChromeMenu(menu, OverlayRate); }
-        catch (Exception error) when (error is not OutOfMemoryException) { ControlFailed("overlayRateMenu", error); }
+        var presentation = new OverlayRateMenu(owner, menu, choices);
+        void ClearMenu()
+        {
+            if (ReferenceEquals(_overlayRateMenu, presentation)) _overlayRateMenu = null;
+        }
+        menu.Closed += (_, _) => ClearMenu();
+        try
+        {
+            presentation.Refresh(owner.PlaybackSession.PlaybackRate);
+            _overlayRateMenu = presentation;
+            ShowChromeMenu(menu, OverlayRate);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            ClearMenu();
+            ControlFailed("overlayRateMenu", error);
+        }
     }
 
     private void ResetBottomChrome()
@@ -245,7 +287,10 @@ public sealed partial class PlayerWindow
         _bottomRefresh?.Stop();
         _pointerOnBottom = false;
         _useSystemTransport = false;
+        var retiredMenu = _overlayRateMenu;
+        _overlayRateMenu = null;
         if (_closed) return;
+        if (retiredMenu is not null) Release("hideRetiredRateMenu", retiredMenu.Flyout.Hide);
         Video.AreTransportControlsEnabled = true;
         UpdateBottomChromeVisibility();
         LayoutPlayerChrome(PlayerRoot.ActualWidth);
