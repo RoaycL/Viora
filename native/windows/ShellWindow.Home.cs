@@ -35,6 +35,9 @@ internal sealed partial class ShellWindow
             _returnPosterFocus is not { } poster) return false;
         _populatedDetail = null;
         _returnPosterFocus = null;
+#if DEBUG
+        RetireFixtureDetailPlay(detail);
+#endif
         _root.Children.Remove(detail);
         current.Visibility = Visibility.Visible;
         current.UpdateLayout();
@@ -58,7 +61,13 @@ internal sealed partial class ShellWindow
 
     private void ClearPopulatedHome()
     {
-        if (_populatedDetail is { } detail) _root.Children.Remove(detail);
+        if (_populatedDetail is { } detail)
+        {
+#if DEBUG
+            RetireFixtureDetailPlay(detail);
+#endif
+            _root.Children.Remove(detail);
+        }
         if (_populatedHome is { } home)
         {
             _root.Children.Remove(home);
