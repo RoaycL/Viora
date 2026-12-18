@@ -17,7 +17,7 @@ internal static class HttpsCatalogCases
     private const string OrdinaryView = """{"Id":"films","Name":"测试电影"}""";
     private const string First = """
         {"Id":"film-decoy-a","Name":"夜航","Type":"Movie"},
-        {"Id":"film-decoy-b","Name":"星图","Type":"Movie"}
+        {"Id":"film-decoy-b","Name":"星图","Type":"Movie","BackdropImageTags":["second-wide"]}
         """;
     private const string Last = """{"Id":"film-tv","Name":"夜航","Type":"Movie","ParentId":"films","ImageTags":{"Primary":"owned-poster"},"BackdropImageTags":["owned-wide"]}""";
 
@@ -140,6 +140,44 @@ internal static class HttpsCatalogCases
             await Reject(() => client.ReadHomeArtworkAsync(account, rows[2], poster), Reason.InvalidResponse);
             server.Verify();
             alternate.Verify();
+
+            // Hold the active 401 across changes of selection. Superseded and
+            // cancelled waiters must never reach the server; a late 401 must
+            // not retire the same authenticated account now serving newer art.
+            var seen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            server.Expect(provider, posterPath, "", token, status: 401, beforeReply: async _ =>
+            {
+                seen.TrySetResult();
+                await release.Task.WaitAsync(TimeSpan.FromSeconds(4));
+            });
+            var obsolete = client.ReadHomeArtworkAsync(account, rows[2], poster);
+            try
+            {
+                await seen.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                using var stop = new CancellationTokenSource();
+                var cancelled = client.ReadHomeArtworkAsync(account, rows[2], backdrop, stop.Token);
+                stop.Cancel();
+                try
+                {
+                    await cancelled.WaitAsync(TimeSpan.FromSeconds(1));
+                    throw new InvalidOperationException("Cancelled artwork waiter returned a result.");
+                }
+                catch (OperationCanceledException ex) when (ex.CancellationToken == stop.Token) { }
+
+                var superseded = client.ReadHomeArtworkAsync(account, rows[2], backdrop);
+                var last = client.ReadHomeArtworkAsync(account, rows[1], backdrop);
+                await Reject(() => superseded.WaitAsync(TimeSpan.FromSeconds(1)), Reason.Stale);
+                Check(!last.IsCompleted);
+                string lastPath = backdropPath.Replace("film-tv", "film-decoy-b");
+                server.Expect(provider, lastPath, "", token, raw: jpegEnvelope, contentType: "image/jpeg");
+                release.SetResult();
+                await Reject(() => obsolete, Reason.Stale);
+                Check((await last)?.SequenceEqual(jpegEnvelope) == true);
+                server.Verify();
+                alternate.Verify();
+            }
+            finally { release.TrySetResult(); }
 
             // Optional fixture-only exact sample admission. Browse completed above;
             // only this explicit typed call issues metadata, never a media request.
