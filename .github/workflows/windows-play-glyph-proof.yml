@@ -1,0 +1,96 @@
+name: Windows rounded Play/Pause evidence (isolated)
+
+on:
+  push:
+    branches: [native/review-play-glyph-proof-489e3b0]
+    paths:
+      - .github/workflows/windows-play-glyph-proof.yml
+      - scripts/native/InvokeWindowsPlayGlyphEvidence.ps1
+      - scripts/native/CaptureWindowsPlayGlyph.ps1
+      - scripts/native/WindowsExactPlayerHeader.cs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-play-glyph-proof-489e3b0
+  cancel-in-progress: true
+
+jobs:
+  play-glyph-proof:
+    if: >-
+      github.repository == 'RoaycL/Viora' &&
+      github.ref == 'refs/heads/native/review-play-glyph-proof-489e3b0' &&
+      github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      VIORA_EXACT_PLAYER_RUNTIME_SHA: 489e3b044324cbc60bdd66f5f2d356bacf4e1f1a
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 489e3b044324cbc60bdd66f5f2d356bacf4e1f1a
+          path: winui-reference
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Build the exact self-contained WinUI Release on the disposable runner
+        working-directory: winui-reference
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows') {
+            throw 'Expected a disposable Windows runner.'
+          }
+          if ((git rev-parse HEAD).Trim() -cne $env:VIORA_EXACT_PLAYER_RUNTIME_SHA) { throw 'Pinned runtime drift.' }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = Join-Path $env:RUNNER_TEMP 'viora-native'
+          if (Test-Path -LiteralPath $out) { throw 'Expected a fresh stage.' }
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows $out --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run the original native MediaPlayer first-frame regression
+        working-directory: winui-reference
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          dotnet run --project native/windows/tests/FrameProbe/FrameProbe.csproj -- native/core/target/release/viora_core.dll native/fixtures/media/loopback.mp4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Capture actual Play/Pause and route Space/K in both exact viewports
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'viora-native'
+          $verified = dotnet run --file scripts/native/VerifyWindowsStage.cs -- $out 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($verified -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.entry_point -cne 'Viora.Native.Windows.exe' -or $stage.tree_sha256 -cnotmatch '\A[0-9a-f]{64}\z') {
+            throw 'Release stage did not pass independent preflight.'
+          }
+          "VIORA_EXACT_PLAYER_STAGE_SHA256: $($stage.tree_sha256)"
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/InvokeWindowsPlayGlyphEvidence.ps1 -ExpectedStageTree $stage.tree_sha256 |
+            Tee-Object -Variable result
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($marker in @('viora_round_play_glyph_overlay=passed', 'viora_winui_release_home_shortcut_playback=passed')) {
+            if (@($result | Where-Object { $_ -ceq $marker }).Count -ne 1) { throw "Missing exact evidence marker: $marker" }
+          }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: viora-round-play-pause-489e3b0
+          path: ${{ runner.temp }}/viora-round-play-glyph/
+          if-no-files-found: error
+          retention-days: 3
