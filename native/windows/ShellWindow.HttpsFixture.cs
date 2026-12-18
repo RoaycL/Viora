@@ -267,7 +267,7 @@ internal sealed partial class ShellWindow
                 !buttons[0].Focus(FocusState.Keyboard))
                 throw new InvalidOperationException("Artwork replacement moved keyboard focus.");
             Console.WriteLine("viora_home_probe=first-refocused");
-            await AssertPaintAsync(wallpaper, expectBlue: true);
+            await AssertPaintAsync(expectBlue: true);
             Console.WriteLine("viora_home_probe=blue-pixels");
 
             if (!home.TrySetPosterArtwork(first, null) || !home.TrySetBackdrop(old, null) ||
