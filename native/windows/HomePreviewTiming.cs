@@ -27,6 +27,7 @@ internal sealed class HomePreviewTiming<TTarget, TArtwork>
     private ArtworkRequest? _request;
     private TimeSpan? _focusDue, _hoverDue, _artworkDue;
     private bool _active = true, _pointerMode;
+    private bool _visibleArtworkRetired;
 
     // Target owns title, fallback, actions and metadata. Render this whole snapshot,
     // never fields from the pending focus target combined with current artwork.
@@ -129,7 +130,7 @@ internal sealed class HomePreviewTiming<TTarget, TArtwork>
             _candidate = null;
             _focusDue = null;
             if (!_hasArtwork(target))
-                Visible = new(target, null, false);
+                Publish(target, null, pending: false);
             else
             {
                 _artworkDue = now + ArtworkDeadline;
@@ -141,7 +142,7 @@ internal sealed class HomePreviewTiming<TTarget, TArtwork>
             _artworkDue = null;
             // Old title and old pixels remain together until this point. At the
             // deadline show the new target's own fallback, not the old image.
-            Visible = new(_request!.Target, null, true);
+            Publish(_request!.Target, null, pending: true);
         }
         return null;
     }
@@ -153,7 +154,7 @@ internal sealed class HomePreviewTiming<TTarget, TArtwork>
         if (!_active || !ReferenceEquals(_request, request)) return false;
         _request = null;
         _artworkDue = null;
-        Visible = new(request.Target, artwork, false);
+        Publish(request.Target, artwork, pending: false);
         request.Retire(cancel: false);
         return true;
     }
@@ -164,9 +165,18 @@ internal sealed class HomePreviewTiming<TTarget, TArtwork>
         _candidate = null;
         _focusDue = null;
         RetireRequest();
-        if (ReferenceEquals(target, Visible.Target)) return;
+        // A visible fallback may belong to an earlier request that was
+        // retired while another card was still settling. Returning to that
+        // card must load again even though its title is already on screen.
+        if (ReferenceEquals(target, Visible.Target) && !_visibleArtworkRetired) return;
         _candidate = target;
         _focusDue = now + FocusSettle;
+    }
+
+    private void Publish(TTarget target, TArtwork? artwork, bool pending)
+    {
+        Visible = new(target, artwork, pending);
+        _visibleArtworkRetired = false;
     }
 
     private void RetireRequest()
@@ -174,7 +184,11 @@ internal sealed class HomePreviewTiming<TTarget, TArtwork>
         var retired = _request;
         _request = null;
         _artworkDue = null;
-        if (Visible.ArtworkPending) Visible = Visible with { ArtworkPending = false };
+        if (Visible.ArtworkPending)
+        {
+            Visible = Visible with { ArtworkPending = false };
+            _visibleArtworkRetired = true;
+        }
         retired?.Retire(cancel: true);
     }
 

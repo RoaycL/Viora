@@ -170,13 +170,48 @@ static void LateImageAfterDeadlineIsRetiredOnFocus()
     Check(ReferenceEquals(model.Visible.Target, next) && model.Visible.Artwork is null, "new fallback stayed in scope");
 }
 
+static void ReturnToTimedOutTargetBeforeReplacementSettles()
+{
+    var (clock, model, _) = Start();
+    var a = new Card("同名", true);
+    var b = new Card("同名", true);
+    model.Focus(a);
+    clock.Advance(220);
+    var obsolete = Next(model);
+    clock.Advance(4000);
+    Check(model.Pump() is null && ReferenceEquals(model.Visible.Target, a) &&
+        model.Visible.Artwork is null && model.Visible.ArtworkPending, "A falls back while its artwork is pending");
+
+    model.Focus(b);
+    Check(obsolete.Token.IsCancellationRequested && !model.Visible.ArtworkPending,
+        "B cancels A's outstanding work");
+    clock.Advance(100);
+    model.Focus(a);
+    Check(model.TimeUntilNextEvent == Ms(220) && !model.Complete(obsolete, "wrong A art"),
+        "return to visible A requests a fresh lookup, not the obsolete token");
+    clock.Advance(219);
+    Check(model.Pump() is null && ReferenceEquals(model.Visible.Target, a) &&
+        model.Visible.Artwork is null, "B must not dispatch and A must not dispatch early");
+
+    clock.Advance(1);
+    var current = Next(model);
+    Check(ReferenceEquals(current.Target, a) && !ReferenceEquals(current, obsolete) &&
+        !current.Token.IsCancellationRequested && !model.Complete(obsolete, "wrong A art"),
+        "only the returned card dispatches, with a fresh request");
+    Check(model.Complete(current, "fresh A art") && model.Visible.Artwork == "fresh A art" &&
+        ReferenceEquals(model.Visible.Target, a), "only fresh A artwork can publish");
+    model.Focus(a);
+    Check(model.TimeUntilNextEvent is null, "already painted A does not restart the lookup");
+}
+
 FastFocusAndAtomicReady();
 SupersededRequestAndFailure();
 HoverRecoveryAndKeyboardTakeover();
 ArtworkDeadlineAndLateCurrent();
 PageExitAndOwnerChange();
 LateImageAfterDeadlineIsRetiredOnFocus();
-Console.WriteLine("Viora Home preview timing: six virtual-clock cases passed.");
+ReturnToTimedOutTargetBeforeReplacementSettles();
+Console.WriteLine("Viora Home preview timing: seven virtual-clock cases passed.");
 
 internal sealed record Card(string Title, bool HasArtwork);
 internal sealed class VirtualClock : TimeProvider
