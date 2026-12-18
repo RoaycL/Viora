@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{64}\z')][string]$ExpectedStageTree,
     [ValidateSet('LocalFile', 'SeekImport', 'HomeButton', 'HomeShortcut')][string]$Scenario = 'LocalFile',
     [switch]$PlayHomeFixture,
+    [switch]$VerifyLocalOverlay,
     [switch]$TraceOwnedLibraryStowed,
     [switch]$TraceOwnedLibraryStages,
     [switch]$TestPreviewFallback
@@ -21,6 +22,11 @@ if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion.Major 
 if (Get-Process -Name 'Viora.Native.Windows' -ErrorAction SilentlyContinue) { throw 'Expected no other native Viora process.' }
 
 $homeScenario = $Scenario -in @('HomeButton', 'HomeShortcut')
+if ($VerifyLocalOverlay -and ($Scenario -ne 'LocalFile' -or $env:GITHUB_EVENT_NAME -cne 'push' -or
+    $env:GITHUB_REF -cne 'refs/heads/native/windows-stable-player-ui' -or
+    $env:GITHUB_JOB -cne 'winui-player-parity')) {
+    throw 'Overlay interaction verification is scoped to isolated hosted Windows playback.'
+}
 if ($PlayHomeFixture -and -not $homeScenario) { throw 'Synthetic Home playback requires an explicit Home scenario.' }
 if ($TestPreviewFallback -and ($Scenario -ne 'SeekImport' -or $TraceOwnedLibraryStages -or $TraceOwnedLibraryStowed -or
     $env:GITHUB_JOB -cne 'windows-preview-fallback' -or $env:GITHUB_EVENT_NAME -cne 'pull_request' -or
@@ -1096,13 +1102,32 @@ try {
         Wait-LibraryFirstBlue
         Wait-Color 'G' 4000
         Write-Host 'Release UI: verify a stationary chapter after pause'
-        [WindowsReleaseDesktop]::Key($player, $appPid, 0x4b) # K: actual Release pause.
+        $playerUi = [Windows.Automation.AutomationElement]::FromHandle($player)
+        if ($VerifyLocalOverlay) {
+            [WindowsReleaseDesktop]::NudgeOverOwnedPlayer($player, $appPid)
+            $pause = Wait-For 'enabled native overlay Pause button' 1700 {
+                Get-Control $playerUi $button '暂停' 'VioraLocalPlay'
+            }
+            Activate-Button 'pause using the custom playback bar' $player $pause
+        } else { [WindowsReleaseDesktop]::Key($player, $appPid, 0x4b) } # K: actual Release pause.
         Assert-Stationary 'G' 3450 # Green is only 3 seconds at natural playback.
         Write-Host 'Release UI: seek at 80 percent and verify a new stationary chapter'
-        [WindowsReleaseDesktop]::Key($player, $appPid, 0x38) # 8: seek to 80% (11.2s).
+        if ($VerifyLocalOverlay) {
+            $track = Wait-For 'enabled custom playback slider' 3000 {
+                Get-Control $playerUi ([Windows.Automation.ControlType]::Slider) '播放进度' 'VioraLocalTimeline'
+            }
+            if ($track.Current.ProcessId -ne $appPid -or [WindowsReleaseDesktop]::GetForegroundWindow() -ne $player) {
+                throw 'The native slider is not in the owned foreground player.'
+            }
+            $range = [Windows.Automation.RangeValuePattern]$track.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern)
+            if ($range.Current.IsReadOnly -or $range.Current.Maximum -lt 13500 -or $range.Current.Maximum -gt 14500) {
+                throw 'Expected a writable overlay slider spanning the actual fixture duration.'
+            }
+            $range.SetValue([Math]::Round($range.Current.Maximum * 0.8))
+        } else { [WindowsReleaseDesktop]::Key($player, $appPid, 0x38) } # 8: seek to 80% (11.2s).
         Wait-Color 'R' 5000
         Assert-Stationary 'R' 2250 # Red is only 2 seconds, seek must remain paused.
-        $playerUi = [Windows.Automation.AutomationElement]::FromHandle($player)
+        if ($VerifyLocalOverlay) { Write-Host 'VIORA_LOCAL_OVERLAY: actual pause and slider seek verified' }
         $close = Wait-For 'Close Video control enabled' 3000 { Get-Control $playerUi $button '关闭视频' }
         Activate-Button 'Close Video' $player $close
         $null = Wait-For 'player returned to file prompt' 5000 {

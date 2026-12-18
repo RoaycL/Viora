@@ -11,7 +11,7 @@
         <MediaPlayerElement x:Name="Video" AreTransportControlsEnabled="True"
                             AutomationProperties.Name="本地视频" Visibility="Collapsed" />
 
-        <!-- Playback occupies the viewport. Native transport remains in place while chrome is ported. -->
+        <!-- Playback occupies the viewport. The local overlay preserves access to system track controls through More. -->
         <Rectangle x:Name="ChromeShade" IsHitTestVisible="False">
             <Rectangle.Fill>
                 <LinearGradientBrush StartPoint="0.5,0" EndPoint="0.5,1">
@@ -28,6 +28,7 @@
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
             <Button x:Name="CloseButton" Click="CloseFile" IsEnabled="False"
                     AutomationProperties.Name="关闭视频" AutomationProperties.AutomationId="VioraCloseVideo"
@@ -41,9 +42,58 @@
             <Button x:Name="OpenButton" Grid.Column="2" Content="打开视频" Click="OpenFile"
                     Background="Transparent" BorderThickness="0" Foreground="White"
                     FontFamily="ms-appx:///Assets/Fonts/MiSans-400.ttf#MiSans" />
-            <TextBlock x:Name="PlayerClock" Grid.Column="3" VerticalAlignment="Center"
+            <Button x:Name="PlayerMore" Grid.Column="3" Content="•••" Click="ToggleSystemTransport"
+                    Visibility="Collapsed" AutomationProperties.Name="更多播放选项"
+                    ToolTipService.ToolTip="切换系统播放选项（音轨、字幕）"
+                    Background="Transparent" BorderThickness="0" Foreground="White" />
+            <TextBlock x:Name="PlayerClock" Grid.Column="4" VerticalAlignment="Center"
                        Foreground="#D9FFFFFF" Typography.NumeralAlignment="Tabular"
                        FontFamily="ms-appx:///Assets/Fonts/MiSans-400.ttf#MiSans" />
+        </Grid>
+
+        <Grid x:Name="PlayerBottom" VerticalAlignment="Bottom" Visibility="Collapsed" Background="Transparent">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="PositionLabel" Text="00:00" Foreground="White" FontWeight="SemiBold"
+                           VerticalAlignment="Center" Typography.NumeralAlignment="Tabular"
+                           FontFamily="ms-appx:///Assets/Fonts/MiSans-600.ttf#MiSans" />
+                <Slider x:Name="PlayerTimeline" Grid.Column="1" Minimum="0" Maximum="1" StepFrequency="1" SmallChange="1000" LargeChange="10000"
+                        IsThumbToolTipEnabled="False" AutomationProperties.Name="播放进度" AutomationProperties.AutomationId="VioraLocalTimeline"
+                        ValueChanged="OnTimelineChanged" />
+                <TextBlock x:Name="DurationLabel" Grid.Column="2" Text="00:00" Foreground="White" FontWeight="SemiBold"
+                           VerticalAlignment="Center" TextAlignment="Right" Typography.NumeralAlignment="Tabular"
+                           FontFamily="ms-appx:///Assets/Fonts/MiSans-600.ttf#MiSans" />
+            </Grid>
+            <Grid x:Name="PlayerControlRow" Grid.Row="1">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Button x:Name="OverlayPlay" Click="ToggleOverlayPlay" Padding="0"
+                        AutomationProperties.Name="播放" AutomationProperties.AutomationId="VioraLocalPlay" Background="Transparent" BorderThickness="0" Foreground="White">
+                    <FontIcon x:Name="OverlayPlaySymbol" Glyph="&#xE768;" />
+                </Button>
+                <Button x:Name="OverlayMute" Grid.Column="1" Click="ToggleOverlayMute" Padding="0"
+                        AutomationProperties.Name="静音" Background="Transparent" BorderThickness="0" Foreground="White">
+                    <FontIcon x:Name="OverlayMuteSymbol" Glyph="&#xE767;" />
+                </Button>
+                <Slider x:Name="OverlayVolume" Grid.Column="2" Minimum="0" Maximum="100" StepFrequency="1" SmallChange="5" LargeChange="10"
+                        IsThumbToolTipEnabled="False" AutomationProperties.Name="音量" VerticalAlignment="Center"
+                        ValueChanged="OnOverlayVolumeChanged" />
+                <Button x:Name="OverlayRate" Grid.Column="4" Content="倍速" Click="OpenOverlayRate"
+                        AutomationProperties.Name="倍速" Background="Transparent" BorderThickness="0" Foreground="White" />
+            </Grid>
         </Grid>
 
         <!-- Playback feedback remains accessible without reserving a footer strip. -->

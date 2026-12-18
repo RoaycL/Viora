@@ -10,6 +10,8 @@ internal static class KeyboardPlaybackRate
     internal readonly record struct Result(Status Outcome, double? Actual = null);
     private static readonly double[] Ladder = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
 
+    internal static ReadOnlySpan<double> Steps => Ladder;
+
     internal static KeyAction Classify(int key, bool repeat, bool modified)
     {
         if (modified) return KeyAction.Pass;

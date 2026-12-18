@@ -7,6 +7,12 @@ internal readonly record struct PlayerChrome(
     double HorizontalInset, double TopInset, double TitleSize, double TopButton,
     double TitleGap, double StatusSize, double NoticeBottom, double SeekPreviewScale)
 {
+    internal double TimeColumn => 120 * SeekPreviewScale;
+    internal double TimeText => 24 * SeekPreviewScale;
+    internal double BottomRowGap => 14 * SeekPreviewScale;
+    internal double PlayWidth => 76 * SeekPreviewScale;
+    internal double PlayGlyph => 50 * SeekPreviewScale;
+
     internal const int AutoHideSeconds = 5;
     internal const string IdleTitle = "Viora";
     internal const string PlayingShortcutHint = "空格 / K 暂停    ← → 或 J L 跳转    Shift + ← → 60 秒    0–9 定位    Esc 退出";

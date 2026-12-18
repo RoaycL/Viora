@@ -265,6 +265,7 @@ public sealed partial class PlayerWindow : Window
             Bind(_player, _progress, video, choice == SubtitleChoice.Auto ? null : item, choice);
             Video.IsTabStop = localSubtitles; // WinUI skips the surface by default.
             Video.SetMediaPlayer(_player);
+            ConfigureBottomChrome();
             Video.Visibility = Visibility.Visible;
             Hint.Visibility = Visibility.Collapsed;
             SetPlayerChromeTitle(video);
@@ -562,10 +563,19 @@ public sealed partial class PlayerWindow : Window
         if (repeat) return;
         try
         {
-            if (key == VirtualKey.F) Video.IsFullWindow = !Video.IsFullWindow;
+            if (key == VirtualKey.F)
+            {
+                if (HasLocalOverlay && !Video.IsFullWindow) Video.AreTransportControlsEnabled = true;
+                Video.IsFullWindow = !Video.IsFullWindow;
+                SyncSystemTransport();
+            }
             else if (key is VirtualKey.Escape or VirtualKey.Back)
             {
-                if (Video.IsFullWindow) Video.IsFullWindow = false;
+                if (Video.IsFullWindow)
+                {
+                    Video.IsFullWindow = false;
+                    SyncSystemTransport();
+                }
                 else CloseCurrentFile();
             }
         }

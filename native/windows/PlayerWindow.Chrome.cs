@@ -30,6 +30,7 @@ public sealed partial class PlayerWindow
         PlayerHeader.PointerEntered += (_, _) => { _pointerOnHeader = true; ShowPlayerChrome(); };
         PlayerHeader.PointerExited += (_, _) => { _pointerOnHeader = false; ShowPlayerChrome(); };
         Status.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => SyncChromeNotice());
+        InitializeBottomChrome();
         ShowPlayerChrome();
     }
 
@@ -45,6 +46,7 @@ public sealed partial class PlayerWindow
         OpenButton.FontSize = PlayerClock.FontSize = Status.FontSize = ResumeNotice.FontSize = layout.StatusSize;
         PlayerClock.Margin = new Thickness(layout.TitleGap, 0, 0, 0);
         PreviewScale.ScaleX = PreviewScale.ScaleY = layout.SeekPreviewScale;
+        LayoutBottomChrome(layout);
     }
 
     private void SetPlayerChromeTitle(LocalHistory.Video? video)
@@ -62,6 +64,7 @@ public sealed partial class PlayerWindow
     {
         if (_closed) return;
         PlayerHeader.Visibility = ChromeShade.Visibility = Visibility.Visible;
+        UpdateBottomChromeVisibility();
         PlayerClock.Text = DateTime.Now.ToString("HH:mm", CultureInfo.InvariantCulture);
         _chromeTimer?.Stop();
         if (_player != null) _chromeTimer?.Start();
@@ -70,7 +73,7 @@ public sealed partial class PlayerWindow
     private void HideChromeWhenPlaying()
     {
         if (_closed || _player is not { } player) return;
-        if (_pointerOnHeader || player.PlaybackSession.PlaybackState != MediaPlaybackState.Playing)
+        if (_pointerOnHeader || _pointerOnBottom || player.PlaybackSession.PlaybackState != MediaPlaybackState.Playing)
         {
             _chromeTimer?.Start();
             return;
@@ -79,15 +82,17 @@ public sealed partial class PlayerWindow
         if (PlayerHeader.XamlRoot is { } root && FocusManager.GetFocusedElement(root) is DependencyObject focus)
         {
             for (DependencyObject? node = focus; node is not null; node = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(node))
-                if (ReferenceEquals(node, PlayerHeader)) { _chromeTimer?.Start(); return; }
+                if (ReferenceEquals(node, PlayerHeader) || ReferenceEquals(node, PlayerBottom)) { _chromeTimer?.Start(); return; }
         }
         PlayerHeader.Visibility = ChromeShade.Visibility = Visibility.Collapsed;
+        UpdateBottomChromeVisibility();
     }
 
     private void ResetPlayerChrome()
     {
         _chromeTimer?.Stop();
         _pointerOnHeader = false;
+        ResetBottomChrome();
         if (!_closed) SetPlayerChromeTitle(null);
     }
 }
