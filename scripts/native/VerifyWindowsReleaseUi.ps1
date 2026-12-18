@@ -559,6 +559,17 @@ function Wait-HomeFixtureFrames([IntPtr]$Window, [int]$ExpectedPid) {
                 $greenBins = if ($null -eq $greenProbe) { 'unavailable' } else { $greenProbe.Summary() }
                 Write-Host "Release UI: Home first-chapter probe B-attempts=[$blueBins] G-attempts=[$greenBins]"
             } catch {}
+            $summary = 'status=Unavailable close=Unavailable'
+            try {
+                # Deliberately lazy: only the already-failed synthetic run inspects its owned footer.
+                $automationReferences = @(
+                    [Windows.Automation.AutomationElement].Assembly.Location,
+                    [Windows.Automation.ControlType].Assembly.Location
+                ) | Select-Object -Unique
+                Add-Type -Path (Join-Path $PSScriptRoot 'WindowsHomeFailureState.cs') -ReferencedAssemblies $automationReferences -WarningAction SilentlyContinue
+                $summary = [WindowsHomeFailureState]::Snapshot($Window, $ExpectedPid)
+            } catch {}
+            try { Write-Host "Release UI: Home first-chapter playback state $summary" } catch {}
         }
         throw # Preserve the original failure and do not sample again.
     }

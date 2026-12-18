@@ -312,7 +312,7 @@ if [[ $handoff_rc != 0 ]] ||
   exit 1
 fi
 
-# Separate modes: a true native seek, then catalog selection and focus.
+# Separate modes: native seek, catalog selection, validated captions and resume.
 # The host independently witnesses authenticated bytes in each phase.
 verify_https_phase() (
   trap - EXIT
@@ -333,6 +333,15 @@ verify_https_phase() (
       second=viora_https_catalog_focus=passed
       host_args=(--catalog playback)
       ;;
+    caption)
+      case "$scenario" in valid|malformed) ;; *) exit 1 ;; esac
+      phase=httpsCaptionPhase
+      phase_value=$scenario
+      deadline=90
+      first=viora_https_catalog_caption=$scenario
+      second=viora_https_catalog_focus=passed
+      host_args=(--catalog playback --caption "$scenario")
+      ;;
     resume)
       phase=httpsResumePhase
       phase_value=$scenario
@@ -344,13 +353,14 @@ verify_https_phase() (
     *) exit 1 ;;
   esac
   case "$profile" in
-    fixed) ;;
+    fixed) [[ $mode != caption ]] || exit 1 ;;
     verified)
       host_args+=(--verified)
       instrument_args+=(-e vioraVerifiedLease 1)
       case "$mode" in
         decode) verified_marker=viora_https_verified_lease=decoder ;;
         catalog) verified_marker=viora_https_verified_lease=catalog ;;
+        caption) verified_marker=viora_https_catalog_caption_video=passed ;;
         resume)
           case "$scenario" in
             continue) verified_marker=viora_https_resume_outcome=seek-rendered ;;
@@ -428,6 +438,13 @@ PY
   kill -TERM "$host_pid" 2>/dev/null || true
   wait "$host_pid" || host_rc=$?
   host_pid=
+  if [[ $mode == caption ]] &&
+     { [[ $(grep -c '^INSTRUMENTATION_CODE:' "$work/instrument.txt" || true) != 1 ]] ||
+       [[ $(grep -c '^INSTRUMENTATION_RESULT:' "$work/instrument.txt" || true) != 3 ]] ||
+       grep -Eq '^INSTRUMENTATION_(FAILED|ABORTED):' "$work/instrument.txt"; }; then
+    echo "TV HTTPS caption did not return exactly three results and one success code ($variant)." >&2
+    exit 1
+  fi
   if ((rc != 0 || host_rc != 0)) ||
      [[ $(grep -Fxc "INSTRUMENTATION_RESULT: $first" "$work/instrument.txt" || true) != 1 ]] ||
      [[ $(grep -Fxc "INSTRUMENTATION_RESULT: $second" "$work/instrument.txt" || true) != 1 ]] ||
@@ -474,6 +491,14 @@ elif sys.argv[2] == 'catalog':
     ranges, fresh = summary['media_ranges'], summary['fresh_bytes']
     assert type(ranges) is int and type(fresh) is int and 1 <= ranges <= fresh <= representation_size
     print('VIORA_TV_HTTPS_CATALOG_HOST: complete browsing, exact version and fresh authenticated bytes verified.')
+elif sys.argv[2] == 'caption':
+    assert verified and scenario in {'valid', 'malformed'}
+    expected = {'views': 1, 'pages': 2, 'rows': 3, 'terminal_status': 200, 'metadata': 1, 'captions': 1}
+    assert summary['catalog'] == 'playback' and summary['caption'] == scenario
+    assert all(type(summary[k]) is int and summary[k] == v for k, v in expected.items())
+    ranges, fresh = summary['media_ranges'], summary['fresh_bytes']
+    assert type(ranges) is int and type(fresh) is int and 1 <= ranges <= fresh <= representation_size
+    print(f'VIORA_TV_HTTPS_CATALOG_CAPTION_HOST: {scenario} verified exact caption request and fresh media bytes.')
 elif sys.argv[2] == 'resume':
     assert verified and scenario in {'continue', 'from-start', 'zero', 'unknown', 'outside', 'unauthorized'}
     expected = {'views': 1, 'pages': 2, 'rows': 3, 'terminal_status': 200, 'metadata': 1}
@@ -511,6 +536,9 @@ verify_https_phase decode fixed || exit 1
 verify_https_phase catalog fixed || exit 1
 verify_https_phase decode verified || exit 1
 verify_https_phase catalog verified || exit 1
+caption_rc=0
+verify_https_phase caption verified valid || caption_rc=1
+verify_https_phase caption verified malformed || caption_rc=1
 resume_rc=0
 for scenario in continue from-start zero unknown outside unauthorized; do
   if ! verify_https_phase resume verified "$scenario"; then
@@ -635,5 +663,6 @@ verify_subtitle_shortcut() {
 # Appended after the existing checks. A new check must not hide prior failures
 # or clear app data, and remains inactive unless the hosted runner opts in.
 if [[ $subtitle_shortcut_probe == 1 ]]; then
-  verify_subtitle_shortcut
+  verify_subtitle_shortcut || exit $?
 fi
+exit "$caption_rc"
