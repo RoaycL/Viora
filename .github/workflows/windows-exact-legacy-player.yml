@@ -1,0 +1,63 @@
+name: Windows legacy and native matched player (isolated)
+on:
+  push:
+    branches: [native/review-legacy-player-render-v0178]
+    paths:
+      - .github/workflows/windows-exact-legacy-player.yml
+      - scripts/native/CaptureExactLegacyPlayer.ps1
+      - scripts/native/windows_legacy_owned_player.dart
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: exact-legacy-player-v0178
+  cancel-in-progress: true
+jobs:
+  exact-legacy-player:
+    if: >-
+      github.repository == 'RoaycL/Viora' &&
+      github.ref == 'refs/heads/native/review-legacy-player-render-v0178' &&
+      github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: bff4dbf6e10d79bee4f220e919477af76dce3feb
+          path: legacy-reference
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50371817002
+          name: viora-exact-winui-player-header-d4e8914
+          path: ${{ runner.temp }}/known-native-player-evidence
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.7'
+          channel: stable
+          cache: false
+      - name: Build exact v0.17.8 renderer with a scratch local playback entry
+        shell: pwsh
+        run: |
+          & ./scripts/native/CaptureExactLegacyPlayer.ps1 -Phase Build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Capture and compare full clients at same owned clip pause
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureExactLegacyPlayer.ps1 -Phase Measure |
+            Tee-Object -Variable result
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($result | Where-Object { $_ -ceq 'viora_exact_legacy_and_native_player_headers=passed' }).Count -ne 1) {
+            throw 'Missing exact matched legacy and native comparison results.'
+          }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: viora-matched-legacy-and-native-player-96dpi
+          path: ${{ runner.temp }}/viora-exact-legacy-player/
+          if-no-files-found: error
+          retention-days: 3
