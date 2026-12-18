@@ -595,9 +595,14 @@ public sealed partial class PlayerWindow : Window
     private bool HandleAudioKey(bool repeat, bool modified)
     {
         if (modified || _asking || _closed || !OpenButton.IsEnabled || _progress is not { Started: true }
-            || Video.XamlRoot is not { } root || !ReferenceEquals(FocusManager.GetFocusedElement(root), Video)
-            || Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(root).Count != 0)
+            || Video.XamlRoot is not { } root || !ReferenceEquals(FocusManager.GetFocusedElement(root), Video))
             return false;
+        // WinUI can leave a passive tooltip visible after keyboard focus returns to the video.
+        // Real menus, dialogs and unrecognized popups must still own keyboard input.
+        foreach (var popup in Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(root))
+        {
+            if (popup.Child is not ToolTip) return false;
+        }
         try
         {
             if (_player?.Source is not MediaPlaybackItem item) return false;
