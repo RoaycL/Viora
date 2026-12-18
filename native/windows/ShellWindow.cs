@@ -742,6 +742,16 @@ internal sealed partial class ShellWindow : Window
             VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down)) return;
         if (ModifierDown(VirtualKey.Control) || ModifierDown(VirtualKey.Shift)) return;
         bool alt = args.KeyStatus.IsMenuKeyDown;
+#if DEBUG
+        if (!alt && key == VirtualKey.Escape && _hostedHomeDetail is not null)
+        {
+            args.Handled = true;
+            _keyboard = true;
+            if (!args.KeyStatus.WasKeyDown) CloseLegacyDetailForHostedSmoke();
+            Layout();
+            return;
+        }
+#endif
         if (alt ? key == VirtualKey.Left : key is VirtualKey.Escape or VirtualKey.GoBack)
         {
             args.Handled = true;
