@@ -752,6 +752,17 @@ internal sealed partial class ShellWindow : Window
         if (alt) return;
         _keyboard = true;
         var focused = FocusManager.GetFocusedElement(_root.XamlRoot);
+#if DEBUG
+        // The full-window synthetic Home is not a settings row. Let its
+        // mounted native controls see horizontal input after shell preview.
+        if (key is VirtualKey.Left or VirtualKey.Right &&
+            _hostedPopulatedHome is { } populated && focused is DependencyObject element &&
+            IsDescendant(element, populated))
+        {
+            Layout();
+            return;
+        }
+#endif
         if (OnRail())
         {
             args.Handled = true;
