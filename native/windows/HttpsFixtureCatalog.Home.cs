@@ -316,8 +316,11 @@ internal sealed partial class ShellWindow
         if (!ClosePopulatedDetail() || !ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[2]))
             throw new InvalidOperationException("Leaving fixture detail did not restore the exact Home tile.");
 
-        if (!buttons[1].Focus(FocusState.Keyboard))
-            throw new InvalidOperationException("The Home tile without artwork did not take focus.");
+        // Index 1 advertises art for the separate held-401 transport test.
+        // Check the declared capabilities, not the intended label of a fixture row.
+        if (selection.Entries[0].HasBackdrop || !selection.Entries[2].HasBackdrop ||
+            !buttons[0].Focus(FocusState.Keyboard))
+            throw new InvalidOperationException("The genuinely artless Home tile did not take focus.");
         await WaitFor("artless catalog tile cleared the previous backdrop", () =>
             _fixtureBackdrop is { Painted: -1 } && Pixel(artwork: false));
 
