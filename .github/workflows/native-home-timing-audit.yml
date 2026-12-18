@@ -1,0 +1,84 @@
+name: Isolated Viora Home timing review
+
+on:
+  push:
+    branches: [native/home-preview-timing-audit-eefc6bf8]
+
+permissions:
+  contents: read
+
+jobs:
+  owned-fake-clock:
+    if: github.repository == 'RoaycL/Viora'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Run the six original cases plus the added regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$GITHUB_REF_NAME" == native/home-preview-timing-audit-eefc6bf8 ]]
+          [[ "$(git rev-parse HEAD^)" == eefc6bf8b64a3c025c07ba013a77ae5089de7b62 ]]
+          [[ "$(git diff-tree --no-commit-id --name-only -r HEAD)" == .github/workflows/native-home-timing-audit.yml ]]
+          [[ "$(dotnet --version)" == 10.0.405 ]]
+          dotnet run --file native/windows/tests/VerifyHomePreviewTiming.cs | tee "$RUNNER_TEMP/preview-timing.log"
+          [[ "$(grep -Fxc 'Viora Home preview timing: seven virtual-clock cases passed.' "$RUNNER_TEMP/preview-timing.log")" == 1 ]]
+      - name: Check the timeout and return-to-same-target counterexample
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d "$RUNNER_TEMP/timing-audit.XXXXXXXX")"
+          cp native/windows/HomePreviewTiming.cs "$scratch/HomePreviewTiming.cs"
+          cd "$scratch"
+          cat > ReturnToTimedOutTarget.cs <<'CS'
+          #:include HomePreviewTiming.cs
+          #:property PublishAot=false
+          using System;
+          using Viora.WinUI;
+
+          var clock = new AuditClock();
+          var baseTarget = new object();
+          var a = new object();
+          var b = new object();
+          var model = new HomePreviewTiming<object, string>(clock, baseTarget, null, target => target != baseTarget);
+          model.Focus(a);
+          clock.Advance(220);
+          var oldA = model.Pump() ?? throw new InvalidOperationException("Expected first A");
+          clock.Advance(4000);
+          model.Pump();
+          if (!ReferenceEquals(model.Visible.Target, a) || !model.Visible.ArtworkPending)
+              throw new InvalidOperationException("Expected A's timed fallback");
+          model.Focus(b);
+          if (!oldA.Token.IsCancellationRequested || model.Complete(oldA, "obsolete"))
+              throw new InvalidOperationException("Expected A request to retire");
+          clock.Advance(100);
+          model.Focus(a);
+          clock.Advance(220);
+          var freshA = model.Pump();
+          if (freshA is null || !ReferenceEquals(freshA.Target, a) || ReferenceEquals(freshA, oldA) ||
+              model.Complete(oldA, "obsolete") || !model.Complete(freshA, "new art") ||
+              !ReferenceEquals(model.Visible.Target, a) || model.Visible.Artwork != "new art")
+              throw new InvalidOperationException("Return to timed-out A must admit only a fresh request");
+          Console.WriteLine("viora_home_timing_return_to_timed_out_target=fresh_request_admitted");
+
+          sealed class AuditClock : TimeProvider
+          {
+              private long ticks;
+              public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+              public override long GetTimestamp() => ticks;
+              public void Advance(int milliseconds) => ticks += TimeSpan.FromMilliseconds(milliseconds).Ticks;
+          }
+          CS
+          dotnet run --file ReturnToTimedOutTarget.cs | tee "$RUNNER_TEMP/return-to-a.log"
+          [[ "$(grep -Fxc 'viora_home_timing_return_to_timed_out_target=fresh_request_admitted' "$RUNNER_TEMP/return-to-a.log")" == 1 ]]
