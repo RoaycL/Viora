@@ -81,3 +81,11 @@ jobs:
           if (@($smoke | Where-Object { $_ -ceq $env:EXPECTED_MARKER }).Count -ne 1) {
             throw 'Expected exactly one real visible playback marker.'
           }
+      - name: Keep the owned synthetic player capture
+        if: ${{ matrix.scenario == 'LocalOverlay' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: viora-windows-native-player-visual
+          path: ${{ runner.temp }}/viora-player-ui-evidence/windows-native-player.png
+          if-no-files-found: error
+          retention-days: 7

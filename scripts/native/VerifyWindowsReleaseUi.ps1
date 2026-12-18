@@ -587,6 +587,25 @@ function Wait-HomeFixtureFrames([IntPtr]$Window, [int]$ExpectedPid) {
     }
     return "$first then $second"
 }
+function Save-LocalOverlayEvidence([IntPtr]$Window, [int]$ExpectedPid) {
+    $first = [WindowsReleaseDesktop]::OwnedClientCaptureBounds($Window, $ExpectedPid)
+    if ($first.Count -ne 4) { throw 'Expected the fully visible owned player client.' }
+    Add-Type -AssemblyName System.Drawing
+    $image = [Drawing.Bitmap]::new($first[2], $first[3], [Drawing.Imaging.PixelFormat]::Format32bppRgb)
+    try {
+        $graphics = [Drawing.Graphics]::FromImage($image)
+        try {
+            $graphics.CopyFromScreen($first[0], $first[1], 0, 0,
+                [Drawing.Size]::new($first[2], $first[3]), [Drawing.CopyPixelOperation]::SourceCopy)
+        } finally { $graphics.Dispose() }
+        $after = [WindowsReleaseDesktop]::OwnedClientCaptureBounds($Window, $ExpectedPid)
+        if (($first -join ',') -cne ($after -join ',')) { throw 'Player changed during visual capture.' }
+        $dir = Join-Path $env:RUNNER_TEMP 'viora-player-ui-evidence'
+        $null = New-Item -ItemType Directory -Path $dir
+        $image.Save((Join-Path $dir 'windows-native-player.png'), [Drawing.Imaging.ImageFormat]::Png)
+        Write-Host "VIORA_NATIVE_PLAYER_IMAGE: $($first[2])x$($first[3]) owned synthetic player"
+    } finally { $image.Dispose() }
+}
 function Assert-Stationary([char]$Color, [int]$Ms) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     while ($watch.ElapsedMilliseconds -lt $Ms) {
@@ -1127,7 +1146,28 @@ try {
         } else { [WindowsReleaseDesktop]::Key($player, $appPid, 0x38) } # 8: seek to 80% (11.2s).
         Wait-Color 'R' 5000
         Assert-Stationary 'R' 2250 # Red is only 2 seconds, seek must remain paused.
-        if ($VerifyLocalOverlay) { Write-Host 'VIORA_LOCAL_OVERLAY: actual pause and slider seek verified' }
+        if ($VerifyLocalOverlay) {
+            $thumbKind = [Windows.Automation.PropertyCondition]::new(
+                [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Thumb)
+            $thumbs = @($track.FindAll([Windows.Automation.TreeScope]::Descendants, $thumbKind) | Where-Object {
+                $_.Current.ProcessId -eq $appPid -and -not $_.Current.IsOffscreen -and
+                    -not $_.Current.BoundingRectangle.IsEmpty
+            })
+            if ($thumbs.Count -ne 1) { throw 'A unique native timeline drag handle was not exposed.' }
+            $bar = $track.Current.BoundingRectangle
+            $thumb = $thumbs[0].Current.BoundingRectangle
+            $x = [int]($thumb.Left + $thumb.Width / 2)
+            $y = [int]($thumb.Top + $thumb.Height / 2)
+            $target = [int]($bar.Left + $bar.Width * 0.31)
+            if ($x -le $target -or $y -le $bar.Top -or $y -ge $bar.Bottom -or $x -ge $bar.Right) {
+                throw 'Native timeline drag geometry does not match the 80-to-31-percent test.'
+            }
+            [WindowsReleaseDesktop]::DragOwnedTimeline($player, $appPid, $x, $target, $y)
+            Wait-Color 'G' 5000
+            Assert-Stationary 'G' 3450
+            Write-Host 'VIORA_LOCAL_OVERLAY: actual pause, slider seek, and mouse drag verified'
+            Save-LocalOverlayEvidence $player $appPid
+        }
         $close = Wait-For 'Close Video control enabled' 3000 { Get-Control $playerUi $button '关闭视频' }
         Activate-Button 'Close Video' $player $close
         $null = Wait-For 'player returned to file prompt' 5000 {

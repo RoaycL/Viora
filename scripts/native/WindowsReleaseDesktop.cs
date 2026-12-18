@@ -761,6 +761,23 @@ public static partial class WindowsReleaseDesktop
             x >= clip.Left && x <= clip.Right && y >= clip.Top && y <= clip.Bottom;
     }
 
+    // CI screenshots cover only the verified, fully visible owned client, not the desktop.
+    public static int[] OwnedClientCaptureBounds(IntPtr window, int pid)
+    {
+        Rect r;
+        if (!Owns(window, pid) || GetForegroundWindow() != window || !InputDesktopReady() ||
+            !GetClientRect(window, out r)) return new int[0];
+        var first = new Point { X = r.Left + 2, Y = r.Top + 2 };
+        var last = new Point { X = r.Right - 3, Y = r.Bottom - 3 };
+        if (!ClientToScreen(window, ref first) || !ClientToScreen(window, ref last)) return new int[0];
+        int width = last.X - first.X + 1, height = last.Y - first.Y + 1;
+        if (width < 320 || height < 240 || width > 3840 || height > 2160) return new int[0];
+        foreach (int x in new[] { first.X, first.X + width / 2, last.X })
+        foreach (int y in new[] { first.Y, first.Y + height / 2, last.Y })
+            if (!OwnsLibraryPoint(window, pid, x, y)) return new int[0];
+        return new[] { first.X, first.Y, width, height };
+    }
+
     public static bool OwnsLibraryPoint(IntPtr shell, int pid, int x, int y)
     {
         var point = new Point { X = x, Y = y };
@@ -843,6 +860,42 @@ public static partial class WindowsReleaseDesktop
     {
         if (!PickerTarget(picker, pid, owner)) throw new InvalidOperationException("Expected an exact owned picker.");
         SendKey(picker, pid, owner, 0x4e, 0xa4); // Left Alt+N: English File name mnemonic only.
+    }
+
+    public static void DragOwnedTimeline(IntPtr window, int pid, int startX, int endX, int y)
+    {
+        if (Title(window) != "Viora · 本地播放预览" ||
+            !OwnsLibraryPoint(window, pid, startX, y) || !OwnsLibraryPoint(window, pid, endX, y) ||
+            GetAsyncKeyState(1) < 0 || Math.Abs(startX - endX) < 32)
+            throw new InvalidOperationException("The synthetic playback timeline drag is not on the exact owned player.");
+        for (int i = 1; i <= 4; i++)
+            if (!OwnsLibraryPoint(window, pid, startX + (endX - startX) * i / 4, y))
+                throw new InvalidOperationException("The timeline drag path was not completely owned.");
+        if (!SetCursorPos(startX, y) || !OwnsLibraryPoint(window, pid, startX, y))
+            throw new InvalidOperationException("Cannot position the pointer over the exact owned timeline.");
+        int abi = Marshal.SizeOf(typeof(Input));
+        if (IntPtr.Size != 8 || abi != 40) throw new InvalidOperationException("Unexpected pointer ABI.");
+        var down = new Input { Data = new InputData { Mouse = new MouseData { Flags = 2 } } };
+        var up = new Input { Data = new InputData { Mouse = new MouseData { Flags = 4 } } };
+        if (SendInput(1, new[] { down }, abi) != 1)
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Owned timeline press failed.");
+        try
+        {
+            System.Threading.Thread.Sleep(55);
+            for (int i = 1; i <= 4; i++)
+            {
+                int target = startX + (endX - startX) * i / 4;
+                if (!OwnsLibraryPoint(window, pid, target, y) || !SetCursorPos(target, y))
+                    throw new InvalidOperationException("Owned playback timeline changed during the drag.");
+                System.Threading.Thread.Sleep(55);
+            }
+        }
+        finally
+        {
+            // Release our own button even on a failed move; never retry the press.
+            if (SendInput(1, new[] { up }, abi) != 1)
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Owned timeline release failed.");
+        }
     }
 
     private static Input KeyboardInput(ushort key, bool up)
