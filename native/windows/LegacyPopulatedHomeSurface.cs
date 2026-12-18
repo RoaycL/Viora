@@ -19,6 +19,8 @@ internal sealed record LegacyHomeRail(string Heading, IReadOnlyList<LegacyHomePo
 internal sealed class LegacyPopulatedHomeSurface : Grid
 {
     private readonly Border _backdrop;
+    private readonly Border _scrollScrim;
+    private readonly ScrollViewer _scroll;
     private readonly Border _hero;
     private readonly Border _sourceBadge;
     private readonly TextBlock _sourceBadgeText;
@@ -41,6 +43,8 @@ internal sealed class LegacyPopulatedHomeSurface : Grid
         Children.Add(_backdrop);
         Children.Add(Gradient(new(0, 0), new(1, 0), (0, 0x9907080B), (.32, 0x8007080B), (.65, 0x1F07080B), (1, 0x0007080B)));
         Children.Add(Gradient(new(.5, 0), new(.5, 1), (.4, 0x0007080B), (.66, 0xD907080B), (.82, 0xFF090A0D)));
+        _scrollScrim = new Border { Background = Paint(ShellLayout.Background), IsHitTestVisible = false, Opacity = 0 };
+        Children.Add(_scrollScrim);
 
         _sourceBadgeText = new TextBlock { CharacterSpacing = 50 };
         _sourceBadge = new Border
@@ -97,12 +101,17 @@ internal sealed class LegacyPopulatedHomeSurface : Grid
                 slots.Add((rail, i));
             }
         }
-        Children.Add(new ScrollViewer
+        _scroll = new ScrollViewer
         {
             Content = _rows, IsTabStop = false, VerticalScrollMode = ScrollMode.Enabled,
             VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
             HorizontalScrollMode = ScrollMode.Disabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-        });
+        };
+        Children.Add(_scroll);
+        _scroll.ViewChanged += (_, _) => UpdateScrollScrim();
+        Loaded += (_, _) => UpdateScrollScrim();
+        Unloaded += (_, _) => _scrollScrim.Opacity = 0;
+        RegisterPropertyChangedCallback(VisibilityProperty, (_, _) => UpdateScrollScrim());
         UpdateSpotlight(initial);
         SizeChanged += (_, _) => SetViewport();
     }
@@ -173,6 +182,16 @@ internal sealed class LegacyPopulatedHomeSurface : Grid
         _backdrop.Background = artwork is null ? value.Fallback : _wallpaper;
     }
 
+    // v0.17.8 Home layers this shade above the static backdrop, below
+    // content. Only the actual outer scroll moves it; focus is not a proxy.
+    private void UpdateScrollScrim()
+    {
+        double opacity = IsLoaded && _scroll.IsLoaded && Visibility == Visibility.Visible && XamlRoot is { } root
+            ? .45 * Math.Clamp(_scroll.VerticalOffset / (500 * ShellLayout.Scale(root.Size.Width)), 0, 1)
+            : 0;
+        if (_scrollScrim.Opacity != opacity) _scrollScrim.Opacity = opacity;
+    }
+
     private void SetViewport()
     {
         var scale = ShellLayout.Scale(XamlRoot?.Size.Width ?? ActualWidth);
@@ -193,6 +212,7 @@ internal sealed class LegacyPopulatedHomeSurface : Grid
         _details.Height = 70 * scale;
         _details.CornerRadius = new CornerRadius(35 * scale);
         _details.Padding = new Thickness(28 * scale, 0, 28 * scale, 0);
+        UpdateScrollScrim();
     }
 
     private static Border Gradient(Point from, Point to, params (double Offset, uint Argb)[] stops)
