@@ -16,6 +16,38 @@ import 'data/media/media_models.dart';
 const _sid = 'fixture-server-tv';
 const _art = '__SYNTHETIC_ART_BASE64__';
 int _served = 0;
+bool _selectionScheduled = false;
+bool _selected = false;
+
+String _proofPath(String name) {
+  final temp = Platform.environment['TEMP'];
+  if (temp == null ||
+      !temp.toLowerCase().endsWith(r'viora-populated-home-control\flutter-profile\temp')) {
+    throw StateError('Owned hosted proof profile is required.');
+  }
+  return '$temp${Platform.pathSeparator}$name';
+}
+
+void _stage(String name) {
+  File(_proofPath(name)).writeAsStringSync('1');
+}
+
+Future<void> _writePid(String name) async {
+  final tmp = await File(_proofPath('$name.tmp')).writeAsString('$pid', flush: true);
+  await tmp.rename(_proofPath(name));
+}
+
+void noteSelection(int index, String id) {
+  _selected = index == 2 && id == 'film-tv';
+  if (_selected) _stage('focus-selected');
+}
+
+void observeHome(bool Function() requestExactFocus) {
+  if (_selectionScheduled) return;
+  _selectionScheduled = true;
+  _stage('home-mounted');
+  WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(_confirm(requestExactFocus)));
+}
 
 class _FixtureConfig extends ConfigStore {
   _FixtureConfig(this.fixture);
@@ -29,6 +61,7 @@ class _FixtureConfig extends ConfigStore {
 }
 
 Future<ProviderContainer> makeContainer() async {
+  _stage('fixture-started');
   autoCheckUpdatesOnLaunch = false;
   ConfigStore.vault = MemoryVault();
   // No persistent credentials, proxy, TMDB, authenticating server or write endpoints.
@@ -38,12 +71,13 @@ Future<ProviderContainer> makeContainer() async {
     if (request.method != 'GET' ||
         request.uri.path != '/Items/film-tv/Images/Backdrop/0' ||
         request.uri.queryParameters['tag'] != 'owned-wide') {
+      _stage('art-request-rejected');
       request.response.statusCode = HttpStatus.notFound;
     } else {
       request.response.headers.contentType = ContentType('image', 'jpeg');
       request.response.contentLength = bytes.length;
       request.response.add(bytes);
-      _served++;
+      if (_served++ == 0) _stage('owned-art-served');
     }
     await request.response.close();
   });
@@ -68,23 +102,24 @@ Future<ProviderContainer> makeContainer() async {
   ]);
 }
 
-Future<void> verifySelectedHome() async {
+Future<void> _confirm(bool Function() requestExactFocus) async {
   final elapsed = Stopwatch()..start();
-  while (elapsed.elapsed < const Duration(seconds: 12)) {
-    final nodes = FocusManager.instance.rootScope.descendants
-        .where((node) => node.context?.mounted == true && node.debugLabel == 'row2#2')
-        .toList(growable: false);
-    if (nodes.length == 1) {
-      final node = nodes.single;
-      if (!node.hasPrimaryFocus) node.requestFocus();
-      if (node.hasPrimaryFocus && _served > 0) {
-        // The compatible screenshot guard separately checks owned visible pixels and viewport.
-        final temp = Directory.systemTemp.path;
-        await File('$temp${Platform.pathSeparator}flutter-home-ready').writeAsString('$pid', flush: true);
+  while (elapsed.elapsed < const Duration(seconds: 13)) {
+    if (!_selected) requestExactFocus();
+    if (_selected && _served > 0) {
+      await _writePid('flutter-home-ready');
+      final finished = File(_proofPath('flutter-home-done'));
+      final capture = Stopwatch()..start();
+      while (!await finished.exists() && capture.elapsed < const Duration(seconds: 10)) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      if (_selected && await finished.exists()) {
+        await _writePid('flutter-home-confirmed');
         return;
       }
+      throw StateError('Owned Flutter third-card focus changed during proof.');
     }
-    await Future<void>.delayed(const Duration(milliseconds: 100));
+    await Future<void>.delayed(const Duration(milliseconds: 420));
   }
-  throw StateError('The exact selected Flutter card/backdrop fixture did not become ready.');
+  throw StateError('Owned Flutter populated Home could not focus and load the admitted artwork.');
 }

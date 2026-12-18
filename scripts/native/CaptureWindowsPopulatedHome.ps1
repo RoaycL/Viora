@@ -46,10 +46,25 @@ if ($Phase -ceq 'Prepare') {
     [IO.File]::WriteAllText((Join-Path $Stable 'lib\ci_populated_fixture_data.dart'), $data, $utf8)
     $main = [IO.File]::ReadAllText((Join-Path $Stable 'lib\main.dart'), $utf8)
     $main = Replace-Exact $main '  final container = ProviderContainer();' '  final container = await fixture.makeContainer();'
-    $call = '  runApp(UncontrolledProviderScope(container: container, child: const VioraApp()));'
-    $main = Replace-Exact $main $call ($call + [char]10 + '  WidgetsBinding.instance.addPostFrameCallback((_) { fixture.verifySelectedHome(); });')
     $main = "import 'ci_populated_fixture_data.dart' as fixture;" + [char]10 + $main
     [IO.File]::WriteAllText((Join-Path $Stable 'lib\ci_populated_reference.dart'), $main, $utf8)
+
+    $legacyHomeFile = Join-Path $Stable 'lib\features\home\home_page.dart'
+    $src = [IO.File]::ReadAllText($legacyHomeFile,$utf8)
+    $src = "import '../../ci_populated_fixture_data.dart' as ownedFixture;" + [char]10 + $src
+    $src = Replace-Exact $src '    _focus.order = [for (final section in sections) section.row];' @'
+    _focus.order = [for (final section in sections) section.row];
+    ownedFixture.observeHome(() {
+      if (!mounted) return false;
+      if (!_anchor.hasFocus) { _anchor.requestFocus(); return false; }
+      return _focus.focusRow(2, index: 2);
+    });
+'@
+    $src = Replace-Exact $src '                if (!_focus.remember(2, i)) return;' @'
+                if (!_focus.remember(2, i)) return;
+                ownedFixture.noteSelection(i, recent[i].primary.id);
+'@
+    [IO.File]::WriteAllText($legacyHomeFile, $src, $utf8)
 
     # Observe the stock Debug fixture only after existing focus and visible artwork assertions.
     # Write these source changes only to the otherwise untouched disposable checkouts.
@@ -190,9 +205,20 @@ try {
     $legacy = [WindowsReleaseDesktop+Launch]::new($legacyExe,$legacyBuild,$profile)
     try {
         $owner = $legacy.Process
-        $fixturePid = Wait-ReadyPid (Join-Path $profile 'Temp\flutter-home-ready') $owner 20
+        $profileTemp = Join-Path $profile 'Temp'
+        try { $fixturePid = Wait-ReadyPid (Join-Path $profileTemp 'flutter-home-ready') $owner 25 }
+        catch {
+            $seen = @('fixture-started','home-mounted','focus-selected','art-request-rejected','owned-art-served' |
+                Where-Object { Test-Path -LiteralPath (Join-Path $profileTemp $_) })
+            Write-Host "VIORA_LEGACY_FIXTURE_STAGES: $($seen -join ',')"
+            throw
+        }
         if ($fixturePid -ne $owner.Id) { throw 'Wrong legacy fixture PID.' }
         Save-OwnedPair $owner 'Viora' 'flutter' $legacySha
+        [IO.File]::WriteAllText((Join-Path $profileTemp 'flutter-home-done'),'captured')
+        if ((Wait-ReadyPid (Join-Path $profileTemp 'flutter-home-confirmed') $owner 6) -ne $owner.Id) {
+            throw 'Expected the same legacy selected item after both captures.'
+        }
         [void]$owner.CloseMainWindow()
         [void]$owner.WaitForExit(3000)
     } finally { $legacy.Dispose() }
