@@ -92,6 +92,34 @@ jobs:
           if (@($smoke | Where-Object { $_ -ceq $env:EXPECTED_MARKER }).Count -ne 1) {
             throw 'Expected exactly one Windows UI result marker.'
           }
+      - name: Verify the synthetic detail layout in a hosted WinUI window
+        if: ${{ matrix.scenario == 'HomeButton' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows') {
+            throw 'This test needs a GitHub-hosted Windows worker.'
+          }
+          $out = Join-Path $env:RUNNER_TEMP 'viora-detail-debug'
+          $stdout = Join-Path $env:RUNNER_TEMP 'viora-detail-out.log'
+          $stderr = Join-Path $env:RUNNER_TEMP 'viora-detail-err.log'
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64 --self-contained true -o $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:VIORA_DEBUG_DETAIL_LAYOUT = '1'
+          $app = Start-Process -FilePath (Join-Path $out 'Viora.Native.Windows.exe') -WorkingDirectory $out -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+          try {
+            if (-not $app.WaitForExit(30000)) { throw 'Hosted detail window timed out.' }
+            $app.WaitForExit()
+            $evidence = @(Get-Content -LiteralPath $stdout)
+            $evidence | Write-Host
+            Get-Content -LiteralPath $stderr | Write-Host
+            if ($app.ExitCode -ne 0 -or @($evidence | Where-Object { $_ -ceq 'VIORA_WINUI_LEGACY_DETAIL: actual window insets, spacing and scroll shade passed.' }).Count -ne 1) {
+              throw 'Expected one successful hosted detail layout result.'
+            }
+          } finally {
+            if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
+            Remove-Item Env:VIORA_DEBUG_DETAIL_LAYOUT -ErrorAction SilentlyContinue
+          }
       - name: Keep the synthetic native Home capture for visual comparison
         if: ${{ matrix.scenario == 'HomeButton' }}
         uses: actions/upload-artifact@v6
