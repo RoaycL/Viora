@@ -1,8 +1,12 @@
+using System;
+using System.Runtime.InteropServices;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Windows.Foundation;
+using ThemeSettings = Microsoft.UI.System.ThemeSettings;
 
 namespace Viora.WinUI;
 
@@ -48,7 +52,88 @@ internal sealed partial class ShellWindow
             BorderBrush = ChromeBorder,
         };
         _view.Children.Add(empty);
-        var add = AddServerDrafts(header, count => empty.Visibility = count == 0 ? Visibility.Visible : Visibility.Collapsed);
+        Grid? ambient = null;
+        ThemeSettings? ambientTheme = null;
+        TypedEventHandler<ThemeSettings, object>? ambientThemeChanged = null;
+        bool emptyDrafts = false;
+        header.Loaded += (_, _) => UpdateAmbient();
+        header.Unloaded += (_, _) =>
+        {
+            RetireAmbientTheme();
+            RemoveAmbient();
+        };
+        var add = AddServerDrafts(header, count =>
+        {
+            emptyDrafts = count == 0;
+            empty.Visibility = emptyDrafts ? Visibility.Visible : Visibility.Collapsed;
+            UpdateAmbient();
+        });
+
+        void RemoveAmbient()
+        {
+            if (ambient is null) return;
+            _root.Children.Remove(ambient);
+            ambient = null;
+        }
+
+        void RetireAmbientTheme()
+        {
+            var owner = ambientTheme;
+            var changed = ambientThemeChanged;
+            ambientTheme = null;
+            ambientThemeChanged = null;
+            if (owner is not null && changed is not null)
+                owner.Changed -= changed;
+        }
+
+        bool AllowAmbientColors()
+        {
+            try
+            {
+                if (ambientTheme is null)
+                {
+                    var owner = ThemeSettings.CreateForWindowId(AppWindow.Id);
+                    TypedEventHandler<ThemeSettings, object> changed = (_, _) =>
+                        DispatcherQueue.TryEnqueue(() =>
+                        {
+                            // A posted event cannot recreate old Library decorations.
+                            if (ReferenceEquals(ambientTheme, owner)) UpdateAmbient();
+                        });
+                    owner.Changed += changed;
+                    ambientTheme = owner;
+                    ambientThemeChanged = changed;
+                }
+                return !ambientTheme.HighContrast;
+            }
+            catch (Exception error) when (error is COMException or ArgumentException or InvalidOperationException)
+            {
+                // A decoration is optional; an unavailable contrast read must not block the page.
+                RetireAmbientTheme();
+                return false;
+            }
+        }
+
+        void UpdateAmbient()
+        {
+            // Only the real empty view: failed/unknown draft reads and any
+            // saved draft or local video keep their existing plain canvas.
+            if (_exiting || !emptyDrafts || _library.Paths.Count != 0 || !header.IsLoaded ||
+                _selected != ShellPage.Library || !IsDescendant(header, _view))
+            {
+                RetireAmbientTheme();
+                RemoveAmbient();
+                return;
+            }
+            if (!AllowAmbientColors())
+            {
+                RemoveAmbient();
+                return;
+            }
+            int contentIndex = _root.Children.IndexOf(_view);
+            if (ambient is not null || contentIndex < 0) return;
+            ambient = CreateEmptyLibraryAmbient();
+            _root.Children.Insert(contentIndex, ambient);
+        }
         add.Style = (Style)Application.Current.Resources["VioraShellChromeButton"];
         // Decorative only: the existing Button owns its label, tab stop, and draft command.
         var label = new TextBlock
@@ -83,6 +168,37 @@ internal sealed partial class ShellWindow
         Paint();
         _libraryChrome = new(header, title, add, empty, content, icon, label, message, emptyTitle, emptyBody);
         return add;
+    }
+
+    private static Grid CreateEmptyLibraryAmbient()
+    {
+        // v0.17.8 LibraryPage._Ambient: alignment (0.7,-1)/(-0.6,1).
+        // Flutter's circular radius is a fraction of the shortest viewport side.
+        var layer = new Grid { IsHitTestVisible = false };
+        AutomationProperties.SetAccessibilityView(layer, AccessibilityView.Raw);
+        var cool = MakeGlow(0x59788CFF, 0x00788CFF);
+        var warm = MakeGlow(0x2EFF8CBE, 0x00FF8CBE);
+        layer.Children.Add(new Border { Background = cool });
+        layer.Children.Add(new Border { Background = warm });
+        layer.SizeChanged += (_, args) =>
+        {
+            double w = args.NewSize.Width, h = args.NewSize.Height;
+            double side = System.Math.Min(w, h);
+            if (side <= 0) return;
+            cool.Center = cool.GradientOrigin = new Windows.Foundation.Point(w * .85, 0);
+            cool.RadiusX = cool.RadiusY = side * .9;
+            warm.Center = warm.GradientOrigin = new Windows.Foundation.Point(w * .2, h);
+            warm.RadiusX = warm.RadiusY = side * .8;
+        };
+        return layer;
+
+        static RadialGradientBrush MakeGlow(uint center, uint edge)
+        {
+            var brush = new RadialGradientBrush { MappingMode = BrushMappingMode.Absolute };
+            brush.GradientStops.Add(new GradientStop { Offset = 0, Color = Argb(center) });
+            brush.GradientStops.Add(new GradientStop { Offset = 1, Color = Argb(edge) });
+            return brush;
+        }
     }
 
     private void LayoutLibraryChrome(double scale)
