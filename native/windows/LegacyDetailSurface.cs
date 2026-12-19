@@ -33,7 +33,7 @@ internal sealed class LegacyDetailSurface : Grid
         UIElement actions, UIElement below)
     {
         _info = info;
-        Background = Paint(0xFF090A0D);
+        Background = Paint(ShellLayout.Background);
         Children.Add(new Border
         {
             Background = fallback, IsHitTestVisible = false,
@@ -52,8 +52,8 @@ internal sealed class LegacyDetailSurface : Grid
         Children.Add(Gradient(new(0, 0), new(1, 0),
             (0, 0x9907080B), (.32, 0x8007080B), (.65, 0x1F07080B), (1, 0x0007080B)));
         Children.Add(Gradient(new(.5, 0), new(.5, 1),
-            (.4, 0x0007080B), (.66, 0xD907080B), (.82, 0xFF090A0D)));
-        _scrollShade = new Border { Background = Paint(0xFF090A0D), IsHitTestVisible = false, Opacity = 0 };
+            (.4, 0x0007080B), (.66, 0xD907080B), (.82, ShellLayout.Background)));
+        _scrollShade = new Border { Background = Paint(ShellLayout.Background), IsHitTestVisible = false, Opacity = 0 };
         Children.Add(_scrollShade);
 
         _summary = new StackPanel { VerticalAlignment = VerticalAlignment.Bottom };
