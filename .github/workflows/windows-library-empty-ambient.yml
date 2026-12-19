@@ -1,0 +1,125 @@
+name: Windows empty Library ambience and one Release regression (isolated)
+on:
+  push:
+    branches: [native/windows-empty-library-ambient-proof]
+    paths:
+      - .github/workflows/windows-library-empty-ambient.yml
+      - scripts/native/CaptureWindowsLibraryAmbient.ps1
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  windows-library-proof:
+    if: >-
+      github.repository == 'RoaycL/Viora' &&
+      github.ref == 'refs/heads/native/windows-empty-library-ambient-proof' &&
+      github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 19
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [geometry, offline-picker]
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      VIORA_LIBRARY_PROOF_LANE: ${{ matrix.lane }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 4bad6aa89455d448d4608ae8fb4270b4227ad371
+          path: winui-candidate
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        if: matrix.lane == 'geometry'
+        with:
+          github-token: ${{ github.token }}
+          repository: RoaycL/Viora
+          run-id: 50423339978
+          name: viora-paired-empty-library-d5cecae-96dpi
+          path: ${{ runner.temp }}/viora-archived-empty-library
+      - uses: actions/checkout@v5
+        if: matrix.lane == 'geometry'
+        with:
+          ref: 89a1c444da4b35748e3f425773a04c6bb934c3f2
+          path: library-tools
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        if: matrix.lane == 'geometry'
+        with:
+          github-token: ${{ github.token }}
+          repository: RoaycL/Viora
+          run-id: 50427484499
+          artifact-ids: 17283359668
+          path: ${{ runner.temp }}/viora-archived-4cb-library
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Compile exact ordinary Windows Release candidate
+        id: stage
+        shell: pwsh
+        working-directory: winui-candidate
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
+              (git rev-parse HEAD).Trim() -cne '4bad6aa89455d448d4608ae8fb4270b4227ad371' -or
+              @(git status --porcelain).Count -ne 0) { throw 'Expected unmodified exact candidate.' }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = Join-Path $env:RUNNER_TEMP 'viora-native'
+          if (Test-Path -LiteralPath $out) { throw 'Expected new temporary output.' }
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows $out --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- $out 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($report -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Unverified staged Windows candidate.' }
+          "tree_sha256=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
+      - name: Compare actual 96-DPI empty backgrounds and prove one empty-only lifetime
+        if: matrix.lane == 'geometry'
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference='Stop'
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureWindowsLibraryAmbient.ps1 |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($marker in @('viora_exact_library_ambient=passed','viora_empty_library_ambient_lifecycle=passed')) {
+            if (@($smoke | Where-Object { $_ -ceq $marker }).Count -ne 1) { throw "Missing exact Library ambience proof: $marker." }
+          }
+      - name: Run unchanged ordinary Release offline picker, frame, seek and return
+        if: matrix.lane == 'offline-picker'
+        shell: pwsh
+        timeout-minutes: 5
+        working-directory: winui-candidate
+        env:
+          VIORA_STAGE_TREE_SHA: ${{ steps.stage.outputs.tree_sha256 }}
+        run: |
+          $ErrorActionPreference='Stop'
+          dotnet run --file scripts/native/VerifyWindowsPickerGuard.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyWindowsReleaseUi.ps1 -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_winui_release_library_offline=passed' }).Count -ne 1) {
+            throw 'Missing ordinary synthetic Release playback, pause, seek, and return proof.'
+          }
+      - uses: actions/upload-artifact@v6
+        if: matrix.lane == 'geometry'
+        with:
+          name: viora-empty-library-ambient-96dpi
+          path: ${{ runner.temp }}/viora-library-ambient-render/
+          if-no-files-found: error
+          retention-days: 3
