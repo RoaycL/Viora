@@ -213,6 +213,43 @@ internal static class RateSmokeInput
         if (sent != 2) throw new InvalidOperationException("The owned keyboard press was not fully delivered.");
     }
 
+    internal static void SendCaptionKey(IntPtr window, VirtualKey key = VirtualKey.C,
+        VirtualKey? modifier = null, bool repeat = false)
+    {
+        RequireHostedProcess();
+        if (key is not (VirtualKey.C or VirtualKey.Enter) ||
+            modifier is not (null or VirtualKey.Shift or VirtualKey.Control or VirtualKey.Menu) ||
+            (key == VirtualKey.Enter && (modifier.HasValue || repeat)))
+            throw new ArgumentException("Unexpected owned caption test input.");
+        var vk = (ushort)key;
+        uint thread = GetWindowThreadProcessId(window, out uint pid);
+        var layout = GetKeyboardLayout(thread);
+        if (thread == 0 || pid != (uint)Environment.ProcessId || (layout.ToInt64() & 0xffff) != 0x0409 ||
+            MapVirtualKeyEx(vk, 2, layout) != (key == VirtualKey.C ? 'C' : '\r') || !OwnsForeground(window))
+            throw new InvalidOperationException("Caption smoke requires an owned foreground US keyboard.");
+        foreach (int code in new[] { vk, 0x10, 0x11, 0x12, 0x5B, 0x5C })
+            if (GetAsyncKeyState(code) < 0) throw new InvalidOperationException("Unexpected pre-existing down key.");
+        var input = new System.Collections.Generic.List<Input>();
+        void Add(ushort code, bool up = false) => input.Add(new Input { Type = 1, Key = code, KeyFlags = up ? 2u : 0u });
+        if (modifier is VirtualKey mod) Add((ushort)mod);
+        Add(vk);
+        if (repeat) Add(vk);
+        Add(vk, up: true);
+        if (modifier is VirtualKey release) Add((ushort)release, up: true);
+        if (!OwnsForeground(window)) throw new InvalidOperationException("Caption smoke lost foreground.");
+        int size = Marshal.SizeOf<Input>();
+        uint sent = SendInput((uint)input.Count, input.ToArray(), size);
+        if (sent != input.Count)
+        {
+            if (sent > 0 && OwnsForeground(window))
+            {
+                var pendingUps = input.GetRange((int)sent, input.Count - (int)sent).FindAll(x => x.KeyFlags == 2);
+                if (pendingUps.Count > 0) _ = SendInput((uint)pendingUps.Count, pendingUps.ToArray(), size);
+            }
+            throw new InvalidOperationException("Caption smoke keyboard input was incomplete.");
+        }
+    }
+
     // 64-bit INPUT: 4-byte tag, pointer-aligned union (32 bytes). KEYBDINPUT
     // fields at offsets 0/2/4 within the union; time/extra-info remain zero.
     [StructLayout(LayoutKind.Explicit, Size = 40)]

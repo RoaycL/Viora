@@ -11,6 +11,11 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
 #if DEBUG
+        if (System.Environment.GetEnvironmentVariable("VIORA_DEBUG_HOME_HERO_TYPOGRAPHY") is not null)
+        {
+            VerifyOwnedHomeHeroTypography();
+            return;
+        }
         var arguments = System.Environment.GetCommandLineArgs();
         if (HttpsFixtureLaunch.Requested(arguments))
         {
@@ -25,6 +30,11 @@ public partial class App : Application
         if (System.Environment.GetEnvironmentVariable("VIORA_DEBUG_RATE_SMOKE") == "1")
         {
             RunPlaybackRateSmoke();
+            return;
+        }
+        if (System.Environment.GetEnvironmentVariable("VIORA_DEBUG_CAPTION_KEY_SMOKE") == "1")
+        {
+            RunCaptionKeySmoke();
             return;
         }
         if (System.Environment.GetEnvironmentVariable("VIORA_DEBUG_SUBTITLE_SMOKE") == "1")
