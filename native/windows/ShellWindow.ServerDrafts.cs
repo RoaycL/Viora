@@ -13,6 +13,9 @@ internal sealed partial class ShellWindow
     private readonly ProviderDraftStore _providerDrafts;
     private bool _draftDialogOpen;
 
+    // Only for normal Library entry; the explicit Home → Add Server route keeps its own handoff.
+    private Button? _fullLibraryDraft;
+
     private Button AddServerDrafts(Grid header, Action<int?> showDraftCount, bool openHomeDraft)
     {
         var section = new StackPanel { Spacing = 8 };
@@ -52,6 +55,7 @@ internal sealed partial class ShellWindow
             {
                 var drafts = await Task.Run(_providerDrafts.Read);
                 if (!IsCurrent()) return;
+                _fullLibraryDraft = null;
                 items.Children.Clear();
                 showDraftCount(drafts.Count);
                 status.Text = drafts.Count >= ProviderDraftStore.Capacity
@@ -73,6 +77,14 @@ internal sealed partial class ShellWindow
                     items.Children.Add(button);
                     if (draft.Id == select) selected = button;
                 }
+                if (!openHomeDraft && !add.IsEnabled && items.Children[0] is Button first)
+                {
+                    _fullLibraryDraft = first;
+                    // A delayed read may finish after entry. Do not redirect from the
+                    // rail, another content control, or a dialog the user has opened.
+                    if (selected is null && !_draftDialogOpen && add.FocusState != FocusState.Unfocused)
+                        selected = first;
+                }
                 if (selected is not null && !selected.Focus(FocusState.Programmatic))
                 {
                     var root = _root.XamlRoot;
@@ -92,6 +104,7 @@ internal sealed partial class ShellWindow
             {
                 handoff?.Retire();
                 if (!IsCurrent()) return;
+                _fullLibraryDraft = null;
                 items.Children.Clear();
                 showDraftCount(null);
                 status.Text = "无法读取服务器草稿，未修改原文件。请检查应用数据目录后重新进入资源库。";
