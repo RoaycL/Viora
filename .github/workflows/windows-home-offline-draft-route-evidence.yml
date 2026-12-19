@@ -1,0 +1,62 @@
+name: Exact ordinary Windows Release Home-to-offline-draft evidence
+on:
+  push:
+    branches: [native/review-winui-home-draft-shortcut-proof]
+permissions:
+  contents: read
+jobs:
+  draft-route:
+    if: github.repository == 'RoaycL/Viora' && github.ref == 'refs/heads/native/review-winui-home-draft-shortcut-proof' && github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 14
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 89a1c444da4b35748e3f425773a04c6bb934c3f2
+          path: helpers
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Stage exact unmodified ordinary Release in a disposable directory
+        id: stage
+        shell: pwsh
+        run: |
+          $origin = 'ff5f52eb681d8fea5b5778085c4655d0553dde71'
+          if ((git rev-parse HEAD^).Trim() -cne $origin) { throw 'Unexpected exact product parent.' }
+          git diff --exit-code $origin HEAD -- native/windows native/core assets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = Join-Path $env:RUNNER_TEMP 'viora-native'
+          if (Test-Path -LiteralPath $out) { throw 'Expected clean ephemeral stage.' }
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows $out --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- $out 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($report -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.signature_verification -cne 'not-verified' -or $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'Wrong ordinary stage identity.'
+          }
+          "tree_sha256=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
+      - name: Actual Home pointer, held keyboard, stale owner, Cancel, deliberate save and clean reopen
+        shell: pwsh
+        env:
+          DRAFT_STAGE_TREE_SHA: ${{ steps.stage.outputs.tree_sha256 }}
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/TestOwnedHomeDraftRoute.ps1 -ExpectedStageTree $env:DRAFT_STAGE_TREE_SHA
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
