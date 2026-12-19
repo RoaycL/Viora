@@ -95,13 +95,47 @@ $after=@'
         }
         if ($replay -eq $shell -or -not [WindowsReleaseDesktop]::Owns($replay, $appPid) -or
             [WindowsReleaseDesktop]::GetForegroundWindow() -ne $replay) { throw 'Replay is not the actual foreground owned player.' }
-        # Stock bookmark behavior may resume near the end. Require a decoded owned chapter, not a title alone.
-        $color = Wait-For 'owned replay decodes a known chapter without a further seek' 8000 {
-            foreach ($expected in @('R','G','B')) {
-                if ([WindowsReleaseDesktop]::Color($replay,$appPid,$expected)) { return $expected }
-            }
+        $replayUi = [Windows.Automation.AutomationElement]::FromHandle($replay)
+        $startOver = Wait-For 'ordinary owned bookmark dialog offers both Continue and Start Over after one Enter' 4000 {
+            if (-not [WindowsReleaseDesktop]::OwnsLibraryKeyboard($replay,$appPid)) { return }
+            $resume = Get-Control $replayUi $button '继续播放'
+            $restart = Get-Control $replayUi $button '从头播放'
+            if ($null -ne $resume -and $null -ne $restart -and
+                $resume.Current.ProcessId -eq $appPid -and $restart.Current.ProcessId -eq $appPid) { return $restart }
         }
-        Write-Host "VIORA_RELEASE_FOCUS_REPLAY: shell=$shell player=$replay one-Enter=true decoded-owned-chapter=$color"
+        Write-Host "VIORA_RELEASE_FOCUS_REPLAY_MODAL: shell=$shell player=$replay one-Enter=true owned-Continue-and-Start-Over=true"
+        $null = [WindowsReleaseDesktop]::ShowWindow($replay, 3)
+        Activate-Button 'owned saved-position dialog: 从头播放' $replay $startOver
+        $frameProbe = [WindowsReleaseDesktop+ColorFailureProbe]::new()
+        try {
+            $null = Wait-For 'restart from zero produced decoded visible blue chapter' 8000 {
+                [WindowsReleaseDesktop]::Color($replay, $appPid, 'B', $frameProbe)
+            }
+            $null = Wait-For 'replayed native source advanced to visible green chapter' 4000 {
+                [WindowsReleaseDesktop]::Color($replay, $appPid, 'G', $frameProbe)
+            }
+        } catch {
+            Write-Host "VIORA_RELEASE_REPLAY_FAILED_PIXEL_PROBE: $($frameProbe.Summary())"
+            try {
+                $bounds = [WindowsReleaseDesktop]::PinnedFullFocusClient($replay,$appPid)
+                $timeline = Get-Control $replayUi $sliderType '播放进度' 'VioraLocalTimeline'
+                $state = 'not-observed'
+                if ($null -ne (Get-Control $replayUi $button '暂停' 'VioraLocalPlay')) {$state='playing-control'}
+                elseif ($null -ne (Get-Control $replayUi $button '播放' 'VioraLocalPlay')) {$state='paused-control'}
+                $pos = 'unavailable'
+                if ($null -ne $timeline -and $timeline.Current.ProcessId -eq $appPid) {
+                    $range = $timeline.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern)
+                    $pos = '{0:0.0}/{1:0.0}' -f $range.Current.Value,$range.Current.Maximum
+                }
+                Write-Host "VIORA_RELEASE_REPLAY_FAILED_STATE: owned=$([WindowsReleaseDesktop]::Owns($replay,$appPid)) client=$($bounds -join ',') state=$state pos-ms=$pos"
+                $automationReferences = @([Windows.Automation.AutomationElement].Assembly.Location,
+                    [Windows.Automation.ControlType].Assembly.Location) | Select-Object -Unique
+                Add-Type -Path (Join-Path $PSScriptRoot 'WindowsHomeFailureState.cs') -ReferencedAssemblies $automationReferences -WarningAction SilentlyContinue
+                Write-Host "VIORA_RELEASE_REPLAY_FAILED_FOOTER: $([WindowsHomeFailureState]::Snapshot($replay,$appPid))"
+            } catch { Write-Host 'VIORA_RELEASE_REPLAY_FAILED_STATE: unavailable or partial' }
+            throw
+        }
+        Write-Host "VIORA_RELEASE_FOCUS_REPLAY: shell=$shell player=$replay one-Enter=true ordinary-start-over=true decoded-blue-then-green=true"
         if (-not [WindowsReleaseDesktop]::Close($replay, $appPid)) { throw 'Could not close owned replay window.' }
         $null = Wait-For 'original row and exact keyboard focus restored again after replay closes' 5000 {
             $replay -notin [WindowsReleaseDesktop]::Windows() -and (Test-ExactLibraryKeyTarget $sampleName $rowId $listId)
