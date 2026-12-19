@@ -85,7 +85,7 @@ function Evidence([string]$phase, $size, $window, $owner, $app, $origin, $box, $
         $rgb = @()
         $levels = @()
         # Flat interior lane above label ink. Same screen-space points each phase.
-        foreach ($xRatio in @(0.36,0.47,0.58,0.69,0.80)) {
+        foreach ($xRatio in @(0.72,0.76,0.80,0.84,0.88)) {
             foreach ($yRatio in @(0.15,0.19,0.23)) {
                 $x=[int]($box.X-$origin.X+$xRatio*$box.Width)
                 $y=[int]($box.Y-$origin.Y+$yRatio*$box.Height)
@@ -112,12 +112,22 @@ function Evidence([string]$phase, $size, $window, $owner, $app, $origin, $box, $
         $row.renderer,$row.width,$row.height,$row.phase,$row.focus_owner,$row.median_srgb_floor,$row.tmdb_enabled)
     return $row
 }
-function Mouse-Only($window,$owner,$origin,$box,$size) {
-    $point=[Drawing.Point]::new([int]($box.Left+$box.Width/2),[int]($box.Top+$box.Height/2))
+function Mouse-Only($window,$owner,$origin,$box,$size,$peer) {
+    $point=[Drawing.Point]::new([int]($box.Left+$box.Width*0.80),[int]($box.Top+$box.Height/2))
     if ($point.X -lt ($origin.X + 8) -or $point.X -ge ($origin.X + $size.w - 8) -or
         $point.Y -lt ($origin.Y + 8) -or $point.Y -ge ($origin.Y + $size.h - 8) -or
         -not [WindowsReleaseDesktop]::OwnsLibraryPoint($window,$owner.Id,$point.X,$point.Y)) {
         throw 'Button center is not in the owned exact full client.'
+    }
+    # The expanded rail overlaps part of the CTA. Verify UIA point ownership
+    # past its edge, not just Win32 ownership of the containing HWND.
+    $hit=$ae::FromPoint([Windows.Point]::new($point.X,$point.Y))
+    $mine=($peer.GetRuntimeId() -join ',')
+    for ($depth=0; $null -ne $hit -and ($hit.GetRuntimeId() -join ',') -cne $mine -and $depth -lt 16; $depth++) {
+        $hit=[Windows.Automation.TreeWalker]::RawViewWalker.GetParent($hit)
+    }
+    if ($null -eq $hit -or $hit.Current.ProcessId -ne $owner.Id -or ($hit.GetRuntimeId() -join ',') -cne $mine) {
+        throw ("Actual screen point is not owned by the exact accessible button: " + $peer.Current.Name)
     }
     [WindowsReleaseDesktop]::HomeProofMove($window,$owner.Id,$point.X,$point.Y)
     $null=Wait-Probe $owner 'exact real mouse-only screen position' {
@@ -184,7 +194,7 @@ try {
                 Start-Sleep -Milliseconds 450
                 $box=$add.Current.BoundingRectangle
                 $before=Evidence 'rail-focus-pointer-outside' $size $window $owner $app $origin $box $add $rail $tmdb
-                $point=Mouse-Only $window $owner $origin $box $size
+                $point=Mouse-Only $window $owner $origin $box $size $add
                 Start-Sleep -Milliseconds 480
                 $hover=Evidence 'one-owned-mouse-move' $size $window $owner $app $origin $box $add $rail $tmdb
                 if (-not (Owns-Focus $add $owner.Id)) {
@@ -214,7 +224,7 @@ try {
                         [Math]::Abs($hover.median_srgb_floor-$before.median_srgb_floor) -gt 15 -or
                         $hover.tmdb_enabled) { throw 'Stock WinUI did not reproduce the proposed no-hover baseline.' }
                     # Native-only inert control: legacy supports TMDB; this never invokes it.
-                    $null=Mouse-Only $window $owner $origin $tmdb.Current.BoundingRectangle $size
+                    $null=Mouse-Only $window $owner $origin $tmdb.Current.BoundingRectangle $size $tmdb
                     Start-Sleep -Milliseconds 500
                     $disabled=Evidence 'native-disabled-tmdb-pointer' $size $window $owner $app $origin $box $add $rail $tmdb
                     if ($disabled.tmdb_enabled -or $disabled.focus_owner -cne 'home-rail') { throw 'Disabled control did not remain inert.' }
