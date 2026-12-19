@@ -1,0 +1,119 @@
+name: Owned Windows Home Back evidence
+
+on:
+  push:
+    branches: [ 'native/review-windows-home-back-after-hero' ]
+    paths:
+      - '.github/workflows/windows-home-standalone-back.yml'
+      - 'scripts/native/TestWindowsReleaseHomeBack.ps1'
+
+permissions:
+  contents: read
+
+jobs:
+  actual-standalone-home-back:
+    name: Exact Release Home Back (${{ matrix.shelf }})
+    if: github.repository == 'RoaycL/Viora' && github.ref == 'refs/heads/native/review-windows-home-back-after-hero'
+    runs-on: windows-2025
+    timeout-minutes: 17
+    strategy:
+      fail-fast: false
+      matrix:
+        shelf: [ added, recent ]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Verify exact parent and publish the ordinary isolated x64 Release
+        id: release
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
+              (git rev-parse 'HEAD^') -cne 'd5cecae8d0f81067f70c5e3ee867fb8725f57fae') { throw 'Not the exact source-only parent on an isolated runner.' }
+          if ((git diff 'd5cecae8d0f81067f70c5e3ee867fb8725f57fae' -- native/windows native/core | Out-String).Trim()) {
+             throw 'Evidence checkout changed ordinary Windows app sources.'
+          }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stagePath = Join-Path $env:RUNNER_TEMP 'viora-native'
+          if (Test-Path -LiteralPath $stagePath) { throw 'Expected a fresh isolated Release folder.' }
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $stagePath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows $stagePath --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- $stagePath 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($report -join "`n") | ConvertFrom-Json -ErrorAction Stop
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.entry_point -cne 'Viora.Native.Windows.exe' -or $stage.tree_sha256 -cnotmatch '\A[0-9a-f]{64}\z') {
+            throw 'The exact ordinary Release stage was not confirmed.'
+          }
+          "stage_sha=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
+      - name: Exercise real keys and XButton1 on the exact synthetic local shelf
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          EXACT_STAGE: ${{ steps.release.outputs.stage_sha }}
+          SHELF: ${{ matrix.shelf }}
+        run: |
+          & ./scripts/native/TestWindowsReleaseHomeBack.ps1 -StageSha $env:EXACT_STAGE -Mode $env:SHELF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  owned-debug-detail-guard:
+    name: Owned Debug Home Detail Back preserves its exact poster and Y
+    if: github.repository == 'RoaycL/Viora' && github.ref == 'refs/heads/native/review-windows-home-back-after-hero'
+    runs-on: windows-2025
+    timeout-minutes: 17
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Build the ordinary candidate Debug app and restrict the existing test driver to owned synthetic Home detail
+        shell: pwsh
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
+              -not [Environment]::UserInteractive -or (Get-Process -Id $PID).SessionId -le 0 -or
+              (git rev-parse 'HEAD^') -cne 'd5cecae8d0f81067f70c5e3ee867fb8725f57fae') { throw 'Not the exact source-only parent on an isolated interactive runner.' }
+          if ((git diff 'd5cecae8d0f81067f70c5e3ee867fb8725f57fae' -- native/windows native/core | Out-String).Trim()) {
+             throw 'Evidence checkout changed candidate Windows sources.'
+          }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          $driver = (Resolve-Path 'native/windows/tests/HttpsFixtureWindowCases.cs').Path
+          $original = [IO.File]::ReadAllText($driver)
+          $anchor = '        foreach (var (provider, mode, relogin) in cases)'
+          if ([regex]::Matches($original, [regex]::Escape($anchor)).Count -ne 1) { throw 'The exact hosted Debug fixture driver changed.' }
+          try {
+            $limited = $original.Replace($anchor, '        cases = [(2, "shell-home-smoke", false)];' + [Environment]::NewLine + $anchor)
+            [IO.File]::WriteAllText($driver, $limited, [Text.UTF8Encoding]::new($false))
+            dotnet run --file native/windows/tests/VerifyHttpsLogin.cs -- native/core/target/release/viora_core.dll native/fixtures/https-range-sample.mp4.gz.b64 --window $app |
+              Tee-Object -Variable smoke
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            foreach ($marker in 'viora_https_winui_home_vertical_reveal_jellyfin=passed','viora_https_winui_home_detail_wallpaper_jellyfin=passed') {
+              if (@($smoke | Where-Object { $_ -ceq $marker }).Count -ne 1) { throw "Missing exact original-poster/scroll or Detail guard: $marker." }
+            }
+          } finally {
+            [IO.File]::WriteAllText($driver, $original, [Text.UTF8Encoding]::new($false))
+          }
