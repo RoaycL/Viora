@@ -118,7 +118,8 @@ def main():
                 print(f"HOME_HERO_NATIVE_VS_LEGACY {wh} old={old} new={curr} delta={[a-b for a,b in zip(curr,old)]} cta={proof['cta']}",flush=True)
                 # Text rasterization is platform-specific; enforce the old no-Play pose and nominal bounds,
                 # not exact antialiasing. Every edge must be near the old actual short title.
-                print(f"HOME_HERO_REVIEW_ONLY edgeWithin9={all(abs(a-b) <= 9 for a,b in zip(curr[:4],old[:4]))} covers65={curr[4] > old[4]*.65}", flush=True)
+                assert all(abs(a-b) <= 9 for a,b in zip(curr[:4],old[:4])), "Legacy title ink bounds differ"
+                assert curr[4] > old[4]*.65, "Title remains substantially thinner than legacy"
             else:
                 bx=proof["box"]; cta=proof["cta"]
                 assert bx[2]-bx[0] <= 760*scales+1 and bx[3] < cta[1]
@@ -129,7 +130,15 @@ def main():
                 assert all(xlim[0]<=x<xlim[1] for x in (band[0],band[2]))
                 assert band[3] < cta[1]
                 print(f"HOME_HERO_BOUNDED {wh} {tag} glyph={band} slot={bx} cta={cta}",flush=True)
-    print("HOME_HERO_TYPE_PROVISIONAL_REPORT=complete")
+                if tag in ("long","extreme"):
+                    line=proof["font"]
+                    assert abs(gx[3]-gx[1]-2*line)<.1, "Layout lost its second line"
+                    split=int(gx[1]+line)
+                    first=brightest_band(rows,w,xlim,(max(0,int(gx[1])-4),split-1),16)
+                    second=brightest_band(rows,w,xlim,(split+1,min(h,int(gx[3])+1)),16)
+                    assert first[3]+2<second[1] and first[4]>500 and second[4]>300, "Both distinct painted rows required"
+                    print(f"HOME_HERO_TWO_INK_ROWS {wh} {tag} first={first} second={second}",flush=True)
+    print("HOME_HERO_TYPE_PIXEL_PROOF=passed")
 
 if __name__=="__main__":
     main()

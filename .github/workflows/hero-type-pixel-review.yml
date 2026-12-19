@@ -1,4 +1,4 @@
-name: Read prior Home title PNG bounds without rebuilding
+name: Verify both painted lines of final Home titles
 on:
   push:
     branches: [native/windows-home-hero-type-pixel-review]
@@ -22,7 +22,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           github-token: ${{ github.token }}
-          run-id: 50419320831
-          artifact-ids: 17281067570
-          path: ${{ runner.temp }}/prior-native-provisional
-      - run: python3 -B scripts/native/hero_type_pixel_review.py "$RUNNER_TEMP/legacy-no-play" "$RUNNER_TEMP/prior-native-provisional"
+          run-id: 50419673593
+          artifact-ids: 17279664874
+          path: ${{ runner.temp }}/final-native
+      - run: python3 -B scripts/native/hero_type_pixel_review.py "$RUNNER_TEMP/legacy-no-play" "$RUNNER_TEMP/final-native"
