@@ -196,7 +196,11 @@ internal sealed partial class LegacyPopulatedHomeSurface : Grid
     {
         var scale = ShellLayout.Scale(XamlRoot?.Size.Width ?? ActualWidth);
         _rows.Margin = new Thickness(176 * scale, 0, 0, 24 * scale);
-        _rows.Spacing = 36 * scale;
+        // The Hero has no trailing list gap. Only adjacent shelves are separated,
+        // and empty sections were omitted when constructing these visual children.
+        for (int i = 2; i < _rows.Children.Count; ++i)
+            if (_rows.Children[i] is LegacyMediaPosterRail rail)
+                rail.Margin = new Thickness(0, 36 * scale, 0, 0);
         _hero.MinHeight = Math.Clamp(ActualHeight * .68, 600 * scale, 1100 * scale);
         _hero.Padding = new Thickness(0, 72 * scale, 76 * scale, 56 * scale);
         _copy.Spacing = 20 * scale;
