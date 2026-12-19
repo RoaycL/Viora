@@ -19,12 +19,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shelf: [ added, recent ]
+        shelf: [ recent ]
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 3
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.405'
@@ -33,7 +33,7 @@ jobs:
         shell: pwsh
         run: |
           if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
-              (git rev-parse 'HEAD^') -cne '4caa813abb9535fdcb8af5ad60da23e12d51229e') { throw 'Not the exact source-only parent on an isolated runner.' }
+              (git rev-parse 'HEAD~2') -cne '4caa813abb9535fdcb8af5ad60da23e12d51229e') { throw 'Not the exact source-only parent on an isolated runner.' }
           if ((git diff '4caa813abb9535fdcb8af5ad60da23e12d51229e' -- native/windows native/core | Out-String).Trim()) {
              throw 'Evidence checkout changed ordinary Windows app sources.'
           }

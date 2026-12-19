@@ -85,7 +85,19 @@ $insert = @'
             $null = Wait-For 'owned player opened the selected local clip' 6000 {
                 Get-Control $playerUi $button '关闭视频'
             }
-            Start-Sleep -Milliseconds 1700
+            $recentHelp = '重新打开本次会话的视频'
+            $recentCondition = [Windows.Automation.AndCondition]::new([Windows.Automation.Condition[]]@(
+                [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, $button),
+                [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $sampleName),
+                [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::HelpTextProperty, $recentHelp)
+            ))
+            $playWait = [Diagnostics.Stopwatch]::StartNew()
+            $liveRecent = 0
+            while ($playWait.ElapsedMilliseconds -lt 6500 -and $liveRecent -eq 0) {
+                $liveRecent = $shellUi.FindAll([Windows.Automation.TreeScope]::Descendants, $recentCondition).Count
+                if ($liveRecent -eq 0) { Start-Sleep -Milliseconds 150 }
+            }
+            Write-Host "viora_home_back_recent live-admitted=$liveRecent wait-ms=$($playWait.ElapsedMilliseconds)"
             if ([WindowsReleaseDesktop]::GetForegroundWindow() -ne $player -or
                 -not [WindowsReleaseDesktop]::Close($player, $appPid)) {
                 throw 'Cannot return from the exact owned player used for Recent admission.'
@@ -95,6 +107,24 @@ $insert = @'
                 [WindowsReleaseDesktop]::GetForegroundWindow() -eq $shell -and
                 $null -ne (Get-FocusedLocalCard $help)
             }
+            $recentCount = $shellUi.FindAll([Windows.Automation.TreeScope]::Descendants, $recentCondition).Count
+            $bookmarkPositive = 0
+            foreach ($root in @((Join-Path $scratch 'Local\Viora.Native.Windows'), (Join-Path $known 'Viora.Native.Windows'))) {
+                $directory = Join-Path $root 'Resume\v1'
+                if (-not (Test-Path -LiteralPath $directory -PathType Container)) { continue }
+                $entries = @(Get-ChildItem -LiteralPath $directory -Force | Select-Object -First 2)
+                if ($entries.Count -gt 1) { throw 'Unexpected multiple records in the exact synthetic playback profile.' }
+                foreach ($entry in $entries) {
+                    if ($entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                        $entry.Name -cnotmatch '\A[0-9A-F]{64}\.ms\z' -or $entry.Length -lt 1 -or $entry.Length -gt 16) {
+                        throw 'Unexpected record in the exact synthetic playback profile.'
+                    }
+                    $value = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($entry.FullName))
+                    if ($value -cmatch '\A[1-9][0-9]{0,4}\z' -and [int]$value -le 14000) { $bookmarkPositive++ }
+                }
+            }
+            Write-Host "viora_home_back_recent stopped-admitted=$recentCount positive-bookmark=$bookmarkPositive"
+            if ($recentCount -ne 1) { throw 'Stock native player did not populate exactly one real Recent card; Back not exercised on Recent.' }
             # The first native Up from the actual Added card goes to Recent.
             $help = '重新打开本次会话的视频'
             [WindowsReleaseDesktop]::HomeBackProbeKey($shell, $appPid, 0x26)
