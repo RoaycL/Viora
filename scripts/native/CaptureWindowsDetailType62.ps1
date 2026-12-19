@@ -129,7 +129,7 @@ function Save-OwnedDetailPair([Diagnostics.Process]$Owner, [string]$Title, [stri
             }
             Start-Sleep -Milliseconds 60
         }
-        $geometry = Get-Content -Raw -LiteralPath "$measurePath.json" | ConvertFrom-Json
+        $geometry = Get-Content -Raw -Encoding UTF8 -LiteralPath "$measurePath.json" | ConvertFrom-Json
         if ($geometry.pid -ne $Owner.Id -or $geometry.renderer -cne $Renderer -or
             $geometry.viewport -cne "$($size.w)x$($size.h)" -or $geometry.fixture -cne $Fixture -or -not $geometry.focused) {
                 throw "Geometry did not come from the owned focused shape."
@@ -159,6 +159,11 @@ function Save-OwnedDetailPair([Diagnostics.Process]$Owner, [string]$Title, [stri
             action='返回首页'; action_enabled=$true; action_focused_before_after=$true; backdrop_sha256=$artSha;
             teal_samples=$teal; file=$png; file_sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() })
         Write-Host "VIORA_DETAIL_SHAPE_CLIENT: $Renderer $($size.w)x$($size.h), exact 96 DPI, title/action/JPEG"
+        # Emit only verified owned geometry before the independent image-analysis step.
+        # Keep the JSON ASCII through Windows PowerShell's legacy console code page.
+        $json = $geometry | ConvertTo-Json -Depth 8 -Compress
+        $ascii = [regex]::Replace($json, '[^\x20-\x7E]', { param($m) ('\u{0:x4}' -f [int][char]$m.Value) })
+        Write-Host "DETAIL_TYPE_CAPTURED_GEOMETRY $ascii"
     }
 }
 
