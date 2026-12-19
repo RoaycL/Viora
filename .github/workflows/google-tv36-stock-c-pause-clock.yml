@@ -1,0 +1,72 @@
+name: One Google TV36 stock C pause clock observation (isolated)
+on:
+  push:
+    branches: [native/review-google-tv36-stock-c-clock-a8905a6]
+    paths:
+      - .github/workflows/google-tv36-stock-c-pause-clock.yml
+      - .github/proofs/prepare_google_tv36_stock_c_pause_clock.py
+permissions:
+  contents: read
+jobs:
+  one-google-tv36-clock:
+    if: >-
+      github.repository == 'RoaycL/Viora' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/native/review-google-tv36-stock-c-clock-a8905a6'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: a8905a6b065fbc678df75b63e8ed5318b4ab8fe5
+          fetch-depth: 2
+          path: owned-tv
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+          cache-disabled: true
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Prepare bounded clock observation in disposable AndroidTest only
+        run: python3 -B .github/proofs/prepare_google_tv36_stock_c_pause_clock.py owned-tv
+      - name: Build pinned Rust prerequisites for exact a890 app
+        working-directory: owned-tv
+        shell: bash
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          rustup target add --toolchain 1.100.1 aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          ndk="$RUNNER_TEMP/viora-ndk"
+          mkdir "$ndk"
+          curl --fail --location --connect-timeout 15 --max-time 300 --output "$ndk/ndk.zip" https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+          printf '%s  %s\n' 59c2f6dc96743b5daf5d1626684640b20a6bd2b1d85b13156b90333741bad5cc "$ndk/ndk.zip" | sha256sum --check
+          unzip -q "$ndk/ndk.zip" 'android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/*' -d "$ndk"
+          scripts/native/build-tv-rust.sh "$ndk/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64"
+      - name: Build exact ordinary app plus separate instrumented test APK once
+        working-directory: owned-tv/native/android-tv
+        shell: bash
+        env:
+          VIORA_MAVEN_CENTRAL_MIRROR: google-cloud
+        run: |
+          test "$(git diff --name-only --relative)" = 'app/src/androidTest/kotlin/com/viora/nativeplayer/tv/SubtitleShortcutSmoke.kt'
+          gradle --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: Run original full synthetic Google TV sequence once with one stock clock observation
+        working-directory: owned-tv
+        shell: bash
+        timeout-minutes: 12
+        env:
+          VIORA_TV_IMAGE: google-tv
+          VIORA_TV_READONLY_LIBRARY_UI: '1'
+          VIORA_TV_SUBTITLE_SHORTCUT: '1'
+        run: |
+          test "$(git hash-object scripts/native/run-tv-frame-ci.sh)" = '3b0b4a17f32f56afce54bacd303606801a3316b9'
+          bash scripts/native/run-tv-frame-ci.sh
