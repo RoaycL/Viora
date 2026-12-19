@@ -101,6 +101,7 @@ try {
                 $waitFocus = [Diagnostics.Stopwatch]::StartNew()
                 while ([WindowsReleaseDesktop]::GetForegroundWindow() -ne $hwnd -and $waitFocus.Elapsed.TotalSeconds -lt 4) { Start-Sleep -Milliseconds 60 }
                 [WindowsExactEmptyHome]::Resize($hwnd,$proc.Id,$width,$height)
+                Start-Sleep -Milliseconds 350
                 if (-not [WindowsExactEmptyHome]::HasClientSize($hwnd,$proc.Id,$width,$height)) { throw "Wrong actual client size $label." }
                 [IO.File]::WriteAllText((Join-Path $dir 'start'),'owned')
                 $bands = @{}
@@ -129,7 +130,18 @@ try {
                         Write-Host "$label actual external UIA RangeValue accepted."
                     }
                     else {
-                        $bmp = [WindowsExactEmptyHome]::Capture($hwnd,$proc.Id,$width,$height)
+                        Write-Host "Capture verified foreground viewport $label/$pose state=$($record.state) focus=$($record.focus)"
+                        $deadline = [Diagnostics.Stopwatch]::StartNew()
+                        $bmp = $null
+                        do {
+                            try { $bmp = [WindowsExactEmptyHome]::Capture($hwnd,$proc.Id,$width,$height) }
+                            catch {
+                                if ($deadline.ElapsedMilliseconds -ge 3500 -or
+                                    [WindowsReleaseDesktop]::GetForegroundWindow() -ne $hwnd -or
+                                    -not $_.Exception.Message.Contains('Another visible window intersects the app client')) { throw }
+                                Start-Sleep -Milliseconds 220
+                            }
+                        } until ($null -ne $bmp)
                         try {
                             $bmp.Save((Join-Path $dir ($pose + '.png')), [Drawing.Imaging.ImageFormat]::Png)
                             $anchor = $record.left + $record.w * .28
