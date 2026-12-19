@@ -123,10 +123,11 @@ internal sealed partial class ShellWindow
         var status = new TextBlock { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
         AutomationProperties.SetLiveSetting(status, AutomationLiveSetting.Polite);
         FixtureDetailPlay? context = null;
-        var action = MakeWelcomeAction("播放", Symbol.Play, async () =>
+        var action = MakeWelcomeAction("播放", Symbol.Play, enabled: true);
+        action.Button.Click += async (_, _) =>
         {
             if (context is not null) await selection.PlayDetailAsync(entry, context);
-        });
+        };
         AutomationProperties.SetAutomationId(action.Button, "SyntheticHomeDetailPlay");
         action.Button.IsEnabledChanged += (_, _) => PaintWelcomeAction(action);
         var row = new StackPanel { Orientation = Orientation.Horizontal };
