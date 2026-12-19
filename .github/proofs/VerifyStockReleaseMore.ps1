@@ -128,15 +128,28 @@ $proofBody=@'
             if($null -ne $b -and $b.Current.ProcessId -eq $appPid){return $b}
         }
 
-        # Run only against the known stock audio-track fixture, on a real first blue frame.
+        try {
+        # Audio-switch is a different owned fixture, not the stock color-chapter asset.
+        # Require actual native transport duration/advancement; make no claim about its color.
         $null=[WindowsReleaseDesktop]::ShowWindow($player,3)
         $null=[WindowsReleaseDesktop]::SetForegroundWindow($player)
-        Wait-LibraryFirstBlue
-        [WindowsReleaseDesktop]::Key($player,$appPid,0x4b)
         $playerUi=[Windows.Automation.AutomationElement]::FromHandle($player)
-        $null=Wait-For 'first stock visible fixture is paused and seekable' 3000 {
+        $firstRange=Wait-For 'actual ordinary audio fixture has an active seekable duration and play state' 6500 {
+            $r=More-Timeline
+            if($null -ne $r -and $r.Current.Maximum -ge 9500 -and $r.Current.Maximum -le 10500 -and
+               $null -ne (Stock-PlayButton '暂停')){$r}
+        }
+        $firstPos=$firstRange.Current.Value
+        $nextPos=Wait-For 'real stock native audio fixture advances its timeline' 1500 {
+            $current=$firstRange.Current.Value
+            if($current -gt ($firstPos+180)){$current}
+        }
+        $pauseButton=Stock-PlayButton '暂停'
+        Activate-Button 'actual pause on the opened stock audio asset' $player $pauseButton
+        $null=Wait-For 'ordinary audio fixture remains loaded, paused and seekable' 3000 {
             $null -ne (Stock-PlayButton '播放') -and $null -ne (More-Timeline)
         }
+        Write-Host "VIORA_STOCK_MORE_ASSET: exact owned picker fixture, active native duration=$($firstRange.Current.Maximum)ms, advanced=$($nextPos-$firstPos)ms before pause; no color assumption"
         $null=[WindowsReleaseDesktop]::ShowWindow($player,9)
         $null=[WindowsReleaseDesktop]::SetForegroundWindow($player)
         foreach($width in @(960,1600)){
@@ -152,6 +165,7 @@ $proofBody=@'
             $desktopClient=[WindowsExactPlayerHeader]::ClientOnScreen($player,$appPid,$width,$height)
             [WindowsReleaseDesktop]::NudgeOverOwnedPlayer($player,$appPid)
             $more=Wait-For 'normal visible native More button' 3000 { Get-Control $playerUi $button '更多播放选项' 'VioraLocalMore' }
+            $stablePosition=(More-Timeline).Current.Value
             Stock-More $true
             $unavailable=Find-StockPeer '字幕 · 当前没有字幕轨道'
             if($null -eq $unavailable -or $unavailable.Current.IsEnabled){
@@ -183,7 +197,10 @@ $proofBody=@'
             }
             Dismiss-More
             $null=Wait-For 'escaped More retains the real paused media' 2500 {Stock-PlayButton '播放'}
-            Wait-Color 'B' 2500
+            $still=More-Timeline
+            if($null -eq $still -or [Math]::Abs($still.Current.Value-$stablePosition) -gt 150){
+                throw 'Esc closing More moved the paused owned media or replaced its source.'
+            }
 
             Stock-More $false
             More-Header '倍速'
@@ -225,7 +242,9 @@ $proofBody=@'
             $null=Wait-For 'native timeline and paused playback reappear on explicit Viora return' 3000 {
                 $null -ne (More-Timeline) -and $null -ne (Stock-PlayButton '播放') -and (Same-MoreFocus $more)
             }
-            Wait-Color 'B' 3000
+            if($null -eq (More-Timeline) -or $null -eq (Stock-PlayButton '播放')) {
+                throw 'Windows fallback did not return to the same loaded paused fixture.'
+            }
             if(-not [WindowsExactPlayerHeader]::HasClientSize($player,$appPid,$width,$height)){
                 throw 'Actual client moved away from the verified viewport.'
             }
@@ -233,6 +252,33 @@ $proofBody=@'
                 $width,$height,$player,$labels[0],$labels[1],$rate)
         }
         Write-Host 'viora_stock_release_more_both_sizes=passed'
+        } catch {
+            try {
+                $diag=[Windows.Automation.AutomationElement]::FromHandle($player)
+                $active=[Windows.Automation.AutomationElement]::FocusedElement
+                $focusClass='no-owned-focus';$focusName='n/a'
+                if($null -ne $active -and $active.Current.ProcessId -eq $appPid) {
+                    $focusClass=$active.Current.ControlType.ProgrammaticName
+                    $focusName=$active.Current.Name -replace '[\r\n]',' '
+                    if($focusName.Length -gt 100){$focusName=$focusName.Substring(0,100)}
+                }
+                $selector=[Windows.Automation.AndCondition]::new([Windows.Automation.Condition[]]@(
+                    [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::MenuItem),
+                    [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::IsOffscreenProperty,$false),
+                    [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$appPid)))
+                $visible=@($diag.FindAll([Windows.Automation.TreeScope]::Descendants,$selector) | Select-Object -First 14 | ForEach-Object {
+                    $_.Current.Name -replace '[\r\n]',' '
+                })
+                $v=More-Timeline
+                $timeline='not-visible'
+                if($null -ne $v){$timeline='{0:0.0}/{1:0.0}' -f $v.Current.Value,$v.Current.Maximum}
+                Write-Host "VIORA_STOCK_MORE_FAILURE_OWNED: foreground=$([WindowsReleaseDesktop]::GetForegroundWindow() -eq $player) focus=$focusClass $focusName; timeline=$timeline; visible-menu-items=[$($visible -join '|')]"
+                $refs=@([Windows.Automation.AutomationElement].Assembly.Location,[Windows.Automation.ControlType].Assembly.Location) | Select-Object -Unique
+                Add-Type -Path (Join-Path $PSScriptRoot 'WindowsHomeFailureState.cs') -ReferencedAssemblies $refs -WarningAction SilentlyContinue
+                Write-Host "VIORA_STOCK_MORE_FAILURE_STATUS: $([WindowsHomeFailureState]::Snapshot($player,$appPid))"
+            } catch { Write-Host 'VIORA_STOCK_MORE_FAILURE_STATUS: observation unavailable' }
+            throw
+        }
 
 '@
 $keys=@'
