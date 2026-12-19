@@ -153,6 +153,8 @@ $methods=@'
 $sourceMarker='    public static void ActivateFocusedLibraryItem(IntPtr shell, int pid)'
 $cs=Replace-Once $cs $sourceMarker ($methods+[Environment]::NewLine+$sourceMarker)
 $src=Replace-Once $src "'WindowsReleaseDesktop.cs'" "'WindowsOwnedOrdinaryFullscreenFocus.cs'"
+$preflightFailure='if ($LASTEXITCODE -ne 0) { throw ''Independent Windows stage preflight failed.'' }'
+$src=Replace-Once $src $preflightFailure 'if ($LASTEXITCODE -ne 0) { $report | Write-Host; throw ''Independent Windows stage preflight failed.'' }'
 $closeMarker='        $close = Wait-For ''Close Video control enabled'' 3000 { Get-Control $playerUi $button ''关闭视频'' }'
 $src=Replace-Once $src $closeMarker ($before+[Environment]::NewLine+$closeMarker)
 $returnMarker="        Close-NativeShell 'Library shell' "+'$launchAge'
@@ -162,8 +164,12 @@ $utf8Bom=[Text.UTF8Encoding]::new($true)
 [IO.File]::WriteAllText($targetDesktop,$cs,$utf8Bom)
 $proofExit=1
 try {
-    $smoke=@(& powershell.exe -NoProfile -NonInteractive -Sta -File $target -ExpectedStageTree $ExpectedStageTree 2>&1)
-    $proofExit=$LASTEXITCODE
+
+    Push-Location -LiteralPath $checkout
+    try {
+        $smoke=@(& powershell.exe -NoProfile -NonInteractive -Sta -File $target -ExpectedStageTree $ExpectedStageTree 2>&1)
+        $proofExit=$LASTEXITCODE
+    } finally { Pop-Location }
     $smoke | Write-Output
     if($proofExit -eq 0) {
         foreach($key in @('viora_winui_release_library_offline=passed','viora_release_current_fullscreen_return_original_row=passed')) {
