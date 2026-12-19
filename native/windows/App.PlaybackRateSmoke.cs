@@ -213,6 +213,56 @@ internal static class RateSmokeInput
         if (sent != 2) throw new InvalidOperationException("The owned keyboard press was not fully delivered.");
     }
 
+    internal static void BringSeekTestWindowForward(IntPtr window)
+    {
+        RequireHostedProcess();
+        if (window == IntPtr.Zero || GetWindowThreadProcessId(window, out uint pid) == 0 ||
+            pid != (uint)Environment.ProcessId || !IsWindowVisible(window))
+            throw new InvalidOperationException("Only the visible owned test HWND can take focus.");
+        _ = SetForegroundWindow(window);
+    }
+
+    internal static void PressSeekTestKey(IntPtr window, VirtualKey key, VirtualKey? modifier = null)
+    {
+        RequireHostedProcess();
+        if (key is not (VirtualKey.Enter or VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down or VirtualKey.J or VirtualKey.L)
+            || modifier is not (null or VirtualKey.Shift or VirtualKey.Control) ||
+            (modifier.HasValue && key is not (VirtualKey.Left or VirtualKey.Right)) || !OwnsForeground(window))
+            throw new InvalidOperationException("Unexpected synthetic seek test key or foreground HWND.");
+        int vk = (int)key;
+        uint thread = GetWindowThreadProcessId(window, out _);
+        IntPtr layout = GetKeyboardLayout(thread);
+        if ((layout.ToInt64() & 0xffff) != 0x0409 || key is (VirtualKey.J or VirtualKey.L) &&
+            MapVirtualKeyEx((uint)vk, 2, layout) != (uint)vk)
+            throw new InvalidOperationException("Expected an owned US keyboard layout.");
+        foreach (int inputKey in new[] { vk, 0x10, 0x11, 0x12, 0x5B, 0x5C })
+            if (GetAsyncKeyState(inputKey) < 0) throw new InvalidOperationException("A test modifier was already pressed.");
+        var list = new System.Collections.Generic.List<Input>(4);
+        void Add(VirtualKey code, bool up = false)
+        {
+            uint flags = code is (VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down) ? 1u : 0u;
+            list.Add(new Input { Type = 1, Key = (ushort)code, KeyFlags = flags | (up ? 2u : 0u) });
+        }
+        if (modifier is VirtualKey mod) Add(mod);
+        Add(key);
+        Add(key, up: true);
+        if (modifier is VirtualKey release) Add(release, up: true);
+        if (!OwnsForeground(window)) throw new InvalidOperationException("Owned test lost foreground.");
+        int size = Marshal.SizeOf<Input>();
+        uint sent = SendInput((uint)list.Count, list.ToArray(), size);
+        if (sent != list.Count)
+        {
+            if (sent > 0 && OwnsForeground(window))
+            {
+                var remainingUps = list.GetRange((int)sent, list.Count - (int)sent).FindAll(x => (x.KeyFlags & 2) != 0);
+                if (remainingUps.Count > 0) _ = SendInput((uint)remainingUps.Count, remainingUps.ToArray(), size);
+            }
+            throw new InvalidOperationException("Incomplete owned synthetic key press.");
+        }
+    }
+
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
+
     // 64-bit INPUT: 4-byte tag, pointer-aligned union (32 bytes). KEYBDINPUT
     // fields at offsets 0/2/4 within the union; time/extra-info remain zero.
     [StructLayout(LayoutKind.Explicit, Size = 40)]
