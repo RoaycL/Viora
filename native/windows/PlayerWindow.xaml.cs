@@ -676,6 +676,12 @@ public sealed partial class PlayerWindow : Window
             e.Handled = HandleAudioKey(repeat, modified);
             return;
         }
+        if (key == VirtualKey.C)
+        {
+            bool modified = Down(VirtualKey.Shift) || Down(VirtualKey.LeftWindows) || Down(VirtualKey.RightWindows);
+            e.Handled = HandleCaptionKey(repeat, modified);
+            return;
+        }
         if (key == VirtualKey.F)
         {
             if (Down(VirtualKey.Shift) || Down(VirtualKey.LeftWindows) || Down(VirtualKey.RightWindows)) return;
