@@ -41,15 +41,34 @@ $insert = @'
 
         function Get-HomeY {
             $bounds = $hero.Current.BoundingRectangle
-            if ($bounds.IsEmpty -or [double]::IsNaN($bounds.Top) -or [double]::IsInfinity($bounds.Top)) {
-                throw 'Cannot measure the exact Hero top in the real UIA layout.'
-            }
             if ([WindowsReleaseDesktop]::HomeBackProbeClient($shell, $appPid) -cne $homeWindow) {
                 throw 'Shell visibility, ownership or client rectangle changed during the Home Back proof.'
             }
+            if ($bounds.IsEmpty) { return }
+            if ([double]::IsNaN($bounds.Top) -or [double]::IsInfinity($bounds.Top)) { throw 'Invalid Hero geometry.' }
             return [double]$bounds.Top
         }
         $zeroY = Get-HomeY
+        if ($null -eq $zeroY) { throw 'The initially settled Hero has no actual layout bounds.' }
+
+        function Get-VerticalHomeAutomation($Card) {
+            $stopId = $shellUi.GetRuntimeId() -join ','
+            $walk = [Windows.Automation.TreeWalker]::RawViewWalker
+            $owner = $null
+            $node = $walk.GetParent($Card)
+            for ($depth = 0; $depth -lt 20 -and $null -ne $node; $depth++) {
+                if (($node.GetRuntimeId() -join ',') -ceq $stopId) { return $owner }
+                if ($node.Current.ProcessId -ne $appPid) { throw 'Unexpected ancestor in the owned Home automation chain.' }
+                $scroll = $null
+                if ($node.TryGetCurrentPattern([Windows.Automation.ScrollPattern]::Pattern, [ref]$scroll) -and
+                    $null -ne $scroll -and $scroll.Current.VerticallyScrollable) {
+                    if ($null -ne $owner) { throw 'Ambiguous vertical Home scroll provider.' }
+                    $owner = $scroll
+                }
+                $node = $walk.GetParent($node)
+            }
+            throw 'Cannot tie the vertical scroll provider to the exact owned Home shell.'
+        }
         function Get-FocusedLocalCard([string]$HelpText) {
             $focused = [Windows.Automation.AutomationElement]::FocusedElement
             if ($null -eq $focused) { return }
@@ -135,10 +154,18 @@ $insert = @'
         function Assert-Reset([string]$Signal) {
             $card = Wait-For 'same exact local card before Back' 3000 { Get-FocusedLocalCard $help }
             $cardId = $card.GetRuntimeId() -join ','
-            $null = Wait-For 'stable positive outer scroll before Back (Hero screen displacement)' 3000 {
-                ($zeroY - (Get-HomeY)) -ge 8
+            $outer = Get-VerticalHomeAutomation $card
+            $evidence = Wait-For 'positive outer vertical scroll before Back' 3000 {
+                $pointY = Get-HomeY
+                $delta = if ($null -ne $pointY) { [Math]::Round($zeroY - $pointY, 2) }
+                $pct = if ($null -ne $outer) { $outer.Current.VerticalScrollPercent }
+                # Native UIA hides clipped children. Prove the same actual
+                # viewport scrolled by its unique vertical Scroll provider.
+                if (($null -ne $delta -and $delta -ge 8) -or
+                    ($null -eq $pointY -and $null -ne $pct -and $pct -gt .5 -and $pct -le 100)) {
+                    [pscustomobject]@{ Pixels=$delta; Percent=$pct }
+                }
             }
-            $before = [Math]::Round($zeroY - (Get-HomeY), 2)
             if (-not (Has-ExactFocus $shell $card $cardId)) { throw 'Exact local card lost focus before Back.' }
             if ($Signal -ceq 'XButton1') {
                 $point = $card.Current.BoundingRectangle
@@ -152,18 +179,28 @@ $insert = @'
                 [WindowsReleaseDesktop]::HomeBackProbeKey($shell, $appPid, 0x1b)
             }
             $null = Wait-For "$Signal returns to the exact Hero focus and previous top position" 4000 {
-                (Has-ExactFocus $shell $hero $heroId) -and [Math]::Abs($zeroY - (Get-HomeY)) -lt .75
+                if (Has-ExactFocus $shell $hero $heroId) {
+                    $atY = Get-HomeY
+                    ($null -ne $atY -and [Math]::Abs($zeroY - $atY) -lt .75) -and
+                        ($null -eq $outer -or [Math]::Abs($outer.Current.VerticalScrollPercent) -lt .1)
+                }
             }
             Start-Sleep -Milliseconds 300
-            $after = [Math]::Round($zeroY - (Get-HomeY), 2)
-            if (-not (Has-ExactFocus $shell $hero $heroId) -or [Math]::Abs($after) -ge .75) {
+            $settledY = Get-HomeY
+            if ($null -eq $settledY) { throw 'Hero is still clipped after Back.' }
+            $after = [Math]::Round($zeroY - $settledY, 2)
+            if (-not (Has-ExactFocus $shell $hero $heroId) -or [Math]::Abs($after) -ge .75 -or
+                ($null -ne $outer -and [Math]::Abs($outer.Current.VerticalScrollPercent) -ge .1)) {
                 throw 'Hero reset did not settle at the same top position and focus.'
             }
             if ($null -ne (Get-ExactWindow 'Viora · 本地播放预览') -or
                 $null -ne (Get-Control $shellUi $button '添加本地视频')) {
                 throw 'Back activated another page or player, rather than only returning to the exact Home Hero.'
             }
-            Write-Host "viora_home_back_measure mode=$env:VIORA_HOME_BACK_PROOF signal=$Signal before-px=$before after-px=$after client=$homeWindow"
+            $startPx = if ($null -ne $evidence.Pixels) { $evidence.Pixels } else { 'clipped' }
+            $startPct = if ($null -ne $evidence.Percent) { [Math]::Round($evidence.Percent, 2) } else { 'unavailable' }
+            $endPct = if ($null -ne $outer) { [Math]::Round($outer.Current.VerticalScrollPercent, 2) } else { 'unavailable' }
+            Write-Host "viora_home_back_measure mode=$env:VIORA_HOME_BACK_PROOF signal=$Signal before-px=$startPx after-px=$after before-pct=$startPct after-pct=$endPct client=$homeWindow"
         }
         Assert-Reset 'Escape'
         $null = Move-ToLocalCard $help
