@@ -258,7 +258,7 @@ internal sealed partial class ShellWindow : Window
         void AddChoices(string label, List<(int Value, Button Button)> row, (int Value, string Text)[] options)
         {
             var heading = new TextBlock { Text = label, FontFamily = BodyFont, Foreground = SettingsMuted };
-            settings.Section.Children.Add(heading);
+            settings.Section.Children.Add(row == _subtitles ? MountSubtitleHelp(settings, heading) : heading);
             var choices = new StackPanel { Orientation = Orientation.Horizontal };
             foreach (var (value, text) in options)
             {
@@ -748,6 +748,11 @@ internal sealed partial class ShellWindow : Window
             VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down)) return;
         if (ModifierDown(VirtualKey.Control) || ModifierDown(VirtualKey.Shift)) return;
         bool alt = args.KeyStatus.IsMenuKeyDown;
+        if (!alt && key == VirtualKey.Escape && DismissSubtitleHelp())
+        {
+            args.Handled = true;
+            return;
+        }
         if (!alt && key == VirtualKey.Escape && _populatedDetail is not null)
         {
             args.Handled = true;
