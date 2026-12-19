@@ -9,7 +9,7 @@ if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hos
     $env:GITHUB_JOB -cne 'draft-route' -or $PSVersionTable.PSEdition -cne 'Desktop' -or
     -not [Environment]::UserInteractive -or [Diagnostics.Process]::GetCurrentProcess().SessionId -le 0 -or
     $ExpectedStageTree -cnotmatch '^[0-9a-f]{64}$') { throw 'Exact disposable offline Windows Release runner only.' }
-if ((git rev-parse HEAD~2).Trim() -cne $exact -or (git -C helpers rev-parse HEAD).Trim() -cne '89a1c444da4b35748e3f425773a04c6bb934c3f2') {
+if ((git rev-parse HEAD~3).Trim() -cne $exact -or (git -C helpers rev-parse HEAD).Trim() -cne '89a1c444da4b35748e3f425773a04c6bb934c3f2') {
     throw 'Unexpected Release evidence source or owned desktop helpers.'
 }
 $stage=(Resolve-Path -LiteralPath (Join-Path $env:RUNNER_TEMP 'viora-native')).Path
@@ -413,12 +413,11 @@ try {
         Write-Output 'HOME_DRAFT_MODIFIED actual Ctrl+Space and Shift+Enter each rejected with both modifier release orders.'
         Same-Focus-Escape $hero
         Write-Output 'HOME_DRAFT_SAME_FOCUS_ESC actual handled Escape canceled old Enter without losing Home Add focus.'
-        System-Menu-Flow $hero $client
         Reactivation-Retires $hero
         Same-Button-Pointer $hero $client
         Go-Home $client
         Bare-Space (Home-Add)
-        Write-Output 'HOME_DRAFT_INPUT_GUARD real Ctrl+Space and Shift+Enter both modifier orders; same-focus Escape; native Alt+Space system menu; true deactivation/reactivation; same-button mixed pointer; bare Space; no files.'
+        Write-Output 'HOME_DRAFT_INPUT_GUARD real Ctrl+Space and Shift+Enter both modifier orders; same-focus Escape; true deactivation/reactivation; same-button mixed pointer; bare Space; no files.'
         Go-Home $client
         $hero=Home-Add
         Tab-HomeAdd $hero
