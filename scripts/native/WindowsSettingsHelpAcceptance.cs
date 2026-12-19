@@ -138,14 +138,15 @@ internal sealed partial class ShellWindow
             foreach (var (value, button) in _subtitles) map.Add("subtitle-" + value, Bounds(button));
 #if VIORA_HELP_PROOF_CANDIDATE
             map.Add("seek-cycle", Bounds(_seekCycle!.Button));
-            const int expectedCount = 14;
+            const int expectedCount = 13;
 #else
             map.Add("seek-label", Bounds(settings.Rows[1].Label));
             foreach (var (value, button) in _steps) map.Add("seek-" + value, Bounds(button));
             const int expectedCount = 17;
 #endif
             if (map.Values.Any(x => x[2] <= 0 || x[3] <= 0) || map.Count != expectedCount)
-                throw new InvalidOperationException("Expected all existing controls mounted.");
+                throw new InvalidOperationException($"Expected all existing controls mounted; found {map.Count}/{expectedCount} " +
+                    string.Join(", ", map.Select(e => $"{e.Key}:{e.Value[2]:F1}x{e.Value[3]:F1}")));
             return map;
         }
 

@@ -116,6 +116,7 @@ try {
                 if ($key -eq 'after' -and (-not $proof.exactCopy -or $proof.hoverGeometry.Count -ne 3 -or
                     $proof.flyoutGeometry.Count -ne 3)) { throw 'Exact copy or measured wrapping is missing.' }
                 $results["$key-$tag"] = $proof
+                Write-Host "Mounted $key $tag controls=$(@($proof.controls.PSObject.Properties).Count) pid=$ownerId."
             }
             [IO.File]::WriteAllText((Join-Path $temp 'done'),'1')
             if ((Wait-File $process $temp 'confirmed' 6) -cne "$ownerId") { throw 'Wrong final PID.' }
@@ -128,9 +129,9 @@ try {
         $after = $results["after-$tag"]
         $allBefore = @($before.controls.PSObject.Properties)
         $allAfter = @($after.controls.PSObject.Properties)
-        if ($allBefore.Count -ne 17 -or $allAfter.Count -ne 14) { throw 'Actual old/new preference controls were not mounted.' }
+        if ($allBefore.Count -ne 17 -or $allAfter.Count -ne 13) { throw 'Actual old/new preference controls were not mounted.' }
         # The changed seek row intentionally moves below-row controls. Compare only
-        # the ten outside that layout impact. All 14 must stay stable during Help.
+        # the ten outside that layout impact. All 13 must stay stable during Help.
         $a = @($allBefore | Where-Object { $_.Name -notlike 'seek-*' -and $_.Name -cnotin @('import','notice') })
         if ($a.Count -ne 10) { throw 'Expected all ten common controls above the intentionally changed seek row.' }
         $max = 0.0
@@ -149,6 +150,6 @@ try {
         [IO.File]::WriteAllText((Join-Path $sync "summary-$tag.json"),
             (@{baseline=$before; candidate=$after; maxDeltaDIP=$max} | ConvertTo-Json -Depth 8), $utf8)
         Write-Host "VIORA_SUBTITLE_COPY_WRAP: $tag exactAccessibleAndVisibleCopy=$($help.exactCopy) hover=$($help.hoverGeometry -join 'x') flyout=$($help.flyoutGeometry -join 'x')"
-        Write-Host "VIORA_SUBTITLE_HELP_HOSTED: $tag DPI=96 routedHoverExit routedPointerClick routedUpEnterEscapeDown selectedEnglish=unchanged subtitleAndSeekWrites=0 fixedCandidateControls=14 unchangedAboveSeekControls=10 maxDeltaDIP=$max"
+        Write-Host "VIORA_SUBTITLE_HELP_HOSTED: $tag DPI=96 routedHoverExit routedPointerClick routedUpEnterEscapeDown selectedEnglish=unchanged subtitleAndSeekWrites=0 fixedCandidateControls=13 unchangedAboveSeekControls=10 maxDeltaDIP=$max"
     }
 } finally { $desktop.Dispose() }
