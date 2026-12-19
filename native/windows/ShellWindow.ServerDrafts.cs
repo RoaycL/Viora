@@ -13,7 +13,7 @@ internal sealed partial class ShellWindow
     private readonly ProviderDraftStore _providerDrafts;
     private bool _draftDialogOpen;
 
-    private Button AddServerDrafts(Grid header, Action<int?> showDraftCount)
+    private Button AddServerDrafts(Grid header, Action<int?> showDraftCount, bool openHomeDraft)
     {
         var section = new StackPanel { Spacing = 8 };
         var add = new Button
@@ -41,6 +41,9 @@ internal sealed partial class ShellWindow
         _view.Children.Add(section);
 
         bool IsCurrent() => !_exiting && IsDescendant(section, _view);
+        HomeDraftMount? handoff = null;
+        if (openHomeDraft)
+            handoff = WatchHomeDraftMount(add, section, IsCurrent, () => Edit(null, add, homeOrigin: true));
 
         async Task Load(Guid? select = null, string? feedback = null)
         {
@@ -83,9 +86,11 @@ internal sealed partial class ShellWindow
                     }
                     selected.Loaded += FocusWhenLoaded;
                 }
+                handoff?.ReadFinished(add.IsEnabled);
             }
             catch (Exception error) when (DraftFailure(error))
             {
+                handoff?.Retire();
                 if (!IsCurrent()) return;
                 items.Children.Clear();
                 showDraftCount(null);
@@ -93,7 +98,7 @@ internal sealed partial class ShellWindow
             }
         }
 
-        async Task Edit(ProviderDraft? prior, Button origin)
+        async Task Edit(ProviderDraft? prior, Button origin, bool homeOrigin = false)
         {
             if (_draftDialogOpen || !IsCurrent() || _root.XamlRoot is not { } root) return;
             _draftDialogOpen = true;
@@ -127,11 +132,14 @@ internal sealed partial class ShellWindow
                     Title = prior is null ? "添加服务器" : "编辑服务器",
                     PrimaryButtonText = "保存草稿", CloseButtonText = "取消",
                     SecondaryButtonText = prior is null ? "" : "删除草稿…",
-                    DefaultButton = ContentDialogButton.Primary,
+                    DefaultButton = homeOrigin ? ContentDialogButton.Close : ContentDialogButton.Primary,
                 };
                 bool saving = false;
                 ProviderDraft? saved = null;
-                dialog.Opened += (_, _) => (prior is null ? (Control)kind : name).Focus(FocusState.Programmatic);
+                // A Home shortcut never places initial focus on Save. Let
+                // WinUI give the non-mutating default Cancel its normal focus.
+                if (!homeOrigin)
+                    dialog.Opened += (_, _) => (prior is null ? (Control)kind : name).Focus(FocusState.Programmatic);
                 dialog.Closing += (_, args) => { if (saving) args.Cancel = true; };
                 dialog.PrimaryButtonClick += async (_, args) =>
                 {
@@ -211,7 +219,11 @@ internal sealed partial class ShellWindow
             }
         }
 
-        add.Click += async (_, _) => await Edit(null, add);
+        add.Click += async (_, _) =>
+        {
+            handoff?.Retire();
+            await Edit(null, add);
+        };
         _ = Load();
         return add;
     }

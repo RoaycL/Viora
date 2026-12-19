@@ -94,6 +94,7 @@ internal sealed partial class ShellWindow : Window
         Closed += (_, _) =>
         {
             _exiting = true;
+            _cancelHomeDraftHandoff?.Invoke();
 #if DEBUG
             CancelPreview();
 #endif
@@ -106,9 +107,10 @@ internal sealed partial class ShellWindow : Window
 #endif
     }
 
-    private void SelectPage(ShellPage page)
+    private void SelectPage(ShellPage page, bool openHomeDraft = false)
     {
-        if (page != _selected || _catalogOpen) Show(page);
+        if (!openHomeDraft) _cancelHomeDraftHandoff?.Invoke();
+        if (page != _selected || _catalogOpen) Show(page, openHomeDraft);
         var state = _keyboard ? FocusState.Keyboard : FocusState.Programmatic;
         // Empty pages must leave a usable target, not focus an empty container.
         if (_pageFocus is null)
@@ -153,8 +155,9 @@ internal sealed partial class ShellWindow : Window
 
     private Button SelectedRailButton() => _nav.Find(x => x.Page == _selected).Button ?? _nav[0].Button;
 
-    private void Show(ShellPage page)
+    private void Show(ShellPage page, bool openHomeDraft = false)
     {
+        _cancelHomeDraftHandoff?.Invoke();
 #if DEBUG
         CancelPreview();
 #endif
@@ -181,7 +184,7 @@ internal sealed partial class ShellWindow : Window
         }
         else if (page == ShellPage.Library)
         {
-            ShowLocalLibrary();
+            ShowLocalLibrary(openHomeDraft);
         }
 #if DEBUG
         else if (page == ShellPage.Search)
@@ -326,10 +329,10 @@ internal sealed partial class ShellWindow : Window
         if (_seekImportButton is { } importButton) importButton.IsEnabled = !_writingPreference;
     }
 
-    private void ShowLocalLibrary()
+    private void ShowLocalLibrary(bool openHomeDraft)
     {
         var add = new Button { Content = "添加本地视频", FontFamily = BodyFont, IsEnabled = !_choosingLibraryFile };
-        _pageFocus = MountLibraryChrome();
+        _pageFocus = MountLibraryChrome(openHomeDraft);
         _localLibraryAdd = add;
         _view.Children.Add(add);
         _view.Children.Add(new TextBlock
