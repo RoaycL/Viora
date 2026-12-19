@@ -598,8 +598,11 @@ function Open-SeekSettings {
 }
 function Wait-SelectedStep([int]$Seconds) {
     $null = Wait-For "native Settings shows the selected $Seconds-second step" 5000 {
-        $choice = Get-Control $shellUi $button "$Seconds 秒"
-        if ($choice) { $choice.Current.ItemStatus -ceq '已选择' }
+        $choice = Get-Control $shellUi $button "快进 / 快退步长：$Seconds 秒" 'VioraSettingsSeekStep'
+        if ($choice) {
+            $choice.Current.ItemStatus -ceq "当前 $Seconds 秒" -and
+                $choice.Current.HelpText -clike '*下次打开视频时生效。'
+        }
     }
 }
 function Open-SeekImportPreview([string]$Plan) {

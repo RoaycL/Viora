@@ -26,7 +26,6 @@ internal sealed partial class ShellWindow : Window
     private PlayerWindow? _playerWindow;
     private Control? _pageFocus;
     private Control? _lastContent;
-    private readonly List<(int Value, Button Button)> _steps = [];
     private readonly List<(int Value, Button Button)> _subtitles = [];
     private readonly SubtitlePreference _subtitlePreference;
     private SubtitleChoice _subtitleChoice;
@@ -169,7 +168,7 @@ internal sealed partial class ShellWindow : Window
         _lastContent = null;
         _localLibraryAdd = null;
         _refreshHistory = null;
-        _steps.Clear();
+        _seekCycle = null;
         _subtitles.Clear();
         _preferenceNotice = null;
         _seekImportButton = null;
@@ -238,68 +237,38 @@ internal sealed partial class ShellWindow : Window
         PopulatePlaybackSettings(MountSettings());
     }
 
+    private const string PlaybackPreferenceHint = "仅用于原生预览，下次打开视频时生效。";
+
     private void PopulatePlaybackSettings(SettingsView settings)
     {
-        const string hint = "仅用于原生预览，下次打开视频时生效。";
         var subtitle = _subtitlePreference.Read();
         _subtitleChoice = subtitle.Choice;
         bool readable = ReadSeekStep() && subtitle.Readable;
-        AddChoices("默认字幕", _subtitles,
+        AddSubtitleChoices("默认字幕",
             [(0, "跟随片源"), (1, "简体中文"), (2, "繁体中文"), (3, "英文"), (4, "不显示")]);
-        AddChoices("快进 / 快退步长", _steps, [(5, "5 秒"), (10, "10 秒"), (15, "15 秒"), (30, "30 秒")]);
+        AddSeekCycle(settings.Section);
         _preferenceNotice = new TextBlock { Foreground = Secondary, FontFamily = BodyFont, TextWrapping = TextWrapping.Wrap };
         AutomationProperties.SetLiveSetting(_preferenceNotice, AutomationLiveSetting.Polite);
         _preferenceNotice.Text = _writingPreference ? "正在保存设置…" :
-            readable ? hint : "部分预览设置无法读取，已使用默认值。";
+            readable ? PlaybackPreferenceHint : "部分预览设置无法读取，已使用默认值。";
         settings.Section.Children.Add(_preferenceNotice);
         AddSeekImport(settings.Section);
         RefreshChoices();
 
-        void AddChoices(string label, List<(int Value, Button Button)> row, (int Value, string Text)[] options)
+        void AddSubtitleChoices(string label, (int Value, string Text)[] options)
         {
             var heading = new TextBlock { Text = label, FontFamily = BodyFont, Foreground = SettingsMuted };
-            settings.Section.Children.Add(row == _subtitles ? MountSubtitleHelp(settings, heading) : heading);
+            settings.Section.Children.Add(MountSubtitleHelp(settings, heading));
             var choices = new StackPanel { Orientation = Orientation.Horizontal };
             foreach (var (value, text) in options)
             {
-                var button = MakeSettingChoice(text, row, value);
-                row.Add((value, button));
+                var button = MakeSettingChoice(text, value);
+                _subtitles.Add((value, button));
+                var choice = (SubtitleChoice)value;
                 button.Click += async (_, _) =>
                 {
-                    if (_writingPreference || _exiting || !row.Contains((value, button))) return;
-                    _writingPreference = true;
-                    RefreshChoices();
-                    _preferenceNotice!.Text = "正在保存设置…";
-                    bool saved = false;
-                    try
-                    {
-                        if (row == _subtitles)
-                        {
-                            var choice = (SubtitleChoice)value;
-                            await Task.Run(() => _subtitlePreference.Write(choice));
-                            _subtitleChoice = choice;
-                        }
-                        else
-                        {
-                            await Task.Run(() => _seekPreference.Write(value));
-                            _seekStepMs = value * 1000L;
-                        }
-                        saved = true;
-                    }
-                    catch (Exception e) when (e is IOException or UnauthorizedAccessException or
-                        DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
-                    {
-                        // Keep the previous value on failure.
-                    }
-                    finally
-                    {
-                        _writingPreference = false;
-                        if (_selected == ShellPage.Settings && !_exiting && _preferenceNotice is not null)
-                        {
-                            RefreshChoices(); // Refresh the current page without rebuilding or stealing focus.
-                            _preferenceNotice.Text = saved ? hint : "保存失败，播放仍使用此前的设置。";
-                        }
-                    }
+                    if (!_subtitles.Contains((value, button))) return;
+                    await SavePlaybackPreferenceAsync(() => _subtitlePreference.Write(choice), () => _subtitleChoice = choice);
                 };
                 choices.Children.Add(button);
             }
@@ -314,20 +283,46 @@ internal sealed partial class ShellWindow : Window
         }
     }
 
-    private void RefreshChoices()
+    private async Task SavePlaybackPreferenceAsync(Action persist, Action apply)
     {
-        void Refresh(List<(int Value, Button Button)> row, int selected)
+        if (_writingPreference || _exiting || _preferenceNotice is not { } notice) return;
+        _writingPreference = true;
+        RefreshChoices();
+        notice.Text = "正在保存设置…";
+        bool saved = false;
+        try
         {
-            foreach (var (value, button) in row)
+            await Task.Run(persist);
+            apply();
+            saved = true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or
+            DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+        {
+            // Keep the previous value on failure.
+        }
+        finally
+        {
+            _writingPreference = false;
+            if (_selected == ShellPage.Settings && !_exiting && _preferenceNotice is { } current)
             {
-                button.IsEnabled = !_writingPreference;
-                PaintSettingChoice(button, value == selected);
-                if (value == selected && row == _subtitles) _pageFocus = button;
-                AutomationProperties.SetItemStatus(button, value == selected ? "已选择" : "");
+                RefreshChoices(); // Refresh the current page without rebuilding or stealing focus.
+                current.Text = saved ? PlaybackPreferenceHint : "保存失败，播放仍使用此前的设置。";
             }
         }
-        Refresh(_subtitles, (int)_subtitleChoice);
-        Refresh(_steps, (int)(_seekStepMs / 1000));
+    }
+
+    private void RefreshChoices()
+    {
+        foreach (var (value, button) in _subtitles)
+        {
+            bool selected = value == (int)_subtitleChoice;
+            button.IsEnabled = !_writingPreference;
+            PaintSettingChoice(button, selected);
+            if (selected) _pageFocus = button;
+            AutomationProperties.SetItemStatus(button, selected ? "已选择" : "");
+        }
+        RefreshSeekCycle();
         if (_seekImportButton is { } importButton) importButton.IsEnabled = !_writingPreference;
     }
 
@@ -800,24 +795,23 @@ internal sealed partial class ShellWindow : Window
         else if (focused is Button or ListView or ListViewItem)
         {
             int index = _subtitles.FindIndex(x => ReferenceEquals(x.Button, focused));
-            var row = index >= 0 ? _subtitles : _steps;
-            if (index < 0) index = _steps.FindIndex(x => ReferenceEquals(x.Button, focused));
+            bool seek = _seekCycle is { } cycle && ReferenceEquals(cycle.Button, focused);
             if (key is VirtualKey.Left or VirtualKey.Right)
             {
                 var target = index < 0
                     ? ShellNavigation.Horizontal(0, 1, key == VirtualKey.Left)
-                    : ShellNavigation.Horizontal(index, row.Count, key == VirtualKey.Left);
+                    : ShellNavigation.Horizontal(index, _subtitles.Count, key == VirtualKey.Left);
                 args.Handled = true;
                 if (target == ShellDestination.Rail) SelectedRailButton().Focus(FocusState.Keyboard);
-                else if (target == ShellDestination.Previous) row[index - 1].Button.Focus(FocusState.Keyboard);
-                else if (target == ShellDestination.Next) row[index + 1].Button.Focus(FocusState.Keyboard);
+                else if (target == ShellDestination.Previous) _subtitles[index - 1].Button.Focus(FocusState.Keyboard);
+                else if (target == ShellDestination.Next) _subtitles[index + 1].Button.Focus(FocusState.Keyboard);
             }
-            else if (index >= 0)
+            else if (index >= 0 || seek)
             {
                 args.Handled = true;
-                if (row == _subtitles && key == VirtualKey.Down)
-                    _steps.Find(x => x.Value * 1000L == _seekStepMs).Button?.Focus(FocusState.Keyboard);
-                else if (row == _steps && key == VirtualKey.Up)
+                if (index >= 0 && key == VirtualKey.Down)
+                    _seekCycle?.Button.Focus(FocusState.Keyboard);
+                else if (seek && key == VirtualKey.Up)
                     _subtitles[(int)_subtitleChoice].Button.Focus(FocusState.Keyboard);
             }
         }
