@@ -1,0 +1,90 @@
+name: Isolated strict Release Library first-blue A/B
+
+on:
+  push:
+    branches: [native/review-release-library-first-blue-ab-f4e90f2]
+    paths:
+      - .github/workflows/windows-library-blue-ab.yml
+      - scripts/native/InvokeWindowsLibraryBlueAb.ps1
+      - scripts/native/WindowsLibraryBlueFailure.cs
+
+permissions:
+  contents: read
+
+jobs:
+  windows-library-ab:
+    name: Exact ordinary Release Library (${{ matrix.label }})
+    if: >-
+      github.repository == 'RoaycL/Viora' &&
+      github.ref == 'refs/heads/native/review-release-library-first-blue-ab-f4e90f2' &&
+      github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: 4313-parent
+            sha: 4313f569a6a5390b1e2db6ce520745eead97b974
+          - label: f4e-shared
+            sha: f4e90f26f761d01d55ef11141c86d235a188b2ac
+    runs-on: windows-2025
+    timeout-minutes: 16
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      VIORA_LIBRARY_AB_SOURCE: ${{ matrix.sha }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.sha }}
+          path: app-under-test
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Clean exact ordinary Release and checked stage
+        shell: pwsh
+        working-directory: app-under-test
+        id: stage
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
+              (git rev-parse HEAD).Trim() -cne $env:VIORA_LIBRARY_AB_SOURCE -or @(git status --porcelain).Count -ne 0) {
+            throw 'Wrong clean ordinary Release source.'
+          }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = Join-Path $env:RUNNER_TEMP 'viora-native'
+          if (Test-Path -LiteralPath $out) { throw 'Expected a disposable new Release stage.' }
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows $out --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $summary = dotnet run --file scripts/native/VerifyWindowsStage.cs -- $out 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $inventory = ($summary -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
+          if ($inventory.configuration -cne 'Release' -or $inventory.architecture -cne 'win-x64' -or
+              $inventory.entry_point -cne 'Viora.Native.Windows.exe' -or $inventory.tree_sha256 -cnotmatch '\A[0-9a-f]{64}\z') {
+            throw 'The exact Release tree did not pass independent inventory.'
+          }
+          Write-Host "VIORA_LIBRARY_BLUE_AB_STAGE: $env:VIORA_LIBRARY_AB_SOURCE $($inventory.tree_sha256)"
+          "tree_sha=$($inventory.tree_sha256)" >> $env:GITHUB_OUTPUT
+      - name: Run the original strict owned Library first-blue gate
+        shell: pwsh
+        working-directory: app-under-test
+        timeout-minutes: 4
+        env:
+          VIORA_STAGE_TREE_SHA: ${{ steps.stage.outputs.tree_sha }}
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File ../scripts/native/InvokeWindowsLibraryBlueAb.ps1 -SourceRoot "$PWD" -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_winui_release_library_offline=passed' }).Count -ne 1) {
+            throw 'Expected the unchanged strict owned Release Library marker.'
+          }
