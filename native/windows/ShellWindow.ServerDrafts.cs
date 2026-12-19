@@ -77,7 +77,7 @@ internal sealed partial class ShellWindow
                     items.Children.Add(button);
                     if (draft.Id == select) selected = button;
                 }
-                if (!openHomeDraft && !add.IsEnabled && items.Children[0] is Button first)
+                if (!openHomeDraft && drafts.Count == ProviderDraftStore.Capacity && items.Children[0] is Button first)
                 {
                     _fullLibraryDraft = first;
                     // A delayed read may finish after entry. Do not redirect from the
