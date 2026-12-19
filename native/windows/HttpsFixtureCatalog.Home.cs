@@ -136,7 +136,8 @@ internal sealed partial class ShellWindow
             // The feed supplied no synopsis, playback state or source count.
             // The selected hero can add a verified backdrop after mount.
             cards[i] = new LegacyHomePoster(new LegacyPoster(entry.Label, null, null, fallback, null, Open,
-                Preview: () => SelectFixtureBackdrop(backdrop, index)),
+                Preview: () => SelectFixtureBackdrop(backdrop, index),
+                CatalogNoCoverPalette: entry.HasPoster ? null : LegacyMediaPosterRail.CatalogNoCoverPalette(entry.Id)),
                 new LegacyHomeSpotlight(entry.Label, null, null, fallback, Open, SourceBadge: FixtureRecentLibraryHeading));
         }
 

@@ -18,7 +18,7 @@ namespace Viora.WinUI;
 // fetches artwork, makes a playback decision or substitutes sample media.
 internal sealed record LegacyPoster(
     string Title, string? Subtitle, ImageSource? Artwork, Brush Fallback, int? ResourceCount,
-    Action Open, Action? Preview = null);
+    Action Open, Action? Preview = null, int? CatalogNoCoverPalette = null);
 
 internal sealed class LegacyMediaPosterRail : Grid
 {
@@ -36,7 +36,7 @@ internal sealed class LegacyMediaPosterRail : Grid
     private readonly StackPanel _root;
 
     private sealed record Card(StackPanel Slot, Button Target, Border Art, Brush Fallback, Border Outline, Border Shade, TextBlock Title,
-        TextBlock? Subtitle, TextBlock FallbackTitle, Border? Badge, TextBlock? BadgeText, bool Dimmed,
+        TextBlock? Subtitle, TextBlock? FallbackTitle, Grid? CatalogPlaceholder, Border? Badge, TextBlock? BadgeText, bool Dimmed,
         Grid Frame, Canvas ShadowHost, ScaleTransform Transform)
     {
         internal Storyboard? Motion;
@@ -115,29 +115,45 @@ internal sealed class LegacyMediaPosterRail : Grid
 
     internal void SetArtwork(int index, ImageSource? artwork)
     {
-        var card = _cards[index];
-        card.Art.Background = ArtworkBrush(artwork, card.Fallback);
-        card.FallbackTitle.Visibility = artwork is null ? Visibility.Visible : Visibility.Collapsed;
+        PaintArtwork(_cards[index], artwork);
     }
 
-    private static Brush ArtworkBrush(ImageSource? artwork, Brush fallback) => artwork is null
-        ? fallback : new ImageBrush { ImageSource = artwork, Stretch = Stretch.UniformToFill };
+    private static void PaintArtwork(Card card, ImageSource? artwork)
+    {
+        card.Art.Background = artwork is null ? card.Fallback :
+            new ImageBrush { ImageSource = artwork, Stretch = Stretch.UniformToFill };
+        if (card.CatalogPlaceholder is { } placeholder)
+        {
+            placeholder.Visibility = artwork is null ? Visibility.Visible : Visibility.Collapsed;
+            card.Art.Visibility = artwork is null ? Visibility.Collapsed : Visibility.Visible;
+        }
+        if (card.FallbackTitle is { } title)
+            title.Visibility = artwork is null ? Visibility.Visible : Visibility.Collapsed;
+    }
 
     private void AddPoster(LegacyPoster poster, int index)
     {
         var art = new Grid();
-        var picture = new Border { IsHitTestVisible = false, Background = ArtworkBrush(poster.Artwork, poster.Fallback) };
+        var picture = new Border { IsHitTestVisible = false };
+        var placeholder = poster.CatalogNoCoverPalette is { } palette && (uint)palette < (uint)NoCoverPalettes.Length
+            ? MakeCatalogPlaceholder(NoCoverPalettes[palette]) : null;
+        if (placeholder is not null) art.Children.Add(placeholder);
         art.Children.Add(picture);
         TextBlock? badgeText = null;
         Border? badge = null;
-        var fallbackTitle = new TextBlock
+        TextBlock? fallbackTitle = null;
+        // The legacy non-null ServerImage fallback has a regular caption,
+        // but no duplicate title inside the art.
+        if (placeholder is null)
         {
-            Text = poster.Title, MaxLines = 2, TextTrimming = TextTrimming.CharacterEllipsis,
-            TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Bottom,
-            FontWeight = Microsoft.UI.Text.FontWeights.Bold, IsHitTestVisible = false,
-            Visibility = poster.Artwork is null ? Visibility.Visible : Visibility.Collapsed,
-        };
-        art.Children.Add(fallbackTitle);
+            fallbackTitle = new TextBlock
+            {
+                Text = poster.Title, MaxLines = 2, TextTrimming = TextTrimming.CharacterEllipsis,
+                TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Bottom,
+                FontWeight = Microsoft.UI.Text.FontWeights.Bold, IsHitTestVisible = false,
+            };
+            art.Children.Add(fallbackTitle);
+        }
         var shade = new Border { Background = Paint(0xFF07080B), IsHitTestVisible = false };
         art.Children.Add(shade);
         if (poster.ResourceCount is { } sources)
@@ -180,7 +196,8 @@ internal sealed class LegacyMediaPosterRail : Grid
         element.Children.Add(title);
         if (subtitle is not null) element.Children.Add(subtitle);
         var card = new Card(element, target, picture, poster.Fallback, outline, shade, title, subtitle, fallbackTitle,
-            badge, badgeText, poster.ResourceCount == 0, frame, shadowHost, transform);
+            placeholder, badge, badgeText, poster.ResourceCount == 0, frame, shadowHost, transform);
+        PaintArtwork(card, poster.Artwork);
         _cards.Add(card);
         _items.Children.Add(element);
         PaintFocus(card, false, animate: false);
@@ -263,6 +280,10 @@ internal sealed class LegacyMediaPosterRail : Grid
                     if (layer is Border border && !ReferenceEquals(border, card.Badge))
                         border.CornerRadius = card.Target.CornerRadius;
             }
+            if (card.CatalogPlaceholder is { } placeholder)
+                foreach (var layer in placeholder.Children)
+                    if (layer is Border border)
+                        border.CornerRadius = card.Target.CornerRadius;
             card.Title.Margin = new Thickness(0, 12 * scale, 0, 0);
             card.Title.FontSize = 22 * scale;
             if (card.Subtitle is { } sub)
@@ -353,6 +374,59 @@ internal sealed class LegacyMediaPosterRail : Grid
         else if (card.ShadowVisual is { } shadow) shadow.IsVisible = false;
     }
 
-    private static SolidColorBrush Paint(uint argb) =>
-        new(Windows.UI.Color.FromArgb((byte)(argb >> 24), (byte)(argb >> 16), (byte)(argb >> 8), (byte)argb));
+    // Flutter v0.17.8 ServerImage.placeholderArt: sum UTF-16 code units, then mod 6.
+    private static readonly (uint Base, uint Deep, uint Light)[] NoCoverPalettes =
+    [
+        (0xFF2E5C8A, 0xFF0C1626, 0xFFC9D6FF), (0xFF7A4A2E, 0xFF1E120A, 0xFFFFD9A8),
+        (0xFF5A3C8A, 0xFF120C22, 0xFFF2C4FF), (0xFF2E6A5C, 0xFF0A1A16, 0xFF9FE3C8),
+        (0xFF6A2E4A, 0xFF1A0A12, 0xFFFF9FC4), (0xFF3A4A4A, 0xFF0E1414, 0xFFA8C8C0),
+    ];
+
+    internal static int CatalogNoCoverPalette(string itemId)
+    {
+        int palette = 0;
+        foreach (char unit in itemId)
+            palette = (palette + unit) % NoCoverPalettes.Length;
+        return palette;
+    }
+
+    private static Grid MakeCatalogPlaceholder((uint Base, uint Deep, uint Light) palette)
+    {
+        var layer = new Grid { IsHitTestVisible = false };
+        AutomationProperties.SetAccessibilityView(layer, AccessibilityView.Raw);
+        var main = new LinearGradientBrush { MappingMode = BrushMappingMode.Absolute };
+        main.GradientStops.Add(new GradientStop { Offset = 0, Color = Argb(palette.Base) });
+        main.GradientStops.Add(new GradientStop { Offset = 1, Color = Argb(palette.Deep) });
+        var low = Halo(palette.Base);
+        var high = Halo(palette.Light);
+        layer.Children.Add(new Border { Background = main });
+        layer.Children.Add(new Border { Background = low });
+        layer.Children.Add(new Border { Background = high });
+        layer.SizeChanged += (_, args) =>
+        {
+            double w = args.NewSize.Width, h = args.NewSize.Height, side = Math.Min(w, h);
+            if (side <= 0) return;
+            // ArtView: CSS angle 150°, followed by circular haloes relative to the shortest side.
+            main.StartPoint = new Windows.Foundation.Point(w * .25, h * .0669872981077807);
+            main.EndPoint = new Windows.Foundation.Point(w * .75, h * .9330127018922193);
+            low.Center = low.GradientOrigin = new Windows.Foundation.Point(w * .18, h * .85);
+            low.RadiusX = low.RadiusY = side * .75;
+            high.Center = high.GradientOrigin = new Windows.Foundation.Point(w * .72, h * .30);
+            high.RadiusX = high.RadiusY = side * .72;
+        };
+        return layer;
+
+        static RadialGradientBrush Halo(uint color)
+        {
+            var gradient = new RadialGradientBrush { MappingMode = BrushMappingMode.Absolute };
+            gradient.GradientStops.Add(new GradientStop { Offset = 0, Color = Argb(color) });
+            gradient.GradientStops.Add(new GradientStop { Offset = 1, Color = Argb(color & 0xFFFFFF) });
+            return gradient;
+        }
+    }
+
+    private static SolidColorBrush Paint(uint argb) => new(Argb(argb));
+
+    private static Windows.UI.Color Argb(uint argb) =>
+        Windows.UI.Color.FromArgb((byte)(argb >> 24), (byte)(argb >> 16), (byte)(argb >> 8), (byte)argb);
 }
