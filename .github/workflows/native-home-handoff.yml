@@ -48,27 +48,7 @@ jobs:
           $stage = ($report -join "`n") | ConvertFrom-Json -ErrorAction Stop
           if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
               $stage.signature_verification -cne 'not-verified' -or
-              $stage.exe_file_version -cne '1.0.0.0' -or $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}
-      - name: Verify explicit synthetic catalog Home handoff in the owned window
-        shell: pwsh
-        timeout-minutes: 5
-        env:
-          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
-          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
-        run: |
-          if ((Get-Process -Id $PID).SessionId -le 0 -or -not [Environment]::UserInteractive) {
-            throw 'The Home check requires an interactive hosted Windows desktop.'
-          }
-          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
-          dotnet run --file native/windows/tests/VerifyHttpsLogin.cs -- native/core/target/release/viora_core.dll native/fixtures/https-range-sample.mp4.gz.b64 --window $app |
-            Tee-Object -Variable smoke
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($case in @('window_emby', 'window_jellyfin', 'home_handoff_jellyfin', 'home_pointer_jellyfin', 'home_pointer_ownership_jellyfin', 'home_legacy_copy_jellyfin', 'home_detail_wallpaper_jellyfin', 'home_detail_play_keyboard_jellyfin', 'home_detail_play_mouse_jellyfin', 'home_detail_play_lifecycle_jellyfin', 'home_detail_play_jellyfin')) {
-            if (@($smoke | Where-Object { $_ -ceq "viora_https_winui_${case}=passed" }).Count -ne 1) {
-              throw "Missing exact WinUI proof for $case"
-            }
-          }
-) {
+              $stage.exe_file_version -cne '1.0.0.0' -or $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}$') {
             throw 'Release preflight did not verify the expected identities.'
           }
           "tree_sha256=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
