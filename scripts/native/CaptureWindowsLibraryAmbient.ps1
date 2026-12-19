@@ -215,7 +215,7 @@ function Check-Palette([string]$OldPath,[string]$BasePath,[string]$NewPath,[stri
 }
 function Wait-For([string]$Step,[int]$Ms,[scriptblock]$Read){
     $sw=[Diagnostics.Stopwatch]::StartNew()
-    while($sw.ElapsedMilliseconds -lt $Ms){$owner.Refresh();if($owner.HasExited){throw "Owned shell exited: $Step"}
+    while($sw.ElapsedMilliseconds -lt $Ms){$script:activeProofProcess.Refresh();if($script:activeProofProcess.HasExited){throw "Owned shell exited: $Step"}
         try {$val=&$Read;if($val){return $val}}catch [System.Windows.Automation.ElementNotAvailableException]{}
         Start-Sleep -Milliseconds 80
     }
@@ -473,7 +473,7 @@ function Confirm-Wall([string]$Phase,$Size){
     $image=[WindowsExactPlayerHeader]::Capture($win,$owner.Id,$Size.w,$Size.h)
     $legacy=[Drawing.Bitmap]::new((Join-Path $archive $refFrame[0].png))
     try {
-        $all=[ordered]@{};$max=0
+        $all=[ordered]@{};[double]$max=0.0
         foreach($p in $clearPoints) {
             $a=@(Mean-Rgb $image $p.x $p.y);$b=@(Mean-Rgb $legacy $p.x $p.y)
             $all[$p.n]=[ordered]@{actual=$a;old=$b}
@@ -489,6 +489,7 @@ try {
     $native=[WindowsReleaseDesktop+Launch]::new((Join-Path $nativeBuild 'Viora.Native.Windows.exe'),$nativeBuild,(Join-Path $control 'winui-profile'))
     try {
         $owner=$native.Process
+        $script:activeProofProcess=$native.Process
         $win=Find-Window $owner 'Viora · 原生预览'
         [void][WindowsReleaseDesktop]::ShowWindow($win,9)
         [void][WindowsReleaseDesktop]::SetForegroundWindow($win)
