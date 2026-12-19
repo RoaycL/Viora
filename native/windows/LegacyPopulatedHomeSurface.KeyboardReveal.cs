@@ -1,12 +1,13 @@
 #if DEBUG
 using System;
 using System.Diagnostics;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Windows.Foundation;
-using Windows.System;
+using VirtualKey = Windows.System.VirtualKey;
 
 namespace Viora.WinUI;
 
@@ -17,11 +18,12 @@ internal sealed partial class LegacyPopulatedHomeSurface
     private static readonly TimeSpan FixtureRevealDuration = TimeSpan.FromMilliseconds(250);
     private Func<bool>? _ownsFixtureReveal;
     private Func<bool>? _fixtureMotionEnabled;
-    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _fixtureRevealTimer;
+    private DispatcherQueueTimer? _fixtureRevealTimer;
     private FixtureRevealRun? _fixtureReveal;
     private Button? _fixtureArrowTarget;
-    private long _fixtureRevealRevision;
-    private sealed record FixtureRevealRun(long Revision, Button Target, double Origin, double Destination, long Started);
+    private long _fixtureRevealRevision, _fixtureArrowRevision;
+    private sealed record FixtureRevealRun(long Revision, Button Target, FrameworkElement Section,
+        double Origin = 0, double Destination = 0, long? Started = null);
 
     internal void EnableFixtureKeyboardReveal(Func<bool> owns, Func<bool>? motionForProbe = null)
     {
@@ -32,8 +34,7 @@ internal sealed partial class LegacyPopulatedHomeSurface
         _scroll.BringIntoViewOnFocusChange = false;
         foreach (var child in _rows.Children)
             if (child is LegacyMediaPosterRail rail)
-                rail.BindFixtureKeyboardReveal(button => OwnedFixtureReveal &&
-                    button.FocusState == FocusState.Keyboard && ReferenceEquals(button, _fixtureArrowTarget));
+                rail.BindFixtureKeyboardReveal(ConsumeFixtureArrow);
 
         _fixtureRevealTimer = DispatcherQueue.CreateTimer();
         _fixtureRevealTimer.Interval = TimeSpan.FromMilliseconds(16);
@@ -50,6 +51,7 @@ internal sealed partial class LegacyPopulatedHomeSurface
     internal void CancelFixtureKeyboardReveal()
     {
         ++_fixtureRevealRevision;
+        ++_fixtureArrowRevision;
         _fixtureReveal = null;
         _fixtureArrowTarget = null;
         _fixtureRevealTimer?.Stop();
@@ -69,38 +71,66 @@ internal sealed partial class LegacyPopulatedHomeSurface
         static bool Down(VirtualKey key) => (InputKeyboardSource.GetKeyStateForCurrentThread(key) &
             Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;
 
-        CancelFixtureKeyboardReveal();
         if (!OwnedFixtureReveal || args.Handled || args.KeyStatus.IsMenuKeyDown ||
             Down(VirtualKey.Control) || Down(VirtualKey.Shift) ||
-            FocusManager.GetFocusedElement(XamlRoot) is not Button focused) return;
-
-        int index = FixtureSection(focused);
-        if (index < 0) return;
-        if (args.Key is VirtualKey.Left or VirtualKey.Right)
+            FocusManager.GetFocusedElement(XamlRoot) is not Button focused)
         {
-            // Keep the existing rail key handler and its same-row focus. Its
-            // explicit reveal may change the inner X axis, never outer Y.
-            if (_rows.Children[index] is LegacyMediaPosterRail horizontal)
-            {
-                var next = horizontal.FixtureAdjacentButton(focused, args.Key == VirtualKey.Left ? -1 : 1);
-                if (next is not null) TrackFixtureArrow(next, null);
-            }
+            CancelFixtureKeyboardReveal();
             return;
         }
 
-        if (args.Key is not (VirtualKey.Up or VirtualKey.Down)) return;
+        int index = FixtureSection(focused);
+        if (index < 0)
+        {
+            CancelFixtureKeyboardReveal();
+            return;
+        }
+        if (args.Key is VirtualKey.Left or VirtualKey.Right)
+        {
+            // Same-row input changes only the target control. If a genuine
+            // vertical reveal is pending, keep its row, destination and
+            // current timeline. The rail only reveals the horizontal axis.
+            if (_rows.Children[index] is LegacyMediaPosterRail horizontal &&
+                horizontal.FixtureAdjacentButton(focused, args.Key == VirtualKey.Left ? -1 : 1) is { } next)
+            {
+                if (_fixtureReveal is { } run)
+                {
+                    if (ReferenceEquals(run.Section, horizontal) && ReferenceEquals(run.Target, focused))
+                        _fixtureReveal = run with { Target = next };
+                    else
+                        CancelFixtureKeyboardReveal();
+                }
+                ArmFixtureArrow(next);
+            }
+            else if (args.Key == VirtualKey.Left)
+                CancelFixtureKeyboardReveal(); // allow the leading edge to leave the row
+            else if (_rows.Children[index] is LegacyMediaPosterRail)
+                args.Handled = true; // trailing edge is a no-op, also while Y settles
+            return;
+        }
+
+        if (args.Key is not (VirtualKey.Up or VirtualKey.Down))
+        {
+            CancelFixtureKeyboardReveal();
+            return;
+        }
         int nextIndex = index + (args.Key == VirtualKey.Up ? -1 : 1);
         if ((uint)nextIndex >= (uint)_rows.Children.Count) return;
-        FrameworkElement nextSection = (FrameworkElement)_rows.Children[nextIndex];
-        Button target = nextSection is LegacyMediaPosterRail nextRail ? nextRail.FixtureRememberedTarget : _details;
-        _fixtureArrowTarget = target; // suppress outer auto-reveal during the real focus transaction
+
+        CancelFixtureKeyboardReveal();
+        FrameworkElement section = (FrameworkElement)_rows.Children[nextIndex];
+        Button target = section is LegacyMediaPosterRail nextRail ? nextRail.FixtureRememberedTarget : _details;
+        long revision = _fixtureRevealRevision;
+        _fixtureReveal = new FixtureRevealRun(revision, target, section);
+        ArmFixtureArrow(target);
         if (!target.Focus(FocusState.Keyboard))
         {
             CancelFixtureKeyboardReveal();
             return;
         }
         args.Handled = true;
-        TrackFixtureArrow(target, nextSection);
+        if (!DispatcherQueue.TryEnqueue(() => StartFixtureReveal(revision)))
+            CancelFixtureKeyboardReveal();
     }
 
     private int FixtureSection(Button target)
@@ -111,37 +141,58 @@ internal sealed partial class LegacyPopulatedHomeSurface
         return -1;
     }
 
-    private void TrackFixtureArrow(Button target, FrameworkElement? destination)
+    private void ArmFixtureArrow(Button target)
     {
         _fixtureArrowTarget = target;
-        long revision = _fixtureRevealRevision;
-        if (!DispatcherQueue.TryEnqueue(() =>
+        long revision = ++_fixtureArrowRevision;
+        // Consume on the exact GotFocus. A rejected native focus transaction
+        // cannot leave a suppression token armed for a later unrelated input.
+        if (!DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
         {
-            if (revision != _fixtureRevealRevision) return;
-            _fixtureArrowTarget = null;
-            if (destination is null || !OwnedFixtureReveal ||
-                !ReferenceEquals(FocusManager.GetFocusedElement(XamlRoot), target)) return;
-            RevealFixtureSection(revision, target, destination);
-        })) CancelFixtureKeyboardReveal();
+            if (revision == _fixtureArrowRevision) _fixtureArrowTarget = null;
+        })) _fixtureArrowTarget = null;
     }
 
-    private void RevealFixtureSection(long revision, Button target, FrameworkElement destination)
+    private bool ConsumeFixtureArrow(Button target)
     {
-        if (!destination.IsLoaded || _scroll.ViewportHeight <= 0) return;
-        var bounds = destination.TransformToVisual(_rows).TransformBounds(
-            new Rect(0, 0, destination.ActualWidth, destination.ActualHeight));
-        double offset = ReferenceEquals(destination, _hero) ? 0 : bounds.Y + _rows.Margin.Top
+        if (!OwnedFixtureReveal || target.FocusState != FocusState.Keyboard ||
+            !ReferenceEquals(target, _fixtureArrowTarget)) return false;
+        _fixtureArrowTarget = null;
+        return true;
+    }
+
+    private void StartFixtureReveal(long revision)
+    {
+        if (_fixtureReveal is not { } run || revision != run.Revision) return;
+        if (!OwnedFixtureReveal || !ReferenceEquals(FocusManager.GetFocusedElement(XamlRoot), run.Target) ||
+            !run.Section.IsLoaded || _scroll.ViewportHeight <= 0)
+        {
+            CancelFixtureKeyboardReveal();
+            return;
+        }
+        var bounds = run.Section.TransformToVisual(_rows).TransformBounds(
+            new Rect(0, 0, run.Section.ActualWidth, run.Section.ActualHeight));
+        double offset = ReferenceEquals(run.Section, _hero) ? 0 : bounds.Y + _rows.Margin.Top
             - .32 * (_scroll.ViewportHeight - bounds.Height);
-        if (!double.IsFinite(offset)) return;
+        if (!double.IsFinite(offset))
+        {
+            CancelFixtureKeyboardReveal();
+            return;
+        }
         offset = Math.Clamp(offset, 0, _scroll.ScrollableHeight);
         double origin = _scroll.VerticalOffset;
-        if (Math.Abs(offset - origin) < .01) return;
+        if (Math.Abs(offset - origin) < .01)
+        {
+            _fixtureReveal = null;
+            return;
+        }
         if (_fixtureMotionEnabled?.Invoke() != true)
         {
+            _fixtureReveal = null;
             _scroll.ChangeView(null, offset, null, disableAnimation: true);
             return;
         }
-        _fixtureReveal = new FixtureRevealRun(revision, target, origin, offset, Stopwatch.GetTimestamp());
+        _fixtureReveal = run with { Origin = origin, Destination = offset, Started = Stopwatch.GetTimestamp() };
         _fixtureRevealTimer!.Start();
     }
 
@@ -153,7 +204,8 @@ internal sealed partial class LegacyPopulatedHomeSurface
             CancelFixtureKeyboardReveal();
             return;
         }
-        double progress = Math.Clamp(Stopwatch.GetElapsedTime(run.Started).TotalMilliseconds /
+        if (run.Started is not { } started) return; // a queued tick cannot retire the next row before it starts
+        double progress = Math.Clamp(Stopwatch.GetElapsedTime(started).TotalMilliseconds /
             FixtureRevealDuration.TotalMilliseconds, 0, 1);
         double eased = 1 - Math.Pow(1 - progress, 3);
         double offset = Math.Clamp(run.Origin + (run.Destination - run.Origin) * eased, 0, _scroll.ScrollableHeight);
