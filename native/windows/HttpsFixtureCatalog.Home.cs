@@ -328,10 +328,13 @@ internal sealed partial class ShellWindow
             DeactivateFixtureBackdrop(backdrop);
         }
         if (!selection.Current(entry)) return;
-        var close = new Button { Content = "返回首页" };
+        bool canPlay = selection.CanPlayDetail(entry);
+        // The measured capsule is the action on Back-only Detail. Leave the
+        // existing Play row and its Back sibling in their original layout.
+        var close = canPlay ? new Button { Content = "返回首页" } : LegacyDetailSurface.MakeBackAction(AppWindow.Id);
         close.Click += (_, _) => ClosePopulatedDetail();
         var below = new TextBlock { Text = entry.Kind == "Series" ? "剧集 · 只读片库" : "电影 · 只读片库" };
-        var detail = selection.CanPlayDetail(entry)
+        var detail = canPlay
             ? MakeFixtureDetailWithPlay(selection, entry, wallpaper, fallback, close, below)
             : new LegacyDetailSurface(wallpaper, fallback, entry.Label, close, below);
         AutomationProperties.SetAutomationId(detail, $"SyntheticHomeDetail-{index}");

@@ -121,6 +121,116 @@ internal sealed class LegacyDetailSurface : Grid
         title.LineHeight = size;
     }
 
+    // Detail's existing action keeps a real WinUI Button and its default
+    // template in contrast themes. Only its normal-theme presentation changes.
+    internal static Button MakeBackAction(Microsoft.UI.WindowId windowId)
+    {
+        var button = new Button { Content = "返回首页" };
+        var ink = Paint(0xFF0B0C10);
+        var white = Paint(0xFFFFFFFF);
+        var pressed = Paint(0xFFDFDFDF);
+        var idle = Paint(0x1FFFFFFF);
+        var edge = Paint(0x2EFFFFFF);
+        var font = new FontFamily("ms-appx:///Assets/Fonts/MiSans-400.ttf#MiSans");
+        Microsoft.UI.System.ThemeSettings? theme = null;
+        XamlRoot? root = null;
+        bool styled = false;
+        long pressedToken = 0;
+
+        static bool IsUnavailable(Exception e) =>
+            e is System.Runtime.InteropServices.COMException or ArgumentException or InvalidOperationException;
+
+        bool AllowCapsule()
+        {
+            try { return theme?.HighContrast == false; }
+            catch (Exception e) when (IsUnavailable(e)) { return false; }
+        }
+
+        void PaintCurrent()
+        {
+            if (root is null || root != button.XamlRoot) return;
+            if (!AllowCapsule())
+            {
+                if (!styled) return;
+                styled = false;
+                button.ClearValue(FrameworkElement.StyleProperty);
+                button.ClearValue(FrameworkElement.HeightProperty);
+                button.ClearValue(Control.FontFamilyProperty);
+                button.ClearValue(Control.FontSizeProperty);
+                button.ClearValue(Control.PaddingProperty);
+                button.ClearValue(Control.HorizontalContentAlignmentProperty);
+                button.ClearValue(Control.VerticalContentAlignmentProperty);
+                button.ClearValue(Control.CornerRadiusProperty);
+                button.ClearValue(Control.BackgroundProperty);
+                button.ClearValue(Control.ForegroundProperty);
+                button.ClearValue(Control.BorderBrushProperty);
+                button.ClearValue(Control.BorderThicknessProperty);
+                return;
+            }
+
+            if (!styled)
+            {
+                styled = true;
+                button.Style = (Style)Application.Current.Resources["VioraShellChromeButton"];
+                button.FontFamily = font;
+                button.HorizontalContentAlignment = HorizontalAlignment.Center;
+                button.VerticalContentAlignment = VerticalAlignment.Center;
+            }
+
+            bool focused = button.FocusState != FocusState.Unfocused && button.IsEnabled;
+            double s = ShellLayout.Scale(root.Size.Width);
+            button.Height = 68 * s;
+            button.CornerRadius = new CornerRadius(34 * s);
+            // 32 design units per side, including the one-unit border.
+            button.Padding = new Thickness(31 * s, 0, 31 * s, 0);
+            button.FontSize = 24 * s;
+            button.Background = focused ? (button.IsPressed ? pressed : white) : idle;
+            button.Foreground = focused ? ink : white;
+            button.BorderBrush = focused ? button.Background : edge;
+            button.BorderThickness = new Thickness(s);
+        }
+
+        void OnRootChanged(XamlRoot sender, XamlRootChangedEventArgs args) => PaintCurrent();
+        void OnThemeChanged(Microsoft.UI.System.ThemeSettings sender, object args) =>
+            button.DispatcherQueue.TryEnqueue(() =>
+            {
+                if (ReferenceEquals(theme, sender)) PaintCurrent();
+            });
+
+        button.Loaded += (_, _) =>
+        {
+            if (root is not null || button.XamlRoot is not { } mounted) return;
+            root = mounted;
+            root.Changed += OnRootChanged;
+            pressedToken = button.RegisterPropertyChangedCallback(Microsoft.UI.Xaml.Controls.Primitives.ButtonBase.IsPressedProperty,
+                (_, _) => PaintCurrent());
+            try
+            {
+                theme = Microsoft.UI.System.ThemeSettings.CreateForWindowId(windowId);
+                theme.Changed += OnThemeChanged;
+            }
+            catch (Exception e) when (IsUnavailable(e))
+            {
+                theme = null; // Keep the native template when contrast status is unavailable.
+            }
+            PaintCurrent();
+        };
+        button.Unloaded += (_, _) =>
+        {
+            if (theme is not null) theme.Changed -= OnThemeChanged;
+            if (root is not null)
+            {
+                root.Changed -= OnRootChanged;
+                button.UnregisterPropertyChangedCallback(Microsoft.UI.Xaml.Controls.Primitives.ButtonBase.IsPressedProperty, pressedToken);
+            }
+            theme = null;
+            root = null;
+        };
+        button.GotFocus += (_, _) => PaintCurrent();
+        button.LostFocus += (_, _) => button.DispatcherQueue.TryEnqueue(PaintCurrent);
+        return button;
+    }
+
     private static Border Gradient(Point from, Point to, params (double Offset, uint Argb)[] stops)
     {
         var brush = new LinearGradientBrush { StartPoint = from, EndPoint = to };
