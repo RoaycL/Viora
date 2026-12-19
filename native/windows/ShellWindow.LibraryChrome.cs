@@ -17,7 +17,7 @@ internal sealed partial class ShellWindow
         StackPanel Message, TextBlock EmptyTitle, TextBlock EmptyBody);
     private LibraryChrome? _libraryChrome;
 
-    private Button MountLibraryChrome()
+    private Button MountLibraryChrome(bool openHomeDraft)
     {
         var header = new Grid();
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -67,7 +67,7 @@ internal sealed partial class ShellWindow
             emptyDrafts = count == 0;
             empty.Visibility = emptyDrafts ? Visibility.Visible : Visibility.Collapsed;
             UpdateAmbient();
-        });
+        }, openHomeDraft);
 
         void RemoveAmbient()
         {
