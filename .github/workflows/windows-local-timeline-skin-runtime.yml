@@ -1,0 +1,113 @@
+name: Isolated native timeline actual pixels and input
+on:
+  push:
+    branches: [native/windows-local-timeline-restack-proof]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  runtime:
+    if: github.repository == 'RoaycL/Viora' && github.event_name == 'push' && github.ref == 'refs/heads/native/windows-local-timeline-restack-proof'
+    runs-on: windows-2025
+    timeout-minutes: 23
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 65468afc682c979b91fa03b4a9f44523298034fe
+          path: stock
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 869fa0e7d34e9ed34f89ac60b57423876734b6c9
+          path: skin
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 951044748ffbd590720ce5198d74a5df7437820b
+          path: tools
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - uses: actions/download-artifact@v8
+        with:
+          run-id: 50424167895
+          artifact-ids: 17283415492
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/viora-local-timeline-proof
+      - name: Build exact stock and visual skin with ephemeral Debug observers
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/TestWindowsTimelineSkin.ps1 -Phase Prepare
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path skin/native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path stock/native/core/target/release -Force | Out-Null
+          Copy-Item -LiteralPath skin/native/core/target/release/viora_core.dll -Destination stock/native/core/target/release/viora_core.dll
+          foreach ($lane in @('stock','skin')) {
+            dotnet build $lane/native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Render owned windows and check actual input, RangeValue and playback
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/TestWindowsTimelineSkin.ps1 -Phase Verify
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Validate the unchanged native seek and layout contracts
+        working-directory: skin
+        shell: pwsh
+        run: |
+          dotnet run --file native/windows/tests/VerifySeek.cs -- native/fixtures/playback-contract-v1.json native/core/target/release/viora_core.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --file native/windows/tests/VerifyPlayerChrome.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run the strict ordinary offline Windows Release playback gate
+        working-directory: skin
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stagePath = Join-Path $env:RUNNER_TEMP 'viora-native'
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $stagePath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows $stagePath --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- $stagePath 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($report -join "`n") | ConvertFrom-Json -ErrorAction Stop
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.signature_verification -cne 'not-verified' -or $stage.exe_file_version -cne '1.0.0.0' -or
+              $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-timeline-stock-and-skin
+          path: |
+            ${{ runner.temp }}/viora-local-timeline-proof/stock-*
+            ${{ runner.temp }}/viora-local-timeline-proof/skin-*
+            ${{ runner.temp }}/viora-local-timeline-proof/strict-release-offline.txt
+          if-no-files-found: ignore
+) { throw 'Unexpected offline Release stage.' }
+          $log = Join-Path $env:RUNNER_TEMP 'viora-local-timeline-proof/strict-release-offline.txt'
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyWindowsReleaseUi.ps1 -ExpectedStageTree $stage.tree_sha256 |
+            Tee-Object -FilePath $log -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_winui_release_library_offline=passed' }).Count -ne 1) {
+            throw 'The exact ordinary Release readiness gate did not complete.'
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-timeline-stock-and-skin
+          path: |
+            ${{ runner.temp }}/viora-local-timeline-proof/stock-*
+            ${{ runner.temp }}/viora-local-timeline-proof/skin-*
+          if-no-files-found: ignore
