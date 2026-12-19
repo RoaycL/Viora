@@ -1,9 +1,13 @@
+using System;
+using System.Runtime.InteropServices;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
+using Windows.Foundation;
 using Windows.System;
+using ThemeSettings = Microsoft.UI.System.ThemeSettings;
 
 namespace Viora.WinUI;
 
@@ -14,10 +18,18 @@ internal sealed partial class ShellWindow
         "指定语言时自动匹配，同等匹配优先内嵌；找不到匹配则沿用片源默认。" +
         "“不显示”关闭起播字幕，但播放时仍可手动选择。";
 
+    private const double SubtitleHoverWidth = 520;
+    private const double SubtitleHoverHorizontalPadding = 14;
+    private static readonly Microsoft.UI.Xaml.Media.SolidColorBrush SubtitleHoverFill = Brush(0xF21C1F2A);
+
     private sealed record SettingsSubtitleHelp(TextBlock Label, StackPanel Header, Button Button,
         FontIcon Icon, ToolTip Hover, TextBlock HoverBody, Flyout Details, TextBlock DetailsBody)
     {
         internal Button? FromChoice { get; set; }
+        internal double Scale { get; set; } = ShellLayout.MinimumScale;
+        internal double AppliedHoverScale { get; set; } = double.NaN;
+        internal bool AppliedHoverSkin { get; set; }
+        internal bool UseHoverSkin { get; set; }
     }
 
     private UIElement MountSubtitleHelp(SettingsView settings, TextBlock label)
@@ -44,6 +56,36 @@ internal sealed partial class ShellWindow
         AutomationProperties.SetHelpText(button, SubtitleHelpText);
         ToolTipService.SetToolTip(button, hover);
 
+        label.VerticalAlignment = VerticalAlignment.Center;
+        var header = new StackPanel { Orientation = Orientation.Horizontal };
+        header.Children.Add(label);
+        header.Children.Add(button);
+        var help = new SettingsSubtitleHelp(label, header, button, glyph, hover, hoverBody, details, detailsBody);
+        settings.SubtitleHelp = help;
+
+        ThemeSettings? theme = null;
+        TypedEventHandler<ThemeSettings, object>? themeChanged = null;
+        button.Loaded += (_, _) =>
+        {
+            try
+            {
+                var owner = ThemeSettings.CreateForWindowId(AppWindow.Id);
+                TypedEventHandler<ThemeSettings, object> changed = (_, _) =>
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (ReferenceEquals(theme, owner) && button.IsLoaded) RefreshHoverTheme();
+                    });
+                owner.Changed += changed;
+                theme = owner;
+                themeChanged = changed;
+            }
+            catch (Exception error) when (error is COMException or ArgumentException or InvalidOperationException)
+            {
+                // Native styling is optional; an unavailable contrast read keeps the stock presenter.
+            }
+            RefreshHoverTheme();
+        };
+
         // Avoid two explanatory popups on a pointer activation after hovering.
         details.Opening += (_, _) =>
         {
@@ -58,14 +100,23 @@ internal sealed partial class ShellWindow
         {
             if (hover.IsOpen) hover.IsOpen = false;
             if (details.IsOpen) details.Hide();
+            var owner = theme;
+            var changed = themeChanged;
+            theme = null;
+            themeChanged = null;
+            if (owner is not null && changed is not null) owner.Changed -= changed;
+            RefreshHoverTheme();
         };
-
-        label.VerticalAlignment = VerticalAlignment.Center;
-        var header = new StackPanel { Orientation = Orientation.Horizontal };
-        header.Children.Add(label);
-        header.Children.Add(button);
-        settings.SubtitleHelp = new(label, header, button, glyph, hover, hoverBody, details, detailsBody);
         return header;
+
+        void RefreshHoverTheme()
+        {
+            bool styled = false;
+            try { styled = theme is { HighContrast: false }; }
+            catch (Exception error) when (error is COMException or ArgumentException or InvalidOperationException) { }
+            help.UseHoverSkin = styled;
+            LayoutSubtitleHover(help);
+        }
 
         static TextBlock Body() => new()
         {
@@ -79,8 +130,46 @@ internal sealed partial class ShellWindow
         help.Header.Margin = new Thickness(0, 0, 0, ShellSettingsLayout.LabelGap * s);
         help.Header.Spacing = 8 * s;
         help.Button.Width = help.Button.Height = help.Icon.FontSize = 20 * s;
-        help.HoverBody.MaxWidth = help.DetailsBody.MaxWidth = 520 * s;
-        help.HoverBody.FontSize = help.DetailsBody.FontSize = ShellSettingsLayout.Label * s;
+        help.Scale = s;
+        help.DetailsBody.MaxWidth = 520 * s;
+        help.DetailsBody.FontSize = ShellSettingsLayout.Label * s;
+        LayoutSubtitleHover(help);
+    }
+
+    private static void LayoutSubtitleHover(SettingsSubtitleHelp help)
+    {
+        double s = help.Scale;
+        bool useSkin = help.UseHoverSkin;
+        if (help.AppliedHoverScale == s && help.AppliedHoverSkin == useSkin) return;
+        help.AppliedHoverScale = s;
+        help.AppliedHoverSkin = useSkin;
+
+        var hover = help.Hover;
+        var body = help.HoverBody;
+        body.MaxWidth = (SubtitleHoverWidth - (useSkin ? 2 * SubtitleHoverHorizontalPadding : 0)) * s;
+        body.FontSize = (useSkin ? 18 : ShellSettingsLayout.Label) * s;
+        if (useSkin)
+        {
+            // Style this one native presenter, not the ToolTip template or native flyout.
+            hover.Background = SubtitleHoverFill;
+            hover.BorderThickness = new Thickness(0);
+            hover.CornerRadius = new CornerRadius(10 * s);
+            hover.MaxWidth = SubtitleHoverWidth * s;
+            hover.Padding = new Thickness(SubtitleHoverHorizontalPadding * s, 10 * s,
+                SubtitleHoverHorizontalPadding * s, 10 * s);
+            body.Foreground = White;
+            body.LineHeight = 27 * s;
+            return;
+        }
+
+        // Let the original native contrast theme and tooltip defaults own the hover.
+        hover.ClearValue(Control.BackgroundProperty);
+        hover.ClearValue(Control.BorderThicknessProperty);
+        hover.ClearValue(Control.CornerRadiusProperty);
+        hover.ClearValue(FrameworkElement.MaxWidthProperty);
+        hover.ClearValue(Control.PaddingProperty);
+        body.ClearValue(TextBlock.ForegroundProperty);
+        body.ClearValue(TextBlock.LineHeightProperty);
     }
 
     private bool DismissSubtitleHelp()
