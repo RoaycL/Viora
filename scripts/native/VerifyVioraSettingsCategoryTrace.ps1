@@ -228,7 +228,7 @@ try {
                 if ((Test-Path -LiteralPath $trace) -and (Get-Item -LiteralPath $trace).Length -le 65536) {
                     Write-Host 'CATEGORY_PROBE_SCHEMA: sequence|timestamp|phase|owner|index|revision|a|b|flags|detail|receiptOrigin'
                     foreach ($line in [IO.File]::ReadAllLines($trace)) {
-                        if ($line -cnotmatch '\ACATEGORY_PROBE\|[0-9]+\|[0-9]+\|[A-Za-z]+\|(-?[0-9]+\|){6}-?[0-9]+\z') {
+                        if ($line -cnotmatch '\ACATEGORY_PROBE\|[0-9]+\|[0-9]+\|[A-Za-z]+\|(-?[0-9]+\|){7}-?[0-9]+\z') {
                             throw 'Non-probe data in the expected trace.'
                         }
                         Write-Host $line
