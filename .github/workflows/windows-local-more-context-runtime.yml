@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 2
+          fetch-depth: 8
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
@@ -25,7 +25,8 @@ jobs:
       - name: Compile clean contextual menu plus Debug-only owned verifier
         shell: pwsh
         run: |
-          if ((git rev-parse 'HEAD^').Trim() -cne '7aed65bddcbe4af816c3fa35763982962fff993b') { throw 'Not the exact old More behavior.' }
+          git merge-base --is-ancestor '7aed65bddcbe4af816c3fa35763982962fff993b' HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Missing exact contextual More product ancestor.' }
           git diff --exit-code '7aed65bddcbe4af816c3fa35763982962fff993b' HEAD -- native/windows/PlayerWindow.xaml native/windows/PlayerWindow.Bottom.cs native/windows/PlayerWindow.TracksMenu.cs native/windows/PlayerWindow.Chrome.cs native/windows/PlayerWindow.xaml.cs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
