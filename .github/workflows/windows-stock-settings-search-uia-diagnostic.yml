@@ -1,0 +1,72 @@
+name: Diagnostic-only ordinary Release Settings native UIA (isolated)
+on:
+  push:
+    branches: [native/review-ordinary-settings-search-uiadiag-4df30fa]
+    paths:
+      - .github/workflows/windows-stock-settings-search-uia-diagnostic.yml
+      - .github/proofs/VerifyStockSettingsSearchUiADiagnostic.ps1
+      - .github/proofs/WindowsExactSettingsViewport.cs
+      - .github/proofs/WindowsStockSettingsInput.cs
+permissions:
+  contents: read
+
+jobs:
+  owned-settings-uia-diagnostic:
+    if: >-
+      github.repository == 'RoaycL/Viora' &&
+      github.ref == 'refs/heads/native/review-ordinary-settings-search-uiadiag-4df30fa' &&
+      github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 4df30fa686b70852382ba8b73b1c6ab61e2cd094
+          path: .github/proofs/ordinary-candidate
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Exact unmodified self-contained ordinary x64 Release stage
+        id: stage
+        shell: pwsh
+        working-directory: .github/proofs/ordinary-candidate
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+              (git rev-parse HEAD).Trim() -cne '4df30fa686b70852382ba8b73b1c6ab61e2cd094' -or @(git status --porcelain).Count -ne 0) { throw 'Unexpected exact stage source.' }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = Join-Path $env:RUNNER_TEMP 'viora-native'
+          if (Test-Path -LiteralPath $out) { throw 'Expected fresh hosted stage.' }
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows $out --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- $out 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($report -join [Environment]::NewLine) | ConvertFrom-Json
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.signature_verification -cne 'not-verified' -or $stage.exe_file_version -cne '1.0.0.0' -or
+              $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}$'){throw 'Unexpected independently inspected stage.'}
+          Write-Output "VIORA_SETTINGS_STOCK_STAGE: exact 4df30fa686b70852382ba8b73b1c6ab61e2cd094 Release x64 1.0.0.0 unsigned tree=$($stage.tree_sha256)"
+          "tree_sha=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
+      - name: Diagnostic-only native committed text, result UIA and category focus
+        shell: pwsh
+        timeout-minutes: 6
+        env:
+          VIORA_STAGE_TREE_SHA: ${{ steps.stage.outputs.tree_sha }}
+        run: |
+          $ErrorActionPreference='Stop'
+          & powershell.exe -NoProfile -NonInteractive -Sta -File ./.github/proofs/VerifyStockSettingsSearchUiADiagnostic.ps1 -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
