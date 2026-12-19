@@ -176,7 +176,7 @@ internal sealed partial class ShellWindow
         async Task<string[]> Query(string word,int count)
         {
             if (!ReferenceEquals(FocusTarget(),search.Input)) await Click(search.Input);
-            Need(ReferenceEquals(FocusTarget(),search.Input),"Actual TextBox did not own native editing");
+            await Wait("real pointer focus reached the native TextBox", () => ReferenceEquals(FocusTarget(),search.Input));
             SettingsSearchProofInput.SelectAll(hwnd);
             if (word.Length == 0) Key(0x08);
             else SettingsSearchProofInput.CommittedText(hwnd,word);
