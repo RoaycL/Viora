@@ -1,0 +1,48 @@
+name: Prove existing system transport is reversible by real pointer and keyboard
+on:
+  push:
+    branches: [native/windows-local-more-baseline-proof]
+permissions:
+  contents: read
+jobs:
+  baseline:
+    if: github.repository == 'RoaycL/Viora' && github.event_name == 'push' && github.ref == 'refs/heads/native/windows-local-more-baseline-proof'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 951044748ffbd590720ce5198d74a5df7437820b
+          path: tools
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Compile exact pre-change WinUI behavior plus Debug-only observation
+        shell: pwsh
+        run: |
+          if ((git rev-parse 'HEAD^').Trim() -cne '869fa0e7d34e9ed34f89ac60b57423876734b6c9') { throw 'Not the exact old More behavior.' }
+          git diff --exit-code '869fa0e7d34e9ed34f89ac60b57423876734b6c9' HEAD -- native/windows/PlayerWindow.xaml native/windows/PlayerWindow.Bottom.cs native/windows/PlayerWindow.TracksMenu.cs native/windows/PlayerWindow.Chrome.cs native/windows/PlayerWindow.xaml.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test the real More control in both modes and at exact viewports
+        shell: pwsh
+        timeout-minutes: 5
+        run: powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/TestWindowsMoreBaseline.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-more-baseline-system-return
+          path: ${{ runner.temp }}/viora-local-more-baseline/
+          if-no-files-found: ignore
