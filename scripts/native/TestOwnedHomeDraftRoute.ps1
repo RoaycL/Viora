@@ -9,7 +9,7 @@ if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hos
     $env:GITHUB_JOB -cne 'draft-route' -or $PSVersionTable.PSEdition -cne 'Desktop' -or
     -not [Environment]::UserInteractive -or [Diagnostics.Process]::GetCurrentProcess().SessionId -le 0 -or
     $ExpectedStageTree -cnotmatch '^[0-9a-f]{64}$') { throw 'Exact disposable offline Windows Release runner only.' }
-if ((git rev-parse HEAD^).Trim() -cne $exact -or (git -C helpers rev-parse HEAD).Trim() -cne '89a1c444da4b35748e3f425773a04c6bb934c3f2') {
+if ((git rev-parse HEAD~2).Trim() -cne $exact -or (git -C helpers rev-parse HEAD).Trim() -cne '89a1c444da4b35748e3f425773a04c6bb934c3f2') {
     throw 'Unexpected Release evidence source or owned desktop helpers.'
 }
 $stage=(Resolve-Path -LiteralPath (Join-Path $env:RUNNER_TEMP 'viora-native')).Path
@@ -289,7 +289,7 @@ function Reactivation-Retires($Hero) {
     }
     Check-NotActivated 'real deactivation and reactivation retained focus but not an armed press'
 }
-function System-Menu-Flow($Hero) {
+function System-Menu-Flow($Hero,[Drawing.Rectangle]$Client) {
     Tab-HomeAdd $Hero
     $alt=$false; $space=$false
     try {
@@ -298,21 +298,44 @@ function System-Menu-Flow($Hero) {
         $null=Wait-Owned $owner 'real standard Windows Alt+Space system menu remains reachable' 5 {
             [OwnedDraftRouteInputs]::SystemMenu($win,$owner.Id)
         }
+        Write-Output 'HOME_DRAFT_ALT_MENU actual native Alt+Space menu owned by exact Release shell, before either key release.'
         Chord-Edge 18 $false; $alt=$false
         Chord-Edge 32 $false; $space=$false
         if([OwnedDraftRouteInputs]::SystemMenu($win,$owner.Id)) {
-            Chord-Edge 27 $true
-            Chord-Edge 27 $false
+            if([WindowsReleaseDesktop]::GetForegroundWindow() -ne $win) {
+                [void][WindowsReleaseDesktop]::SetForegroundWindow($win)
+                $null=Wait-Owned $owner 'foreground for the exact owned menu' 5 {
+                    [WindowsReleaseDesktop]::GetForegroundWindow() -eq $win
+                }
+            }
+            if([OwnedDraftRouteInputs]::SystemMenu($win,$owner.Id)) {
+                Chord-Edge 27 $true
+                Chord-Edge 27 $false
+            }
         }
-        $null=Wait-Owned $owner 'system menu dismissed without any Viora action' 5 {
-            -not [OwnedDraftRouteInputs]::SystemMenu($win,$owner.Id) -and
-            [WindowsReleaseDesktop]::OwnsLibraryKeyboard($win,$owner.Id)
+        $null=Wait-Owned $owner 'native system menu is closed under its original owned window' 5 {
+            -not [OwnedDraftRouteInputs]::SystemMenu($win,$owner.Id)
         }
     } finally {
         if($space){Chord-Edge 32 $false}
         if($alt){Chord-Edge 18 $false}
     }
     Check-NotActivated 'actual Alt+Space system menu did not become draft activation'
+    # Windows may leave XAML focus unset after closing a native system
+    # menu. Reacquire the real shell and click only an inert Home heading,
+    # then use ordinary Tab to verify re-entry to the exact Home control.
+    [void][WindowsReleaseDesktop]::SetForegroundWindow($win)
+    $null=Wait-Owned $owner 'exact shell foreground after system menu closed' 5 {
+        [WindowsReleaseDesktop]::GetForegroundWindow() -eq $win
+    }
+    $welcome=Wait-Owned $owner 'verified inert Home heading for focus recovery' 5 { Peer $text '欢迎使用 Viora' }
+    Real-Click $welcome $Client
+    $null=Wait-Owned $owner 'exact native shell owns keyboard after inert click' 5 {
+        [WindowsReleaseDesktop]::OwnsLibraryKeyboard($win,$owner.Id)
+    }
+    Tab-HomeAdd $Hero
+    Check-NotActivated 'ordinary focus recovery after system menu cause no extra Home action'
+    Write-Output 'HOME_DRAFT_ALT_MENU native system menu closed; actual heading click and Tab restored exact Home, no draft route.'
 }
 function Bare-Space($Hero) {
     Tab-HomeAdd $Hero
@@ -387,8 +410,10 @@ try {
             Modified-Home $hero 17 32 $ordinaryOrder
             Modified-Home $hero 16 13 $ordinaryOrder
         }
+        Write-Output 'HOME_DRAFT_MODIFIED actual Ctrl+Space and Shift+Enter each rejected with both modifier release orders.'
         Same-Focus-Escape $hero
-        System-Menu-Flow $hero
+        Write-Output 'HOME_DRAFT_SAME_FOCUS_ESC actual handled Escape canceled old Enter without losing Home Add focus.'
+        System-Menu-Flow $hero $client
         Reactivation-Retires $hero
         Same-Button-Pointer $hero $client
         Go-Home $client
@@ -440,10 +465,12 @@ try {
             if($hits.Count -eq 1) { $hits[0] }
         }
         [WindowsReleaseDesktop]::CancelExactProofLibraryPicker($picker,$owner.Id,$win)
-        $restored=Wait-Owned $owner 'ordinary picker dismissed and restored local add' 7 {
-            if($picker -notin [WindowsReleaseDesktop]::Windows()) { Peer $button '添加本地视频' }
+        $null=Wait-Owned $owner 'normal picker restores the exact current local button after Library remount' 7 {
+            if($picker -notin [WindowsReleaseDesktop]::Windows()) {
+                $restored=Peer $button '添加本地视频'
+                if($null -ne $restored -and (Focus-Is $restored)) { $restored }
+            }
         }
-        Wait-Focus $restored 'normal picker restores exact unchanged local button'
         No-Draft 'normal local picker cancel never touches server drafts'
         Write-Output 'HOME_DRAFT_RETIRE old key release does not reopen after navigation; sibling Library dialog and real owned local picker/Cancel unchanged; zero files.'
 

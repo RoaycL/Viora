@@ -32,8 +32,8 @@ public static class OwnedDraftRouteInputs
         uint owner;
         uint thread=GetWindowThreadProcessId(hwnd,out owner);
         var info=new GuiInfo { Size=Marshal.SizeOf(typeof(GuiInfo)) };
-        return thread!=0 && owner==pid && WindowsReleaseDesktop.GetForegroundWindow()==hwnd &&
-            GetGUIThreadInfo(thread,ref info) && (info.Flags & 8)!=0 && info.MenuOwner==hwnd;
+        return thread!=0 && owner==pid && GetGUIThreadInfo(thread,ref info) &&
+            (info.Flags & 8)!=0 && info.MenuOwner==hwnd;
     }
 
     private static void RequireScene(IntPtr hwnd, int pid, bool allowMenu=false)
@@ -45,7 +45,8 @@ public static class OwnedDraftRouteInputs
             Environment.GetEnvironmentVariable("GITHUB_REF") != "refs/heads/native/review-winui-home-draft-modified-proof-8a9" ||
             Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME") != "push" ||
             Environment.GetEnvironmentVariable("GITHUB_JOB") != "draft-route" ||
-            (!WindowsReleaseDesktop.OwnsLibraryKeyboard(hwnd, pid) && !(allowMenu && SystemMenu(hwnd,pid))))
+            (!WindowsReleaseDesktop.OwnsLibraryKeyboard(hwnd, pid) &&
+             !(allowMenu && WindowsReleaseDesktop.GetForegroundWindow()==hwnd && SystemMenu(hwnd,pid))))
             throw new InvalidOperationException("Only the exact runner and owned foreground shell may receive input.");
     }
 
