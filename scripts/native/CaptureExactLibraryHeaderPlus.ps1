@@ -30,8 +30,10 @@ if(Get-Process -Name 'Viora','Viora.Native.Windows' -ErrorAction SilentlyContinu
 $archive=(Resolve-Path -LiteralPath (Join-Path $env:RUNNER_TEMP 'viora-archived-empty-library')).Path
 $archiveManifest=Join-Path $archive 'empty-library.json'
 if((Get-Item -LiteralPath $archiveManifest).Length -gt 32768){throw 'Unexpected evidence manifest size.'}
-$reference=@(ConvertFrom-Json ([IO.File]::ReadAllText($archiveManifest)))
-if($reference.Count -ne 4){throw 'Expected exactly the two old and two baseline evidence records.'}
+$parsed=ConvertFrom-Json ([IO.File]::ReadAllText($archiveManifest))
+$reference=@($parsed)
+if($reference.Count -eq 1 -and $reference[0] -is [Array]) { $reference=$reference[0] }
+if($reference.Count -ne 4){throw "Expected four archived evidence records, received $($reference.Count). Raw type $($parsed.GetType().Name)."}
 foreach($m in $reference) {
     if($m.dpi -ne 96 -or ($m.width -notin @(1600,960)) -or
        ($m.width -eq 1600 -and $m.height -ne 900) -or ($m.width -eq 960 -and $m.height -ne 540) -or
@@ -185,6 +187,9 @@ try {
             $metrics=[ordered]@{title=(Bounds $title $client);add_server=(Bounds $add $client);empty_heading=(Bounds $empty $client);
                 local_picker=(Bounds $local $client);add_focused=$add.Current.HasKeyboardFocus;automation_name=$add.Current.Name;
                 automation_id=$add.Current.AutomationId;configured_drafts=0;local_files=0}
+            Write-Host ('VIORA_LIBRARY_CTA_RAW: {0} legacy {1}; prior {2}; new {3}; picker {4}' -f
+                $sizeLabel,(ConvertTo-Json $old[0].metrics.add_server -Compress),(ConvertTo-Json $before[0].metrics.add_server -Compress),
+                (ConvertTo-Json $metrics.add_server -Compress),(ConvertTo-Json $metrics.local_picker -Compress))
             $deltas=Check-Bounds $metrics $old[0].metrics.add_server $before[0].metrics.add_server $before[0].metrics.local_picker
             $leaf='winui-library-plus-'+$sizeLabel+'.png'
             $digest=Save-Exact $win $owner.Id $size.w $size.h $leaf
