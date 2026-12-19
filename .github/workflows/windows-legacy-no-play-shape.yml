@@ -1,0 +1,86 @@
+name: Legacy v0.17.8 no-Play component shape only
+on:
+  push:
+    branches: [native/review-windows-legacy-no-play-shape]
+    paths:
+      - .github/workflows/windows-legacy-no-play-shape.yml
+      - scripts/native/CaptureWindowsLegacyNoPlayShape.ps1
+      - scripts/native/measure_legacy_no_play_shape.py
+permissions:
+  contents: read
+  actions: read
+jobs:
+  legacy-no-play:
+    if: >-
+      github.repository == 'RoaycL/Viora' &&
+      github.ref == 'refs/heads/native/review-windows-legacy-no-play-shape' &&
+      github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: bff4dbf6e10d79bee4f220e919477af76dce3feb
+          path: stable-reference
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 078888a2807a515573db1a812bb3d429b5b0caa4
+          path: owned-art-source
+          persist-credentials: false
+      - name: Remove only the legacy Hero Play callback in the disposable component fixture
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureWindowsLegacyNoPlayShape.ps1 -Phase Prepare -Stable stable-reference -ArtworkSource owned-art-source
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.7'
+          channel: stable
+          cache: false
+      - name: Build legacy no-Play shape-only fixture
+        shell: pwsh
+        working-directory: stable-reference
+        run: |
+          flutter pub get --enforce-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          flutter build windows --release --no-pub --target lib/ci_populated_reference.dart
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Capture only the full exact owned legacy client at zero scroll
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureWindowsLegacyNoPlayShape.ps1 -Phase Capture -Stable stable-reference -ArtworkSource owned-art-source
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: legacy-v0178-no-play-component-shape-only
+          path: |
+            ${{ runner.temp }}/viora-legacy-noplay-shape/flutter-noplay-*-home-populated-*.png
+            ${{ runner.temp }}/viora-legacy-noplay-shape/legacy-noplay-capture.json
+          if-no-files-found: error
+          retention-days: 3
+  legacy-no-play-measure:
+    needs: [legacy-no-play]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          repository: RoaycL/Viora
+          run-id: '50404155398'
+          artifact-ids: '17274572060'
+          path: ${{ runner.temp }}/frozen-reviewed-play-pair
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: legacy-v0178-no-play-component-shape-only
+          path: ${{ runner.temp }}/fresh-legacy-no-play
+      - name: Measure only component geometry and unchanged artwork from original PNGs
+        run: python3 -B scripts/native/measure_legacy_no_play_shape.py "$RUNNER_TEMP/frozen-reviewed-play-pair" "$RUNNER_TEMP/fresh-legacy-no-play"
