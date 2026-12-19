@@ -12,6 +12,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+
+          fetch-depth: 3
           persist-credentials: false
       - uses: actions/setup-dotnet@v5
         with:
@@ -22,6 +24,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           git diff --exit-code 777c8bc7406ad0c57e80b20641b9f3d2f25ca940 HEAD -- native/windows/PlayerWindow.xaml native/windows/PlayerWindow.TimelineSkin.cs native/windows/PlayerWindow.Bottom.cs native/windows/PlayerWindow.xaml.cs
           if ($LASTEXITCODE -ne 0) { throw 'Unexpected product drift' }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup toolchain install 1.100.1 --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
