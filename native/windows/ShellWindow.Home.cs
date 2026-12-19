@@ -320,6 +320,71 @@ internal sealed partial class ShellWindow
         }
     }
 
+    private void QueueHomeHeroBack(FocusState state)
+    {
+        if (_root.XamlRoot is not { } root ||
+            FocusManager.GetFocusedElement(root) is not DependencyObject focused) return;
+
+        var populated = _populatedHome;
+        var welcome = _welcome;
+        (ScrollViewer Scroll, FrameworkElement Hero, Button Target) home;
+        if (populated is not null) home = populated.BackHero;
+        else if (welcome is not null) home = (welcome.Scroll, welcome.Hero, welcome.Add.Button);
+        else return;
+
+        if (!IsDescendant(focused, home.Scroll) ||
+            (IsDescendant(focused, home.Hero) && home.Scroll.VerticalOffset <= .01)) return;
+
+        // The routed key/XButton observers may cancel an old reveal, including
+        // a handled Escape. Apply only this exact Home request after they run.
+        bool StillOwned() => !_exiting && !_draftDialogOpen && !_choosingLibraryFile &&
+            _selected == ShellPage.Home && !_catalogOpen && _populatedDetail is null &&
+            ReferenceEquals(_root.XamlRoot, root) && ReferenceEquals(_populatedHome, populated) &&
+            ReferenceEquals(_welcome, welcome) && home.Scroll.IsLoaded && ReferenceEquals(home.Scroll.XamlRoot, root) &&
+            ReferenceEquals(FocusManager.GetFocusedElement(root), focused) && IsDescendant(focused, home.Scroll);
+
+        void FocusHeroAtTop()
+        {
+            if (StillOwned() && home.Scroll.VerticalOffset <= .01 && !ReferenceEquals(focused, home.Target))
+                home.Target.Focus(state);
+        }
+
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.High, () =>
+        {
+            if (!StillOwned()) return;
+#if DEBUG
+            populated?.CancelFixtureKeyboardReveal();
+#endif
+            if (home.Scroll.VerticalOffset <= .01)
+            {
+                FocusHeroAtTop();
+                return;
+            }
+
+            // As on Flutter, make the CTA reachable first. WinUI may refuse
+            // focus while the deeply scrolled Recent/Added viewport clips it.
+            void StopWaiting()
+            {
+                home.Scroll.ViewChanged -= Arrived;
+                home.Scroll.Unloaded -= Unloaded;
+            }
+            void Arrived(object? _, ScrollViewerViewChangedEventArgs args)
+            {
+                if (args.IsIntermediate) return;
+                StopWaiting();
+                DispatcherQueue.TryEnqueue(FocusHeroAtTop);
+            }
+            void Unloaded(object sender, RoutedEventArgs args) => StopWaiting();
+            home.Scroll.ViewChanged += Arrived;
+            home.Scroll.Unloaded += Unloaded;
+            if (!home.Scroll.ChangeView(null, 0, null, disableAnimation: true))
+            {
+                StopWaiting();
+                FocusHeroAtTop();
+            }
+        });
+    }
+
     private bool NavigateWelcome(DependencyObject? focused, VirtualKey key)
     {
         if (_welcome is not { } home) return false;
