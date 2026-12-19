@@ -1,0 +1,87 @@
+name: Compare ordinary active native player close (unchanged settings code path)
+on:
+  push:
+    branches: [native/windows-settings-seek-close-control-ci]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  owned-player-close:
+    if: github.repository == 'RoaycL/Viora'
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [baseline, candidate]
+    runs-on: windows-2025
+    timeout-minutes: 12
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - uses: actions/download-artifact@v8
+        with:
+          run-id: 50424167895
+          artifact-ids: 17283415492
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/viora-seek-cycle-proof
+      - name: Build exact lane with the identical close fixture
+        shell: pwsh
+        env:
+          CI_OWNED_LANE: ${{ matrix.lane }}
+        run: |
+          $product = (git rev-parse 'HEAD^').Trim()
+          $base = (git rev-parse 'HEAD^^').Trim()
+          if ($product -cne '692ce857619987e31ba06bb63dfb1abb40a61b9e' -or $base -cne 'd5cecae8d0f81067f70c5e3ee867fb8725f57fae') { throw 'Unexpected lane refs.' }
+          # Restore only the actual Settings files changed by the proof candidate.
+          $paths = @('native/windows/ShellWindow.Settings.cs','native/windows/ShellWindow.cs','native/windows/App.SubtitleSmoke.cs','scripts/native/VerifyWindowsReleaseUi.ps1')
+          if ($env:CI_OWNED_LANE -ceq 'baseline') {
+            git restore --source $base -- $paths
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } elseif ($env:CI_OWNED_LANE -cne 'candidate') { throw 'Unknown lane.' }
+          $proof = Join-Path $env:RUNNER_TEMP 'viora-seek-cycle-proof'
+          [ordered]@{ lane=$env:CI_OWNED_LANE; base=$base; candidate=$product; player=(git rev-parse HEAD:native/windows/PlayerWindow.xaml.cs).Trim() } |
+            ConvertTo-Json | Set-Content (Join-Path $proof 'identity.json') -Encoding utf8
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
+      - name: Inject the same actual Alt+F4 to the owned active player
+        shell: pwsh
+        timeout-minutes: 3
+        env:
+          VIORA_DEBUG_SETTINGS_SEEK_CYCLE: '1'
+        run: |
+          $proof = Join-Path $env:RUNNER_TEMP 'viora-seek-cycle-proof'
+          $app = Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe'
+          $stdout = Join-Path $proof 'close.out.txt'
+          $stderr = Join-Path $proof 'close.err.txt'
+          $proc = Start-Process -FilePath $app.Path -WorkingDirectory (Split-Path $app.Path) -PassThru -Wait -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+          Get-Content (Join-Path $proof 'cycle.trace.txt') -ErrorAction SilentlyContinue
+          $out = Get-Content $stdout
+          $err = Get-Content $stderr
+          $out
+          $err
+          'Owned native player process final exit=0x{0:X8}' -f $proc.ExitCode
+          if ($proc.ExitCode -ne 0 -or $err -or @($out | Where-Object { $_ -ceq 'viora_winui_ordinary_active_player_alt_f4=passed' }).Count -ne 1) {
+            throw 'The ordinary owned active local player close did not pass.'
+          }
+      - name: Preserve baseline or candidate close evidence even on failure
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ordinary-player-close-${{ matrix.lane }}
+          path: |
+            ${{ runner.temp }}/viora-seek-cycle-proof/*.txt
+            ${{ runner.temp }}/viora-seek-cycle-proof/identity.json
+          if-no-files-found: error
+          retention-days: 14
