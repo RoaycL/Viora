@@ -1,0 +1,55 @@
+name: Observe native non-clamped Detail return only
+on:
+  push:
+    branches: [native/review-windows-home-detail-return-nonclamped]
+    paths:
+      - .github/workflows/windows-detail-return-observe.yml
+      - scripts/native/ObserveWindowsNonclampedHomeReturn.ps1
+permissions:
+  contents: read
+jobs:
+  nonclamped-return:
+    if: >-
+      github.repository == 'RoaycL/Viora' &&
+      github.ref == 'refs/heads/native/review-windows-home-detail-return-nonclamped' &&
+      github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: eb76ac64fb37aee5ddd8eac6fc95867dbec5731e
+          path: winui-reference
+          persist-credentials: false
+      - name: Install scratch observation hooks only
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/ObserveWindowsNonclampedHomeReturn.ps1 -Phase Prepare -Native winui-reference
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Build exact native Debug candidate with its owned fixture
+        shell: pwsh
+        working-directory: winui-reference
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Observe actual Enter and Escape at non-clamped offsets
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/ObserveWindowsNonclampedHomeReturn.ps1 -Phase Run -Native winui-reference
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
