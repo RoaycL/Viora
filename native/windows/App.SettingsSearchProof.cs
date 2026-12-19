@@ -168,10 +168,11 @@ internal sealed partial class ShellWindow
                 File.ReadAllBytes(Path.Combine(profile,name)).SequenceEqual(before[name].Bytes)),
                 "Settings search wrote a preference at " + where);
         }
-        Need(Math.Abs(view.Search.ActualWidth - 340 * search.Scale) <= 2 &&
-            search.Input.ActualHeight > 10 && search.Input.ActualHeight <= view.Search.ActualHeight + .1,
-            "The actual editor escaped the old Settings search box");
-        Trace($"actual box {view.Search.ActualWidth:F1}x{view.Search.ActualHeight:F1}, input {search.Input.ActualWidth:F1}x{search.Input.ActualHeight:F1}");
+        await Wait("native editor measured at the actual client size", () => view.Search.ActualWidth > 100 &&
+            search.Input.ActualWidth > 50 && search.Input.ActualHeight > 10);
+        bool boxFits = Math.Abs(view.Search.ActualWidth - 340 * search.Scale) <= 2 &&
+            search.Input.ActualHeight <= view.Search.ActualHeight + .1;
+        Trace($"actual box {view.Search.ActualWidth:F2}x{view.Search.ActualHeight:F2}, input {search.Input.ActualWidth:F2}x{search.Input.ActualHeight:F2}, scale={search.Scale:F3}, fits={boxFits}");
         async Task<string[]> Query(string word,int count)
         {
             if (!ReferenceEquals(FocusTarget(),search.Input)) await Click(search.Input);
@@ -262,6 +263,7 @@ internal sealed partial class ShellWindow
         Need(_settings!.SearchView.Input.Text.Length == 0 && !_settings.SearchView.Composing,
             "The search leaked across Settings mounts");
         NoWrites("fresh Settings mount");
+        Need(boxFits,"The measured native editor did not fit the old Settings search aperture");
         Trace("actual committed Unicode (not physical IME), unchanged preference bytes/timestamps and zero write events");
         File.WriteAllText(Path.Combine(control,"result"),Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
     }
