@@ -11,6 +11,11 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
 #if DEBUG
+        if (System.Environment.GetEnvironmentVariable("VIORA_DEBUG_SETTINGS_SEEK_CYCLE") == "1")
+        {
+            RunSeekCycleSmoke();
+            return;
+        }
         var arguments = System.Environment.GetCommandLineArgs();
         if (HttpsFixtureLaunch.Requested(arguments))
         {
