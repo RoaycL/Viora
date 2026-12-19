@@ -328,7 +328,7 @@ internal sealed partial class ShellWindow
             DeactivateFixtureBackdrop(backdrop);
         }
         if (!selection.Current(entry)) return;
-        var close = new Button { Content = "返回首页" };
+        var close = LegacyDetailSurface.MakeBackAction(AppWindow.Id);
         close.Click += (_, _) => ClosePopulatedDetail();
         var below = new TextBlock { Text = entry.Kind == "Series" ? "剧集 · 只读片库" : "电影 · 只读片库" };
         var detail = selection.CanPlayDetail(entry)
