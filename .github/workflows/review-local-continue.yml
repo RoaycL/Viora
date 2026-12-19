@@ -1,0 +1,82 @@
+name: Ordinary Release local Continue and exact Library row
+on:
+  push:
+    branches: ['native/review-ordinary-continue-row-0b1f819']
+permissions:
+  contents: read
+jobs:
+  ordinary-continue:
+    runs-on: windows-2025
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { w: 960, h: 540 }
+          - { w: 1600, h: 900 }
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: false
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+      VIORA_PROOF_W: ${{ matrix.w }}
+      VIORA_PROOF_H: ${{ matrix.h }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: '0b1f819c56815be38d939309da216f9818fba2c7'
+          path: .github/proofs/ordinary-candidate
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Pin stage and verify unsigned ordinary Release
+        id: stage
+        shell: pwsh
+        working-directory: .github/proofs/ordinary-candidate
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+              (git rev-parse HEAD).Trim() -cne '0b1f819c56815be38d939309da216f9818fba2c7' -or
+              @(git status --porcelain).Count -ne 0){throw 'Unexpected exact detached product source.'}
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stagePath = Join-Path $env:RUNNER_TEMP 'viora-native'
+          if (Test-Path -LiteralPath $stagePath) { throw 'Expected a fresh offline Release stage.' }
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $stagePath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows $stagePath --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- $stagePath 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($report -join [System.Environment]::NewLine) | ConvertFrom-Json
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.signature_verification -cne 'not-verified' -or $stage.exe_file_version -cne '1.0.0.0' -or
+              $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Unexpected exact ordinary Release stage.' }
+          Write-Output "VIORA_FOCUS_PROOF_STAGE: exact 0b1f819c56815be38d939309da216f9818fba2c7 Release x64 $($stage.exe_file_version) unsigned tree=$($stage.tree_sha256)"
+          "tree_sha=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
+      - name: Ensure disposable interactive display contains the exact case, no user desktop
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          if($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or [Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0){throw 'Expected hosted interactive session.'}
+          Add-Type -AssemblyName System.Windows.Forms
+          $area=[Windows.Forms.Screen]::PrimaryScreen.Bounds
+          if($area.Width -lt ([int]$env:VIORA_PROOF_W+40) -or $area.Height -lt ([int]$env:VIORA_PROOF_H+90)){
+              $resolution=Get-Command Set-DisplayResolution -ErrorAction SilentlyContinue
+              if($null -ne $resolution){ Set-DisplayResolution -Width 1920 -Height 1080 -Force | Out-Host; Start-Sleep -Seconds 1 }
+          }
+          Write-Host "Hosted desktop: $([Windows.Forms.Screen]::PrimaryScreen.Bounds); required client $($env:VIORA_PROOF_W)x$($env:VIORA_PROOF_H)"
+      - name: Ordinary Continue real frames, exact stored position, fullscreen return and same focused row
+        shell: pwsh
+        env:
+          VIORA_STAGE_TREE_SHA: ${{ steps.stage.outputs.tree_sha }}
+        run: |
+          $ErrorActionPreference='Stop'
+          & ./.github/proofs/VerifyOwnedOrdinaryFullscreenFocus.ps1 -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA
+          if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
