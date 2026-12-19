@@ -1,0 +1,78 @@
+name: Windows subtitle InfoTip hover presenter candidate (isolated)
+
+on:
+  push:
+    branches: [native/review-settings-infotip-hover-style-50073abf]
+    paths:
+      - .github/workflows/windows-settings-infotip-hover-style.yml
+      - scripts/native/CaptureWindowsSettingsPair.ps1
+      - scripts/native/WindowsSettingsPairProof.cs
+      - scripts/native/WindowsTipPairCapture.cs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: viora-settings-infotip-hover-style
+  cancel-in-progress: true
+
+jobs:
+  settings-infotip-hover-style:
+    if: >-
+      github.repository == 'RoaycL/Viora' &&
+      github.ref == 'refs/heads/native/review-settings-infotip-hover-style-50073abf' &&
+      github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 50073abfa063ccdfc05f2559d1520d58e695a9f9
+          path: winui-reference
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 951044748ffbd590720ce5198d74a5df7437820b
+          path: verified-capture-tools
+          persist-credentials: false
+      - name: Inject only Settings routing and read-only proof observers into disposable pinned build dirs
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureWindowsSettingsPair.ps1 -Phase Prepare -Native winui-reference -Tools verified-capture-tools
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Build exact WinUI Settings with standalone fixture observer
+        shell: pwsh
+        working-directory: winui-reference
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Capture true native pointer-opened InfoTip at both exact viewports
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureWindowsSettingsPair.ps1 -Phase Capture -Native winui-reference -Tools verified-capture-tools
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v6
+        if: success()
+        with:
+          name: viora-windows-subtitle-infotip-hover-style
+          path: |
+            ${{ runner.temp }}/viora-settings-pair-evidence/*-settings-playback-*.png
+            ${{ runner.temp }}/viora-settings-pair-evidence/settings-playback-capture.json
+          if-no-files-found: error
+          retention-days: 3
