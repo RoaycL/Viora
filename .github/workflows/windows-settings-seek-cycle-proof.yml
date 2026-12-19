@@ -1,0 +1,98 @@
+name: Windows one-button seek row and local playback proof
+on:
+  push:
+    branches: [native/windows-settings-seek-cycle-diagnostic-ci]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  windows-seek-cycle:
+    if: github.repository == 'RoaycL/Viora'
+    runs-on: windows-2025
+    timeout-minutes: 23
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - uses: actions/download-artifact@v8
+        with:
+          run-id: 50424167895
+          artifact-ids: 17283415492
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/viora-seek-cycle-proof
+      - name: Verify exact ancestry and build WinUI with the pinned runtime
+        id: winui_debug
+        shell: pwsh
+        run: |
+          $proof = Join-Path $env:RUNNER_TEMP 'viora-seek-cycle-proof'
+          $base = (git rev-parse 'HEAD^^').Trim()
+          $product = (git rev-parse 'HEAD^').Trim()
+          if ($base -cne 'd5cecae8d0f81067f70c5e3ee867fb8725f57fae' -or $product -cne '692ce857619987e31ba06bb63dfb1abb40a61b9e') { throw 'Unexpected Settings proof identity.' }
+          [ordered]@{ head = $env:GITHUB_SHA; product = $product; base = $base; runner = $env:RUNNER_ENVIRONMENT } |
+            ConvertTo-Json | Set-Content (Join-Path $proof 'identity.json') -Encoding utf8
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64 2>&1 |
+            Tee-Object -FilePath (Join-Path $proof 'build.txt')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preserve the Rust/C sharp seek and import contracts
+        shell: pwsh
+        run: |
+          $proof = Join-Path $env:RUNNER_TEMP 'viora-seek-cycle-proof'
+          $rust = 'native/core/target/release/viora_core.dll'
+          dotnet run --file native/windows/tests/VerifySeek.cs -- native/fixtures/playback-contract-v1.json $rust 2>&1 |
+            Tee-Object -FilePath (Join-Path $proof 'seek-contract.txt')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --file native/windows/tests/VerifySeekImport.cs -- $rust 2>&1 |
+            Tee-Object -FilePath (Join-Path $proof 'import-contract.txt')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise the real Settings button and four live native seek intervals
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          VIORA_DEBUG_SETTINGS_SEEK_CYCLE: '1'
+        run: |
+          $proof = Join-Path $env:RUNNER_TEMP 'viora-seek-cycle-proof'
+          $app = Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe'
+          $stdout = Join-Path $proof 'cycle.out.txt'
+          $stderr = Join-Path $proof 'cycle.err.txt'
+          $proc = Start-Process -FilePath $app.Path -WorkingDirectory (Split-Path $app.Path) -PassThru -Wait -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+          $lines = Get-Content -LiteralPath $stdout
+          $lines
+          $errors = Get-Content -LiteralPath $stderr
+          $errors
+          Get-Content -LiteralPath (Join-Path $proof 'cycle.trace.txt') -ErrorAction SilentlyContinue
+          'Owned WinUI exit={0} hex=0x{0:X8}' -f $proc.ExitCode
+          if ($proc.ExitCode -ne 0 -or $errors -or
+              @($lines | Where-Object { $_ -clike 'VIORA_REAL_SEEK_CYCLE 1600x900:*' }).Count -ne 1 -or
+              @($lines | Where-Object { $_ -clike 'VIORA_REAL_SEEK_CYCLE 960x540:*' }).Count -ne 1 -or
+              @($lines | Where-Object { $_ -ceq 'viora_winui_owned_seek_cycle=passed' }).Count -ne 1) {
+            throw 'Missing exact two-size seek and lifecycle results.'
+          }
+      - name: Preserve the existing default subtitle behavior
+        shell: pwsh
+        if: ${{ !cancelled() && steps.winui_debug.outcome == 'success' }}
+        run: |
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifySubtitles.cs -- native/core/target/release/viora_core.dll --window $app
+      - name: Keep captured runner evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-seek-cycle-proof
+          path: |
+            ${{ runner.temp }}/viora-seek-cycle-proof/*.txt
+            ${{ runner.temp }}/viora-seek-cycle-proof/identity.json
+          if-no-files-found: error
+          retention-days: 14
