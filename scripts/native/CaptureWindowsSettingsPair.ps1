@@ -177,7 +177,20 @@ function Save-OwnedSettingsPair([Diagnostics.Process]$Owner, [string]$Title, [st
         if (-not $client.Contains($client.Left+$parkX,$client.Top+$ay) -or
             -not $client.Contains($client.Left+$ax,$client.Top+$ay)) { throw 'Unsafe InfoTip pointer targets.' }
         [WindowsReleaseDesktop]::PointAtLibraryRow($win,$Owner.Id,$client.Left+$parkX,$client.Top+$ay)
-        Start-Sleep -Milliseconds 260
+        $closedReq=Join-Path $Temp "$Renderer-settings-closed-request-$sizeTag"
+        $closedDone=Join-Path $Temp "$Renderer-settings-closed-$sizeTag"
+        [IO.File]::WriteAllText($closedReq,'owned-pointer-outside-anchor')
+        $closedClock=[Diagnostics.Stopwatch]::StartNew()
+        while (-not (Test-Path -LiteralPath $closedDone -PathType Leaf)) {
+            if ($Owner.HasExited -or $closedClock.Elapsed.TotalSeconds -gt 5) {
+                throw "No independent closed presenter state: $Renderer $sizeTag."
+            }
+            Start-Sleep -Milliseconds 35
+        }
+        $closedState=([IO.File]::ReadAllText($closedDone)|ConvertFrom-Json)
+        if ($closedState.pid -ne $Owner.Id -or $closedState.width -ne $size.w -or $closedState.height -ne $size.h -or
+            $closedState.dpi -ne 96 -or $closedState.visibleKnownText) { throw 'Actual closed presenter identity failed.' }
+        Start-Sleep -Milliseconds 200
         $closed=[WindowsTipPairCapture]::Capture($win,$Owner.Id,$size.w,$size.h,$false)
         $opened=$null
         try {
@@ -198,9 +211,36 @@ function Save-OwnedSettingsPair([Diagnostics.Process]$Owner, [string]$Title, [st
                 [Math]::Abs($hover.anchor.x-$state.anchor.x) -gt .5 -or [Math]::Abs($hover.anchor.y-$state.anchor.y) -gt .5) {
                 throw 'Reproduced hover does not own the same true subtitle anchor/state.'
             }
-            Start-Sleep -Milliseconds 220
-            $opened=[WindowsTipPairCapture]::Capture($win,$Owner.Id,$size.w,$size.h,$true)
-            $change=[WindowsTipPairCapture]::Diff($closed,$opened,$ax,$ay)
+            Write-Host ("VIORA_SETTINGS_INFOTIP_OBSERVED: " + ([ordered]@{ renderer=$Renderer; size=$sizeTag;
+                x=$ax; y=$ay; body=$hover.body; knownOpen=$true }|ConvertTo-Json -Depth 5 -Compress))
+            # Read-only settle of the same genuine hover. Retain every pixel threshold,
+            # original owner and fixed mouse position; never reopen or send another event.
+            $frames=[Diagnostics.Stopwatch]::StartNew()
+            $change=$null; $reason='no observed frame'
+            do {
+                Start-Sleep -Milliseconds 150
+                $opened=[WindowsTipPairCapture]::Capture($win,$Owner.Id,$size.w,$size.h,$true)
+                try { $change=[WindowsTipPairCapture]::Diff($closed,$opened,$ax,$ay) }
+                catch {
+                    $reason=$_.Exception.GetBaseException().Message
+                    $opened.Dispose(); $opened=$null
+                }
+            } while ($null -eq $change -and $frames.Elapsed.TotalMilliseconds -lt 1350)
+            if ($null -eq $change) { throw "Same hover had no qualifying pixel frame: $Renderer $sizeTag; $reason" }
+            $stillReq=Join-Path $Temp "$Renderer-settings-still-open-request-$sizeTag"
+            $still=Join-Path $Temp "$Renderer-settings-still-open-$sizeTag"
+            [IO.File]::WriteAllText($stillReq,'witness-same-open-after-screen-capture')
+            $readback=[Diagnostics.Stopwatch]::StartNew()
+            while (-not (Test-Path -LiteralPath $still -PathType Leaf)) {
+                if ($Owner.HasExited -or $readback.Elapsed.TotalMilliseconds -gt 2200) {
+                    throw "Tooltip could not be independently confirmed open after its pixel capture: $Renderer $sizeTag."
+                }
+                Start-Sleep -Milliseconds 35
+            }
+            $observed=([IO.File]::ReadAllText($still)|ConvertFrom-Json)
+            if($observed.pid -ne $Owner.Id -or $observed.width -ne $size.w -or
+               $observed.height -ne $size.h -or $observed.dpi -ne 96 -or -not $observed.visibleKnownText -or
+               $observed.nativeAlternateOpen) { throw 'Exact popup confirmation was lost after capture.' }
             $png="$Renderer-settings-playback-$sizeTag.png"
             $path=Join-Path $out $png
             $opened.Save($path,[Drawing.Imaging.ImageFormat]::Png)
@@ -229,6 +269,7 @@ try {
         @{ renderer='flutter'; file='Viora.exe'; dir=$legacyBuild; title='Viora'; sha=$legacySha },
         @{ renderer='winui'; file='Viora.Native.Windows.exe'; dir=$nativeBuild; title='Viora owned Settings parity'; sha=$nativeSha }
     )
+    $failures=[Collections.Generic.List[string]]::new()
     foreach ($case in $cases) {
         $tag = $case.renderer
         $profile = Join-Path $sync "$tag-profile"
@@ -246,9 +287,14 @@ try {
             Wait-OwnedProof $process (Join-Path $temp "$tag-settings-confirmed") 6
             [void]$process.CloseMainWindow()
             [void]$process.WaitForExit(3000)
+        } catch {
+            $failures.Add(($tag + ': ' + $_.Exception.GetBaseException().Message))
+            Write-Host "VIORA_SETTINGS_INFOTIP_UNVERIFIED: $tag $($_.Exception.GetBaseException().Message)"
         } finally { $owned.Dispose() }
     }
-    if ($manifest.Count -ne 4) { throw 'Expected one exact opened hover screenshot per renderer and size.' }
+    if ($manifest.Count -ne 4 -or $failures.Count -ne 0) {
+        throw ('Expected both exact opened hovers at both sizes; ' + ($failures -join ' | '))
+    }
     $evidence = [ordered]@{ scope='actual opened subtitle InfoTip on Playback Settings; neutral Auto selection';
         production_route=$true; application_hooks='isolated selection and observation only';
         real_media_or_accounts=$false; install_or_release=$false;

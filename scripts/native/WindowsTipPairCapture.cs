@@ -280,7 +280,8 @@ public static class WindowsTipPairCapture
             int n; colors.TryGetValue(next.ToArgb(), out n); colors[next.ToArgb()] = n + 1;
         }
         if (count < 500 || r - l < 35 || b - t < 15 || colors.Count == 0)
-            throw new InvalidOperationException("A painted hover overlay is not independently corroborated by changes near the anchor.");
+            throw new InvalidOperationException("A painted hover overlay is not independently corroborated: changed=" +
+                count + "; w=" + (r - l + 1) + "; h=" + (b - t + 1) + "; flatColors=" + colors.Count + ".");
         int dominant = 0, frequency = 0;
         foreach (var item in colors)
             if (item.Value > frequency) { dominant = item.Key; frequency = item.Value; }

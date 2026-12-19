@@ -105,7 +105,6 @@ void observeSettings(
           'neutralChoice': true, 'panel': p, 'subtitle': s, 'anchor': anchor, 'width': w, 'height': h, 'dpi': 96,
         });
       }
-      if (!file('flutter-settings-hover-request-${entry.key}').existsSync()) continue;
       const expected = '片子里有这种语言时起播自动选上，内封字幕优先；没有就沿用片源默认的字幕';
       final bodies = <RenderBox>[];
       void visitBody(Element child) {
@@ -120,12 +119,25 @@ void observeSettings(
       }
       final root = WidgetsBinding.instance.rootElement;
       root?.visitChildren(visitBody);
-      if (bodies.length != 1) continue;
+      final closedFile = 'flutter-settings-closed-${entry.key}';
+      if (!file(closedFile).existsSync() &&
+          file('flutter-settings-closed-request-${entry.key}').existsSync() && bodies.isEmpty) {
+        signal(closedFile, {'pid': pid, 'width': w, 'height': h, 'dpi': 96, 'visibleKnownText': false});
+      }
+      if (!file(closedFile).existsSync() ||
+          !file('flutter-settings-hover-request-${entry.key}').existsSync() || bodies.length != 1) continue;
       final body = bounds(bodies.single);
       if (body['y']! + body['height']! >= anchor['y']! + anchor['height']!) continue;
-      signal('flutter-settings-hover-${entry.key}', {
-        'pid': pid, 'width': w, 'height': h, 'dpi': 96, 'anchor': anchor, 'body': body,
-        'visibleKnownText': true, 'nativeAlternateOpen': false,
+      final openFile = 'flutter-settings-hover-${entry.key}';
+      if (!file(openFile).existsSync()) {
+        signal(openFile, {
+          'pid': pid, 'width': w, 'height': h, 'dpi': 96, 'anchor': anchor, 'body': body,
+          'visibleKnownText': true, 'nativeAlternateOpen': false,
+        });
+      }
+      if (!file('flutter-settings-still-open-request-${entry.key}').existsSync()) continue;
+      signal('flutter-settings-still-open-${entry.key}', {
+        'pid': pid, 'width': w, 'height': h, 'dpi': 96, 'visibleKnownText': true, 'nativeAlternateOpen': false,
       });
       pending.remove(entry.key);
 

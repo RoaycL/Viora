@@ -117,15 +117,29 @@ internal sealed partial class ShellWindow
                 subtitle = new { x = top.X, y = top.Y, width = row.Options.ActualWidth, height = bottom - top.Y },
                 width, height, dpi = 96
             }));
-            await Wait(() => File.Exists(Path.Combine(profile, "winui-settings-hover-request-" + size)) &&
-                State() && AppWindow.ClientSize.Width == width && AppWindow.ClientSize.Height == height &&
-                help.Hover.IsOpen && !help.Details.IsOpen && help.HoverBody.ActualWidth > 0 &&
-                help.HoverBody.ActualHeight > 0);
+            bool InViewport() => State() && AppWindow.ClientSize.Width == width &&
+                AppWindow.ClientSize.Height == height;
+            bool Open() => InViewport() && help.Hover.IsOpen && !help.Details.IsOpen &&
+                help.HoverBody.ActualWidth > 0 && help.HoverBody.ActualHeight > 0;
+            await Wait(() => File.Exists(Path.Combine(profile, "winui-settings-closed-request-" + size)) &&
+                InViewport() && !help.Hover.IsOpen && !help.Details.IsOpen);
+            Signal("winui-settings-closed-" + size, JsonSerializer.Serialize(new
+            {
+                pid = Environment.ProcessId, width, height, dpi = 96, visibleKnownText = false,
+            }));
+            await Wait(() => File.Exists(Path.Combine(profile, "winui-settings-hover-request-" + size)) && Open());
             Signal("winui-settings-hover-" + size, JsonSerializer.Serialize(new
             {
                 pid = Environment.ProcessId, width, height, dpi = 96, anchor = Bounds(help.Button),
                 body = new { width = help.HoverBody.ActualWidth, height = help.HoverBody.ActualHeight },
                 shell = new { width = help.Hover.ActualWidth, height = help.Hover.ActualHeight },
+                visibleKnownText = help.HoverBody.Text == SubtitleHelpText,
+                nativeAlternateOpen = help.Details.IsOpen
+            }));
+            await Wait(() => File.Exists(Path.Combine(profile, "winui-settings-still-open-request-" + size)) && Open());
+            Signal("winui-settings-still-open-" + size, JsonSerializer.Serialize(new
+            {
+                pid = Environment.ProcessId, width, height, dpi = 96,
                 visibleKnownText = help.HoverBody.Text == SubtitleHelpText,
                 nativeAlternateOpen = help.Details.IsOpen
             }));
