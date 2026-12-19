@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 4
+          fetch-depth: 5
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
@@ -30,7 +30,7 @@ jobs:
         shell: pwsh
         run: |
           $origin = '4df30fa686b70852382ba8b73b1c6ab61e2cd094'
-          if ((git rev-parse HEAD~3).Trim() -cne $origin) { throw 'Unexpected exact product parent.' }
+          if ((git rev-parse HEAD~4).Trim() -cne $origin) { throw 'Unexpected exact product parent.' }
           git diff --exit-code $origin HEAD -- native/windows native/core assets
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch

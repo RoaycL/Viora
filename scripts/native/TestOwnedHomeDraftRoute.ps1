@@ -9,7 +9,7 @@ if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hos
     $env:GITHUB_JOB -cne 'draft-route' -or $PSVersionTable.PSEdition -cne 'Desktop' -or
     -not [Environment]::UserInteractive -or [Diagnostics.Process]::GetCurrentProcess().SessionId -le 0 -or
     $ExpectedStageTree -cnotmatch '^[0-9a-f]{64}$') { throw 'Exact disposable offline Windows Release runner only.' }
-if ((git rev-parse HEAD~3).Trim() -cne $exact -or (git -C helpers rev-parse HEAD).Trim() -cne '89a1c444da4b35748e3f425773a04c6bb934c3f2') {
+if ((git rev-parse HEAD~4).Trim() -cne $exact -or (git -C helpers rev-parse HEAD).Trim() -cne '89a1c444da4b35748e3f425773a04c6bb934c3f2') {
     throw 'Unexpected Release evidence source or owned desktop helpers.'
 }
 $stage=(Resolve-Path -LiteralPath (Join-Path $env:RUNNER_TEMP 'viora-native')).Path
@@ -51,18 +51,18 @@ $text=[Windows.Automation.ControlType]::Text
 $edit=[Windows.Automation.ControlType]::Edit
 $combo=[Windows.Automation.ControlType]::ComboBox
 $exe=Join-Path $stage 'Viora.Native.Windows.exe'
-function Wait-Owned($Owner,[string]$Label,[int]$Seconds,[scriptblock]$Read) {
+function Wait-Owned($Owner,[string]$StageName,[int]$Seconds,[scriptblock]$Read) {
     $clock=[Diagnostics.Stopwatch]::StartNew()
     while($clock.Elapsed.TotalSeconds -lt $Seconds) {
         $Owner.Refresh()
-        if($Owner.HasExited) { throw "Owned shell exited before $Label." }
+        if($Owner.HasExited) { throw "Owned shell exited before $StageName." }
         $value=& $Read
         if($value) { return $value }
         Start-Sleep -Milliseconds 85
     }
     $focus=[Windows.Automation.AutomationElement]::FocusedElement
     $at=if($null -ne $focus -and $focus.Current.ProcessId -eq $Owner.Id){$focus.Current.Name}else{'not owned'}
-    throw "Timed out: $Label (focus=$at)."
+    throw "Timed out: $StageName (focus=$at)."
 }
 function Native-Peer($Root,$Kind,[string]$Name,[int]$OwnerPid) {
     $query=[Windows.Automation.AndCondition]::new([Windows.Automation.Condition[]]@(
@@ -206,7 +206,7 @@ try {
         Wait-Focus $add 'exact Add before deliberate synthetic save'
         [WindowsReleaseDesktop]::ActivateFocusedLibraryItem($win,$owner.Id)
         Draft-Modal
-        $label='viorademo'
+        $draftLabel='viorademo'
         $name=Wait-Owned $owner 'actual display name field' 6 { Field-Peer $edit '显示名称' }
         $kind=Wait-Owned $owner 'actual server type field' 6 { Field-Peer $combo '服务器类型' }
         if ($null -eq $kind) { throw 'Server type missing.' }
@@ -217,7 +217,7 @@ try {
             $null=Wait-Owned $owner 'native typed synthetic label' 5 {
                 $actualField=Field-Peer $edit '显示名称'
                 $current=$actualField.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
-                $current.Current.Value -ceq $label
+                $current.Current.Value -ceq $draftLabel
             }
         } catch {
             $current=(Field-Peer $edit '显示名称').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
@@ -228,12 +228,12 @@ try {
         $save=Wait-Owned $owner 'actual explicit save draft' 5 { Peer $button '保存草稿' }
         No-Draft 'typing synthetic label, before clicking save'
         Real-Click $save $client
-        $rowName="编辑服务器草稿：$label  ·  Emby  ·  未连接"
+        $rowName="编辑服务器草稿：$draftLabel  ·  Emby  ·  未连接"
         $row=Wait-Owned $owner 'real offline draft row after explicit save' 8 { Peer $button $rowName }
         Wait-Focus $row 'save focuses the exact newly persisted offline draft'
         $found=@(Existing-Draft)
         if($found.Count -ne 1) { throw 'Expected exactly one host-owned persistent draft file.' }
-        $file=$found[0]; $hash=Validate-OnlyDraft $file $label
+        $file=$found[0]; $hash=Validate-OnlyDraft $file $draftLabel
         Write-Output ('HOME_DRAFT_SAVE actual row Offline; persisted one type + synthetic display name; PID={0}' -f $firstPid)
         Close-Verified $first
     } finally { $first.Dispose() }
@@ -249,7 +249,7 @@ try {
         foreach($size in @(@{w=960;h=540},@{w=1600;h=900})) {
             $client=Set-Viewport $size.w $size.h
             $row=Wait-Owned $owner 'normal restarted process renders exact persisted offline row' 8 { Peer $button $rowName }
-            if(-not $row.Current.IsEnabled -or (Validate-OnlyDraft $file $label) -cne $hash) {
+            if(-not $row.Current.IsEnabled -or (Validate-OnlyDraft $file $draftLabel) -cne $hash) {
                 throw 'Offline row was not available or reopened draft bytes changed.'
             }
             Write-Output ('HOME_DRAFT_REOPEN {0}x{1} actual persisted row Offline, unchanged bytes; PID={2}' -f $size.w,$size.h,$owner.Id)
