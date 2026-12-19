@@ -1,0 +1,92 @@
+name: Viora Detail Back repro (isolated)
+
+on:
+  push:
+    branches: [native/review-windows-detail-back-62-repro]
+    paths:
+      - .github/workflows/windows-paired-detail-shape.yml
+      - scripts/native/CaptureWindowsDetailShape.ps1
+      - scripts/native/windows_legacy_detail_shape.dart
+      - scripts/native/WindowsDetailShapeProof.cs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: viora-detail-back-62-repro
+  cancel-in-progress: true
+
+jobs:
+  detail-shape:
+    if: >-
+      github.repository == 'RoaycL/Viora' &&
+      github.ref == 'refs/heads/native/review-windows-detail-back-62-repro' &&
+      github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: bff4dbf6e10d79bee4f220e919477af76dce3feb
+          path: stable-reference
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 0ed671ad8e63df7ad101809c3746735494326dda
+          path: winui-reference
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 951044748ffbd590720ce5198d74a5df7437820b
+          path: verified-capture-tools
+          persist-credentials: false
+      - name: Inject only owned detail shape harnesses into disposable pinned build dirs
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureWindowsDetailShape.ps1 -Phase Prepare -Stable stable-reference -Native winui-reference -Tools verified-capture-tools
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.7'
+          channel: stable
+          cache: false
+      - name: Build v0.17.8 DetailLayout with the known owned synthetic data
+        shell: pwsh
+        working-directory: stable-reference
+        run: |
+          flutter pub get --enforce-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          flutter build windows --release --no-pub --target lib/ci_detail_shape_reference.dart
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Build exact native DetailSurface without installing
+        shell: pwsh
+        working-directory: winui-reference
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Capture the owned detail title, neutral action and identical JPEG at both exact client sizes
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureWindowsDetailShape.ps1 -Phase Capture -Stable stable-reference -Native winui-reference -Tools verified-capture-tools
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compare the focus band to the pinned historical baseline
+        shell: pwsh
+        run: |
+          python -B scripts/native/MeasureDetailBackPixels.py "$env:RUNNER_TEMP/viora-detail-shape-evidence"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
