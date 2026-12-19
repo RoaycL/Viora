@@ -60,11 +60,11 @@ public static class OwnedDraftRouteInputs
 
     public static void TypeSyntheticLabel(IntPtr hwnd, int pid)
     {
-        foreach (char ch in "Viora 草稿样例")
+        foreach (char ch in "VIORADEMO")
         {
-            var down=new Input { Type=1, Scan=ch, Flags=4 };
-            var up=new Input { Type=1, Scan=ch, Flags=6 };
-            Send(hwnd,pid,new[] { down, up },new[] { up });
+            ushort vk=(ushort)ch;
+            Send(hwnd,pid,new[] { Key(vk,false), Key(vk,true) },new[] { Key(vk,true) });
+            System.Threading.Thread.Sleep(22);
         }
     }
 }

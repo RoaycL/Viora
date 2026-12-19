@@ -9,7 +9,7 @@ if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hos
     $env:GITHUB_JOB -cne 'draft-route' -or $PSVersionTable.PSEdition -cne 'Desktop' -or
     -not [Environment]::UserInteractive -or [Diagnostics.Process]::GetCurrentProcess().SessionId -le 0 -or
     $ExpectedStageTree -cnotmatch '^[0-9a-f]{64}$') { throw 'Exact disposable offline Windows Release runner only.' }
-if ((git rev-parse HEAD~2).Trim() -cne $exact -or (git -C helpers rev-parse HEAD).Trim() -cne '89a1c444da4b35748e3f425773a04c6bb934c3f2') {
+if ((git rev-parse HEAD~3).Trim() -cne $exact -or (git -C helpers rev-parse HEAD).Trim() -cne '89a1c444da4b35748e3f425773a04c6bb934c3f2') {
     throw 'Unexpected Release evidence source or owned desktop helpers.'
 }
 $stage=(Resolve-Path -LiteralPath (Join-Path $env:RUNNER_TEMP 'viora-native')).Path
@@ -206,16 +206,24 @@ try {
         Wait-Focus $add 'exact Add before deliberate synthetic save'
         [WindowsReleaseDesktop]::ActivateFocusedLibraryItem($win,$owner.Id)
         Draft-Modal
-        $label='Viora 草稿样例'
+        $label='viorademo'
         $name=Wait-Owned $owner 'actual display name field' 6 { Field-Peer $edit '显示名称' }
         $kind=Wait-Owned $owner 'actual server type field' 6 { Field-Peer $combo '服务器类型' }
         if ($null -eq $kind) { throw 'Server type missing.' }
         Real-Click $name $client
         Wait-Focus $name 'actual display-name input focus'
         [OwnedDraftRouteInputs]::TypeSyntheticLabel($win,$owner.Id)
-        $null=Wait-Owned $owner 'native committed synthetic label' 5 {
-            $current=$name.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
-            $current.Current.Value -ceq $label
+        try {
+            $null=Wait-Owned $owner 'native typed synthetic label' 5 {
+                $actualField=Field-Peer $edit '显示名称'
+                $current=$actualField.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+                $current.Current.Value -ceq $label
+            }
+        } catch {
+            $current=(Field-Peer $edit '显示名称').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+            $value=[string]$current.Current.Value
+            $units=($value.ToCharArray() | ForEach-Object { '{0:X4}' -f [int]$_ }) -join ' '
+            throw "Fixed hosted label was not received, length=$($value.Length), code units=$units. $_"
         }
         $save=Wait-Owned $owner 'actual explicit save draft' 5 { Peer $button '保存草稿' }
         No-Draft 'typing synthetic label, before clicking save'
