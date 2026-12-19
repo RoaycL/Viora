@@ -1,0 +1,299 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.System;
+using Windows.UI;
+using Windows.UI.Text;
+using ShapePath = Microsoft.UI.Xaml.Shapes.Path;
+using ThemeSettings = Microsoft.UI.System.ThemeSettings;
+
+namespace Viora.WinUI;
+
+internal sealed partial class ShellWindow
+{
+    private sealed class NavigationRow(ShellPage page, Button button, TextBlock label, StackPanel content,
+        Grid iconSlot, ShapePath icon, Viewbox glyph, ScaleTransform scale)
+    {
+        internal ShellPage Page { get; } = page;
+        internal Button Button { get; } = button;
+        internal TextBlock Label { get; } = label;
+        internal StackPanel Content { get; } = content;
+        internal Grid IconSlot { get; } = iconSlot;
+        internal ShapePath Icon { get; } = icon;
+        internal Viewbox Glyph { get; } = glyph;
+        internal ScaleTransform Scale { get; } = scale;
+        internal bool Hovered { get; set; }
+    }
+
+    private static readonly SolidColorBrush ChromeBackground = Brush(ShellLayout.Background);
+    private static readonly SolidColorBrush ChromeGlass = Brush(ShellLayout.Glass);
+    // The Flutter glass has a white highlight within the top 2% of the rail.
+    // Combine that highlight and base tint in a single static, blur-free brush.
+    private static readonly LinearGradientBrush CollapsedRailGlass = new()
+    {
+        StartPoint = new Windows.Foundation.Point(.5, 0), EndPoint = new Windows.Foundation.Point(.5, 1),
+        GradientStops = new GradientStopCollection
+        {
+            new() { Color = Argb(0x31FFFFFF), Offset = 0 },
+            new() { Color = Argb(ShellLayout.Glass), Offset = .02 },
+            new() { Color = Argb(ShellLayout.Glass), Offset = 1 },
+        },
+    };
+    private static readonly SolidColorBrush ChromeBorder = Brush(ShellLayout.GlassBorder);
+    private static readonly SolidColorBrush RailOpen = Brush(ShellLayout.RailOpen);
+    private static readonly SolidColorBrush RailSelected = Brush(ShellLayout.RailSelected);
+    private static readonly SolidColorBrush RailIdleInk = Brush(ShellLayout.RailIdleInk);
+    private static readonly SolidColorBrush RailFocusInk = Brush(ShellLayout.RailFocusInk);
+    private static readonly SolidColorBrush SearchIdle = Brush(ShellLayout.SearchIdle);
+    private static readonly SolidColorBrush SearchSelected = Brush(ShellLayout.SearchSelected);
+    private static readonly SolidColorBrush SearchIdleInk = Brush(ShellLayout.SearchIdleInk);
+    private static readonly FontFamily ChromeBold = new("ms-appx:///Assets/Fonts/MiSans-700.ttf#MiSans");
+
+    private readonly Border _rail = new() { HorizontalAlignment = HorizontalAlignment.Left };
+    private readonly Border _railShade = new() { IsHitTestVisible = false, Visibility = Visibility.Collapsed };
+    private readonly StackPanel _pages = new();
+    private readonly List<(ShellPage Page, Button Button, NavigationRow Visual)> _nav = [];
+    private readonly StackPanel _logoRow = new() { Orientation = Orientation.Horizontal };
+    private readonly Grid _logoSlot = new();
+    private readonly Border _logo = new() { HorizontalAlignment = HorizontalAlignment.Center };
+    private readonly TextBlock _logoWordmark = new()
+    {
+        Text = "Viora", FontFamily = ChromeBold, FontWeight = new() { Weight = 800 },
+        Foreground = White, VerticalAlignment = VerticalAlignment.Center, CharacterSpacing = 17,
+    };
+    private readonly Border _railRule = new() { HorizontalAlignment = HorizontalAlignment.Left };
+    private readonly StackPanel _top = new()
+    {
+        Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
+        VerticalAlignment = VerticalAlignment.Top,
+    };
+    private readonly Border _clockPill = new() { VerticalAlignment = VerticalAlignment.Center };
+    private readonly TextBlock _clock = new() { VerticalAlignment = VerticalAlignment.Center };
+    private readonly Button _search = new();
+    private readonly SymbolIcon _searchIcon = new(Symbol.Find);
+    private readonly Viewbox _searchGlyph = new();
+    private bool _searchHovered, _railHighlightAllowed;
+    private ThemeSettings? _chromeThemeSettings;
+
+    private static Color Argb(uint value) => Color.FromArgb((byte)(value >> 24),
+        (byte)(value >> 16), (byte)(value >> 8), (byte)value);
+
+    private static SolidColorBrush Brush(uint value) => new(Argb(value));
+
+    private void InitializeChrome()
+    {
+        var style = (Style)Application.Current.Resources["VioraShellChromeButton"];
+        _railShade.Background = new LinearGradientBrush
+        {
+            StartPoint = new Windows.Foundation.Point(0, .5), EndPoint = new Windows.Foundation.Point(1, .5),
+            GradientStops = new GradientStopCollection
+            {
+                new() { Color = Argb(0xD907080B), Offset = .15 },
+                new() { Color = Argb(0x0007080B), Offset = .5 },
+            },
+        };
+        _rail.BorderBrush = ChromeBorder;
+        _rail.Loaded += InitializeRailContrast;
+        _rail.PointerEntered += (_, _) => { _hover = true; Layout(); };
+        _rail.PointerExited += (_, _) =>
+        {
+            _hover = false;
+            if (!_exiting && !_keyboard && OnRail()) FocusContent(FocusState.Programmatic);
+            Layout();
+        };
+        _rail.GotFocus += (_, _) => Layout();
+        _rail.LostFocus += (_, _) => DispatcherQueue.TryEnqueue(Layout);
+
+        var navGrid = new Grid();
+        navGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        navGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        _logo.Background = new ImageBrush
+        {
+            ImageSource = new BitmapImage(new Uri("ms-appx:///Assets/Images/app_icon.png")),
+        };
+        _logoSlot.Children.Add(_logo);
+        _logoRow.Children.Add(_logoSlot);
+        _logoRow.Children.Add(_logoWordmark);
+        _pages.Children.Add(_logoRow);
+        AddPage(_pages, ShellPage.Home, style);
+        AddPage(_pages, ShellPage.Library, style);
+        AddPage(_pages, ShellPage.Favorites, style);
+        AddPage(_pages, ShellPage.History, style);
+        AddPage(_pages, ShellPage.Downloads, style);
+        navGrid.Children.Add(new ScrollViewer
+        {
+            Content = _pages, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            HorizontalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
+        });
+        var bottom = new StackPanel();
+        _railRule.Background = Brush(ShellLayout.RailRule);
+        bottom.Children.Add(_railRule);
+        AddPage(bottom, ShellPage.Settings, style);
+        Grid.SetRow(bottom, 1);
+        navGrid.Children.Add(bottom);
+        _rail.Child = navGrid;
+
+        _clock.Foreground = Brush(ShellLayout.ClockInk);
+        _clock.FontFamily = BodyFont;
+        _clock.FontWeight = new() { Weight = 600 };
+        Microsoft.UI.Xaml.Documents.Typography.SetNumeralAlignment(_clock, FontNumeralAlignment.Tabular);
+        _clockPill.Child = _clock;
+        _clockPill.Background = ChromeGlass;
+        _clockPill.BorderBrush = ChromeBorder;
+        _search.Style = style;
+        _search.HorizontalContentAlignment = HorizontalAlignment.Center;
+        _search.VerticalContentAlignment = VerticalAlignment.Center;
+        _searchGlyph.Child = _searchIcon;
+        _search.Content = _searchGlyph;
+        _search.BorderBrush = Brush(ShellLayout.SearchBorder);
+        ToolTipService.SetToolTip(_search, "搜索（Ctrl+F）");
+        AutomationProperties.SetName(_search, ShellLayout.Label(ShellPage.Search));
+        _search.Click += (_, _) => SelectPage(ShellPage.Search);
+        AddAccelerator(_search, VirtualKey.F, VirtualKeyModifiers.Control, () => SelectPage(ShellPage.Search));
+        _search.PointerEntered += (_, _) => { _searchHovered = true; PaintSearch(); };
+        _search.PointerExited += (_, _) => { _searchHovered = false; PaintSearch(); };
+        _search.GotFocus += (_, _) => PaintSearch();
+        _search.LostFocus += (_, _) => DispatcherQueue.TryEnqueue(PaintSearch);
+        _top.Children.Add(_clockPill);
+        _top.Children.Add(_search);
+    }
+
+    private void AddPage(Panel parent, ShellPage page, Style style)
+    {
+        var label = new TextBlock { Text = ShellLayout.Label(page), VerticalAlignment = VerticalAlignment.Center };
+        var row = new StackPanel { Orientation = Orientation.Horizontal };
+        // Released Flutter chooses its glyph by page, not by selection/focus.
+        var template = (DataTemplate)Application.Current.Resources[$"VioraRail{page}"];
+        var icon = (ShapePath)template.LoadContent();
+        var glyph = new Viewbox { Child = icon, HorizontalAlignment = HorizontalAlignment.Center };
+        var iconSlot = new Grid();
+        iconSlot.Children.Add(glyph);
+        row.Children.Add(iconSlot);
+        row.Children.Add(label);
+        var scale = new ScaleTransform();
+        var button = new Button
+        {
+            Style = style, Content = row, BorderThickness = new Thickness(0),
+            HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Left,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            RenderTransformOrigin = new Windows.Foundation.Point(0, .5), RenderTransform = scale,
+        };
+        var nav = new NavigationRow(page, button, label, row, iconSlot, icon, glyph, scale);
+        AutomationProperties.SetName(button, label.Text);
+        button.Click += (_, _) => SelectPage(page);
+        button.PointerEntered += (_, _) => { nav.Hovered = true; PaintRow(nav); };
+        button.PointerExited += (_, _) => { nav.Hovered = false; PaintRow(nav); };
+        parent.Children.Add(button);
+        _nav.Add((page, button, nav));
+    }
+
+    private void InitializeRailContrast(object sender, RoutedEventArgs args)
+    {
+        _rail.Loaded -= InitializeRailContrast;
+        try
+        {
+            var theme = ThemeSettings.CreateForWindowId(AppWindow.Id);
+            _railHighlightAllowed = !theme.HighContrast;
+            _chromeThemeSettings = theme;
+            theme.Changed += OnRailContrastChanged;
+            Closed += (_, _) =>
+            {
+                theme.Changed -= OnRailContrastChanged;
+                _chromeThemeSettings = null;
+            };
+        }
+        catch (COMException)
+        {
+            // Do not introduce a decorative effect when contrast cannot be read.
+            _railHighlightAllowed = false;
+        }
+        Layout();
+    }
+
+    private void OnRailContrastChanged(ThemeSettings sender, object args)
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_exiting || _chromeThemeSettings is not { } theme) return;
+            bool allowed = !theme.HighContrast;
+            if (_railHighlightAllowed == allowed) return;
+            _railHighlightAllowed = allowed;
+            Layout();
+        });
+    }
+
+    private void LayoutChrome(double s, bool expanded)
+    {
+        _rail.Width = (expanded ? ShellLayout.RailExpanded : ShellLayout.RailCollapsed) * s;
+        _rail.VerticalAlignment = _compactNavigation ? VerticalAlignment.Center : VerticalAlignment.Stretch;
+        // Released v0.17.8 centers the navigation rail in compact mode. A
+        // short screen still uses the original bounded, scrollable stack.
+        _rail.MaxHeight = _compactNavigation
+            ? Math.Max(0, Math.Min(561 * s, _root.ActualHeight - 2 * ShellLayout.SafeTop * s))
+            : double.PositiveInfinity;
+        _rail.Margin = new Thickness(ShellLayout.RailLeft * s, ShellLayout.SafeTop * s, 0, ShellLayout.SafeTop * s);
+        _rail.Padding = new Thickness(ShellLayout.RailHorizontalPadding * s, ShellLayout.RailVerticalPadding * s,
+            ShellLayout.RailHorizontalPadding * s, ShellLayout.RailVerticalPadding * s);
+        _rail.CornerRadius = new CornerRadius(ShellLayout.RailRadius * s);
+        _rail.BorderThickness = new Thickness(s);
+        _rail.Background = expanded ? RailOpen : _railHighlightAllowed ? CollapsedRailGlass : ChromeGlass;
+        _railShade.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+
+        _pages.Spacing = ShellLayout.RailRowGap * s;
+        _logoSlot.Width = ShellLayout.RailRow * s;
+        _logo.Width = _logo.Height = ShellLayout.Logo * s;
+        _logo.CornerRadius = new CornerRadius(ShellLayout.RailRowRadius * s);
+        _logoRow.Spacing = ShellLayout.LogoWordmarkGap * s;
+        _logoRow.Margin = new Thickness(0, 0, 0, (ShellLayout.LogoBottomGap - ShellLayout.RailRowGap) * s);
+        _logoWordmark.FontSize = ShellLayout.LogoWordmark * s;
+        _logoWordmark.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+        _railRule.Width = ShellLayout.RuleWidth * s;
+        _railRule.Height = s;
+        _railRule.Margin = new Thickness(ShellLayout.RuleLeft * s, ShellLayout.RuleTop * s, 0, ShellLayout.RuleBottom * s);
+        foreach (var (_, _, nav) in _nav)
+        {
+            nav.Button.Height = nav.IconSlot.Width = ShellLayout.RailRow * s;
+            nav.Button.CornerRadius = new CornerRadius(ShellLayout.RailRowRadius * s);
+            nav.Content.Spacing = ShellLayout.RailLabelGap * s;
+            nav.Glyph.Width = nav.Glyph.Height = ShellLayout.Glyph * s;
+            nav.Label.FontSize = ShellLayout.RailLabel * s;
+            nav.Label.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+            PaintRow(nav);
+        }
+
+        _top.Margin = new Thickness(0, ShellLayout.SafeTop * s, ShellLayout.SafeRight * s, 0);
+        _top.Spacing = ShellLayout.StatusGap * s;
+        _clockPill.Padding = new Thickness(ShellLayout.ClockHorizontalPadding * s, ShellLayout.ClockVerticalPadding * s,
+            ShellLayout.ClockHorizontalPadding * s, ShellLayout.ClockVerticalPadding * s);
+        _clockPill.CornerRadius = new CornerRadius(ShellLayout.Search * s / 2);
+        _clockPill.BorderThickness = new Thickness(s);
+        _clock.FontSize = ShellLayout.RailLabel * s;
+        _search.Width = _search.Height = ShellLayout.Search * s;
+        _search.CornerRadius = new CornerRadius(ShellLayout.Search * s / 2);
+        _search.BorderThickness = new Thickness(s);
+        _searchGlyph.Width = _searchGlyph.Height = ShellLayout.Glyph * s;
+        PaintSearch();
+    }
+
+    private void PaintRow(NavigationRow nav)
+    {
+        bool active = nav.Page == _selected;
+        bool focused = nav.Hovered || (_keyboard && nav.Button.FocusState != FocusState.Unfocused);
+        nav.Button.Background = focused ? White : active ? RailSelected : Neutral;
+        nav.Label.Foreground = nav.Icon.Fill = focused ? RailFocusInk : active ? White : RailIdleInk;
+        nav.Label.FontFamily = active ? ChromeBold : BodyFont;
+        nav.Scale.ScaleX = nav.Scale.ScaleY = focused ? ShellLayout.RailFocusScale : 1;
+    }
+
+    private void PaintSearch()
+    {
+        bool active = _selected == ShellPage.Search, lit = _searchHovered || _search.FocusState != FocusState.Unfocused;
+        _search.Background = lit ? White : active ? SearchSelected : SearchIdle;
+        _searchIcon.Foreground = lit ? ChromeBackground : active ? White : SearchIdleInk;
+    }
+}

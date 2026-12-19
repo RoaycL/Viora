@@ -1,0 +1,974 @@
+name: Native pilot checks
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'native/**'
+      - 'scripts/native/**'
+      - 'tools/native-perf/**'
+      - '.github/workflows/native-pilot.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-pilot-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Validate fixtures and artifact checks
+        run: |
+          python3 -B native/fixtures/verify_playback.py
+          python3 -B native/fixtures/provider-index.py
+          python3 -B tools/native-perf/test_check.py
+          python3 -B -m unittest discover -s scripts/native
+          g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror native/fixtures/aggregation-bench.cpp -o "$RUNNER_TEMP/viora-aggregation"
+          "$RUNNER_TEMP/viora-aggregation"
+  rust-core:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+      - name: Check Rust formatting
+        working-directory: native/core
+        run: cargo +1.100.1 fmt --all -- --check
+      - name: Test offline standard-library-only core
+        working-directory: native/core
+        run: cargo +1.100.1 test --locked --offline
+      - name: Build Rust shared library
+        working-directory: native/core
+        run: cargo +1.100.1 build --release --locked --offline
+      - name: Replay native ABI contract (Linux)
+        if: runner.os == 'Linux'
+        run: python3 -B native/core/tests/replay.py native/core/target/release/libviora_core.so
+      - uses: actions/setup-dotnet@v5
+        if: runner.os == 'Linux'
+        with:
+          dotnet-version: '10.0.405'
+      - name: Verify a synthetic migration plan against the Windows native store (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          input="$RUNNER_TEMP/viora-synthetic-legacy-playback.json"
+          plan="$RUNNER_TEMP/viora-synthetic-playback-plan.json"
+          printf '%s\n' '{"version":1,"playback":{"seekStepSeconds":15,"bufferMb":256}}' >"$input"
+          python3 -B scripts/native/plan_legacy_playback.py "$input" >"$plan"
+          dotnet run --file native/windows/tests/VerifySeekImport.cs -- native/core/target/release/libviora_core.so "$plan"
+      - name: Verify provider transport against loopback (Linux)
+        if: runner.os == 'Linux'
+        run: dotnet run --file native/windows/tests/VerifyEmbyPlayback.cs -- native/core/target/release/libviora_core.so native/fixtures/media/loopback.mp4
+      - name: Verify offline Downloads artifacts through Rust (Linux)
+        if: runner.os == 'Linux'
+        run: dotnet run --file native/windows/tests/VerifyDownloadsFixture.cs -- native/core/target/release/libviora_core.so native/fixtures/media/loopback.mp4
+      - name: Verify Windows default subtitle rules and persistence through Rust (Linux)
+        if: runner.os == 'Linux'
+        run: dotnet run --file native/windows/tests/VerifySubtitles.cs -- native/core/target/release/libviora_core.so
+      - name: Verify native catalog title matching through Rust (Linux)
+        if: runner.os == 'Linux'
+        run: dotnet run --file native/windows/tests/VerifySearch.cs -- native/core/target/release/libviora_core.so native/fixtures/media/loopback.mp4
+      - name: Verify synthetic HTTPS login using Linux TLS
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/viora-linux-https-login.log"
+          dotnet run --file native/windows/tests/VerifyHttpsLogin.cs -- native/core/target/release/libviora_core.so native/fixtures/https-range-sample.mp4.gz.b64 | tee "$log"
+          [[ $(grep -Fxc 'viora_https_login=passed' "$log" || true) == 1 ]]
+          [[ $(grep -Fxc 'viora_https_playback_info=passed' "$log" || true) == 1 ]]
+          [[ $(grep -Fxc 'viora_https_range=passed' "$log" || true) == 1 ]]
+          [[ $(grep -Fxc 'viora_https_cursor=passed' "$log" || true) == 1 ]]
+          [[ $(grep -Fxc 'viora_https_catalog=passed' "$log" || true) == 1 ]]
+          [[ $(grep -Fxc 'viora_https_progress=passed' "$log" || true) == 1 ]]
+          [[ $(grep -Fxc 'viora_https_resume_choice_contract=passed' "$log" || true) == 1 ]]
+          [[ $(grep -Fxc 'viora_https_winui_launch_contract=passed' "$log" || true) == 1 ]]
+  android-tv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Cross-build Rust for ARM64, ARMv7 and x64 Android
+        run: |
+          set -e
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          rustup target add --toolchain 1.100.1 aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          # The hosted SDK has platforms but doesn't guarantee sdkmanager on PATH.
+          # Pin the Linux archive and verified SHA-256, as in the local build.
+          ndk="$RUNNER_TEMP/viora-ndk"
+          mkdir -p "$ndk"
+          curl --fail --location --retry 3 --connect-timeout 15 --max-time 300 \
+            --output "$ndk/ndk.zip" https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+          printf '%s  %s\n' 59c2f6dc96743b5daf5d1626684640b20a6bd2b1d85b13156b90333741bad5cc "$ndk/ndk.zip" | sha256sum --check
+          unzip -q "$ndk/ndk.zip" 'android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/*' -d "$ndk"
+          scripts/native/build-tv-rust.sh "$ndk/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64"
+      - name: Test and build native TV debug APK
+        working-directory: native/android-tv
+        env:
+          VIORA_MAVEN_CENTRAL_MIRROR: google-cloud
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/viora-gradle.log"
+          for attempt in 1 2 3; do
+            if gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest 2>&1 | tee "$log"; then
+              exit 0
+            fi
+            # Maven Central occasionally rate-limits CI; never retry a test assertion.
+            if [[ "$attempt" == 3 ]] || ! grep -Eq "(repo\.maven\.apache\.org|maven-central\.storage-download\.googleapis\.com).*Received status code (429|50[0234])" "$log"; then
+              exit 1
+            fi
+            sleep "$((15 * attempt))"
+          done
+      - name: Confirm the TV HTTPS login tests ran against the local fixture
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          report = Path('native/android-tv/app/build/test-results/testDebugUnitTest/TEST-com.viora.nativeplayer.tv.HttpsProviderTest.xml')
+          suite = ET.parse(report).getroot()
+          cases = suite.findall('testcase')
+          required = {
+              'fixtureRangeReturnsExactDisjointAndTailBytesOnlyAfterMetadataForBothProviders',
+              'fixtureRangeNeverFallsBackOrReplaysOnAmbiguousHeadersAndTransport',
+              'fixtureRangeRejectsInvalidIntervalsWrongOwnerAndRetiredGenerationsWithoutARequest',
+              'fixtureRangeClaimIsExclusiveAndClosePreventsLatePublication',
+              'cancellingOneFixtureOpenPreservesTheReceiptForASubsequentRead',
+              'retiringAnOldFixtureOwnerCannotRevokeTheNewReceipt',
+              'catalogPublishesCompletePagesAndOnlyOffersAccountSnapshotOwnedSelections',
+              'catalogTreatsExplicitEmptyAsSuccessAndNeverMasksUnfinishedPages',
+              'catalogRejectsReplayedAndContradictoryPagesAndCapsRowsAndRounds',
+              'catalogNewViewerGenerationRevokesPreviousAccountAndSnapshotHandles',
+              'catalogSupersessionCancelsOldPageWithoutPublishingIntoNewView',
+              'replacingReceiptWipesAPartiallyConsumedReadWindowBeforePublishingAnotherOwner',
+              'catalogBackRetiresBytesAndAllowsOnlyCurrentItemsToBeSelectedAgain',
+          }
+          if (suite.get('name') != 'com.viora.nativeplayer.tv.HttpsProviderTest'
+              or int(suite.get('tests', '0')) != len(cases) or len(cases) < 26
+              or not required.issubset({case.get('name') for case in cases})
+              or any(suite.get(field) != '0' for field in ('failures', 'errors', 'skipped'))):
+              raise SystemExit('Expected all synthetic TV HTTPS login cases to execute and pass.')
+          print(f'VIORA_TV_HTTPS_LOGIN: {len(cases)} synthetic TLS cases passed.')
+          progress_required = {
+              'oneProgressGetUsesExactAuthenticatedCatalogReceiptForBothProviders',
+              'progressTlsDistinguishesUnknownExplicitZeroAndRawPositiveTicks',
+              'progressRejectsBadCompletenessAndNeverReplaysOrFollowsAuthFailures',
+              'progressNeverUsesDirectMetadataOrUnverifiedTlsAsCatalogAuthority',
+              'progressLateSuccessAndAuthFailureCannotReachFreshSameAccountAfterAtoBtoA',
+              'progressRetirementReturnsToCatalogButCannotReuseTheOldReceipt',
+              'delayedProgressBodyTimesOutWithoutAnObservationOrRetry',
+          }
+          wire = ET.parse(report.with_name('TEST-com.viora.nativeplayer.tv.ProviderProgressWireTest.xml')).getroot()
+          if (not progress_required.issubset({case.get('name') for case in cases})
+              or wire.get('name') != 'com.viora.nativeplayer.tv.ProviderProgressWireTest'
+              or {case.get('name') for case in wire.findall('testcase')} != {
+                  'rejectsAnythingButAnUnsignedRawDecimalI64TokenOrMissingValue',
+                  'rejectsContradictoryRootAndNestedIdentitiesWithoutLastOneWins',
+                  'errorKeysAndContradictoryCompletionCannotBecomeZeroOrUnavailable',
+              }
+              or wire.get('tests') != '3' or len(wire.findall('testcase')) != 3
+              or any(wire.get(k) != '0' for k in ('failures', 'errors', 'skipped'))):
+              raise SystemExit('Expected read-only TV HTTPS progress and ownership tests to pass.')
+          print('VIORA_TV_HTTPS_PROGRESS: exact read-only target, wire values, timeout and stale ownership verified.')
+          slot = ET.parse(report.with_name('TEST-com.viora.nativeplayer.tv.FixtureActionSlotTest.xml')).getroot()
+          slot_cases = slot.findall('testcase')
+          if (slot.get('name') != 'com.viora.nativeplayer.tv.FixtureActionSlotTest'
+              or slot.get('tests') != '2' or len(slot_cases) != 2
+              or {case.get('name') for case in slot_cases} != {
+                  'aPrivateActionIsExactOneUseAndCanOnlyBeCancelledByItsOwner',
+                  'returnsToTheActualItemEvenWhenTwoLabelsLookIdentical',
+              }
+              or any(slot.get(field) != '0' for field in ('failures', 'errors', 'skipped'))):
+              raise SystemExit('Expected both synthetic TV token and focus ownership tests to execute and pass.')
+          print('VIORA_TV_HTTPS_CATALOG_OWNERSHIP: token and focus ownership tests passed.')
+          PY
+      - name: Confirm exact Media3 extractor hint coverage
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          name = 'com.viora.nativeplayer.tv.FixtureExtractorHeadersTest'
+          path = f'native/android-tv/app/build/test-results/testDebugUnitTest/TEST-{name}.xml'
+          suite = ET.parse(path).getroot()
+          tests = [case.get('name') for case in suite.findall('testcase')]
+          if (suite.get('name') != name or suite.get('tests') != '1'
+              or tests != ['permitsOnlyThePinnedMedia3IcyHintAndNoCallerHeaders']
+              or any(suite.get(k) != '0' for k in ('failures', 'errors', 'skipped'))):
+              raise SystemExit('The expected Media3 synthetic adapter header test did not pass.')
+          print('VIORA_TV_HTTPS_DATA_SPEC: exact extractor hint and rejection cases passed.')
+          PY
+      - name: Confirm authenticated TV sparse ranges and identity changes
+        run: |
+          python3 -B - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          name = 'com.viora.nativeplayer.tv.VerifiedRepresentationFixtureTest'
+          directory = Path('native/android-tv/app/build/test-results/testDebugUnitTest')
+          suite = ET.parse(directory / f'TEST-{name}.xml').getroot()
+          cases = suite.findall('testcase')
+          required = {
+              'realTlsCapturesOpaqueStrongTagAndReadsSparseBytesPastTwoGiBAndAtTail',
+              'bootstrapRejectsWeakAbsentAmbiguousMalformedAndWrongFramingBeforeCapture',
+              'reportsNoBytesForSameSecondSameLengthReplacementOrUnstableEnd',
+              'noWholeBodyRedirectOrRetryFallbackAndNoForeignCapture',
+              'closeRetiresInFlightGenerationBeforeAnyLateDecoderDelivery',
+          }
+          if (suite.get('name') != name or int(suite.get('tests', '0')) != len(cases)
+              or not required.issubset({case.get('name') for case in cases})
+              or any(suite.get(k) != '0' for k in ('failures', 'errors', 'skipped'))):
+              raise SystemExit('Authenticated sparse range tests did not all execute and pass.')
+          print('VIORA_TV_HTTPS_SPARSE_RANGE: strict 64-bit ranges and identity changes verified.')
+          PY
+      - name: Verify Android package contents
+        id: tv_artifact
+        run: python3 -B scripts/native/verify_artifact.py android-tv native/android-tv/app/build/outputs/apk/debug/app-debug.apk --require-rust
+      - name: Confirm native TV seek import uses bounded, atomic writes
+        run: |
+          python3 -B - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          name = 'com.viora.nativeplayer.tv.SeekStepImportTest'
+          reports = Path('native/android-tv/app/build/test-results/testDebugUnitTest')
+          suite = ET.parse(reports / f'TEST-{name}.xml').getroot()
+          cases = suite.findall('testcase')
+          required = {
+              'acceptsOnlyMatchingCanonicalSeekNumbersAndValidKnownIgnoredFields',
+              'rejectsUnknownSchemaDuplicateEscapesAndOversizeWithoutGoodPrefixParsing',
+              'atomicConfirmChangesOnlySeekAndReReadsTheNewValue',
+              'cancelledPreviewAndQueuedConfirmationNeverPublish',
+              'oldPreviewCannotOverwriteABAChangeMaterializedDefaultOrCorruption',
+              'atomicWriterMustReallyPublishAndRereadBeforeReportingSuccess',
+          }
+          if (suite.get('name') != name or int(suite.get('tests', '0')) != len(cases)
+              or not required.issubset({case.get('name') for case in cases})
+              or any(suite.get(k) != '0' for k in ('failures', 'errors', 'skipped'))):
+              raise SystemExit('Expected all bounded TV seek-import cases to execute and pass.')
+          print('VIORA_TV_SEEK_IMPORT: review, cancel, race and atomic read-back verified.')
+          PY
+      - name: Confirm the isolated TV provider draft store cases ran
+        run: |
+          python3 -B - <<'PYTHON'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          name = 'com.viora.nativeplayer.tv.ProviderDraftStoreTest'
+          directory = Path('native/android-tv/app/build/test-results/testDebugUnitTest')
+          suite = ET.parse(directory / f'TEST-{name}.xml').getroot()
+          cases = suite.findall('testcase')
+          required = {
+              'privateBoundedLifecycleKeepsExactIdentityDespiteDuplicateTitles',
+              'capAndUtf8BoundsCannotModifyASavedDraft',
+              'malformedCountIdsUtf8AndSpansStayCorruptAndAreNeverOverwritten',
+              'staleExactRowAndAbaCannotModifyADifferentDraft',
+              'successfulPublicationMustBeRereadAndFailedRenameKeepsPriorFile',
+              'sharedRustDraftContractRunsThroughTvJni',
+              'moveSwapsOnlyAdjacentUuidsAndKeepsExactFocusAndDurableOrder',
+              'impossibleStaleAndFailedMovesDoNotReplaceTheExistingFile',
+          }
+          if (suite.tag != 'testsuite' or suite.get('name') != name or suite.get('tests') != str(len(required))
+              or len(cases) != len(required) or {case.get('name') for case in cases} != required
+              or any(suite.get(key) != '0' for key in ('failures', 'errors', 'skipped'))
+              or any(case.find(field) is not None for case in cases for field in ('failure', 'error', 'skipped'))):
+              raise SystemExit('Expected all isolated TV provider draft store cases to pass.')
+          print('VIORA_TV_PROVIDER_DRAFT_STORE: bounded local storage, exact identity and atomic read-back verified.')
+          PYTHON
+      - name: Verify first nonblank frame in Android TV emulator
+        env:
+          VIORA_TV_READONLY_LIBRARY_UI: '1'
+          VIORA_TV_SUBTITLE_SHORTCUT: '1'
+        run: |
+          if scripts/native/run-tv-frame-ci.sh; then exit 0; else status=$?; fi
+          if [[ "$status" != 75 ]]; then exit "$status"; fi
+          echo "::warning::Android TV boot failed before instrumentation; trying one clean boot"
+          scripts/native/run-tv-frame-ci.sh
+      - name: Compare identical playback checks on Google TV emulator
+        if: ${{ !cancelled() && steps.tv_artifact.outcome == 'success' }}
+        env:
+          VIORA_TV_IMAGE: google-tv
+          VIORA_TV_READONLY_LIBRARY_UI: '1'
+          VIORA_TV_SUBTITLE_SHORTCUT: '1'
+        run: |
+          if scripts/native/run-tv-frame-ci.sh; then exit 0; else status=$?; fi
+          if [[ "$status" != 75 ]]; then exit "$status"; fi
+          echo "::warning::Google TV emulator became unavailable before instrumentation; trying one clean boot"
+          scripts/native/run-tv-frame-ci.sh
+      - name: Build and check the unsigned native TV Release package
+        if: ${{ !cancelled() && steps.tv_artifact.outcome == 'success' }}
+        working-directory: native/android-tv
+        env:
+          VIORA_MAVEN_CENTRAL_MIRROR: google-cloud
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/viora-gradle-release.log"
+          for attempt in 1 2 3; do
+            if gradle --no-daemon :app:assembleRelease 2>&1 | tee "$log"; then
+              python3 -B ../../scripts/native/verify_tv_release.py \
+                app/build/outputs/apk/release/app-release-unsigned.apk \
+                --build-tools "$ANDROID_HOME/build-tools/36.0.0"
+              exit 0
+            fi
+            if [[ "$attempt" == 3 ]] || ! grep -Eq "(repo\.maven\.apache\.org|maven-central\.storage-download\.googleapis\.com).*Received status code (429|50[0234])" "$log"; then
+              exit 1
+            fi
+            sleep "$((15 * attempt))"
+          done
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Select tested .NET SDK
+        run: dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Build native Rust library
+        run: cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+      - name: Check seek rules through the Rust bridge
+        run: dotnet run --file native/windows/tests/VerifySeek.cs -- native/fixtures/playback-contract-v1.json native/core/target/release/viora_core.dll
+      - name: Verify the native Windows seek import and atomic store
+        run: dotnet run --file native/windows/tests/VerifySeekImport.cs -- native/core/target/release/viora_core.dll
+      - name: Check Windows bookmark handling
+        run: dotnet run --file native/windows/tests/VerifyResume.cs
+      - name: Check Windows shell layout tokens
+        run: dotnet run --file native/windows/tests/VerifyShellLayout.cs
+      - name: Check Windows player chrome geometry
+        run: dotnet run --file native/windows/tests/VerifyPlayerChrome.cs
+      - name: Check Home preview timing with a virtual clock
+        run: dotnet run --file native/windows/tests/VerifyHomePreviewTiming.cs
+      - name: Check Windows local video library
+        run: dotnet run --file native/windows/tests/VerifyLocalLibrary.cs
+      - name: Check Windows local playback rate rules
+        run: dotnet run --file native/windows/tests/VerifyKeyboardPlaybackRate.cs
+      - name: Check admissible synthetic Windows picker fixtures
+        run: dotnet run --file scripts/native/VerifyWindowsPickerGuard.cs
+      - name: Check exact Windows Library row hit boundaries
+        run: dotnet run --file scripts/native/VerifyWindowsLibraryRowGuard.cs
+      - name: Check Windows catalog snapshot compatibility
+        run: dotnet run --file native/windows/tests/VerifyCatalogPreview.cs
+      - name: Check WinUI server drafts through the Rust bridge
+        run: dotnet run --file native/windows/tests/VerifyProviderDrafts.cs -- native/core/target/release/viora_core.dll
+      - name: Compile WinUI XAML with the debug catalog sample
+        id: winui_debug
+        run: dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
+      - name: Compile XAML and stage independent native app
+        shell: pwsh
+        run: |
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o "$env:RUNNER_TEMP/viora-native"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows "$env:RUNNER_TEMP/viora-native" --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Inspect the actual native Windows preview stage without installing
+        id: winui_release_stage
+        shell: pwsh
+        run: |
+          # 1.0.0.0 is the current SDK-default assembly version of the native preview.
+          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- "$env:RUNNER_TEMP/viora-native" 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($report -join "`n") | ConvertFrom-Json -ErrorAction Stop
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.signature_verification -cne 'not-verified' -or
+              $stage.exe_file_version -cne '1.0.0.0' -or $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'The preview preflight did not verify the expected Windows Release identities.'
+          }
+          Write-Output "VIORA_WINUI_STAGE: Release x64 $($stage.exe_file_version), SHA-256 $($stage.tree_sha256); signatures not verified."
+          "tree_sha256=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
+      - name: Verify offline Library playback from the native Windows Release folder
+        id: winui_release_ui
+        continue-on-error: true
+        if: >-
+          ${{ !cancelled() && steps.winui_release_stage.outcome == 'success' &&
+          github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'native/windows-android-tv' }}
+        env:
+          VIORA_STAGE_TREE_SHA: ${{ steps.winui_release_stage.outputs.tree_sha256 }}
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          if ($env:VIORA_STAGE_TREE_SHA -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'Release stage identity was not independently verified.'
+          }
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyWindowsReleaseUi.ps1 -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_winui_release_library_offline=passed' }).Count -ne 1) {
+            throw 'Expected one visible Windows Release Library playback, pause, seek and return confirmation.'
+          }
+      - name: Verify Windows MediaPlayer frames from both provider fixtures
+        timeout-minutes: 5
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: dotnet run --project native/windows/tests/FrameProbe/FrameProbe.csproj -- native/core/target/release/viora_core.dll native/fixtures/media/loopback.mp4
+      # Only this repository's draft pilot: native-pilot.yml is not on main for manual dispatch.
+      - name: Verify Debug WinUI History resume and return focus
+        if: >-
+          github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'native/windows-android-tv' && github.event.pull_request.draft
+        timeout-minutes: 7
+        shell: pwsh
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          $session = (Get-Process -Id $PID).SessionId
+          if ($session -le 0 -or -not [Environment]::UserInteractive) {
+            throw "WinUI History requires an interactive Windows desktop (session $session); no UI test ran."
+          }
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          # The harness closes each window and kills its own child on the 40-second timeout.
+          dotnet run --file native/windows/tests/VerifyEmbyPlayback.cs -- native/core/target/release/viora_core.dll native/fixtures/media/loopback.mp4 --window $app |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $marker = '^VIORA_WINUI_HISTORY: [1-9][0-9]* ms; focus returned to the selected movie\.$'
+          if (@($smoke | Where-Object { $_ -cmatch $marker }).Count -ne 1) {
+            throw 'Expected one saved Emby History resume and focus confirmation from the Debug window.'
+          }
+      # Same isolated draft only; the runner must not supply a provider or real download.
+      - name: Verify Debug WinUI offline Downloads playback and return focus
+        if: >-
+          github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'native/windows-android-tv' && github.event.pull_request.draft
+        timeout-minutes: 3
+        shell: pwsh
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          $session = (Get-Process -Id $PID).SessionId
+          if ($session -le 0 -or -not [Environment]::UserInteractive) {
+            throw "WinUI Downloads requires an interactive Windows desktop (session $session); no UI test ran."
+          }
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifyDownloadsFixture.cs -- native/core/target/release/viora_core.dll native/fixtures/media/loopback.mp4 --window $app
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # Independent of other smoke results, but only after a successful Debug build.
+      - name: Verify Debug WinUI default subtitles and preserve manual selection
+        if: >-
+          ${{ !cancelled() && steps.winui_debug.outcome == 'success' &&
+          github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'native/windows-android-tv' && github.event.pull_request.draft }}
+        timeout-minutes: 4
+        shell: pwsh
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          $session = (Get-Process -Id $PID).SessionId
+          if ($session -le 0 -or -not [Environment]::UserInteractive) {
+            throw "WinUI subtitles require an interactive Windows desktop (session $session); no UI test ran."
+          }
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifySubtitles.cs -- native/core/target/release/viora_core.dll --window $app |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $marker = 'VIORA_WINUI_SUBTITLES: preference restored, native selection and cue verified, manual track preserved.'
+          if (@($smoke | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+            throw 'Expected one WinUI default subtitle selection and cue confirmation.'
+          }
+      - name: Verify Debug WinUI manual audio track and source reset
+        if: >-
+          ${{ !cancelled() && steps.winui_debug.outcome == 'success' &&
+          github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'native/windows-android-tv' && github.event.pull_request.draft }}
+        timeout-minutes: 4
+        shell: pwsh
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          if ((Get-Process -Id $PID).SessionId -le 0 -or -not [Environment]::UserInteractive) {
+            throw 'WinUI audio track testing requires an interactive desktop.'
+          }
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifyAudioTracks.cs -- --window $app |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $marker = 'VIORA_WINUI_AUDIO: native audio track changed and fresh source restored default.'
+          if (@($smoke | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+            throw 'Expected one WinUI audio track switch and source reset confirmation.'
+          }
+      - name: Verify Debug WinUI search across a complete test catalog
+        if: >-
+          ${{ !cancelled() && steps.winui_debug.outcome == 'success' &&
+          github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'native/windows-android-tv' && github.event.pull_request.draft }}
+        timeout-minutes: 4
+        shell: pwsh
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          if ((Get-Process -Id $PID).SessionId -le 0 -or -not [Environment]::UserInteractive) {
+            throw 'WinUI catalog search testing requires an interactive desktop.'
+          }
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifySearch.cs -- native/core/target/release/viora_core.dll native/fixtures/media/loopback.mp4 --window $app |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $marker = 'VIORA_WINUI_SEARCH: explicit submit, second page and zero extra fixture requests verified.'
+          if (@($smoke | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+            throw 'Expected one WinUI catalog search confirmation.'
+          }
+          $play = 'VIORA_WINUI_SEARCH_PLAY: focused result, decoded frame and Back focus verified.'
+          if (@($smoke | Where-Object { $_ -ceq $play }).Count -ne 1) {
+            throw 'Expected one WinUI search result playback and focus confirmation.'
+          }
+      - name: Verify synthetic HTTPS login using Windows TLS
+        if: ${{ !cancelled() && steps.winui_debug.outcome == 'success' }}
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          dotnet run --file native/windows/tests/VerifyHttpsLogin.cs -- native/core/target/release/viora_core.dll native/fixtures/https-range-sample.mp4.gz.b64 |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_https_login=passed' }).Count -ne 1) {
+            throw 'Expected one synthetic Windows TLS login confirmation.'
+          }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_https_playback_info=passed' }).Count -ne 1) {
+            throw 'Expected one synthetic Windows TLS playback metadata confirmation.'
+          }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_https_range=passed' }).Count -ne 1) {
+            throw 'Expected one synthetic Windows TLS byte-range confirmation.'
+          }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_https_cursor=passed' }).Count -ne 1) {
+            throw 'Expected one synthetic Windows TLS media cursor confirmation.'
+          }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_https_catalog=passed' }).Count -ne 1) {
+            throw 'Expected one synthetic Windows TLS typed catalog confirmation.'
+          }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_https_progress=passed' }).Count -ne 1) {
+            throw 'Expected one synthetic Windows TLS read-only progress confirmation.'
+          }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_https_resume_choice_contract=passed' }).Count -ne 1) {
+            throw 'Expected one synthetic Windows HTTPS resume decision contract confirmation.'
+          }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_https_winui_launch_contract=passed' }).Count -ne 1) {
+            throw 'Expected one isolated Windows HTTPS fixture launch confirmation.'
+          }
+      - name: Verify Windows native decoder reads and seeks over synthetic HTTPS
+        if: ${{ !cancelled() && steps.winui_debug.outcome == 'success' }}
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          dotnet run --project native/windows/tests/FrameProbe/FrameProbe.csproj -- native/core/target/release/viora_core.dll --https-range-decoder native/fixtures/https-range-sample.mp4.gz.b64 |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_https_decoder=passed' }).Count -ne 1) {
+            throw 'Expected one decoded Windows frame and fresh HTTPS seek confirmation.'
+          }
+      - name: Verify Windows HTTPS fixture catalog to native player and return focus
+        if: >-
+          ${{ !cancelled() && steps.winui_debug.outcome == 'success' &&
+          github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'native/windows-android-tv' }}
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          if ((Get-Process -Id $PID).SessionId -le 0 -or -not [Environment]::UserInteractive) {
+            throw 'The Windows HTTPS catalog check requires an interactive Windows desktop.'
+          }
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifyHttpsLogin.cs -- native/core/target/release/viora_core.dll native/fixtures/https-range-sample.mp4.gz.b64 --window $app |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($provider in @('emby', 'jellyfin')) {
+            $marker = "viora_https_winui_window_${provider}=passed"
+            if (@($smoke | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+              throw "Expected one native Windows HTTPS catalog/player result for $provider."
+            }
+          }
+      - name: Verify explicit Windows HTTPS resume in a native player window
+        if: >-
+          ${{ !cancelled() && steps.winui_debug.outcome == 'success' &&
+          github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'native/windows-android-tv' }}
+        timeout-minutes: 6
+        shell: pwsh
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          if ((Get-Process -Id $PID).SessionId -le 0 -or -not [Environment]::UserInteractive) {
+            throw 'The Windows HTTPS resume check requires an interactive Windows desktop.'
+          }
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifyHttpsLogin.cs -- native/core/target/release/viora_core.dll native/fixtures/https-range-sample.mp4.gz.b64 --resume-window $app |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cases = @('resume_continue_emby', 'resume_continue_jellyfin', 'resume_start_emby', 'resume_zero_jellyfin',
+            'resume_unavailable_emby', 'resume_out_of_range_jellyfin', 'resume_denied_emby')
+          foreach ($case in $cases) {
+            $marker = "viora_https_winui_${case}=passed"
+            if (@($smoke | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+              throw "Expected one native Windows HTTPS resume result for $case."
+            }
+          }
+      - name: Enforce the independent Windows Release playback result
+        if: ${{ !cancelled() && steps.winui_release_ui.outcome == 'failure' }}
+        shell: pwsh
+        run: throw 'The Windows Release offline playback smoke did not produce complete visual and input evidence.'
+      - name: Verify Windows Release seek import review, cancel and reopen
+        if: >-
+          ${{ !cancelled() && steps.winui_release_stage.outcome == 'success' &&
+          github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'native/windows-android-tv' }}
+        env:
+          VIORA_STAGE_TREE_SHA: ${{ steps.winui_release_stage.outputs.tree_sha256 }}
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          if ($env:VIORA_STAGE_TREE_SHA -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'Release stage identity was not independently verified.'
+          }
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyWindowsReleaseUi.ps1 -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario SeekImport |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_winui_release_seek_import=passed' }).Count -ne 1) {
+            throw 'Expected one native Windows Release confirmation of default cancel, deliberate import and reopen.'
+          }
+      - name: Verify actual Debug WinUI local playback-rate keys
+        if: >-
+          ${{ !cancelled() && steps.winui_debug.outcome == 'success' &&
+          runner.environment == 'github-hosted' &&
+          github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'native/windows-android-tv' && github.event.pull_request.draft }}
+        timeout-minutes: 3
+        shell: pwsh
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifyPlaybackRateWindow.cs -- --window $app |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_winui_debug_local_rate_routed=passed' }).Count -ne 1) {
+            throw 'Expected one native playback-rate result with real routed keys and playback-session readback.'
+          }
+
+  # Each Home path starts with Cancel on a fresh hosted profile; this is separate from the ordinary Release gate.
+  windows-home-cancel:
+    name: WinUI Release ${{ matrix.scenario }} picker
+    if: >-
+      ${{ github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+      github.event.pull_request.number == 97 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.draft && github.head_ref == 'native/windows-android-tv' }}
+    runs-on: windows-2025
+    timeout-minutes: 16
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scenario: HomeButton
+            marker: viora_winui_release_home_button_cancel=passed
+            playback_marker: viora_winui_release_home_button_playback=passed
+          - scenario: HomeShortcut
+            marker: viora_winui_release_home_shortcut_cancel=passed
+            playback_marker: viora_winui_release_home_shortcut_playback=passed
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Select tested .NET SDK
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows') {
+            throw 'Home picker verification requires a fresh GitHub-hosted Windows runner.'
+          }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+      - name: Build pinned native Rust library
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preflight the self-contained WinUI Release Publish stage
+        id: winui_home_stage
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'viora-native'
+          if (Test-Path -LiteralPath $out) { throw 'The hosted Home Publish stage must be fresh.' }
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows $out --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- $out 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($report -join "`n") | ConvertFrom-Json -ErrorAction Stop
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.exe_file_version -cne '1.0.0.0' -or $stage.entry_point -cne 'Viora.Native.Windows.exe' -or
+              $stage.signature_verification -cne 'not-verified' -or $stage.tree_sha256 -cnotmatch '\A[0-9a-f]{64}\z') {
+            throw 'The Home smoke did not independently verify its expected Release x64 stage.'
+          }
+          Write-Output "VIORA_WINUI_HOME_STAGE: Release x64 $($stage.exe_file_version), SHA-256 $($stage.tree_sha256); signatures not verified."
+          "tree_sha256=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
+      - name: Verify the owned Home picker cancels without opening a file
+        shell: pwsh
+        timeout-minutes: 4
+        env:
+          VIORA_STAGE_TREE_SHA: ${{ steps.winui_home_stage.outputs.tree_sha256 }}
+          VIORA_HOME_SCENARIO: ${{ matrix.scenario }}
+          VIORA_HOME_MARKER: ${{ matrix.marker }}
+        run: |
+          if ($env:VIORA_STAGE_TREE_SHA -cnotmatch '\A[0-9a-f]{64}\z') {
+            throw 'The Home smoke stage identity was not independently verified.'
+          }
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyWindowsReleaseUi.ps1 -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario $env:VIORA_HOME_SCENARIO |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($smoke | Where-Object { $_ -ceq $env:VIORA_HOME_MARKER }).Count -ne 1) {
+            throw 'Expected exactly one mode-specific native Home Cancel result and normal exit.'
+          }
+      # Cancel must pass first. Playback launches a new process and rechecks the same stage hash.
+      - name: Verify the owned Home picker opens and visibly decodes the synthetic clip
+        shell: pwsh
+        timeout-minutes: 4
+        env:
+          VIORA_STAGE_TREE_SHA: ${{ steps.winui_home_stage.outputs.tree_sha256 }}
+          VIORA_HOME_SCENARIO: ${{ matrix.scenario }}
+          VIORA_HOME_MARKER: ${{ matrix.playback_marker }}
+        run: |
+          if ($env:VIORA_STAGE_TREE_SHA -cnotmatch '\A[0-9a-f]{64}\z') {
+            throw 'The Home smoke stage identity was not independently verified.'
+          }
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyWindowsReleaseUi.ps1 -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario $env:VIORA_HOME_SCENARIO -PlayHomeFixture |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $homeResults = @($smoke | Where-Object { $_ -clike 'viora_winui_release_home_*' })
+          if ($homeResults.Count -ne 1 -or $homeResults[0] -cne $env:VIORA_HOME_MARKER) {
+            throw 'Expected exactly one mode-specific native Home playback result and normal exit.'
+          }
+
+  # Private fixture only: do not launch the rejected stage or run any installer.
+  windows-preview-fallback:
+    name: WinUI Release preview last-good fallback
+    if: >-
+      ${{ github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+      github.event.pull_request.number == 97 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.draft && github.head_ref == 'native/windows-android-tv' }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Select tested .NET SDK on the hosted runner
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows') {
+            throw 'Preview fallback requires a fresh GitHub-hosted Windows runner.'
+          }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build pinned native Rust library
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Independently preflight the last-good Release stage
+        id: preview_fallback_stage
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'viora-native'
+          if (Test-Path -LiteralPath $out) { throw 'The last-good preview stage must be fresh.' }
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows $out --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- $out 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($report -join "`n") | ConvertFrom-Json -ErrorAction Stop
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.exe_file_version -cne '1.0.0.0' -or $stage.entry_point -cne 'Viora.Native.Windows.exe' -or
+              $stage.signature_verification -cne 'not-verified' -or $stage.tree_sha256 -cnotmatch '\A[0-9a-f]{64}\z') {
+            throw 'The fallback smoke did not independently verify the last-good Release x64 stage.'
+          }
+          Write-Output "VIORA_WINUI_FALLBACK_STAGE: Release x64 $($stage.exe_file_version), SHA-256 $($stage.tree_sha256); signatures not verified."
+          "tree_sha256=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
+      - name: Verify failed preview admission and genuine last-good Settings reopen
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          VIORA_STAGE_TREE_SHA: ${{ steps.preview_fallback_stage.outputs.tree_sha256 }}
+        run: |
+          if ($env:VIORA_STAGE_TREE_SHA -cnotmatch '\A[0-9a-f]{64}\z') {
+            throw 'The last-good Release stage identity was not independently verified.'
+          }
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyWindowsReleaseUi.ps1 -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario SeekImport -TestPreviewFallback |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $expected = @('viora_winui_preview_last_good_fallback=passed', 'viora_winui_release_seek_import=passed')
+          foreach ($marker in $expected) {
+            if (@($smoke | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+              throw "Expected exactly one $marker result from the real fallback and Settings flow."
+            }
+          }
+
+  # Source-linked fixture only. This does not exercise Windows Schannel or enable an application path.
+  windows-native-https-session-fixture:
+    name: WinUI HTTPS session fixture (Linux trust only)
+    if: >-
+      ${{ github.event_name == 'pull_request' && github.repository == 'RoaycL/Viora' &&
+      github.event.pull_request.number == 97 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.draft && github.head_ref == 'native/windows-android-tv' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    steps:
+      - name: Require the dedicated GitHub-hosted Linux draft job
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux ]]
+          [[ "$GITHUB_REPOSITORY" == RoaycL/Viora && "$GITHUB_EVENT_NAME" == pull_request &&
+             "$GITHUB_HEAD_REF" == native/windows-android-tv && "$GITHUB_JOB" == windows-native-https-session-fixture ]]
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Build the pinned Rust fixture library
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+      - name: Verify the isolated HTTPS first-page fixture
+        shell: bash
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          [[ "$RUNNER_TEMP" == /* && -d "$RUNNER_TEMP" && ! -L "$RUNNER_TEMP" ]]
+          scratch=$(mktemp -d "${RUNNER_TEMP%/}/viora-https-session.XXXXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          mkdir "$scratch/home" "$scratch/tmp"
+          fixture="$PWD/native/windows/tests/VerifyNativeHttpsSession.cs"
+          native="$PWD/native/core/target/release/libviora_core.so"
+          [[ -s "$fixture" && ! -L "$fixture" && -s "$native" && ! -L "$native" ]]
+          dotnet_bin=$(readlink -f "$(type -P dotnet)")
+          cd "$scratch"
+          printf '%s\n' '{"sdk":{"version":"10.0.405","rollForward":"disable"}}' > global.json
+          printf '%s\n' '<configuration><packageSources><clear /></packageSources></configuration>' > NuGet.Config
+          # Run only with build inputs and explicit fixture environment; no inherited proxies, creds or trust.
+          isolated=(env -i "HOME=$scratch/home" "TMPDIR=$scratch/tmp" "LANG=C.UTF-8"
+              "PATH=$(dirname "$dotnet_bin"):/usr/bin:/bin" "DOTNET_ROOT=$(dirname "$dotnet_bin")"
+              "DOTNET_CLI_HOME=$scratch/home" DOTNET_GENERATE_ASPNET_CERTIFICATE=false DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
+              "RestoreConfigFile=$scratch/NuGet.Config" NuGetAudit=false)
+          [[ $("${isolated[@]}" "$dotnet_bin" --version) == 10.0.405 ]]
+          "${isolated[@]}" "$dotnet_bin" run --file "$fixture" -- --prepare "$scratch"
+          [[ -s trust.pem && -f trust.pem && ! -L trust.pem && -s issuer.pfx && -f issuer.pfx && ! -L issuer.pfx ]]
+          [[ -d empty && ! -L empty && -z $(find empty -mindepth 1 -maxdepth 1 -print -quit) ]]
+          [[ $(stat -c '%a' "$scratch" trust.pem issuer.pfx empty) == $'700\n600\n600\n700' ]]
+          if "${isolated[@]}" "$dotnet_bin" run --no-restore --file "$fixture" -- "$scratch" "$native" > refusal.log 2>&1; then
+            echo 'The fixture accepted a process without its exact generated trust environment.' >&2
+            exit 1
+          fi
+          grep -Fq "Run the test with the disposable process's exact SSL_CERT_FILE and SSL_CERT_DIR." refusal.log
+          # The generated trust paths apply only to this subprocess; nothing mutates OS or user trust.
+          "${isolated[@]}" "SSL_CERT_FILE=$scratch/trust.pem" "SSL_CERT_DIR=$scratch/empty" \
+            "$dotnet_bin" run --no-restore --file "$fixture" -- "$scratch" "$native" | tee smoke.log
+          expected=(
+            'viora_native_provider_cancelled_denial=passed'
+            'viora_native_provider_first_page_loopback=passed default Linux trust, no redirects, scoped Views and first Items, bounded errors and stale 401 teardown'
+          )
+          for result in "${expected[@]}"; do
+            key=${result%%=*}
+            if [[ $(grep -c "^$key=" smoke.log || true) != 1 || $(grep -Fxc -- "$result" smoke.log || true) != 1 ]]; then
+              echo "Expected exactly one genuine scoped HTTPS fixture result for $key." >&2
+              exit 1
+            fi
+          done
+      - name: Verify dormant HTTPS coordinator state (no Windows runtime)
+        shell: bash
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          [[ "$RUNNER_TEMP" == /* && -d "$RUNNER_TEMP" && ! -L "$RUNNER_TEMP" ]]
+          scratch=$(mktemp -d "${RUNNER_TEMP%/}/viora-https-ui.XXXXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          mkdir "$scratch/home" "$scratch/tmp" "$scratch/run" "$scratch/data" "$scratch/cache" "$scratch/packages"
+          fixture="$PWD/native/windows/tests/VerifyNativeHttpsFixtureCoordinator.cs"
+          [[ -f "$fixture" && -s "$fixture" && ! -L "$fixture" ]]
+          dotnet_bin=$(readlink -f "$(type -P dotnet)")
+          cd "$scratch"
+          printf '%s\n' '{"sdk":{"version":"10.0.405","rollForward":"disable"}}' > global.json
+          printf '%s\n' '<configuration><packageSources><clear /></packageSources></configuration>' > NuGet.Config
+          # Source-linked in-memory assertions only: no window, host, credentials, or certificate environment.
+          isolated=(env -i "HOME=$scratch/home" "TMPDIR=$scratch/tmp" "LANG=C.UTF-8"
+              "XDG_RUNTIME_DIR=$scratch/run" "XDG_DATA_HOME=$scratch/data" "XDG_CACHE_HOME=$scratch/cache"
+              "PATH=$(dirname "$dotnet_bin"):/usr/bin:/bin" "DOTNET_ROOT=$(dirname "$dotnet_bin")"
+              "DOTNET_CLI_HOME=$scratch/home" DOTNET_GENERATE_ASPNET_CERTIFICATE=false DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
+              "NUGET_PACKAGES=$scratch/packages" "RestoreConfigFile=$scratch/NuGet.Config" NuGetAudit=false)
+          [[ $("${isolated[@]}" "$dotnet_bin" --version) == 10.0.405 ]]
+          "${isolated[@]}" "$dotnet_bin" run --file "$fixture" | tee coordinator.log
+          key=viora_native_https_fixture_coordinator
+          if [[ $(grep -c "^$key=" coordinator.log || true) != 1 ||
+                $(grep -Fxc -- "$key=passed" coordinator.log || true) != 1 ]]; then
+            echo 'Expected exactly one successful deterministic HTTPS coordinator result.' >&2
+            exit 1
+          fi

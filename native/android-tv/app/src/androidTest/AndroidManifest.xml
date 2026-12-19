@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Test package only. Returns one known synthetic JSON document, never app data. -->
+        <provider android:name="com.viora.nativeplayer.tv.SeekPlanTestProvider"
+            android:authorities="com.viora.nativeplayer.tv.test.seekfixture"
+            android:exported="true" android:grantUriPermissions="true" />
+    </application>
+</manifest>

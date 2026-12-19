@@ -1,0 +1,93 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
+    <RootNamespace>Viora.WinUI</RootNamespace>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <UseWinUI>true</UseWinUI>
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <SelfContained>true</SelfContained>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <VioraRustDll Condition="'$(VioraRustDll)' == ''">$(MSBuildProjectDirectory)/../core/target/release/viora_core.dll</VioraRustDll>
+  </PropertyGroup>
+  <!-- A separate disposable Release-configuration build for local-player crash diagnosis only. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release' and '$(VioraCiLocalPlayerStages)' == 'true'">
+    <DefineConstants>$(DefineConstants);VIORA_CI_LOCAL_PLAYER_STAGES</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="LocalPlayerCrashStages.cs"
+             Condition="'$(Configuration)' != 'Release' or '$(VioraCiLocalPlayerStages)' != 'true'" />
+    <Content Include="$(VioraRustDll)" Link="viora_core.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Compile Remove="tests/**/*.cs" />
+    <Compile Remove="NativeHttpsRoute.cs;NativeHttpsSession.cs;NativeHttpsFixtureCoordinator.cs;NativeHttpsFixtureWindow.cs"
+             Condition="'$(Configuration)' != 'Debug' or '$(VioraNativeHttpsFixture)' != 'true'" />
+    <Compile Remove="CatalogPreview.cs;ProviderPreview.cs;CatalogSearch.cs;DownloadsFixture.cs;DownloadRangeLoopback.cs;DownloadsTask.cs" Condition="'$(Configuration)' != 'Debug'" />
+    <EmbeddedResource Condition="'$(Configuration)' == 'Debug'" Include="../fixtures/media/loopback.mp4"
+                      LogicalName="Viora.Debug.Loopback.mp4" />
+    <EmbeddedResource Condition="'$(Configuration)' == 'Debug'" Include="../fixtures/media/audio-switch.mp4.b64"
+                      LogicalName="Viora.Debug.AudioSwitch.b64" />
+    <Content Include="../../assets/fonts/MiSans-400.ttf;../../assets/fonts/MiSans-700.ttf;../../assets/fonts/MiSans-LICENSE.txt"
+             Link="Assets/Fonts/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="../../assets/images/app_icon.png" Link="Assets/Images/app_icon.png"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="../../assets/icons/MaterialIcons-LICENSE.txt" Link="Assets/Icons/MaterialIcons-LICENSE.txt"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.2" />
+  </ItemGroup>
+  <!-- Some WinUI 2.7.2 resources are built but absent from the unpackaged SDK
+       publish list. Reuse compiler-generated inputs, not source XAML or bin globs. -->
+  <Target Name="IncludeGeneratedWinUIResourcesInPublish"
+          AfterTargets="ComputeResolvedFilesToPublishList"
+          DependsOnTargets="Prep_ComputeProcessXamlFiles"
+          Condition="'$(WindowsPackageType)' == 'None' and '$(DesignTimeBuild)' != 'true'">
+    <ItemGroup>
+      <_VioraGeneratedXbf Include="@(GeneratedXamlSrc)" Condition="'%(GeneratedXamlSrc.Extension)' == '.xbf'" />
+    </ItemGroup>
+    <Error Condition="'@(_VioraGeneratedXbf)' == ''"
+           Text="No generated WinUI XBF resources found for publishing the native application." />
+    <Error Condition="!Exists('%(_VioraGeneratedXbf.FullPath)')"
+           Text="A generated WinUI XBF is missing. Build the same configuration and runtime before publishing." />
+    <AssignTargetPath Files="@(_VioraGeneratedXbf)" RootFolder="$(XamlGeneratedOutputPath)">
+      <Output TaskParameter="AssignedFiles" ItemName="_VioraPublishXbfWithTargetPath" />
+    </AssignTargetPath>
+    <!-- The unpackaged SDK writes one project PRI, not a framework or satellite PRI.
+         A no-build publish can reconstruct its canonical path without regenerating it. -->
+    <PropertyGroup>
+      <_VioraProjectPriName>$(TargetName).pri</_VioraProjectPriName>
+      <_VioraSdkPriRooted Condition="'$(ProjectPriFullPath)' != ''">$([System.IO.Path]::IsPathRooted('$(ProjectPriFullPath)'))</_VioraSdkPriRooted>
+      <_VioraSdkPriName Condition="'$(ProjectPriFullPath)' != ''">$([System.IO.Path]::GetFileName('$(ProjectPriFullPath)'))</_VioraSdkPriName>
+      <_VioraProjectPriPath Condition="'$(_VioraSdkPriRooted)' == 'True' and '$(_VioraSdkPriName)' == '$(_VioraProjectPriName)'">$(ProjectPriFullPath)</_VioraProjectPriPath>
+      <_VioraProjectPriPath Condition="'$(_VioraProjectPriPath)' == '' and '$(TargetDir)' != ''">$([System.IO.Path]::Combine('$(TargetDir)', '$(_VioraProjectPriName)'))</_VioraProjectPriPath>
+    </PropertyGroup>
+    <Error Condition="'$(_VioraProjectPriPath)' == '' or !Exists('$(_VioraProjectPriPath)')"
+           Text="The generated WinUI project PRI is missing. Build the same configuration and runtime before publishing." />
+    <ItemGroup>
+      <_VioraPublishResource Include="@(_VioraPublishXbfWithTargetPath)" KeepDuplicates="false">
+        <RelativePath>%(_VioraPublishXbfWithTargetPath.TargetPath)</RelativePath>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+        <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+      </_VioraPublishResource>
+      <_VioraPublishResource Include="$(_VioraProjectPriPath)">
+        <RelativePath>$(_VioraProjectPriName)</RelativePath>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+        <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+      </_VioraPublishResource>
+      <_VioraPublishResource Remove="@(ResolvedFileToPublish)" MatchOnMetadata="RelativePath" MatchOnMetadataOptions="PathLike" />
+      <ResolvedFileToPublish Include="@(_VioraPublishResource)" />
+    </ItemGroup>
+  </Target>
+  <Target Name="RejectPublishOfLocalPlayerCrashDiagnostic" BeforeTargets="PrepareForPublish"
+          Condition="'$(VioraCiLocalPlayerStages)' == 'true'">
+    <Error Text="The disposable CI local-player crash diagnostic cannot be published." />
+  </Target>
+  <Target Name="RequireVioraRustCore" BeforeTargets="PrepareForBuild">
+    <Error Condition="!Exists('$(VioraRustDll)')" Text="Missing Viora Rust core. Run cargo build --locked --offline --release --manifest-path native/core/Cargo.toml with the Windows x64 toolchain." />
+  </Target>
+</Project>
