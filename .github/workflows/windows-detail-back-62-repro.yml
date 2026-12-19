@@ -35,7 +35,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          ref: 0ed671ad8e63df7ad101809c3746735494326dda
+          ref: d400a482f3b6d7baf5629560de6d40187a65d57b
           path: winui-reference
           persist-credentials: false
       - uses: actions/checkout@v5

@@ -83,7 +83,7 @@ manifest = json.loads((root / 'detail-shape-capture.json').read_text(encoding='u
 assert manifest['real_media_or_accounts'] is False and manifest['production_route'] is False
 captures = manifest['captures']
 assert len(captures) == 4 and len({(v['renderer'],v['width'],v['height']) for v in captures}) == 4
-sources = dict(flutter='bff4dbf6e10d79bee4f220e919477af76dce3feb', winui='0ed671ad8e63df7ad101809c3746735494326dda')
+sources = dict(flutter='bff4dbf6e10d79bee4f220e919477af76dce3feb', winui='d400a482f3b6d7baf5629560de6d40187a65d57b')
 reference = {
     ('flutter',960): (58,292,155,333,3399),
     ('flutter',1600): (69,523,185,571,4816),

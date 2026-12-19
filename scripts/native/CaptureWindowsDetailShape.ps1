@@ -12,7 +12,7 @@ if ($PSVersionTable.PSEdition -cne 'Desktop' -or -not [Environment]::UserInterac
     $env:GITHUB_JOB -cne 'detail-shape') { throw 'This test only supports the exact isolated hosted Windows job.' }
 
 $legacySha = 'bff4dbf6e10d79bee4f220e919477af76dce3feb'
-$nativeSha = '0ed671ad8e63df7ad101809c3746735494326dda'
+$nativeSha = 'd400a482f3b6d7baf5629560de6d40187a65d57b'
 function Get-ExactCheckout([string]$Path, [string]$Sha) {
     $full = (Resolve-Path -LiteralPath $Path).Path
     $observed = (git -C $full rev-parse HEAD).Trim()
