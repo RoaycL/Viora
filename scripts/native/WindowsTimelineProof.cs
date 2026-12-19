@@ -56,17 +56,16 @@ public partial class App
             _window = window;
             window.Activate();
             await window.VerifyLocalTimelineProof(bytes, control, int.Parse(viewport, CultureInfo.InvariantCulture));
+            await Task.Delay(180); // Let the real Esc source-retirement callbacks settle before the ordinary close.
             Console.WriteLine("viora_owned_local_timeline=passed");
+            Console.Out.Flush();
+            LocalTimelineProofInput.AltF4(WinRT.Interop.WindowNative.GetWindowHandle(window));
         }
         catch (Exception e)
         {
             Console.Error.WriteLine(e);
             if (control is not null && Directory.Exists(control)) File.WriteAllText(Path.Combine(control, "failed"), e.ToString());
             Environment.ExitCode = 1;
-        }
-        finally
-        {
-            if (Environment.ExitCode == 0) window?.Close(); // The last stage already retired the active source using routed Escape.
             Exit();
         }
     }

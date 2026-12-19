@@ -76,6 +76,24 @@ internal static class LocalTimelineProofInput
             new Input { Type = 1, Key = key, KeyFlags = ext | 2 });
     }
 
+    internal static void AltF4(IntPtr hwnd)
+    {
+        Before(hwnd);
+        if (GetAsyncKeyState(0x73) < 0) throw new InvalidOperationException("Unexpected existing F4 press.");
+        var seq = new[] {
+            new Input { Type = 1, Key = 0x12 }, new Input { Type = 1, Key = 0x73 },
+            new Input { Type = 1, Key = 0x73, KeyFlags = 2 }, new Input { Type = 1, Key = 0x12, KeyFlags = 2 },
+        };
+        int size = Marshal.SizeOf<Input>();
+        uint sent = SendInput(4, seq, size);
+        if (sent != 4)
+        {
+            if (sent > 0 && RateSmokeInput.OwnsForeground(hwnd))
+                _ = SendInput(sent == 2 ? 2u : 1u, sent == 2 ? [seq[2], seq[3]] : [seq[3]], size);
+            throw new InvalidOperationException("The owned Alt+F4 input was only partially delivered.");
+        }
+    }
+
     private static void Pair(IntPtr hwnd, Input down, Input up)
     {
         int size = Marshal.SizeOf<Input>();

@@ -77,7 +77,7 @@ function Tint([Drawing.Bitmap]$Bitmap, [double]$X, [double]$Y) {
 $desktop = [WindowsExactEmptyHome+CaptureDesktop]::new()
 $anchors = @{}
 try {
-    foreach ($lane in @('stock','skin')) {
+    foreach ($lane in @('skin','stock')) {
         foreach ($width in @(960,1600)) {
             $height = if ($width -eq 960) { 540 } else { 900 }
             $label = "$lane-$width"
@@ -167,7 +167,9 @@ try {
                     -not $verdict.liveRangeValue -or -not $verdict.ownerCancel -or -not $verdict.fullscreen -or -not $verdict.deactivation) {
                     throw "Unexpected $label actual-input verdict."
                 }
-                if (-not $proc.WaitForExit(7000) -or $proc.ExitCode -ne 0) { throw "Unexpected final owned exit $label." }
+                if (-not $proc.WaitForExit(7000)) { throw "Owned ordinary close timed out $label." }
+                Write-Host ('VIORA_OWNED_TIMELINE_EXIT {0} 0x{1:x8}' -f $label,$proc.ExitCode)
+                if ($proc.ExitCode -ne 0) { throw "Owned ordinary close returned a nonzero exit for $label." }
                 $out = Get-Content -LiteralPath $stdout
                 if (@($out | Where-Object { $_ -ceq 'viora_owned_local_timeline=passed' }).Count -ne 1 -or
                     (Get-Item -LiteralPath $stderr).Length -ne 0) { throw "No clean hosted process marker $label." }
@@ -186,6 +188,7 @@ try {
             } finally {
                 if (-not $proc.HasExited -and $proc.Path -ceq $app) { $proc.Kill() }
                 Get-Content -LiteralPath (Join-Path $dir 'trace.txt') -ErrorAction SilentlyContinue
+                Get-Content -LiteralPath $stderr -ErrorAction SilentlyContinue
             }
         }
     }
