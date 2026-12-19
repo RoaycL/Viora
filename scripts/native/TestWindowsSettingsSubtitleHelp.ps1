@@ -128,11 +128,14 @@ try {
             $new = $results["after-$tag"].controls.$name
             if ($old.Count -ne 4 -or $new.Count -ne 4) { throw "Wrong bounds for $name." }
             for ($i = 0; $i -lt 4; $i++) {
+                # The old TextBlock used a full-width slot; the new inline
+                # row gives the icon its own column. Pin label origin/height.
+                if ($name -ceq 'subtitle-label' -and $i -eq 2) { continue }
                 $errorDip = [Math]::Abs($old[$i] - $new[$i])
                 if ($errorDip -gt .25) { throw "$tag moved ${name}: before=$old, after=$new." }
                 $max = [Math]::Max($max, $errorDip)
             }
         }
-        Write-Host "VIORA_SUBTITLE_HELP_HOSTED: $tag DPI=96 routedHoverExit routedPointerClick routedUpEnterEscapeDown selectedEnglish=unchanged preferencesWritten=0 existingControls=16 maxDeltaDIP=$max"
+        Write-Host "VIORA_SUBTITLE_HELP_HOSTED: $tag DPI=96 routedHoverExit routedPointerClick routedUpEnterEscapeDown selectedEnglish=unchanged preferencesWritten=0 unchangedControls=15 labelOriginHeight=unchanged maxDeltaDIP=$max"
     }
 } finally { $desktop.Dispose() }
