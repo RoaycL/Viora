@@ -1,0 +1,48 @@
+name: Contextual More actual native pointer, keyboard and track readback
+on:
+  push:
+    branches: [native/windows-local-more-context-proof]
+permissions:
+  contents: read
+jobs:
+  runtime:
+    if: github.repository == 'RoaycL/Viora' && github.event_name == 'push' && github.ref == 'refs/heads/native/windows-local-more-context-proof'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 951044748ffbd590720ce5198d74a5df7437820b
+          path: tools
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Compile clean contextual menu plus Debug-only owned verifier
+        shell: pwsh
+        run: |
+          if ((git rev-parse 'HEAD^').Trim() -cne '7aed65bddcbe4af816c3fa35763982962fff993b') { throw 'Not the exact old More behavior.' }
+          git diff --exit-code '7aed65bddcbe4af816c3fa35763982962fff993b' HEAD -- native/windows/PlayerWindow.xaml native/windows/PlayerWindow.Bottom.cs native/windows/PlayerWindow.TracksMenu.cs native/windows/PlayerWindow.Chrome.cs native/windows/PlayerWindow.xaml.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test real More, nested choices, mode return and current source at both exact viewports
+        shell: pwsh
+        timeout-minutes: 5
+        run: powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/TestWindowsMoreContext.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-more-context-native-proof
+          path: ${{ runner.temp }}/viora-local-more-context/
+          if-no-files-found: ignore
