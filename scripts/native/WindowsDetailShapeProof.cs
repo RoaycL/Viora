@@ -3,6 +3,7 @@ using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -17,7 +18,8 @@ public partial class App
     {
         var root = Environment.GetEnvironmentVariable("TEMP");
         return root is not null &&
-            root.EndsWith(@"viora-detail-shape-control\winui-profile\Temp", StringComparison.OrdinalIgnoreCase) &&
+            (root.EndsWith(@"viora-detail-shape-control\winui-profile\Temp", StringComparison.OrdinalIgnoreCase) ||
+                root.EndsWith(@"viora-detail-shape-control\winui-base-profile\Temp", StringComparison.OrdinalIgnoreCase)) &&
             File.Exists(Path.Combine(root, "fixture-only")) &&
             Environment.UserInteractive && Process.GetCurrentProcess().SessionId > 0 ? root : null;
     }
@@ -33,7 +35,9 @@ public partial class App
                 ?? throw new InvalidOperationException("Owned JPEG did not decode.");
             var fallback = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 23, 35, 54));
             host = new Window { Title = "Viora owned detail shape" };
-            var action = LegacyDetailSurface.MakeBackAction(host.AppWindow.Id);
+            bool plain = profile.EndsWith(@"winui-base-profile\Temp", StringComparison.OrdinalIgnoreCase);
+            string renderer = plain ? "winui-base" : "winui";
+            var action = plain ? new Button { Content = "返回首页" } : LegacyDetailSurface.MakeBackAction(host.AppWindow.Id);
             var below = new TextBlock { Text = "电影 · 只读片库" };
             int presses = 0;
             action.Click += (_, _) => ++presses;
@@ -65,15 +69,52 @@ public partial class App
                 File.Move(temporary, Path.Combine(profile, name));
             }
 
+            static TextBlock? FindTitle(DependencyObject node)
+            {
+                if (node is TextBlock { Text: "夜航" } title) return title;
+                for (int i = 0; i < VisualTreeHelper.GetChildrenCount(node); i++)
+                    if (FindTitle(VisualTreeHelper.GetChild(node, i)) is { } match) return match;
+                return null;
+            }
+            bool Measure(string viewport, int w, int h)
+            {
+                string request = Path.Combine(profile, $"{renderer}-measure-{viewport}");
+                string result = request + ".json";
+                if (!File.Exists(request) || File.Exists(result) ||
+                    Math.Abs(surface.ActualWidth - w) > 1 || Math.Abs(surface.ActualHeight - h) > 1) return false;
+                AssertState();
+                var title = FindTitle(surface) ?? throw new InvalidOperationException("Owned title missing.");
+                var scroll = surface.Children.OfType<ScrollViewer>().Single();
+                object Box(FrameworkElement element)
+                {
+                    var location = element.TransformToVisual(surface).TransformPoint(new Windows.Foundation.Point(0, 0));
+                    return new { x = location.X, y = location.Y, width = element.ActualWidth, height = element.ActualHeight };
+                }
+                var sample = new
+                {
+                    pid = Environment.ProcessId, viewport, renderer,
+                    title = Box(title), action = Box(action), bottom = Box(below),
+                    extent = scroll.ExtentHeight, scrollable = scroll.ScrollableHeight,
+                    offset = scroll.VerticalOffset, focused = ReferenceEquals(FocusManager.GetFocusedElement(surface.XamlRoot), action),
+                };
+                string tmp = result + ".tmp";
+                File.WriteAllText(tmp, System.Text.Json.JsonSerializer.Serialize(sample));
+                File.Move(tmp, result);
+                return true;
+            }
             AssertState();
-            Signal("winui-detail-ready");
+            Signal($"{renderer}-detail-ready");
             watch.Restart();
-            string done = Path.Combine(profile, "winui-detail-done");
+            string done = Path.Combine(profile, $"{renderer}-detail-done");
             while (!File.Exists(done) && watch.Elapsed < TimeSpan.FromSeconds(15))
+            {
+                _ = Measure("960x540", 960, 540);
+                _ = Measure("1600x900", 1600, 900);
                 await Task.Delay(45);
+            }
             if (!File.Exists(done)) throw new TimeoutException("Owned capture handshake was not completed.");
             AssertState();
-            Signal("winui-detail-confirmed");
+            Signal($"{renderer}-detail-confirmed");
         }
         catch (Exception ex)
         {

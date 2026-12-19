@@ -33,7 +33,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          ref: 976651fa925e9c801d526c083ef620e062654dc3
+          ref: 97af57ca5266b5a80e82d5a54b2cbc1f3a5c4077
           path: winui-reference
           persist-credentials: false
       - uses: actions/checkout@v5
@@ -64,7 +64,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Capture the owned detail title, neutral action and identical JPEG at both exact client sizes
+      - name: Capture owned plain and styled Detail states at both exact client sizes
         shell: pwsh
         timeout-minutes: 4
         run: |

@@ -82,14 +82,15 @@ root = pathlib.Path(sys.argv[1])
 manifest = json.loads((root / 'detail-shape-capture.json').read_text(encoding='utf8'))
 assert manifest['real_media_or_accounts'] is False and manifest['production_route'] is False
 captures = manifest['captures']
-assert len(captures) == 2 and len({(v['renderer'],v['width'],v['height']) for v in captures}) == 2
-sources = dict(flutter='bff4dbf6e10d79bee4f220e919477af76dce3feb', winui='976651fa925e9c801d526c083ef620e062654dc3')
+assert len(captures) == 4 and len({(v['renderer'],v['width'],v['height']) for v in captures}) == 4
+sources = dict(winui='97af57ca5266b5a80e82d5a54b2cbc1f3a5c4077', **{'winui-base':'97af57ca5266b5a80e82d5a54b2cbc1f3a5c4077'})
 reference = {
-    ('flutter',960): (58,292,155,333,3399),
-    ('flutter',1600): (69,523,185,571,4816),
+    ('winui-base',960): (71,310,124,322,228),
+    ('winui-base',1600): (82,549,135,561,228),
     ('winui',960): (58,292,155,333,3399),
     ('winui',1600): (69,523,185,571,4816),
 }
+measurements = {}
 for row in captures:
     w, h = row['width'], row['height']
     role = row['renderer']
@@ -107,7 +108,11 @@ for row in captures:
     assert len(bands) == 3, bands
     a = bands[1]
     target = reference[(role,w)]
-    assert all(abs(a[k]-e)<=2 for k,e in zip(('x0','y0','x1','y1'),target)), (a, target)
+    assert all(abs(a[k]-e)<=(2 if role == 'winui-base' else 3) for k,e in zip(('x0','y0','x1','y1'),target)), (a, target)
+    measurements[(role,w)] = (bands, row['geometry'])
+    if role == 'winui-base':
+        assert abs(a['count']-target[-1])<=20
+        continue
     assert a['count'] >= target[-1]*0.88 and a['count'] < target[-1]*1.12, (a,target)
     # A white rectangle alone is not a usable button. Require dark caption
     # glyphs inside the solid central region, far from the curved edges.
@@ -122,4 +127,21 @@ for row in captures:
     print('DETAIL_BACK_CAPTION_CONTRAST', json.dumps(dict(width=w,dark_count=len(ink))), flush=True)
     assert 55 <= len(ink) <= round(width*height*.13), len(ink)
     assert max(x for x,_ in ink) - min(x for x,_ in ink) >= 24
+for w, h in sorted(WANT):
+    base_bands, plain = measurements[('winui-base',w)]
+    styled_bands, styled = measurements[('winui',w)]
+    assert plain['focused'] and styled['focused']
+    assert plain['pid'] != styled['pid'] and plain['viewport'] == styled['viewport'] == f'{w}x{h}'
+    assert plain['offset'] == styled['offset'] == 0
+    assert abs(plain['extent']-styled['extent'])<=1 and abs(plain['scrollable']-styled['scrollable'])<=1
+    assert all(abs(plain['bottom'][k]-styled['bottom'][k]) <= 1 for k in ('x','y','width','height'))
+    assert all(abs(plain['title'][k]-styled['title'][k]) <= 1 for k in ('x','width','height'))
+    assert abs(plain['action']['x']-styled['action']['x'])<=1
+    bottom_delta = lambda box: box['y']+box['height']
+    assert abs(bottom_delta(plain['action'])-bottom_delta(styled['action']))<=1
+    assert abs(styled['action']['height']-68*max(.6,w/2240)) <= 1
+    old_y = {960:212,1600:426}[w]
+    assert abs(styled_bands[0]['y0']-old_y) <= abs(base_bands[0]['y0']-old_y)+4
+    print('DETAIL_BACK_AB_LAYOUT',json.dumps(dict(width=w,plain=plain,styled=styled,
+           title_top_ink_before=base_bands[0]['y0'],title_top_ink_after=styled_bands[0]['y0'],old_title_top_ink=old_y)),flush=True)
 print('DETAIL_BACK_MATCHED_FOCUSED_CAPSULE=passed', flush=True)

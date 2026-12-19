@@ -12,7 +12,7 @@ if ($PSVersionTable.PSEdition -cne 'Desktop' -or -not [Environment]::UserInterac
     $env:GITHUB_JOB -cne 'detail-shape') { throw 'This test only supports the exact isolated hosted Windows job.' }
 
 $legacySha = 'bff4dbf6e10d79bee4f220e919477af76dce3feb'
-$nativeSha = '976651fa925e9c801d526c083ef620e062654dc3'
+$nativeSha = '97af57ca5266b5a80e82d5a54b2cbc1f3a5c4077'
 function Get-ExactCheckout([string]$Path, [string]$Sha) {
     $full = (Resolve-Path -LiteralPath $Path).Path
     $observed = (git -C $full rev-parse HEAD).Trim()
@@ -62,20 +62,34 @@ if ($Phase -ceq 'Prepare') {
     [IO.File]::WriteAllText($app, $src, $utf8)
 
     $homeFile = Join-Path $Native 'native\windows\HttpsFixtureCatalog.Home.cs'
-    $home = [IO.File]::ReadAllText($homeFile, $utf8)
+    $detailHomeSource = [IO.File]::ReadAllText($homeFile, $utf8)
     $ending = '    internal async Task VerifyFixtureHomeHandoffAsync'
     $extra = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'DetailBackInputProof.txt'), $utf8)
-    $home = Replace-Exact $home $ending ($extra + "`n" + $ending)
+    $detailHomeSource = Replace-Exact $detailHomeSource $ending ($extra + "`n" + $ending)
     $kbd = '            ReferenceEquals(preview.Applied, committed) && Detail(0, null));'
     $mouse = '        await WaitFor("matching artless Detail has no borrowed image", () => Detail(0, null));'
     foreach ($proof in @(@{line=$kbd;call='false'}, @{line=$mouse;call='true'})) {
         $anchor = [regex]::Escape($proof.line) + '\r?\n        BackTo\(0\);'
-        if ([regex]::Matches($home, $anchor).Count -ne 1) { throw 'Unexpected owned Back route.' }
+        if ([regex]::Matches($detailHomeSource, $anchor).Count -ne 1) { throw 'Unexpected owned Back route.' }
         $replacement = $proof.line + "`n" + '        if (_syntheticLaunch is { HomePlaySmoke: false })' + "`n" +
             "            await VerifyFixtureRealDetailBackAsync(buttons[0], $($proof.call), WaitFor);" + "`n" + '        else BackTo(0);'
-        $home = [regex]::Replace($home, $anchor, $replacement)
+        $detailHomeSource = [regex]::Replace($detailHomeSource, $anchor, $replacement)
     }
-    [IO.File]::WriteAllText($homeFile, $home, $utf8)
+    [IO.File]::WriteAllText($homeFile, $detailHomeSource, $utf8)
+    $playPath = Join-Path $Native 'native\windows\HttpsFixtureCatalog.HomePlayback.cs'
+    $playSource = [IO.File]::ReadAllText($playPath, $utf8)
+    $playAnchor = '        await wait("initial Detail Play keyboard focus", FocusedPlay);'
+    $playProof = @'
+        await wait("initial Detail Play keyboard focus", FocusedPlay);
+        if (VisualTreeHelper.GetParent(play) is not StackPanel row || row.Children.Count != 2 ||
+            !ReferenceEquals(row.Children[0], play) ||
+            row.Children[1] is not Button { Content: "返回首页" } sibling ||
+            sibling.ReadLocalValue(FrameworkElement.StyleProperty) != DependencyProperty.UnsetValue ||
+            sibling.ReadLocalValue(FrameworkElement.HeightProperty) != DependencyProperty.UnsetValue)
+            throw new InvalidOperationException("The real Detail Play row or its original native Back sibling changed.");
+'@
+    $playSource = Replace-Exact $playSource $playAnchor $playProof
+    [IO.File]::WriteAllText($playPath, $playSource, $utf8)
     $externalPath = Join-Path $Native 'native\windows\tests\HttpsFixtureWindowCases.cs'
     $external = [IO.File]::ReadAllText($externalPath, $utf8)
     $route = '                markers.Count(row => row == "viora_https_winui_home_handoff=passed") != (homeOnly ? 1 : 0) ||'
@@ -155,6 +169,20 @@ function Save-OwnedDetailPair([Diagnostics.Process]$Owner, [string]$Title, [stri
         }
         if (-not $exact) { throw "Exact viewport unavailable for $Renderer." }
         Start-Sleep -Milliseconds 650
+        $measurePath = Join-Path (Join-Path $sync "$Renderer-profile\Temp") "$Renderer-measure-$($size.w)x$($size.h)"
+        [IO.File]::WriteAllText($measurePath, 'owned fixed client')
+        $measureWatch = [Diagnostics.Stopwatch]::StartNew()
+        while (-not (Test-Path -LiteralPath "$measurePath.json" -PathType Leaf)) {
+            if ($Owner.HasExited -or $measureWatch.Elapsed.TotalSeconds -gt 3) {
+                throw "Exact $Renderer title, action and scroll were not measured."
+            }
+            Start-Sleep -Milliseconds 60
+        }
+        $geometry = Get-Content -Raw -LiteralPath "$measurePath.json" | ConvertFrom-Json
+        if ($geometry.pid -ne $Owner.Id -or $geometry.renderer -cne $Renderer -or
+            $geometry.viewport -cne "$($size.w)x$($size.h)" -or -not $geometry.focused) {
+                throw "Geometry did not come from the owned focused shape."
+        }
         $image = [WindowsExactEmptyHome]::Capture($win, $Owner.Id, $size.w, $size.h)
         $png = "$Renderer-detail-shape-$($size.w)x$($size.h).png"
         $path = Join-Path $out $png
@@ -176,7 +204,7 @@ function Save-OwnedDetailPair([Diagnostics.Process]$Owner, [string]$Title, [stri
             if ($reopened.Width -ne $size.w -or $reopened.Height -ne $size.h) { throw 'PNG changed exact dimensions.' }
         } finally { $reopened.Dispose() }
         $manifest.Add([ordered]@{ renderer=$Renderer; source_sha=$Sha; width=$size.w; height=$size.h; dpi=96;
-            full_client=$true; item='film-tv'; title='夜航'; metadata='电影 · 只读片库';
+            geometry=$geometry; full_client=$true; item='film-tv'; title='夜航'; metadata='电影 · 只读片库';
             action='返回首页'; action_enabled=$true; action_focused_before_after=$true; backdrop_sha256=$artSha;
             teal_samples=$teal; file=$png; file_sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() })
         Write-Host "VIORA_DETAIL_SHAPE_CLIENT: $Renderer $($size.w)x$($size.h), exact 96 DPI, title/action/JPEG"
@@ -188,6 +216,7 @@ try {
     $legacyBuild = Join-Path $Stable 'build\windows\x64\runner\Release'
     $nativeBuild = Join-Path $Native 'native\windows\bin\x64\Debug\net10.0-windows10.0.26100.0\win-x64'
     $cases = @(
+        @{ renderer='winui-base'; file='Viora.Native.Windows.exe'; dir=$nativeBuild; title='Viora owned detail shape'; sha=$nativeSha },
         @{ renderer='winui'; file='Viora.Native.Windows.exe'; dir=$nativeBuild; title='Viora owned detail shape'; sha=$nativeSha }
     )
     foreach ($case in $cases) {
@@ -209,7 +238,7 @@ try {
             [void]$process.WaitForExit(3000)
         } finally { $owned.Dispose() }
     }
-    if ($manifest.Count -ne 2) { throw 'Expected one exact screenshot per renderer and size.' }
+    if ($manifest.Count -ne 4) { throw 'Expected one exact screenshot per renderer and size.' }
     $evidence = [ordered]@{ scope='shape-only detail components'; production_route=$false; real_media_or_accounts=$false;
         jpeg_sha256=$artSha; note='Same controlled artwork, title, read-only metadata and focused neutral action; no product routes, CTA behavior, or full parity asserted.';
         captures=@($manifest.ToArray()) }
