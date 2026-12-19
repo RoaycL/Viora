@@ -160,9 +160,10 @@ internal sealed partial class ShellWindow
             FontFamily = BodyFont, Foreground = Secondary, TextWrapping = TextWrapping.Wrap,
             LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
         };
-        var add = MakeWelcomeAction("添加服务器", Symbol.Add, () => SelectPage(ShellPage.Library));
-        AutomationProperties.SetHelpText(add.Button, "打开资源库中的服务器草稿入口，不连接服务器。");
-        var tmdb = MakeWelcomeAction("设置 TMDB", Symbol.Video, action: null);
+        var add = MakeWelcomeAction("添加服务器", Symbol.Add, enabled: true);
+        WireHomeDraftKeyboard(add.Button);
+        AutomationProperties.SetHelpText(add.Button, "打开本机服务器草稿，不连接服务器。");
+        var tmdb = MakeWelcomeAction("设置 TMDB", Symbol.Video, enabled: false);
         AutomationProperties.SetHelpText(tmdb.Button, "原生预览尚未接入 TMDB 设置。");
         var actions = new StackPanel { Orientation = Orientation.Horizontal };
         actions.Children.Add(add.Button);
@@ -215,7 +216,7 @@ internal sealed partial class ShellWindow
         _pageFocus = add.Button;
     }
 
-    private WelcomeAction MakeWelcomeAction(string text, Symbol symbol, Action? action)
+    private WelcomeAction MakeWelcomeAction(string text, Symbol symbol, bool enabled)
     {
         var label = new TextBlock { Text = text, VerticalAlignment = VerticalAlignment.Center };
         var icon = new SymbolIcon(symbol);
@@ -227,16 +228,15 @@ internal sealed partial class ShellWindow
         var button = new Button
         {
             Style = (Style)Application.Current.Resources["VioraShellChromeButton"],
-            Content = content, IsEnabled = action is not null,
+            Content = content, IsEnabled = enabled,
             VerticalAlignment = VerticalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center,
             HorizontalContentAlignment = HorizontalAlignment.Center,
             RenderTransformOrigin = new Point(0, .5), RenderTransform = scale,
         };
         AutomationProperties.SetName(button, text);
         var item = new WelcomeAction(button, content, label, icon, glyph, scale);
-        if (action is not null)
+        if (enabled)
         {
-            button.Click += (_, _) => action();
             button.GotFocus += (_, _) => PaintWelcomeAction(item);
             button.LostFocus += (_, _) => DispatcherQueue.TryEnqueue(() => PaintWelcomeAction(item));
         }
