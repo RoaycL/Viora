@@ -1,0 +1,75 @@
+name: Evidence-only WinUI Home title requested weight A/B
+on:
+  push:
+    branches: [native/review-winui-home-weight-ab]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  pixels:
+    if: github.repository == 'RoaycL/Viora' && github.ref == 'refs/heads/native/review-winui-home-weight-ab' && github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: bf114aa9836b68212616c4cb32fb432e6a1d0bc9
+          path: helpers
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Build exact 4df product with temporary Debug-only runner probe
+        shell: pwsh
+        run: |
+          $product = '4df30fa686b70852382ba8b73b1c6ab61e2cd094'
+          if ((git rev-parse HEAD^).Trim() -cne $product) { throw 'Wrong exact evidence parent.' }
+          git diff --exit-code $product HEAD -- native/windows assets/fonts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $path = (Resolve-Path 'native/windows/App.xaml.cs').Path
+          $probe = 'native/windows/App.HomeHeroTypographyProbe.cs'
+          if (Test-Path $probe) { throw 'Not a pristine Debug checkout.' }
+          $src = [IO.File]::ReadAllText($path)
+          $hook = @'
+          #if DEBUG
+                  if (System.Environment.GetEnvironmentVariable("VIORA_DEBUG_HOME_HERO_TYPOGRAPHY") is not null)
+                  {
+                      VerifyOwnedHomeHeroTypography();
+                      return;
+                  }
+          '@
+          $marker = [regex]::new('(?m)^#if DEBUG\r?$')
+          if (-not $marker.IsMatch($src)) { throw 'Missing Debug launch marker.' }
+          [IO.File]::WriteAllText($path, $marker.Replace($src, $hook, 1))
+          Copy-Item scripts/native/HeroWeightExperiment.cs $probe
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Read archived exact stable v0.17.8 no-Play baseline
+        uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50416918546
+          artifact-ids: 17279709731
+          path: ${{ runner.temp }}/viora-old-hero-no-play
+      - name: Actual owned 96-DPI windows, stock 700 and requested 900
+        shell: pwsh
+        run: |
+          foreach ($weight in @('700','900')) {
+            powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureHeroWeightExperiment.ps1 -Weight $weight
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Measure same-pose actual glyph metrics and underlying closed font package
+        shell: pwsh
+        run: |
+          python -B scripts/native/measure_hero_weight.py "$env:RUNNER_TEMP/viora-old-hero-no-play" "$env:RUNNER_TEMP/viora-hero-weight-images-700" "$env:RUNNER_TEMP/viora-hero-weight-images-900" assets/fonts/MiSans-700.ttf native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Assets/Fonts/MiSans-700.ttf
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
