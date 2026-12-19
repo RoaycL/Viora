@@ -94,11 +94,22 @@ public partial class App
                     var target = home.FixturePointerTarget(exact)!;
                     if (!home.TryPresentSpotlight(selected, bitmap) || !target.Focus(FocusState.Keyboard))
                         throw new InvalidOperationException("The owned third card did not present exact selected artwork and focus.");
-                    scroll.ChangeView(null, 0, null, disableAnimation: true);
-                    await Wait(() => AtZero() && box.ActualWidth > 0 && label.ActualHeight > 0 && action.ActualHeight > 0,
-                        "Selected zero-offset Home or measured headline did not settle.");
-                    await Task.Delay(120);
-                    if (!AtZero()) throw new InvalidOperationException("Selected zero-offset state changed during layout.");
+                    // Focus auto-reveal can enqueue a view change on the
+                    // next composition frame. Observe it first, then set the
+                    // identical zero anchor used by the frozen legacy proof.
+                    await Wait(() => ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), target) &&
+                        box.ActualWidth > 0 && label.ActualHeight > 0 && action.ActualHeight > 0,
+                        "Selected Home or measured headline did not settle.");
+                    bool stableZero = false;
+                    for (int settle = 0; settle < 6 && !stableZero; settle++)
+                    {
+                        await Task.Delay(120);
+                        scroll.ChangeView(null, 0, null, disableAnimation: true);
+                        await Task.Delay(120);
+                        stableZero = AtZero();
+                    }
+                    if (!stableZero) throw new InvalidOperationException(
+                        $"Selected zero-offset state changed during layout: {tag}/{width}, scroll={scroll.VerticalOffset}, exactFocus={ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), target)}.");
 
                     double scale = ShellLayout.Scale(root.XamlRoot.Size.Width);
                     double size = width == 960 ? (title.Length > 8 ? 56 : 76) : (title.Length > 8 ? 72 : 100);
