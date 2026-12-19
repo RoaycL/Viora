@@ -101,8 +101,8 @@ internal sealed partial class ShellWindow
         void Key(ushort key) => SettingsSearchProofInput.Key(hwnd,key);
         async Task Click(FrameworkElement target)
         {
-            Need(Owned() && target.IsLoaded && target.ActualWidth > 0 && target.ActualHeight > 0,
-                "Cannot address the actual visible owned target");
+            await Wait("actual visible owned pointer target measured: " + FocusIdentity(target), () => Owned() &&
+                target.IsLoaded && target.ActualWidth > 0 && target.ActualHeight > 0 && target.Visibility == Visibility.Visible);
             var p = target.TransformToVisual(_root).TransformPoint(new Point(target.ActualWidth/2,target.ActualHeight/2));
             SettingsSearchProofInput.Move(hwnd,p,false);
             await Task.Delay(65);
@@ -191,7 +191,8 @@ internal sealed partial class ShellWindow
             if (word.Length == 0) Key(0x08);
             else SettingsSearchProofInput.CommittedText(hwnd,word);
             await Wait("native committed query and expected number of rows",() => search.Input.Text == word && search.Rows.Count == count &&
-                search.ResultsHost.Visibility == (string.IsNullOrWhiteSpace(word) ? Visibility.Collapsed : Visibility.Visible));
+                search.ResultsHost.Visibility == (string.IsNullOrWhiteSpace(word) ? Visibility.Collapsed : Visibility.Visible) &&
+                search.Rows.All(row => row.Button.IsLoaded && row.Button.ActualWidth > 0 && row.Button.ActualHeight > 0));
             var names = search.Rows.Select(row => row.Title.Text).ToArray();
             Trace($"committed input '{word}' -> rows [{string.Join(", ",names)}]");
             return names;
