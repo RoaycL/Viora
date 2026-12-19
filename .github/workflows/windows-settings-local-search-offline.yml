@@ -1,0 +1,85 @@
+name: Isolated Settings search ordinary offline and import Release
+on:
+  push:
+    branches: [native/windows-settings-local-search-offline]
+permissions:
+  contents: read
+jobs:
+  offline:
+    if: github.repository == 'RoaycL/Viora' && github.event_name == 'push' && github.ref == 'refs/heads/native/windows-settings-local-search-offline'
+    runs-on: windows-2025
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Exact clean release stage with Rust and no Flutter markers
+        shell: pwsh
+        id: stage
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse 'HEAD^').Trim() -cne 'a5ac1c650634ffb78db40e3f0de3c8b8f174f167') { throw 'Wrong clean product ancestor.' }
+          git diff --exit-code 'a5ac1c650634ffb78db40e3f0de3c8b8f174f167' HEAD -- native scripts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stagePath = Join-Path $env:RUNNER_TEMP 'viora-native'
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $stagePath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows $stagePath --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- $stagePath 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($report -join "`n") | ConvertFrom-Json -ErrorAction Stop
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.signature_verification -cne 'not-verified' -or $stage.exe_file_version -cne '1.0.0.0' -or
+              $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Unexpected offline Release stage.' }
+          "tree_sha=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
+      - name: Strict ordinary offline native Library playback and real input
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          VIORA_STAGE_TREE_SHA: ${{ steps.stage.outputs.tree_sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $log = Join-Path $env:RUNNER_TEMP 'strict-release-offline.txt'
+          $smoke = @(& powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyWindowsReleaseUi.ps1 -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA 2>&1)
+          $verifiedExit = $LASTEXITCODE
+          $smoke | Set-Content -LiteralPath $log -Encoding utf8
+          $smoke | Write-Output
+          if ($verifiedExit -ne 0) { exit $verifiedExit }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_winui_release_library_offline=passed' }).Count -ne 1) {
+            throw 'The exact ordinary Release readiness gate did not complete.'
+          }
+      - name: Strict real SeekImport including default Cancel before explicit confirmation
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          VIORA_STAGE_TREE_SHA: ${{ steps.stage.outputs.tree_sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $log = Join-Path $env:RUNNER_TEMP 'strict-seek-import.txt'
+          $smoke = @(& powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyWindowsReleaseUi.ps1 -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA -Scenario SeekImport 2>&1)
+          $verifiedExit = $LASTEXITCODE
+          $smoke | Set-Content -LiteralPath $log -Encoding utf8
+          $smoke | Write-Output
+          if ($verifiedExit -ne 0) { exit $verifiedExit }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_winui_release_seek_import=passed' }).Count -ne 1) {
+            throw 'The exact default-Cancel SeekImport gate did not complete.'
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: viora-exact-offline-release-proof-log
+          path: |
+            ${{ runner.temp }}/strict-release-offline.txt
+            ${{ runner.temp }}/strict-seek-import.txt
+          if-no-files-found: ignore
