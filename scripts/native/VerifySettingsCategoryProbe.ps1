@@ -18,8 +18,8 @@ if ($identity.tree_sha256 -cne $StageHash -or $identity.architecture -cne 'win-x
     $identity.configuration -cne 'Release' -or $identity.entry_point -cne 'Viora.Native.Windows.exe') {
     throw 'Not the verified ordinary Release entry point.'
 }
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-Add-Type -Path @((Join-Path $PSScriptRoot 'WindowsReleaseDesktop.cs'), (Join-Path $PSScriptRoot 'SettingsCategoryProbe.cs'))
+Add-Type -AssemblyName System.Drawing,UIAutomationClient,UIAutomationTypes
+Add-Type -Path @((Join-Path $PSScriptRoot 'WindowsReleaseDesktop.cs'), (Join-Path $PSScriptRoot 'SettingsCategoryProbe.cs'), (Join-Path $PSScriptRoot 'WindowsExactPlayerHeader.cs')) -ReferencedAssemblies @('System.dll','System.Core.dll','System.Drawing.dll')
 if (-not [WindowsReleaseDesktop]::InputDesktopReady()) { throw 'Interactive desktop unavailable.' }
 $profile = Join-Path $env:RUNNER_TEMP ('viora-settings-focus-' + [Guid]::NewGuid().ToString('N'))
 $known = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)) 'Viora.NativePreview'
@@ -68,6 +68,7 @@ function Assert-Selection([string]$where, [string]$category) {
     Write-Host ("VIORA_SETTINGS_CATEGORY: {0}x{1} @96dpi {2} active={3}" -f $Width,$Height,$where,$category)
 }
 $job = $null
+$desktop = [WindowsExactPlayerHeader+CaptureDesktop]::new()
 try {
     $job = [WindowsReleaseDesktop+Launch]::new((Join-Path $stage 'Viora.Native.Windows.exe'), $stage, $profile)
     $appPid = $job.Process.Id
@@ -78,10 +79,16 @@ try {
         if ($matches.Count -gt 1) { throw 'Ambiguous owned shell.' }
         if ($matches.Count -eq 1) { $matches[0] }
     }
+    $null = [WindowsReleaseDesktop]::ShowWindow($shell, 9)
     $null = [WindowsReleaseDesktop]::SetForegroundWindow($shell)
     $null = Wait-Probe 'owned foreground shell' 3000 { [WindowsReleaseDesktop]::GetForegroundWindow() -eq $shell }
-    [WindowsReleaseDesktop]::SizeOwnedSettingsClient($shell, $appPid, $Width, $Height)
-    $null = Wait-Probe 'exact owned client bounds' 3000 { [WindowsReleaseDesktop]::SettingsClientSizeMatches($shell, $appPid, $Width, $Height) }
+    for ($i = 0; $i -lt 3; $i++) {
+        [WindowsExactPlayerHeader]::Resize($shell, $appPid, $Width, $Height)
+        Start-Sleep -Milliseconds 350
+        if ([WindowsExactPlayerHeader]::HasClientSize($shell, $appPid, $Width, $Height)) { break }
+    }
+    $client = [WindowsExactPlayerHeader]::ClientOnScreen($shell, $appPid, $Width, $Height)
+    Write-Host ('VIORA_SETTINGS_CLIENT: {0}x{1} at 96 DPI, owned and fully in work area' -f $client.Width,$client.Height)
     $ui = [Windows.Automation.AutomationElement]::FromHandle($shell)
     $settings = Wait-Probe 'enabled Settings navigation' 5000 { Get-OwnedControl $button '设置' }
     $settings.SetFocus()
@@ -110,5 +117,6 @@ try {
     }
     Write-Host ("VIORA_SETTINGS_CATEGORY_RESULT: {0}x{1} {2} exact client/hold/Tab/ShiftTab verified" -f $Width,$Height,$Expected)
 } finally {
-    if ($null -ne $job) { $job.Dispose() }
+    try { if ($null -ne $job) { $job.Dispose() } }
+    finally { $desktop.Dispose() }
 }
