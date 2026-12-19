@@ -1,0 +1,119 @@
+name: Windows staged Home and detail color regressions (isolated)
+
+on:
+  push:
+    branches: [native/windows-detail-color-stack-verify]
+    paths:
+      - .github/workflows/windows-detail-color-verify.yml
+      - scripts/native/CaptureWindowsDetailColor.ps1
+      - scripts/native/WindowsDetailColorProof.cs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: viora-windows-detail-color-stack
+  cancel-in-progress: true
+
+jobs:
+  detail-color:
+    if: >-
+      github.repository == 'RoaycL/Viora' &&
+      github.ref == 'refs/heads/native/windows-detail-color-stack-verify' &&
+      github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 36c599b15613106f97fe3afc198bd67fed0369ad
+          path: winui-reference
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 951044748ffbd590720ce5198d74a5df7437820b
+          path: verified-capture-tools
+          persist-credentials: false
+      - name: Inject only the exact owned scrim probe into the pinned WinUI build
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureWindowsDetailColor.ps1 -Phase Prepare -Native winui-reference -Tools verified-capture-tools
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Build exact native DetailSurface without installing
+        shell: pwsh
+        working-directory: winui-reference
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify the old canvas RGB and scroll-opacity endpoints in owned real detail windows
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureWindowsDetailColor.ps1 -Phase Capture -Native winui-reference -Tools verified-capture-tools
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v6
+        if: success()
+        with:
+          name: viora-windows-detail-color-stack-owned-only
+          path: |
+            ${{ runner.temp }}/viora-detail-color-evidence/*-detail-color-*.png
+            ${{ runner.temp }}/viora-detail-color-evidence/detail-color-capture.json
+          if-no-files-found: error
+          retention-days: 3
+      - name: Run the exact staged Home and Detail Play regression suite unchanged
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        timeout-minutes: 6
+        working-directory: winui-reference
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          if ((Get-Process -Id $PID).SessionId -le 0 -or -not [Environment]::UserInteractive) {
+            throw 'Expected the dedicated interactive hosted fixture desktop.'
+          }
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifyHttpsLogin.cs -- native/core/target/release/viora_core.dll native/fixtures/https-range-sample.mp4.gz.b64 --window $app |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($case in @('window_emby', 'window_jellyfin', 'home_handoff_jellyfin', 'home_pointer_ownership_jellyfin', 'retired_artwork_401', 'current_artwork_401', 'home_detail_play_keyboard_jellyfin', 'home_detail_play_mouse_jellyfin', 'home_detail_play_lifecycle_jellyfin')) {
+            if (@($smoke | Where-Object { $_ -ceq "viora_https_winui_${case}=passed" }).Count -ne 1) {
+              throw "Missing previous exact fixture result for $case."
+            }
+          }
+      - name: Verify unchanged read-only resume variants
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        timeout-minutes: 6
+        working-directory: winui-reference
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          if ((Get-Process -Id $PID).SessionId -le 0 -or -not [Environment]::UserInteractive) {
+            throw 'Expected the dedicated interactive hosted fixture desktop.'
+          }
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifyHttpsLogin.cs -- native/core/target/release/viora_core.dll native/fixtures/https-range-sample.mp4.gz.b64 --resume-window $app |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($case in @('resume_continue_emby', 'resume_continue_jellyfin', 'resume_start_emby', 'resume_zero_jellyfin', 'resume_unavailable_emby', 'resume_out_of_range_jellyfin', 'resume_denied_emby')) {
+            if (@($smoke | Where-Object { $_ -ceq "viora_https_winui_${case}=passed" }).Count -ne 1) {
+              throw "Missing previous exact fixture result for $case."
+            }
+          }
