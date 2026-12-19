@@ -83,7 +83,8 @@ try {
     $focusMarkers = @($proofLines | Where-Object { $_ -ceq 'VIORA_HOME_HERO_TYPE_FOCUS=passed' }).Count
     $cases = @($proofLines | Where-Object { $_ -cmatch '^VIORA_HOME_HERO_TYPE ' }).Count
     Write-Host "HOME_HERO_TYPE_PROCESS exit=$exit stderr=$($errors.Count) focus=$focusMarkers cases=$cases"
-    if ($null -eq $exit -or $exit -ne 0 -or $errors.Count -gt 0 -or $focusMarkers -ne 1 -or $cases -ne 8) {
+    $metrics = @($proofLines | Where-Object { $_ -ceq 'VIORA_HOME_HERO_TYPE_METRICS=passed arithmetic=24 remount=2' }).Count
+    if ($null -eq $exit -or $exit -ne 0 -or $errors.Count -gt 0 -or $focusMarkers -ne 1 -or $metrics -ne 1 -or $cases -ne 8) {
           throw 'Missing exact focus, same owned artwork, or stable CTA proof.'
     }
 } finally {

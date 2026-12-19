@@ -2,6 +2,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading.Tasks;
@@ -13,6 +14,7 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Foundation;
 using Windows.Storage.Streams;
 using Windows.UI;
+using Windows.UI.ViewManagement;
 
 namespace Viora.WinUI;
 
@@ -48,6 +50,26 @@ public partial class App
                 await bitmap.SetSourceAsync(stream);
             }
             var wall = new SolidColorBrush(Color.FromArgb(255, 7, 8, 11));
+            const BindingFlags PrivateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
+            var homeType = typeof(LegacyPopulatedHomeSurface);
+            var rootObserver = homeType.GetField("_heroTypographyRoot", PrivateInstance)!;
+            var fontObserver = homeType.GetField("_homeTextScaleChanged", PrivateInstance)!;
+            var dpiApplied = homeType.GetField("_heroAppliedDpi", PrivateInstance)!;
+            var cap = homeType.GetMethod("RoundHomeHeroTitleCap", BindingFlags.Static | BindingFlags.NonPublic)!;
+            int mathCases = 0;
+            foreach (double dpi in new[] { 1.0, 1.25, 1.5, 2.0 })
+            foreach (double textScale in new[] { 1.0, 1.5, 2.0 })
+            foreach (double nominal in new[] { 112 * .6, 160 * (1600.0 / 2240) })
+            {
+                double raw = nominal * textScale;
+                var rounded = (double)cap.Invoke(null, new object[] { raw, dpi })!;
+                if (rounded + .0000001 < raw || rounded > raw + 1 / dpi + .0000001 ||
+                    Math.Abs(rounded * dpi - Math.Round(rounded * dpi)) > .0000001)
+                    throw new InvalidOperationException("Nonphysical or prematurely clipped typography line cap.");
+                mathCases++;
+            }
+            int observedMounts = 0;
+            LegacyPopulatedHomeSurface? previous = null;
             var root = new Grid { Background = wall };
             host = new Window { Title = "Viora owned Home headline", Content = root };
             _window = host;
@@ -82,6 +104,13 @@ public partial class App
                     await Wait(() => home.IsLoaded && root.XamlRoot is { } xr &&
                         Math.Abs(xr.Size.Width - width) < 1 && Math.Abs(xr.Size.Height - height) <= 1 &&
                         Math.Abs(xr.RasterizationScale - 1) < .001, "No mounted exact WinUI client.");
+                    if (previous is { } retired)
+                        await Wait(() => !retired.IsLoaded && rootObserver.GetValue(retired) is null && fontObserver.GetValue(retired) is null,
+                            "Detached Home retained a DPI or text settings subscription.");
+                    previous = home;
+                    if (!ReferenceEquals(rootObserver.GetValue(home), home.XamlRoot) ||
+                        fontObserver.GetValue(home) is not TypedEventHandler<UISettings, object> originalObserver)
+                        throw new InvalidOperationException("Mounted Home did not observe its own root and live text settings.");
                     var scroll = home.Children.OfType<ScrollViewer>().Single();
                     var hero = (Border)((StackPanel)scroll.Content).Children[0];
                     var copy = (StackPanel)hero.Child;
@@ -146,12 +175,40 @@ public partial class App
                     await Wait(() => detailConfirmed == 1, "Actual Enter did not invoke Details exactly once.");
                     Console.WriteLine("VIORA_HOME_HERO_TYPE " + ready);
 
+                    if (tag == "extreme")
+                    {
+                        // Prove detach/re-attach on the same real root, then
+                        // inject only the callback signal and a diagnostic
+                        // cache value. This does not change Windows settings.
+                        root.Children.Remove(home);
+                        await Wait(() => !home.IsLoaded && rootObserver.GetValue(home) is null &&
+                            fontObserver.GetValue(home) is null, "Detached Home retained its settings observers.");
+                        root.Children.Add(home);
+                        await Wait(() => home.IsLoaded && ReferenceEquals(rootObserver.GetValue(home), home.XamlRoot) &&
+                            fontObserver.GetValue(home) is TypedEventHandler<UISettings, object>,
+                            "Remounted Home did not rebind to its observed root.");
+                        var currentObserver = (TypedEventHandler<UISettings, object>)fontObserver.GetValue(home)!;
+                        if (ReferenceEquals(currentObserver, originalObserver)) throw new InvalidOperationException("Observers survived a mount.");
+                        dpiApplied.SetValue(home, -1d);
+                        var settings = new UISettings();
+                        await Task.Run(() => originalObserver(settings, new object()));
+                        await Task.Delay(100); // stale generation must not dispatch to the new mount
+                        if ((double)dpiApplied.GetValue(home)! != -1d)
+                            throw new InvalidOperationException("A stale mounted overlay settings callback escaped retirement.");
+                        await Task.Run(() => currentObserver(settings, new object()));
+                        await Wait(() => (double)dpiApplied.GetValue(home)! == home.XamlRoot.RasterizationScale,
+                            "Live text-settings callback did not recompute current root metrics on the UI thread.");
+                        observedMounts++;
+                    }
+
                     bool AtZero() => Math.Abs(scroll.VerticalOffset) < .3 &&
                         ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), target) &&
                         home.Children.OfType<Border>().First().Background is ImageBrush brush &&
                         ReferenceEquals(brush.ImageSource, bitmap);
                 }
             }
+            if (mathCases != 24 || observedMounts != 2) throw new InvalidOperationException("Expected both mount generations.");
+            Console.WriteLine($"VIORA_HOME_HERO_TYPE_METRICS=passed arithmetic={mathCases} remount={observedMounts}");
             Console.WriteLine("VIORA_HOME_HERO_TYPE_FOCUS=passed");
         }
         catch (Exception error)

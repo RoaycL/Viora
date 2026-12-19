@@ -114,6 +114,8 @@ internal sealed partial class LegacyPopulatedHomeSurface : Grid
         RegisterPropertyChangedCallback(VisibilityProperty, (_, _) => UpdateScrollScrim());
         UpdateSpotlight(initial);
         SizeChanged += (_, _) => SetViewport();
+        Loaded += (_, _) => WatchHomeHeroTypography();
+        Unloaded += (_, _) => StopWatchingHomeHeroTypography();
     }
 
     internal bool FocusFirstPoster(FocusState state)
