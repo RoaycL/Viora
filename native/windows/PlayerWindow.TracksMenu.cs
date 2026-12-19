@@ -38,7 +38,8 @@ public sealed partial class PlayerWindow
         catch (Exception error) when (error is not OutOfMemoryException) { ControlFailed("listAudioTracks", error); }
     }
 
-    private string FillAudioMenu(MediaPlaybackItem item, IList<MenuFlyoutItemBase> rows)
+    private string FillAudioMenu(MediaPlaybackItem item, IList<MenuFlyoutItemBase> rows,
+        Func<bool>? ownsMoreAudio = null, Action? keepMoreRoot = null)
     {
         var tracks = item.AudioTracks;
         int expectedCount = tracks.Count;
@@ -57,13 +58,21 @@ public sealed partial class PlayerWindow
                 {
                     try
                     {
-                        if (!IsCurrentTrackOwner(item)) return;
+                        if (!IsCurrentTrackOwner(item) || ownsMoreAudio?.Invoke() == false) return;
                         if (tracks.Count != expectedCount || !ReferenceEquals(tracks[selectedIndex], expected))
                         {
                             Status.Text = "音轨列表已变化，请重新打开。";
                             return;
                         }
                         tracks.SelectedIndex = selectedIndex;
+                        if (keepMoreRoot is not null && ownsMoreAudio?.Invoke() == true)
+                        {
+                            int actual = tracks.SelectedIndex;
+                            // The root stays alive, so reuse its rows but reflect the real track state.
+                            for (int index = 0; index < rows.Count; ++index)
+                                if (rows[index] is ToggleMenuFlyoutItem option) option.IsChecked = index == actual;
+                            if (actual == selectedIndex) keepMoreRoot();
+                        }
                     }
                     catch (Exception error) when (error is not OutOfMemoryException) { ControlFailed("selectAudioTrack", error); }
                 };
@@ -117,7 +126,31 @@ public sealed partial class PlayerWindow
         bool Current() => IsCurrentTrackOwner(item) && ReferenceEquals(player, _player) &&
             ReferenceEquals(generation, _progress);
         var menu = new MenuFlyout();
-        AddMoreGroup(menu, "音轨", rows => FillAudioMenu(item, rows));
+        bool OwnsMoreAudio() => ReferenceEquals(_ownedMoreMenu, menu) && Current();
+        object? audioDismissal = null;
+        void KeepMoreAfterAudio()
+        {
+            if (!OwnsMoreAudio()) return;
+            var token = new object();
+            // Only this input dispatch may veto the outer Hide; never a later Back
+            // or a dismiss unrelated to the selected audio row.
+            if (DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (ReferenceEquals(audioDismissal, token)) audioDismissal = null;
+                })) audioDismissal = token;
+        }
+
+        var audio = AddMoreGroup(menu, "音轨", rows => FillAudioMenu(item, rows, OwnsMoreAudio, KeepMoreAfterAudio));
+        menu.Closing += (_, args) =>
+        {
+            if (audioDismissal is null) return;
+            audioDismissal = null;
+            // WinUI has already closed the child and focused its category when
+            // it asks to hide the root. Cancel only that automatic root dismissal.
+            if (OwnsMoreAudio() && audio?.XamlRoot is { } root &&
+                ReferenceEquals(root, PlayerMore.XamlRoot) &&
+                ReferenceEquals(FocusManager.GetFocusedElement(root), audio)) args.Cancel = true;
+        };
         AddMoreGroup(menu, "字幕", rows => FillCaptionMenu(item, rows));
         AddMoreGroup(menu, "倍速", rows =>
         {
@@ -142,7 +175,7 @@ public sealed partial class PlayerWindow
         }
     }
 
-    private void AddMoreGroup(MenuFlyout menu, string label, Func<IList<MenuFlyoutItemBase>, string> fill)
+    private MenuFlyoutSubItem? AddMoreGroup(MenuFlyout menu, string label, Func<IList<MenuFlyoutItemBase>, string> fill)
     {
         var group = new MenuFlyoutSubItem { Text = label };
         string empty;
@@ -153,9 +186,13 @@ public sealed partial class PlayerWindow
             empty = "无法读取";
             group.Items.Clear();
         }
-        menu.Items.Add(group.Items.Count == 0
-            ? new MenuFlyoutItem { Text = label + " · " + empty, IsEnabled = false }
-            : group);
+        if (group.Items.Count == 0)
+        {
+            menu.Items.Add(new MenuFlyoutItem { Text = label + " · " + empty, IsEnabled = false });
+            return null;
+        }
+        menu.Items.Add(group);
+        return group;
     }
 
     private void ForgetMoreMenu(MenuFlyout menu)
