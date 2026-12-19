@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Windows.System;
 
@@ -22,6 +23,7 @@ internal sealed partial class ShellWindow
     {
         internal List<(TextBlock Label, ScrollViewer Scroll, StackPanel Options)> Rows { get; } = [];
         internal int ActiveCategory { get; set; }
+        internal Action? CompleteCategoryTraversal { get; set; }
         internal SettingsSubtitleHelp? SubtitleHelp { get; set; }
     }
 
@@ -42,6 +44,24 @@ internal sealed partial class ShellWindow
     private SettingsView MountSettings()
     {
         var root = new Grid();
+        // Record a one-use, routed Settings key, not the shell's last input mode.
+        // A normal UIA/programmatic Focus() or mouse/touch focus carries no matching traversal.
+        (DependencyObject Origin, VirtualKey Key)? pendingTraversal = null;
+        int inputRevision = 0;
+        root.PreviewKeyDown += (_, args) =>
+        {
+            int revision = ++inputRevision;
+            pendingTraversal = null;
+            if (args.Handled || args.Key is not (VirtualKey.Tab or VirtualKey.Up or VirtualKey.Down) ||
+                root.XamlRoot is not { } xamlRoot ||
+                FocusManager.GetFocusedElement(xamlRoot) is not DependencyObject origin ||
+                !IsDescendant(origin, root)) return;
+            pendingTraversal = (origin, args.Key);
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (inputRevision == revision) pendingTraversal = null;
+            });
+        };
         var leftColumn = new ColumnDefinition();
         var gutter = new ColumnDefinition();
         root.ColumnDefinitions.Add(leftColumn);
@@ -146,6 +166,37 @@ internal sealed partial class ShellWindow
                 // Retain the stock keyboard focus indicator for this real category button.
                 AutomationProperties.SetItemStatus(button, active ? "当前分类" : "");
                 button.Click += (_, _) => SelectSettingsCategory(index);
+                int focusRevision = 0;
+                button.LosingFocus += (_, _) => focusRevision++;
+                button.GettingFocus += (_, args) =>
+                {
+                    int revision = ++focusRevision;
+                    if (pendingTraversal is not { } traversal ||
+                        !ReferenceEquals(args.OldFocusedElement, traversal.Origin) ||
+                        !ReferenceEquals(args.NewFocusedElement, button) ||
+                        args.FocusState != FocusState.Keyboard || args.InputDevice != FocusInputDeviceKind.Keyboard ||
+                        !IsCategoryTraversal(traversal.Key, args.Direction)) return;
+                    pendingTraversal = null;
+
+                    if (_settings is not { } owner || !ReferenceEquals(owner.Root, root) ||
+                        owner.ActiveCategory == index) return;
+                    // WinUI locks focus during GettingFocus. Wait for the original move,
+                    // and never act on an abandoned or recycled Settings focus owner.
+                    owner.CompleteCategoryTraversal = Complete;
+                    if (!DispatcherQueue.TryEnqueue(Complete)) owner.CompleteCategoryTraversal = null;
+
+                    void Complete()
+                    {
+                        if (owner.CompleteCategoryTraversal != Complete) return;
+                        owner.CompleteCategoryTraversal = null;
+                        if (revision != focusRevision || !IsMountedSettingsSearch(owner) ||
+                            owner.ActiveCategory == index || _draftDialogOpen ||
+                            owner.SearchView.CategoriesHost.Visibility != Visibility.Visible ||
+                            !button.IsLoaded || !button.IsEnabled || root.XamlRoot is not { } xamlRoot ||
+                            !ReferenceEquals(FocusManager.GetFocusedElement(xamlRoot), button)) return;
+                        SelectSettingsCategory(index);
+                    }
+                };
             }
             else
             {
@@ -320,13 +371,27 @@ internal sealed partial class ShellWindow
         }
     }
 
+    private static bool IsCategoryTraversal(VirtualKey key, FocusNavigationDirection direction) => key switch
+    {
+        VirtualKey.Tab => direction is FocusNavigationDirection.Next or FocusNavigationDirection.Previous,
+        VirtualKey.Up => direction == FocusNavigationDirection.Up,
+        VirtualKey.Down => direction == FocusNavigationDirection.Down,
+        _ => false,
+    };
+
     private bool FocusPlaybackChoices() =>
         _settings is not null && _pageFocus?.Focus(_keyboard ? FocusState.Keyboard : FocusState.Programmatic) == true;
 
-    private bool NavigateSettings(DependencyObject? focused, VirtualKey key) =>
-        NavigateSubtitleHelp(focused, key) ||
-        (key == VirtualKey.Right && _settings is { } settings &&
-            ReferenceEquals(focused, settings.Categories[settings.ActiveCategory].Button) && FocusPlaybackChoices());
+    private bool NavigateSettings(DependencyObject? focused, VirtualKey key)
+    {
+        if (NavigateSubtitleHelp(focused, key)) return true;
+        if (key != VirtualKey.Right || _settings is not { } settings) return false;
+
+        // A following Right can arrive before the dispatch queued by Tab.
+        // Complete only the same verified focus move before routing the key.
+        settings.CompleteCategoryTraversal?.Invoke();
+        return ReferenceEquals(focused, settings.Categories[settings.ActiveCategory].Button) && FocusPlaybackChoices();
+    }
 
     private void SelectSettingsCategory(int index)
     {
