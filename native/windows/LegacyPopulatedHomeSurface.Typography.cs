@@ -37,7 +37,12 @@ internal sealed partial class LegacyPopulatedHomeSurface
         _title.CharacterSpacing = (int)Math.Round(2000 / fontSize);
         _titleFrame.MaxWidth = Math.Max(0, Math.Min(760 * scale, ActualWidth - (176 + 96) * scale));
         _titleFrame.MinHeight = (compact ? 76 : 100) * scale * textScale;
-        _titleFrame.MaxHeight = (compact ? 112 : 160) * scale * textScale;
+        // Round the maximum outwards: WinUI rounds around the physical
+        // pixel grid, so a fractional 2× line limit would otherwise allow
+        // only one complete line at some widths/DPI scales.
+        double dpi = XamlRoot?.RasterizationScale ?? 1;
+        double maxHeight = (compact ? 112 : 160) * scale * textScale;
+        _titleFrame.MaxHeight = Math.Ceiling(maxHeight * dpi) / dpi;
         _heading.Spacing = gap * scale;
 
         // The old desktop no-Play information block was 20 design units

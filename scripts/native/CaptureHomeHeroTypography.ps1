@@ -31,6 +31,7 @@ function Wait-Owned([scriptblock]$Ready, [int]$Seconds, [string]$Message) {
 }
 try {
     $view = Start-Process -FilePath $app -WorkingDirectory (Split-Path $app) -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+    [void]$view.Handle
     $title = 'Viora owned Home headline'
     $find = { @([WindowsReleaseDesktop]::Windows() | Where-Object {
        [WindowsReleaseDesktop]::Owns($_, $view.Id) -and [WindowsReleaseDesktop]::Title($_) -ceq $title
@@ -74,12 +75,15 @@ try {
         }
     }
     if (-not $view.WaitForExit(15000)) { throw 'Home typography failed to finish.' }
-    $view.Refresh()
+    $view.WaitForExit()
+    $exit = $view.ExitCode
     $proofLines = @(Get-Content -LiteralPath $outFile)
+    $errors = @(Get-Content -LiteralPath $errFile)
     $proofLines
-    if ($view.ExitCode -ne 0 -or (Get-Content -LiteralPath $errFile) -or
-        @($proofLines | Where-Object { $_ -ceq 'VIORA_HOME_HERO_TYPE_FOCUS=passed' }).Count -ne 1 -or
-        @($proofLines | Where-Object { $_ -cmatch '^VIORA_HOME_HERO_TYPE ' }).Count -ne 8) {
+    $focusMarkers = @($proofLines | Where-Object { $_ -ceq 'VIORA_HOME_HERO_TYPE_FOCUS=passed' }).Count
+    $cases = @($proofLines | Where-Object { $_ -cmatch '^VIORA_HOME_HERO_TYPE ' }).Count
+    Write-Host "HOME_HERO_TYPE_PROCESS exit=$exit stderr=$($errors.Count) focus=$focusMarkers cases=$cases"
+    if ($null -eq $exit -or $exit -ne 0 -or $errors.Count -gt 0 -or $focusMarkers -ne 1 -or $cases -ne 8) {
           throw 'Missing exact focus, same owned artwork, or stable CTA proof.'
     }
 } finally {

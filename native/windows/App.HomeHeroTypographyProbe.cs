@@ -119,6 +119,7 @@ public partial class App
                         label.CharacterSpacing != (int)Math.Round(2000 / size) || label.MaxLines != 2 ||
                         label.FontFamily.Source != "ms-appx:///Assets/Fonts/MiSans-700.ttf#MiSans" ||
                         label.TextTrimming != TextTrimming.CharacterEllipsis ||
+                        (tag is "long" or "extreme") && label.ActualHeight < 2 * label.LineHeight - .1 ||
                         bounds.Width > 760 * scale + 1 || text.Bottom > bounds.Bottom + 1 || 
                         bounds.Bottom >= hit.Top || Math.Abs(hit.Height - 70 * scale) > 1 ||
                         Math.Abs(hit.Bottom - (hero.ActualHeight - 56 * scale)) > 1.2 ||
