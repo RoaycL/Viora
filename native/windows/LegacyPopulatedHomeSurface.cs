@@ -196,7 +196,11 @@ internal sealed class LegacyPopulatedHomeSurface : Grid
     {
         var scale = ShellLayout.Scale(XamlRoot?.Size.Width ?? ActualWidth);
         _rows.Margin = new Thickness(176 * scale, 0, 0, 24 * scale);
-        _rows.Spacing = 36 * scale;
+        double shelfGap = 36 * scale;
+        _rows.Spacing = shelfGap;
+        // Keep the panel's spacing between shelves, but not between the Hero
+        // and the first actual (non-empty) shelf.
+        _hero.Margin = new Thickness(0, 0, 0, _rows.Children.Count > 1 ? -shelfGap : 0);
         _hero.MinHeight = Math.Clamp(ActualHeight * .68, 600 * scale, 1100 * scale);
         _hero.Padding = new Thickness(0, 72 * scale, 76 * scale, 56 * scale);
         _copy.Spacing = 20 * scale;
