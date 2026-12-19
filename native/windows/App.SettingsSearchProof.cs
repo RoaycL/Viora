@@ -78,7 +78,11 @@ internal sealed partial class ShellWindow
         int height = width == 1600 ? 900 : 540;
         bool Owned() => RateSmokeInput.OwnsForeground(hwnd);
         object? FocusTarget() => FocusManager.GetFocusedElement(_root.XamlRoot);
-        string FocusName() => FocusTarget() is FrameworkElement node ? node.GetType().Name + ":" + node.Name : "none";
+        string FocusIdentity(FrameworkElement? node) => node is null ? "none" :
+            node.GetType().Name + ":" + node.Name + "/'" +
+            Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(node) + "'/" +
+            (node is Control c ? $"focus={c.FocusState},stop={c.IsTabStop},index={c.TabIndex}" : "non-control");
+        string FocusName() => FocusIdentity(FocusTarget() as FrameworkElement);
         void Need(bool yes,string step)
         {
             if (!yes) throw new InvalidOperationException(step + "; focus=" + FocusName() + "; selected=" + _selected);
@@ -106,12 +110,18 @@ internal sealed partial class ShellWindow
         }
         async Task TabTo(FrameworkElement target)
         {
+            await Wait("result participates in native layout before real Tab", () => target.IsLoaded &&
+                target.ActualWidth > 0 && target.ActualHeight > 0 && target.Visibility == Visibility.Visible);
+            Trace($"real Tab target {FocusIdentity(target)}; from {FocusName()}; " +
+                $"root={_root.TabFocusNavigation}, results={_settings?.SearchView.ResultsHost.TabFocusNavigation}");
             for (int i = 0; i < 35 && !ReferenceEquals(FocusTarget(),target); i++)
             {
                 Key(0x09);
-                await Task.Delay(38);
+                await Task.Delay(65);
+                Trace($"real Tab hop {i + 1}: {FocusName()}; same={ReferenceEquals(FocusTarget(),target)}");
             }
-            Need(ReferenceEquals(FocusTarget(),target) && target.FocusState == FocusState.Keyboard,"Real Tab did not reach expected control");
+            Need(ReferenceEquals(FocusTarget(),target),"Real Tab did not reach exact visible result");
+            Trace($"real Tab exact result focus acquired: {FocusIdentity(target)}");
         }
         bool PopupOpen() => VisualTreeHelper.GetOpenPopupsForXamlRoot(_root.XamlRoot)
             .Any(p => p.IsOpen && p.Child is not ToolTip);

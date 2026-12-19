@@ -67,13 +67,13 @@ try {
             'VIORA_OWNED_SETTINGS_SEARCH_EXIT {0} {1}x{2} 0x{3:x8}' -f $phase,$width,$height,$exit
             $marker = "VIORA_OWNED_SETTINGS_SEARCH $phase ${width}x${height} pid=$($proc.Id)"
             if ($exit -ne 0 -or (Get-Item -LiteralPath $errors).Length -ne 0 -or
-                (@(Get-Content -LiteralPath $out | Where-Object { $_ -ceq $marker })).Count -ne 1) { throw 'Missing clean actual Settings proof.' }
+                (@(Get-Content -Encoding UTF8 -LiteralPath $out | Where-Object { $_ -ceq $marker })).Count -ne 1) { throw 'Missing clean actual Settings proof.' }
             Write-Output $marker
         } finally {
             [WindowsTimelinePixels]::ReleaseFixtureExit($pin)
             if (-not $proc.HasExited -and $proc.Path -ceq $app) { $proc.Kill() }
-            Get-Content -LiteralPath (Join-Path $dir 'trace.txt') -ErrorAction SilentlyContinue
-            Get-Content -LiteralPath $errors -ErrorAction SilentlyContinue
+            Get-Content -Encoding UTF8 -LiteralPath (Join-Path $dir 'trace.txt') -ErrorAction SilentlyContinue
+            Get-Content -Encoding UTF8 -LiteralPath $errors -ErrorAction SilentlyContinue
         }
     }
 } finally { $desktop.Dispose() }
