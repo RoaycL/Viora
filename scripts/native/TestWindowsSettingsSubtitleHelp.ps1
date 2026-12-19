@@ -69,7 +69,11 @@ function Wait-File($Process, [string]$Temp, [string]$Name, [int]$Seconds) {
     $failed = Join-Path $Temp 'failed'
     $watch = [Diagnostics.Stopwatch]::StartNew()
     while ($watch.Elapsed.TotalSeconds -lt $Seconds) {
-        if (Test-Path -LiteralPath $failed) { throw "App assertion: $([IO.File]::ReadAllText($failed))" }
+        if (Test-Path -LiteralPath $failed) {
+            $progress = Join-Path $Temp 'progress'
+            if (Test-Path -LiteralPath $progress) { Write-Host ([IO.File]::ReadAllText($progress)) }
+            throw "App assertion: $([IO.File]::ReadAllText($failed))"
+        }
         $Process.Refresh()
         if ($Process.HasExited) { throw "Owned Settings probe exited $($Process.ExitCode) before $Name." }
         if (Test-Path -LiteralPath $path -PathType Leaf) { return [IO.File]::ReadAllText($path).Trim() }

@@ -13,6 +13,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Windows.Foundation;
 
 namespace Viora.WinUI;
@@ -163,22 +164,32 @@ internal sealed partial class ShellWindow
                 AutomationProperties.GetHelpText(help.Button) != SubtitleHelpText ||
                 help.HoverBody.Text != SubtitleHelpText || help.DetailsBody.Text != SubtitleHelpText)
                 throw new InvalidOperationException("Actual accessible help or truthful text mismatch.");
+            int enterCount = 0, exitCount = 0, mouseMoveCount = 0;
+            Point observed = default;
+            PointerEventHandler onEnter = (_, _) => enterCount++;
+            PointerEventHandler onExit = (_, _) => exitCount++;
+            PointerEventHandler onMove = (_, evt) =>
+            {
+                mouseMoveCount++;
+                observed = evt.GetCurrentPoint(_root).Position;
+            };
+            help.Button.AddHandler(UIElement.PointerEnteredEvent, onEnter, true);
+            help.Button.AddHandler(UIElement.PointerExitedEvent, onExit, true);
+            _root.AddHandler(UIElement.PointerMovedEvent, onMove, true);
+            string HoverState()
+            {
+                var to = help.Button.TransformToVisual(_root).TransformPoint(new Point());
+                var top = help.Button.TransformToVisual(null).TransformPoint(new Point());
+                var names = string.Join(",", VisualTreeHelper.FindElementsInHostCoordinates(
+                    new Point(top.X + help.Button.ActualWidth / 2, top.Y + help.Button.ActualHeight / 2), _root)
+                    .Take(12).Select(x => x.GetType().Name));
+                return $"enters={enterCount}; exits={exitCount}; moves={mouseMoveCount}; observed={observed}; target={to}; " +
+                    $"button={help.Button.ActualWidth}x{help.Button.ActualHeight}; thumb={help.Hover.IsOpen}; flyout={help.Details.IsOpen}; hit={names}";
+            }
             void MoveTo(UIElement item, double x, double y) =>
                 SettingsHelpProbeInput.Move(hwnd, item.TransformToVisual(_root).TransformPoint(new Point(x, y)));
             void ToHelp() => MoveTo(help.Button, help.Button.ActualWidth * .5, help.Button.ActualHeight * .5);
             void Away() => MoveTo(settings.Panel, settings.Panel.ActualWidth * .9, settings.Panel.ActualHeight * .7);
-            Away();
-            await Task.Delay(100);
-            ToHelp();
-            await Wait("real pointer hover opens tooltip", () => help.Hover.IsOpen && !help.Details.IsOpen);
-            await Wait("visible hover explanation", () => help.HoverBody.ActualWidth > 0);
-            if (!IsFocused(english))
-                throw new InvalidOperationException("Hover never painted the hint or stole keyboard focus.");
-            ConfirmUnchanged(geometry);
-            Away();
-            await Wait("pointer exit closes tooltip", () => !help.Hover.IsOpen);
-            ConfirmUnchanged(geometry);
-
             SettingsHelpProbeInput.Key(hwnd, 0x26); // Up from the selected option to its help.
             await Wait("real Up focuses accessible help", () => IsFocused(help.Button));
             SettingsHelpProbeInput.Key(hwnd, 0x0d);
@@ -191,6 +202,20 @@ internal sealed partial class ShellWindow
             await Wait("real Down returns to the same choice", () => IsFocused(english));
             ConfirmUnchanged(geometry);
 
+            File.AppendAllText(Path.Combine(profile,"progress"), "routed Up/Enter/Escape/Down passed " + size + Environment.NewLine);
+            Away();
+            await Task.Delay(100);
+            ToHelp();
+            try { await Wait("real pointer hover opens tooltip", () => help.Hover.IsOpen && !help.Details.IsOpen); }
+            catch (TimeoutException error) { throw new InvalidOperationException(error.Message + "; " + HoverState(), error); }
+            await Wait("visible hover explanation", () => help.HoverBody.ActualWidth > 0);
+            if (!IsFocused(english))
+                throw new InvalidOperationException("Hover never painted the hint or stole keyboard focus.");
+            ConfirmUnchanged(geometry);
+            Away();
+            await Wait("pointer exit closes tooltip", () => !help.Hover.IsOpen);
+            ConfirmUnchanged(geometry);
+
             ToHelp();
             await Wait("hover again before actual click", () => help.Hover.IsOpen);
             SettingsHelpProbeInput.Click(hwnd);
@@ -201,6 +226,9 @@ internal sealed partial class ShellWindow
             await Wait("Escape closes pointer explanation", () => !help.Details.IsOpen);
             await Task.Delay(180);
             ConfirmUnchanged(geometry);
+            _root.RemoveHandler(UIElement.PointerMovedEvent, onMove);
+            help.Button.RemoveHandler(UIElement.PointerEnteredEvent, onEnter);
+            help.Button.RemoveHandler(UIElement.PointerExitedEvent, onExit);
 #endif
             Signal("state-" + size, JsonSerializer.Serialize(new
             {
@@ -226,6 +254,8 @@ internal static class SettingsHelpProbeInput
     {
         [FieldOffset(0)] internal uint Type;
         [FieldOffset(8)] internal ushort Key;
+        [FieldOffset(8)] internal int X;
+        [FieldOffset(12)] internal int Y;
         [FieldOffset(12)] internal uint KeyFlags;
         [FieldOffset(20)] internal uint MouseFlags;
     }
@@ -234,6 +264,7 @@ internal static class SettingsHelpProbeInput
     [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(XY location);
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint kind);
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out XY position);
+    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int id);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint count, Input[] events, int size);
 
@@ -250,9 +281,22 @@ internal static class SettingsHelpProbeInput
     {
         Before(hwnd, false);
         var p = new XY { X = (int)Math.Round(client.X), Y = (int)Math.Round(client.Y) };
-        if (!ClientToScreen(hwnd, ref p) || GetAncestor(WindowFromPoint(p), 2) != hwnd ||
-            !SetCursorPos(p.X, p.Y))
+        if (!ClientToScreen(hwnd, ref p) || GetAncestor(WindowFromPoint(p), 2) != hwnd)
             throw new InvalidOperationException("The approved pointer target is not within the owned window.");
+        var left = GetSystemMetrics(76);
+        var top = GetSystemMetrics(77);
+        var width = GetSystemMetrics(78);
+        var height = GetSystemMetrics(79);
+        if (width <= 1 || height <= 1 || p.X < left || p.Y < top ||
+            p.X >= left + width || p.Y >= top + height) throw new InvalidOperationException("Unexpected hosted monitor.");
+        var input = new Input
+        {
+            X = (int)Math.Round((p.X - left + 0.5) * 65536 / width),
+            Y = (int)Math.Round((p.Y - top + 0.5) * 65536 / height),
+            MouseFlags = 0x0001 | 0x4000 | 0x8000 | 0x2000, // MOVE, VIRTUALDESK, ABSOLUTE, NOCOALESCE.
+        };
+        if (SendInput(1, [input], Marshal.SizeOf<Input>()) != 1)
+            throw new InvalidOperationException("The owned synthetic pointer move was not delivered.");
     }
 
     internal static void Click(IntPtr hwnd)
