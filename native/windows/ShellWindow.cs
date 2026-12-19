@@ -748,6 +748,9 @@ internal sealed partial class ShellWindow : Window
             args.Handled = true;
             return;
         }
+        // This one native editor owns its caret and IME keys. Do not send
+        // its Escape or directional keys through shell navigation.
+        if (OwnsSettingsSearchEditor()) return;
         if (!alt && key == VirtualKey.Escape && _populatedDetail is not null)
         {
             args.Handled = true;

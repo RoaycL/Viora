@@ -10,10 +10,13 @@ namespace Viora.WinUI;
 
 internal sealed partial class ShellWindow
 {
-    private sealed record SettingsCategory(Button Button, StackPanel Row, Border Marker, Viewbox Glyph, TextBlock Label);
+    private enum SearchCategory { None, Playback, Appearance }
+
+    private sealed record SettingsCategory(Button Button, StackPanel Row, Border Marker, Viewbox Glyph,
+        TextBlock Label, SearchCategory SearchKey);
 
     private sealed record SettingsView(Grid Root, ColumnDefinition RailColumn, ColumnDefinition Gutter,
-        TextBlock Title, Border Search, StackPanel SearchRow, Viewbox SearchIcon, TextBlock SearchLabel,
+        TextBlock Title, Border Search, Grid SearchRow, Viewbox SearchIcon, SettingsSearchView SearchView,
         StackPanel Rail, List<SettingsCategory> Categories, TextBlock Availability, Border Panel, StackPanel Section,
         TextBlock SectionTitle)
     {
@@ -51,33 +54,31 @@ internal sealed partial class ShellWindow
         var title = new TextBlock { Text = "设置", FontFamily = ChromeBold, Foreground = White, CharacterSpacing = 50 };
         left.Children.Add(title);
 
-        // An explicitly unavailable label, not a fake editor or an app-wide search shortcut.
         var search = new Border { Background = SettingsSearchFill };
-        var searchRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var searchRow = new Grid { VerticalAlignment = VerticalAlignment.Center };
+        searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         var searchIcon = new Viewbox
         {
             Child = new SymbolIcon(Symbol.Find) { Foreground = SettingsMuted }, VerticalAlignment = VerticalAlignment.Center,
         };
-        var searchLabel = new TextBlock
-        {
-            Text = "搜索设置（尚未接入）", FontFamily = BodyFont, Foreground = SettingsMuted,
-            VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis,
-        };
+        var searchInput = CreateSettingsSearchInput();
+        Grid.SetColumn(searchInput, 1);
         searchRow.Children.Add(searchIcon);
-        searchRow.Children.Add(searchLabel);
+        searchRow.Children.Add(searchInput);
         search.Child = searchRow;
         Grid.SetRow(search, 1);
         left.Children.Add(search);
 
         var categories = new List<SettingsCategory>();
         var rail = new StackPanel();
-        AddCategory("播放", Symbol.Play, enabled: true);
+        AddCategory("播放", Symbol.Play, enabled: true, searchKey: SearchCategory.Playback);
         AddCategory("片头片尾", Symbol.Forward);
         AddCategory("弹幕", Symbol.Comment);
         AddCategory("媒体服务器", Symbol.Library);
         AddCategory("接口与网络", Symbol.World);
         AddCategory("同步与备份", Symbol.Sync);
-        AddCategory("界面与窗口", Symbol.Setting, enabled: true);
+        AddCategory("界面与窗口", Symbol.Setting, enabled: true, searchKey: SearchCategory.Appearance);
         AddCategory("家长控制", Symbol.ProtectedDocument);
         AddCategory("关于与更新", Symbol.Help);
         var availability = new TextBlock
@@ -88,6 +89,11 @@ internal sealed partial class ShellWindow
         var railScroll = SettingsScroll(rail);
         Grid.SetRow(railScroll, 2);
         left.Children.Add(railScroll);
+        var results = new StackPanel();
+        var resultsScroll = SettingsScroll(results);
+        resultsScroll.Visibility = Visibility.Collapsed;
+        Grid.SetRow(resultsScroll, 2);
+        left.Children.Add(resultsScroll);
         root.Children.Add(left);
 
         var section = new StackPanel();
@@ -103,10 +109,13 @@ internal sealed partial class ShellWindow
         Grid.SetColumn(panel, 2);
         root.Children.Add(panel);
         _view.Children.Add(root);
-        return _settings = new SettingsView(root, leftColumn, gutter, title, search, searchRow, searchIcon, searchLabel,
+        var searchView = new SettingsSearchView(searchInput, railScroll, resultsScroll, results);
+        var settings = _settings = new SettingsView(root, leftColumn, gutter, title, search, searchRow, searchIcon, searchView,
             rail, categories, availability, panel, section, sectionTitle);
+        ConnectSettingsSearch(settings);
+        return settings;
 
-        void AddCategory(string name, Symbol symbol, bool enabled = false)
+        void AddCategory(string name, Symbol symbol, bool enabled = false, SearchCategory searchKey = SearchCategory.None)
         {
             var row = new StackPanel { Orientation = Orientation.Horizontal };
             var marker = new Border { Background = Accent, VerticalAlignment = VerticalAlignment.Center };
@@ -143,7 +152,7 @@ internal sealed partial class ShellWindow
                 AutomationProperties.SetHelpText(button, "原生预览尚未接入此分类。");
             }
             rail.Children.Add(button);
-            categories.Add(new SettingsCategory(button, row, marker, glyph, label));
+            categories.Add(new SettingsCategory(button, row, marker, glyph, label, searchKey));
         }
 
         static ScrollViewer SettingsScroll(StackPanel content) => new()
@@ -166,9 +175,9 @@ internal sealed partial class ShellWindow
         settings.Search.CornerRadius = new CornerRadius(ShellLayout.RailRowRadius * s);
         settings.Search.Padding = new Thickness(ShellSettingsLayout.CategoryPadding * s, 0, ShellSettingsLayout.CategoryPadding * s, 0);
         settings.Search.Margin = new Thickness(0, 0, 0, ShellSettingsLayout.SearchGap * s);
-        settings.SearchRow.Spacing = ShellSettingsLayout.CategoryGap * s;
+        settings.SearchRow.ColumnSpacing = ShellSettingsLayout.CategoryGap * s;
         settings.SearchIcon.Width = settings.SearchIcon.Height = 20 * s;
-        settings.SearchLabel.FontSize = ShellSettingsLayout.CategoryFont * s;
+        LayoutSettingsSearch(settings.SearchView, s);
         settings.Rail.Spacing = ShellSettingsLayout.CategoryGap * s;
         for (int index = 0; index < settings.Categories.Count; index++)
         {
