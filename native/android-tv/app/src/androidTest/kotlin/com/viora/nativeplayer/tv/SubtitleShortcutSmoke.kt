@@ -347,8 +347,12 @@ internal object SubtitleShortcutSmoke {
                 val routeKey = ui {
                     val key = when {
                         gear.isFocused -> null
-                        validated && rights == 0 && video.player === player &&
-                            hasSettingsRightNeighbor(activity, video, gear) -> KeyEvent.KEYCODE_DPAD_RIGHT
+                        // Stock reaches CC with three DOWNs on both API36 TV images.
+                        // Use only its live RIGHT neighbor instead of another ineffective DOWN.
+                        rights == 0 && (validated ||
+                            (it == 3 && downs == 3 && gear.isFocusable && gear.isEnabled)) &&
+                            video.player === player && hasSettingsRightNeighbor(activity, video, gear) ->
+                            KeyEvent.KEYCODE_DPAD_RIGHT
                         else -> KeyEvent.KEYCODE_DPAD_DOWN
                     }
                     val planned = when (key) {
