@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
@@ -30,7 +30,7 @@ jobs:
         shell: pwsh
         run: |
           $origin = '8bdf52e8a6d449deb0593bf80fd60036ffbb91de'
-          if ((git rev-parse HEAD^).Trim() -cne $origin) { throw 'Unexpected exact product parent.' }
+          if ((git rev-parse HEAD~2).Trim() -cne $origin) { throw 'Unexpected exact product parent.' }
           git diff --exit-code $origin HEAD -- native/windows native/core assets
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $path = (Resolve-Path 'native/windows/ShellWindow.ServerDrafts.cs').Path
@@ -81,7 +81,7 @@ jobs:
             throw 'Wrong ordinary stage identity.'
           }
           "tree_sha256=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
-      - name: Actual held-read owner retirement: old mount and same-page user input
+      - name: Actual held-read retirement for old mount and same-page user input
         shell: pwsh
         env:
           DRAFT_STAGE_TREE_SHA: ${{ steps.stage.outputs.tree_sha256 }}
