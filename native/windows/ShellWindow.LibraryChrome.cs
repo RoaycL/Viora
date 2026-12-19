@@ -1,4 +1,6 @@
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 
@@ -7,6 +9,7 @@ namespace Viora.WinUI;
 internal sealed partial class ShellWindow
 {
     private sealed record LibraryChrome(Grid Header, TextBlock Title, Button Add, Border Empty,
+        StackPanel AddContent, Viewbox AddIcon, TextBlock AddLabel,
         StackPanel Message, TextBlock EmptyTitle, TextBlock EmptyBody);
     private LibraryChrome? _libraryChrome;
 
@@ -46,16 +49,39 @@ internal sealed partial class ShellWindow
         };
         _view.Children.Add(empty);
         var add = AddServerDrafts(header, count => empty.Visibility = count == 0 ? Visibility.Visible : Visibility.Collapsed);
-        add.FontFamily = ChromeBold;
-        add.FontWeight = new() { Weight = 700 };
         add.Style = (Style)Application.Current.Resources["VioraShellChromeButton"];
-        void Paint() =>
+        // Decorative only: the existing Button owns its label, tab stop, and draft command.
+        var label = new TextBlock
+        {
+            Text = AutomationProperties.GetName(add), FontFamily = ChromeBold, FontWeight = new() { Weight = 700 },
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var plus = new GeometryGroup();
+        plus.Children.Add(new LineGeometry { StartPoint = new(6, 14), EndPoint = new(22, 14) });
+        plus.Children.Add(new LineGeometry { StartPoint = new(14, 6), EndPoint = new(14, 22) });
+        var glyph = new Microsoft.UI.Xaml.Shapes.Path
+        {
+            Data = plus, StrokeThickness = 2, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round,
+        };
+        var plate = new Canvas { Width = 28, Height = 28 };
+        plate.Children.Add(glyph);
+        var icon = new Viewbox { Child = plate, VerticalAlignment = VerticalAlignment.Center };
+        var content = new StackPanel { Orientation = Orientation.Horizontal, IsHitTestVisible = false };
+        AutomationProperties.SetAccessibilityView(icon, AccessibilityView.Raw);
+        AutomationProperties.SetAccessibilityView(label, AccessibilityView.Raw);
+        content.Children.Add(icon);
+        content.Children.Add(label);
+        add.Content = content;
+        void Paint()
+        {
             (add.Background, add.Foreground, add.BorderBrush) = add.FocusState == FocusState.Unfocused
                 ? (SearchIdle, White, ChromeBorder) : (White, RailFocusInk, Neutral);
+            label.Foreground = glyph.Stroke = add.Foreground;
+        }
         add.GotFocus += (_, _) => Paint();
         add.LostFocus += (_, _) => Paint();
         Paint();
-        _libraryChrome = new(header, title, add, empty, message, emptyTitle, emptyBody);
+        _libraryChrome = new(header, title, add, empty, content, icon, label, message, emptyTitle, emptyBody);
         return add;
     }
 
@@ -65,9 +91,11 @@ internal sealed partial class ShellWindow
         // v0.17.8 LibraryPage h1, 40 gap, 1000-wide Glass and 44 inset.
         ui.Title.FontSize = 48 * scale;
         ui.Title.Margin = new Thickness(0, 0, 24 * scale, 0);
-        ui.Add.FontSize = 24 * scale;
+        ui.AddLabel.FontSize = 24 * scale;
+        ui.AddIcon.Width = ui.AddIcon.Height = 28 * scale;
+        ui.AddContent.Spacing = 12 * scale;
         ui.Add.MinHeight = 64 * scale;
-        ui.Add.Padding = new Thickness(28 * scale, 0, 28 * scale, 0);
+        ui.Add.Padding = new Thickness(28 * scale, 0, 32 * scale, 0);
         ui.Add.CornerRadius = new CornerRadius(40 * scale);
         ui.Add.BorderThickness = new Thickness(scale);
         ui.Header.Margin = new Thickness(0, 0, 0, System.Math.Max(0, 40 * scale - _view.Spacing));
