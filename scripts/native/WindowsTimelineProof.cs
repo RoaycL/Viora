@@ -151,7 +151,9 @@ public sealed partial class PlayerWindow
                     TimelineThumbInk.Visibility != (hot ? Visibility.Visible : Visibility.Collapsed) ||
                     TimelineRailInk.Fill is not SolidColorBrush rail || rail.Color.A != 0x33 ||
                     TimelinePlayedInk.Fill is not SolidColorBrush played || played.Color.ToString() != "#FFFFFFFF")
-                    throw new InvalidOperationException($"Unexpected actual mounted ink in {name}.");
+                    throw new InvalidOperationException($"Unexpected mounted ink in {name}: expectedHot={hot}, " +
+                        $"rail={TimelineRailInk.Height:F2}, thumb={TimelineThumbInk.Visibility}, " +
+                        $"hover={_timelineMouseOver}, active={_timelineWindowActive}, native={State()}, focus={PlayerTimeline.FocusState}.");
             }
 #endif
             Signal(name + ".state", JsonSerializer.Serialize(new {
@@ -186,9 +188,11 @@ public sealed partial class PlayerWindow
             Interlocked.Increment(ref rawSeekCallbacks);
             Volatile.Write(ref previousSeek, sender.Position.TotalMilliseconds);
         }
-        int captureLost = 0;
+        int captureLost = 0, exited = 0;
         PointerEventHandler onCaptureLost = (_, _) => captureLost++;
+        PointerEventHandler onExited = (_, _) => exited++;
         PlayerTimeline.AddHandler(UIElement.PointerCaptureLostEvent, onCaptureLost, true);
+        PlayerTimeline.AddHandler(UIElement.PointerExitedEvent, onExited, true);
         session.SeekCompleted += SeenSeek;
         try
         {
@@ -221,9 +225,15 @@ public sealed partial class PlayerWindow
             await Wait("stock drag dropped capture", () => captureLost > 0);
             Trace($"released with live WinRT position {session.Position.TotalMilliseconds:F0}/{duration}, captureLost={captureLost}, 120ms existing commit");
             await Capture("released", PlayerTimeline.Value / duration, true);
+            int priorExit = exited;
             Move(Away());
+            await Wait("actual pointer exit routed to the native Slider", () => exited > priorExit);
             Video.Focus(FocusState.Programmatic);
-            await Wait("leave is native idle again", () => State() == "Normal");
+            await Wait("leave is native idle again", () => State() == "Normal"
+#if VIORA_TIMELINE_SKIN_PROOF
+                && !_timelineMouseOver && TimelineThumbInk.Visibility == Visibility.Collapsed
+#endif
+            );
             await Capture("leave", .72, false);
             Move(Mid(.76));
 #if VIORA_TIMELINE_SKIN_PROOF
@@ -284,6 +294,7 @@ public sealed partial class PlayerWindow
         finally
         {
             PlayerTimeline.RemoveHandler(UIElement.PointerCaptureLostEvent, onCaptureLost);
+            PlayerTimeline.RemoveHandler(UIElement.PointerExitedEvent, onExited);
             if (ReferenceEquals(_player, player)) session.SeekCompleted -= SeenSeek;
         }
 
