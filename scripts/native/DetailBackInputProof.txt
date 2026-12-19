@@ -1,0 +1,50 @@
+
+    private async Task VerifyFixtureRealDetailBackAsync(Button expected, bool mouse, Func<string, Func<bool>, Task> wait)
+    {
+        var detail = _populatedDetail ?? throw new InvalidOperationException("The owned artless Detail was not mounted.");
+        static System.Collections.Generic.IEnumerable<Button> Descendants(DependencyObject node)
+        {
+            if (node is Button b) yield return b;
+            for (int i = 0; i < VisualTreeHelper.GetChildrenCount(node); i++)
+                foreach (var child in Descendants(VisualTreeHelper.GetChild(node, i))) yield return child;
+        }
+        var button = Descendants(detail).Single(b => b.IsLoaded && b.IsEnabled && b.Content as string == "返回首页");
+        var peer = new ButtonAutomationPeer(button);
+        if (peer.GetName() != "返回首页" || peer.GetPattern(PatternInterface.Invoke) is null ||
+            !ReferenceEquals(FocusManager.GetFocusedElement(detail.XamlRoot), button))
+            throw new InvalidOperationException("The existing Back action lost its name, Invoke, or initial focus.");
+
+        int clicks = 0;
+        RoutedEventHandler onClick = (_, _) => ++clicks;
+        button.Click += onClick;
+        try
+        {
+            if (!mouse)
+            {
+                PressFixtureDetailKey(VirtualKey.Enter);
+            }
+            else
+            {
+                var center = button.TransformToVisual(_root).TransformPoint(new Windows.Foundation.Point(button.ActualWidth / 2, button.ActualHeight / 2));
+                MoveFixtureHomePointer(center);
+                var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+                if (!RateSmokeInput.OwnsForeground(hwnd))
+                    throw new InvalidOperationException("The hosted Detail was not foreground.");
+                static FixtureHomeInput Input(uint flags) => new() { Value = new FixtureHomeInputValue
+                    { Mouse = new FixtureHomeMouse { Flags = flags } } };
+                int cb = System.Runtime.InteropServices.Marshal.SizeOf<FixtureHomeInput>();
+                var sent = FixtureHomeSendInput(2, [Input(0x0002), Input(0x0004)], cb);
+                if (sent != 2)
+                {
+                    if (sent == 1 && RateSmokeInput.OwnsForeground(hwnd))
+                        _ = FixtureHomeSendInput(1, [Input(0x0004)], cb);
+                    throw new InvalidOperationException("The hosted Windows input did not click the Detail Back action.");
+                }
+            }
+            await wait("one real Back activation restores the exact artless Home card", () =>
+                clicks == 1 && _populatedDetail is null && _fixtureDetailPlay is null &&
+                ReferenceEquals(FocusManager.GetFocusedElement(expected.XamlRoot), expected));
+            Console.WriteLine(mouse ? "viora_detail_pill_back_mouse=passed" : "viora_detail_pill_back_enter=passed");
+        }
+        finally { button.Click -= onClick; }
+    }

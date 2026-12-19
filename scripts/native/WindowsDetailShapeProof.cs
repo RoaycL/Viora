@@ -32,12 +32,13 @@ public partial class App
                 ProviderDiscovery.HttpsProvider.HomeArtworkRole.Backdrop, default)
                 ?? throw new InvalidOperationException("Owned JPEG did not decode.");
             var fallback = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 23, 35, 54));
-            var action = new Button { Content = "返回首页" };
+            host = new Window { Title = "Viora owned detail shape" };
+            var action = LegacyDetailSurface.MakeBackAction(host.AppWindow.Id);
             var below = new TextBlock { Text = "电影 · 只读片库" };
             int presses = 0;
             action.Click += (_, _) => ++presses;
             var surface = new LegacyDetailSurface(art, fallback, "夜航", action, below);
-            host = new Window { Content = surface, Title = "Viora owned detail shape" };
+            host.Content = surface;
             _window = host;
             host.AppWindow.Resize(new Windows.Graphics.SizeInt32 { Width = 1600, Height = 900 });
             host.Activate();

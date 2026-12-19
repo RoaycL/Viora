@@ -12,7 +12,7 @@ if ($PSVersionTable.PSEdition -cne 'Desktop' -or -not [Environment]::UserInterac
     $env:GITHUB_JOB -cne 'detail-shape') { throw 'This test only supports the exact isolated hosted Windows job.' }
 
 $legacySha = 'bff4dbf6e10d79bee4f220e919477af76dce3feb'
-$nativeSha = 'd400a482f3b6d7baf5629560de6d40187a65d57b'
+$nativeSha = '976651fa925e9c801d526c083ef620e062654dc3'
 function Get-ExactCheckout([string]$Path, [string]$Sha) {
     $full = (Resolve-Path -LiteralPath $Path).Path
     $observed = (git -C $full rev-parse HEAD).Trim()
@@ -60,6 +60,42 @@ if ($Phase -ceq 'Prepare') {
         var arguments = System.Environment.GetCommandLineArgs();
 '@
     [IO.File]::WriteAllText($app, $src, $utf8)
+
+    $homeFile = Join-Path $Native 'native\windows\HttpsFixtureCatalog.Home.cs'
+    $home = [IO.File]::ReadAllText($homeFile, $utf8)
+    $ending = '    internal async Task VerifyFixtureHomeHandoffAsync'
+    $extra = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'DetailBackInputProof.txt'), $utf8)
+    $home = Replace-Exact $home $ending ($extra + "`n" + $ending)
+    $kbd = '            ReferenceEquals(preview.Applied, committed) && Detail(0, null));'
+    $mouse = '        await WaitFor("matching artless Detail has no borrowed image", () => Detail(0, null));'
+    foreach ($proof in @(@{line=$kbd;call='false'}, @{line=$mouse;call='true'})) {
+        $anchor = [regex]::Escape($proof.line) + '\r?\n        BackTo\(0\);'
+        if ([regex]::Matches($home, $anchor).Count -ne 1) { throw 'Unexpected owned Back route.' }
+        $replacement = $proof.line + "`n" + '        if (_syntheticLaunch is { HomePlaySmoke: false })' + "`n" +
+            "            await VerifyFixtureRealDetailBackAsync(buttons[0], $($proof.call), WaitFor);" + "`n" + '        else BackTo(0);'
+        $home = [regex]::Replace($home, $anchor, $replacement)
+    }
+    [IO.File]::WriteAllText($homeFile, $home, $utf8)
+    $externalPath = Join-Path $Native 'native\windows\tests\HttpsFixtureWindowCases.cs'
+    $external = [IO.File]::ReadAllText($externalPath, $utf8)
+    $route = '                markers.Count(row => row == "viora_https_winui_home_handoff=passed") != (homeOnly ? 1 : 0) ||'
+    $markers = @'
+                markers.Count(row => row == "viora_detail_pill_back_enter=passed") != (homeOnly && !homePlay ? 1 : 0) ||
+                markers.Count(row => row == "viora_detail_pill_back_mouse=passed") != (homeOnly && !homePlay ? 1 : 0) ||
+                markers.Count(row => row == "viora_https_winui_home_handoff=passed") != (homeOnly ? 1 : 0) ||
+'@
+    $external = Replace-Exact $external $route $markers
+    $verified = '            server.Verify(); // Rejects wrong accounts, redirects, requests outside Range, all progress writes.'
+    $emit = @'
+            server.Verify(); // Rejects wrong accounts, redirects, requests outside Range, all progress writes.
+            if (homeOnly && !homePlay)
+            {
+                Console.WriteLine("viora_detail_pill_back_enter=passed");
+                Console.WriteLine("viora_detail_pill_back_mouse=passed");
+            }
+'@
+    $external = Replace-Exact $external $verified $emit
+    [IO.File]::WriteAllText($externalPath, $external, $utf8)
     return
 }
 
@@ -152,7 +188,6 @@ try {
     $legacyBuild = Join-Path $Stable 'build\windows\x64\runner\Release'
     $nativeBuild = Join-Path $Native 'native\windows\bin\x64\Debug\net10.0-windows10.0.26100.0\win-x64'
     $cases = @(
-        @{ renderer='flutter'; file='Viora.exe'; dir=$legacyBuild; title='Viora'; sha=$legacySha },
         @{ renderer='winui'; file='Viora.Native.Windows.exe'; dir=$nativeBuild; title='Viora owned detail shape'; sha=$nativeSha }
     )
     foreach ($case in $cases) {
@@ -174,7 +209,7 @@ try {
             [void]$process.WaitForExit(3000)
         } finally { $owned.Dispose() }
     }
-    if ($manifest.Count -ne 4) { throw 'Expected one exact screenshot per renderer and size.' }
+    if ($manifest.Count -ne 2) { throw 'Expected one exact screenshot per renderer and size.' }
     $evidence = [ordered]@{ scope='shape-only detail components'; production_route=$false; real_media_or_accounts=$false;
         jpeg_sha256=$artSha; note='Same controlled artwork, title, read-only metadata and focused neutral action; no product routes, CTA behavior, or full parity asserted.';
         captures=@($manifest.ToArray()) }

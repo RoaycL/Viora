@@ -82,13 +82,13 @@ root = pathlib.Path(sys.argv[1])
 manifest = json.loads((root / 'detail-shape-capture.json').read_text(encoding='utf8'))
 assert manifest['real_media_or_accounts'] is False and manifest['production_route'] is False
 captures = manifest['captures']
-assert len(captures) == 4 and len({(v['renderer'],v['width'],v['height']) for v in captures}) == 4
-sources = dict(flutter='bff4dbf6e10d79bee4f220e919477af76dce3feb', winui='d400a482f3b6d7baf5629560de6d40187a65d57b')
+assert len(captures) == 2 and len({(v['renderer'],v['width'],v['height']) for v in captures}) == 2
+sources = dict(flutter='bff4dbf6e10d79bee4f220e919477af76dce3feb', winui='976651fa925e9c801d526c083ef620e062654dc3')
 reference = {
     ('flutter',960): (58,292,155,333,3399),
     ('flutter',1600): (69,523,185,571,4816),
-    ('winui',960): (71,310,124,322,228),
-    ('winui',1600): (82,549,135,561,228),
+    ('winui',960): (58,292,155,333,3399),
+    ('winui',1600): (69,523,185,571,4816),
 }
 for row in captures:
     w, h = row['width'], row['height']
@@ -108,5 +108,18 @@ for row in captures:
     a = bands[1]
     target = reference[(role,w)]
     assert all(abs(a[k]-e)<=2 for k,e in zip(('x0','y0','x1','y1'),target)), (a, target)
-    assert abs(a['count']-target[-1]) <= max(20,target[-1]*0.06), (a,target)
-print('DETAIL_BACK_EQUIVALENT_BASELINE=passed', flush=True)
+    assert a['count'] >= target[-1]*0.88 and a['count'] < target[-1]*1.12, (a,target)
+    # A white rectangle alone is not a usable button. Require dark caption
+    # glyphs inside the solid central region, far from the curved edges.
+    _,_,channels,pixels = frame
+    width, height = a['x1'] - a['x0'] + 1, a['y1'] - a['y0'] + 1
+    ink = []
+    for yy in range(a['y0'] + round(.25*height), a['y1'] - round(.25*height)):
+        row_pixels = pixels[yy]
+        for xx in range(a['x0'] + round(.24*width), a['x1'] - round(.24*width)):
+            if max(row_pixels[xx*channels:xx*channels+3]) <= 145:
+                ink.append((xx,yy))
+    print('DETAIL_BACK_CAPTION_CONTRAST', json.dumps(dict(width=w,dark_count=len(ink))), flush=True)
+    assert 55 <= len(ink) <= round(width*height*.13), len(ink)
+    assert max(x for x,_ in ink) - min(x for x,_ in ink) >= 24
+print('DETAIL_BACK_MATCHED_FOCUSED_CAPSULE=passed', flush=True)

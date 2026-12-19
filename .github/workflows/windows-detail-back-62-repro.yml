@@ -1,13 +1,11 @@
-name: Viora Detail Back repro (isolated)
+name: Viora Detail Back candidate proof (isolated)
 
 on:
   push:
     branches: [native/review-windows-detail-back-62-repro]
     paths:
-      - .github/workflows/windows-paired-detail-shape.yml
-      - scripts/native/CaptureWindowsDetailShape.ps1
-      - scripts/native/windows_legacy_detail_shape.dart
-      - scripts/native/WindowsDetailShapeProof.cs
+      - .github/workflows/windows-detail-back-62-repro.yml
+      - scripts/native/**
 
 permissions:
   contents: read
@@ -35,7 +33,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          ref: d400a482f3b6d7baf5629560de6d40187a65d57b
+          ref: 976651fa925e9c801d526c083ef620e062654dc3
           path: winui-reference
           persist-credentials: false
       - uses: actions/checkout@v5
@@ -47,19 +45,6 @@ jobs:
         shell: pwsh
         run: |
           powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureWindowsDetailShape.ps1 -Phase Prepare -Stable stable-reference -Native winui-reference -Tools verified-capture-tools
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: '3.47.7'
-          channel: stable
-          cache: false
-      - name: Build v0.17.8 DetailLayout with the known owned synthetic data
-        shell: pwsh
-        working-directory: stable-reference
-        run: |
-          flutter pub get --enforce-lockfile
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          flutter build windows --release --no-pub --target lib/ci_detail_shape_reference.dart
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/setup-dotnet@v5
         with:
@@ -90,3 +75,29 @@ jobs:
         run: |
           python -B scripts/native/MeasureDetailBackPixels.py "$env:RUNNER_TEMP/viora-detail-shape-evidence"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify explicit synthetic catalog Home handoff in the owned window
+        shell: pwsh
+        timeout-minutes: 5
+        working-directory: winui-reference
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          if ((Get-Process -Id $PID).SessionId -le 0 -or -not [Environment]::UserInteractive) {
+            throw 'The Home check requires an interactive hosted Windows desktop.'
+          }
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifyHttpsLogin.cs -- native/core/target/release/viora_core.dll native/fixtures/https-range-sample.mp4.gz.b64 --window $app |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($case in @('window_emby', 'window_jellyfin', 'home_handoff_jellyfin', 'home_pointer_jellyfin', 'home_pointer_ownership_jellyfin', 'home_legacy_copy_jellyfin', 'home_detail_wallpaper_jellyfin', 'home_detail_play_keyboard_jellyfin', 'home_detail_play_mouse_jellyfin', 'home_detail_play_jellyfin')) {
+            if (@($smoke | Where-Object { $_ -ceq "viora_https_winui_${case}=passed" }).Count -ne 1) {
+              throw "Missing exact WinUI proof for $case"
+            }
+          }
+
+          foreach ($marker in @('viora_detail_pill_back_enter=passed', 'viora_detail_pill_back_mouse=passed')) {
+            if (@($smoke | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+              throw "Missing exact real Detail Back proof: $marker"
+            }
+          }
