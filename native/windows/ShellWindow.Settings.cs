@@ -18,6 +18,7 @@ internal sealed partial class ShellWindow
     {
         internal List<(TextBlock Label, ScrollViewer Scroll, StackPanel Options)> Rows { get; } = [];
         internal int ActiveCategory { get; set; }
+        internal SettingsSubtitleHelp? SubtitleHelp { get; set; }
     }
 
     private SettingsView? _settings;
@@ -189,7 +190,10 @@ internal sealed partial class ShellWindow
         foreach (var (label, scroll, options) in settings.Rows)
         {
             label.FontSize = ShellSettingsLayout.Label * s;
-            label.Margin = new Thickness(0, 0, 0, ShellSettingsLayout.LabelGap * s);
+            if (settings.SubtitleHelp is { } help && ReferenceEquals(label, help.Label))
+                LayoutSubtitleHelp(help, s);
+            else
+                label.Margin = new Thickness(0, 0, 0, ShellSettingsLayout.LabelGap * s);
             scroll.Margin = new Thickness(0, 0, 0, ShellSettingsLayout.GroupGap * s);
             options.Spacing = ShellSettingsLayout.ChoiceGap * s;
             foreach (Button button in options.Children)
@@ -247,8 +251,9 @@ internal sealed partial class ShellWindow
         _settings is not null && _pageFocus?.Focus(_keyboard ? FocusState.Keyboard : FocusState.Programmatic) == true;
 
     private bool NavigateSettings(DependencyObject? focused, VirtualKey key) =>
-        key == VirtualKey.Right && _settings is { } settings &&
-        ReferenceEquals(focused, settings.Categories[settings.ActiveCategory].Button) && FocusPlaybackChoices();
+        NavigateSubtitleHelp(focused, key) ||
+        (key == VirtualKey.Right && _settings is { } settings &&
+            ReferenceEquals(focused, settings.Categories[settings.ActiveCategory].Button) && FocusPlaybackChoices());
 
     private void SelectSettingsCategory(int index)
     {
@@ -264,6 +269,7 @@ internal sealed partial class ShellWindow
         _subtitles.Clear();
         settings.Rows.Clear();
         settings.Section.Children.Clear();
+        settings.SubtitleHelp = null;
         settings.SectionTitle.Text = settings.Categories[index].Label.Text;
         settings.Section.Children.Add(settings.SectionTitle);
         for (int i = 0; i < settings.Categories.Count; i++)
