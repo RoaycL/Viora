@@ -68,6 +68,9 @@ try {
                 Copy-Item -LiteralPath "$prefix.json" -Destination (Join-Path $images "$name.json")
             } finally { $image.Dispose() }
             [IO.File]::WriteAllText("$prefix.done", 'done')
+            Wait-Owned { (Test-Path -LiteralPath "$prefix.key-ready") -and
+                [WindowsReleaseDesktop]::OwnsLibraryKeyboard($window, $view.Id) } 12 "native focus on the exact $name Detail button"
+            [WindowsReleaseDesktop]::ActivateFocusedLibraryItem($window, $view.Id)
         }
     }
     if (-not $view.WaitForExit(15000)) { throw 'Home typography failed to finish.' }

@@ -12,7 +12,6 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Foundation;
 using Windows.Storage.Streams;
-using Windows.System;
 using Windows.UI;
 
 namespace Viora.WinUI;
@@ -52,7 +51,6 @@ public partial class App
             var root = new Grid { Background = wall };
             host = new Window { Title = "Viora owned Home headline", Content = root };
             _window = host;
-            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(host);
             host.Activate(); 
             static void Noop() { }
             foreach (var width in new[] { 960, 1600 })
@@ -143,7 +141,7 @@ public partial class App
                         throw new InvalidOperationException("Capture changed exact card focus or lost native Details focus.");
                     await Wait(() => ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), action),
                         "Detail button did not take keyboard focus.");
-                    RateSmokeInput.Press(hwnd, VirtualKey.Enter);
+                    File.WriteAllText(prefix + ".key-ready", "ready");
                     await Wait(() => detailConfirmed == 1, "Actual Enter did not invoke Details exactly once.");
                     Console.WriteLine("VIORA_HOME_HERO_TYPE " + ready);
 
