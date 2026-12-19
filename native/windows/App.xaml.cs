@@ -11,6 +11,11 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
 #if DEBUG
+        if (System.Environment.GetEnvironmentVariable("VIORA_DEBUG_SETTINGS_SEARCH_PROOF") == "1")
+        {
+            RunSettingsSearchProof();
+            return;
+        }
         var arguments = System.Environment.GetCommandLineArgs();
         if (HttpsFixtureLaunch.Requested(arguments))
         {
