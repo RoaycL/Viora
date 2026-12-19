@@ -1,0 +1,34 @@
+name: Isolated native playback timeline skin proof
+on:
+  push:
+    branches: [native/windows-local-timeline-skin-ci]
+permissions:
+  contents: read
+jobs:
+  windows:
+    if: github.repository == 'RoaycL/Viora' && github.event_name == 'push' && github.ref == 'refs/heads/native/windows-local-timeline-skin-ci'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Build WinUI and verify existing seek contracts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git diff --exit-code 777c8bc7406ad0c57e80b20641b9f3d2f25ca940 HEAD -- native/windows/PlayerWindow.xaml native/windows/PlayerWindow.TimelineSkin.cs native/windows/PlayerWindow.Bottom.cs native/windows/PlayerWindow.xaml.cs
+          if ($LASTEXITCODE -ne 0) { throw 'Unexpected product drift' }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --file native/windows/tests/VerifySeek.cs -- native/fixtures/playback-contract-v1.json native/core/target/release/viora_core.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($configuration in @('Debug','Release')) {
+            dotnet build native/windows/Viora.Native.Windows.csproj -c $configuration -p:Platform=x64 -r win-x64
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
