@@ -7,6 +7,7 @@ on:
       - .github/workflows/windows-home-cover-parity-62.yml
       - scripts/native/CaptureWindowsHomeCoverParity62.ps1
       - scripts/native/windows_legacy_populated_fixture.dart
+      - scripts/native/WindowsExactEmptyHome.cs
 
 permissions:
   contents: read
