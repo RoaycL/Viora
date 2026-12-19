@@ -1,0 +1,65 @@
+name: One isolated API36 Android TV verify-shell milestone observation
+on:
+  push:
+    branches: [native/review-android36-verify-shell-milestones-7aed65b]
+    paths:
+      - .github/workflows/android36-verify-shell-milestones.yml
+      - .github/proofs/prepare_tv_catalog_milestones.py
+permissions:
+  contents: read
+
+jobs:
+  android36-verify-shell-only:
+    if: >-
+      github.repository == 'RoaycL/Viora' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/native/review-android36-verify-shell-milestones-7aed65b'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 7aed65bddcbe4af816c3fa35763982962fff993b
+          path: catalog-candidate
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+          cache-disabled: true
+      - name: Prepare read-only AndroidTest observations, no application changes
+        shell: bash
+        run: python3 -B .github/proofs/prepare_tv_catalog_milestones.py catalog-candidate
+      - name: Build Rust prerequisites required by the unchanged test APKs
+        shell: bash
+        working-directory: catalog-candidate
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup target add --toolchain 1.100.1 aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          ndk="$RUNNER_TEMP/viora-ndk"
+          mkdir "$ndk"
+          curl --fail --location --connect-timeout 15 --max-time 300 --output "$ndk/ndk.zip" https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+          printf '%s  %s\n' 59c2f6dc96743b5daf5d1626684640b20a6bd2b1d85b13156b90333741bad5cc "$ndk/ndk.zip" | sha256sum --check
+          unzip -q "$ndk/ndk.zip" 'android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/*' -d "$ndk"
+          scripts/native/build-tv-rust.sh "$ndk/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64"
+      - name: Build the ordinary Debug application and the separate test APK once
+        shell: bash
+        working-directory: catalog-candidate/native/android-tv
+        env:
+          VIORA_MAVEN_CENTRAL_MIRROR: google-cloud
+        run: |
+          expected=app/src/androidTest/java/com/viora/nativeplayer/tv/HttpsCatalogSmoke.java
+          test "$(git diff --name-only --relative)" = "$expected"
+          gradle --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: Exactly one real verify-shell invocation on API36 Android TV
+        shell: bash
+        working-directory: catalog-candidate
+        timeout-minutes: 7
+        run: |
+          bash scripts/native/run-tv-verify-shell-diagnostic.sh
