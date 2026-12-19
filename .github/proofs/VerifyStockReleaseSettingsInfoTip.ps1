@@ -94,15 +94,47 @@ function Control-Center($elem,[bool]$allowTip=$false) {
         ($hit.Current.ControlType -in @($bt,$ed,[Windows.Automation.ControlType]::ListItem) -and -not (Same-Element $hit $elem))) {
         throw 'An unexpected peer covers the UIA target.'
     }
-    [PSCustomObject]@{ X=$x; Y=$y; localX=$x-$client.Left; localY=$y-$client.Top; client=$client }
+    [PSCustomObject]@{ X=$x; Y=$y; localX=$x-$client.Left; localY=$y-$client.Top; client=$client; bounds=$bound }
 }
-function Pointer-Click($elem) {
+function Check-SameClickablePoint($elem,$where) {
+    $cur=$elem.Current
+    if($cur.ProcessId -ne $appPid -or -not $cur.IsEnabled -or $cur.IsOffscreen -or
+       -not $cur.BoundingRectangle.Contains([Windows.Point]::new($where.X,$where.Y)) -or
+       -not [WindowsReleaseDesktop]::OwnsLibraryPoint($hwnd,$appPid,$where.X,$where.Y)) { return $false }
+    $hit=[Windows.Automation.AutomationElement]::FromPoint([Windows.Point]::new($where.X,$where.Y))
+    if($null -eq $hit -or $hit.Current.ProcessId -ne $appPid){return $false}
+    if ($hit.Current.ControlType -in @($bt,$ed,[Windows.Automation.ControlType]::ListItem) -and
+        -not (Same-Element $hit $elem)) {return $false}
+    return $true
+}
+function Pointer-Click($elem,[string]$route) {
+    $runtime=$elem.GetRuntimeId() -join ','
+    if(-not $runtime){throw 'Expected exact owned click identity.'}
     $where=Control-Center $elem $true
     [WindowsTipPairCapture]::MoveOwnedHover($hwnd,$appPid,$where.X,$where.Y)
-    Start-Sleep -Milliseconds 65
+    Start-Sleep -Milliseconds 100
     $now=Control-Center $elem $true
-    if($now.X -ne $where.X -or $now.Y -ne $where.Y){throw 'UIA target moved before click.'}
+    Write-Host ("VIORA_ORDINARY_INFOTIP_CLICK_BOUNDS: " + ([ordered]@{
+        size=$dims; route=$route; before=@($where.bounds.Left,$where.bounds.Top,$where.bounds.Width,$where.bounds.Height);
+        after=@($now.bounds.Left,$now.bounds.Top,$now.bounds.Width,$now.bounds.Height); expectedSameOwner=$true
+    } | ConvertTo-Json -Compress))
+    if(-not (Check-SameClickablePoint $elem $where)){
+        # Hover may expand the navigation rail. Re-resolve the same exact peer
+        # once after layout, never click a different control or a stale point.
+        Start-Sleep -Milliseconds 240
+        $where=Control-Center $elem $true
+        [WindowsTipPairCapture]::MoveOwnedHover($hwnd,$appPid,$where.X,$where.Y)
+        Start-Sleep -Milliseconds 65
+        $settled=Control-Center $elem $true
+        Write-Host ("VIORA_ORDINARY_INFOTIP_CLICK_SETTLED: " + ([ordered]@{size=$dims; route=$route;
+            current=@($settled.bounds.Left,$settled.bounds.Top,$settled.bounds.Width,$settled.bounds.Height)} |
+            ConvertTo-Json -Compress))
+    }
+    if(($elem.GetRuntimeId() -join ',') -cne $runtime -or -not (Check-SameClickablePoint $elem $where)){
+        throw "Same explicit target could not be proven after the native $route hover layout; no click sent."
+    }
     [WindowsReleaseDesktop]::ClickLibraryRow($hwnd,$appPid,$where.X,$where.Y)
+    Write-Host "VIORA_ORDINARY_INFOTIP_STEP: $dims actual pointer click $route interface"
 }
 function Clear-Away {
     [WindowsTipPairCapture]::MoveOwnedHover($hwnd,$appPid,$parkingX,$parkingY)
@@ -193,7 +225,7 @@ try {
             $null=Wait-Proof 'actual 96-DPI settings viewport' { [WindowsTipPairCapture]::HasClientSize($hwnd,$appPid,$width,$height) }
             $uia=[Windows.Automation.AutomationElement]::FromHandle($hwnd)
             $settings=Wait-Proof 'real Settings rail button' { Find-Stock '设置' $bt }
-            Pointer-Click $settings
+            Pointer-Click $settings 'Settings rail'
             $help=Wait-Proof 'stock accessible subtitle Help trigger' { Find-Stock '默认字幕说明' $bt }
             $auto=Wait-Proof 'stock default subtitle still selected' {
                 $p=Find-Stock '跟随片源' $bt
@@ -210,6 +242,7 @@ try {
             $none=[WindowsTipPairCapture]::Capture($hwnd,$appPid,$width,$height,$false)
             [WindowsTipPairCapture]::MoveOwnedHover($hwnd,$appPid,$location.X,$location.Y)
             $hover=Pixel-Popup $none 'real pointer hover' $true
+            Write-Host "VIORA_ORDINARY_INFOTIP_STEP: $dims painted hovered Help"
             Clear-Away
             Assert-PopupPaintCleared $none 'pointer exit'
             if(Find-FlyoutBody){throw 'Hover left an unexpected real explanation popup.'}
@@ -225,6 +258,7 @@ try {
             Native-Key Enter
             $keyboard=Pixel-Popup $keyboardBase 'real keyboard explanation' $false
             $keyboardA11y=Find-FlyoutBody
+            Write-Host "VIORA_ORDINARY_INFOTIP_STEP: $dims painted actual keyboard explanation; bodyUIA=$keyboardA11y"
             Native-Key Esc
             Assert-Returned $target
             Assert-PopupPaintCleared $keyboardBase 'keyboard Esc'
@@ -232,9 +266,10 @@ try {
 
             Clear-Away
             $pointerBase=[WindowsTipPairCapture]::Capture($hwnd,$appPid,$width,$height,$false)
-            Pointer-Click $target
+            Pointer-Click $target 'subtitle Help'
             $pointer=Pixel-Popup $pointerBase 'real pointer-click explanation' $false
             $pointerA11y=Find-FlyoutBody
+            Write-Host "VIORA_ORDINARY_INFOTIP_STEP: $dims painted actual click explanation; bodyUIA=$pointerA11y"
             Clear-Away
             Native-Key Esc
             Assert-Returned $target
