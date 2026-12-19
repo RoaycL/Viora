@@ -1,0 +1,148 @@
+name: Verify first populated Home shelf gap
+on:
+  push:
+    branches: [native/windows-home-first-shelf-gap-v2-ci]
+permissions:
+  contents: read
+jobs:
+  actual-shelf-layout:
+    if: github.repository == 'RoaycL/Viora' && github.ref == 'refs/heads/native/windows-home-first-shelf-gap-v2-ci'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Build the pinned native core
+        shell: pwsh
+        run: |
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+      - name: Measure the control and candidate in the same hosted Windows session
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'viora-first-shelf-raw'
+          New-Item $dir -ItemType Directory | Out-Null
+          $base = '36c599b15613106f97fe3afc198bd67fed0369ad'
+          $product = '889a5fc855dafbc5758e026d4262043b78fe3c3d'
+          $path = 'native/windows/LegacyPopulatedHomeSurface.cs'
+          $project = 'native/windows/Viora.Native.Windows.csproj'
+          if ((git rev-parse 'HEAD^') -cne $product -or (git rev-parse 'HEAD^^') -cne $base) {
+            throw 'Unexpected exact product or control.'
+          }
+          [ordered]@{ test = $env:GITHUB_SHA; product = $product; control = $base; hostedRunner = $env:RUNNER_ENVIRONMENT } |
+            ConvertTo-Json | Set-Content (Join-Path $dir 'identity.json') -Encoding utf8
+          function Build-Layout([string]$lane) {
+            $log = Join-Path $dir "$lane-build.txt"
+            dotnet build $project -c Debug -p:Platform=x64 -r win-x64 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { throw "Build failed: $lane" }
+          }
+          function Run-Layout([string]$lane) {
+            $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+            $start = [Diagnostics.ProcessStartInfo]::new($app)
+            $start.WorkingDirectory = [IO.Path]::GetDirectoryName($app)
+            $start.UseShellExecute = $false
+            $start.CreateNoWindow = $true
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            $start.Environment['VIORA_DEBUG_HOME_SHELF_LAYOUT'] = $lane
+            $process = [Diagnostics.Process]::Start($start)
+            try {
+              $stdout = $process.StandardOutput.ReadToEndAsync()
+              $stderr = $process.StandardError.ReadToEndAsync()
+              if (-not $process.WaitForExit(65000)) { throw "Owned shelf probe timed out: $lane" }
+              $stdout.Result | Set-Content (Join-Path $dir "$lane-layout.txt") -Encoding utf8
+              $stderr.Result | Set-Content (Join-Path $dir "$lane-errors.txt") -Encoding utf8
+              if ($stderr.Result.Length -ne 0) { Write-Output $stderr.Result }
+              if ($process.ExitCode -ne 0 -or $stderr.Result.Length -ne 0) {
+                throw "WinUI fixture failed: $lane"
+              }
+              $stdout.Result
+            } finally {
+              if (-not $process.HasExited) { $process.Kill($true) }
+              $process.Dispose()
+            }
+          }
+          git restore --source $base -- $path
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          try {
+            Build-Layout 'old'
+            $old = Run-Layout 'old'
+            Write-Output $old
+          } finally {
+            git restore --source HEAD -- $path
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Build-Layout 'fixed'
+          $fixed = Run-Layout '1'
+          Write-Output $fixed
+          function Read-Shape([string]$output) {
+            $output -split '\r?\n' | ForEach-Object {
+              if ($_.StartsWith('VIORA_SHELF_LAYOUT ')) { $_.Substring(19) | ConvertFrom-Json }
+            }
+          }
+          function A([double]$actual, [double]$expected, [string]$name) {
+            if (-not [double]::IsFinite($actual) -or [Math]::Abs($actual - $expected) -gt 0.9) {
+              throw "$name expected $expected but was $actual DIP"
+            }
+          }
+          $previous = @(Read-Shape $old)
+          $current = @(Read-Shape $fixed)
+          if ($previous.Count -ne 15 -or $current.Count -ne 15 -or
+              $old -cnotmatch 'viora_hosted_first_shelf_layout=passed' -or $fixed -cnotmatch 'viora_hosted_first_shelf_layout=passed') {
+            throw 'Both exact real-window captures need 15 controlled shapes and a passed marker.'
+          }
+          $checks = @()
+          for ($i = 0; $i -lt $previous.Count; $i++) {
+            $p = $previous[$i]; $c = $current[$i]
+            if ($p.pass -ne $c.pass -or $p.width -ne $c.width -or $p.height -ne $c.height -or
+                $p.shape -ne $c.shape -or $p.owner -ne $c.owner -or $c.width -notin @(1600,960)) {
+              throw 'Matched cases did not describe the same measured real windows.'
+            }
+            foreach ($unchanged in @('heroY', 'heroH', 'ctaX', 'ctaY', 'ctaH')) {
+              A $p.$unchanged $c.$unchanged $unchanged
+            }
+            if ($c.shape -eq 0) { A $p.rowH $c.rowH 'No shelf means no spacing change'; continue }
+            $expected = if ($c.width -eq 1600) { 36 * 1600 / 2240 } else { 36 * 0.6 }
+            foreach ($position in @('firstY','firstHeaderY','firstPosterY')) {
+              A ($p.$position - $c.$position) $expected $position
+            }
+            foreach ($unchanged in @('firstH','firstHeaderX','firstPosterX','pitch','posterW')) {
+              A $p.$unchanged $c.$unchanged $unchanged
+            }
+            if ($c.shape -eq 2) {
+              A ($p.secondY - $c.secondY) $expected 'second absolute anchor follows the same shift'
+              A ($p.secondHeaderY - $c.secondHeaderY) $expected 'second heading follows the same shift'
+              A ($p.secondY - $p.firstY) ($c.secondY - $c.firstY) 'second relative offset'
+              A $p.secondGap $c.secondGap 'retained inter-shelf gap'
+            }
+            $checks += [ordered]@{
+              pass = $c.pass; width = $c.width; count = $c.shape; owner = $c.owner
+              firstBefore = $p.firstY; firstAfter = $c.firstY
+              oldHeaderY = $p.firstHeaderY; newHeaderY = $c.firstHeaderY
+              oldPosterY = $p.firstPosterY; newPosterY = $c.firstPosterY
+              delta = $p.firstY - $c.firstY; interShelfBefore = $p.secondGap; interShelfAfter = $c.secondGap
+            }
+          }
+          $checks | ConvertTo-Json | Set-Content (Join-Path $dir 'comparison.json') -Encoding utf8
+          $checks | ForEach-Object {
+            Write-Output ("VIORA_REAL_SHELF_DELTA pass={0} width={1} count={2} owner={3} delta={4:F3} DIP; inter={5}/{6}" -f $_.pass,$_.width,$_.count,$_.owner,$_.delta,$_.interShelfBefore,$_.interShelfAfter)
+          }
+      - name: Upload raw real-window measurements
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: viora-owned-first-shelf-layout
+          path: ${{ runner.temp }}/viora-first-shelf-raw
+          if-no-files-found: error
+          retention-days: 14
