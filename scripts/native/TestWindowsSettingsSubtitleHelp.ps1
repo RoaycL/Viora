@@ -53,8 +53,16 @@ if (Get-Process -Name 'Viora.Native.Windows' -ErrorAction SilentlyContinue) { th
 $sync = Join-Path $env:RUNNER_TEMP 'viora-settings-help-control'
 if (Test-Path -LiteralPath $sync) { throw 'Expected a fresh proof directory.' }
 [void](New-Item -ItemType Directory -Path $sync)
-Add-Type -Path @((Join-Path $Tools 'scripts\native\WindowsReleaseDesktop.cs'),
-    (Join-Path $Tools 'scripts\native\WindowsExactEmptyHome.cs')) -ReferencedAssemblies @('System.dll','System.Core.dll','System.Drawing.dll')
+# The reusable process helper deliberately drops the shell environment.
+# Allow only the six non-secret runner identity fields required by the guarded input proof.
+$launcherSource = [IO.File]::ReadAllText((Join-Path $Tools 'scripts\native\WindowsReleaseDesktop.cs'),$utf8)
+$launchAnchor = '"ProgramFiles", "ProgramFiles(x86)", "CommonProgramFiles", "CommonProgramFiles(x86)" })'
+if ([regex]::Matches($launcherSource,[regex]::Escape($launchAnchor)).Count -ne 1) { throw 'Launcher whitelist drifted.' }
+$launcher = Join-Path $sync 'WindowsOwnedSettingsLauncher.cs'
+$launcherSource = $launcherSource.Replace($launchAnchor,
+    '"ProgramFiles", "ProgramFiles(x86)", "CommonProgramFiles", "CommonProgramFiles(x86)", "GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "RUNNER_OS", "GITHUB_REPOSITORY", "GITHUB_REF", "GITHUB_JOB" })')
+[IO.File]::WriteAllText($launcher, $launcherSource, $utf8)
+Add-Type -Path @($launcher,(Join-Path $Tools 'scripts\native\WindowsExactEmptyHome.cs')) -ReferencedAssemblies @('System.dll','System.Core.dll','System.Drawing.dll')
 $results = @{}
 function Wait-File($Process, [string]$Temp, [string]$Name, [int]$Seconds) {
     $path = Join-Path $Temp $Name
