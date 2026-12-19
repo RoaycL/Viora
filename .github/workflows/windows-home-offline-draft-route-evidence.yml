@@ -1,0 +1,90 @@
+name: Disposable Home draft delayed-read ownership evidence
+on:
+  push:
+    branches: [native/review-winui-home-draft-stale-observer-v3]
+permissions:
+  contents: read
+jobs:
+  draft-route:
+    if: github.repository == 'RoaycL/Viora' && github.ref == 'refs/heads/native/review-winui-home-draft-stale-observer-v3' && github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 14
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 89a1c444da4b35748e3f425773a04c6bb934c3f2
+          path: helpers
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Stage exact candidate with checkout-only scoped read delay
+        id: stage
+        shell: pwsh
+        run: |
+          $origin = '4db166fc0a190d6725c7821fc36c7429c490a654'
+          if ((git rev-parse HEAD^).Trim() -cne $origin) { throw 'Unexpected exact product parent.' }
+          git diff --exit-code $origin HEAD -- native/windows native/core assets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $path = (Resolve-Path 'native/windows/ShellWindow.ServerDrafts.cs').Path
+          $source = [IO.File]::ReadAllText($path)
+          $read = '                var drafts = await Task.Run(_providerDrafts.Read);'
+          if ([regex]::Matches($source, [regex]::Escape($read)).Count -ne 1) { throw 'Exact read injection anchor changed.' }
+          $field = '    private bool _draftDialogOpen;'
+          if ([regex]::Matches($source, [regex]::Escape($field)).Count -ne 1) { throw 'Exact scope field anchor changed.' }
+          $gate = @'
+                          var drafts = await Task.Run(() =>
+                          {
+                              string dir = Path.Combine(Path.GetTempPath(), "owned-home-draft-held-read");
+                              if (!Directory.Exists(dir)) throw new InvalidOperationException("Expected only the disposable held-read profile.");
+                              if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0)
+                                  throw new InvalidOperationException("Unexpected proof link.");
+                              int attempt = System.Threading.Interlocked.Increment(ref _ownedDraftProofReadSequence);
+                              string stem = Path.Combine(dir, attempt.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                              string pid = Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                              File.WriteAllText(stem + ".ready", pid);
+                              var timer = System.Diagnostics.Stopwatch.StartNew();
+                              while (!File.Exists(stem + ".go"))
+                              {
+                                  if (timer.ElapsedMilliseconds > 9000) throw new IOException("Owned proof read was not released.");
+                                  System.Threading.Thread.Sleep(25);
+                              }
+                              try { return _providerDrafts.Read(); }
+                              finally { File.WriteAllText(stem + ".read", pid); }
+                          });
+          '@
+          [IO.File]::WriteAllText($path, $source.Replace($field, $field + "`n    private int _ownedDraftProofReadSequence;").Replace($read,$gate))
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = Join-Path $env:RUNNER_TEMP 'viora-native'
+          if (Test-Path -LiteralPath $out) { throw 'Expected clean ephemeral stage.' }
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows $out --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- $out 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($report -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.signature_verification -cne 'not-verified' -or $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'Wrong ordinary stage identity.'
+          }
+          "tree_sha256=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
+      - name: Actual held-read retirement for old mount and same-page user input
+        shell: pwsh
+        env:
+          DRAFT_STAGE_TREE_SHA: ${{ steps.stage.outputs.tree_sha256 }}
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/TestOwnedHomeDraftRoute.ps1 -ExpectedStageTree $env:DRAFT_STAGE_TREE_SHA
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
