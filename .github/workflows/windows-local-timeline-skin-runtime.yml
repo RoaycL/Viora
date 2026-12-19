@@ -85,17 +85,7 @@ jobs:
           $stage = ($report -join "`n") | ConvertFrom-Json -ErrorAction Stop
           if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
               $stage.signature_verification -cne 'not-verified' -or $stage.exe_file_version -cne '1.0.0.0' -or
-              $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: windows-timeline-stock-and-skin
-          path: |
-            ${{ runner.temp }}/viora-local-timeline-proof/stock-*
-            ${{ runner.temp }}/viora-local-timeline-proof/skin-*
-            ${{ runner.temp }}/viora-local-timeline-proof/strict-release-offline.txt
-          if-no-files-found: ignore
-) { throw 'Unexpected offline Release stage.' }
+              $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Unexpected offline Release stage.' }
           $log = Join-Path $env:RUNNER_TEMP 'viora-local-timeline-proof/strict-release-offline.txt'
           powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyWindowsReleaseUi.ps1 -ExpectedStageTree $stage.tree_sha256 |
             Tee-Object -FilePath $log -Variable smoke
@@ -110,4 +100,5 @@ jobs:
           path: |
             ${{ runner.temp }}/viora-local-timeline-proof/stock-*
             ${{ runner.temp }}/viora-local-timeline-proof/skin-*
+            ${{ runner.temp }}/viora-local-timeline-proof/strict-release-offline.txt
           if-no-files-found: ignore
