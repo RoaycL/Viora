@@ -1,0 +1,94 @@
+name: Windows Home cover on Library base stock regression
+on:
+  push:
+    branches: [native/review-windows-home-cover-library-restack-62]
+    paths: [.github/workflows/windows-home-cover-restack-62.yml]
+permissions:
+  contents: read
+jobs:
+  ordinary-release:
+    if: >-
+      github.repository == 'RoaycL/Viora' &&
+      github.ref == 'refs/heads/native/review-windows-home-cover-library-restack-62' &&
+      github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: a8905a6b065fbc678df75b63e8ed5318b4ab8fe5
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Strict ordinary local Release playback without synthetic launcher or upload
+        shell: pwsh
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          if ((git rev-parse HEAD).Trim() -cne 'a8905a6b065fbc678df75b63e8ed5318b4ab8fe5') { throw 'Unexpected ordinary Release checkout.' }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o "$env:RUNNER_TEMP/viora-native"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows "$env:RUNNER_TEMP/viora-native" --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- "$env:RUNNER_TEMP/viora-native" '1.0.0.0'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($report -join "`n") | ConvertFrom-Json -ErrorAction Stop
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.signature_verification -cne 'not-verified' -or $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'Expected exact ordinary unsigned Release stage.'
+          }
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyWindowsReleaseUi.ps1 -ExpectedStageTree $stage.tree_sha256 |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_winui_release_library_offline=passed' }).Count -ne 1) {
+            throw 'Expected one actual offline playback/seek/return proof.'
+          }
+
+  stock-debug:
+    if: >-
+      github.repository == 'RoaycL/Viora' &&
+      github.ref == 'refs/heads/native/review-windows-home-cover-library-restack-62' &&
+      github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: a8905a6b065fbc678df75b63e8ed5318b4ab8fe5
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Stock Hosted Debug fixture, no capture observer or viewport harness
+        shell: pwsh
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          if ((git rev-parse HEAD).Trim() -cne 'a8905a6b065fbc678df75b63e8ed5318b4ab8fe5') { throw 'Unexpected ordinary Debug checkout.' }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifyHttpsLogin.cs -- native/core/target/release/viora_core.dll native/fixtures/https-range-sample.mp4.gz.b64 --window $app |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($marker in @('viora_https_winui_home_handoff_jellyfin=passed',
+              'viora_https_winui_home_pointer_jellyfin=passed', 'viora_https_winui_home_pointer_ownership_jellyfin=passed',
+              'viora_https_winui_home_vertical_reveal_jellyfin=passed', 'viora_https_winui_home_detail_play_keyboard_jellyfin=passed',
+              'viora_https_winui_home_detail_play_mouse_jellyfin=passed', 'viora_https_winui_home_detail_play_lifecycle_jellyfin=passed')) {
+            if (@($smoke | Where-Object { $_ -ceq $marker }).Count -ne 1) { throw "Expected one $marker" }
+          }
