@@ -2,13 +2,54 @@ using System;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Windows.Foundation;
+using Windows.UI.ViewManagement;
 
 namespace Viora.WinUI;
 
 internal sealed partial class LegacyPopulatedHomeSurface
 {
     private readonly Border _titleFrame;
-    private readonly Windows.UI.ViewManagement.UISettings _homeTextSettings = new();
+    private readonly UISettings _homeTextSettings = new();
+    private XamlRoot? _heroTypographyRoot;
+    private TypedEventHandler<UISettings, object>? _homeTextScaleChanged;
+    private long _heroTypographyMount;
+    private double _heroAppliedDpi, _heroAppliedTextScale;
+
+    private void WatchHomeHeroTypography()
+    {
+        StopWatchingHomeHeroTypography();
+        if (XamlRoot is not { } root) return;
+        _heroTypographyRoot = root;
+        root.Changed += OnHomeHeroRootChanged;
+        var queue = DispatcherQueue;
+        long mount = _heroTypographyMount;
+        _homeTextScaleChanged = (_, _) => queue.TryEnqueue(() =>
+        {
+            if (mount == _heroTypographyMount) RefreshHomeHeroTypography(root);
+        });
+        _homeTextSettings.TextScaleFactorChanged += _homeTextScaleChanged;
+        RefreshHomeHeroTypography(root);
+    }
+
+    private void StopWatchingHomeHeroTypography()
+    {
+        ++_heroTypographyMount;
+        if (_heroTypographyRoot is { } root) root.Changed -= OnHomeHeroRootChanged;
+        if (_homeTextScaleChanged is { } textChanged) _homeTextSettings.TextScaleFactorChanged -= textChanged;
+        _heroTypographyRoot = null;
+        _homeTextScaleChanged = null;
+    }
+
+    private void OnHomeHeroRootChanged(XamlRoot root, XamlRootChangedEventArgs _) => RefreshHomeHeroTypography(root);
+
+    private void RefreshHomeHeroTypography(XamlRoot root)
+    {
+        if (!IsLoaded || !ReferenceEquals(_heroTypographyRoot, root) || !ReferenceEquals(XamlRoot, root)) return;
+        if (root.RasterizationScale != _heroAppliedDpi ||
+            Math.Max(1, _homeTextSettings.TextScaleFactor) != _heroAppliedTextScale)
+            ApplyHomeHeroTypography(ShellLayout.Scale(root.Size.Width));
+    }
 
     private static TextBlock BuildHomeHeroTitle() => new()
     {
@@ -32,6 +73,9 @@ internal sealed partial class LegacyPopulatedHomeSurface
         double fontSize = compact ? (longTitle ? 56 : 76) : (longTitle ? 72 : 100);
         double gap = compact ? 16 : 22;
         double textScale = Math.Max(1, _homeTextSettings.TextScaleFactor);
+        double dpi = XamlRoot?.RasterizationScale ?? 1;
+        _heroAppliedDpi = dpi;
+        _heroAppliedTextScale = textScale;
         _title.FontSize = fontSize * scale;
         _title.LineHeight = fontSize * scale;
         _title.CharacterSpacing = (int)Math.Round(2000 / fontSize);
@@ -40,9 +84,7 @@ internal sealed partial class LegacyPopulatedHomeSurface
         // Round the maximum outwards: WinUI rounds around the physical
         // pixel grid, so a fractional 2× line limit would otherwise allow
         // only one complete line at some widths/DPI scales.
-        double dpi = XamlRoot?.RasterizationScale ?? 1;
-        double maxHeight = (compact ? 112 : 160) * scale * textScale;
-        _titleFrame.MaxHeight = Math.Ceiling(maxHeight * dpi) / dpi;
+        _titleFrame.MaxHeight = RoundHomeHeroTitleCap((compact ? 112 : 160) * scale * textScale, dpi);
         _heading.Spacing = gap * scale;
 
         // The old desktop no-Play information block was 20 design units
@@ -56,4 +98,7 @@ internal sealed partial class LegacyPopulatedHomeSurface
             (hasSummary ? summarySpacing : Math.Max(0, noPlayInfoInset + 2 * gap + overviewLine - detailsHeight)) * scale);
         _summary.Margin = new Thickness(0, 0, 0, summarySpacing * scale);
     }
+
+    private static double RoundHomeHeroTitleCap(double maxHeight, double dpi) =>
+        Math.Ceiling(maxHeight * dpi) / dpi;
 }
