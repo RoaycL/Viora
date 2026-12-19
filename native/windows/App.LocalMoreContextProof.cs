@@ -75,7 +75,7 @@ public sealed partial class PlayerWindow
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         int height = width == 1600 ? 900 : 540;
         bool Owns() => RateSmokeInput.OwnsForeground(hwnd);
-        DependencyObject? FocusTarget() => FocusManager.GetFocusedElement(PlayerRoot.XamlRoot);
+        object? FocusTarget() => FocusManager.GetFocusedElement(PlayerRoot.XamlRoot);
         string FocusLabel() => FocusTarget() switch {
             MenuFlyoutSubItem sub => sub.Text, MenuFlyoutItem i => i.Text,
             FrameworkElement e => e.GetType().Name + ":" + e.Name, _ => "none"
