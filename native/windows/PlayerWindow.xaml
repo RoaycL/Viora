@@ -11,7 +11,7 @@
         <MediaPlayerElement x:Name="Video" AreTransportControlsEnabled="True"
                             AutomationProperties.Name="本地视频" Visibility="Collapsed" />
 
-        <!-- Playback occupies the viewport. The local overlay preserves access to system track controls through More. -->
+        <!-- Playback occupies the viewport. More keeps the explicit Windows controls fallback reachable. -->
         <Rectangle x:Name="ChromeShade" IsHitTestVisible="False">
             <Rectangle.Fill>
                 <LinearGradientBrush StartPoint="0.5,0" EndPoint="0.5,1">
@@ -58,9 +58,9 @@
                     AutomationProperties.Name="字幕" AutomationProperties.AutomationId="VioraLocalCaptions"
                     ToolTipService.ToolTip="字幕" Background="Transparent" BorderThickness="0" Padding="0"
                     Foreground="White"><FontIcon Glyph="&#xED1E;" /></Button>
-            <Button x:Name="PlayerMore" Grid.Column="6" Content="•••" Click="ToggleSystemTransport"
-                    Visibility="Collapsed" AutomationProperties.Name="更多播放选项"
-                    ToolTipService.ToolTip="切换系统播放选项（音轨、字幕）"
+            <Button x:Name="PlayerMore" Grid.Column="6" Content="•••" Click="OpenMoreMenu"
+                    Visibility="Collapsed" AutomationProperties.Name="更多播放选项" AutomationProperties.AutomationId="VioraLocalMore"
+                    ToolTipService.ToolTip="播放设置"
                     Background="Transparent" BorderThickness="0" Foreground="White" />
             <TextBlock x:Name="PlayerClock" Grid.Column="7" VerticalAlignment="Center"
                        Foreground="#D9FFFFFF" Typography.NumeralAlignment="Tabular"

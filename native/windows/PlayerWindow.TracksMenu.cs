@@ -34,72 +34,140 @@ public sealed partial class PlayerWindow
     {
         if (_localRateOwner is not { } item || !IsCurrentTrackOwner(item)) return;
         var menu = new MenuFlyout();
-        try
-        {
-            var tracks = item.AudioTracks;
-            int expectedCount = tracks.Count;
-            if (expectedCount <= SubtitlePicker.MaxTracks)
-            {
-                for (int i = 0; i < expectedCount; ++i)
-                {
-                    int selectedIndex = i;
-                    var expected = tracks[i];
-                    var row = new ToggleMenuFlyoutItem
-                    {
-                        Text = TrackText(expected.Label, expected.Language, i + 1),
-                        IsChecked = tracks.SelectedIndex == i,
-                    };
-                    row.Click += (_, _) =>
-                    {
-                        try
-                        {
-                            if (!IsCurrentTrackOwner(item)) return;
-                            if (tracks.Count != expectedCount || !ReferenceEquals(tracks[selectedIndex], expected))
-                            {
-                                Status.Text = "音轨列表已变化，请重新打开。";
-                                return;
-                            }
-                            tracks.SelectedIndex = selectedIndex;
-                        }
-                        catch (Exception error) when (error is not OutOfMemoryException) { ControlFailed("selectAudioTrack", error); }
-                    };
-                    menu.Items.Add(row);
-                }
-            }
-            ShowTracksMenu(menu, PlayerAudio, expectedCount == 0 ? "当前没有音轨" : "音轨过多，请用系统播放选项");
-        }
+        try { ShowTracksMenu(menu, PlayerAudio, FillAudioMenu(item, menu.Items)); }
         catch (Exception error) when (error is not OutOfMemoryException) { ControlFailed("listAudioTracks", error); }
+    }
+
+    private string FillAudioMenu(MediaPlaybackItem item, IList<MenuFlyoutItemBase> rows)
+    {
+        var tracks = item.AudioTracks;
+        int expectedCount = tracks.Count;
+        if (expectedCount <= SubtitlePicker.MaxTracks)
+        {
+            for (int i = 0; i < expectedCount; ++i)
+            {
+                int selectedIndex = i;
+                var expected = tracks[i];
+                var row = new ToggleMenuFlyoutItem
+                {
+                    Text = TrackText(expected.Label, expected.Language, i + 1),
+                    IsChecked = tracks.SelectedIndex == i,
+                };
+                row.Click += (_, _) =>
+                {
+                    try
+                    {
+                        if (!IsCurrentTrackOwner(item)) return;
+                        if (tracks.Count != expectedCount || !ReferenceEquals(tracks[selectedIndex], expected))
+                        {
+                            Status.Text = "音轨列表已变化，请重新打开。";
+                            return;
+                        }
+                        tracks.SelectedIndex = selectedIndex;
+                    }
+                    catch (Exception error) when (error is not OutOfMemoryException) { ControlFailed("selectAudioTrack", error); }
+                };
+                rows.Add(row);
+            }
+        }
+        return expectedCount == 0 ? "当前没有音轨" : "音轨过多，请用系统播放选项";
     }
 
     private void OpenCaptionMenu(object sender, RoutedEventArgs args)
     {
         if (_localRateOwner is not { } item || !IsCurrentTrackOwner(item)) return;
         var menu = new MenuFlyout();
-        try
-        {
-            var tracks = item.TimedMetadataTracks;
-            var choices = CaptionChoices(item, out int expectedCount);
-            if (choices.Count > 0)
-            {
-                bool noTrack = choices.TrueForAll(x => tracks.GetPresentationMode(x.Index) != CaptionMode.PlatformPresented);
-                var off = new ToggleMenuFlyoutItem { Text = "关闭字幕", IsChecked = noTrack };
-                off.Click += (_, _) => ChangeCaptionTrack(item, expectedCount, choices, null);
-                menu.Items.Add(off);
-                foreach (var choice in choices)
-                {
-                    var row = new ToggleMenuFlyoutItem
-                    {
-                        Text = TrackText(choice.Track.Label, choice.Track.Language, menu.Items.Count),
-                        IsChecked = tracks.GetPresentationMode(choice.Index) == CaptionMode.PlatformPresented,
-                    };
-                    row.Click += (_, _) => ChangeCaptionTrack(item, expectedCount, choices, choice.Index);
-                    menu.Items.Add(row);
-                }
-            }
-            ShowTracksMenu(menu, PlayerCaptions, expectedCount > SubtitlePicker.MaxTracks ?
-                "轨道过多，请用系统播放选项" : "当前没有字幕轨道");
-        }
+        try { ShowTracksMenu(menu, PlayerCaptions, FillCaptionMenu(item, menu.Items)); }
         catch (Exception error) when (error is not OutOfMemoryException) { ControlFailed("listCaptionTracks", error); }
+    }
+
+    private string FillCaptionMenu(MediaPlaybackItem item, IList<MenuFlyoutItemBase> rows)
+    {
+        var tracks = item.TimedMetadataTracks;
+        var choices = CaptionChoices(item, out int expectedCount);
+        if (choices.Count > 0)
+        {
+            bool noTrack = choices.TrueForAll(x => tracks.GetPresentationMode(x.Index) != CaptionMode.PlatformPresented);
+            var off = new ToggleMenuFlyoutItem { Text = "关闭字幕", IsChecked = noTrack };
+            off.Click += (_, _) => ChangeCaptionTrack(item, expectedCount, choices, null);
+            rows.Add(off);
+            foreach (var choice in choices)
+            {
+                var row = new ToggleMenuFlyoutItem
+                {
+                    Text = TrackText(choice.Track.Label, choice.Track.Language, rows.Count),
+                    IsChecked = tracks.GetPresentationMode(choice.Index) == CaptionMode.PlatformPresented,
+                };
+                row.Click += (_, _) => ChangeCaptionTrack(item, expectedCount, choices, choice.Index);
+                rows.Add(row);
+            }
+        }
+        return expectedCount > SubtitlePicker.MaxTracks ? "轨道过多，请用系统播放选项" : "当前没有字幕轨道";
+    }
+
+    private MenuFlyout? _ownedMoreMenu;
+
+    private void OpenMoreMenu(object sender, RoutedEventArgs args)
+    {
+        if (_ownedMoreMenu is not null || _openChromeMenus != 0 ||
+            _localRateOwner is not { } item || !IsCurrentTrackOwner(item) ||
+            _player is not { } player || _progress is not { } generation ||
+            !PlayerMore.IsLoaded || PlayerMore.Visibility != Visibility.Visible) return;
+
+        bool Current() => IsCurrentTrackOwner(item) && ReferenceEquals(player, _player) &&
+            ReferenceEquals(generation, _progress);
+        var menu = new MenuFlyout();
+        AddMoreGroup(menu, "音轨", rows => FillAudioMenu(item, rows));
+        AddMoreGroup(menu, "字幕", rows => FillCaptionMenu(item, rows));
+        AddMoreGroup(menu, "倍速", rows =>
+        {
+            FillOverlayRateMenu(player, rows, Current);
+            return "当前没有可用倍速";
+        });
+        menu.Items.Add(new MenuFlyoutSeparator());
+        var system = new MenuFlyoutItem
+        {
+            Text = _useSystemTransport ? "返回 Viora 播放控件" : "切换到 Windows 系统播放控件",
+        };
+        system.Click += (_, _) => { if (Current()) ToggleSystemTransport(); };
+        menu.Items.Add(system);
+
+        _ownedMoreMenu = menu;
+        menu.Closed += (_, _) => ForgetMoreMenu(menu);
+        try { ShowChromeMenu(menu, PlayerMore); }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            ForgetMoreMenu(menu);
+            ControlFailed("showPlaybackOptions", error);
+        }
+    }
+
+    private void AddMoreGroup(MenuFlyout menu, string label, Func<IList<MenuFlyoutItemBase>, string> fill)
+    {
+        var group = new MenuFlyoutSubItem { Text = label };
+        string empty;
+        try { empty = fill(group.Items); }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            ControlFailed("listPlaybackOptions", error);
+            empty = "无法读取";
+            group.Items.Clear();
+        }
+        menu.Items.Add(group.Items.Count == 0
+            ? new MenuFlyoutItem { Text = label + " · " + empty, IsEnabled = false }
+            : group);
+    }
+
+    private void ForgetMoreMenu(MenuFlyout menu)
+    {
+        if (ReferenceEquals(_ownedMoreMenu, menu)) _ownedMoreMenu = null;
+    }
+
+    private void CloseMoreMenu()
+    {
+        if (_ownedMoreMenu is not { } menu) return;
+        ForgetMoreMenu(menu);
+        Release("closePlaybackOptions", menu.Hide);
     }
 
     private static List<(uint Index, TimedMetadataTrack Track)> CaptionChoices(

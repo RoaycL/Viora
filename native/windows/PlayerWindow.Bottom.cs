@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -87,7 +88,7 @@ public sealed partial class PlayerWindow
         else if (!visible) _bottomRefresh?.Stop();
     }
 
-    private void ToggleSystemTransport(object sender, RoutedEventArgs args)
+    private void ToggleSystemTransport()
     {
         if (!HasLocalOverlay) return;
         _useSystemTransport = !_useSystemTransport;
@@ -214,12 +215,19 @@ public sealed partial class PlayerWindow
     {
         if (!HasLocalOverlay || _player is not { } owner) return;
         var menu = new MenuFlyout();
+        FillOverlayRateMenu(owner, menu.Items);
+        try { ShowChromeMenu(menu, OverlayRate); }
+        catch (Exception error) when (error is not OutOfMemoryException) { ControlFailed("overlayRateMenu", error); }
+    }
+
+    private void FillOverlayRateMenu(MediaPlayer owner, IList<MenuFlyoutItemBase> rows, Func<bool>? current = null)
+    {
         foreach (double rate in KeyboardPlaybackRate.Steps)
         {
             var row = new MenuFlyoutItem { Text = rate.ToString("0.##", CultureInfo.InvariantCulture) + "x" };
             row.Click += (_, _) =>
             {
-                if (_closed || !ReferenceEquals(owner, _player)) return;
+                if (_closed || !ReferenceEquals(owner, _player) || (current is not null && !current())) return;
                 try
                 {
                     var session = owner.PlaybackSession;
@@ -233,14 +241,13 @@ public sealed partial class PlayerWindow
                 }
                 catch (Exception error) when (error is not OutOfMemoryException) { ControlFailed("overlayRate", error); }
             };
-            menu.Items.Add(row);
+            rows.Add(row);
         }
-        try { ShowChromeMenu(menu, OverlayRate); }
-        catch (Exception error) when (error is not OutOfMemoryException) { ControlFailed("overlayRateMenu", error); }
     }
 
     private void ResetBottomChrome()
     {
+        CloseMoreMenu();
         ClearTimeline();
         _bottomRefresh?.Stop();
         _pointerOnBottom = false;
