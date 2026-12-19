@@ -65,7 +65,7 @@ internal sealed partial class ShellWindow
         foreach (var choice in new[] { SubtitleChoice.English, SubtitleChoice.Off })
         {
             Invoke(settings);
-            await WaitFor("both preference rows", () => _steps.Count == 4 && _subtitles.Count == 5 &&
+            await WaitFor("both preference rows", () => _seekCycle?.Button.IsLoaded == true && _subtitles.Count == 5 &&
                 _subtitles[(int)choice].Button.IsLoaded);
             var chip = _subtitles[(int)choice].Button;
             if (!chip.Focus(FocusState.Programmatic)) throw new InvalidOperationException("Subtitle chip cannot take focus.");

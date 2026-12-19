@@ -20,7 +20,9 @@ internal sealed partial class ShellWindow
         internal int ActiveCategory { get; set; }
     }
 
+    private sealed record SeekCycleRow(Button Button, TextBlock Title, TextBlock Help);
     private SettingsView? _settings;
+    private SeekCycleRow? _seekCycle;
 
     private static readonly SolidColorBrush SettingsPanelFill = Brush(ShellSettingsLayout.Panel);
     private static readonly SolidColorBrush SettingsPanelBorder = Brush(ShellSettingsLayout.PanelBorder);
@@ -201,6 +203,15 @@ internal sealed partial class ShellWindow
                 ((TextBlock)button.Content).FontSize = ShellSettingsLayout.ChoiceFont * s;
             }
         }
+        if (_seekCycle is { } seek)
+        {
+            seek.Button.MinHeight = 56 * s;
+            seek.Button.CornerRadius = new CornerRadius(14 * s);
+            seek.Button.Padding = new Thickness(20 * s, 8 * s, 20 * s, 8 * s);
+            seek.Button.Margin = new Thickness(0, 0, 0, ShellSettingsLayout.GroupGap * s);
+            seek.Title.FontSize = 19 * s;
+            seek.Help.FontSize = 16 * s;
+        }
         if (_preferenceNotice is { } notice)
         {
             notice.FontSize = ShellSettingsLayout.Label * s;
@@ -215,7 +226,59 @@ internal sealed partial class ShellWindow
         }
     }
 
-    private Button MakeSettingChoice(string text, List<(int Value, Button Button)> row, int value)
+    private void AddSeekCycle(Panel parent)
+    {
+        var title = new TextBlock { FontFamily = BodyFont, Foreground = White, TextWrapping = TextWrapping.Wrap };
+        var help = new TextBlock { FontFamily = BodyFont, Foreground = SettingsMuted, TextWrapping = TextWrapping.Wrap };
+        AutomationProperties.SetAccessibilityView(title, AccessibilityView.Raw);
+        AutomationProperties.SetAccessibilityView(help, AccessibilityView.Raw);
+        var body = new StackPanel { IsHitTestVisible = false };
+        body.Children.Add(title);
+        body.Children.Add(help);
+        var button = new Button
+        {
+            Content = body, AllowFocusWhenDisabled = true,
+            HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Left,
+            VerticalContentAlignment = VerticalAlignment.Center, Background = SettingsChoiceFill,
+            BorderThickness = new Thickness(0),
+        };
+        var row = _seekCycle = new SeekCycleRow(button, title, help);
+        AutomationProperties.SetAutomationId(button, "VioraSettingsSeekStep");
+        button.PreviewKeyDown += (_, args) =>
+        {
+            if (args.KeyStatus.WasKeyDown && args.Key is (VirtualKey.Enter or VirtualKey.Space)) args.Handled = true;
+        };
+        button.Click += async (_, _) =>
+        {
+            if (!ReferenceEquals(_seekCycle, row) || _selected != ShellPage.Settings) return;
+            int next = NextSeekSeconds();
+            await SavePlaybackPreferenceAsync(() => _seekPreference.Write(next), () => _seekStepMs = next * 1000L);
+        };
+        parent.Children.Add(button);
+    }
+
+    // One activation advances through the same four choices as v0.17.8.
+    private int NextSeekSeconds() => _seekStepMs switch
+    {
+        5_000 => 10,
+        10_000 => 15,
+        15_000 => 30,
+        _ => 5,
+    };
+
+    private void RefreshSeekCycle()
+    {
+        if (_seekCycle is not { } row) return;
+        long seconds = _seekStepMs / 1000;
+        row.Button.IsEnabled = !_writingPreference;
+        row.Title.Text = $"快进 / 快退步长：{seconds} 秒";
+        row.Help.Text = $"按 Enter 或点击切换至 {NextSeekSeconds()} 秒；下次打开视频时生效。";
+        AutomationProperties.SetName(row.Button, row.Title.Text);
+        AutomationProperties.SetHelpText(row.Button, row.Help.Text);
+        AutomationProperties.SetItemStatus(row.Button, $"当前 {seconds} 秒");
+    }
+
+    private Button MakeSettingChoice(string text, int value)
     {
         var button = new Button
         {
@@ -228,7 +291,7 @@ internal sealed partial class ShellWindow
         button.LostFocus += (_, _) => DispatcherQueue.TryEnqueue(() => PaintSettingChoice(button, Selected()));
         return button;
 
-        bool Selected() => row == _subtitles ? value == (int)_subtitleChoice : value == _seekStepMs / 1000;
+        bool Selected() => value == (int)_subtitleChoice;
     }
 
     private static void PaintSettingChoice(Button button, bool selected)
@@ -260,7 +323,7 @@ internal sealed partial class ShellWindow
         _pageFocus = null;
         _preferenceNotice = null;
         _seekImportButton = null;
-        _steps.Clear();
+        _seekCycle = null;
         _subtitles.Clear();
         settings.Rows.Clear();
         settings.Section.Children.Clear();
