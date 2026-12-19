@@ -1,0 +1,73 @@
+name: Matched baseline and repaired WinUI system-menu observation
+on:
+  push:
+    branches: [native/review-winui-home-draft-alt-menu-ab-8a9]
+permissions:
+  contents: read
+jobs:
+  draft-route:
+    if: github.repository == 'RoaycL/Viora' && github.ref == 'refs/heads/native/review-winui-home-draft-alt-menu-ab-8a9' && github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 13
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: baseline
+            revision: 8a9f0a9577bb3ff1afa36408c406f801338c5cfc
+          - lane: repaired
+            revision: 0ed671ad8e63df7ad101809c3746735494326dda
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.revision }}
+          path: target
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 89a1c444da4b35748e3f425773a04c6bb934c3f2
+          path: helpers
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Stage unmodified exact ordinary Release in this disposable VM
+        id: stage
+        working-directory: target
+        shell: pwsh
+        env:
+          EXACT_REVISION: ${{ matrix.revision }}
+        run: |
+          if ((git rev-parse HEAD).Trim() -cne $env:EXACT_REVISION -or @(git status --porcelain).Count -ne 0) { throw 'Expected exact pristine product.' }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = Join-Path $env:RUNNER_TEMP 'viora-native'
+          if (Test-Path -LiteralPath $out) { throw 'Expected clean temporary stage.' }
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows $out --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report=dotnet run --file scripts/native/VerifyWindowsStage.cs -- $out 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage=($report -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.signature_verification -cne 'not-verified' -or $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Unexpected stage identity.' }
+          "tree_sha256=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
+      - name: Actual Alt+Space release order, one assigned Escape, no route or writes
+        shell: pwsh
+        env:
+          DRAFT_STAGE_TREE_SHA: ${{ steps.stage.outputs.tree_sha256 }}
+          MENU_LANE: ${{ matrix.lane }}
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/TestOwnedHomeDraftRoute.ps1 -ExpectedStageTree $env:DRAFT_STAGE_TREE_SHA -Lane $env:MENU_LANE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
