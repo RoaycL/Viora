@@ -1,0 +1,62 @@
+name: Evidence-only Flutter 0.17.8 actual alphabetic title baseline
+on:
+  push:
+    branches: [native/review-legacy-home-actual-baseline]
+    paths:
+      - .github/workflows/windows-legacy-no-play-shape.yml
+      - scripts/native/CaptureWindowsLegacyNoPlayShape.ps1
+      - scripts/native/windows_legacy_populated_fixture.dart
+permissions:
+  contents: read
+  actions: read
+jobs:
+  legacy-no-play:
+    if: >-
+      github.repository == 'RoaycL/Viora' &&
+      github.ref == 'refs/heads/native/review-legacy-home-actual-baseline' &&
+      github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: bf114aa9836b68212616c4cb32fb432e6a1d0bc9
+          path: helpers
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: bff4dbf6e10d79bee4f220e919477af76dce3feb
+          path: stable-reference
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 078888a2807a515573db1a812bb3d429b5b0caa4
+          path: owned-art-source
+          persist-credentials: false
+      - name: Remove only the legacy Hero Play callback in the disposable component fixture
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureWindowsLegacyNoPlayShape.ps1 -Phase Prepare -Stable stable-reference -ArtworkSource owned-art-source
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.7'
+          channel: stable
+          cache: false
+      - name: Build legacy no-Play shape-only fixture
+        shell: pwsh
+        working-directory: stable-reference
+        run: |
+          flutter pub get --enforce-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          flutter build windows --release --no-pub --target lib/ci_populated_reference.dart
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Capture only the full exact owned legacy client at zero scroll
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureWindowsLegacyNoPlayShape.ps1 -Phase Capture -Stable stable-reference -ArtworkSource owned-art-source
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
