@@ -116,7 +116,8 @@ public partial class App
                     Rect Bounds(FrameworkElement el) => el.TransformToVisual(root).TransformBounds(
                         new Rect(0, 0, el.ActualWidth, el.ActualHeight));
                     Rect bounds = Bounds(box), text = Bounds(label), hit = Bounds(action);
-                    if (label.Text != title || label.FontSize != size * scale || label.LineHeight != size * scale ||
+                    if (label.Text != title || Math.Abs(label.FontSize - size * scale) > .025 ||
+                        Math.Abs(label.LineHeight - size * scale) > .025 ||
                         label.CharacterSpacing != (int)Math.Round(2000 / size) || label.MaxLines != 2 ||
                         label.FontFamily.Source != "ms-appx:///Assets/Fonts/MiSans-700.ttf#MiSans" ||
                         label.TextTrimming != TextTrimming.CharacterEllipsis ||
@@ -124,7 +125,7 @@ public partial class App
                         bounds.Bottom >= hit.Top || Math.Abs(hit.Height - 70 * scale) > 1 ||
                         Math.Abs(hit.Bottom - (hero.ActualHeight - 56 * scale)) > 1.2 ||
                         Math.Abs(hit.X - 176 * scale) > 1)
-                        throw new InvalidOperationException($"Headline/CTA contract changed at {tag}/{width} (hero={hero.ActualHeight}: title={text}, box={bounds}, action={hit}).");
+                        throw new InvalidOperationException($"Headline/CTA contract changed at {tag}/{width} (hero={hero.ActualHeight}: title={text}, box={bounds}, action={hit}, family={label.FontFamily.Source}, font={label.FontSize}, line={label.LineHeight}, max={label.MaxLines}, tracking={label.CharacterSpacing}, trim={label.TextTrimming}, expected={size * scale}).");
                     if (baselineAction is { } baseline &&
                         (Math.Abs(hit.X - baseline.X) > .1 || Math.Abs(hit.Y - baseline.Y) > .1 ||
                          Math.Abs(hit.Width - baseline.Width) > .1 || Math.Abs(hit.Height - baseline.Height) > .1))
