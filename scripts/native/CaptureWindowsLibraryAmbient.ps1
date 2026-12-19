@@ -621,7 +621,9 @@ try {
         foreach($s in @(@{w=960;h=540}, @{w=1600;h=900})){
             Set-ExactViewport $win $owner.Id $s.w $s.h
             if($null -ne (Native-Peer $uia $text '还没有媒体服务器' $owner.Id)){throw 'The zero-server card survived a real synthetic draft.'}
-            Require-Floor 'saved offline draft' (Palette-AtViewport $win $owner.Id $s.w $s.h)
+            $current=Native-Peer $uia $button $runnerDraftName $owner.Id
+            if($null -eq $current -or -not $current.Current.IsEnabled){throw 'Need an actionable disconnected draft.'}
+            Confirm-Wall 'saved draft' $s
         }
         $draft.SetFocus();Wait-ExactFocus $draft 'exact isolated draft before deletion'
         [WindowsReleaseDesktop]::ActivateFocusedLibraryItem($win,$owner.Id)
@@ -636,12 +638,60 @@ try {
         }
         $restoredPalette=Palette-AtViewport $win $owner.Id 1600 900
         if($restoredPalette.blue_mid[2] -lt 64 -or $restoredPalette.warm_near[0] -lt 41){throw 'The actual empty Library did not restore ambient after removing its fixture.'}
+        # Genuine owned picker; this test never connects to a media server.
+        $sampleDir=Join-Path $env:RUNNER_TEMP ("viora-release-ui-"+[Guid]::NewGuid().ToString('N'))
+        $null=New-Item -ItemType Directory -Path $sampleDir
+        $sample=Join-Path $sampleDir 'Viora offline synthetic chapters.mp4'
+        $asset=Join-Path $nativeCheckout 'native\fixtures\windows-release-ui.mp4.b64'
+        if((Get-Item -LiteralPath $asset).Length -gt 24576){throw 'Oversize encoded local fixture.'}
+        $clip=[Convert]::FromBase64String([IO.File]::ReadAllText($asset))
+        $sha=[Security.Cryptography.SHA256]::Create()
+        try{$digest=[BitConverter]::ToString($sha.ComputeHash($clip)).Replace('-','')}finally{$sha.Dispose()}
+        if($clip.Length -ne 16029 -or $digest -cne 'BCEE013714D5084FC8BCF41A654E66E982D1C25259C563D651D8C7E8CE1C6C87'){throw 'Unexpected local fixture.'}
+        [IO.File]::WriteAllBytes($sample,$clip)
+        $appPid=$owner.Id;$shellUi=$uia
+        $local=Native-Peer $uia $button '添加本地视频' $appPid
+        $prior=@([WindowsReleaseDesktop]::Windows())
+        $local.SetFocus();Wait-ExactFocus $local 'exact local picker before selecting our clip'
+        [WindowsReleaseDesktop]::ActivateFocusedLibraryItem($win,$appPid)
+        Select-OwnedFile $win $prior $sample -HomePlaybackFixture
+        $null=Wait-For 'genuine owned synthetic video row' 6000 {Get-LocalLibraryRow ([IO.Path]::GetFileName($sample))}
+        foreach($s in $sizes){
+            Set-ExactViewport $win $appPid $s.w $s.h
+            if($null -eq (Native-Peer $uia $text '还没有媒体服务器' $appPid)){throw 'A local file must not count as a server.'}
+            if($null -eq (Get-LocalLibraryRow ([IO.Path]::GetFileName($sample)))){throw 'Expected functioning visible ordinary local video row.'}
+            Confirm-Wall 'local-only' $s
+        }
+        Set-ExactViewport $win $appPid 1600 900
         $settingsNav=Native-Peer $uia $button '设置' $owner.Id
         $settingsNav.SetFocus();Wait-ExactFocus $settingsNav 'exact Settings rail item'
         [WindowsReleaseDesktop]::ActivateFocusedLibraryItem($win,$owner.Id)
         $null=Wait-Proof $owner 'actual Settings after leaving a painted Library' 8 { Native-Peer $uia $button '播放' $owner.Id }
         Require-Floor 'Settings after Empty Library' (Palette-AtViewport $win $owner.Id 1600 900)
-        Write-Host 'viora_empty_library_ambient_lifecycle=passed'
+        # Only touch data this job created in the verified initially-pristine profile.
+        $roots=@((Join-Path $control 'winui-profile\Local'),([Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)))
+        $paths=@($roots|ForEach-Object {Join-Path $_ 'Viora.Native.Windows\ServerDrafts\drafts-v1.bin'}|Where-Object {Test-Path -LiteralPath $_ -PathType Leaf}|Sort-Object -Unique)
+        if($paths.Count -ne 1){throw 'Require one known synthetic draft storage path.'}
+        $f=Get-Item -LiteralPath $paths[0]
+        for($dir=$f.Directory;$null -ne $dir;$dir=$dir.Parent){if(($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Refuse alternate fixture paths.'}}
+        if(($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Refuse linked synthetic store.'}
+        $stream=[IO.File]::Open($paths[0],[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+        try{$buf=New-Object byte[] 5
+            if($stream.Length -ne 5 -or $stream.Read($buf,0,5) -ne 5 -or [BitConverter]::ToString($buf) -cne '56-50-44-31-00'){throw 'Not the freshly emptied owned VPD1 fixture.'}
+            $stream.Position=0;$stream.WriteByte(0);$stream.Flush()
+        }finally{$stream.Dispose()}
+        $nav=Native-Peer $uia $button '资源库' $owner.Id
+        $nav.SetFocus();Wait-ExactFocus $nav 'ordinary Library reentry for corrupt fixture'
+        [WindowsReleaseDesktop]::ActivateFocusedLibraryItem($win,$owner.Id)
+        $null=Wait-Proof $owner 'owned invalid draft read fails closed' 8 {Native-Peer $uia $text '无法读取服务器草稿，未修改原文件。请检查应用数据目录后重新进入资源库。' $owner.Id}
+        foreach($s in $sizes){
+            Set-ExactViewport $win $owner.Id $s.w $s.h
+            $add=Native-Peer $uia $button '添加服务器' $owner.Id
+            if($null -eq $add -or $add.Current.IsEnabled -or $null -ne (Native-Peer $uia $text '还没有媒体服务器' $owner.Id)){throw 'Unavailable count was shown as an empty success.'}
+            Require-Floor 'failed draft read with a local file' (Palette-AtViewport $win $owner.Id $s.w $s.h)
+        }
+        if([BitConverter]::ToString([IO.File]::ReadAllBytes($paths[0])) -cne '00-50-44-31-00'){throw 'Failed read changed the corrupt fixture.'}
+        Write-Host 'viora_populated_library_ambient_lifecycle=passed'
         if(-not [WindowsReleaseDesktop]::Close($win,$owner.Id) -or -not $owner.WaitForExit(6000)){
             throw 'Owned WinUI shell did not close normally.'
         }
