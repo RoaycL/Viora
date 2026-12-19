@@ -850,6 +850,42 @@ public static partial class WindowsReleaseDesktop
         return new Input { Type = 1, Data = new InputData { Key = new KeyData { Key = key, Flags = up ? 2u : 0u } } };
     }
 
+    public static void HomeProofArrow(IntPtr window, int pid, byte key)
+    {
+        if (key != 0x25 && key != 0x27) throw new ArgumentOutOfRangeException("key");
+        SendKey(window, pid, IntPtr.Zero, key);
+    }
+
+    public static bool HomeProofCursorEquals(int x, int y)
+    {
+        Point point;
+        return GetCursorPos(out point) && point.X == x && point.Y == y;
+    }
+
+    public static void HomeProofMove(IntPtr window, int pid, int x, int y)
+    {
+        if (!OwnsLibraryPoint(window, pid, x, y) || HomeProofCursorEquals(x, y))
+            throw new InvalidOperationException("The exact movement needs a distinct, owned foreground point.");
+        foreach (int key in new[] { 1, 2, 4, 0x10, 0x11, 0x12, 0x5b, 0x5c })
+            if (GetAsyncKeyState(key) < 0)
+                throw new InvalidOperationException("Unexpected held input on hosted desktop.");
+        int left = GetSystemMetrics(76), top = GetSystemMetrics(77);
+        int width = GetSystemMetrics(78), height = GetSystemMetrics(79);
+        if (width <= 0 || height <= 0 || x < left || x >= (long)left + width ||
+            y < top || y >= (long)top + height)
+            throw new InvalidOperationException("Verified point lies outside virtual screen.");
+        var mouse = new MouseData
+        {
+            X = (int)((((long)x - left) * 65536 + 32768) / width),
+            Y = (int)((((long)y - top) * 65536 + 32768) / height),
+            Flags = 0x8000 | 0x4000 | 0x2000 | 1, // absolute | virtual desktop | no coalescing | MOVE; no button.
+        };
+        int bytes = Marshal.SizeOf(typeof(Input));
+        if (IntPtr.Size != 8 || bytes != 40 || !OwnsLibraryPoint(window, pid, x, y) ||
+            SendInput(1, new[] { new Input { Data = new InputData { Mouse = mouse } } }, bytes) != 1)
+            throw new InvalidOperationException("Owned mouse move did not insert exactly one input.");
+    }
+
     private static void SendKey(IntPtr hwnd, int pid, IntPtr dialogOwner, ushort key, ushort modifier = 0)
     {
         if (!InputTarget(hwnd, pid, dialogOwner) || GetForegroundWindow() != hwnd || !InputDesktopReady())

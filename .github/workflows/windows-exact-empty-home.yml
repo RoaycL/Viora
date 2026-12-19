@@ -1,8 +1,8 @@
-name: Windows exact empty Home evidence (isolated)
+name: Windows exact empty Home pointer proof (isolated)
 
 on:
   push:
-    branches: [native/review-windows-parity-evidence-402623c]
+    branches: [native/review-empty-home-pointer-stock-0b1f819]
     paths:
       - .github/workflows/windows-exact-empty-home.yml
       - scripts/native/CaptureWindowsExactEmptyHome.ps1
@@ -12,14 +12,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-exact-empty-home-402623c
+  group: windows-exact-empty-home-pointer-0b1f819
   cancel-in-progress: true
 
 jobs:
   exact-empty-home:
     if: >-
       github.repository == 'RoaycL/Viora' &&
-      github.ref == 'refs/heads/native/review-windows-parity-evidence-402623c' &&
+      github.ref == 'refs/heads/native/review-empty-home-pointer-stock-0b1f819' &&
       github.event_name == 'push'
     runs-on: windows-2025
     timeout-minutes: 35
@@ -34,7 +34,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          ref: 402623c8135e3347bb64a4f749fa1cdf48cb9a5e
+          ref: 0b1f819c56815be38d939309da216f9818fba2c7
           path: winui-reference
           persist-credentials: false
       - uses: subosito/flutter-action@v2
@@ -76,7 +76,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $head = (git rev-parse HEAD).Trim()
-          if ($LASTEXITCODE -ne 0 -or $head -cne '402623c8135e3347bb64a4f749fa1cdf48cb9a5e') {
+          if ($LASTEXITCODE -ne 0 -or $head -cne '0b1f819c56815be38d939309da216f9818fba2c7') {
             throw 'Pinned native runtime source did not match.'
           }
           dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
@@ -89,20 +89,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B scripts/native/verify_artifact.py windows "$env:RUNNER_TEMP/parity-winui" --require-rust
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Capture exact 1600x900 and 960x540 empty Home from both full app clients
+      - name: Compare exact 1600x900 and 960x540 empty Home using owned real input
         shell: pwsh
         timeout-minutes: 4
         run: |
           powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureWindowsExactEmptyHome.ps1 -StableBuild "$PWD/stable-reference/build/windows/x64/runner/Release" -NativeBuild "$env:RUNNER_TEMP/parity-winui"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v6
+        if: always()
         with:
-          name: viora-exact-empty-home-flutter-and-winui
-          path: |
-            ${{ runner.temp }}/viora-exact-empty-home/flutter-home-empty-1600x900.png
-            ${{ runner.temp }}/viora-exact-empty-home/flutter-home-empty-960x540.png
-            ${{ runner.temp }}/viora-exact-empty-home/winui-home-empty-1600x900.png
-            ${{ runner.temp }}/viora-exact-empty-home/winui-home-empty-960x540.png
-            ${{ runner.temp }}/viora-exact-empty-home/empty-home-capture.json
-          if-no-files-found: error
+          name: viora-empty-home-stock-pointer-focus-and-rgb
+          path: ${{ runner.temp }}/viora-exact-empty-home/empty-home-pointer.json
+          if-no-files-found: ignore
           retention-days: 3

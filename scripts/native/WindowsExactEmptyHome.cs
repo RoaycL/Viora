@@ -216,6 +216,11 @@ public static class WindowsExactEmptyHome
         return new Rectangle(a.X, a.Y, width, height);
     }
 
+    public static System.Drawing.Point VerifiedOrigin(IntPtr window, int pid, int width, int height)
+    {
+        return ClientOnScreen(window, pid, width, height).Location;
+    }
+
     public static Bitmap Capture(IntPtr window, int pid, int width, int height)
     {
         CheckViewport(width, height);
