@@ -1,0 +1,107 @@
+name: Viora Windows Debug Detail callback proof
+
+on:
+  push:
+    branches: [native/review-winui-debug-detail-callback-0ed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: viora-debug-detail-callback-0ed
+  cancel-in-progress: true
+
+jobs:
+  owned-winui:
+    if: github.repository == 'RoaycL/Viora'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: d400a482f3b6d7baf5629560de6d40187a65d57b
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Build exact Debug and stage Release WinUI
+        id: native_staged
+        shell: pwsh
+        run: |
+          $actual = (git rev-parse HEAD).Trim()
+          if ($actual -cne 'd400a482f3b6d7baf5629560de6d40187a65d57b') { throw 'Candidate SHA differs' }
+          Write-Output "Viora candidate: $actual"
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o "$env:RUNNER_TEMP/viora-native"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows "$env:RUNNER_TEMP/viora-native" --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- "$env:RUNNER_TEMP/viora-native" 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($report -join "`n") | ConvertFrom-Json -ErrorAction Stop
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.signature_verification -cne 'not-verified' -or
+              $stage.exe_file_version -cne '1.0.0.0' -or $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}
+      - name: Verify explicit synthetic catalog Home handoff in the owned window
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          if ((Get-Process -Id $PID).SessionId -le 0 -or -not [Environment]::UserInteractive) {
+            throw 'The Home check requires an interactive hosted Windows desktop.'
+          }
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifyHttpsLogin.cs -- native/core/target/release/viora_core.dll native/fixtures/https-range-sample.mp4.gz.b64 --window $app |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($case in @('window_emby', 'window_jellyfin', 'home_handoff_jellyfin', 'home_pointer_jellyfin', 'home_pointer_ownership_jellyfin', 'home_legacy_copy_jellyfin', 'home_detail_wallpaper_jellyfin', 'home_detail_play_keyboard_jellyfin', 'home_detail_play_mouse_jellyfin', 'home_detail_play_lifecycle_jellyfin', 'home_detail_play_jellyfin')) {
+            if (@($smoke | Where-Object { $_ -ceq "viora_https_winui_${case}=passed" }).Count -ne 1) {
+              throw "Missing exact WinUI proof for $case"
+            }
+          }
+) {
+            throw 'Release preflight did not verify the expected identities.'
+          }
+          "tree_sha256=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
+      - name: Verify explicit synthetic catalog Home handoff in the owned window
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          if ((Get-Process -Id $PID).SessionId -le 0 -or -not [Environment]::UserInteractive) {
+            throw 'The Home check requires an interactive hosted Windows desktop.'
+          }
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifyHttpsLogin.cs -- native/core/target/release/viora_core.dll native/fixtures/https-range-sample.mp4.gz.b64 --window $app |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($case in @('window_emby', 'window_jellyfin', 'home_handoff_jellyfin', 'home_pointer_jellyfin', 'home_pointer_ownership_jellyfin', 'home_legacy_copy_jellyfin', 'home_detail_wallpaper_jellyfin', 'home_detail_play_keyboard_jellyfin', 'home_detail_play_mouse_jellyfin', 'home_detail_play_lifecycle_jellyfin', 'home_detail_play_jellyfin')) {
+            if (@($smoke | Where-Object { $_ -ceq "viora_https_winui_${case}=passed" }).Count -ne 1) {
+              throw "Missing exact WinUI proof for $case"
+            }
+          }
+
+      - name: Verify ordinary Release local Library playback
+        if: ${{ !cancelled() && steps.native_staged.outcome == 'success' }}
+        timeout-minutes: 4
+        shell: pwsh
+        env:
+          VIORA_STAGE_TREE_SHA: ${{ steps.native_staged.outputs.tree_sha256 }}
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyWindowsReleaseUi.ps1 -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA |
+            Tee-Object -Variable smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($smoke | Where-Object { $_ -ceq 'viora_winui_release_library_offline=passed' }).Count -ne 1) {
+            throw 'Expected the ordinary Release local Library playback/seek/return marker.'
+          }
