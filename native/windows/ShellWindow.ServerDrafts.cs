@@ -77,15 +77,19 @@ internal sealed partial class ShellWindow
                     items.Children.Add(button);
                     if (draft.Id == select) selected = button;
                 }
+                var focusState = FocusState.Programmatic;
                 if (!openHomeDraft && drafts.Count == ProviderDraftStore.Capacity && items.Children[0] is Button first)
                 {
                     _fullLibraryDraft = first;
                     // A delayed read may finish after entry. Do not redirect from the
                     // rail, another content control, or a dialog the user has opened.
-                    if (selected is null && !_draftDialogOpen && add.FocusState != FocusState.Unfocused)
+                    if (selected is null && !_draftDialogOpen && add.FocusState is FocusState.Keyboard or FocusState.Programmatic)
+                    {
+                        focusState = add.FocusState; // Preserve the keyboard focus outline.
                         selected = first;
+                    }
                 }
-                if (selected is not null && !selected.Focus(FocusState.Programmatic))
+                if (selected is not null && !selected.Focus(focusState))
                 {
                     var root = _root.XamlRoot;
                     var before = root is null ? null : Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(root);
@@ -94,7 +98,7 @@ internal sealed partial class ShellWindow
                         selected.Loaded -= FocusWhenLoaded;
                         if (IsCurrent() && root is not null &&
                             ReferenceEquals(before, Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(root)))
-                            selected.Focus(FocusState.Programmatic);
+                            selected.Focus(focusState);
                     }
                     selected.Loaded += FocusWhenLoaded;
                 }
