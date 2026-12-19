@@ -89,6 +89,7 @@ try {
             $app = (Resolve-Path "$lane/native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe").Path
             $stdout = Join-Path $dir 'out.txt'; $stderr = Join-Path $dir 'err.txt'
             $proc = Start-Process -FilePath $app -WorkingDirectory (Split-Path $app) -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+            $exitProof = [WindowsTimelinePixels]::PinFixtureExit($proc.Id)
             try {
                 if ((Wait-Proof $proc $dir 'ready' 12) -cne "$($proc.Id)") { throw 'Wrong ready PID.' }
                 $matches = @([WindowsReleaseDesktop]::Windows() | Where-Object {
@@ -167,9 +168,11 @@ try {
                     -not $verdict.liveRangeValue -or -not $verdict.ownerCancel -or -not $verdict.fullscreen -or -not $verdict.deactivation) {
                     throw "Unexpected $label actual-input verdict."
                 }
-                if (-not $proc.WaitForExit(7000)) { throw "Owned ordinary close timed out $label." }
-                Write-Host ('VIORA_OWNED_TIMELINE_EXIT {0} 0x{1:x8}' -f $label,$proc.ExitCode)
-                if ($proc.ExitCode -ne 0) { throw "Owned ordinary close returned a nonzero exit for $label." }
+                $bands | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $dir 'pixels.json')
+                Write-Host "VIORA_OWNED_TIMELINE_PIXELS $label $($bands | ConvertTo-Json -Compress)"
+                $exit = [WindowsTimelinePixels]::WaitFixtureExit($exitProof)
+                Write-Host ('VIORA_OWNED_TIMELINE_EXIT {0} 0x{1:x8}' -f $label,$exit)
+                if ($exit -ne 0) { throw "Owned ordinary close returned a nonzero exit for $label." }
                 $out = Get-Content -LiteralPath $stdout
                 if (@($out | Where-Object { $_ -ceq 'viora_owned_local_timeline=passed' }).Count -ne 1 -or
                     (Get-Item -LiteralPath $stderr).Length -ne 0) { throw "No clean hosted process marker $label." }
@@ -183,9 +186,9 @@ try {
                         throw "Actual rendered rail or thumb states differ ${label}: $($bands | ConvertTo-Json -Compress)."
                     }
                 }
-                $bands | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $dir 'pixels.json')
                 Write-Host "VIORA_OWNED_TIMELINE $label 96 DPI input+RangeValue+cancel+fullscreen pixels=$($bands | ConvertTo-Json -Compress)"
             } finally {
+                [WindowsTimelinePixels]::ReleaseFixtureExit($exitProof)
                 if (-not $proc.HasExited -and $proc.Path -ceq $app) { $proc.Kill() }
                 Get-Content -LiteralPath (Join-Path $dir 'trace.txt') -ErrorAction SilentlyContinue
                 Get-Content -LiteralPath $stderr -ErrorAction SilentlyContinue

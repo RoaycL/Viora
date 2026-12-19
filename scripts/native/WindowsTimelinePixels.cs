@@ -16,6 +16,35 @@ public static class WindowsTimelinePixels
     [DllImport("user32")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
     [DllImport("dwmapi")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int length);
     [DllImport("dwmapi")] private static extern int DwmFlush();
+    [DllImport("kernel32", SetLastError = true)] private static extern IntPtr OpenProcess(uint rights, bool inherit, int pid);
+    [DllImport("kernel32", SetLastError = true)] private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+    [DllImport("kernel32", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetExitCodeProcess(IntPtr handle, out uint code);
+    [DllImport("kernel32")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool CloseHandle(IntPtr handle);
+
+    public static IntPtr PinFixtureExit(int pid)
+    {
+        if (!Environment.UserInteractive || Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted" ||
+            Environment.GetEnvironmentVariable("GITHUB_REPOSITORY") != "RoaycL/Viora" || pid <= 0)
+            throw new InvalidOperationException("Not the disposable process witness.");
+        IntPtr handle = OpenProcess(0x00101000, false, pid);  // SYNCHRONIZE | QUERY_LIMITED_INFORMATION, no write rights
+        if (handle == IntPtr.Zero) throw new InvalidOperationException("Could not pin the exact fixture process exit status.");
+        return handle;
+    }
+
+    public static uint WaitFixtureExit(IntPtr handle)
+    {
+        uint code;
+        if (handle == IntPtr.Zero || WaitForSingleObject(handle, 7000) != 0 ||
+            !GetExitCodeProcess(handle, out code) || code == 259)
+            throw new InvalidOperationException("The exact observed process did not provide a final exit code.");
+        return code;
+    }
+
+    public static void ReleaseFixtureExit(IntPtr handle)
+    {
+        if (handle != IntPtr.Zero) CloseHandle(handle);
+    }
 
     private static Rectangle Prove(IntPtr hwnd, int pid, int width, int height, Rectangle clientRoi)
     {
