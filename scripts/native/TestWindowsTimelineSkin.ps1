@@ -42,8 +42,9 @@ if ($Phase -ceq 'Prepare') {
 if (Get-Process -Name Viora.Native.Windows -ErrorAction SilentlyContinue) { throw 'Not a fresh disposable player desktop.' }
 Add-Type -Path @(
     (Resolve-Path 'tools/scripts/native/WindowsReleaseDesktop.cs').Path,
-    (Resolve-Path 'tools/scripts/native/WindowsExactEmptyHome.cs').Path
-) -ReferencedAssemblies @('System.dll','System.Core.dll','System.Drawing.dll')
+    (Resolve-Path 'tools/scripts/native/WindowsExactEmptyHome.cs').Path,
+    (Join-Path $PSScriptRoot 'WindowsTimelinePixels.cs')
+) -ReferencedAssemblies @('System.dll','System.Core.dll','System.Drawing.dll','System.Windows.Forms.dll')
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 function Wait-Proof($Process, [string]$Dir, [string]$Name, [int]$Seconds) {
@@ -130,26 +131,30 @@ try {
                         Write-Host "$label actual external UIA RangeValue accepted."
                     }
                     else {
-                        Write-Host "Capture verified foreground viewport $label/$pose state=$($record.state) focus=$($record.focus)"
+                        $roiX = [int][Math]::Floor($record.left) - 10
+                        $roiY = [int][Math]::Round($record.y) - 18
+                        $roiW = [int][Math]::Ceiling($record.left + $record.w) + 10 - $roiX
+                        Write-Host "Capture exact owned timeline ROI $label/$pose at $roiX,$roiY $roiW x36 (client $width x $height) state=$($record.state) focus=$($record.focus)"
                         $deadline = [Diagnostics.Stopwatch]::StartNew()
                         $bmp = $null
                         do {
-                            try { $bmp = [WindowsExactEmptyHome]::Capture($hwnd,$proc.Id,$width,$height) }
+                            try { $bmp = [WindowsTimelinePixels]::Capture($hwnd,$proc.Id,$width,$height,$roiX,$roiY,$roiW) }
                             catch {
                                 if ($deadline.ElapsedMilliseconds -ge 3500 -or
                                     [WindowsReleaseDesktop]::GetForegroundWindow() -ne $hwnd -or
-                                    -not $_.Exception.Message.Contains('Another visible window intersects the app client')) { throw }
+                                    -not $_.Exception.Message.Contains('Another process intersects the timeline ROI')) { throw }
                                 Start-Sleep -Milliseconds 220
                             }
                         } until ($null -ne $bmp)
                         try {
-                            $bmp.Save((Join-Path $dir ($pose + '.png')), [Drawing.Imaging.ImageFormat]::Png)
-                            $anchor = $record.left + $record.w * .28
-                            $knob = $record.left + $record.w * $record.value / $record.max
+                            $bmp.Save((Join-Path $dir ($pose + '-timeline.png')), [Drawing.Imaging.ImageFormat]::Png)
+                            $anchor = $record.left + $record.w * .28 - $roiX
+                            $knob = $record.left + $record.w * $record.value / $record.max - $roiX
+                            $axisY = $record.y - $roiY
                             $bands[$pose] = [ordered]@{
-                                white = (WhiteBand $bmp $anchor $record.y)
-                                thumb = (WhiteBand $bmp $knob $record.y)
-                                tint = (Tint $bmp ($record.left+$record.w*.88) $record.y)
+                                white = (WhiteBand $bmp $anchor $axisY)
+                                thumb = (WhiteBand $bmp $knob $axisY)
+                                tint = (Tint $bmp ($record.left+$record.w*.88-$roiX) $axisY)
                             }
                         } finally { $bmp.Dispose() }
                     }
