@@ -1,0 +1,315 @@
+﻿[CmdletBinding()]
+param([Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{64}\z')][string]$ExpectedStageTree)
+Set-StrictMode -Version Latest
+$ErrorActionPreference='Stop'
+if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+    $env:RUNNER_OS -cne 'Windows' -or $env:GITHUB_REPOSITORY -cne 'RoaycL/Viora' -or $env:GITHUB_EVENT_NAME -cne 'push' -or
+    $env:GITHUB_JOB -cne 'owned-ordinary-more' -or $env:GITHUB_REF -cne 'refs/heads/native/review-ordinary-release-more-7aed65b') {
+    throw 'Proof is limited to the exact isolated hosted Windows runner.'
+}
+$checkout=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'ordinary-candidate')).Path
+if ((git -C $checkout rev-parse HEAD).Trim() -cne '7aed65bddcbe4af816c3fa35763982962fff993b' -or @(git -C $checkout diff --name-only).Count -ne 0) {
+    throw 'The exact ordinary product checkout changed.'
+}
+$native=Join-Path $checkout 'scripts\native'
+$strict=Join-Path $native 'VerifyWindowsReleaseUi.ps1'
+$desktop=Join-Path $native 'WindowsReleaseDesktop.cs'
+$target=Join-Path $native 'VerifyOwnedOrdinaryMoreProof.ps1'
+$targetDesktop=Join-Path $native 'WindowsOwnedOrdinaryMoreDesktop.cs'
+$viewport=Join-Path $native 'WindowsOwnedOrdinaryMoreViewport.cs'
+$originalStrict=(Get-FileHash -Algorithm SHA256 -LiteralPath $strict).Hash
+$originalDesktop=(Get-FileHash -Algorithm SHA256 -LiteralPath $desktop).Hash
+foreach ($path in @($target,$targetDesktop,$viewport)) {
+    if(Test-Path -LiteralPath $path){throw 'Refusing a preexisting proof script.'}
+}
+function Replace-Once([string]$text,[string]$from,[string]$to) {
+    if([Regex]::Matches($text,[Regex]::Escape($from)).Count -ne 1) { throw "Unexpected scratch anchor: $from" }
+    return $text.Replace($from,$to)
+}
+$src=[IO.File]::ReadAllText($strict).Replace("`r`n","`n")
+$cs=[IO.File]::ReadAllText($desktop).Replace("`r`n","`n")
+$chapterStart=$src.IndexOf('        $null = [WindowsReleaseDesktop]::ShowWindow($player, 3)', $src.IndexOf("Expected the separate native player from Library."),[StringComparison]::Ordinal)
+$chapterEnd=$src.IndexOf("        "+'$close = Wait-For '+ "'Close Video control enabled'", $chapterStart,[StringComparison]::Ordinal)
+if($chapterStart -lt 0 -or $chapterEnd -le $chapterStart){throw 'Expected the standard Library clip-check block.'}
+$proofBody=@'
+
+        function Find-StockPeer([string]$Name, [string]$TypePrefix='MenuItem') {
+            $condition=[Windows.Automation.AndCondition]::new([Windows.Automation.Condition[]]@(
+                [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$Name),
+                [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::IsOffscreenProperty,$false),
+                [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$appPid)
+            ))
+            $nodes=@($playerUi.FindAll([Windows.Automation.TreeScope]::Descendants,$condition) | Where-Object {
+                $_.Current.ControlType.ProgrammaticName -ceq "ControlType.$TypePrefix"
+            })
+            if ($nodes.Count -gt 1){throw "Ambiguous owned stock peer: $Name."}
+            if ($nodes.Count -eq 1){return $nodes[0]}
+        }
+        function Same-MoreFocus($Control) {
+            $focus=[Windows.Automation.AutomationElement]::FocusedElement
+            return $null -ne $focus -and $focus.Current.ProcessId -eq $appPid -and $Control.Current.HasKeyboardFocus -and
+                ($focus.GetRuntimeId() -join ',') -ceq ($Control.GetRuntimeId() -join ',') -and
+                [WindowsReleaseDesktop]::OwnsLibraryKeyboard($player,$appPid)
+        }
+        function More-Key([string]$key) {
+            [WindowsReleaseDesktop]::PinnedMoreProofKey($player,$appPid,$key)
+        }
+        function Select-MoreRow($Control) {
+            if($null -eq $Control -or $Control.Current.ProcessId -ne $appPid -or -not $Control.Current.IsEnabled){
+                throw 'The exact enabled owned menu item was not identified; no key sent.'
+            }
+            for($j=0;$j -lt 9;$j++){
+                if(Same-MoreFocus $Control){return}
+                $active=[Windows.Automation.AutomationElement]::FocusedElement
+                if($null -eq $active -or $active.Current.ProcessId -ne $appPid -or
+                   $active.Current.ControlType -ne [Windows.Automation.ControlType]::MenuItem){
+                    throw 'Stock flyout does not own the actual focused menu navigation; no Down sent.'
+                }
+                More-Key Down
+                Start-Sleep -Milliseconds 100
+            }
+            throw 'Actual Down-key traversal could not reach the exact menu item.'
+        }
+        function More-Header($target) {
+            $null=Wait-For 'exact stock More menu root ready' 3000 {
+                $open=Find-StockPeer '音轨'
+                if($null -ne $open){$open}
+            }
+            $targetPeer=Find-StockPeer $target
+            Select-MoreRow $targetPeer
+        }
+        function Stock-More([bool]$viaPointer) {
+            if($viaPointer){
+                $rect=$more.Current.BoundingRectangle
+                $x=[int][Math]::Floor(($rect.Right+$rect.Left)/2)
+                $y=[int][Math]::Floor(($rect.Bottom+$rect.Top)/2)
+                $point=[Windows.Automation.AutomationElement]::FromPoint([Windows.Point]::new($x,$y))
+                $id=$more.GetRuntimeId() -join ','
+                if($null -eq $point -or $point.Current.ProcessId -ne $appPid -or
+                   (($point.GetRuntimeId() -join ',') -cne $id -and -not (Is-UiaDescendant $point $id))){
+                    throw 'Pointer target does not belong to the exact More Button.'
+                }
+                [WindowsReleaseDesktop]::PointAtLibraryRow($player,$appPid,$x,$y)
+                [WindowsReleaseDesktop]::ClickLibraryRow($player,$appPid,$x,$y)
+            } else {
+                $capAnchor=Get-Control $playerUi $button '字幕' 'VioraLocalCaptions'
+                if($null -eq $capAnchor){throw 'The real predecessor to the More keyboard anchor is not visible.'}
+                Focus-Control 'existing Captions button before real Tab to More' $player $capAnchor
+                More-Key Tab
+                $null=Wait-For 'native Tab moved to the actual More button' 3000 { Same-MoreFocus $more }
+                More-Key Enter
+            }
+            $null=Wait-For 'actual More opens and contains source track choices' 3000 {
+                $p=Find-StockPeer '音轨'
+                $null -ne $p -and $p.Current.IsEnabled
+            }
+        }
+        function Dismiss-More {
+            More-Key Esc
+            $null=Wait-For 'ordinary Escape closed More and restored keyboard focus without closing playback' 3500 {
+                $null -eq (Find-StockPeer '音轨') -and (Same-MoreFocus $more) -and
+                (Get-ExactWindow 'Viora · 本地播放预览') -eq $player
+            }
+        }
+        function Enter-Named-MoreCommand([string]$Label){
+            More-Header $Label
+            More-Key Enter
+            $null=Wait-For 'actual menu command closes and returns focus to More' 3500 {
+                $null -eq (Find-StockPeer '音轨') -and (Same-MoreFocus $more)
+            }
+        }
+        function More-Timeline {
+            $slide=Get-Control $playerUi ([Windows.Automation.ControlType]::Slider) '播放进度' 'VioraLocalTimeline'
+            if($null -eq $slide -or $slide.Current.ProcessId -ne $appPid){return}
+            return $slide.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern)
+        }
+        function Stock-PlayButton([string]$Name){
+            $b=Get-Control $playerUi $button $Name 'VioraLocalPlay'
+            if($null -ne $b -and $b.Current.ProcessId -eq $appPid){return $b}
+        }
+
+        # Run only against the known stock audio-track fixture, on a real first blue frame.
+        $null=[WindowsReleaseDesktop]::ShowWindow($player,3)
+        $null=[WindowsReleaseDesktop]::SetForegroundWindow($player)
+        Wait-LibraryFirstBlue
+        [WindowsReleaseDesktop]::Key($player,$appPid,0x4b)
+        $playerUi=[Windows.Automation.AutomationElement]::FromHandle($player)
+        $null=Wait-For 'first stock visible fixture is paused and seekable' 3000 {
+            $null -ne (Stock-PlayButton '播放') -and $null -ne (More-Timeline)
+        }
+        $null=[WindowsReleaseDesktop]::ShowWindow($player,9)
+        $null=[WindowsReleaseDesktop]::SetForegroundWindow($player)
+        foreach($width in @(960,1600)){
+            $height=if($width -eq 960){540}else{900}
+            for($attempt=0;$attempt -lt 3;$attempt++){
+                [WindowsExactPlayerHeader]::Resize($player,$appPid,$width,$height)
+                Start-Sleep -Milliseconds 350
+                if([WindowsExactPlayerHeader]::HasClientSize($player,$appPid,$width,$height)){break}
+            }
+            if(-not [WindowsExactPlayerHeader]::HasClientSize($player,$appPid,$width,$height)){
+                throw 'Exact ordinary client size at 96 DPI was not accepted.'
+            }
+            $desktopClient=[WindowsExactPlayerHeader]::ClientOnScreen($player,$appPid,$width,$height)
+            [WindowsReleaseDesktop]::NudgeOverOwnedPlayer($player,$appPid)
+            $more=Wait-For 'normal visible native More button' 3000 { Get-Control $playerUi $button '更多播放选项' 'VioraLocalMore' }
+            Stock-More $true
+            $unavailable=Find-StockPeer '字幕 · 当前没有字幕轨道'
+            if($null -eq $unavailable -or $unavailable.Current.IsEnabled){
+                throw 'No-caption fixture did not show a truthful disabled subtitle row.'
+            }
+            More-Header '音轨'
+            More-Key Right
+            $firstRow=Wait-For 'nested audio reaches a real owned menu row' 3000 {
+                $f=[Windows.Automation.AutomationElement]::FocusedElement
+                if($null -ne $f -and $f.Current.ProcessId -eq $appPid -and $f.Current.ControlType -eq [Windows.Automation.ControlType]::MenuItem -and
+                   $f.Current.IsEnabled -and -not $f.Current.IsOffscreen -and $f.Current.Name -cne '音轨'){$f}
+            }
+            $firstId=$firstRow.GetRuntimeId() -join ','
+            More-Key Down
+            $secondRow=Wait-For 'second actual enabled audio row in the same nested stock menu' 3000 {
+                $f=[Windows.Automation.AutomationElement]::FocusedElement
+                if($null -ne $f -and $f.Current.ProcessId -eq $appPid -and $f.Current.ControlType -eq [Windows.Automation.ControlType]::MenuItem -and
+                   $f.Current.IsEnabled -and -not $f.Current.IsOffscreen -and $f.Current.Name -cnotin @('音轨','倍速','切换到 Windows 系统播放控件') -and
+                   ($f.GetRuntimeId() -join ',') -cne $firstId){$f}
+            }
+            $labels=@($firstRow.Current.Name,$secondRow.Current.Name)
+            if($labels | Where-Object { [string]::IsNullOrWhiteSpace($_) -or $_.Length -gt 101 }){
+                throw 'Synthetic stock audio rows did not expose usable source names.'
+            }
+            More-Key Left
+            $null=Wait-For 'actual Left returns to the audio group' 3000 {
+                $audio=Find-StockPeer '音轨'
+                $null -ne $audio -and (Same-MoreFocus $audio)
+            }
+            Dismiss-More
+            $null=Wait-For 'escaped More retains the real paused media' 2500 {Stock-PlayButton '播放'}
+            Wait-Color 'B' 2500
+
+            Stock-More $false
+            More-Header '倍速'
+            More-Key Right
+            $doubled=Wait-For 'real 2x choice in the stock speed submenu' 3500 {Find-StockPeer '2x'}
+            Select-MoreRow $doubled
+            More-Key Enter
+            $null=Wait-For 'speed selection closes and native More retains focus' 3000 {
+                $null -eq (Find-StockPeer '音轨') -and (Same-MoreFocus $more)
+            }
+            $range=More-Timeline
+            if($null -eq $range -or $range.Current.Maximum -le 5000){throw 'No ordinary native timeline for actual rate measurement.'}
+            $pause=Stock-PlayButton '播放'
+            if($null -eq $pause){throw 'Speed selection changed the paused state.'}
+            Activate-Button 'normal play after exact 2x selection' $player $pause
+            $null=Wait-For 'real native active play button readback' 2800 {Stock-PlayButton '暂停'}
+            $start=$range.Current.Value
+            $clock=[Diagnostics.Stopwatch]::StartNew()
+            Start-Sleep -Milliseconds 1100
+            $stop=$range.Current.Value
+            $spent=$clock.Elapsed.TotalMilliseconds
+            $pause=Stock-PlayButton '暂停'
+            if($null -eq $pause){throw 'The owned fixture stopped before measuring selected speed.'}
+            Activate-Button 'normal pause after actual 2x observation' $player $pause
+            $rate=($stop-$start)/$spent
+            if($rate -lt 1.52 -or $rate -gt 2.42){throw ('Measured owned timeline did not show the selected 2x: ratio={0:0.00} start={1} end={2} wall={3}' -f $rate,$start,$stop,$spent)}
+
+            Stock-More $true
+            Enter-Named-MoreCommand '切换到 Windows 系统播放控件'
+            $null=Wait-For 'native timeline suppressed and More retained in explicit Windows fallback' 3000 {
+                $null -eq (More-Timeline) -and (Same-MoreFocus $more)
+            }
+            Stock-More $false
+            $null=Wait-For 'Windows mode shows named Viora return' 3000 { Find-StockPeer '返回 Viora 播放控件' }
+            Dismiss-More
+            if($null -ne (More-Timeline)){throw 'Escape mistakenly toggled the Windows fallback.'}
+            Stock-More $true
+            Enter-Named-MoreCommand '返回 Viora 播放控件'
+            $null=Wait-For 'native timeline and paused playback reappear on explicit Viora return' 3000 {
+                $null -ne (More-Timeline) -and $null -ne (Stock-PlayButton '播放') -and (Same-MoreFocus $more)
+            }
+            Wait-Color 'B' 3000
+            if(-not [WindowsExactPlayerHeader]::HasClientSize($player,$appPid,$width,$height)){
+                throw 'Actual client moved away from the verified viewport.'
+            }
+            Write-Host ('VIORA_STOCK_MORE: {0}x{1} DPI=96 same-owned-hwnd={2}; pointer+Tab/Enter; audio-rows=[{3} | {4}]; no-caption disabled; actual 2x ratio={5:0.00}; Windows Esc stays, explicit Viora return, paused-media/focus retained' -f
+                $width,$height,$player,$labels[0],$labels[1],$rate)
+        }
+        Write-Host 'viora_stock_release_more_both_sizes=passed'
+
+'@
+$keys=@'
+    public static void PinnedMoreProofKey(IntPtr player, int pid, string key)
+    {
+        if (!OwnsLibraryKeyboard(player, pid) || Title(player) != "Viora · 本地播放预览")
+            throw new InvalidOperationException("Expected exact owned foreground More player; no key sent.");
+        ushort v;
+        bool extended = false;
+        switch (key)
+        {
+            case "Tab": v = 0x09; break;
+            case "Enter": v = 0x0d; break;
+            case "Esc": v = 0x1b; break;
+            case "Down": v = 0x28; extended = true; break;
+            case "Left": v = 0x25; extended = true; break;
+            case "Right": v = 0x27; extended = true; break;
+            default: throw new ArgumentOutOfRangeException("key");
+        }
+        SendKey(player, pid, IntPtr.Zero, v, 0, extended);
+    }
+
+
+'@
+$src=$src.Substring(0,$chapterStart)+$proofBody+[Environment]::NewLine+$src.Substring($chapterEnd)
+$src=Replace-Once $src 'native\fixtures\windows-release-ui.mp4.b64' 'native\fixtures\media\audio-switch.mp4.b64'
+$src=Replace-Once $src ".Length -gt 24576)" ".Length -gt 80000)"
+$src=Replace-Once $src '16029 -or $hash -cne ''BCEE013714D5084FC8BCF41A654E66E982D1C25259C563D651D8C7E8CE1C6C87''' '54477 -or $hash -cne ''93FF293A2EAF059A96B4A1A8B620440165BA764EF898469360244476E5186A42'''
+$src=Replace-Once $src '$sample = Join-Path $scratch ''Viora offline synthetic chapters.mp4''' '$sample = Join-Path $scratch ''Viora owned audio switch.mp4'''
+$src=Replace-Once $src "'WindowsReleaseDesktop.cs'" "'WindowsOwnedOrdinaryMoreDesktop.cs'"
+$src=Replace-Once $src 'Add-Type -Path $desktopSource' 'Add-Type -AssemblyName System.Drawing; Add-Type -Path @($desktopSource,(Join-Path $PSScriptRoot ''WindowsOwnedOrdinaryMoreViewport.cs'')) -ReferencedAssemblies @(''System.dll'',''System.Core.dll'',''System.Drawing.dll'')'
+$src=Replace-Once $src 'if ($LASTEXITCODE -ne 0) { throw ''Independent Windows stage preflight failed.'' }' 'if ($LASTEXITCODE -ne 0) { $report | Write-Host; throw ''Independent Windows stage preflight failed.'' }'
+$src=Replace-Once $src '$traceRecorded = $false' '$traceRecorded = $false; $ownedDisplay = $null'
+$launchBlock="        [IO.File]::WriteAllBytes("+'$sample, $clip)'
+$src=Replace-Once $src $launchBlock ('        $ownedDisplay=[WindowsExactPlayerHeader+CaptureDesktop]::new()'+[Environment]::NewLine+$launchBlock)
+$cleanupBlock='    Remove-Item -LiteralPath $scratch -Recurse -Force'
+$src=Replace-Once $src $cleanupBlock ('    if ($null -ne $ownedDisplay) { $ownedDisplay.Dispose() }'+[Environment]::NewLine+$cleanupBlock)
+$select='        Select-OwnedFile $shell $initial $sample'
+$src=Replace-Once $src $select ('        $fixtureLock = [WindowsReleaseDesktop]::LockMoreProofFixture($sample)'+[Environment]::NewLine+
+    '        try { Select-OwnedFile $shell $initial $sample } finally { $fixtureLock.Dispose() }')
+$src=Replace-Once $src "else { Write-Output 'viora_winui_release_library_offline=passed' }" "else { Write-Output 'viora_stock_more_owned_player_closed=passed' }"
+
+# Independent third exact fixture only in the disposable helper. Original picker ownership, path and lock checks retained.
+$cs=Replace-Once $cs 'return (leaf == "Viora offline synthetic chapters.mp4"' ('return (leaf == "Viora owned audio switch.mp4" && size == 54477 && hash == "93FF293A2EAF059A96B4A1A8B620440165BA764EF898469360244476E5186A42") || '+[Environment]::NewLine+
+    '               (leaf == "Viora offline synthetic chapters.mp4"')
+$cs=Replace-Once $cs 'length != 209 && length != 16029' 'length != 209 && length != 16029 && length != 54477'
+$cs=Replace-Once $cs 'private static Input KeyboardInput(ushort key, bool up)' 'private static Input KeyboardInput(ushort key, bool up, bool extended = false)'
+$cs=Replace-Once $cs 'Flags = up ? 2u : 0u' 'Flags = (up ? 2u : 0u) | (extended ? 1u : 0u)'
+$cs=Replace-Once $cs 'ushort key, ushort modifier = 0)' 'ushort key, ushort modifier = 0, bool extended = false)'
+$cs=$cs.Replace('KeyboardInput(key, false)','KeyboardInput(key, false, extended)').Replace('KeyboardInput(key, true)','KeyboardInput(key, true, extended)')
+$helper='    public static void ActivateFocusedLibraryItem(IntPtr shell, int pid)'
+$cs=Replace-Once $cs $helper ($keys+[Environment]::NewLine+
+    '    public static FileStream LockMoreProofFixture(string path) { return LockKnownPickerFixture(path); }'+[Environment]::NewLine+$helper)
+$utf8=[Text.UTF8Encoding]::new($true)
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'WindowsExactPlayerHeader.cs') -Destination $viewport
+[IO.File]::WriteAllText($target,$src,$utf8)
+[IO.File]::WriteAllText($targetDesktop,$cs,$utf8)
+$rc=1
+try {
+    Push-Location -LiteralPath $checkout
+    try {
+        $output=@(& powershell.exe -NoProfile -NonInteractive -Sta -File $target -ExpectedStageTree $ExpectedStageTree 2>&1)
+        $rc=$LASTEXITCODE
+    } finally { Pop-Location }
+    $output | Write-Output
+    if($rc -eq 0) {
+        if(@($output | Where-Object { $_ -match '^VIORA_STOCK_MORE: (960x540|1600x900) DPI=96 ' }).Count -ne 2){
+            throw 'Expected two actual exact-size stock results.'
+        }
+        foreach($signal in @('viora_stock_release_more_both_sizes=passed','viora_stock_more_owned_player_closed=passed')){
+            if(@($output | Where-Object { $_ -ceq $signal }).Count -ne 1){throw "Missing proof marker: $signal"}
+        }
+    }
+} finally {
+    if((Get-FileHash -Algorithm SHA256 -LiteralPath $strict).Hash -cne $originalStrict -or
+       (Get-FileHash -Algorithm SHA256 -LiteralPath $desktop).Hash -cne $originalDesktop){
+        throw 'Unchanged ordinary source smoke or desktop support changed.'
+    }
+}
+if($rc -ne 0){exit $rc}
