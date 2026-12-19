@@ -149,6 +149,9 @@ internal sealed partial class ShellWindow : Window
     private bool FocusContent(FocusState state)
     {
         if (_populatedDetail is null && _populatedHome is { } home) return home.FocusFirstPoster(state);
+        if (_fullLibraryDraft is { } first && _libraryChrome?.Add is { IsEnabled: false } add &&
+            (_lastContent is null || ReferenceEquals(_lastContent, add)) && IsDescendant(first, _view) &&
+            first.Focus(state)) return true;
         if (_lastContent is { } last && IsDescendant(last, _view) && last.Focus(state)) return true;
         return _pageFocus?.Focus(state) == true;
     }
@@ -166,6 +169,7 @@ internal sealed partial class ShellWindow : Window
         _view.Children.Clear();
         _welcome = null;
         _libraryChrome = null;
+        _fullLibraryDraft = null;
         _homeRows = null;
         _settings = null;
         _lastContent = null;
