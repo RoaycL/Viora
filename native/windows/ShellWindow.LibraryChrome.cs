@@ -55,7 +55,7 @@ internal sealed partial class ShellWindow
         Grid? ambient = null;
         ThemeSettings? ambientTheme = null;
         TypedEventHandler<ThemeSettings, object>? ambientThemeChanged = null;
-        bool emptyDrafts = false;
+        bool draftStoreAvailable = false;
         header.Loaded += (_, _) => UpdateAmbient();
         header.Unloaded += (_, _) =>
         {
@@ -64,8 +64,8 @@ internal sealed partial class ShellWindow
         };
         var add = AddServerDrafts(header, count =>
         {
-            emptyDrafts = count == 0;
-            empty.Visibility = emptyDrafts ? Visibility.Visible : Visibility.Collapsed;
+            draftStoreAvailable = count.HasValue;
+            empty.Visibility = count == 0 ? Visibility.Visible : Visibility.Collapsed;
             UpdateAmbient();
         }, openHomeDraft);
 
@@ -115,9 +115,9 @@ internal sealed partial class ShellWindow
 
         void UpdateAmbient()
         {
-            // Only the real empty view: failed/unknown draft reads and any
-            // saved draft or local video keep their existing plain canvas.
-            if (_exiting || !emptyDrafts || _library.Paths.Count != 0 || !header.IsLoaded ||
+            // The Library owns its backdrop regardless of item count. A failed or pending
+            // initial draft read still leaves the plain canvas, not a populated state.
+            if (_exiting || !draftStoreAvailable || !header.IsLoaded ||
                 _selected != ShellPage.Library || !IsDescendant(header, _view))
             {
                 RetireAmbientTheme();
@@ -131,7 +131,7 @@ internal sealed partial class ShellWindow
             }
             int contentIndex = _root.Children.IndexOf(_view);
             if (ambient is not null || contentIndex < 0) return;
-            ambient = CreateEmptyLibraryAmbient();
+            ambient = CreateLibraryAmbient();
             _root.Children.Insert(contentIndex, ambient);
         }
         add.Style = (Style)Application.Current.Resources["VioraShellChromeButton"];
@@ -170,7 +170,7 @@ internal sealed partial class ShellWindow
         return add;
     }
 
-    private static Grid CreateEmptyLibraryAmbient()
+    private static Grid CreateLibraryAmbient()
     {
         // v0.17.8 LibraryPage._Ambient: alignment (0.7,-1)/(-0.6,1).
         // Flutter's circular radius is a fraction of the shortest viewport side.
