@@ -34,7 +34,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          ref: c44846d4295cbd64846c261a20bdaeb13a717ba9
+          ref: 4cb20c8639308f6b0d4d50fdfb3d9535c2bad171
           path: winui-candidate
           persist-credentials: false
       - uses: actions/download-artifact@v5
@@ -55,7 +55,7 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
-              (git rev-parse HEAD).Trim() -cne 'c44846d4295cbd64846c261a20bdaeb13a717ba9' -or
+              (git rev-parse HEAD).Trim() -cne '4cb20c8639308f6b0d4d50fdfb3d9535c2bad171' -or
               @(git status --porcelain).Count -ne 0) { throw 'Expected unmodified exact candidate.' }
           dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -105,7 +105,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: matrix.lane == 'geometry'
         with:
-          name: viora-library-header-plus-c44846d-96dpi
+          name: viora-library-header-plus-4cb20c8-96dpi
           path: ${{ runner.temp }}/viora-library-header-plus/
           if-no-files-found: error
           retention-days: 3

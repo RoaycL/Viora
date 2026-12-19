@@ -4,7 +4,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $oldSha='bff4dbf6e10d79bee4f220e919477af76dce3feb'
 $beforeSha='d5cecae8d0f81067f70c5e3ee867fb8725f57fae'
-$nativeSha='c44846d4295cbd64846c261a20bdaeb13a717ba9'
+$nativeSha='4cb20c8639308f6b0d4d50fdfb3d9535c2bad171'
 if($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
    $env:RUNNER_OS -cne 'Windows' -or $env:GITHUB_REPOSITORY -cne 'RoaycL/Viora' -or
    $env:GITHUB_REF -cne 'refs/heads/native/review-library-header-plus-proof-288247c' -or $env:GITHUB_EVENT_NAME -cne 'push' -or
