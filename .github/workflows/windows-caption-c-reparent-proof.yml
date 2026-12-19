@@ -1,0 +1,97 @@
+name: Windows caption C reparent proof
+on:
+  push:
+    branches: [native/windows-caption-c-reparent-v2-ci]
+permissions:
+  contents: read
+jobs:
+  native-caption-key:
+    if: github.repository == 'RoaycL/Viora'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Record exact capture identity before exercising the app
+        shell: pwsh
+        run: |
+          $proof = Join-Path $env:RUNNER_TEMP 'viora-caption-c-proof'
+          New-Item $proof -ItemType Directory | Out-Null
+          $head = (git rev-parse HEAD).Trim()
+          $product = (git rev-parse 'HEAD^').Trim()
+          $base = (git rev-parse 'HEAD^^').Trim()
+          if ($head -cne $env:GITHUB_SHA -or $product -cne 'd82569132312b339a44f10c28ad3a6a7a7f23baa' -or $base -cne '5e12ad2f90e2e88411e4584b07c57309f302e48a') {
+            throw "Unexpected checkout identity: $head / $product / $base"
+          }
+          $tracks = (git rev-parse 'HEAD:native/windows/PlayerWindow.TracksMenu.cs').Trim()
+          $window = (git rev-parse 'HEAD:native/windows/PlayerWindow.xaml.cs').Trim()
+          if ($tracks -cne '45b46ac29a30f07b680ad555137878e5db897201' -or $window -cne '3dc6febafd5946cce120051221e48ebef6cd81ec') {
+            throw "Unexpected product blobs: $tracks / $window"
+          }
+          [ordered]@{
+            runner = $env:RUNNER_ENVIRONMENT
+            runnerOS = $env:RUNNER_OS
+            run = $env:GITHUB_RUN_ID
+            testedHead = $head
+            product = $product
+            base = $base
+            tracksBlob = $tracks
+            windowBlob = $window
+          } | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $proof 'identity.json')
+      - name: Select tested .NET SDK and build the pinned Rust runtime
+        shell: pwsh
+        run: |
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+      - name: Build real WinUI Debug window with the owned fixture
+        id: winui_debug
+        shell: pwsh
+        run: |
+          $proof = Join-Path $env:RUNNER_TEMP 'viora-caption-c-proof'
+          dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64 2>&1 |
+            Tee-Object (Join-Path $proof 'debug-build.txt')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise routed C and live WinRT modes on the disposable desktop
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $proof = Join-Path $env:RUNNER_TEMP 'viora-caption-c-proof'
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifyCaptionKeyWindow.cs -- --window $app 2>&1 |
+            Tee-Object (Join-Path $proof 'caption-key.txt') -Variable result
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($result | Where-Object { $_ -ceq 'viora_winui_debug_local_captions_routed=passed' }).Count -ne 1) {
+            throw 'Expected exactly one successful native caption key confirmation.'
+          }
+      - name: Preserve existing default caption and manual selection behavior
+        if: ${{ !cancelled() && steps.winui_debug.outcome == 'success' }}
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $proof = Join-Path $env:RUNNER_TEMP 'viora-caption-c-proof'
+          $app = (Resolve-Path 'native/windows/bin/x64/Debug/net10.0-windows10.0.26100.0/win-x64/Viora.Native.Windows.exe').Path
+          dotnet run --file native/windows/tests/VerifySubtitles.cs -- native/core/target/release/viora_core.dll --window $app 2>&1 |
+            Tee-Object (Join-Path $proof 'subtitle-defaults.txt') -Variable result
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($result | Where-Object {
+            $_ -ceq 'VIORA_WINUI_SUBTITLES: preference restored, native selection and cue verified, manual track preserved.'
+          }).Count -ne 1) {
+            throw 'Expected exactly one native default and manual selection confirmation.'
+          }
+      - name: Preserve the unmodified gate output and checkout identity
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: viora-caption-c-reparent-proof
+          path: ${{ runner.temp }}/viora-caption-c-proof
+          if-no-files-found: error
+          retention-days: 14
