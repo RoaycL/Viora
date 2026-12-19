@@ -1,0 +1,33 @@
+name: Existing empty Library palette baseline (isolated read-only evidence)
+on:
+  push:
+    branches: [native/review-library-ambient-pixels-4cb20c8]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  ambient-baseline:
+    if: >-
+      github.repository == 'RoaycL/Viora' && github.event_name == 'push' &&
+      github.ref == 'refs/heads/native/review-library-ambient-pixels-4cb20c8'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Validate only the synthetic artifact reader
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REPOSITORY" = RoaycL/Viora
+          test "$GITHUB_JOB" = ambient-baseline
+          test "$GITHUB_REF" = refs/heads/native/review-library-ambient-pixels-4cb20c8
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        with:
+          github-token: ${{ github.token }}
+          repository: RoaycL/Viora
+          run-id: 50427484499
+          artifact-ids: 17283359668
+          path: ${{ runner.temp }}/exact-empty-library-input
+      - name: Measure only the four existing SHA-verified full clients
+        run: python3 -B scripts/native/inspect_owned_library_ambient.py "$RUNNER_TEMP/exact-empty-library-input"
