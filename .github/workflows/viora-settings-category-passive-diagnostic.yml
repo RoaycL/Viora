@@ -1,0 +1,78 @@
+name: Viora isolated passive Settings receipt diagnostic
+
+on:
+  push:
+    branches:
+      - 'dot/viora-settings-category-passive-diagnostic-0c4ab002'
+
+permissions:
+  contents: read
+
+jobs:
+  passive-960:
+    runs-on: windows-2025
+    timeout-minutes: 13
+    env:
+      REJECTED_EXACT_COMMIT: '0c4ab002017911dcffbe4d439e75dcafaa84bd3f'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Archive the exact rejected code and instrument only this scratch copy
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
+              $env:GITHUB_REPOSITORY -cne 'RoaycL/Viora') { throw 'Expected isolated hosted Windows.' }
+          $scratch = Join-Path $env:RUNNER_TEMP 'viora-category-diagnostic-src'
+          $archive = Join-Path $env:RUNNER_TEMP 'viora-category-diagnostic-src.tar'
+          if ((Test-Path $scratch) -or (Test-Path $archive)) { throw 'Expected a fresh archive.' }
+          $null = New-Item -Path $scratch -ItemType Directory
+          git archive --format=tar "--output=$archive" $env:REJECTED_EXACT_COMMIT
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          tar.exe -xf $archive -C $scratch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $expected = git rev-parse "$($env:REJECTED_EXACT_COMMIT):native/windows/ShellWindow.Settings.cs"
+          $actual = git hash-object (Join-Path $scratch 'native/windows/ShellWindow.Settings.cs')
+          if ($actual -cne $expected -or $actual -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Exact rejected settings source was not staged.' }
+          & ./scripts/native/StageVioraSettingsCategoryTrace.ps1 -Scratch $scratch
+          Write-Host "CATEGORY_INPUT: exact rejected product $env:REJECTED_EXACT_COMMIT, source blob $actual, passive scratch trace only."
+      - name: Build instrumented diagnostic Release on the verified scratch source
+        id: stage
+        shell: pwsh
+        run: |
+          $scratch = Join-Path $env:RUNNER_TEMP 'viora-category-diagnostic-src'
+          $out = Join-Path $env:RUNNER_TEMP 'viora-native'
+          $verify = Join-Path $env:GITHUB_WORKSPACE 'scripts/native/VerifyWindowsStage.cs'
+          $checks = Join-Path $env:GITHUB_WORKSPACE 'scripts/native/verify_artifact.py'
+          Push-Location $scratch
+          try {
+            dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            rustup toolchain install 1.100.1 --profile minimal
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $out
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            python -B $checks windows $out --require-rust
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $report = dotnet run --file $verify -- $out 1.0.0.0
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $stage = ($report -join [Environment]::NewLine) | ConvertFrom-Json
+            if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+                $stage.entry_point -cne 'Viora.Native.Windows.exe' -or $stage.tree_sha256 -cnotmatch '\A[0-9a-f]{64}\z') {
+              throw 'Expected ordinary-entry-point diagnostic Release stage.'
+            }
+            "tree_sha256=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
+          } finally { Pop-Location }
+      - name: Repeat the confirmed real rapid keyboard failure and emit passive trace
+        shell: pwsh
+        env:
+          STAGE_HASH: ${{ steps.stage.outputs.tree_sha256 }}
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyVioraSettingsCategoryTrace.ps1 -Width 960 -Height 540 -Expected parity -StageHash $env:STAGE_HASH
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
