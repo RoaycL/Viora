@@ -17,6 +17,11 @@ public partial class App : Application
             RunHttpsFixtureWindow(arguments);
             return;
         }
+        if (System.Environment.GetEnvironmentVariable("VIORA_DEBUG_HOME_SHELF_LAYOUT") is "1" or "old")
+        {
+            RunHomeShelfSpacingSmoke();
+            return;
+        }
         if (System.Environment.GetEnvironmentVariable("VIORA_DEBUG_AUDIO_SMOKE") == "1")
         {
             RunAudioSmoke();
