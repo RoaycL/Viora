@@ -53,8 +53,8 @@ internal sealed partial class LegacyPopulatedHomeSurface : Grid
             HorizontalAlignment = HorizontalAlignment.Left, IsHitTestVisible = false,
         };
         AutomationProperties.SetAutomationId(_sourceBadgeText, "HomeSpotlightSourceBadge");
-        _title = new TextBlock { MaxLines = 2, TextWrapping = TextWrapping.Wrap,
-            FontWeight = Microsoft.UI.Text.FontWeights.Bold, TextTrimming = TextTrimming.CharacterEllipsis };
+        _title = BuildHomeHeroTitle();
+        _titleFrame = new Border { Child = _title, HorizontalAlignment = HorizontalAlignment.Left };
         _summary = new TextBlock { MaxLines = 2, TextWrapping = TextWrapping.Wrap,
             TextTrimming = TextTrimming.CharacterEllipsis };
         _details = new Button
@@ -66,7 +66,7 @@ internal sealed partial class LegacyPopulatedHomeSurface : Grid
         _copy = new StackPanel { VerticalAlignment = VerticalAlignment.Bottom };
         _heading = new StackPanel();
         _heading.Children.Add(_sourceBadge);
-        _heading.Children.Add(_title);
+        _heading.Children.Add(_titleFrame);
         _copy.Children.Add(_heading);
         _copy.Children.Add(_summary);
         _copy.Children.Add(_details);
@@ -172,6 +172,7 @@ internal sealed partial class LegacyPopulatedHomeSurface : Grid
         _title.Text = value.Title;
         _summary.Text = value.Summary ?? string.Empty;
         _summary.Visibility = string.IsNullOrEmpty(value.Summary) ? Visibility.Collapsed : Visibility.Visible;
+        ApplyHomeHeroTypography(ShellLayout.Scale(XamlRoot?.Size.Width ?? ActualWidth));
         PaintBackdrop(value);
     }
 
@@ -199,15 +200,12 @@ internal sealed partial class LegacyPopulatedHomeSurface : Grid
         _rows.Spacing = 36 * scale;
         _hero.MinHeight = Math.Clamp(ActualHeight * .68, 600 * scale, 1100 * scale);
         _hero.Padding = new Thickness(0, 72 * scale, 76 * scale, 56 * scale);
-        _copy.Spacing = 20 * scale;
         _copy.MaxWidth = Math.Max(0, Math.Min(900 * scale, ActualWidth - 252 * scale));
         _copy.HorizontalAlignment = HorizontalAlignment.Left;
-        // v0.17.8: the source chip sits above the title, not in the card caption.
-        _heading.Spacing = (_hero.MinHeight < 740 * scale ? 16 : 22) * scale;
         _sourceBadge.Padding = new Thickness(12 * scale, 4 * scale, 12 * scale, 4 * scale);
         _sourceBadge.CornerRadius = new CornerRadius(6 * scale);
         _sourceBadgeText.FontSize = 20 * scale;
-        _title.FontSize = 72 * scale;
+        ApplyHomeHeroTypography(scale);
         _summary.FontSize = 22 * scale;
         _details.Height = 70 * scale;
         _details.CornerRadius = new CornerRadius(35 * scale);
