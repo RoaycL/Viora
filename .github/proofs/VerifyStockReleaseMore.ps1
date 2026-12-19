@@ -42,6 +42,23 @@ $proofBody=@'
             $nodes=@($playerUi.FindAll([Windows.Automation.TreeScope]::Descendants,$condition) | Where-Object {
                 $_.Current.ControlType.ProgrammaticName -ceq "ControlType.$TypePrefix"
             })
+            if($nodes.Count -eq 0 -and [WindowsReleaseDesktop]::OwnsLibraryKeyboard($player,$appPid)){
+                # A stock WinUI flyout can project as a separate subtree within this owner's input.
+                $active=[Windows.Automation.AutomationElement]::FocusedElement
+                if($null -ne $active -and $active.Current.ProcessId -eq $appPid -and
+                   $active.Current.ControlType -eq [Windows.Automation.ControlType]::MenuItem){
+                    $walk=[Windows.Automation.TreeWalker]::RawViewWalker
+                    $depth=0
+                    for($p=$walk.GetParent($active); $null -ne $p -and $p.Current.ProcessId -eq $appPid; $p=$walk.GetParent($p)){
+                        if(++$depth -gt 10){break}
+                        if($p.Current.ControlType -ne [Windows.Automation.ControlType]::Menu){continue}
+                        $nodes=@($p.FindAll([Windows.Automation.TreeScope]::Descendants,$condition) | Where-Object {
+                            $_.Current.ControlType.ProgrammaticName -ceq "ControlType.$TypePrefix"
+                        })
+                        if($nodes.Count -gt 0){break}
+                    }
+                }
+            }
             if ($nodes.Count -gt 1){throw "Ambiguous owned stock peer: $Name."}
             if ($nodes.Count -eq 1){return $nodes[0]}
         }
@@ -81,14 +98,41 @@ $proofBody=@'
         function Stock-More([bool]$viaPointer) {
             if($viaPointer){
                 $rect=$more.Current.BoundingRectangle
-                $x=[int][Math]::Floor(($rect.Right+$rect.Left)/2)
-                $y=[int][Math]::Floor(($rect.Bottom+$rect.Top)/2)
+                if ($more.Current.ProcessId -ne $appPid -or $more.Current.AutomationId -cne 'VioraLocalMore' -or
+                    -not $more.Current.IsEnabled -or $more.Current.IsOffscreen -or
+                    $rect.IsEmpty -or $rect.Width -lt 8 -or $rect.Height -lt 8) {
+                    throw 'No exact visible owned More Button rectangle.'
+                }
+                $hint=[Windows.Point]::new(0,0)
+                $provider=$more.TryGetClickablePoint([ref]$hint)
+                if ($provider -and $rect.Contains($hint)) {
+                    $x=[int][Math]::Floor($hint.X)
+                    $y=[int][Math]::Floor($hint.Y)
+                } else {
+                    $provider=$false
+                    $x=[int][Math]::Floor(($rect.Right+$rect.Left)/2)
+                    $y=[int][Math]::Floor(($rect.Bottom+$rect.Top)/2)
+                }
+                if (($x -lt $desktopClient.Left) -or ($x -ge $desktopClient.Right) -or
+                    ($y -lt $desktopClient.Top) -or ($y -ge $desktopClient.Bottom) -or
+                    -not [WindowsReleaseDesktop]::OwnsLibraryPoint($player,$appPid,$x,$y)) {
+                    throw 'The represented click point does not belong to the exact owned visible player.'
+                }
                 $point=[Windows.Automation.AutomationElement]::FromPoint([Windows.Point]::new($x,$y))
                 $id=$more.GetRuntimeId() -join ','
-                if($null -eq $point -or $point.Current.ProcessId -ne $appPid -or
-                   (($point.GetRuntimeId() -join ',') -cne $id -and -not (Is-UiaDescendant $point $id))){
-                    throw 'Pointer target does not belong to the exact More Button.'
+                $projection='none'
+                if ($null -ne $point -and $point.Current.ProcessId -eq $appPid) {
+                    $projection=$point.Current.ControlType.ProgrammaticName
+                    $pointId=$point.GetRuntimeId() -join ','
+                    if($pointId -ceq $id -or (Is-UiaDescendant $point $id) -or
+                       ($point.Current.AutomationId -ceq 'VioraLocalMore' -and $point.Current.Name -ceq '更多播放选项')){$projection='exact-more'}
+                    elseif($point.Current.ControlType -in @([Windows.Automation.ControlType]::Button,
+                            [Windows.Automation.ControlType]::MenuItem,[Windows.Automation.ControlType]::Edit,
+                            [Windows.Automation.ControlType]::Slider,[Windows.Automation.ControlType]::Hyperlink)) {
+                        throw "Exact More click coordinates resolve to a different interactive peer ($projection); no click sent."
+                    }
                 }
+                Write-Host "VIORA_STOCK_MORE_POINTER_TARGET: size=$width point-x=$x point-y=$y exact-owned-hwnd=$player provider-clickable=$provider hit-projection=$projection"
                 [WindowsReleaseDesktop]::PointAtLibraryRow($player,$appPid,$x,$y)
                 [WindowsReleaseDesktop]::ClickLibraryRow($player,$appPid,$x,$y)
             } else {
@@ -103,6 +147,8 @@ $proofBody=@'
                 $p=Find-StockPeer '音轨'
                 $null -ne $p -and $p.Current.IsEnabled
             }
+            $route=if($viaPointer){'pointer'}else{'Tab/Enter'}
+            Write-Host "VIORA_STOCK_MORE_OPEN: size=$width route=$route native-audio-root=true"
         }
         function Dismiss-More {
             More-Key Esc
@@ -190,6 +236,7 @@ $proofBody=@'
             if($labels | Where-Object { [string]::IsNullOrWhiteSpace($_) -or $_.Length -gt 101 }){
                 throw 'Synthetic stock audio rows did not expose usable source names.'
             }
+            Write-Host "VIORA_STOCK_MORE_TRACKS: size=$width two-source-rows=[$($labels -join '|')] subtitle-absent-disabled=true"
             More-Key Left
             $null=Wait-For 'actual Left returns to the audio group' 3000 {
                 $audio=Find-StockPeer '音轨'
@@ -228,6 +275,7 @@ $proofBody=@'
             $rate=($stop-$start)/$spent
             if($rate -lt 1.52 -or $rate -gt 2.42){throw ('Measured owned timeline did not show the selected 2x: ratio={0:0.00} start={1} end={2} wall={3}' -f $rate,$start,$stop,$spent)}
 
+            Write-Host "VIORA_STOCK_MORE_RATE: size=$width actual-selected-2x-measured=$rate"
             Stock-More $true
             Enter-Named-MoreCommand '切换到 Windows 系统播放控件'
             $null=Wait-For 'native timeline suppressed and More retained in explicit Windows fallback' 3000 {
