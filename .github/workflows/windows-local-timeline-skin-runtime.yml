@@ -1,0 +1,71 @@
+name: Isolated native timeline actual pixels and input
+on:
+  push:
+    branches: [native/windows-local-timeline-skin-ui-proof]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  runtime:
+    if: github.repository == 'RoaycL/Viora' && github.event_name == 'push' && github.ref == 'refs/heads/native/windows-local-timeline-skin-ui-proof'
+    runs-on: windows-2025
+    timeout-minutes: 23
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 4cb20c8639308f6b0d4d50fdfb3d9535c2bad171
+          path: stock
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 777c8bc7406ad0c57e80b20641b9f3d2f25ca940
+          path: skin
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 951044748ffbd590720ce5198d74a5df7437820b
+          path: tools
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - uses: actions/download-artifact@v8
+        with:
+          run-id: 50424167895
+          artifact-ids: 17283415492
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/viora-local-timeline-proof
+      - name: Build exact stock and visual skin with ephemeral Debug observers
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/TestWindowsTimelineSkin.ps1 -Phase Prepare
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path skin/native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path stock/native/core/target/release -Force | Out-Null
+          Copy-Item -LiteralPath skin/native/core/target/release/viora_core.dll -Destination stock/native/core/target/release/viora_core.dll
+          foreach ($lane in @('stock','skin')) {
+            dotnet build $lane/native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Render owned windows and check actual input, RangeValue and playback
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/TestWindowsTimelineSkin.ps1 -Phase Verify
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-timeline-stock-and-skin
+          path: |
+            ${{ runner.temp }}/viora-local-timeline-proof/stock-*
+            ${{ runner.temp }}/viora-local-timeline-proof/skin-*
+          if-no-files-found: ignore
