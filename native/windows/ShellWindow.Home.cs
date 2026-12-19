@@ -320,6 +320,39 @@ internal sealed partial class ShellWindow
         }
     }
 
+    private void QueueHomeHeroBack(FocusState state)
+    {
+        if (_root.XamlRoot is not { } root ||
+            FocusManager.GetFocusedElement(root) is not DependencyObject focused) return;
+
+        var populated = _populatedHome;
+        var welcome = _welcome;
+        (ScrollViewer Scroll, FrameworkElement Hero, Button Target) home;
+        if (populated is not null) home = populated.BackHero;
+        else if (welcome is not null) home = (welcome.Scroll, welcome.Hero, welcome.Add.Button);
+        else return;
+
+        if (!IsDescendant(focused, home.Scroll) ||
+            (IsDescendant(focused, home.Hero) && home.Scroll.VerticalOffset <= .01)) return;
+
+        // The routed key/XButton observers may cancel an old reveal, including
+        // a handled Escape. Apply only this exact Home request after they run.
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.High, () =>
+        {
+            if (_exiting || _draftDialogOpen || _choosingLibraryFile || _selected != ShellPage.Home ||
+                _catalogOpen || _populatedDetail is not null || !ReferenceEquals(_root.XamlRoot, root) ||
+                !ReferenceEquals(_populatedHome, populated) || !ReferenceEquals(_welcome, welcome) ||
+                !home.Scroll.IsLoaded || !ReferenceEquals(home.Scroll.XamlRoot, root) ||
+                !ReferenceEquals(FocusManager.GetFocusedElement(root), focused) ||
+                !IsDescendant(focused, home.Scroll)) return;
+#if DEBUG
+            populated?.CancelFixtureKeyboardReveal();
+#endif
+            if (!ReferenceEquals(focused, home.Target) && !home.Target.Focus(state)) return;
+            home.Scroll.ChangeView(null, 0, null, disableAnimation: true);
+        });
+    }
+
     private bool NavigateWelcome(DependencyObject? focused, VirtualKey key)
     {
         if (_welcome is not { } home) return false;

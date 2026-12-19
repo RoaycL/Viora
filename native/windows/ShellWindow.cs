@@ -730,6 +730,10 @@ internal sealed partial class ShellWindow : Window
             case ShellDestination.Home:
                 SelectPage(ShellPage.Home);
                 break;
+            case ShellDestination.Stay when !repeated && _selected == ShellPage.Home &&
+                !_catalogOpen && _populatedDetail is null:
+                QueueHomeHeroBack(_keyboard ? FocusState.Keyboard : FocusState.Programmatic);
+                break;
         }
     }
 

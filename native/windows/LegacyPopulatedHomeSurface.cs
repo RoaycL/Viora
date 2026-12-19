@@ -116,6 +116,8 @@ internal sealed partial class LegacyPopulatedHomeSurface : Grid
         SizeChanged += (_, _) => SetViewport();
     }
 
+    internal (ScrollViewer Scroll, FrameworkElement Hero, Button Target) BackHero => (_scroll, _hero, _details);
+
     internal bool FocusFirstPoster(FocusState state)
     {
         foreach (var child in _rows.Children)
