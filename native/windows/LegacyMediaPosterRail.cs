@@ -84,6 +84,33 @@ internal sealed class LegacyMediaPosterRail : Grid
 #if DEBUG
     // The opt-in owned fixture binds to the real input region, not a second overlay.
     internal Button FixturePointerTarget(int index) => _cards[index].Target;
+    private Func<Button, bool>? _fixtureKeyboardReveal;
+    private Button? _fixtureRememberedFocus;
+
+    internal void BindFixtureKeyboardReveal(Func<Button, bool> governs) => _fixtureKeyboardReveal = governs;
+
+    internal Button FixtureRememberedTarget => _fixtureRememberedFocus ?? _cards[0].Target;
+    internal bool OwnsFixtureButton(Button target) => _cards.Exists(c => ReferenceEquals(c.Target, target));
+
+    internal Button? FixtureAdjacentButton(Button target, int step)
+    {
+        int index = _cards.FindIndex(c => ReferenceEquals(c.Target, target));
+        int next = index + step;
+        return index >= 0 && (uint)next < (uint)_cards.Count ? _cards[next].Target : null;
+    }
+
+    private void RevealFixtureCardHorizontally(Card card)
+    {
+        double offset = _viewport.HorizontalOffset;
+        double width = _viewport.ViewportWidth;
+        var bounds = card.Slot.TransformToVisual(_items).TransformBounds(
+            new Windows.Foundation.Rect(0, 0, card.Slot.ActualWidth, card.Slot.ActualHeight));
+        double left = bounds.Left, right = bounds.Right;
+        double target = left < offset ? left : right > offset + width ? right - width : offset;
+        target = Math.Clamp(target, 0, _viewport.ScrollableWidth);
+        if (double.IsFinite(target) && Math.Abs(offset - target) > .01)
+            _viewport.ChangeView(target, null, null, disableAnimation: true);
+    }
 #endif
 
     internal void SetArtwork(int index, ImageSource? artwork)
@@ -163,7 +190,18 @@ internal sealed class LegacyMediaPosterRail : Grid
             _focused = card;
             if (target.FocusState == FocusState.Keyboard) _hovered = null;
             RefreshEmphasis();
-            target.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
+#if DEBUG
+            if (_fixtureKeyboardReveal is { } governs)
+            {
+                _fixtureRememberedFocus = target; // actual control identity, not a title
+                if (governs(target))
+                    RevealFixtureCardHorizontally(card);
+                else
+                    target.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
+            }
+            else
+#endif
+                target.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
             poster.Preview?.Invoke();
         };
         target.LostFocus += (_, _) =>

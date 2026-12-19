@@ -31,6 +31,7 @@ internal sealed partial class ShellWindow
             if (backdrop.LastPointerPosition is { } previousPoint &&
                 previousPoint.X == point.Position.X && previousPoint.Y == point.Position.Y) return;
             backdrop.LastPointerPosition = point.Position;
+            surface.CancelFixtureKeyboardReveal();
             var hit = args.OriginalSource as DependencyObject;
             int index = Array.FindIndex(targets, target => hit is not null && IsDescendant(hit, target));
             var target = index >= 0 ? targets[index] : null;
@@ -55,14 +56,21 @@ internal sealed partial class ShellWindow
         };
         PointerEventHandler exit = (_, args) =>
         {
-            if (args.Pointer.PointerDeviceType != PointerDeviceType.Mouse || !CanPaintFixtureBackdrop(backdrop) ||
-                backdrop.PointerRegion is not { } target) return;
+            if (args.Pointer.PointerDeviceType != PointerDeviceType.Mouse || !CanPaintFixtureBackdrop(backdrop)) return;
+            surface.CancelFixtureKeyboardReveal();
+            if (backdrop.PointerRegion is not { } target) return;
             backdrop.PointerRegion = null;
             backdrop.PointerChangedAt = Stopwatch.GetTimestamp();
             backdrop.Timing.HoverExited(target);
             AdvanceFixtureBackdrop(backdrop);
         };
+        PointerEventHandler manual = (_, _) =>
+        {
+            if (CanPaintFixtureBackdrop(backdrop)) surface.CancelFixtureKeyboardReveal();
+        };
         _root.AddHandler(UIElement.PointerMovedEvent, motion, handledEventsToo: true);
+        _root.AddHandler(UIElement.PointerPressedEvent, manual, handledEventsToo: true);
+        _root.AddHandler(UIElement.PointerWheelChangedEvent, manual, handledEventsToo: true);
         _root.PointerExited += exit;
 
         void ResolveAfterNativeNavigation()
@@ -86,6 +94,7 @@ internal sealed partial class ShellWindow
         // inherits Keyboard from the last user action.
         KeyEventHandler keyboard = (_, args) =>
         {
+            surface.ObserveFixtureRevealKey(args);
             if (args.Key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down or
                 VirtualKey.Home or VirtualKey.End) ResolveAfterNativeNavigation();
         };
@@ -93,6 +102,7 @@ internal sealed partial class ShellWindow
         {
             if (!CanPaintFixtureBackdrop(backdrop) || args.NewFocusedElement is not DependencyObject next ||
                 !IsDescendant(next, _root)) return;
+            surface.ObserveFixtureRevealFocus(next);
             bool tabMove = (args.Direction is FocusNavigationDirection.Next or FocusNavigationDirection.Previous) &&
                 FixtureHomeTabIsDown();
             if (!tabMove && (args.InputDevice != FocusInputDeviceKind.Keyboard || args.FocusState == FocusState.Programmatic))
@@ -111,6 +121,8 @@ internal sealed partial class ShellWindow
             FocusManager.GettingFocus -= nativeFocus;
             _root.RemoveHandler(UIElement.PreviewKeyDownEvent, keyboard);
             _root.RemoveHandler(UIElement.PointerMovedEvent, motion);
+            _root.RemoveHandler(UIElement.PointerPressedEvent, manual);
+            _root.RemoveHandler(UIElement.PointerWheelChangedEvent, manual);
             _root.PointerExited -= exit;
         };
     }
@@ -351,6 +363,39 @@ internal sealed partial class ShellWindow
                 $"focusedCard0={ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[0])}).");
         }
         Console.WriteLine("viora_https_winui_home_pointer_ownership=passed");
+    }
+
+    private async Task VerifyAdmittedFixtureVerticalRevealAsync(LegacyPopulatedHomeSurface home, Button poster,
+        Func<string, Func<bool>, Task> wait)
+    {
+        var scroll = home.Children.OfType<ScrollViewer>().Single();
+        var sections = (StackPanel)scroll.Content;
+        var section = (FrameworkElement)sections.Children[1];
+        var origin = section.TransformToVisual(sections).TransformPoint(new Point()).Y;
+        double expected = Math.Clamp(origin + sections.Margin.Top - .32 *
+            (scroll.ViewportHeight - section.ActualHeight), 0, scroll.ScrollableHeight);
+        bool Focused(Button button) => ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), button)
+            && button.FocusState == FocusState.Keyboard;
+        void Key(VirtualKey key) => SendOwnedHomeKeyboard([FixtureKey(key, 0), FixtureKey(key, 2)], [FixtureKey(key, 2)]);
+
+        if (!Focused(poster)) throw new InvalidOperationException("Admitted vertical navigation lost its starting card.");
+        Key(VirtualKey.Up);
+        await wait("Up reveals the actual Home hero at zero", () => Focused(home.FixtureHeroTarget) && scroll.VerticalOffset < .75);
+        Key(VirtualKey.Down);
+        await wait("Down reveals the measured admitted row and resumes the exact card", () =>
+            Focused(poster) && Math.Abs(scroll.VerticalOffset - expected) < .75);
+
+        await Task.Delay(65); // sample Back only after the actual row reveal settles
+        double beforeDetail = scroll.VerticalOffset;
+        ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(poster)
+            .GetPattern(Microsoft.UI.Xaml.Automation.Peers.PatternInterface.Invoke)).Invoke();
+        await wait("admitted keyboard-revealed card opened its exact Detail", () =>
+            _populatedDetail is { IsLoaded: true } detail &&
+            Microsoft.UI.Xaml.Automation.AutomationProperties.GetAutomationId(detail) == "SyntheticHomeDetail-0");
+        Key(VirtualKey.Escape);
+        await wait("Detail Back preserves both exact card focus and settled Home scroll", () =>
+            _populatedDetail is null && Focused(poster) && Math.Abs(scroll.VerticalOffset - beforeDetail) < .75);
+        Console.WriteLine("viora_https_winui_home_vertical_reveal=passed");
     }
 
     private void MoveFixtureHomePointer(Point dip)

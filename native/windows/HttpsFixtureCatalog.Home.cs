@@ -153,6 +153,7 @@ internal sealed partial class ShellWindow
             timer.Tick += Tick;
             backdrop.DisconnectTimer = () => timer.Tick -= Tick;
             void Tick(DispatcherQueueTimer sender, object args) => AdvanceFixtureBackdrop(backdrop);
+            home.EnableFixtureKeyboardReveal(() => CanPaintFixtureBackdrop(backdrop));
             MountPopulatedHome(home);
             backdrop.DisconnectPointer = BindFixtureHomePointer(backdrop, home);
             var before = FocusManager.GetFocusedElement(_root.XamlRoot);
@@ -211,6 +212,7 @@ internal sealed partial class ShellWindow
 
     private static void DeactivateFixtureBackdrop(FixtureBackdrop backdrop)
     {
+        backdrop.Surface?.CancelFixtureKeyboardReveal();
         backdrop.Timer.Stop();
         backdrop.Queued = null;
         ++backdrop.InputRevision;
@@ -520,7 +522,10 @@ internal sealed partial class ShellWindow
         // The ordinary Home case still runs the complete no-media pointer
         // exchange. Play modes use an independent strict one-player exchange.
         if (_syntheticLaunch is { HomePlaySmoke: false })
+        {
             await VerifyFixtureHomePointerAsync(preview, home, buttons, Pixel, WaitFor);
+            await VerifyAdmittedFixtureVerticalRevealAsync(home, buttons[0], WaitFor);
+        }
 
         SelectPage(ShellPage.Library);
         OpenVerifiedFixtureDetail(selection, selection.Entries[2], 2, Brush(0xFF172336));

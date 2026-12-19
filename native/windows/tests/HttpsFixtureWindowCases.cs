@@ -210,6 +210,7 @@ internal static class HttpsFixtureWindowCases
                 markers.Count(row => row == "viora_https_winui_home_detail_play_lifecycle=passed") != (homeLifecycle ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_home_pointer=passed") != (homePointer ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_home_pointer_ownership=passed") != (homePointer ? 1 : 0) ||
+                markers.Count(row => row == "viora_https_winui_home_vertical_reveal=passed") != (homePointer ? 1 : 0) ||
                 markers.Count(row => row == "viora_https_winui_shell_library=passed") != ((mode == "shell-smoke" || homeOnly) ? 1 : 0))
             {
                 var allowedStages = new HashSet<string>(StringComparer.Ordinal)
@@ -253,6 +254,7 @@ internal static class HttpsFixtureWindowCases
                 Console.WriteLine($"viora_https_winui_home_detail_wallpaper_{name}=passed");
                 Console.WriteLine($"viora_https_winui_home_pointer_{name}=passed");
                 Console.WriteLine($"viora_https_winui_home_pointer_ownership_{name}=passed");
+                Console.WriteLine($"viora_https_winui_home_vertical_reveal_{name}=passed");
             }
             Console.WriteLine(homeOnly ? $"viora_https_winui_home_handoff_{name}=passed" : verifyResume
                 ? $"viora_https_winui_{mode.Replace('-', '_')}_{name}=passed" : $"viora_https_winui_window_{name}=passed");
