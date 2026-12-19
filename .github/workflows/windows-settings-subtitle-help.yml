@@ -1,0 +1,71 @@
+name: Windows local subtitle contextual help acceptance (isolated)
+on:
+  push:
+    branches: [native/windows-settings-subtitle-help-proof]
+    paths:
+      - .github/workflows/windows-settings-subtitle-help.yml
+      - scripts/native/TestWindowsSettingsSubtitleHelp.ps1
+      - scripts/native/WindowsSettingsHelpAcceptance.cs
+permissions:
+  contents: read
+jobs:
+  settings-help:
+    if: >-
+      github.repository == 'RoaycL/Viora' && github.event_name == 'push' &&
+      github.ref == 'refs/heads/native/windows-settings-subtitle-help-proof'
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: d5cecae8d0f81067f70c5e3ee867fb8725f57fae
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: e3cd5f5a3c33b9590330b72fdfb9f2b961a1dbc4
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 951044748ffbd590720ce5198d74a5df7437820b
+          path: capture-tools
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Prepare only disposable test observer copies
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/TestWindowsSettingsSubtitleHelp.ps1 -Phase Prepare -Baseline baseline -Native candidate -Tools capture-tools
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build exact Debug candidate and baseline without installing
+        shell: pwsh
+        run: |
+          cargo +1.100.1 build --locked --offline --release --manifest-path candidate/native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path baseline/native/core/target/release -Force | Out-Null
+          Copy-Item -LiteralPath candidate/native/core/target/release/viora_core.dll -Destination baseline/native/core/target/release/viora_core.dll
+          foreach ($tree in @('candidate','baseline')) {
+            dotnet build $tree/native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Check actual help and baseline layout at both exact 96-DPI viewports
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/TestWindowsSettingsSubtitleHelp.ps1 -Phase Verify -Baseline baseline -Native candidate -Tools capture-tools
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compile Release with debug observer excluded
+        shell: pwsh
+        run: dotnet build candidate/native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64
