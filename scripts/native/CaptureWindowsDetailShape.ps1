@@ -66,6 +66,19 @@ if ($Phase -ceq 'Prepare') {
     $ending = '    internal async Task VerifyFixtureHomeHandoffAsync'
     $extra = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'DetailBackInputProof.txt'), $utf8)
     $detailHomeSource = Replace-Exact $detailHomeSource $ending ($extra + "`n" + $ending)
+    $routeStages = [ordered]@{
+        '        if (!ReferenceEquals(_syntheticCatalog, owner) || _selected != ShellPage.Library || _verifiedFixtureHome is not null)' = 'start';
+        '        var home = _populatedHome!;' = 'home-mounted';
+        '        if (!ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), buttons[2]))' = 'image-mounted';
+        '        if (_syntheticLaunch is { HomePlaySmoke: true } playLaunch)' = 'real-play-ready';
+        '        await WaitFor("returning leaves the owned Home ImageSource intact", () =>' = 'first-close';
+        '        if (selection.Entries[0].HasBackdrop || !selection.Entries[2].HasBackdrop ||' = 'before-artless';
+        '        await WaitFor("same-name Detail renders fallback while the other Home image is committed", () =>' = 'artless-ready';
+    }
+    foreach ($routeStage in $routeStages.GetEnumerator()) {
+        $stageLine = ('        Console.WriteLine("viora_detail_back_probe=route-' + $routeStage.Value + '");')
+        $detailHomeSource = Replace-Exact $detailHomeSource $routeStage.Key ($stageLine + "`n" + $routeStage.Key)
+    }
     $kbd = '            ReferenceEquals(preview.Applied, committed) && Detail(0, null));'
     $mouse = '        await WaitFor("matching artless Detail has no borrowed image", () => Detail(0, null));'
     foreach ($proof in @(@{line=$kbd;call='false'}, @{line=$mouse;call='true'})) {
@@ -99,6 +112,17 @@ if ($Phase -ceq 'Prepare') {
                 markers.Count(row => row == "viora_https_winui_home_handoff=passed") != (homeOnly ? 1 : 0) ||
 '@
     $external = Replace-Exact $external $route $markers
+    $stageSet = '                string trace = string.Join(", ", markers.Where(allowedStages.Contains));'
+    $stageReport = @'
+                string[] backStages = ["started", "owned-detail", "owned-action", "named", "name-mismatch", "invoke-absent", "invokable",
+                    "focused", "focus-mismatch", "point-resolved", "point-owned", "sent", "closed-and-returned"];
+                foreach (var modeLabel in new[] { "enter", "mouse" })
+                    foreach (var stage in backStages) allowedStages.Add($"viora_detail_back_probe={modeLabel}-{stage}");
+                foreach (var stage in new[] { "start", "home-mounted", "image-mounted", "real-play-ready", "first-close", "before-artless", "artless-ready" })
+                    allowedStages.Add($"viora_detail_back_probe=route-{stage}");
+                string trace = string.Join(", ", markers.Where(allowedStages.Contains));
+'@
+    $external = Replace-Exact $external $stageSet $stageReport
     $verified = '            server.Verify(); // Rejects wrong accounts, redirects, requests outside Range, all progress writes.'
     $emit = @'
             server.Verify(); // Rejects wrong accounts, redirects, requests outside Range, all progress writes.
