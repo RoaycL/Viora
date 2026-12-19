@@ -8,6 +8,8 @@ if ($env:GITHUB_ACTIONS -cne 'true' -or $env:GITHUB_REPOSITORY -cne 'RoaycL/Vior
 $file = Join-Path $Scratch 'native/windows/ShellWindow.Settings.cs'
 $script:source = [IO.File]::ReadAllText($file).Replace([string][char]13 + [char]10,[string][char]10)
 function Swap([string]$From,[string]$To) {
+    $From = $From.Replace([string][char]13 + [char]10,[string][char]10)
+    $To = $To.Replace([string][char]13 + [char]10,[string][char]10)
     if ([regex]::Matches($script:source,[regex]::Escape($From)).Count -ne 1) {
         throw "Exact rejected source anchor not found exactly once: $($From.Split([char]10)[0])"
     }
