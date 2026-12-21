@@ -68,7 +68,8 @@ internal sealed partial class ShellWindow : Window
         _root.Loaded += (_, _) => FocusContent(FocusState.Programmatic);
         _root.PreviewKeyDown += NavigateKeys;
         _root.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(OnPointerPressed), true);
-        _root.PointerMoved += (_, _) => { if (_keyboard) { _keyboard = false; Layout(); } };
+        _root.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler((_, _) => _cancelSettingsPanelEntry?.Invoke()), true);
+        _root.PointerMoved += (_, _) => { _cancelSettingsPanelEntry?.Invoke(); if (_keyboard) { _keyboard = false; Layout(); } };
         _view.VerticalAlignment = VerticalAlignment.Top;
         _view.GotFocus += (_, args) =>
         {
@@ -94,6 +95,7 @@ internal sealed partial class ShellWindow : Window
         Closed += (_, _) =>
         {
             _exiting = true;
+            _cancelSettingsPanelEntry?.Invoke();
             _cancelHomeDraftHandoff?.Invoke();
 #if DEBUG
             CancelPreview();
@@ -109,6 +111,7 @@ internal sealed partial class ShellWindow : Window
 
     private void SelectPage(ShellPage page, bool openHomeDraft = false)
     {
+        _cancelSettingsPanelEntry?.Invoke();
         if (!openHomeDraft) _cancelHomeDraftHandoff?.Invoke();
         if (page != _selected || _catalogOpen) Show(page, openHomeDraft);
         var state = _keyboard ? FocusState.Keyboard : FocusState.Programmatic;
@@ -709,6 +712,7 @@ internal sealed partial class ShellWindow : Window
 
     private void OnPointerPressed(object sender, PointerRoutedEventArgs args)
     {
+        _cancelSettingsPanelEntry?.Invoke();
         if (_exiting || _draftDialogOpen ||
             args.GetCurrentPoint(_root).Properties.PointerUpdateKind != PointerUpdateKind.XButton1Pressed) return;
         _keyboard = false;
@@ -744,6 +748,7 @@ internal sealed partial class ShellWindow : Window
         static bool ModifierDown(VirtualKey key) =>
             (InputKeyboardSource.GetKeyStateForCurrentThread(key) & Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;
 
+        _cancelSettingsPanelEntry?.Invoke();
         if (args.Handled || _exiting || _draftDialogOpen) return;
         var key = args.Key;
         if (key is not (VirtualKey.Escape or VirtualKey.GoBack or

@@ -1,8 +1,10 @@
 using System.Collections.Generic;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Windows.System;
 
@@ -27,6 +29,7 @@ internal sealed partial class ShellWindow
 
     private sealed record SeekCycleRow(Button Button, TextBlock Title, TextBlock Help);
     private SettingsView? _settings;
+    private System.Action? _cancelSettingsPanelEntry;
     private SeekCycleRow? _seekCycle;
 
     private static readonly SolidColorBrush SettingsPanelFill = Brush(ShellSettingsLayout.Panel);
@@ -112,8 +115,50 @@ internal sealed partial class ShellWindow
         var searchView = new SettingsSearchView(searchInput, railScroll, resultsScroll, results);
         var settings = _settings = new SettingsView(root, leftColumn, gutter, title, search, searchRow, searchIcon, searchView,
             rail, categories, availability, panel, section, sectionTitle);
+        // Own adjacent enabled category traversal and the verified first Tab out
+        // of the empty editor. Keep all other native tab destinations unchanged.
+        root.PreviewKeyDown += (_, args) =>
+        {
+            if (args.Handled || args.Key is not (VirtualKey.Tab or VirtualKey.Up or VirtualKey.Down) ||
+                args.KeyStatus.IsMenuKeyDown || Modifier(VirtualKey.Control) || Modifier(VirtualKey.LeftWindows) ||
+                Modifier(VirtualKey.RightWindows) || _draftDialogOpen || _exiting ||
+                !ReferenceEquals(_settings, settings) || _selected != ShellPage.Settings ||
+                _writingPreference || _writingAppearance || rail.XamlRoot is not { } xamlRoot ||
+                FocusManager.GetFocusedElement(xamlRoot) is not Control current ||
+                args.OriginalSource is not DependencyObject origin || !IsDescendant(origin, current)) return;
+            bool shift = Modifier(VirtualKey.Shift);
+            if (shift && args.Key != VirtualKey.Tab) return;
+            int from = categories.FindIndex(category => ReferenceEquals(category.Button, current));
+            int to = -1;
+            if (from >= 0)
+            {
+                int step = args.Key == VirtualKey.Up || shift ? -1 : 1;
+                for (int i = from + step; (uint)i < (uint)categories.Count; i += step)
+                    if (categories[i].Button is { IsEnabled: true, IsTabStop: true, Visibility: Visibility.Visible })
+                    { to = i; break; }
+            }
+            else if (args.Key == VirtualKey.Tab && !shift && ReferenceEquals(current, searchInput) &&
+                !searchView.Composing && searchInput.Text.Length == 0 && railScroll.Visibility == Visibility.Visible)
+            {
+                // The empty editor is immediately before the category list. Do
+                // not predict native focus across windows or consume IME/result keys.
+                to = categories.FindIndex(category => category.Button is
+                    { IsEnabled: true, IsTabStop: true, Visibility: Visibility.Visible });
+            }
+            if (to < 0) return;
+            var next = categories[to].Button;
+            if (!next.IsEnabled || !next.IsTabStop || !next.Focus(FocusState.Keyboard)) return;
+            args.Handled = true;
+            if (!ReferenceEquals(_settings, settings) || !ReferenceEquals(FocusManager.GetFocusedElement(xamlRoot), next)) return;
+            _keyboard = true;
+            if (settings.ActiveCategory != to) SelectSettingsCategory(to);
+            else Layout();
+        };
         ConnectSettingsSearch(settings);
         return settings;
+
+        static bool Modifier(VirtualKey key) =>
+            (InputKeyboardSource.GetKeyStateForCurrentThread(key) & Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;
 
         void AddCategory(string name, Symbol symbol, bool enabled = false, SearchCategory searchKey = SearchCategory.None)
         {
@@ -323,10 +368,58 @@ internal sealed partial class ShellWindow
     private bool FocusPlaybackChoices() =>
         _settings is not null && _pageFocus?.Focus(_keyboard ? FocusState.Keyboard : FocusState.Programmatic) == true;
 
-    private bool NavigateSettings(DependencyObject? focused, VirtualKey key) =>
-        NavigateSubtitleHelp(focused, key) ||
-        (key == VirtualKey.Right && _settings is { } settings &&
-            ReferenceEquals(focused, settings.Categories[settings.ActiveCategory].Button) && FocusPlaybackChoices());
+    private bool NavigateSettings(DependencyObject? focused, VirtualKey key)
+    {
+        if (NavigateSubtitleHelp(focused, key)) return true;
+        if (key != VirtualKey.Right || _selected != ShellPage.Settings || _settings is not { } settings ||
+            focused is not Button source || !ReferenceEquals(source, settings.Categories[settings.ActiveCategory].Button) ||
+            _pageFocus is not { IsEnabled: true } target) return false;
+        if (FocusPlaybackChoices()) return true;
+        if (target.IsLoaded || !source.IsLoaded || source.XamlRoot is not { } root ||
+            !ReferenceEquals(source, FocusManager.GetFocusedElement(root))) return false;
+
+        // Tab synchronously rebuilds the right pane, but the next native key can
+        // arrive before its controls are loaded. Retain only this explicit Right.
+        _cancelSettingsPanelEntry?.Invoke();
+        bool pending = true;
+        target.Loaded += Enter;
+        source.LosingFocus += LeavingSource;
+        settings.Root.Unloaded += Abandon;
+        Activated += WindowActivated;
+        _cancelSettingsPanelEntry = Cancel;
+        return true;
+
+        void Cancel()
+        {
+            if (!pending) return;
+            pending = false;
+            _cancelSettingsPanelEntry = null;
+            target.Loaded -= Enter;
+            source.LosingFocus -= LeavingSource;
+            settings.Root.Unloaded -= Abandon;
+            Activated -= WindowActivated;
+        }
+        void Abandon(object sender, RoutedEventArgs args) => Cancel();
+        void LeavingSource(UIElement sender, LosingFocusEventArgs args)
+        {
+            if (ReferenceEquals(args.OldFocusedElement, source) && !ReferenceEquals(args.NewFocusedElement, source)) Cancel();
+        }
+        void WindowActivated(object sender, WindowActivatedEventArgs args)
+        {
+            if (args.WindowActivationState == WindowActivationState.Deactivated) Cancel();
+        }
+        void Enter(object sender, RoutedEventArgs args)
+        {
+            if (!pending) return;
+            Cancel();
+            if (!_exiting && !_draftDialogOpen && _selected == ShellPage.Settings &&
+                ReferenceEquals(_settings, settings) && ReferenceEquals(target, _pageFocus) &&
+                ReferenceEquals(source, settings.Categories[settings.ActiveCategory].Button) &&
+                ReferenceEquals(source.XamlRoot, root) && ReferenceEquals(target.XamlRoot, root) &&
+                ReferenceEquals(source, FocusManager.GetFocusedElement(root)) && target.IsEnabled)
+                target.Focus(FocusState.Keyboard);
+        }
+    }
 
     private void SelectSettingsCategory(int index)
     {
