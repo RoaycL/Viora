@@ -1,4 +1,4 @@
-name: Ordinary Library long draft metadata: exact A/B (offline)
+name: Ordinary Library long draft metadata - exact A/B (offline)
 on:
   push:
     branches: [parity/proof-windows-draft-identity-ellipsis-62]
