@@ -65,10 +65,20 @@ internal sealed partial class ShellWindow
                 Button? selected = null;
                 foreach (var draft in drafts)
                 {
-                    string text = $"{draft.Label}  ·  {ProviderName(draft.Provider)}  ·  未连接";
+                    string details = $"  ·  {ProviderName(draft.Provider)}  ·  未连接";
+                    string text = draft.Label + details;
+                    // Reserve space for the actual provider and state even when the user-supplied name is long.
+                    var content = new Grid { IsHitTestVisible = false };
+                    content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    content.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    var label = new TextBlock { Text = draft.Label, TextTrimming = TextTrimming.CharacterEllipsis };
+                    var detail = new TextBlock { Text = details };
+                    Grid.SetColumn(detail, 1);
+                    content.Children.Add(label);
+                    content.Children.Add(detail);
                     var button = new Button
                     {
-                        Content = new TextBlock { Text = text, TextTrimming = TextTrimming.CharacterEllipsis },
+                        Content = content, HorizontalContentAlignment = HorizontalAlignment.Stretch,
                         HorizontalAlignment = HorizontalAlignment.Stretch,
                         FontFamily = BodyFont,
                     };
