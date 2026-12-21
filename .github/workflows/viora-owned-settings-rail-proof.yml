@@ -1,0 +1,89 @@
+name: Viora ordinary pre-existing versus new Settings search boundary observation
+
+on:
+  push:
+    branches:
+      - 'dot/settings-owned-search-exit-ab-093b96a-1221'
+
+permissions:
+  contents: read
+
+jobs:
+  category-proof:
+    runs-on: windows-2025
+    timeout-minutes: 16
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - width: 960
+            height: 540
+            product: stock
+            expect: mismatch
+            sha: 093b96afa1985cc4ee95fb125e117ae713334e88
+          - width: 960
+            height: 540
+            product: candidate
+            expect: parity
+            sha: 4f09e5c216989ff41cc42a184d027e901b97c9da
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Select and verify exact ordinary product tree
+        shell: pwsh
+        env:
+          PRODUCT_SHA: ${{ matrix.sha }}
+        run: |
+          git checkout $env:PRODUCT_SHA -- native/
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code $env:PRODUCT_SHA -- native/
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Select tested .NET SDK
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows') {
+            throw 'Settings picker verification requires a fresh GitHub-hosted Windows runner.'
+          }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+      - name: Build pinned native Rust library
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preflight the self-contained WinUI Release Publish stage
+        id: stage
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'viora-native'
+          if (Test-Path -LiteralPath $out) { throw 'The hosted Settings Publish stage must be fresh.' }
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows $out --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- $out 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($report -join "`n") | ConvertFrom-Json -ErrorAction Stop
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.exe_file_version -cne '1.0.0.0' -or $stage.entry_point -cne 'Viora.Native.Windows.exe' -or
+              $stage.signature_verification -cne 'not-verified' -or $stage.tree_sha256 -cnotmatch '\A[0-9a-f]{64}\z') {
+            throw 'The Settings smoke did not independently verify its expected Release x64 stage.'
+          }
+          Write-Output "VIORA_WINUI_HOME_STAGE: Release x64 $($stage.exe_file_version), SHA-256 $($stage.tree_sha256); signatures not verified."
+          "tree_sha256=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
+      - name: Measure actual Settings keyboard focus at exact client size
+        shell: pwsh
+        env:
+          STAGE_HASH: ${{ steps.stage.outputs.tree_sha256 }}
+          WIDTH: ${{ matrix.width }}
+          HEIGHT: ${{ matrix.height }}
+          EXPECT: ${{ matrix.expect }}
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifySettingsCategoryProbe.ps1 -Width $env:WIDTH -Height $env:HEIGHT -Expected $env:EXPECT -StageHash $env:STAGE_HASH
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
