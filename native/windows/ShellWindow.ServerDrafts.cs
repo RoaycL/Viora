@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
+using Windows.Foundation;
 
 namespace Viora.WinUI;
 
@@ -65,14 +66,14 @@ internal sealed partial class ShellWindow
                 Button? selected = null;
                 foreach (var draft in drafts)
                 {
-                    string text = $"{draft.Label}  ·  {ProviderName(draft.Provider)}  ·  未连接";
+                    string details = $"  ·  {ProviderName(draft.Provider)}  ·  未连接";
                     var button = new Button
                     {
-                        Content = new TextBlock { Text = text, TextTrimming = TextTrimming.CharacterEllipsis },
+                        Content = new DraftRowContent(draft.Label, details),
                         HorizontalAlignment = HorizontalAlignment.Stretch,
                         FontFamily = BodyFont,
                     };
-                    AutomationProperties.SetName(button, $"编辑服务器草稿：{text}");
+                    AutomationProperties.SetName(button, $"编辑服务器草稿：{draft.Label}{details}");
                     button.Click += async (_, _) => await Edit(draft, button);
                     items.Children.Add(button);
                     if (draft.Id == select) selected = button;
@@ -242,6 +243,39 @@ internal sealed partial class ShellWindow
         };
         _ = Load();
         return add;
+    }
+
+    // Measure the fixed facts first, but keep them immediately after a short name.
+    private sealed class DraftRowContent : Panel
+    {
+        private readonly TextBlock _name;
+        private readonly TextBlock _facts;
+
+        public DraftRowContent(string name, string facts)
+        {
+            IsHitTestVisible = false;
+            _name = new TextBlock { Text = name, TextTrimming = TextTrimming.CharacterEllipsis };
+            _facts = new TextBlock { Text = facts, TextTrimming = TextTrimming.CharacterEllipsis };
+            Children.Add(_name);
+            Children.Add(_facts);
+        }
+
+        protected override Size MeasureOverride(Size available)
+        {
+            _facts.Measure(available);
+            _name.Measure(new Size(Math.Max(0, available.Width - _facts.DesiredSize.Width), available.Height));
+            return new Size(_name.DesiredSize.Width + _facts.DesiredSize.Width,
+                Math.Max(_name.DesiredSize.Height, _facts.DesiredSize.Height));
+        }
+
+        protected override Size ArrangeOverride(Size final)
+        {
+            double facts = Math.Min(final.Width, _facts.DesiredSize.Width);
+            double name = Math.Min(final.Width - facts, _name.DesiredSize.Width);
+            _name.Arrange(new Rect(0, 0, name, final.Height));
+            _facts.Arrange(new Rect(name, 0, facts, final.Height));
+            return final;
+        }
     }
 
     private static bool DraftFailure(Exception error) => error is IOException or InvalidDataException
