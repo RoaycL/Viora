@@ -2,24 +2,25 @@ name: Windows exact empty Home pointer proof (isolated)
 
 on:
   push:
-    branches: [native/review-empty-home-pointer-stock-0b1f819]
+    branches: [native/proof-empty-home-observer-093b96a]
     paths:
       - .github/workflows/windows-exact-empty-home.yml
       - scripts/native/CaptureWindowsExactEmptyHome.ps1
       - scripts/native/WindowsExactEmptyHome.cs
+      - scripts/native/FlutterHomeHoverObserver.dart
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-exact-empty-home-pointer-0b1f819
+  group: windows-exact-empty-home-owner-093b96a
   cancel-in-progress: true
 
 jobs:
   exact-empty-home:
     if: >-
       github.repository == 'RoaycL/Viora' &&
-      github.ref == 'refs/heads/native/review-empty-home-pointer-stock-0b1f819' &&
+      github.ref == 'refs/heads/native/proof-empty-home-observer-093b96a' &&
       github.event_name == 'push'
     runs-on: windows-2025
     timeout-minutes: 35
@@ -34,7 +35,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          ref: 0b1f819c56815be38d939309da216f9818fba2c7
+          ref: 093b96afa1985cc4ee95fb125e117ae713334e88
           path: winui-reference
           persist-credentials: false
       - uses: subosito/flutter-action@v2
@@ -51,15 +52,7 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $head -cne 'bff4dbf6e10d79bee4f220e919477af76dce3feb') {
             throw 'Pinned Flutter release source did not match.'
           }
-          @'
-          import 'package:viora/app/app.dart';
-          import 'package:viora/main.dart' as stable;
-
-          Future<void> main() async {
-            autoCheckUpdatesOnLaunch = false;
-            await stable.main();
-          }
-          '@ | Set-Content -Encoding utf8 lib/ci_offline_reference.dart
+          Copy-Item -LiteralPath ../scripts/native/FlutterHomeHoverObserver.dart -Destination lib/ci_offline_reference.dart
           flutter pub get --enforce-lockfile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           flutter build windows --release --no-pub --target lib/ci_offline_reference.dart
@@ -76,7 +69,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $head = (git rev-parse HEAD).Trim()
-          if ($LASTEXITCODE -ne 0 -or $head -cne '0b1f819c56815be38d939309da216f9818fba2c7') {
+          if ($LASTEXITCODE -ne 0 -or $head -cne '093b96afa1985cc4ee95fb125e117ae713334e88') {
             throw 'Pinned native runtime source did not match.'
           }
           dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
@@ -89,7 +82,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B scripts/native/verify_artifact.py windows "$env:RUNNER_TEMP/parity-winui" --require-rust
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Compare exact 1600x900 and 960x540 empty Home using owned real input
+      - name: Compare exact Flutter primary focus and WinUI UIA under owned real input
         shell: pwsh
         timeout-minutes: 4
         run: |

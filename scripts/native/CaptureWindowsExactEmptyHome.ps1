@@ -9,7 +9,7 @@ if ($PSVersionTable.PSEdition -cne 'Desktop' -or -not [Environment]::UserInterac
     (Get-Process -Id $PID).SessionId -le 0 -or
     $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
     $env:RUNNER_OS -cne 'Windows' -or $env:GITHUB_REPOSITORY -cne 'RoaycL/Viora' -or
-    $env:GITHUB_REF -cne 'refs/heads/native/review-empty-home-pointer-stock-0b1f819' -or
+    $env:GITHUB_REF -cne 'refs/heads/native/proof-empty-home-observer-093b96a' -or
     $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_JOB -cne 'exact-empty-home') {
     throw 'Exact empty Home capture is only for the isolated hosted parity branch.'
 }
@@ -38,7 +38,7 @@ Add-Type -AssemblyName System.Drawing,UIAutomationClient,UIAutomationTypes
 $nativeTitle = 'Viora ' + [char]0x00b7 + ' ' + (-join @([char]0x539f, [char]0x751f, [char]0x9884, [char]0x89c8))
 $apps = @(
     @{ Name='flutter'; Build=$StableBuild; Exe='Viora.exe'; Title='Viora'; Commit='bff4dbf6e10d79bee4f220e919477af76dce3feb' },
-    @{ Name='winui'; Build=$NativeBuild; Exe='Viora.Native.Windows.exe'; Title=$nativeTitle; Commit='0b1f819c56815be38d939309da216f9818fba2c7' }
+    @{ Name='winui'; Build=$NativeBuild; Exe='Viora.Native.Windows.exe'; Title=$nativeTitle; Commit='093b96afa1985cc4ee95fb125e117ae713334e88' }
 )
 
 $ae = [Windows.Automation.AutomationElement]
@@ -136,7 +136,87 @@ function Mouse-Only($window,$owner,$origin,$box,$size,$peer) {
     return $point
 }
 
+$script:oldSerial=0
+function Get-OldState($profile,$owner,$size) {
+    if ($owner.HasExited) {throw 'Flutter exited before responding.'}
+    $script:oldSerial++
+    $tmp=Join-Path $profile 'Temp'
+    $req=Join-Path $tmp 'hover-request.txt'
+    [IO.File]::WriteAllText($req,[string]$script:oldSerial,[Text.Encoding]::ASCII)
+    $file=Join-Path $tmp ("hover-response-{0}.json" -f $script:oldSerial)
+    $sw=[Diagnostics.Stopwatch]::StartNew()
+    while (!(Test-Path -LiteralPath $file -PathType Leaf) -and $sw.ElapsedMilliseconds -lt 4000) {Start-Sleep -Milliseconds 45}
+    if (!(Test-Path -LiteralPath $file -PathType Leaf)) {throw "No owned Flutter observer response (nonce $script:oldSerial)."}
+    $v=Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($v.serial -ne $script:oldSerial -or $v.pid -ne $owner.Id) {throw 'Stale/wrong-owner Flutter response'}
+    if (!$v.ready) {throw ("Flutter role observation unavailable: " + $v.reason)}
+    if ($v.width -ne $size.w -or $v.height -ne $size.h) {throw ("Flutter view/Win32 client differ: " + $v.width + 'x' + $v.height)}
+    return $v
+}
+function Get-OldEvidence($phase,$window,$owner,$size,$origin,$v,$box) {
+    $bitmap=[WindowsExactEmptyHome]::Capture($window,$owner.Id,$size.w,$size.h)
+    try {
+        $levels=@()
+        foreach ($xr in @(0.72,0.76,0.80,0.84,0.88)) {
+            foreach ($yr in @(0.15,0.19,0.23)){
+                $x=[int]($box.left+$xr*$box.w); $y=[int]($box.top+$yr*$box.h)
+                $px=$bitmap.GetPixel($x,$y)
+                $levels+=([Math]::Min([Math]::Min($px.R,$px.G),$px.B))
+            }
+        }
+    } finally { $bitmap.Dispose() }
+    $values=@($levels|Sort-Object)
+    $row=[ordered]@{renderer='flutter';sha='bff4dbf6e10d79bee4f220e919477af76dce3feb';scenario='empty-home-no-server-no-tmdb';
+        sensor='fixture-read-only-primaryFocus+renderHit+pointerRouter';phase=$phase;width=$size.w;height=$size.h;dpi=96;
+        focus_owner=$v.focus;moves=$v.moves;mouseX=$v.mx;mouseY=$v.my;hitOnAdd=$v.hit; tmdb_enabled=$true;
+        cta_client_box=@($box.left,$box.top,$box.w,$box.h);median_srgb_floor=[int]$values[7]}
+    $script:proof += $row
+    ConvertTo-Json -InputObject $script:proof -Depth 5 | Set-Content -LiteralPath (Join-Path $out 'empty-home-pointer.json') -Encoding ASCII
+    Write-Host ("VIORA_OWNED_HOVER {0} {1}x{2} focus={3} moves={4} hit={5} ink={6}" -f $phase,$size.w,$size.h,$v.focus,$v.moves,$v.hit,$values[7])
+    return $row
+}
+function Compare-Old($window,$owner,$size,$origin,$profile) {
+    $v=Get-OldState $profile $owner $size
+    if ($v.focus -ceq 'home-rail') {
+        [WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x27)
+        Start-Sleep -Milliseconds 650
+        $v=Get-OldState $profile $owner $size
+    }
+    if ($v.focus -cne 'add-server') {throw ("Unexpected initial owned Flutter focus: " + $v.focus)}
+    [WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x25)
+    Start-Sleep -Milliseconds 650
+    $before=Get-OldState $profile $owner $size
+    if ($before.focus -cne 'home-rail' -or !$before.hit) {throw ("Flutter pre-move focus/hit: " + $before.focus + '/' +$before.hit)}
+    $base=Get-OldEvidence 'rail-focus-pointer-outside' $window $owner $size $origin $before $before
+    $x=[int]($origin.X+$before.x); $y=[int]($origin.Y+$before.y)
+    [WindowsReleaseDesktop]::HomeProofMove($window,$owner.Id,$x,$y)
+    Start-Sleep -Milliseconds 650
+    $hover=Get-OldState $profile $owner $size
+    $seen=Get-OldEvidence 'one-owned-mouse-move' $window $owner $size $origin $hover $before
+    if (!([WindowsReleaseDesktop]::HomeProofCursorEquals($x,$y)) -or $hover.moves -le $before.moves -or
+        $null -eq $hover.mx -or $null -eq $hover.my -or
+        [Math]::Abs($hover.mx-$before.x) -gt 1 -or [Math]::Abs($hover.my-$before.y) -gt 1) {
+        throw 'No uniquely received Flutter hover at verified Win32 and RenderBox point.'
+    }
+    # Independent positive keyboard control: force nothing; use real Left/Right only.
+    if ($hover.focus -ceq 'add-server') {[WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x25); Start-Sleep -Milliseconds 550}
+    $v=Get-OldState $profile $owner $size
+    if ($v.focus -cne 'home-rail') {throw 'Flutter Left failed to return focus to rail.'}
+    [WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x27); Start-Sleep -Milliseconds 550
+    $v=Get-OldState $profile $owner $size
+    if ($v.focus -cne 'add-server' -or $v.moves -ne $hover.moves) {throw 'No stationary keyboard-positive Flutter control.'}
+    $pos=Get-OldEvidence 'cta-focus-pointer-stationary' $window $owner $size $origin $v $before
+    [WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x25); Start-Sleep -Milliseconds 650
+    $v=Get-OldState $profile $owner $size
+    if ($v.focus -cne 'home-rail' -or $v.moves -ne $hover.moves -or !([WindowsReleaseDesktop]::HomeProofCursorEquals($x,$y))) {throw 'No stationary keyboard-negative Flutter control.'}
+    $neg=Get-OldEvidence 'rail-focus-pointer-stationary' $window $owner $size $origin $v $before
+    if ($seen.focus_owner -cne 'add-server' -or $pos.median_srgb_floor -lt 235 -or ($pos.median_srgb_floor-$base.median_srgb_floor) -lt 80 -or
+        [Math]::Abs($seen.median_srgb_floor-$pos.median_srgb_floor) -gt 15 -or
+        [Math]::Abs($neg.median_srgb_floor-$base.median_srgb_floor) -gt 15) {throw 'Flutter real pointer/keyboard controls do not support proposed difference.'}
+}
+
 $proof = @()
+$phaseErrors=@()
 $desktop = [WindowsExactEmptyHome+CaptureDesktop]::new()
 try {
     Write-Host "VIORA_CAPTURE_DESKTOP_WORK_AREA: $($desktop.Width)x$($desktop.Height)"
@@ -182,6 +262,7 @@ try {
                 if (-not $exact) { throw "$($app.Name) refused the exact $($size.w)x$($size.h) client." }
                 Start-Sleep -Milliseconds 900
                 $origin=[WindowsExactEmptyHome]::VerifiedOrigin($window,$owner.Id,$size.w,$size.h)
+                if ($app.Name -ceq 'flutter') { Compare-Old $window $owner $size $origin $profile; continue }
                 $root=$ae::FromHandle($window)
                 $rail=Wait-Probe $owner "$($app.Name) 首页 rail button" { Find-HomeButton $root $owner.Id '首页' }
                 $add=Wait-Probe $owner "$($app.Name) 添加服务器 button" { Find-HomeButton $root $owner.Id '添加服务器' }
@@ -232,8 +313,12 @@ try {
             }
             [void][WindowsReleaseDesktop]::Close($window, $owner.Id)
             [void]$owner.WaitForExit(4000)
+        } catch {
+            $phaseErrors+=($app.Name + ': ' + $_.Exception.Message)
+            Write-Warning ($phaseErrors[-1])
         } finally { $launch.Dispose() }
     }
+    if ($phaseErrors.Count -ne 0) { throw ($phaseErrors -join '; ') }
     if ($proof.Count -ne 18) { throw 'Expected 18 exact observations; incomplete proof.' }
     Write-Host 'VIORA_STOCK_EMPTY_HOME_PROOF: 2 sizes, pinned old and native, genuine alternate keyboard focus + mouse + stationary control.'
 } finally { $desktop.Dispose() }
