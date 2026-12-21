@@ -1,0 +1,80 @@
+name: Ordinary Library inline facts and overflow (offline)
+on:
+  push:
+    branches: [parity/proof-windows-draft-inline-overflow-62]
+    paths: [.github/workflows/windows-draft-inline-overflow.yml, scripts/native/TestDraftInlineOverflow.ps1]
+permissions:
+  contents: read
+jobs:
+  windows-library-proof:
+    if: github.repository == 'RoaycL/Viora' && github.ref == 'refs/heads/parity/proof-windows-draft-inline-overflow-62' && github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: baseline
+            sha: 093b96afa1985cc4ee95fb125e117ae713334e88
+          - lane: candidate
+            sha: e8a67be1b3eb8449c6ef47a52b8909ef618907cc
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      VIORA_DRAFT_FOCUS_PROOF: ${{ matrix.lane }}
+      VIORA_FOCUS_PRODUCT: ${{ matrix.sha }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.sha }}
+          path: winui-candidate
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 89a1c444da4b35748e3f425773a04c6bb934c3f2
+          path: library-tools
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Compile exact ordinary Windows Release candidate
+        id: stage
+        shell: pwsh
+        working-directory: winui-candidate
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
+              (git rev-parse HEAD).Trim() -cne $env:VIORA_FOCUS_PRODUCT -or
+              @(git status --porcelain).Count -ne 0) { throw 'Expected unmodified exact candidate.' }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = Join-Path $env:RUNNER_TEMP 'viora-native'
+          if (Test-Path -LiteralPath $out) { throw 'Expected new temporary output.' }
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows $out --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- $out 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($report -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Unverified staged Windows candidate.' }
+          "tree_sha256=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
+      - name: Compare real raster at both sizes and verify normal editing
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference='Stop'
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/TestDraftInlineOverflow.ps1 | Tee-Object -Variable proof
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($proof | Where-Object { $_ -ceq 'viora_ordinary_draft_detail_proof=passed' }).Count -ne 1){throw 'Missing exact completed UI proof.'}
+          foreach ($size in @('960x540','1600x900')){
+            if (@($proof | Where-Object { $_ -ceq "DRAFT_DETAIL_PASS $env:VIORA_DRAFT_FOCUS_PROOF $size" }).Count -ne 1){throw "Missing size $size"}
+          }
