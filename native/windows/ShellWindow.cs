@@ -93,6 +93,8 @@ internal sealed partial class ShellWindow : Window
         UpdateTime();
         Closed += (_, _) =>
         {
+            if (_categoryTrace.Count > 0)
+                File.WriteAllLines(Path.Combine(Path.GetTempPath(), "viora-settings-owned-trace.txt"), _categoryTrace);
             _exiting = true;
             _cancelHomeDraftHandoff?.Invoke();
 #if DEBUG
@@ -746,6 +748,7 @@ internal sealed partial class ShellWindow : Window
 
         if (args.Handled || _exiting || _draftDialogOpen) return;
         var key = args.Key;
+        CategoryTrace("shell preview / " + key + " source=" + TraceFocus(args.OriginalSource) + " handled=" + args.Handled);
         if (key is not (VirtualKey.Escape or VirtualKey.GoBack or
             VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down)) return;
         if (ModifierDown(VirtualKey.Control) || ModifierDown(VirtualKey.Shift)) return;
@@ -811,6 +814,7 @@ internal sealed partial class ShellWindow : Window
                 var target = index < 0
                     ? ShellNavigation.Horizontal(0, 1, key == VirtualKey.Left)
                     : ShellNavigation.Horizontal(index, _subtitles.Count, key == VirtualKey.Left);
+                CategoryTrace("generic horizontal / " + key + " destination=" + target);
                 args.Handled = true;
                 if (target == ShellDestination.Rail) SelectedRailButton().Focus(FocusState.Keyboard);
                 else if (target == ShellDestination.Previous) _subtitles[index - 1].Button.Focus(FocusState.Keyboard);

@@ -12,6 +12,26 @@ namespace Viora.WinUI;
 
 internal sealed partial class ShellWindow
 {
+    // Scratch-only receipt, held in memory until this owned window is closed.
+    private readonly List<string> _categoryTrace = [];
+    private string TraceFocus(object? node)
+    {
+        if (node is null) return "null";
+        if (node is Button b && _settings is { } settings)
+        {
+            int i = settings.Categories.FindIndex(c => ReferenceEquals(c.Button, b));
+            if (i >= 0) return "category/" + i + "/" + b.FocusState;
+            if (ReferenceEquals(b, _pageFocus)) return "pageTarget/" + b.FocusState;
+        }
+        return node.GetType().Name;
+    }
+    private void CategoryTrace(string stage)
+    {
+        if (_categoryTrace.Count >= 128 || _settings is not { } s || _root.XamlRoot is not { } xr) return;
+        _categoryTrace.Add(stage + " active=" + s.ActiveCategory + " focus=" + TraceFocus(FocusManager.GetFocusedElement(xr)) +
+            " targetLoaded=" + (_pageFocus?.IsLoaded.ToString() ?? "null") + " targetEnabled=" + (_pageFocus?.IsEnabled.ToString() ?? "null"));
+    }
+
     private enum SearchCategory { None, Playback, Appearance }
 
     private sealed record SettingsCategory(Button Button, StackPanel Row, Border Marker, Viewbox Glyph,
@@ -118,6 +138,7 @@ internal sealed partial class ShellWindow
         // rail boundaries Tab stays native so Search and the panel remain reachable.
         rail.PreviewKeyDown += (_, args) =>
         {
+            CategoryTrace("rail preview / " + args.Key + " source=" + TraceFocus(args.OriginalSource) + " handled=" + args.Handled);
             if (args.Handled || args.Key is not (VirtualKey.Tab or VirtualKey.Up or VirtualKey.Down) ||
                 args.KeyStatus.IsMenuKeyDown || Modifier(VirtualKey.Control) || Modifier(VirtualKey.LeftWindows) ||
                 Modifier(VirtualKey.RightWindows) || _draftDialogOpen || _exiting ||
@@ -134,12 +155,15 @@ internal sealed partial class ShellWindow
             {
                 var next = categories[i].Button;
                 if (!next.IsEnabled || !next.IsTabStop || next.Visibility != Visibility.Visible) continue;
-                if (!next.Focus(FocusState.Keyboard)) return;
+                bool moved = next.Focus(FocusState.Keyboard);
+                CategoryTrace("neighbor Focus(" + i + ")=" + moved);
+                if (!moved) return;
                 args.Handled = true;
                 if (!ReferenceEquals(_settings, settings) || !ReferenceEquals(FocusManager.GetFocusedElement(xamlRoot), next)) return;
                 _keyboard = true;
                 if (settings.ActiveCategory != i) SelectSettingsCategory(i);
                 else Layout();
+                CategoryTrace("neighbor completion");
                 return;
             }
         };
@@ -357,10 +381,16 @@ internal sealed partial class ShellWindow
     private bool FocusPlaybackChoices() =>
         _settings is not null && _pageFocus?.Focus(_keyboard ? FocusState.Keyboard : FocusState.Programmatic) == true;
 
-    private bool NavigateSettings(DependencyObject? focused, VirtualKey key) =>
-        NavigateSubtitleHelp(focused, key) ||
-        (key == VirtualKey.Right && _settings is { } settings &&
-            ReferenceEquals(focused, settings.Categories[settings.ActiveCategory].Button) && FocusPlaybackChoices());
+    private bool NavigateSettings(DependencyObject? focused, VirtualKey key)
+    {
+        if (NavigateSubtitleHelp(focused, key)) return true;
+        if (key != VirtualKey.Right || _settings is not { } settings) return false;
+        bool match = ReferenceEquals(focused, settings.Categories[settings.ActiveCategory].Button);
+        CategoryTrace("navigate Right match=" + match + " priorFocus=" + TraceFocus(focused));
+        bool result = match && FocusPlaybackChoices();
+        CategoryTrace("navigate Right entry=" + result);
+        return result;
+    }
 
     private void SelectSettingsCategory(int index)
     {

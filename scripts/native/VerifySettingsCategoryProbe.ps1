@@ -208,7 +208,19 @@ try {
         throw 'Exact owned ordinary Release did not close normally.'
     }
     Write-Host ("VIORA_SETTINGS_CATEGORY_RESULT: {0}x{1} {2} exact client/hold/Tab/ShiftTab verified" -f $Width,$Height,$Expected)
+ } catch {
+    $originalError = $_
+    if ($null -ne $job -and $null -ne (Get-Variable shell -ErrorAction SilentlyContinue) -and
+        [WindowsReleaseDesktop]::Owns($shell, $appPid) -and [WindowsReleaseDesktop]::Title($shell) -ceq 'Viora · 原生预览') {
+        $null = [WindowsReleaseDesktop]::Close($shell, $appPid)
+        $null = $job.NativeExitCode(6000)
+    }
+    throw $originalError
 } finally {
+    $savedTrace = Join-Path $profile 'Temp\viora-settings-owned-trace.txt'
+    if (Test-Path -LiteralPath $savedTrace) {
+        Get-Content -LiteralPath $savedTrace | ForEach-Object { Write-Host "VIORA_OWNED_SETTINGS_EVENT: $_" }
+    }
     try { if ($null -ne $job) { $job.Dispose() } }
     finally { $desktop.Dispose() }
 }

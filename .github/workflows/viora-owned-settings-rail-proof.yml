@@ -1,9 +1,9 @@
-name: Viora Settings category owned traversal and rapid key proof
+name: Viora Settings passive key receipt on owned preview
 
 on:
   push:
     branches:
-      - 'dot/owned-settings-rail-traversal-093b96a-1221'
+      - 'dot/owned-settings-key-receipt-093b96a-1221'
 
 permissions:
   contents: read
@@ -18,8 +18,6 @@ jobs:
         include:
           - width: 960
             height: 540
-          - width: 1600
-            height: 900
     steps:
       - uses: actions/checkout@v5
         with:
