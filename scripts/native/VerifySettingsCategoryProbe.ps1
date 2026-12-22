@@ -126,15 +126,29 @@ try {
         $body=if (Get-OwnedControl $button '跟随片源') {'Playback'} elseif (Get-OwnedControl $button '默认') {'Appearance'} else {'Unknown'}
         if ($active -ceq 'Unknown' -or $active -cne $body) {throw 'Panel inconsistent with ItemStatus'}
         Write-Host "VIORA_WHITESPACE_TAB: ${Width}x${Height} scenario=$scenario nativeFocus=$entry targetName=$($focused.Current.Name) targetType=$($focused.Current.ControlType.ProgrammaticName) selection=$active panel=$body"
-        if ($scenario -ceq 'empty' -and ($entry -cne 'Playback' -or $active -cne 'Playback')) {throw 'Control failed: empty query did not select Playback'}
+        if ($entry -cne 'Playback' -or $active -cne 'Playback' -or $body -cne 'Playback') {throw "Blank query focus or pane mismatch: $scenario"}
     }
+    # A committed non-blank query must retain the native search-results route;
+    # no hidden category is force-selected, and the query is not mutated by Tab.
+    $editor.SetFocus()
+    $null=Wait-Probe 'nonempty control starts in editor' 3500 {Has-SettingsFocus $editor}
+    $value.SetValue('navigation')
+    $result=Wait-Probe 'one real visible navigation result' 3500 {Get-OwnedControl $button '左侧导航栏，界面与窗口'}
+    if ($result.Current.IsOffscreen -or -not $result.Current.IsEnabled) {throw 'Search result not available'}
+    Press-SettingsKey 'Tab'
+    Start-Sleep -Milliseconds 350
+    $focused=[Windows.Automation.AutomationElement]::FocusedElement
+    if ($null -eq $focused -or $focused.Current.ProcessId -ne $appPid -or [WindowsReleaseDesktop]::GetForegroundWindow() -ne $shell -or
+        $value.Current.Value -cne 'navigation' -or $result.Current.IsOffscreen -or -not (Get-OwnedControl $button '跟随片源') -or (Get-OwnedControl $button '默认') -or
+        $focused.Current.Name -cin @('播放','界面与窗口')) {throw 'Nonempty search was routed through category traversal or pane changed'}
+    Write-Host "VIORA_NONEMPTY_TAB: ${Width}x${Height} query=navigation focus=$($focused.Current.Name) visibleResult=$($result.Current.Name) rightPane=Playback"
     if ((Test-Path -LiteralPath $known) -or (Test-Path -LiteralPath $isolated)) { throw 'Navigation touched the preference roots.' }
     if (-not [WindowsReleaseDesktop]::Close($shell, $appPid) -or $job.NativeExitCode(6000) -ne 0) {
         throw 'Exact owned ordinary Release did not close normally.'
     }
     if ((Test-Path -LiteralPath $known) -or (Test-Path -LiteralPath $isolated)) { throw 'Normal exit wrote a preference root.' }
     Write-Host ("VIORA_SETTINGS_PROFILE: {0}x{1} both fresh preference roots absent before and after normal close" -f $Width,$Height)
-    Write-Host ("VIORA_SETTINGS_CATEGORY_RESULT: {0}x{1} {2} three exact query boundary results recorded" -f $Width,$Height,$Expected)
+    Write-Host ("VIORA_SETTINGS_CATEGORY_RESULT: {0}x{1} {2} three blank-query parity and nonempty native boundary verified" -f $Width,$Height,$Expected)
 } finally {
     try { if ($null -ne $job) { $job.Dispose() } }
     finally { $desktop.Dispose() }
