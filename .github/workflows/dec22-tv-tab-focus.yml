@@ -1,0 +1,70 @@
+name: TV section focus baseline and candidate
+on:
+  push:
+    branches: [proof/dec22-tv-tab-focus-ab]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 38
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+      - name: Cross-build Rust for ARM64, ARMv7 and x64 Android
+        run: |
+          set -e
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          rustup target add --toolchain 1.100.1 aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          # The hosted SDK has platforms but doesn't guarantee sdkmanager on PATH.
+          # Pin the Linux archive and verified SHA-256, as in the local build.
+          ndk="$RUNNER_TEMP/viora-ndk"
+          mkdir -p "$ndk"
+          curl --fail --location --retry 3 --connect-timeout 15 --max-time 300 \
+            --output "$ndk/ndk.zip" https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+          printf '%s  %s\n' 59c2f6dc96743b5daf5d1626684640b20a6bd2b1d85b13156b90333741bad5cc "$ndk/ndk.zip" | sha256sum --check
+          unzip -q "$ndk/ndk.zip" 'android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/*' -d "$ndk"
+          scripts/native/build-tv-rust.sh "$ndk/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64"
+      - name: Build clean product revisions (debug, normal launcher)
+        id: build
+        env:
+          VIORA_MAVEN_CENTRAL_MIRROR: google-cloud
+        run: |
+          set -eu
+          cp scripts/native/check-tv-tab-focus.py "$RUNNER_TEMP/check.py"
+          sed '/^install_apk native\/android-tv\//,$d' scripts/native/run-tv-frame-ci.sh > "$RUNNER_TEMP/boot.sh"
+          grep -Fx 'read_display_metric density' "$RUNNER_TEMP/boot.sh"
+          ! grep -q '^install_apk native/android-tv/' "$RUNNER_TEMP/boot.sh"
+          cat >> "$RUNNER_TEMP/boot.sh" <<'BOOT'
+          adb -s "$serial" shell input keyevent KEYCODE_WAKEUP
+          adb -s "$serial" shell wm dismiss-keyguard
+          SERIAL="$serial" python3 "$RUNNER_TEMP/check.py"
+          BOOT
+          for MODE in baseline candidate; do
+            SHA=1e128ed621ce06fd4608752d96f1e0fb39a414cd
+            if [[ $MODE == candidate ]]; then SHA=1236ecfa0f0994d74e31813e4932c8a69ac0abd7; fi
+            git checkout --detach "$SHA"
+            test "$(git rev-parse HEAD)" = "$SHA"
+            (cd native/android-tv && gradle --no-daemon :app:assembleDebug)
+            cp native/android-tv/app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/$MODE.apk"
+            sha256sum "$RUNNER_TEMP/$MODE.apk"
+          done
+      - name: Check actual Android TV launcher focus and pixels
+        env:
+          VIORA_TV_IMAGE: android-tv
+        run: bash "$RUNNER_TEMP/boot.sh"
+      - name: Check actual Google TV launcher focus and pixels
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          VIORA_TV_IMAGE: google-tv
+        run: bash "$RUNNER_TEMP/boot.sh"
