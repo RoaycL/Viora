@@ -9,6 +9,7 @@ import 'package:flutter/rendering.dart';
 import 'package:viora/app/app.dart';
 import 'package:viora/main.dart' as stable;
 import 'package:viora/ui/focus/focusable.dart';
+import 'package:viora/ui/focus/row_focus.dart';
 import 'package:viora/ui/nav/side_nav_rail.dart';
 
 Future<void> main() async {
@@ -45,8 +46,18 @@ Future<void> main() async {
         el.visitChildElements(visit);
       }
       binding.rootElement?.visitChildElements(visit);
-      if (nodes.values.any((v) => v.length != 1)) throw StateError('missing or ambiguous roles ' + nodes.values.map((v)=>v.length).join(','));
-      final add = nodes['add']!.single, other = nodes['tmdb']!.single;
+      if (nodes['add']!.length != 1 || nodes['rail']!.length != 1) throw StateError('ambiguous Add or nav');
+      final add = nodes['add']!.single;
+      Element? rowOf(Element e) {
+        Element? row;
+        e.visitAncestorElements((a) { if (a.widget is FocusButtonRow) { row=a; return false; } return true; });
+        return row;
+      }
+      final row = rowOf(add);
+      if (row == null || (row.widget as FocusButtonRow).rowIndex != 0) throw StateError('not welcome operation row');
+      final peers = nodes['tmdb']!.where((e)=>identical(rowOf(e),row)).toList();
+      if(peers.length!=1) throw StateError('not unique TMDB within Add row');
+      final other=peers.single;
       final nav = nodes['rail']!.single.widget as SideNavRail;
       final addWidget = add.widget as VFocusable;
       final addNode = addWidget.focusNode, railNode = nav.nodes['/'];
@@ -61,16 +72,25 @@ Future<void> main() async {
       final rect = Rect.fromPoints(topLeft, far);
       final v = View.of(add);
       if (v.devicePixelRatio != 1 || !rect.isFinite || rect.isEmpty) throw StateError('invalid Add bounds or DPI');
-      final x = (rect.left + rect.width * .80).round(), y = rect.center.dy.round();
-      final hit = HitTestResult();
-      binding.hitTestInView(hit, Offset(x.toDouble(), y.toDouble()), v.viewId);
       bool belongs(RenderObject t) {
         for (RenderObject? r=t; r!=null; r=r.parent) {
           if (identical(r, box)) return true;
         }
         return false;
       }
-      final mouseHit = hit.path.any((e)=> e.target is RenderMouseRegion && belongs(e.target as RenderMouseRegion));
+      bool mouseHit=false;
+      int x=0, y=0;
+      for(final yr in [.50,.35,.65]){
+        for(final xr in [.5,.65,.75,.85,.90,.94,.30,.10]){
+          final px=(rect.left+rect.width*xr).round(), py=(rect.top+rect.height*yr).round();
+          final hit=HitTestResult();
+          binding.hitTestInView(hit, Offset(px.toDouble(),py.toDouble()),v.viewId);
+          if(hit.path.any((e)=>e.target is RenderMouseRegion && belongs(e.target as RenderMouseRegion))){
+            x=px; y=py; mouseHit=true; break;
+          }
+        }
+        if(mouseHit) break;
+      }
       response.addAll({'ready': true, 'width': v.physicalSize.width, 'height': v.physicalSize.height,
         'focus': identical(focus,addNode) && addNode.hasPrimaryFocus ? 'add-server'
           : identical(focus,railNode) && railNode.hasPrimaryFocus ? 'home-rail' : 'other',
