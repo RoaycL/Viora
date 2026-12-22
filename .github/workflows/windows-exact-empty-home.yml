@@ -2,7 +2,7 @@ name: Windows exact empty Home pointer proof (isolated)
 
 on:
   push:
-    branches: [native/proof-empty-home-observer-093b96a]
+    branches: [native/proof-home-hitgrid-1e128ed]
     paths:
       - .github/workflows/windows-exact-empty-home.yml
       - scripts/native/CaptureWindowsExactEmptyHome.ps1
@@ -13,14 +13,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-exact-empty-home-owner-093b96a
+  group: windows-home-hitgrid-1e128ed
   cancel-in-progress: true
 
 jobs:
   exact-empty-home:
     if: >-
       github.repository == 'RoaycL/Viora' &&
-      github.ref == 'refs/heads/native/proof-empty-home-observer-093b96a' &&
+      github.ref == 'refs/heads/native/proof-home-hitgrid-1e128ed' &&
       github.event_name == 'push'
     runs-on: windows-2025
     timeout-minutes: 35
@@ -35,7 +35,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          ref: 093b96afa1985cc4ee95fb125e117ae713334e88
+          ref: 1e128ed621ce06fd4608752d96f1e0fb39a414cd
           path: winui-reference
           persist-credentials: false
       - uses: subosito/flutter-action@v2
@@ -69,7 +69,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $head = (git rev-parse HEAD).Trim()
-          if ($LASTEXITCODE -ne 0 -or $head -cne '093b96afa1985cc4ee95fb125e117ae713334e88') {
+          if ($LASTEXITCODE -ne 0 -or $head -cne '1e128ed621ce06fd4608752d96f1e0fb39a414cd') {
             throw 'Pinned native runtime source did not match.'
           }
           dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
