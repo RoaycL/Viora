@@ -61,7 +61,7 @@ internal sealed partial class ShellWindow
                 showDraftCount(drafts.Count);
                 status.Text = drafts.Count >= ProviderDraftStore.Capacity
                     ? "服务器草稿已达上限。仍可编辑已保存的草稿。"
-                    : feedback ?? "仅保存服务器类型与显示名称，不连接服务器。";
+                    : feedback ?? "草稿仅保存在本机，不连接服务器。";
                 add.IsEnabled = drafts.Count < ProviderDraftStore.Capacity;
                 Button? selected = null;
                 foreach (var draft in drafts)
@@ -134,15 +134,25 @@ internal sealed partial class ShellWindow
                 };
                 foreach (var provider in Enum.GetValues<DraftProvider>()) kind.Items.Add(ProviderName(provider));
                 kind.SelectedIndex = (int)(prior?.Provider ?? DraftProvider.Emby) - 1;
+                var address = new TextBox
+                {
+                    Header = "HTTPS 服务器地址（可选）", Text = prior?.Address ?? "",
+                    MaxLength = NativeHttpsAddress.MaxLength, PlaceholderText = "https://media.example.com",
+                };
+                bool SupportsAddress() => kind.SelectedIndex is 0 or 1;
+                void UpdateAddress() => address.Visibility = SupportsAddress() ? Visibility.Visible : Visibility.Collapsed;
+                kind.SelectionChanged += (_, _) => UpdateAddress();
+                UpdateAddress();
                 var hint = new TextBlock
                 {
-                    Text = "这是服务器草稿。请勿填写地址、账号、密码或令牌。",
+                    Text = "仅保存草稿，不连接服务器。请勿填写账号、密码或令牌。",
                     FontFamily = BodyFont, Foreground = Secondary, TextWrapping = TextWrapping.Wrap,
                 };
                 AutomationProperties.SetLiveSetting(hint, AutomationLiveSetting.Polite);
                 var body = new StackPanel { Spacing = 12 };
                 body.Children.Add(kind);
                 body.Children.Add(name);
+                body.Children.Add(address);
                 body.Children.Add(hint);
                 var dialog = new ContentDialog
                 {
@@ -168,7 +178,14 @@ internal sealed partial class ShellWindow
                     {
                         var provider = (DraftProvider)(kind.SelectedIndex + 1);
                         string label = name.Text;
-                        saved = await Task.Run(() => _providerDrafts.Save(prior, provider, label));
+                        string endpoint = SupportsAddress() ? address.Text : "";
+                        saved = await Task.Run(() => _providerDrafts.Save(prior, provider, label, endpoint));
+                    }
+                    catch (InvalidServerAddress)
+                    {
+                        args.Cancel = true;
+                        hint.Text = "请输入 HTTPS 地址（域名或 IPv4，可含端口与路径），不带账号、查询参数或片段。";
+                        address.Focus(FocusState.Programmatic);
                     }
                     catch (ArgumentException)
                     {

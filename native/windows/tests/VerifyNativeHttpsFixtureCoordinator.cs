@@ -1,4 +1,5 @@
 #!/usr/bin/env dotnet
+#:include ../NativeHttpsAddress.cs
 #:property PublishAot=false
 #:include ../NativeHttpsRoute.cs
 #:include ../NativeHttpsSession.cs

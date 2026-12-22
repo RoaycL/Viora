@@ -1,5 +1,6 @@
 #!/usr/bin/env dotnet
 #:sdk Microsoft.NET.Sdk.Web
+#:include ../NativeHttpsAddress.cs
 #:property PublishAot=false
 #:property DefineConstants=VIORA_NATIVE_HTTPS_SESSION_TEST
 #:property RunWorkingDirectory=$(MSBuildStartupDirectory)

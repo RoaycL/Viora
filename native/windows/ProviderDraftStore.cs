@@ -9,14 +9,17 @@ namespace Viora.WinUI;
 
 internal enum DraftProvider { Emby = 1, Jellyfin = 2, Plex = 3, FnOs = 4 }
 
-internal sealed record ProviderDraft(Guid Id, DraftProvider Provider, string Label);
+internal sealed record ProviderDraft(Guid Id, DraftProvider Provider, string Label, string Address = "")
+{
+    public override string ToString() => $"{nameof(ProviderDraft)} ({Provider})";
+}
 
-// Separate native-only file: identity, provider, display name. No accounts,
-// addresses, routes, or legacy config fields are accepted by this store.
+// VPD1: name-only records. VPD2 adds an optional non-secret HTTPS endpoint.
+// Never stores credentials, tokens or connection state.
 internal sealed class ProviderDraftStore(string path)
 {
     public const int Capacity = 32;
-    private const int MaxBytes = 5 + Capacity * (16 + 1 + 2 + 256);
+    private const int MaxBytes = 5 + Capacity * (16 + 1 + 2 + 256 + 2 + NativeHttpsAddress.MaxLength);
     private static readonly UTF8Encoding Utf8 = new(false, true);
 
     public static ProviderDraftStore ForNative() => new(Path.Combine(
@@ -37,6 +40,14 @@ internal sealed class ProviderDraftStore(string path)
         return normalized;
     }
 
+    private static string NormalizeAddress(DraftProvider provider, string address)
+    {
+        if (address.Length == 0) return "";
+        if (provider is not (DraftProvider.Emby or DraftProvider.Jellyfin)) throw new InvalidServerAddress();
+        var (origin, prefix) = NativeHttpsAddress.Parse(address);
+        return origin.GetLeftPart(UriPartial.Authority) + prefix;
+    }
+
     public List<ProviderDraft> Read()
     {
         FileStream file;
@@ -47,7 +58,9 @@ internal sealed class ProviderDraftStore(string path)
         using (file)
         using (var reader = new BinaryReader(file, Utf8))
         {
-            if (file.Length is < 5 or > MaxBytes || !reader.ReadBytes(4).AsSpan().SequenceEqual("VPD1"u8))
+            var header = reader.ReadBytes(4);
+            bool withAddress = header.AsSpan().SequenceEqual("VPD2"u8);
+            if (file.Length is < 5 or > MaxBytes || (!withAddress && !header.AsSpan().SequenceEqual("VPD1"u8)))
                 throw new InvalidDataException("Bad native draft header.");
             int count = reader.ReadByte();
             if (count > Capacity) throw new InvalidDataException("Bad native draft count.");
@@ -68,7 +81,17 @@ internal sealed class ProviderDraftStore(string path)
                 {
                     string label = Utf8.GetString(labelBytes);
                     if (Normalize(provider, label) != label) throw new InvalidDataException("Noncanonical draft.");
-                    records.Add(new(id, provider, label));
+                    string address = "";
+                    if (withAddress)
+                    {
+                        int size = reader.ReadUInt16();
+                        if (size > NativeHttpsAddress.MaxLength) throw new InvalidDataException("Bad address size.");
+                        byte[] value = reader.ReadBytes(size);
+                        if (value.Length != size) throw new EndOfStreamException();
+                        address = Utf8.GetString(value);
+                        if (NormalizeAddress(provider, address) != address) throw new InvalidDataException("Noncanonical endpoint.");
+                    }
+                    records.Add(new(id, provider, label, address));
                 }
                 catch (ArgumentException error) { throw new InvalidDataException("Invalid native draft.", error); }
             }
@@ -77,11 +100,12 @@ internal sealed class ProviderDraftStore(string path)
         }
     }
 
-    public ProviderDraft Save(ProviderDraft? prior, DraftProvider provider, string label)
+    public ProviderDraft Save(ProviderDraft? prior, DraftProvider provider, string label, string? address = null)
     {
         // Keep the provider immutable when editing, like the stable Windows form.
         if (prior is not null && prior.Provider != provider) throw new ArgumentException("Cannot change draft provider.");
-        var draft = new ProviderDraft(prior?.Id ?? Guid.NewGuid(), provider, Normalize(provider, label));
+        var draft = new ProviderDraft(prior?.Id ?? Guid.NewGuid(), provider, Normalize(provider, label),
+            NormalizeAddress(provider, address ?? prior?.Address ?? ""));
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         using var writeLock = File.Open(path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         var records = Read();
@@ -114,7 +138,8 @@ internal sealed class ProviderDraftStore(string path)
             using (var file = new FileStream(pending, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             using (var writer = new BinaryWriter(file, Utf8))
             {
-                writer.Write("VPD1"u8);
+                bool withAddress = records.Any(record => record.Address.Length != 0);
+                writer.Write(withAddress ? "VPD2"u8 : "VPD1"u8);
                 writer.Write((byte)records.Count);
                 foreach (var record in records)
                 {
@@ -123,6 +148,12 @@ internal sealed class ProviderDraftStore(string path)
                     writer.Write((byte)record.Provider);
                     writer.Write((ushort)value.Length);
                     writer.Write(value);
+                    if (withAddress)
+                    {
+                        byte[] endpoint = Utf8.GetBytes(record.Address);
+                        writer.Write((ushort)endpoint.Length);
+                        writer.Write(endpoint);
+                    }
                 }
                 writer.Flush();
                 file.Flush(flushToDisk: true);

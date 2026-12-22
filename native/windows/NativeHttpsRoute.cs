@@ -23,39 +23,10 @@ internal sealed class NativeHttpsRoute
 
     internal NativeHttpsRoute(NativeHttpsProvider provider, string input)
     {
-        const string scheme = "https://";
-        if (provider is not (NativeHttpsProvider.Emby or NativeHttpsProvider.Jellyfin) ||
-            input is null || input.Length is < 9 or > 2312 ||
-            !input.StartsWith(scheme, StringComparison.OrdinalIgnoreCase)) throw Invalid();
-
-        int slash = input.IndexOf('/', scheme.Length);
-        string authority = slash < 0 ? input[scheme.Length..] : input[scheme.Length..slash];
-        if (!authority.All(char.IsAscii)) throw Invalid();
-        string prefix = slash < 0 ? "" : input[slash..];
-        int colon = authority.IndexOf(':');
-        string host = (colon < 0 ? authority : authority[..colon]).ToLowerInvariant();
-        int port = 443;
-        if (colon >= 0)
-        {
-            string value = authority[(colon + 1)..];
-            if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out port) ||
-                port is < 1 or > 65535 || value != port.ToString(CultureInfo.InvariantCulture))
-                throw Invalid();
-        }
-        if (host.Length is < 1 or > 253 || host.Split('.').Any(part => part.Length is < 1 or > 63 ||
-            part[0] == '-' || part[^1] == '-' || !part.All(c => char.IsAsciiLetterOrDigit(c) || c == '-')))
-            throw Invalid();
-        if (prefix.Length > 2048 || prefix.Contains("//", StringComparison.Ordinal))
-            throw Invalid();
-        if (prefix.EndsWith('/')) prefix = prefix[..^1];
-        if (prefix.Length > 0 && prefix[1..].Split('/').Any(part => part.Length is < 1 or > 255 ||
-            part is "." or ".." || !part.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '~' or '.')))
-            throw Invalid();
-
-        string canonicalAuthority = port == 443 ? host : FormattableString.Invariant($"{host}:{port}");
-        if (!Uri.TryCreate(scheme + canonicalAuthority, UriKind.Absolute, out var origin) ||
-            origin.IdnHost != host || origin.Port != port) throw Invalid();
-        _origin = origin;
+        if (provider is not (NativeHttpsProvider.Emby or NativeHttpsProvider.Jellyfin)) throw Invalid();
+        string prefix;
+        try { (_origin, prefix) = NativeHttpsAddress.Parse(input); }
+        catch (InvalidServerAddress) { throw Invalid(); }
         _prefix = Encoding.ASCII.GetBytes(prefix);
         Provider = provider;
         PublicInfo = Build((buffer, cap) => PlanPublic((int)Provider, _prefix, (uint)_prefix.Length, buffer, cap));

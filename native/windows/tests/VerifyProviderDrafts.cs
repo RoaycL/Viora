@@ -1,5 +1,6 @@
 #!/usr/bin/env dotnet
 #:include ../ProviderDraftStore.cs
+#:include ../NativeHttpsAddress.cs
 #:property PublishAot=false
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
@@ -49,6 +50,28 @@ try
     Check(new ProviderDraftStore(file).Read().Count == 0, "removal of last row persists an empty list");
     File.WriteAllBytes(file, before);
 
+    // Existing unmodified VPD1 bytes are never rewritten on read/cancel. The
+    // first explicit address save upgrades atomically and preserves unrelated rows.
+    Check(before.AsSpan(0, 4).SequenceEqual("VPD1"u8) && store.Read().All(r => r.Address == ""),
+          "legacy drafts without endpoints are still usable");
+    const string expected = "https://media.example.invalid/library";
+    var connectedDraft = store.Save(renamed, DraftProvider.Emby, renamed.Label, "HTTPS://MEDIA.EXAMPLE.INVALID:443/library/");
+    var v2 = File.ReadAllBytes(file);
+    Check(v2.AsSpan(0, 4).SequenceEqual("VPD2"u8) && connectedDraft.Address == expected &&
+          store.Read().SequenceEqual([connectedDraft, series]), "local address canonicalized; V1 order and identities preserved");
+    Reject<IOException>(() => store.Save(renamed, renamed.Provider, "Stale editor", ""));
+    foreach (string bad in new[] { "http://example.invalid", "https://user:pass@example.invalid",
+        "https://example.invalid/media?token=test", "https://example.invalid/#fragment",
+        "https://example.invalid/%2F", "https://example.invalid/a/../b",
+        "https://example.invalid:65536", "https://example.invalid//bad" })
+        Reject<InvalidServerAddress>(() => store.Save(connectedDraft, DraftProvider.Emby, "No write", bad));
+    Reject<InvalidServerAddress>(() => store.Save(null, DraftProvider.Plex, "No write", expected));
+    Check(File.ReadAllBytes(file).SequenceEqual(v2), "unparseable or unsupported endpoint did not change V2");
+    File.WriteAllBytes(file, v2[..^1]);
+    Reject<Exception>(() => store.Read(), e => e is EndOfStreamException or InvalidDataException);
+    File.WriteAllBytes(file, v2);
+    var cleared = store.Save(connectedDraft, connectedDraft.Provider, connectedDraft.Label, "");
+    Check(cleared == renamed && File.ReadAllBytes(file).SequenceEqual(before), "clearing last address restores original V1 bytes");
     byte[] unknown = (byte[])before.Clone();
     unknown[21] = 99;
     byte[] duplicate = (byte[])before.Clone();
