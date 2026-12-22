@@ -1,0 +1,612 @@
+name: Library header offline record count (isolated)
+on:
+  push:
+    branches: [parity/library-header-local-count-1222]
+    paths: [.github/workflows/windows-library-count-proof.yml]
+permissions:
+  contents: read
+jobs:
+  windows-library-proof:
+    if: github.repository == 'RoaycL/Viora' && github.ref == 'refs/heads/parity/library-header-local-count-1222' && github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: baseline
+            sha: 1e128ed621ce06fd4608752d96f1e0fb39a414cd
+          - lane: candidate
+            sha: ce7419193bf637e3c801a38dd8677d524a0234da
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      VIORA_DRAFT_FOCUS_PROOF: ${{ matrix.lane }}
+      VIORA_FOCUS_PRODUCT: ${{ matrix.sha }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.sha }}
+          path: winui-candidate
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 89a1c444da4b35748e3f425773a04c6bb934c3f2
+          path: library-tools
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Compile exact ordinary Windows Release candidate
+        id: stage
+        shell: pwsh
+        working-directory: winui-candidate
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
+              (git rev-parse HEAD).Trim() -cne $env:VIORA_FOCUS_PRODUCT -or
+              @(git status --porcelain).Count -ne 0) { throw 'Expected unmodified exact candidate.' }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = Join-Path $env:RUNNER_TEMP 'viora-native'
+          if (Test-Path -LiteralPath $out) { throw 'Expected new temporary output.' }
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows $out --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- $out 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($report -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Unverified staged Windows candidate.' }
+          "tree_sha256=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
+      - name: Prepare owned offline UI harness
+        shell: pwsh
+        run: |
+          @'
+          [CmdletBinding()]
+          param()
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference='Stop'
+          if($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+            $env:RUNNER_OS -cne 'Windows' -or $env:GITHUB_REPOSITORY -cne 'RoaycL/Viora' -or
+            $env:GITHUB_REF -cne 'refs/heads/parity/library-header-local-count-1222' -or $env:GITHUB_EVENT_NAME -cne 'push' -or
+            $env:GITHUB_JOB -cne 'windows-library-proof' -or $env:VIORA_DRAFT_FOCUS_PROOF -notin @('candidate','baseline') -or
+            $PSVersionTable.PSEdition -cne 'Desktop' -or -not [Environment]::UserInteractive -or
+            [Diagnostics.Process]::GetCurrentProcess().SessionId -le 0){throw 'Disposable hosted desktop only.'}
+          $nativeSha=if($env:VIORA_DRAFT_FOCUS_PROOF -ceq 'candidate'){'ce7419193bf637e3c801a38dd8677d524a0234da'}else{'1e128ed621ce06fd4608752d96f1e0fb39a414cd'}
+          $base=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
+          $nativeCheckout=(Resolve-Path -LiteralPath (Join-Path $base 'winui-candidate')).Path
+          if((git -C $nativeCheckout rev-parse HEAD).Trim() -cne $nativeSha -or @(git -C $nativeCheckout diff --name-only).Count -ne 0) {
+             throw 'Expected the unmodified exact candidate renderer.'
+          }
+          foreach($kind in @([Environment+SpecialFolder]::ApplicationData,[Environment+SpecialFolder]::LocalApplicationData)){
+              $known=[Environment]::GetFolderPath($kind)
+              $ownerRoot=[IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\')+'\'
+              if(-not $known.StartsWith($ownerRoot,[StringComparison]::OrdinalIgnoreCase)) { throw 'Runner known folder is not isolated.' }
+              foreach($folder in @('Viora','Viora.NativePreview','Viora.Native.Windows')){
+                  if(Test-Path -LiteralPath (Join-Path $known $folder)) { throw 'A pre-existing runner Viora profile was found.' }
+              }
+          }
+          if(Get-Process -Name 'Viora','Viora.Native.Windows' -ErrorAction SilentlyContinue){throw 'Expected no other Viora process.'}
+          $control=Join-Path $env:RUNNER_TEMP 'viora-library-ambient-render-control'
+          $out=Join-Path $env:RUNNER_TEMP 'viora-library-ambient-render'
+          foreach($folder in @($control,$out)){
+              if(Test-Path -LiteralPath $folder){throw 'Proof root must be new.'}
+              [void](New-Item -ItemType Directory -Path $folder)
+          }
+          $nativeBuild=Join-Path $env:RUNNER_TEMP 'viora-native'
+          Add-Type -AssemblyName System.Drawing,UIAutomationClient,UIAutomationTypes
+          $tools=(Resolve-Path -LiteralPath (Join-Path $base 'library-tools')).Path
+          if((git -C $tools rev-parse HEAD).Trim() -cne '89a1c444da4b35748e3f425773a04c6bb934c3f2'){throw 'Wrong inherited exact desktop helpers.'}
+          Add-Type -Path @((Join-Path $tools 'scripts\native\WindowsLibraryProofDesktop.cs'),(Join-Path $tools 'scripts\native\WindowsExactPlayerHeader.cs')) -ReferencedAssemblies @('System.dll','System.Core.dll','System.Drawing.dll')
+          function Wait-Proof([Diagnostics.Process]$Owner,[string]$Label,[int]$Seconds,[scriptblock]$Read){
+              $limit=[Diagnostics.Stopwatch]::StartNew()
+              while($limit.Elapsed.TotalSeconds -lt $Seconds){
+                  $Owner.Refresh()
+                  if($Owner.HasExited){throw "Owned process exited before $Label."}
+                  $v=& $Read
+                  if($v){return $v}
+                  Start-Sleep -Milliseconds 100
+              }
+              throw "Timed out: $Label."
+          }
+          function Find-Window([Diagnostics.Process]$Owner,[string]$Title){
+              Wait-Proof $Owner 'exact foregroundable Viora HWND' 20 {
+                  $items=@([WindowsReleaseDesktop]::Windows() | Where-Object {
+                      [WindowsReleaseDesktop]::Owns($_,$Owner.Id) -and [WindowsReleaseDesktop]::Title($_) -ceq $Title
+                  })
+                  if($items.Count -gt 1){throw 'Ambiguous owned HWND.'}
+                  if($items.Count -eq 1){return $items[0]}
+              }
+          }
+          function Native-Peer($Root,$ControlType,[string]$Name,[int]$OwnerPid,[double]$MinimumX=0,[double]$MinimumHeight=0){
+              $when=[Windows.Automation.AndCondition]::new([Windows.Automation.Condition[]]@(
+                  [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,$ControlType),
+                  [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$Name),
+                  [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$OwnerPid),
+                  [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::IsOffscreenProperty,$false)
+              ))
+              $matches=@($Root.FindAll([Windows.Automation.TreeScope]::Descendants,$when) | Where-Object {
+                  $_.Current.BoundingRectangle.Left -ge $MinimumX -and $_.Current.BoundingRectangle.Height -ge $MinimumHeight
+              })
+              if($matches.Count -gt 1){throw "Ambiguous exact native evidence peer $Name."}
+              if($matches.Count -eq 1){return $matches[0]}
+          }
+          function Set-ExactViewport([IntPtr]$Window,[int]$OwnerPid,[int]$Width,[int]$Height){
+              for($i=0;$i -lt 3;$i++){
+                  [WindowsExactPlayerHeader]::Resize($Window,$OwnerPid,$Width,$Height)
+                  Start-Sleep -Milliseconds 350
+                  if([WindowsExactPlayerHeader]::HasClientSize($Window,$OwnerPid,$Width,$Height)){return}
+              }
+              throw 'Exact 96-DPI client size was not accepted.'
+          }
+          function Wait-ExactFocus($Peer,[string]$Step){
+              $identity=$Peer.GetRuntimeId()-join ','
+              $null=Wait-Proof $owner $Step 4 {
+                  $focus=[Windows.Automation.AutomationElement]::FocusedElement
+                  ($null -ne $focus -and ($focus.GetRuntimeId()-join ',') -ceq $identity -and
+                      $focus.Current.IsEnabled -and -not $focus.Current.IsOffscreen -and
+                      [WindowsReleaseDesktop]::OwnsLibraryKeyboard($win,$owner.Id))
+              }
+          }
+          function Read-OwnedStore([string]$Path){
+              $f=Get-Item -LiteralPath $Path
+              if(($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $f.Length -lt 5 -or $f.Length -gt 8805){
+                  throw 'Unsafe owned draft fixture.'
+              }
+              for($dir=$f.Directory;$null -ne $dir;$dir=$dir.Parent){
+                  if(($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Refuse alternate fixture path.'}
+              }
+              [Convert]::ToBase64String([IO.File]::ReadAllBytes($Path))
+          }
+          function OwnedStore([int]$Count){
+              $roots=@((Join-Path $control 'winui-profile\Local'),([Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)))
+              $paths=@($roots|ForEach-Object {Join-Path $_ 'Viora.Native.Windows\ServerDrafts\drafts-v1.bin'}|
+                  Where-Object {Test-Path -LiteralPath $_ -PathType Leaf}|Sort-Object -Unique)
+              if($paths.Count -ne 1){throw 'Need exactly one owned generated draft file.'}
+              $bits=Read-OwnedStore $paths[0]
+              $buf=[Convert]::FromBase64String($bits)
+              if([BitConverter]::ToString($buf,0,4) -cne '56-50-44-31' -or $buf[4] -ne $Count){throw "Wrong exact generated store identity/count: $Count."}
+              [pscustomobject]@{Path=$paths[0];Bits=$bits}
+          }
+          function SettingsNow {
+              $settings=Native-Peer $uia $button '设置' $owner.Id
+              $settings.SetFocus();Wait-ExactFocus $settings 'actual Settings rail'
+              [WindowsReleaseDesktop]::ActivateFocusedLibraryItem($win,$owner.Id)
+              $null=Wait-Proof $owner 'actual settings content' 8 {Native-Peer $uia $button '播放' $owner.Id}
+          }
+          function LibraryNow {
+              $nav=Native-Peer $uia $button '资源库' $owner.Id
+              $nav.SetFocus();Wait-ExactFocus $nav 'actual Library rail'
+              [WindowsReleaseDesktop]::ActivateFocusedLibraryItem($win,$owner.Id)
+          }
+          function FindRow([string]$Label,[string]$Kind) {
+              $name='编辑服务器草稿：'+$Label+'  ·  '+$Kind+'  ·  未连接'
+              Wait-Proof $owner 'exact existing disconnected row' 8 {Native-Peer $uia $button $name $owner.Id}
+          }
+          $desktop=[WindowsExactPlayerHeader+CaptureDesktop]::new()
+          try {
+              $native=[WindowsReleaseDesktop+Launch]::new((Join-Path $nativeBuild 'Viora.Native.Windows.exe'),$nativeBuild,(Join-Path $control 'winui-profile'))
+              try {
+                  $owner=$native.Process
+                  $script:activeProofProcess=$native.Process
+                  $win=Find-Window $owner 'Viora · 原生预览'
+                  [void][WindowsReleaseDesktop]::ShowWindow($win,9)
+                  [void][WindowsReleaseDesktop]::SetForegroundWindow($win)
+                  $uia=[Windows.Automation.AutomationElement]::FromHandle($win)
+                  $button=[Windows.Automation.ControlType]::Button
+                  $text=[Windows.Automation.ControlType]::Text
+                  $nav=Wait-Proof $owner 'actual WinUI Library navigation' 7 { Native-Peer $uia $button '资源库' $owner.Id }
+                  $nav.SetFocus()
+                  Wait-ExactFocus $nav 'exact Library nav keyboard focus'
+                  [WindowsReleaseDesktop]::ActivateFocusedButton($win,$owner.Id,[IntPtr]::Zero)
+                  $null=Wait-Proof $owner 'actual zero drafts and truthful status' 8 {
+                      Native-Peer $uia $text '仅保存服务器类型与显示名称，不连接服务器。' $owner.Id
+                  }
+                  $zero=Wait-Proof $owner 'verified empty ordinary Library' 8 {Native-Peer $uia $text '还没有媒体服务器' $owner.Id}
+                  $add=Wait-Proof $owner 'initial enabled Add button' 8 {$a=Native-Peer $uia $button '添加服务器' $owner.Id;if($a -and $a.Current.IsEnabled){$a}}
+                  Wait-ExactFocus $add 'empty Library still starts on Add'
+                  # Use the real offline editor for every row, not a mock provider or an open network connection.
+                  $editType=[Windows.Automation.ControlType]::Edit
+                  $longLabel='Owned one';$shortLabel='Owned two'
+                  if(Native-Peer $uia $text '0 个服务器草稿' $owner.Id){throw 'Spurious empty summary.'}
+                  for($i=1;$i -le 2;$i++){
+                      $label=if($i -eq 1){$longLabel}else{$shortLabel}
+                      $add=Native-Peer $uia $button '添加服务器' $owner.Id
+                      $add.SetFocus();Wait-ExactFocus $add 'owned Add before draft save'
+                      [WindowsReleaseDesktop]::ActivateFocusedLibraryItem($win,$owner.Id)
+                      $inputEdit=Wait-Proof $owner 'owned draft editor' 6 {Native-Peer $uia $editType '显示名称' $owner.Id}
+                      $value=$null
+                      if(-not $inputEdit.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$value)){throw 'Missing exact display-name ValuePattern.'}
+                      ([Windows.Automation.ValuePattern]$value).SetValue($label)
+                      if(([Windows.Automation.ValuePattern]$value).Current.Value -cne $label){throw 'Wrong draft name in editor.'}
+                      $save=Native-Peer $uia $button '保存草稿' $owner.Id
+                      $save.SetFocus();Wait-ExactFocus $save 'exact Save'
+                      [WindowsReleaseDesktop]::ActivateFocusedLibraryItem($win,$owner.Id)
+                      $rowName='编辑服务器草稿：'+$label+'  ·  Emby  ·  未连接'
+                      $newRow=Wait-Proof $owner 'saved row received genuine focus' 7 {
+                          $z=[Windows.Automation.AutomationElement]::FocusedElement
+                          if($z -and $z.Current.ProcessId -eq $owner.Id -and $z.Current.Name -ceq $rowName -and $z.Current.HasKeyboardFocus){$z}
+                      }
+                      if($env:VIORA_DRAFT_FOCUS_PROOF -ceq 'candidate'){$null=Wait-Proof $owner 'updated real count' 5 {Native-Peer $uia $text ($i.ToString()+' 个服务器草稿') $owner.Id}}
+                  }
+                  $proof=OwnedStore 2
+                  $fixture0=$proof.Bits
+                  foreach($s in @(@{w=960;h=540},@{w=1600;h=900})){
+                      Set-ExactViewport $win $owner.Id $s.w $s.h
+                      SettingsNow;LibraryNow
+                      $first=FindRow $longLabel 'Emby'
+                      $first.SetFocus();Wait-ExactFocus $first 'same first disconnected item'
+                      $client=[WindowsExactPlayerHeader]::ClientOnScreen($win,$owner.Id,$s.w,$s.h)
+                      $title=Native-Peer $uia $text '资源库' $owner.Id ($client.Left+90) 24
+                      $add=Native-Peer $uia $button '添加服务器' $owner.Id
+                      if(-not $title -or -not $add){throw 'Header missing or clipped.'}
+                      $summary=Native-Peer $uia $text '2 个服务器草稿' $owner.Id
+                      $bmp=[WindowsExactPlayerHeader]::Capture($win,$owner.Id,$s.w,$s.h)
+                      try {
+                          if($env:VIORA_DRAFT_FOCUS_PROOF -ceq 'candidate'){
+                              if(-not $summary){throw 'Missing successful local count'}
+                              $rr=$summary.Current.BoundingRectangle;$tr=$title.Current.BoundingRectangle;$ar=$add.Current.BoundingRectangle
+                              $gap=$rr.Left-$tr.Right
+                              $scale=[Math]::Max(.6,$s.w/2240.0)
+                              if([Math]::Abs($gap-24*$scale) -gt 2.1 -or $rr.Right -ge $ar.Left -or $rr.Width -lt 40 -or $rr.Height -lt 8 -or
+                                  [Math]::Abs($rr.Top+$rr.Height/2-$tr.Top-$tr.Height/2) -gt 2){throw "Header gap/overlap/center: gap=$gap title=$tr summary=$rr add=$ar"}
+                              $bright=0
+                              for($x=[int][Math]::Ceiling($rr.Left-$client.Left);$x -lt [int]($rr.Right-$client.Left);$x++){
+                                  for($y=[int][Math]::Ceiling($rr.Top-$client.Top);$y -lt [int]($rr.Bottom-$client.Top);$y++){
+                                      $p=$bmp.GetPixel($x,$y);if($p.R -gt 80 -and $p.G -gt 80 -and $p.B -gt 80){$bright++}
+                                  }
+                              }
+                              if($bright -lt 20){throw 'No actual summary ink.'}
+                              Write-Host "COUNT_RESULT first_focused=1 drafts=2 gap=$gap x=$($rr.Left-$client.Left) y=$($rr.Top-$client.Top) ink=$bright"
+                          }elseif($null -ne $summary){throw 'Unexpected baseline already has count'}
+                      }finally{$bmp.Dispose()}
+                      if((OwnedStore 2).Bits -cne $fixture0){throw 'Rendering changed offline draft file'}
+                      Write-Host ("DRAFT_DETAIL_PASS {0} {1}x{2}" -f $env:VIORA_DRAFT_FOCUS_PROOF,$s.w,$s.h)
+                  }
+                  if(-not [WindowsReleaseDesktop]::Close($win,$owner.Id) -or -not $owner.WaitForExit(6000)){throw 'Owned shell did not close normally.'}
+              }finally{$native.Dispose()}
+          }finally{$desktop.Dispose()}
+          Write-Output 'viora_ordinary_draft_detail_proof=passed'
+          '@ | Set-Content -LiteralPath 'scripts/native/TestOfflineDraftCount.ps1' -Encoding utf8BOM
+      - name: Verify empty-to-populated count, in-window placement, and genuine draft state
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference='Stop'
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/TestOfflineDraftCount.ps1 | Tee-Object -Variable proof
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($proof | Where-Object { $_ -ceq 'viora_ordinary_draft_detail_proof=passed' }).Count -ne 1){throw 'Missing exact completed UI proof.'}
+          foreach ($size in @('960x540','1600x900')){
+            if (@($proof | Where-Object { $_ -ceq "DRAFT_DETAIL_PASS $env:VIORA_DRAFT_FOCUS_PROOF $size" }).Count -ne 1){throw "Missing size $size"}
+          }
+  legacy:
+    if: >-
+      github.repository == 'RoaycL/Viora' &&
+      github.ref == 'refs/heads/parity/library-header-local-count-1222' &&
+      github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 28
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: bff4dbf6e10d79bee4f220e919477af76dce3feb
+          path: legacy-reference
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 873f37b9e6554fe4250ae95d984dda11c5a59f0d
+          path: helpers
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.7'
+          channel: stable
+          cache: false
+      - name: Prepare owned offline UI harness
+        shell: pwsh
+        run: |
+          @'
+          [CmdletBinding()]
+          param([Parameter(Mandatory)][ValidateSet('PrepareLegacy','Capture')][string]$Phase)
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference='Stop'
+          $oldSha='bff4dbf6e10d79bee4f220e919477af76dce3feb'
+          $nativeSha='d5cecae8d0f81067f70c5e3ee867fb8725f57fae'
+          if($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+             $env:RUNNER_OS -cne 'Windows' -or $env:GITHUB_REPOSITORY -cne 'RoaycL/Viora' -or
+             $env:GITHUB_REF -cne 'refs/heads/parity/library-header-local-count-1222' -or
+             $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_JOB -cne 'legacy'){
+             throw 'The zero-server Library proof only runs on the isolated disposable hosted worker.'
+          }
+          $base=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
+          $old=(Resolve-Path -LiteralPath (Join-Path $base 'legacy-reference')).Path
+          if((git -C $old rev-parse HEAD).Trim() -cne $oldSha){throw 'Wrong published legacy source.'}
+          $utf8=[Text.UTF8Encoding]::new($false)
+          if($Phase -eq 'PrepareLegacy'){
+              if(@(git -C $old status --porcelain).Count -ne 0){throw 'Legacy scratch checkout initially dirty.'}
+              $path=Join-Path $old 'lib\app\router.dart'
+              $code=[IO.File]::ReadAllText($path)
+              $from='return GoRouter('
+              if([Regex]::Matches($code,[Regex]::Escape($from)).Count -ne 1){throw 'Legacy bootstrap route anchor drifted.'}
+              [IO.File]::WriteAllText($path,$code.Replace($from,($from+[char]10+"    initialLocation: '/library',")),$utf8)
+              $helper=Join-Path $PSScriptRoot 'windows_legacy_empty_library.dart'
+              [IO.File]::WriteAllText((Join-Path $old 'lib\ci_owned_empty_library.dart'),[IO.File]::ReadAllText($helper),$utf8)
+              exit 0
+          }
+          if($PSVersionTable.PSEdition -cne 'Desktop' -or -not [Environment]::UserInteractive -or
+             [Diagnostics.Process]::GetCurrentProcess().SessionId -le 0){throw 'Exact evidence needs hosted STA desktop.'}
+          $changed=@(git -C $old diff --name-only)
+          if($changed.Count -ne 1 -or $changed[0] -cne 'lib/app/router.dart'){throw 'Legacy renderer changed outside scratch location seed.'}
+          foreach($kind in @([Environment+SpecialFolder]::ApplicationData,[Environment+SpecialFolder]::LocalApplicationData)){
+              $known=[Environment]::GetFolderPath($kind)
+              $ownerRoot=[IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\')+'\'
+              if(-not $known.StartsWith($ownerRoot,[StringComparison]::OrdinalIgnoreCase)){throw 'Runner known folder is not isolated.'}
+              foreach($folder in @('Viora','Viora.NativePreview','Viora.Native.Windows')){
+                 if(Test-Path -LiteralPath (Join-Path $known $folder)){throw 'A pre-existing Viora profile was found.'}
+              }
+          }
+          if(Get-Process -Name 'Viora','Viora.Native.Windows' -ErrorAction SilentlyContinue){throw 'Expected no other Viora process.'}
+          $control=Join-Path $env:RUNNER_TEMP 'viora-exact-empty-library-control'
+          $out=Join-Path $env:RUNNER_TEMP 'viora-matched-empty-library'
+          foreach($folder in @($control,$out)){
+              if(Test-Path -LiteralPath $folder){throw 'Proof root is not new.'}
+              [void](New-Item -ItemType Directory -Path $folder)
+          }
+          $flutterProfile=Join-Path $control 'flutter-profile'
+          $flutterTemp=Join-Path $flutterProfile 'Temp'
+          [void](New-Item -ItemType Directory -Path $flutterTemp -Force)
+          [IO.File]::WriteAllText((Join-Path $flutterTemp 'owned-empty-library'),'isolated-hosted-empty-library-v1',$utf8)
+          $flutterBuild=Join-Path $old 'build\windows\x64\runner\Release'
+          $nativeBuild=Join-Path $env:RUNNER_TEMP 'empty-library-winui'
+          Add-Type -AssemblyName System.Drawing,UIAutomationClient,UIAutomationTypes
+          Add-Type -Path @((Join-Path $base 'helpers/scripts/native/WindowsReleaseDesktop.cs'),(Join-Path $base 'helpers/scripts/native/WindowsExactPlayerHeader.cs')) -ReferencedAssemblies @('System.dll','System.Core.dll','System.Drawing.dll')
+          function Wait-Proof([Diagnostics.Process]$Owner,[string]$Label,[int]$Seconds,[scriptblock]$Read){
+              $limit=[Diagnostics.Stopwatch]::StartNew()
+              while($limit.Elapsed.TotalSeconds -lt $Seconds){
+                  $Owner.Refresh()
+                  if($Owner.HasExited){throw "Owned process exited before $Label."}
+                  $v=& $Read
+                  if($v){return $v}
+                  Start-Sleep -Milliseconds 100
+              }
+              throw "Timed out: $Label."
+          }
+          function Read-Flutter([Diagnostics.Process]$Owner,[string]$Leaf){
+              Wait-Proof $Owner $Leaf 20 {
+                  $err=Join-Path $flutterTemp 'flutter-library-error.json'
+                  if(Test-Path -LiteralPath $err){
+                     $failure=ConvertFrom-Json ([IO.File]::ReadAllText($err))
+                     throw ('Legacy UI proof: '+$failure.message)
+                  }
+                  $file=Join-Path $flutterTemp $Leaf
+                  if(Test-Path -LiteralPath $file){
+                      $v=ConvertFrom-Json ([IO.File]::ReadAllText($file))
+                      if($v.pid -ne $Owner.Id -or $v.route -cne '/library' -or $v.configured_servers -ne 2 -or -not $v.first_focused -or
+                          $v.local_picker_present){throw 'Legacy proof identity or zero-server route changed.'}
+                      return $v
+                  }
+              }
+          }
+          function Find-Window([Diagnostics.Process]$Owner,[string]$Title){
+              Wait-Proof $Owner 'exact foregroundable Viora HWND' 20 {
+                  $items=@([WindowsReleaseDesktop]::Windows() | Where-Object {
+                      [WindowsReleaseDesktop]::Owns($_,$Owner.Id) -and [WindowsReleaseDesktop]::Title($_) -ceq $Title
+                  })
+                  if($items.Count -gt 1){throw 'Ambiguous owned HWND.'}
+                  if($items.Count -eq 1){return $items[0]}
+              }
+          }
+          function Native-Peer($Root,$ControlType,[string]$Name,[int]$OwnerPid,[double]$MinimumX=0,[double]$MinimumHeight=0){
+              $when=[Windows.Automation.AndCondition]::new([Windows.Automation.Condition[]]@(
+                  [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,$ControlType),
+                  [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$Name),
+                  [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$OwnerPid),
+                  [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::IsOffscreenProperty,$false)
+              ))
+              $matches=@($Root.FindAll([Windows.Automation.TreeScope]::Descendants,$when) | Where-Object {
+                  $_.Current.BoundingRectangle.Left -ge $MinimumX -and $_.Current.BoundingRectangle.Height -ge $MinimumHeight
+              })
+              if($matches.Count -gt 1){throw "Ambiguous exact native evidence peer $Name."}
+              if($matches.Count -eq 1){return $matches[0]}
+          }
+          function Bounds($Element,[Drawing.Rectangle]$Client){
+              $r=$Element.Current.BoundingRectangle
+              if($r.IsEmpty -or $r.Left -lt $Client.Left -or $r.Top -lt $Client.Top -or $r.Right -gt $Client.Right -or
+                 $r.Bottom -gt $Client.Bottom){throw 'Native peer outside the exact client.'}
+              return [ordered]@{left=$r.Left-$Client.Left;top=$r.Top-$Client.Top;width=$r.Width;height=$r.Height}
+          }
+          function Set-ExactViewport([IntPtr]$Window,[int]$OwnerPid,[int]$Width,[int]$Height){
+              for($i=0;$i -lt 3;$i++){
+                  [WindowsExactPlayerHeader]::Resize($Window,$OwnerPid,$Width,$Height)
+                  Start-Sleep -Milliseconds 350
+                  if([WindowsExactPlayerHeader]::HasClientSize($Window,$OwnerPid,$Width,$Height)){return}
+              }
+              throw 'Exact 96-DPI client size was not accepted.'
+          }
+          function Save-Exact([IntPtr]$Window,[int]$OwnerPid,[int]$Width,[int]$Height,[string]$Name){
+              $path=Join-Path $out $Name
+              $bitmap=[WindowsExactPlayerHeader]::Capture($Window,$OwnerPid,$Width,$Height)
+              try{$bitmap.Save($path,[Drawing.Imaging.ImageFormat]::Png)}finally{$bitmap.Dispose()}
+              return (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
+          }
+          
+          $sizes=@(@{w=1600;h=900},@{w=960;h=540})
+          $proof=@()
+          $desktop=[WindowsExactPlayerHeader+CaptureDesktop]::new()
+          try {
+              $flutter=[WindowsReleaseDesktop+Launch]::new((Join-Path $flutterBuild 'Viora.exe'),$flutterBuild,$flutterProfile)
+              try{
+                  $owner=$flutter.Process
+                  $legacyReady=Read-Flutter $owner 'flutter-library-ready.json'
+                  $win=Find-Window $owner 'Viora'
+                  [void][WindowsReleaseDesktop]::ShowWindow($win,9)
+                  [void][WindowsReleaseDesktop]::SetForegroundWindow($win)
+                  Start-Sleep -Milliseconds 350
+                  foreach($size in $sizes){
+                      $label='{0}x{1}' -f $size.w,$size.h
+                      Set-ExactViewport $win $owner.Id $size.w $size.h
+                      [IO.File]::WriteAllText((Join-Path $flutterTemp ('measure-'+$label)),'1',$utf8)
+                      $metrics=Read-Flutter $owner ('flutter-library-'+$label+'.json')
+                      if($metrics.width -ne $size.w -or $metrics.height -ne $size.h -or $metrics.dpi -ne 96){throw 'Legacy viewport mismatch.'}
+                      $name='flutter-library-'+$label+'.png'
+                      $digest=Save-Exact $win $owner.Id $size.w $size.h $name
+                      $proof+=[ordered]@{app='flutter';sha=$oldSha;dpi=96;width=$size.w;height=$size.h;png=$name;sha256=$digest;metrics=$metrics;
+                          action='Real provider configuration route; not activated.'}
+                      if([Math]::Abs($metrics.gap - 24*[Math]::Max(.6,$size.w/2240.0)) -gt 2){throw 'Legacy heading gap not as expected.'}
+                      Write-Host "LEGACY_COUNT $label first_focused=1 count=2 configured_unconnected gap=$($metrics.gap) x=$($metrics.summary.left) y=$($metrics.summary.top) frame=$digest"
+                  }
+                  if(-not [WindowsReleaseDesktop]::Close($win,$owner.Id) -or -not $owner.WaitForExit(6000)){
+                      throw 'Owned legacy program did not close normally.'
+                  }
+              } finally {$flutter.Dispose()}
+          } finally {$desktop.Dispose()}
+          Write-Output 'viora_legacy_count_proof=passed'
+          '@ | Set-Content -LiteralPath 'scripts/native/CaptureOfflineLegacyCount.ps1' -Encoding utf8BOM
+          @'
+          // Evidence entry point only. The exact legacy AppShell and LibraryPage render.
+          import 'dart:async';
+          import 'dart:convert';
+          import 'dart:io';
+          import 'package:flutter/material.dart';
+          import 'package:flutter/rendering.dart' show RenderBox;
+          import 'package:flutter_riverpod/flutter_riverpod.dart';
+          import 'package:shared_preferences/shared_preferences.dart';
+          import 'app/app.dart';
+          import 'app/router.dart';
+          import 'data/config/config_store.dart';
+          import 'features/library/library_page.dart';
+          import 'main.dart' as stable;
+          import 'ui/glass/glass.dart';
+          import 'ui/widgets/buttons.dart';
+          
+          late final String _temp;
+          String _file(String leaf)=>'$_temp${Platform.pathSeparator}$leaf';
+          class _NoHttp extends HttpOverrides {
+            @override HttpClient createHttpClient(SecurityContext? context) {
+              throw StateError('The hosted zero-server Library capture makes no HTTP connections.');
+            }
+          }
+          Future<void> _write(String leaf,Map<String,Object?> record) async {
+            final tmp=await File(_file('$leaf.tmp')).writeAsString(jsonEncode(record),flush:true);
+            await tmp.rename(_file(leaf));
+          }
+          Future<void> main() async {
+            final temp=Platform.environment['TEMP'];
+            if(!Platform.isWindows||temp==null||
+                !temp.toLowerCase().endsWith(r'viora-exact-empty-library-control\flutter-profile\temp')) {
+              throw StateError('Expected disposable empty-Library fixture profile.');
+            }
+            _temp=temp;
+            if(await File(_file('owned-empty-library')).readAsString()!='isolated-hosted-empty-library-v1'){
+              throw StateError('Expected empty Library sentinel.');
+            }
+            WidgetsFlutterBinding.ensureInitialized();
+            HttpOverrides.global=_NoHttp();
+            autoCheckUpdatesOnLaunch=false;
+            ConfigStore.vault=MemoryVault();
+            await (await SharedPreferences.getInstance()).setBool('viora.window.closeToTray',false);
+            await (await SharedPreferences.getInstance()).setString('viora.config.v1', jsonEncode({
+              'deviceId':'owned-offline-count','servers':[
+                for(final name in ['Owned one','Owned two']) {'id':name,'type':'emby','name':name,'lines':[],'username':'','indexEnabled':false}
+              ]
+            }));
+            await stable.main();
+            unawaited(_observe().catchError((Object error) async {
+              await _write('flutter-library-error.json',{'pid':pid,'message':'$error'});
+            }));
+          }
+          Iterable<Element> _walk(Element root) sync* {
+            yield root;
+            final kids=<Element>[];
+            root.visitChildren(kids.add);
+            for(final child in kids) { yield* _walk(child); }
+          }
+          Map<String,double> _bounds(Element e) {
+            final box=e.findRenderObject();
+            if(box is! RenderBox||!box.hasSize) throw StateError('No actual rendered Library box.');
+            final a=box.localToGlobal(Offset.zero), b=box.localToGlobal(Offset(box.size.width,box.size.height));
+            return {'left':a.dx,'top':a.dy,'width':b.dx-a.dx,'height':b.dy-a.dy};
+          }
+          Future<void> _wait(bool Function() ok,String phase,{int seconds=18}) async {
+            final clock=Stopwatch()..start();
+            while(!ok()) {
+              if(clock.elapsed>Duration(seconds:seconds))throw StateError('Timeout: $phase');
+              await Future<void>.delayed(const Duration(milliseconds:50));
+            }
+          }
+          Element? _library() {
+            final nav=rootNavigatorKey.currentContext;
+            if(nav is! Element) return null;
+            final cfg=ProviderScope.containerOf(nav,listen:false).read(configProvider);
+            if(cfg.servers.length!=2) return null;
+            if(cfg.servers.any((s)=>s.lines.isNotEmpty||s.loggedIn)) throw StateError('Non-fixture server.');
+            return _walk(nav).where((e)=>e.widget is LibraryPage).singleOrNull;
+          }
+          Map<String,Object?> _measure(Element page) {
+            final widgets=_walk(page).toList(growable:false);
+            Element txt(String value)=>widgets.singleWhere((e)=>e.widget is Text&&(e.widget as Text).data==value);
+            final title=txt('资源库');
+            final summary=txt('2 台服务器 · 电影 0 · 剧集 0');
+            final row=txt('Owned one');
+            final box=summary.findRenderObject()! as RenderBox;
+            final titleBox=title.findRenderObject()! as RenderBox;
+            final gap=box.localToGlobal(Offset.zero).dx-titleBox.localToGlobal(Offset(titleBox.size.width,0)).dx;
+            final scroll=Scrollable.of(row).position.pixels;
+            if(scroll.abs()>1)throw StateError('Mismatched scrolled fixture.');
+            return {'first_focused':Focus.of(row).hasPrimaryFocus || Focus.of(row).hasFocus,
+              'gap':gap,'title':_bounds(title),'summary':_bounds(summary),'local_picker_present':false,'configured_servers':2};
+          }
+          Future<void> _observe() async {
+            await _wait(()=>_library()!=null,'view /library mounted');
+            await WidgetsBinding.instance.endOfFrame.timeout(const Duration(seconds:4));
+            final first = _walk(_library()!).singleWhere((e)=>e.widget is Text&&(e.widget as Text).data=='Owned one');
+            Focus.of(first).requestFocus();
+            await _wait(()=>Focus.of(first).hasFocus,'first owned server focused');
+            await _write('flutter-library-ready.json',{'pid':pid,'route':'/library',..._measure(_library()!)});
+            for(final size in [(1600,900),(960,540)]) {
+              final label='${size.$1}x${size.$2}';
+              await _wait(()=>File(_file('measure-$label')).existsSync(),'capture $label');
+              await _wait((){
+                final view=WidgetsBinding.instance.platformDispatcher.implicitView;
+                return view!=null&&view.devicePixelRatio==1&&view.physicalSize==Size(size.$1.toDouble(),size.$2.toDouble());
+              },'Dart view $label at 96 DPI',seconds:8);
+              await WidgetsBinding.instance.endOfFrame.timeout(const Duration(seconds:4));
+              await _write('flutter-library-$label.json',{'pid':pid,'route':'/library','width':size.$1,'height':size.$2,
+                'dpi':96,..._measure(_library()!)});
+            }
+          }
+          '@ | Set-Content -LiteralPath 'scripts/native/windows_legacy_empty_library.dart' -Encoding utf8BOM
+      - name: Seed only the legacy scratch startup location
+        shell: pwsh
+        run: |
+          & ./scripts/native/CaptureOfflineLegacyCount.ps1 -Phase PrepareLegacy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build the exact original Flutter Library renderer
+        shell: pwsh
+        working-directory: legacy-reference
+        run: |
+          flutter pub get --enforce-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          flutter build windows --release --no-pub --target lib/ci_owned_empty_library.dart
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Measure exact published Library renderer with two isolated synthetic server records
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureOfflineLegacyCount.ps1 -Phase Capture | Tee-Object -Variable proof
+          if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+          if (@($proof | Where-Object { $_ -ceq 'viora_legacy_count_proof=passed' }).Count -ne 1){throw 'Incomplete legacy proof.'}
