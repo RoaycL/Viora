@@ -9,7 +9,7 @@ if ($PSVersionTable.PSEdition -cne 'Desktop' -or -not [Environment]::UserInterac
     (Get-Process -Id $PID).SessionId -le 0 -or
     $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
     $env:RUNNER_OS -cne 'Windows' -or $env:GITHUB_REPOSITORY -cne 'RoaycL/Viora' -or
-    $env:GITHUB_REF -cne 'refs/heads/native/proof-empty-home-observer-093b96a' -or
+    $env:GITHUB_REF -cne 'refs/heads/native/proof-home-hitgrid-1e128ed' -or
     $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_JOB -cne 'exact-empty-home') {
     throw 'Exact empty Home capture is only for the isolated hosted parity branch.'
 }
@@ -38,7 +38,7 @@ Add-Type -AssemblyName System.Drawing,UIAutomationClient,UIAutomationTypes
 $nativeTitle = 'Viora ' + [char]0x00b7 + ' ' + (-join @([char]0x539f, [char]0x751f, [char]0x9884, [char]0x89c8))
 $apps = @(
     @{ Name='flutter'; Build=$StableBuild; Exe='Viora.exe'; Title='Viora'; Commit='bff4dbf6e10d79bee4f220e919477af76dce3feb' },
-    @{ Name='winui'; Build=$NativeBuild; Exe='Viora.Native.Windows.exe'; Title=$nativeTitle; Commit='093b96afa1985cc4ee95fb125e117ae713334e88' }
+    @{ Name='winui'; Build=$NativeBuild; Exe='Viora.Native.Windows.exe'; Title=$nativeTitle; Commit='1e128ed621ce06fd4608752d96f1e0fb39a414cd' }
 )
 
 $ae = [Windows.Automation.AutomationElement]
@@ -113,22 +113,31 @@ function Evidence([string]$phase, $size, $window, $owner, $app, $origin, $box, $
     return $row
 }
 function Mouse-Only($window,$owner,$origin,$box,$size,$peer) {
-    $point=[Drawing.Point]::new([int]($box.Left+$box.Width*0.80),[int]($box.Top+$box.Height/2))
-    if ($point.X -lt ($origin.X + 8) -or $point.X -ge ($origin.X + $size.w - 8) -or
-        $point.Y -lt ($origin.Y + 8) -or $point.Y -ge ($origin.Y + $size.h - 8) -or
-        -not [WindowsReleaseDesktop]::OwnsLibraryPoint($window,$owner.Id,$point.X,$point.Y)) {
-        throw 'Button center is not in the owned exact full client.'
-    }
-    # The expanded rail overlaps part of the CTA. Verify UIA point ownership
-    # past its edge, not just Win32 ownership of the containing HWND.
-    $hit=$ae::FromPoint([Windows.Point]::new($point.X,$point.Y))
+    $point=$null
     $mine=($peer.GetRuntimeId() -join ',')
-    for ($depth=0; $null -ne $hit -and ($hit.GetRuntimeId() -join ',') -cne $mine -and $depth -lt 16; $depth++) {
-        $hit=[Windows.Automation.TreeWalker]::RawViewWalker.GetParent($hit)
+    $observed=@{}
+    foreach ($yr in @(0.50,0.35,0.65)) {
+        foreach ($xr in @(0.5,0.65,0.75,0.85,0.90,0.94,0.30,0.10)) {
+            $px=[int]($box.Left+$xr*$box.Width)
+            $py=[int]($box.Top+$yr*$box.Height)
+            if ($px -lt ($origin.X+8) -or $px -ge ($origin.X+$size.w-8) -or $py -lt ($origin.Y+8) -or $py -ge ($origin.Y+$size.h-8) -or
+                -not [WindowsReleaseDesktop]::OwnsLibraryPoint($window,$owner.Id,$px,$py)) {continue}
+            $hit=$ae::FromPoint([Windows.Point]::new($px,$py))
+            if($null -eq $hit){continue}
+            $observed[($hit.Current.ControlType.ProgrammaticName + '/' + $hit.Current.Name)] = $true
+            for($depth=0; $null -ne $hit -and $depth -lt 32; $depth++){
+                if($hit.Current.ProcessId -ne $owner.Id){break}
+                if(($hit.GetRuntimeId() -join ',') -ceq $mine){
+                    $point=[Drawing.Point]::new($px,$py);break
+                }
+                $hit=[Windows.Automation.TreeWalker]::RawViewWalker.GetParent($hit)
+            }
+            if($null -ne $point){break}
+        }
+        if($null -ne $point){break}
     }
-    if ($null -eq $hit -or $hit.Current.ProcessId -ne $owner.Id -or ($hit.GetRuntimeId() -join ',') -cne $mine) {
-        throw ("Actual screen point is not owned by the exact accessible button: " + $peer.Current.Name)
-    }
+    if($null -eq $point){throw ("No owned button hit across bounded interior grid for " + $peer.Current.Name + ' box=' + $box + ' hits=' + ($observed.Keys -join ';'))}
+    Write-Host ("VIORA_EXACT_HIT: " + $peer.Current.Name + ' local=' + ($point.X-$origin.X) + ',' + ($point.Y-$origin.Y))
     [WindowsReleaseDesktop]::HomeProofMove($window,$owner.Id,$point.X,$point.Y)
     $null=Wait-Probe $owner 'exact real mouse-only screen position' {
         [WindowsReleaseDesktop]::HomeProofCursorEquals($point.X,$point.Y)
