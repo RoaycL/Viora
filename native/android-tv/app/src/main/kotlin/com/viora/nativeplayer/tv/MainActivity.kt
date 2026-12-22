@@ -282,7 +282,13 @@ class MainActivity : ComponentActivity() {
                 setText(label(page))
                 isAllCaps = false
                 isFocusable = true
-                setBackgroundResource(R.drawable.home_tab)
+                if (page == TvShellPage.SEARCH) {
+                    setBackgroundResource(R.drawable.home_tab)
+                } else {
+                    backgroundTintList = null
+                    setBackgroundResource(R.drawable.home_section_tab)
+                    setTextColor(getColorStateList(R.color.home_section_tab_text))
+                }
                 setMinWidth(0)
                 minimumWidth = 0
                 setOnClickListener { selectTabContent(page) }
@@ -369,7 +375,7 @@ class MainActivity : ComponentActivity() {
         selection = page
         tabs.forEach { (key, view) ->
             view.isSelected = key == page
-            view.setTextColor(if (key == page) -1 else 0xC7FFFFFF.toInt())
+            if (key == TvShellPage.SEARCH) view.setTextColor(if (key == page) -1 else 0xC7FFFFFF.toInt())
         }
         findViewById<TextView>(R.id.home_title).setText(if (page == TvShellPage.HOME) R.string.title else label(page))
         findViewById<View>(R.id.home_actions).visibility = if (page == TvShellPage.HOME) View.VISIBLE else View.GONE
