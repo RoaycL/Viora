@@ -1,0 +1,50 @@
+name: Validate native profile policy projection
+on:
+  push:
+    branches: [proof/dec23-policy-projection]
+permissions:
+  contents: read
+jobs:
+  projection:
+    if: github.repository == 'RoaycL/Viora' && github.ref == 'refs/heads/proof/dec23-policy-projection'
+    timeout-minutes: 9
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: 97ea9e1331681987e3c4a4e1785eaa92c2871a9c
+          path: product
+          persist-credentials: false
+      - name: Build the clean Rust-only candidate tree and exercise synthetic profiles
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git -C product rev-parse HEAD)" = 97ea9e1331681987e3c4a4e1785eaa92c2871a9c
+          test -z "$(git -C product status --porcelain)"
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+          cd product
+          mkdir -p native/core/src/profile_policy
+          install -m644 ../native/core/src/profile_policy.rs native/core/src/profile_policy.rs
+          install -m644 ../native/core/src/profile_policy/tests.rs native/core/src/profile_policy/tests.rs
+          # Add one module declaration without reformatting unrelated production files.
+          sed -i '/^pub mod progress;$/i pub mod profile_policy;' native/core/src/lib.rs
+          test "$(grep -cx '^pub mod profile_policy;$' native/core/src/lib.rs)" = 1
+          rustfmt +1.100.1 --edition 2021 native/core/src/profile_policy.rs
+          git add -- native/core/src/profile_policy.rs native/core/src/profile_policy/tests.rs native/core/src/lib.rs
+          test "$(git diff --cached --name-only | wc -l)" = 3
+          git diff --cached --check
+          tree=$(git write-tree)
+          cargo +1.100.1 test --offline --locked --release --manifest-path native/core/Cargo.toml --lib > "$RUNNER_TEMP/projection-tests.txt"
+          grep '^test profile_policy::tests::' "$RUNNER_TEMP/projection-tests.txt"
+          grep '^test result: ok\.' "$RUNNER_TEMP/projection-tests.txt"
+          test "$(grep -c '^test profile_policy::tests::.* \.\.\. ok$' "$RUNNER_TEMP/projection-tests.txt")" = 4
+          test "$tree" = "$(git write-tree)"
+          test -z "$(git diff --name-only)"
+          printf 'POLICY_TEST_TREE=%s\n' "$tree"
+          # Publish only the two new non-secret source modules, for byte-identical promotion.
+          for f in native/core/src/profile_policy.rs native/core/src/profile_policy/tests.rs; do
+            printf 'FORMATTED_B64[%s]=' "$f"; base64 -w0 "$f"; echo
+          done
