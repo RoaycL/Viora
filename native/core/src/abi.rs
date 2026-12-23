@@ -4,6 +4,8 @@
 use crate::{local_resume_ms, seek_ms};
 use std::ffi::c_void;
 
+mod restricted;
+
 #[no_mangle]
 pub extern "C" fn viora_abi_version() -> u32 {
     1
@@ -453,7 +455,7 @@ pub unsafe extern "C" fn viora_items_target_v1(
             prefix_len,
             target,
             capacity,
-            ProviderTarget::Items(user_id, library_id, offset),
+            ProviderTarget::Items(user_id, library_id, offset, None),
         )
     }
 }
@@ -791,7 +793,7 @@ enum ProviderTarget<'a> {
     Discovery,
     Login,
     Views(&'a str),
-    Items(&'a str, &'a str, i32),
+    Items(&'a str, &'a str, i32, Option<&'static str>),
     HomeArtwork(&'a str, &'a str, crate::emby_requests::HomeArtwork),
     PlaybackInfo(&'a str, &'a str),
     PlaybackMetadata(&'a str, &'a str),
@@ -847,14 +849,14 @@ unsafe fn copy_provider_target(
             .login()
             .check(&endpoint)
             .map(|wire| wire.target.clone()),
-        ProviderTarget::Items(user, library, offset) => endpoint
+        ProviderTarget::Items(user, library, offset, cap) => endpoint
             .account(
                 "0000000000000000000000000000000000000000000000000000000000000000",
                 user,
             )
             .and_then(|account| {
                 account
-                    .items(library, offset, None)?
+                    .items(library, offset, cap)?
                     .check(&account)
                     .map(|wire| wire.target.clone())
             }),

@@ -176,11 +176,13 @@ impl PolicyGate {
         binding: Binding,
     ) -> Result<Option<&'static str>, PolicyError> {
         let r = self.rules(grant, binding)?;
-        Ok(r.enabled.then_some(match r.max_age {
-            7 => "G",
-            12 => "PG",
-            _ => "PG-13",
-        }))
+        if r.enabled {
+            restricted_cap(r.max_age)
+                .map(Some)
+                .ok_or(PolicyError::InvalidProjection)
+        } else {
+            Ok(None)
+        }
     }
     /// Only for a successful validated Movie/Series page. The host separately
     /// binds server/account/response identity, JSON, order, and echoed StartIndex.
@@ -249,21 +251,34 @@ impl Visibility {
 
 // Pinned old app_config.dart ratingAge. A stricter projection rejects malformed
 // fields rather than letting them silently turn into an unrestricted profile.
-fn rating_age(input: &str) -> Option<u8> {
-    let s = input
+pub(crate) fn restricted_cap(age: u8) -> Option<&'static str> {
+    match age {
+        7 => Some("G"),
+        12 => Some("PG"),
+        16 => Some("PG-13"),
+        _ => None,
+    }
+}
+
+fn normalized(input: &str) -> String {
+    input
         .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
         .to_uppercase()
-        .replace(' ', "");
+        .replace(' ', "")
+}
+fn without_region(s: &str) -> &str {
     let bytes = s.as_bytes();
-    let r = if bytes.len() > 3
+    if bytes.len() > 3
         && bytes[2] == b'-'
         && bytes[..2].iter().all(u8::is_ascii_uppercase)
         && !matches!(&bytes[..2], b"TV" | b"PG" | b"NC")
     {
         &s[3..]
     } else {
-        &s
-    };
+        s
+    }
+}
+fn named_age(r: &str) -> Option<u8> {
     Some(match r {
         "G" | "TV-Y" | "TV-G" | "U" | "ALL" | "E" | "APPROVED" => 0,
         "TV-Y7" | "TV-Y7-FV" => 7,
@@ -272,14 +287,106 @@ fn rating_age(input: &str) -> Option<u8> {
         "M" | "MA15+" => 15,
         "R" | "TV-MA" => 17,
         "NC-17" | "X" | "XXX" | "AO" | "R18" | "R18+" | "R-18" => 18,
-        _ => {
-            let tail = &r.as_bytes()[r.as_bytes().iter().position(u8::is_ascii_digit)?..];
-            let first = tail[0] - b'0';
+        _ => return None,
+    })
+}
+fn rating_age(input: &str) -> Option<u8> {
+    let text = normalized(input);
+    let r = without_region(&text);
+    named_age(r).or_else(|| {
+        let tail = &r.as_bytes()[r.as_bytes().iter().position(u8::is_ascii_digit)?..];
+        let first = tail[0] - b'0';
+        Some(
             tail.get(1)
                 .filter(|c| c.is_ascii_digit())
-                .map_or(first, |c| first * 10 + (c - b'0'))
-        }
+                .map_or(first, |c| first * 10 + (c - b'0')),
+        )
     })
+}
+
+/// A tightening-only wire projection: never trust incidental digits from a mixed
+/// label as a child's minimum age. Old stored-profile behavior stays unchanged.
+pub(crate) fn restricted_visible(
+    age: u8,
+    block_unrated: bool,
+    input: Option<&str>,
+) -> Result<bool, ()> {
+    restricted_cap(age).ok_or(())?;
+    let Some(input) = input else {
+        return Ok(!block_unrated);
+    };
+    if input.len() > 256 || input.chars().any(char::is_control) {
+        return Err(());
+    }
+    // A provider-supplied nonempty label is not an explicit "unrated" declaration.
+    // Fold ASCII case only, and trim outer ASCII spaces, not arbitrary invisible
+    // Unicode or embedded characters. Unknown classifications are never low ratings.
+    let text = input.trim_matches(' ').to_ascii_uppercase();
+    if matches!(
+        text.as_str(),
+        "" | "NR" | "UNRATED" | "NOT RATED" | "NOTRATED"
+    ) {
+        return Ok(!block_unrated);
+    }
+    // A namespace is not interchangeable with the unqualified vocabulary: in
+    // particular a regional "M" must never inherit a guessed minimum age.
+    let regional = text.split_once('-').filter(|(region, _)| {
+        region.len() == 2
+            && region.bytes().all(|b| b.is_ascii_uppercase())
+            && !matches!(*region, "TV" | "PG" | "NC")
+    });
+    // FSK has its own five-element vocabulary. Prefix removal must never route
+    // into the generic age parser, e.g. FSK-2 or FSK-07+ is not a classification.
+    let fsk = |code: &str| match code {
+        "0" => Some(0),
+        "6" => Some(6),
+        "12" => Some(12),
+        "16" => Some(16),
+        "18" => Some(18),
+        _ => None,
+    };
+    // Unqualified marks use only the explicit movie/TV vocabulary below. Old
+    // E/APPROVED/ALL/M/UC are ambiguous, not verified minimum-age labels.
+    let movie_tv = |code: &str| match code {
+        "G" | "PG" | "PG-13" | "R" | "NC-17" | "TV-Y" | "TV-Y7" | "TV-Y7-FV" | "TV-G" | "TV-PG"
+        | "TV-14" | "TV-MA" => named_age(code),
+        _ => None,
+    };
+    let min = if let Some((region, code)) = regional {
+        match (region, code) {
+            ("US", _) => movie_tv(code),
+            ("GB", "U" | "PG") => named_age(code),
+            ("GB", "12") => Some(12),
+            ("GB", "15") => Some(15),
+            ("GB", "18") => Some(18),
+            ("DE", _) => fsk(code.strip_prefix("FSK-").unwrap_or(code)),
+            ("JP", "G") => Some(0),
+            ("JP", "PG12") => Some(12),
+            ("JP", "R15+") => Some(15),
+            ("JP", "R18+") => Some(18),
+            _ => None,
+        }
+    } else if let Some(code) = text.strip_prefix("FSK-") {
+        fsk(code)
+    } else {
+        movie_tv(&text).or_else(|| {
+            let numeric = text.strip_suffix('+').unwrap_or(&text);
+            // Canonical unqualified age: 0..99, optionally '+', no leading zero.
+            if (1..=2).contains(&numeric.len())
+                && (numeric.len() == 1 || !numeric.starts_with('0'))
+                && numeric.bytes().all(|b| b.is_ascii_digit())
+            {
+                numeric.parse::<u8>().ok()
+            } else {
+                None
+            }
+        })
+    };
+    match min {
+        Some(value) => Ok(value <= age),
+        None if text.chars().any(char::is_numeric) => Err(()),
+        None => Ok(false),
+    }
 }
 
 #[cfg(test)]
