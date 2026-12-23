@@ -58,7 +58,7 @@ $before=@'
             Start-Sleep -Milliseconds ([WindowsReleaseDesktop]::SettleDouble())
             $null=[WindowsReleaseDesktop]::ClickRedPicture($player,$appPid,2)
             $null=Wait-For 'fullscreen in the same HWND prior to real Escape' 3000 {Get-Control $playerUi $button '退出全屏' $id}
-            [WindowsReleaseDesktop]::Key($player,$appPid,0x1b)
+            [WindowsReleaseDesktop]::EscapeFullscreen($player,$appPid)
             $null=Wait-For 'same restored foreground local paused red picture after Escape' 4000 {
                 (Get-Control $playerUi $button '全屏' $id) -and [WindowsReleaseDesktop]::SamePicture([WindowsReleaseDesktop]::PictureGeometry($player,$appPid),$original) -and
                 [WindowsReleaseDesktop]::OwnsLibraryKeyboard($player,$appPid) -and [WindowsReleaseDesktop]::Color($player,$appPid,'R')
@@ -74,7 +74,17 @@ $before=@'
             if(($hit.GetRuntimeId() -join ',') -ceq ($slider.GetRuntimeId() -join ',')){$own=$true;break}
             $hit=[Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($hit)
         }
-        if(!$own){throw 'No clicks sent: UIA point does not belong to the exact native timeline.'}
+        if(!$own) {
+            # Some hosted XAML panes provide no point-specific UIA peer. Require an owned
+            # point inside only this visible slider, the native HWND and an actual seek.
+            $raw=[Windows.Automation.AutomationElement]::FromPoint([Windows.Point]::new($x,$y))
+            if(!$raw -or $raw.Current.ProcessId -ne $appPid -or $raw.Current.ControlType.ProgrammaticName -notin @('ControlType.Pane','ControlType.Window','ControlType.Custom') -or
+                $s.Width -lt 150 -or $s.Height -lt 8 -or ![WindowsReleaseDesktop]::OwnsLibraryPoint($player,$appPid,$x,$y)){throw 'Unowned or conflicting slider point; no clicks sent.'}
+            $ranges=@($playerUi.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Slider)) | Where-Object {
+                !$_.Current.IsOffscreen -and $_.Current.IsEnabled -and $_.Current.BoundingRectangle.Contains([Windows.Point]::new($x,$y))
+            })
+            if($ranges.Count -ne 1 -or ($ranges[0].GetRuntimeId() -join ',') -cne ($slider.GetRuntimeId() -join ',')){throw 'Exact owned timeline is not unique.'}
+        }
         $rv=$slider.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern)
         $v0=$rv.Current.Value
         [WindowsReleaseDesktop]::PointAtLibraryRow($player,$appPid,$x,$y)
@@ -84,8 +94,31 @@ $before=@'
         [WindowsReleaseDesktop]::ClickLibraryRow($player,$appPid,$x,$y)
         Start-Sleep -Milliseconds ([WindowsReleaseDesktop]::SettleDouble())
         $v1=$rv.Current.Value
-        if([Math]::Abs($v0-$v1) -lt 100 -or !(Get-Control $playerUi $button '全屏' $id) -or ![WindowsReleaseDesktop]::SamePicture([WindowsReleaseDesktop]::PictureGeometry($player,$appPid),$original)){throw "Owned timeline control double-click was not independent: $v0 -> $v1."}
+        if([Math]::Abs($v0-$v1) -lt 100 -or [Math]::Abs($v1 / $rv.Current.Maximum - .5) -gt .12 -or !(Get-Control $playerUi $button '全屏' $id) -or ![WindowsReleaseDesktop]::SamePicture([WindowsReleaseDesktop]::PictureGeometry($player,$appPid),$original)){throw "Owned timeline control double-click was not independent: $v0 -> $v1."}
         Write-Host "PICTURE_CONTROL role=$role timeline_ms=$v0->$v1 window_restored=yes"
+        # Open only the caption menu through the normal control. This owned silent fixture
+        # has no subtitle track; its disabled row distinguishes a real popup from a tooltip.
+        $cap=Get-Control $playerUi $button '字幕' 'VioraLocalCaptions'
+        if(!$cap){throw 'Missing native captions button.'}
+        [WindowsReleaseDesktop]::Key($player,$appPid,0x38)
+        Wait-Color 'R' 3500
+        Activate-Button 'owned captions menu' $player $cap
+        function Get-OwnedNoCaptions {
+            $nameCond=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'当前没有字幕轨道')
+            $pidCond=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$appPid)
+            $roots=[Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children,$pidCond)
+            $owned=@(foreach($root in $roots){foreach($el in $root.FindAll([Windows.Automation.TreeScope]::Descendants,$nameCond)){if(!$el.Current.IsOffscreen -and $el.Current.ProcessId -eq $appPid){$el}}})
+            if($owned.Count -gt 1){throw 'Ambiguous menu identity.'}
+            if($owned.Count -eq 1 -and !$owned[0].Current.IsEnabled){return $owned[0]}
+        }
+        $menu=Wait-For 'actual disabled owned caption menu item' 3500 {Get-OwnedNoCaptions}
+        if(!$menu){throw 'Missing caption menu negative control.'}
+        $null=[WindowsReleaseDesktop]::ClickRedPicture($player,$appPid,2)
+        Start-Sleep -Milliseconds ([WindowsReleaseDesktop]::SettleDouble())
+        if((Get-OwnedNoCaptions) -or !(Get-Control $playerUi $button '全屏' $id) -or !(Get-Control $playerUi $button '播放' 'VioraLocalPlay') -or ![WindowsReleaseDesktop]::SamePicture([WindowsReleaseDesktop]::PictureGeometry($player,$appPid),$original)){
+            throw 'Menu light-dismiss leaked picture fullscreen or failed to dismiss.'
+        }
+        Write-Host "PICTURE_MENU role=$role owned_disabled_caption_row=yes dismissed=yes underlying_fullscreen=no"
         Write-Output 'viora_picture_double_observed=passed'
 '@
 $methods=@'
@@ -98,16 +131,32 @@ $methods=@'
         return new[]{p.X,p.Y,c.Right-c.Left,c.Bottom-c.Top};
     }
     public static bool SamePicture(int[] a,int[] b) {return a.Length==4&&b.Length==4&&a[0]==b[0]&&a[1]==b[1]&&a[2]==b[2]&&a[3]==b[3];}
+    public static void EscapeFullscreen(IntPtr w,int pid)
+    {
+        if (!ExactPrimaryClient(PictureGeometry(w,pid)))throw new InvalidOperationException("Only the owned fullscreen player accepts Escape.");
+        SendKey(w,pid,IntPtr.Zero,0x1b);
+    }
     public static bool ExactPrimaryClient(int[] g) {return g.Length==4&&g[0]==0&&g[1]==0&&g[2]==GetSystemMetrics(0)&&g[3]==GetSystemMetrics(1);}
     public static string ClickRedPicture(IntPtr window,int pid,int count)
     {
         if(count!=1&&count!=2)throw new ArgumentOutOfRangeException("count");
         var g=PictureGeometry(window,pid);
-        var x=g[0]+g[2]*54/100;var y=g[1]+g[3]*46/100;
+        int x=0,y=0; bool found=false;
+        IntPtr dc=GetDC(IntPtr.Zero);
+        if(dc==IntPtr.Zero)throw new InvalidOperationException("Cannot sample target.");
+        try{
+          foreach (var xp in new[]{38,62,50}) { foreach (var yp in new[]{38,62,50}) {
+            var tx=g[0]+g[2]*xp/100;var ty=g[1]+g[3]*yp/100;
+            if(!OwnsLibraryPoint(window,pid,tx,ty))continue;
+            uint c=GetPixel(dc,tx,ty);
+            if(c!=uint.MaxValue&&MatchesFixturePixel('R',c&255,(c>>8)&255,(c>>16)&255)){ x=tx;y=ty;found=true;break; }
+          } if(found)break; }
+        }finally{ReleaseDC(IntPtr.Zero,dc);}
+        if(!found)throw new InvalidOperationException("No verified red target among known frame locations.");
         if(!OwnsLibraryPoint(window,pid,x,y)||!Color(window,pid,'R'))throw new InvalidOperationException("Expected owned red playing surface.");
         PointAtLibraryRow(window,pid,x,y);
         System.Threading.Thread.Sleep(100);
-        IntPtr dc=GetDC(IntPtr.Zero); uint px;
+        dc=GetDC(IntPtr.Zero); uint px;
         if(dc==IntPtr.Zero)throw new InvalidOperationException("Cannot sample owned point.");
         try{px=GetPixel(dc,x,y);}finally{ReleaseDC(IntPtr.Zero,dc);}
         if(!MatchesFixturePixel('R',px&255,(px>>8)&255,(px>>16)&255))throw new InvalidOperationException("Click point was not unobstructed decoded red picture.");
