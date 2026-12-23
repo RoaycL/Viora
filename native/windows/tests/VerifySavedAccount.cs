@@ -326,8 +326,8 @@ try {
             await Reject(()=>Task.Run(()=>auth.BeginItems(staleIntent,lease)),Reason.Changed);
             var applicable=auth.CaptureItems(itemView,shelf);
             await Reject(()=>Task.Run(()=>auth.BeginItems(applicable,lease with {Library=list[1]})),Reason.PolicyUnavailable);
-            using var expired=new CancellationTokenSource();expired.Cancel();
-            await Reject(()=>Task.Run(()=>auth.BeginItems(applicable,lease with {Changed=expired.Token})),Reason.PolicyUnavailable);
+            using var revokedSelection=new CancellationTokenSource();revokedSelection.Cancel();
+            await Reject(()=>Task.Run(()=>auth.BeginItems(applicable,lease with {Changed=revokedSelection.Token})),Reason.PolicyUnavailable);
         } finally {itemRelease.TrySetResult();}
         var first=await inProgress;Check(first is {Start:0,Total:3,HasMore:true} && first.Rows.Count==2 && first.Rows[0].Id=="一" && first.Rows[1].Id=="二" &&
             first.Rows[0].Title==first.Rows[1].Title && first.Rows[1].Kind=="Series" && auth.Owns(cursor,first.Rows[0]),"short page, same labels, exact identities");
