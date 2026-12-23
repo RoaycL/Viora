@@ -1,12 +1,12 @@
-name: Saved-source session contract (owned TLS)
+name: Saved-source login and stable device identity
 on:
   push:
     branches: [proof/dec23-saved-public-info]
-    paths: [.github/workflows/dec23-saved-account-contract.yml]
+    paths: [.github/workflows/dec23-saved-account-contract.yml, scripts/native/TestSavedLogin.ps1, scripts/native/OwnedSignInTls.cs]
 permissions:
   contents: read
 env:
-  PRODUCT: dc02f88346302e6c8a547931da524ff871d81637
+  PRODUCT: 1314891db1de34f0dd78cc3681a4e2105aac2d5a
   DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
   DOTNET_CLI_TELEMETRY_OPTOUT: '1'
 jobs:
@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          ref: dc02f88346302e6c8a547931da524ff871d81637
+          ref: 1314891db1de34f0dd78cc3681a4e2105aac2d5a
           persist-credentials: false
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
         with:
@@ -66,32 +66,75 @@ jobs:
           # The generated trust paths apply only to this subprocess; nothing mutates OS or user trust.
           "${isolated[@]}" "SSL_CERT_FILE=$scratch/trust.pem" "SSL_CERT_DIR=$scratch/empty" \
             "$dotnet_bin" run -c Release --no-restore --file "$fixture" -- "$scratch" "$native" | tee smoke.log
-          test "$(grep -Fxc 'SAVED_ACCOUNT_CONTRACT_PASS: explicit Rust-planned Emby/Jellyfin POST, synthetic HTTPS only, typed errors, no automatic requests, cancel/switch/logout/changed source, no durable secrets' smoke.log)" = 1
-  ordinary-windows-release:
-    if: github.repository == 'RoaycL/Viora' && github.ref == 'refs/heads/proof/dec23-saved-public-info'
+          test "$(grep -Fxc 'SAVED_ACCOUNT_CONTRACT_PASS: explicit Rust-planned Emby/Jellyfin POST, synthetic HTTPS only, typed errors, no automatic requests, cancel/switch/logout/changed source, stable scoped installation identity, no durable secrets' smoke.log)" = 1
+  windows-library-proof:
+    if: github.repository == 'RoaycL/Viora' && github.ref == 'refs/heads/proof/dec23-saved-public-info' && github.event_name == 'push'
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        width: [960, 1600]
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      VIORA_DRAFT_FOCUS_PROOF: candidate
+      VIORA_PROOF_WIDTH: ${{ matrix.width }}
+      VIORA_FOCUS_PRODUCT: 1314891db1de34f0dd78cc3681a4e2105aac2d5a
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          ref: dc02f88346302e6c8a547931da524ff871d81637
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: 1314891db1de34f0dd78cc3681a4e2105aac2d5a
+          path: winui-candidate
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: 89a1c444da4b35748e3f425773a04c6bb934c3f2
+          path: library-tools
           persist-credentials: false
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
         with:
           dotnet-version: '10.0.405'
-      - name: Compile clean ordinary WinUI Release including the account contract
+      - name: Compile exact ordinary Windows Release candidate
+        id: stage
         shell: pwsh
+        working-directory: winui-candidate
         run: |
           $ErrorActionPreference='Stop'
-          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or (git rev-parse HEAD).Trim() -cne $env:PRODUCT -or @(git status --porcelain).Count -ne 0) { throw 'Expected clean hosted product revision.' }
-          dotnet new globaljson --sdk-version 10.0.405 --roll-forward disable
-          if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
+              (git rev-parse HEAD).Trim() -cne $env:VIORA_FOCUS_PRODUCT -or
+              @(git status --porcelain).Count -ne 0) { throw 'Expected unmodified exact candidate.' }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup toolchain install 1.100.1 --profile minimal
-          if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
-          if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
-          dotnet build native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64
-          if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
-          $files=@(Get-ChildItem -LiteralPath native/windows/bin -Recurse -File -Filter Viora.Native.Windows.dll | Where-Object FullName -match 'Release')
-          if ($files.Count -ne 1 -or !([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($files[0].FullName))).Contains('NativeSavedAccount')) { throw 'No single ordinary Release application assembly containing the contract.' }
-          'SAVED_ACCOUNT_WINDOWS_COMPILED'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --file native/windows/tests/VerifyProviderDrafts.cs -- native/core/target/release/viora_core.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --file native/windows/tests/VerifyNativePublicProbe.cs -- native/core/target/release/viora_core.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = Join-Path $env:RUNNER_TEMP 'viora-native'
+          if (Test-Path -LiteralPath $out) { throw 'Expected new temporary output.' }
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows $out --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- $out 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($report -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Unverified staged Windows candidate.' }
+          "tree_sha256=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
+      - name: Verify endpoint persistence and validation in normal editor
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference='Stop'
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/TestSavedLogin.ps1 | Tee-Object -Variable proof
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $h = if ($env:VIORA_PROOF_WIDTH -eq '960') {540} else {900}
+          if (@($proof | Where-Object { $_ -ceq "DRAFT_LOGIN_PASS ${env:VIORA_PROOF_WIDTH}x$h" }).Count -ne 1){throw 'Missing exact completed UI proof.'}
