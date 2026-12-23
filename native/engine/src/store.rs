@@ -1,0 +1,604 @@
+//! Local storage: one SQLite file per install. Servers, settings, local
+//! play times and unsent stop reports. Passwords and tokens never land here;
+//! they stay in the platform credential store (Windows Credential Manager,
+//! Android Keystore) and are handed to `ServerAccount::restore`.
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::models::ServerKind;
+use crate::Error;
+
+/// Local play times kept per install, like the stable app.
+const HISTORY_LIMIT: i64 = 500;
+
+const SCHEMA: &[&str] = &[
+    // 1
+    "CREATE TABLE servers (
+        id TEXT PRIMARY KEY,
+        position INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        lines TEXT NOT NULL,
+        active_line_id TEXT,
+        username TEXT NOT NULL,
+        user_id TEXT,
+        user_agent TEXT,
+        adult INTEGER NOT NULL,
+        aggregate INTEGER NOT NULL,
+        index_enabled INTEGER NOT NULL,
+        note TEXT,
+        last_access_ms INTEGER,
+        movie_count INTEGER,
+        series_count INTEGER
+    );
+    CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE play_history (
+        account TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        played_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (account, item_id)
+    );
+    CREATE INDEX play_history_time ON play_history (played_at_ms);
+    CREATE TABLE pending_reports (
+        account TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        server_id TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        position_ms INTEGER NOT NULL,
+        at_ms INTEGER NOT NULL,
+        play_session_id TEXT,
+        PRIMARY KEY (account, item_id)
+    );",
+];
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct ServerLine {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub proxied: bool,
+    pub latency_ms: Option<i32>,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct ServerRecord {
+    pub id: String,
+    pub kind: ServerKind,
+    pub name: String,
+    pub lines: Vec<ServerLine>,
+    /// None = pick the fastest line.
+    pub active_line_id: Option<String>,
+    pub username: String,
+    pub user_id: Option<String>,
+    pub user_agent: Option<String>,
+    pub adult: bool,
+    pub aggregate: bool,
+    pub index_enabled: bool,
+    pub note: Option<String>,
+    pub last_access_ms: Option<i64>,
+    pub movie_count: Option<i32>,
+    pub series_count: Option<i32>,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct PendingReport {
+    pub server_id: String,
+    /// `account_scope` of the account that played; another account never resends it.
+    pub account: String,
+    pub item_id: String,
+    pub source_id: String,
+    pub position_ms: i64,
+    pub at_ms: i64,
+    pub play_session_id: Option<String>,
+}
+
+/// A secret the old app kept. `value` is set only when it sat in the old
+/// config file in plain text (old versions, or a broken keystore); otherwise
+/// the host reads `vault_key` from the old app's credential store itself.
+#[derive(Clone, PartialEq, uniffi::Record)]
+pub struct LegacySecret {
+    pub server_id: Option<String>,
+    /// password | token | webdav_password | webdav_passphrase | opensubtitles_password
+    pub field: String,
+    pub vault_key: String,
+    pub value: Option<String>,
+}
+
+impl std::fmt::Debug for LegacySecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LegacySecret")
+            .field("server_id", &self.server_id)
+            .field("field", &self.field)
+            .field("vault_key", &self.vault_key)
+            .field("value", &self.value.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct ImportSummary {
+    pub servers_added: u32,
+    /// Already in the store (same id): left as they are.
+    pub servers_skipped: u32,
+    pub settings: u32,
+    pub play_times: u32,
+    pub pending_reports: u32,
+    pub secrets: Vec<LegacySecret>,
+}
+
+/// Same account identity as the stable app (lib/data/cache/account_scope.dart):
+/// sha256 of the JSON array [server id, type, username, user id].
+#[uniffi::export]
+pub fn account_scope(
+    server_id: String,
+    kind: ServerKind,
+    username: String,
+    user_id: Option<String>,
+) -> String {
+    let value = serde_json::json!([server_id, kind_name(kind), username, user_id]);
+    Sha256::digest(value.to_string().as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn kind_name(kind: ServerKind) -> &'static str {
+    match kind {
+        ServerKind::Emby => "emby",
+        ServerKind::Jellyfin => "jellyfin",
+        ServerKind::Plex => "plex",
+        ServerKind::Fnos => "fnos",
+    }
+}
+
+fn parse_kind(s: &str) -> ServerKind {
+    match s {
+        "jellyfin" => ServerKind::Jellyfin,
+        "plex" => ServerKind::Plex,
+        "fnos" => ServerKind::Fnos,
+        _ => ServerKind::Emby,
+    }
+}
+
+fn storage(_: rusqlite::Error) -> Error {
+    Error::Storage
+}
+
+fn lines_json(lines: &[ServerLine]) -> String {
+    Value::Array(
+        lines
+            .iter()
+            .map(|l| serde_json::json!({"id": l.id, "name": l.name, "url": l.url, "proxied": l.proxied, "latencyMs": l.latency_ms}))
+            .collect(),
+    )
+    .to_string()
+}
+
+fn parse_lines(v: &Value) -> Vec<ServerLine> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|l| {
+                    Some(ServerLine {
+                        id: l["id"].as_str()?.to_owned(),
+                        name: l["name"].as_str().unwrap_or("线路").to_owned(),
+                        url: l["url"].as_str()?.to_owned(),
+                        proxied: l["proxied"].as_bool().unwrap_or(false),
+                        latency_ms: l["latencyMs"].as_i64().and_then(|n| i32::try_from(n).ok()),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn random_hex() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    (0..2)
+        .map(|i| {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u8(i);
+            h.write_u128(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos(),
+            );
+            format!("{:016x}", h.finish())
+        })
+        .collect()
+}
+
+#[derive(uniffi::Object)]
+pub struct Store {
+    db: Mutex<Connection>,
+}
+
+impl Store {
+    fn open_connection(db: Connection) -> Result<Arc<Self>, Error> {
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=3000;",
+        )
+        .map_err(storage)?;
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(storage)?;
+        let known = SCHEMA.len() as i64;
+        if version > known {
+            // Written by a newer Viora: don't touch it.
+            return Err(Error::Storage);
+        }
+        for (i, step) in SCHEMA.iter().enumerate().skip(version as usize) {
+            db.execute_batch(&format!(
+                "BEGIN; {step}; PRAGMA user_version = {}; COMMIT;",
+                i + 1
+            ))
+            .map_err(storage)?;
+        }
+        Ok(Arc::new(Self { db: Mutex::new(db) }))
+    }
+
+    fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.db.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn row_server(r: &rusqlite::Row<'_>) -> rusqlite::Result<ServerRecord> {
+        let lines: String = r.get("lines")?;
+        Ok(ServerRecord {
+            id: r.get("id")?,
+            kind: parse_kind(&r.get::<_, String>("kind")?),
+            name: r.get("name")?,
+            lines: parse_lines(&serde_json::from_str(&lines).unwrap_or(Value::Null)),
+            active_line_id: r.get("active_line_id")?,
+            username: r.get("username")?,
+            user_id: r.get("user_id")?,
+            user_agent: r.get("user_agent")?,
+            adult: r.get("adult")?,
+            aggregate: r.get("aggregate")?,
+            index_enabled: r.get("index_enabled")?,
+            note: r.get("note")?,
+            last_access_ms: r.get("last_access_ms")?,
+            movie_count: r.get("movie_count")?,
+            series_count: r.get("series_count")?,
+        })
+    }
+
+    fn insert_server(db: &Connection, s: &ServerRecord, replace: bool) -> rusqlite::Result<usize> {
+        let verb = if replace {
+            "INSERT INTO"
+        } else {
+            "INSERT OR IGNORE INTO"
+        };
+        let sql = format!(
+            "{verb} servers (id, position, kind, name, lines, active_line_id, username, user_id, user_agent,
+                adult, aggregate, index_enabled, note, last_access_ms, movie_count, series_count)
+             VALUES (?1, COALESCE((SELECT position FROM servers WHERE id = ?1), (SELECT COALESCE(MAX(position) + 1, 0) FROM servers)),
+                ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             {}",
+            if replace {
+                "ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, name=excluded.name, lines=excluded.lines,
+                 active_line_id=excluded.active_line_id, username=excluded.username, user_id=excluded.user_id,
+                 user_agent=excluded.user_agent, adult=excluded.adult, aggregate=excluded.aggregate,
+                 index_enabled=excluded.index_enabled, note=excluded.note, last_access_ms=excluded.last_access_ms,
+                 movie_count=excluded.movie_count, series_count=excluded.series_count"
+            } else {
+                ""
+            }
+        );
+        db.execute(
+            &sql,
+            params![
+                s.id,
+                kind_name(s.kind),
+                s.name,
+                lines_json(&s.lines),
+                s.active_line_id,
+                s.username,
+                s.user_id,
+                s.user_agent,
+                s.adult,
+                s.aggregate,
+                s.index_enabled,
+                s.note,
+                s.last_access_ms,
+                s.movie_count,
+                s.series_count
+            ],
+        )
+    }
+
+    fn insert_play_time(
+        db: &Connection,
+        account: &str,
+        item_id: &str,
+        at_ms: i64,
+    ) -> rusqlite::Result<()> {
+        db.execute(
+            "INSERT INTO play_history (account, item_id, played_at_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(account, item_id) DO UPDATE SET played_at_ms = MAX(played_at_ms, excluded.played_at_ms)",
+            params![account, item_id, at_ms],
+        )?;
+        Ok(())
+    }
+
+    fn trim_history(db: &Connection) -> rusqlite::Result<()> {
+        db.execute(
+            "DELETE FROM play_history WHERE rowid NOT IN
+             (SELECT rowid FROM play_history ORDER BY played_at_ms DESC LIMIT ?1)",
+            params![HISTORY_LIMIT],
+        )?;
+        Ok(())
+    }
+
+    fn insert_report(db: &Connection, r: &PendingReport, replace: bool) -> rusqlite::Result<usize> {
+        let verb = if replace {
+            "INSERT OR REPLACE"
+        } else {
+            "INSERT OR IGNORE"
+        };
+        db.execute(
+            &format!(
+                "{verb} INTO pending_reports (account, item_id, server_id, source_id, position_ms, at_ms, play_session_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+            ),
+            params![r.account, r.item_id, r.server_id, r.source_id, r.position_ms, r.at_ms, r.play_session_id],
+        )
+    }
+}
+
+#[uniffi::export]
+impl Store {
+    /// Opens (or creates) the database at `path` and brings its schema up to date.
+    #[uniffi::constructor]
+    pub fn open(path: String) -> Result<Arc<Self>, Error> {
+        Self::open_connection(Connection::open(path).map_err(storage)?)
+    }
+
+    /// For tests and previews: nothing is written to disk.
+    #[uniffi::constructor]
+    pub fn in_memory() -> Result<Arc<Self>, Error> {
+        Self::open_connection(Connection::open_in_memory().map_err(storage)?)
+    }
+
+    pub fn servers(&self) -> Result<Vec<ServerRecord>, Error> {
+        let db = self.conn();
+        let mut stmt = db
+            .prepare("SELECT * FROM servers ORDER BY position, id")
+            .map_err(storage)?;
+        let rows = stmt.query_map([], Self::row_server).map_err(storage)?;
+        rows.collect::<Result<_, _>>().map_err(storage)
+    }
+
+    pub fn server(&self, id: String) -> Result<Option<ServerRecord>, Error> {
+        self.conn()
+            .query_row(
+                "SELECT * FROM servers WHERE id = ?1",
+                [id],
+                Self::row_server,
+            )
+            .optional()
+            .map_err(storage)
+    }
+
+    /// Adds a server at the end of the list, or updates it in place.
+    pub fn save_server(&self, server: ServerRecord) -> Result<(), Error> {
+        Self::insert_server(&self.conn(), &server, true)
+            .map(drop)
+            .map_err(storage)
+    }
+
+    /// Also drops its unsent reports; the host deletes its secrets.
+    pub fn remove_server(&self, id: String) -> Result<(), Error> {
+        let mut db = self.conn();
+        let tx = db.transaction().map_err(storage)?;
+        tx.execute("DELETE FROM servers WHERE id = ?1", [&id])
+            .map_err(storage)?;
+        tx.execute("DELETE FROM pending_reports WHERE server_id = ?1", [&id])
+            .map_err(storage)?;
+        tx.commit().map_err(storage)
+    }
+
+    /// New order of the listed ids; servers left out keep their place after them.
+    pub fn reorder_servers(&self, ids: Vec<String>) -> Result<(), Error> {
+        let mut db = self.conn();
+        let tx = db.transaction().map_err(storage)?;
+        let rest: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT id FROM servers ORDER BY position, id")
+                .map_err(storage)?;
+            let all = stmt.query_map([], |r| r.get(0)).map_err(storage)?;
+            let listed: HashSet<&String> = ids.iter().collect();
+            all.filter_map(Result::ok)
+                .filter(|id: &String| !listed.contains(id))
+                .collect()
+        };
+        for (i, id) in ids.iter().chain(&rest).enumerate() {
+            tx.execute(
+                "UPDATE servers SET position = ?1 WHERE id = ?2",
+                params![i as i64, id],
+            )
+            .map_err(storage)?;
+        }
+        tx.commit().map_err(storage)
+    }
+
+    /// Setting values are JSON text; the host owns their shape.
+    pub fn setting(&self, key: String) -> Result<Option<String>, Error> {
+        self.conn()
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(storage)
+    }
+
+    /// `None` deletes the setting.
+    pub fn set_setting(&self, key: String, value: Option<String>) -> Result<(), Error> {
+        let db = self.conn();
+        match value {
+            Some(v) => db.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, v],
+            ),
+            None => db.execute("DELETE FROM settings WHERE key = ?1", [key]),
+        }
+        .map(drop)
+        .map_err(storage)
+    }
+
+    /// Fixed per install, so servers don't count Viora as a new device each time.
+    pub fn device_id(&self) -> Result<String, Error> {
+        let db = self.conn();
+        let existing: Option<String> = db
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'device_id'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage)?;
+        if let Some(id) = existing.filter(|s| !s.is_empty()) {
+            return Ok(id);
+        }
+        let id = random_hex();
+        db.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('device_id', ?1)",
+            [&id],
+        )
+        .map_err(storage)?;
+        Ok(id)
+    }
+
+    /// Local last-played time, for servers whose resume list has none.
+    pub fn record_played(&self, account: String, item_id: String, at_ms: i64) -> Result<(), Error> {
+        let mut db = self.conn();
+        let tx = db.transaction().map_err(storage)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO play_history (account, item_id, played_at_ms) VALUES (?1, ?2, ?3)",
+            params![account, item_id, at_ms],
+        )
+        .map_err(storage)?;
+        Self::trim_history(&tx).map_err(storage)?;
+        tx.commit().map_err(storage)
+    }
+
+    pub fn last_played(&self, account: String, item_id: String) -> Result<Option<i64>, Error> {
+        self.conn()
+            .query_row(
+                "SELECT played_at_ms FROM play_history WHERE account = ?1 AND item_id = ?2",
+                params![account, item_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage)
+    }
+
+    /// Saved before the stop report is sent; removed once the server has it.
+    pub fn save_pending_report(&self, report: PendingReport) -> Result<(), Error> {
+        Self::insert_report(&self.conn(), &report, true)
+            .map(drop)
+            .map_err(storage)
+    }
+
+    pub fn remove_pending_report(&self, account: String, item_id: String) -> Result<(), Error> {
+        self.conn()
+            .execute(
+                "DELETE FROM pending_reports WHERE account = ?1 AND item_id = ?2",
+                params![account, item_id],
+            )
+            .map(drop)
+            .map_err(storage)
+    }
+
+    pub fn pending_reports(&self) -> Result<Vec<PendingReport>, Error> {
+        let db = self.conn();
+        let mut stmt = db
+            .prepare(
+                "SELECT server_id, account, item_id, source_id, position_ms, at_ms, play_session_id
+                 FROM pending_reports ORDER BY at_ms",
+            )
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(PendingReport {
+                    server_id: r.get(0)?,
+                    account: r.get(1)?,
+                    item_id: r.get(2)?,
+                    source_id: r.get(3)?,
+                    position_ms: r.get(4)?,
+                    at_ms: r.get(5)?,
+                    play_session_id: r.get(6)?,
+                })
+            })
+            .map_err(storage)?;
+        rows.collect::<Result<_, _>>().map_err(storage)
+    }
+
+    /// Reads the stable app's shared_preferences file (Windows JSON or
+    /// Android XML) and copies what is not here yet. The old file is never
+    /// written; running it again adds nothing twice.
+    pub fn import_flutter_prefs(&self, contents: String) -> Result<ImportSummary, Error> {
+        let prefs = crate::legacy::read_prefs(&contents).ok_or(Error::InvalidResponse)?;
+        let config: Value = prefs
+            .get("viora.config.v1")
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or(Value::Null);
+        let mut summary = ImportSummary {
+            servers_added: 0,
+            servers_skipped: 0,
+            settings: 0,
+            play_times: 0,
+            pending_reports: 0,
+            secrets: Vec::new(),
+        };
+        let mut db = self.conn();
+        let tx = db.transaction().map_err(storage)?;
+        for (s, secrets) in crate::legacy::servers(&config) {
+            if Self::insert_server(&tx, &s, false).map_err(storage)? == 1 {
+                summary.servers_added += 1;
+                summary.secrets.extend(secrets);
+            } else {
+                summary.servers_skipped += 1;
+            }
+        }
+        for (key, value) in crate::legacy::settings(&config, &mut summary.secrets) {
+            summary.settings += tx
+                .execute(
+                    "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
+                    params![key, value],
+                )
+                .map_err(storage)? as u32;
+        }
+        if let Some(Value::Object(times)) = prefs
+            .get("viora.playHistory.v1")
+            .and_then(|s| serde_json::from_str(s).ok())
+        {
+            for (key, ms) in times {
+                let (Some(rest), Some(ms)) = (key.strip_prefix("v2/"), ms.as_i64()) else {
+                    continue;
+                };
+                let Some((account, item)) = rest.split_once('/') else {
+                    continue;
+                };
+                Self::insert_play_time(&tx, account, item, ms).map_err(storage)?;
+                summary.play_times += 1;
+            }
+            Self::trim_history(&tx).map_err(storage)?;
+        }
+        if let Some(Value::Array(list)) = prefs
+            .get("viora.pendingPlayReports.v1")
+            .and_then(|s| serde_json::from_str(s).ok())
+        {
+            for r in list.iter().filter_map(crate::legacy::pending_report) {
+                summary.pending_reports +=
+                    Self::insert_report(&tx, &r, false).map_err(storage)? as u32;
+            }
+        }
+        tx.commit().map_err(storage)?;
+        Ok(summary)
+    }
+}

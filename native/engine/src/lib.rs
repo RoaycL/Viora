@@ -9,8 +9,10 @@ pub mod emby;
 mod error;
 mod ffi;
 pub mod fnos;
+mod legacy;
 pub mod models;
 pub mod plex;
+pub mod store;
 
 uniffi::setup_scaffolding!("viora_engine");
 

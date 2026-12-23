@@ -25,6 +25,8 @@ pub enum EngineError {
     NotSignedIn,
     #[error("this server does not support the operation")]
     Unsupported,
+    #[error("local database could not be read or written")]
+    Storage,
 }
 
 impl From<ResolveError> for EngineError {

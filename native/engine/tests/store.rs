@@ -1,0 +1,272 @@
+//! Local SQLite store and the one-time import of the stable app's data.
+use serde_json::json;
+use viora_engine::models::ServerKind;
+use viora_engine::store::{account_scope, PendingReport, ServerLine, ServerRecord, Store};
+
+fn server(id: &str) -> ServerRecord {
+    ServerRecord {
+        id: id.into(),
+        kind: ServerKind::Jellyfin,
+        name: format!("S {id}"),
+        lines: vec![ServerLine {
+            id: "l1".into(),
+            name: "内网".into(),
+            url: "http://nas:8096".into(),
+            proxied: false,
+            latency_ms: Some(12),
+        }],
+        active_line_id: None,
+        username: "me".into(),
+        user_id: Some("u".into()),
+        user_agent: None,
+        adult: false,
+        aggregate: true,
+        index_enabled: true,
+        note: None,
+        last_access_ms: Some(5),
+        movie_count: None,
+        series_count: Some(3),
+    }
+}
+
+fn temp_db(name: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("viora-store-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("viora.db").to_string_lossy().into_owned()
+}
+
+#[test]
+fn servers_keep_order_and_survive_reopen() {
+    let path = temp_db("servers");
+    let store = Store::open(path.clone()).unwrap();
+    for id in ["a", "b", "c"] {
+        store.save_server(server(id)).unwrap();
+    }
+    let mut b = server("b");
+    b.name = "改名".into();
+    store.save_server(b.clone()).unwrap();
+    assert_eq!(
+        store
+            .servers()
+            .unwrap()
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b", "c"]
+    );
+    store.reorder_servers(vec!["c".into(), "a".into()]).unwrap();
+    store.remove_server("a".into()).unwrap();
+    let device = store.device_id().unwrap();
+    assert_eq!(device.len(), 32);
+    drop(store);
+
+    let store = Store::open(path).unwrap();
+    let list = store.servers().unwrap();
+    assert_eq!(
+        list.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        ["c", "b"]
+    );
+    assert_eq!(list[1], b);
+    assert_eq!(store.device_id().unwrap(), device);
+    assert!(store.server("a".into()).unwrap().is_none());
+}
+
+#[test]
+fn settings_history_and_pending_reports() {
+    let store = Store::in_memory().unwrap();
+    store
+        .set_setting("playback".into(), Some("{\"a\":1}".into()))
+        .unwrap();
+    assert_eq!(
+        store.setting("playback".into()).unwrap().as_deref(),
+        Some("{\"a\":1}")
+    );
+    store.set_setting("playback".into(), None).unwrap();
+    assert!(store.setting("playback".into()).unwrap().is_none());
+
+    for i in 0..510 {
+        store
+            .record_played("acc".into(), format!("i{i}"), 1000 + i)
+            .unwrap();
+    }
+    assert!(store
+        .last_played("acc".into(), "i0".into())
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store.last_played("acc".into(), "i509".into()).unwrap(),
+        Some(1509)
+    );
+    assert_eq!(
+        store.last_played("acc".into(), "i10".into()).unwrap(),
+        Some(1010)
+    );
+
+    store.save_server(server("s")).unwrap();
+    let report = PendingReport {
+        server_id: "s".into(),
+        account: "acc".into(),
+        item_id: "m".into(),
+        source_id: "f".into(),
+        position_ms: 1,
+        at_ms: 2,
+        play_session_id: None,
+    };
+    store.save_pending_report(report.clone()).unwrap();
+    store
+        .save_pending_report(PendingReport {
+            position_ms: 9,
+            ..report.clone()
+        })
+        .unwrap();
+    assert_eq!(
+        store.pending_reports().unwrap(),
+        vec![PendingReport {
+            position_ms: 9,
+            ..report.clone()
+        }]
+    );
+    store
+        .remove_pending_report("acc".into(), "m".into())
+        .unwrap();
+    assert!(store.pending_reports().unwrap().is_empty());
+    store.save_pending_report(report).unwrap();
+    store.remove_server("s".into()).unwrap();
+    assert!(store.pending_reports().unwrap().is_empty());
+}
+
+#[test]
+fn account_scope_matches_the_stable_app() {
+    assert_eq!(
+        account_scope("s1".into(), ServerKind::Emby, "我".into(), None),
+        "ce714fba13936258b4460121fa69524d4dfcd451e744444fcaa82f625ad96e0d"
+    );
+}
+
+fn legacy_config() -> String {
+    json!({
+        "version": 1,
+        "deviceId": "dev-1",
+        "servers": [
+            {"id": "s1", "type": "fnos", "name": "飞牛", "username": "me", "password": "", "userId": "g", "token": null,
+             "lines": [{"id": "l", "name": "外网", "url": "https://nas.example:5666", "proxied": true, "latencyMs": null}],
+             "activeLineId": "l", "adult": true, "aggregate": false, "index": false, "lastAccessAt": "2026-11-25T15:01:30.033Z", "movieCount": 7},
+            {"id": "s2", "type": "plex", "username": "", "password": "old-plain", "token": "tok", "lines": []},
+            {"type": "emby"}
+        ],
+        "playback": {"userAgent": "x"},
+        "webdav": {"url": "https://dav", "password": "dav-pw", "passphrase": ""},
+        "subtitles": {"osUser": "u", "osPassword": ""}
+    })
+    .to_string()
+}
+
+#[test]
+fn imports_windows_prefs_once() {
+    let prefs = json!({
+        "flutter.viora.config.v1": legacy_config(),
+        "flutter.viora.playHistory.v1": json!({"v2/acc/m1": 100, "v2/acc/m2": 200, "bad": 1}).to_string(),
+        "flutter.viora.pendingPlayReports.v1": json!([
+            {"serverId": "s1", "account": "acc", "itemId": "m1", "sourceId": "f", "positionMs": 5000, "at": "1970-01-01T00:00:01.000Z", "session": "p"},
+            {"account": "acc"}
+        ]).to_string(),
+        "flutter.other": 3
+    })
+    .to_string();
+    let store = Store::in_memory().unwrap();
+    store.save_server(server("s2")).unwrap();
+    let summary = store.import_flutter_prefs(prefs.clone()).unwrap();
+    assert_eq!((summary.servers_added, summary.servers_skipped), (1, 1));
+    assert_eq!((summary.play_times, summary.pending_reports), (2, 1));
+    assert_eq!(summary.settings, 4); // playback, webdav, subtitles, device_id
+
+    let s1 = store.server("s1".into()).unwrap().unwrap();
+    assert_eq!(
+        (
+            s1.kind,
+            s1.name.as_str(),
+            s1.adult,
+            s1.aggregate,
+            s1.index_enabled
+        ),
+        (ServerKind::Fnos, "飞牛", true, false, false)
+    );
+    assert_eq!(
+        (
+            s1.active_line_id.as_deref(),
+            s1.lines[0].proxied,
+            s1.last_access_ms,
+            s1.movie_count
+        ),
+        (Some("l"), true, Some(1_795_618_890_033), Some(7))
+    );
+    // The existing s2 is untouched, and its old secrets are not offered.
+    assert_eq!(store.server("s2".into()).unwrap().unwrap(), server("s2"));
+    let fields: Vec<(Option<&str>, &str, Option<&str>)> = summary
+        .secrets
+        .iter()
+        .map(|s| (s.server_id.as_deref(), s.field.as_str(), s.value.as_deref()))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            (Some("s1"), "password", None),
+            (Some("s1"), "token", None),
+            (None, "webdav_password", Some("dav-pw")),
+            (None, "webdav_passphrase", None),
+            (None, "opensubtitles_password", None),
+        ]
+    );
+    assert_eq!(summary.secrets[0].vault_key, "viora.server.s1.password");
+    assert!(!format!("{:?}", summary.secrets).contains("dav-pw"));
+    let webdav: serde_json::Value =
+        serde_json::from_str(&store.setting("webdav".into()).unwrap().unwrap()).unwrap();
+    assert_eq!(webdav, json!({"url": "https://dav"}));
+    assert_eq!(store.device_id().unwrap(), "dev-1");
+    assert_eq!(
+        store.last_played("acc".into(), "m2".into()).unwrap(),
+        Some(200)
+    );
+    let pending = store.pending_reports().unwrap();
+    assert_eq!(
+        (
+            pending[0].position_ms,
+            pending[0].at_ms,
+            pending[0].play_session_id.as_deref()
+        ),
+        (5000, 1000, Some("p"))
+    );
+
+    let again = store.import_flutter_prefs(prefs).unwrap();
+    assert_eq!(
+        (again.servers_added, again.settings, again.pending_reports),
+        (0, 0, 0)
+    );
+    assert!(again.secrets.iter().all(|s| s.server_id.is_none()));
+    assert_eq!(store.servers().unwrap().len(), 2);
+}
+
+#[test]
+fn imports_android_xml() {
+    let escaped = legacy_config()
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;");
+    let xml = format!("<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n    <string name=\"flutter.viora.config.v1\">{escaped}</string>\n</map>\n");
+    let store = Store::in_memory().unwrap();
+    let summary = store.import_flutter_prefs(xml).unwrap();
+    assert_eq!(summary.servers_added, 2);
+    assert_eq!(store.servers().unwrap()[0].name, "飞牛");
+    assert!(store.import_flutter_prefs("not prefs".into()).is_err());
+}
+
+#[test]
+fn newer_schema_is_left_alone() {
+    let path = temp_db("newer");
+    drop(Store::open(path.clone()).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA user_version = 99;").unwrap();
+    drop(db);
+    assert!(Store::open(path).is_err());
+}

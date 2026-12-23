@@ -20,6 +20,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 # Pinned to the version uniffi-bindgen-cs v0.12.1 targets (C# for WinUI).
 uniffi = { version = "=0.32.2", features = ["tokio"] }
 url = "2"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+sha2 = "0.10"
 
 [features]
 # Builds the `uniffi-bindgen` binary used to generate Kotlin bindings.

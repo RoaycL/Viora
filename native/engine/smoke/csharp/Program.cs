@@ -81,4 +81,11 @@ await account.Report(ReportKind.Stopped, playback.Sources[0], 12_345, playback.P
 Check(starts.Contains("stop@123450000"), "stop report in ticks");
 try { await account.Item("missing"); Check(false, "missing item"); }
 catch (EngineException.ItemUnavailable) { Check(true, "missing item is ItemUnavailable"); }
+var store = Store.InMemory();
+var prefs = "{\"flutter.viora.config.v1\":\"{\\\"deviceId\\\":\\\"d1\\\",\\\"servers\\\":[{\\\"id\\\":\\\"s\\\",\\\"type\\\":\\\"plex\\\",\\\"name\\\":\\\"家\\\",\\\"lines\\\":[]}]}\"}";
+var imported = store.ImportFlutterPrefs(prefs);
+var servers = store.Servers();
+Check(imported.ServersAdded == 1 && servers.Length == 1 && servers[0].Kind == ServerKind.Plex && servers[0].Name == "家"
+      && store.DeviceId() == "d1", "store imports old prefs");
+Check(imported.Secrets.Any(x => x.VaultKey == "viora.server.s.token" && x.Value == null), "import names vault keys");
 Console.WriteLine("C# binding smoke passed");
