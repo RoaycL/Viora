@@ -63,19 +63,17 @@ internal sealed partial class ShellWindow
         {
             if (_draftDialogOpen || !IsCurrent() || _root.XamlRoot is not { } root) return;
             _draftDialogOpen = true;
-            try { await accountPage.ShowLibraries(root, IsCurrent); }
+            try
+            {
+                var ended = await accountPage.ShowLibraries(root, IsCurrent);
+                if (!IsCurrent()) return;
+                if (ended is not null)
+                    await Load(ended.DraftId, ended.Feedback);
+                else if (accountPage.HasAccount) browse.Focus(FocusState.Programmatic);
+            }
             catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException)
             { if (IsCurrent()) status.Text = "无法打开媒体库窗口，请关闭其他弹窗后重试。"; }
-            finally
-            {
-                _draftDialogOpen = false;
-                if (IsCurrent())
-                {
-                    if (accountPage.HasAccount) browse.Focus(FocusState.Programmatic);
-                    else if (items.Children.Count > 0 && items.Children[0] is Button first) first.Focus(FocusState.Programmatic);
-                    else add.Focus(FocusState.Programmatic);
-                }
-            }
+            finally { _draftDialogOpen = false; }
         };
         accountPage.Changed = () =>
         {
@@ -130,6 +128,9 @@ internal sealed partial class ShellWindow
                         selected = first;
                     }
                 }
+                // A source may have been removed in another window. Never focus a disabled Add.
+                if (select.HasValue && selected is null)
+                    selected = add.IsEnabled ? add : (items.Children.Count > 0 ? items.Children[0] as Button : null);
                 if (selected is not null && !selected.Focus(focusState))
                 {
                     var root = _root.XamlRoot;

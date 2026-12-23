@@ -12,9 +12,10 @@ internal sealed partial class ShellWindow
 {
     private sealed partial class DraftAccountPage
     {
-        internal async Task ShowLibraries(XamlRoot root,Func<bool> mounted)
+        internal async Task<DraftLibraryExit?> ShowLibraries(XamlRoot root,Func<bool> mounted)
         {
-            if(closed || !mounted() || owner is not { } sourceDraft || line is not { } sourceLine || account is not { } active)return;
+            if(closed || !mounted() || owner is not { } sourceDraft || line is not { } sourceLine || account is not { } active)return null;
+            DraftLibraryExit? ended=null;
             bool closing=false,reading=false;
             using var stop=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
             var note=new TextBlock{Text="正在读取媒体库…",FontFamily=BodyFont,Foreground=Secondary,TextWrapping=TextWrapping.Wrap};
@@ -25,6 +26,23 @@ internal sealed partial class ShellWindow
                 Content=new ScrollViewer{Content=body,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Auto},
                 PrimaryButtonText="刷新",CloseButtonText="关闭",DefaultButton=ContentDialogButton.Close};
             bool Visible()=>!closed && !closing && !stop.IsCancellationRequested && mounted();
+            bool ReflectLoss(DraftLibraryExit lost)
+            {
+                // IsCurrent retired the original handle, or it was already gone.
+                // Clear only its UI: an unconditional accounts.Forget() could
+                // also end a newer sign-in that finished on the transport thread.
+                if(closed || !mounted() || !lost.OwnsPresentation(account))return false;
+                ended=lost;owner=null;line=null;account=null;Changed?.Invoke();
+                return true;
+            }
+            async Task<bool> SessionEnded(NativeSavedAccount.Reason? reason=null)
+            {
+                var lost=await Task.Run(()=>DraftLibraryExit.Inspect(accounts,active,sourceDraft,sourceLine,reason));
+                if(!Visible() || !ReferenceEquals(active,account))return true;
+                if(lost is null)return false;
+                if(ReflectLoss(lost)){rows.Children.Clear();note.Text=lost.Feedback;}
+                return true;
+            }
             async Task Read()
             {
                 if(!Visible() || reading || !ReferenceEquals(active,account))return;
@@ -32,7 +50,7 @@ internal sealed partial class ShellWindow
                 try {
                     var list=await accounts.ViewsAsync(active,sourceDraft,sourceLine,stop.Token);
                     if(!Visible() || !ReferenceEquals(active,account))return;
-                    if(!await Task.Run(()=>accounts.IsCurrent(active,sourceDraft,sourceLine))){if(Visible()) { Forget();note.Text="本机线路已更改，请重新登录。"; }return;}
+                    if(await SessionEnded())return;
                     if(!Visible() || !ReferenceEquals(active,account))return;
                     foreach(var entry in list){
                         if(!accounts.Owns(active,entry)){rows.Children.Clear();note.Text="媒体库列表已更改，请重新读取。";return;}
@@ -42,15 +60,13 @@ internal sealed partial class ShellWindow
                     note.Text=list.Count==0?"没有可显示的影视媒体库。":$"共 {list.Count} 个影视媒体库";
                 }catch(NativeSavedAccount.Failure ex){
                     if(!Visible() || !ReferenceEquals(active,account))return;
-                    bool stillSigned=true;
                     if(ex.Code is NativeSavedAccount.Reason.Rejected or NativeSavedAccount.Reason.Changed) {
-                        stillSigned=await Task.Run(()=>accounts.IsCurrent(active,sourceDraft,sourceLine));
+                        if(await SessionEnded(ex.Code))return;
                         if(!Visible() || !ReferenceEquals(active,account))return;
-                        if(!stillSigned)Forget();
                     }
                     note.Text=ex.Code switch {
-                        NativeSavedAccount.Reason.Rejected=>"服务器已拒绝本次会话，请重新登录。",
-                        NativeSavedAccount.Reason.Changed=>stillSigned?"本次读取已结束，可刷新媒体库。":"本机线路或会话已更改，请重新登录。",
+                        NativeSavedAccount.Reason.Rejected=>"服务器已拒绝本次读取。",
+                        NativeSavedAccount.Reason.Changed=>"本次读取已结束，可刷新媒体库。",
                         NativeSavedAccount.Reason.Redirect=>"服务器要求重定向，未发送到其他地址。",
                         NativeSavedAccount.Reason.Untrusted=>"HTTPS 安全连接失败，未读取媒体库。",
                         NativeSavedAccount.Reason.Timeout=>"读取媒体库超时，可点击刷新重试。",
@@ -65,6 +81,13 @@ internal sealed partial class ShellWindow
             using var retire=lifetime.Token.Register(()=>{if(!closing)dialog.Hide();});
             try { await dialog.ShowAsync(); }
             finally { closing=true;stop.Cancel();rows.Children.Clear();accounts.LeaveViews(active); }
+            if(closed || !mounted())return null;
+            if(ended is not null)return account is null ? ended : null;
+            // Close can beat the UI continuation after a wire-level 401 has
+            // retired this account. Do not trust the old button or signed-in text.
+            if(!ReferenceEquals(active,account))return null;
+            var missed=await Task.Run(()=>DraftLibraryExit.Inspect(accounts,active,sourceDraft,sourceLine));
+            return missed is not null && ReflectLoss(missed) ? missed : null;
         }
     }
 }

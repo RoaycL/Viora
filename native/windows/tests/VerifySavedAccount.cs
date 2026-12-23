@@ -4,6 +4,7 @@
 #:property RunWorkingDirectory=$(MSBuildStartupDirectory)
 #:include ../NativeSavedAccount.cs
 #:include ../NativeSavedAccount.Views.cs
+#:include ../DraftLibraryExit.cs
 #:include ../ProviderDraftStore.cs
 #:include ../ProviderDraftStore.PrimaryLine.cs
 #:include ../DraftAddress.cs
@@ -213,7 +214,7 @@ try {
         var arrived=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         ExpectViews(emby,signed,"{}",401,arrived:arrived,release:hold.Task);using var cancelListing=new CancellationTokenSource();
         var wait=List(cancelListing.Token);await arrived.Task.WaitAsync(TimeSpan.FromSeconds(5));cancelListing.Cancel();
-        await Reject(()=>wait,Reason.Cancelled);hold.TrySetResult();Check(auth.IsCurrent(signed,emby,e),"cancelled denial did not end account");
+        await Reject(()=>wait,Reason.Cancelled);hold.TrySetResult();Check(auth.IsCurrent(signed,emby,e) && DraftLibraryExit.Inspect(auth,signed,emby,e) is null,"cancelled denial keeps Browse and cannot publish terminal feedback");
     }
     {
         var hold=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -233,13 +234,27 @@ try {
         var page=await auth.ViewsAsync(fresh,jelly,j,default);Check(page.Count==1 && auth.Owns(fresh,page[0]),"Jellyfin GET with bound issuer identity");
         ExpectViews(jelly,fresh,"{}",401);await Reject(()=>auth.ViewsAsync(fresh,jelly,j,default),Reason.Rejected);
         Check(!auth.IsCurrent(fresh,jelly,j)&&!auth.Owns(fresh,page[0]),"current denial revokes rows and account");
+        var rejected=DraftLibraryExit.Inspect(auth,fresh,jelly,j,Reason.Rejected);
+        Check(rejected is not null && rejected.DraftId==jelly.Id && jelly.Id!=emby.Id && rejected.OwnsPresentation(fresh) &&
+            !rejected.OwnsPresentation(signed) && !rejected.OwnsPresentation(null) && rejected.Feedback=="服务器已拒绝本次会话，请重新登录。",
+            "terminal read returns the exact second source and a signed-out explanation");
+        var missed=DraftLibraryExit.Inspect(auth,fresh,jelly,j);
+        Check(missed is not null && missed.OwnsPresentation(fresh) && missed.DraftId==jelly.Id &&
+            missed.Feedback=="本页登录已结束。请重新打开服务器，核对线路后登录。","close before error presentation reconciles same retired sign-in");
+        Expect(jelly,nameB,Identity("user-b"));var again=await Login(jelly,j,nameB);
+        Check(!rejected!.OwnsPresentation(again) && !missed!.OwnsPresentation(again) &&
+            DraftLibraryExit.Inspect(auth,fresh,jelly,j)?.OwnsPresentation(again)==false &&
+            DraftLibraryExit.Inspect(auth,again,jelly,j) is null && auth.IsCurrent(again,jelly,j),
+            "sign in again to identical draft and user: stale presentation cannot revoke newer sign-in");
+        ExpectViews(jelly,again,"{}",403);await Reject(()=>auth.ViewsAsync(again,jelly,j,default),Reason.Rejected);
+        Check(DraftLibraryExit.Inspect(auth,again,jelly,j,Reason.Rejected)?.DraftId==jelly.Id,"current 403 returns original row too");
     }
     Expect(emby,nameA,Identity("user-a"));signed=await Login(emby,e,nameA);
     {
         var hold=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         ExpectViews(emby,signed,shelves,release:hold.Task);
         try{await Reject(()=>List(),Reason.Timeout);}finally{hold.TrySetResult();}
-        Check(auth.IsCurrent(signed,emby,e),"listing timeout is not account expiry");
+        Check(auth.IsCurrent(signed,emby,e) && DraftLibraryExit.Inspect(auth,signed,emby,e,Reason.Timeout) is null,"listing timeout is not account expiry");
     }
     {
         var hold=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -264,6 +279,7 @@ try {
     wire.Verify();otherPort.Verify();redir.Verify();oldCert.Verify();badHost.Verify();
     Check(files.Count+1==Directory.GetFiles(tmp.FullName).Length && files.All(pair=>File.ReadAllBytes(pair.Key).AsSpan().SequenceEqual(pair.Value)),
         "source/index unchanged, no password or token file");
+    Console.WriteLine("VIEWS_TERMINAL_RETURN_PASS: 401/403 exact second source, close-before-reconcile, canceled and timed-out reads, same-source relogin generation");
     Console.WriteLine("SAVED_ACCOUNT_CONTRACT_PASS: explicit Rust-planned Emby/Jellyfin POST, synthetic HTTPS only, typed errors, no automatic requests, cancel/switch/logout/changed source, stable scoped Unicode device identity, authenticated filtered libraries, no durable secrets");
 } finally {Array.Clear(entered);tmp.Delete(true);}
 static X509Certificate2 Expired(X509Certificate2 issuer)
