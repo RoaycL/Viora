@@ -13,8 +13,9 @@ internal sealed record ProviderDraft(Guid Id, DraftProvider Provider, string Lab
 
 // Separate native-only file: identity, provider, display name. No accounts,
 // addresses, routes, or legacy config fields are accepted by this store.
-internal sealed class ProviderDraftStore(string path)
+internal sealed partial class ProviderDraftStore(string path)
 {
+    private string IndexPath => path;
     public const int Capacity = 32;
     private const int MaxBytes = 5 + Capacity * (16 + 1 + 2 + 256);
     private static readonly UTF8Encoding Utf8 = new(false, true);
@@ -103,6 +104,9 @@ internal sealed class ProviderDraftStore(string path)
         using var writeLock = File.Open(path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         var records = Read();
         if (!records.Remove(prior)) throw new IOException("Draft list changed before removal.");
+        // Keep a removal to one durable file. A caller must explicitly clear a saved
+        // address first; never report success after deleting only one of two files.
+        if (ReadLineFile(prior) is not null) throw new PrimaryLinePresent();
         Write(records);
     }
 

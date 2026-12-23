@@ -1,5 +1,7 @@
 #!/usr/bin/env dotnet
 #:include ../ProviderDraftStore.cs
+#:include ../ProviderDraftStore.PrimaryLine.cs
+#:include ../DraftAddress.cs
 #:property PublishAot=false
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
@@ -23,6 +25,42 @@ try
     var renamed = store.Save(film, film.Provider, "客厅");
     Check(renamed.Id == film.Id && new ProviderDraftStore(file).Read().SequenceEqual([renamed, series]),
           "edit keeps same identity and unrelated row");
+    // First product line is independent of VPD1: genuine old editors preserve the
+    // same row GUID while changing its name. A stale editor must not resurrect it.
+    byte[] untouched = File.ReadAllBytes(file);
+    string lineFile = file + "." + renamed.Id.ToString("N") + ".line";
+    Check(store.ReadLine(renamed) == null && !File.Exists(lineFile), "old profile has no route; reads don't migrate it");
+    var lan = new DraftLine("客厅", "http://127.0.0.1:8096");
+    store.SaveLine(renamed, null, lan);
+    Check(new ProviderDraftStore(file).ReadLine(renamed) == lan &&
+        File.ReadAllBytes(file).SequenceEqual(untouched), "offline loopback route survives reopen without touching VPD1");
+    var oldEdit = store.Save(renamed, renamed.Provider, "旧版仍可改名");
+    Check(store.ReadLine(oldEdit) == lan, "VPD1 rename preserved line ownership");
+    Reject<IOException>(() => store.SaveLine(renamed, lan, null));
+    renamed = store.Save(oldEdit, oldEdit.Provider, "客厅");
+    var tls = new DraftLine("外网", "https://media.example.invalid/reverse");
+    store.SaveLine(renamed, lan, new("外网", "HTTPS://MEDIA.EXAMPLE.INVALID:443/reverse/"));
+    Check(store.ReadLine(renamed) == tls, "canonical HTTPS reverse-proxy address");
+    Reject<IOException>(() => store.SaveLine(renamed, lan, null));
+    Reject<PrimaryLinePresent>(() => store.Remove(renamed));
+    foreach (string invalid in new[] { "http://example.invalid:8096", "http://8.8.8.8", "http://192.168.1.9?x=1", "https://user@media.example.invalid", "https://media.example.invalid/a/../z" })
+        Reject<InvalidServerAddress>(() => store.SaveLine(renamed, tls, new("主线路", invalid)));
+    using (File.Open(file + ".lock", FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        Reject<IOException>(() => store.SaveLine(renamed, tls, null));
+    Check(store.ReadLine(renamed) == tls && File.ReadAllBytes(file).SequenceEqual(untouched), "competing or invalid edits modify neither record");
+    byte[] good = File.ReadAllBytes(lineFile);
+    string other = file + "." + series.Id.ToString("N") + ".line";
+    File.WriteAllBytes(other, good);
+    Reject<InvalidDataException>(() => store.ReadLine(series));
+    Reject<InvalidDataException>(() => store.SaveLine(series, null, lan));
+    Check(File.ReadAllBytes(other).SequenceEqual(good), "foreign-owner sidecar rejected, not overwritten");
+    File.Delete(other);
+    File.WriteAllBytes(lineFile, new byte[4097]);
+    Reject<InvalidDataException>(() => store.SaveLine(renamed, tls, null));
+    Check(File.ReadAllBytes(lineFile).Length == 4097 && File.ReadAllBytes(file).SequenceEqual(untouched), "damaged sidecar and index fail closed");
+    File.WriteAllBytes(lineFile, good);
+    store.SaveLine(renamed, tls, null);
+    Check(store.ReadLine(renamed) == null && !File.Exists(lineFile) && File.ReadAllBytes(file).SequenceEqual(untouched), "explicit clear never rewrites index");
     byte[] before = File.ReadAllBytes(file);
     Reject<IOException>(() => store.Save(film, film.Provider, "旧窗口不覆盖"));
     Reject<ArgumentException>(() => store.Save(renamed, DraftProvider.FnOs, "不更改原类型"));

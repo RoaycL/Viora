@@ -61,7 +61,7 @@ internal sealed partial class ShellWindow
                 showDraftCount(drafts.Count);
                 status.Text = drafts.Count >= ProviderDraftStore.Capacity
                     ? "服务器草稿已达上限。仍可编辑已保存的草稿。"
-                    : feedback ?? "仅保存服务器类型与显示名称，不连接服务器。";
+                    : feedback ?? "草稿仅保存在本机，不连接服务器。";
                 add.IsEnabled = drafts.Count < ProviderDraftStore.Capacity;
                 Button? selected = null;
                 foreach (var draft in drafts)
@@ -127,6 +127,7 @@ internal sealed partial class ShellWindow
                     Header = "显示名称", Text = prior?.Label ?? "", MaxLength = 256,
                     PlaceholderText = "例如：客厅媒体库",
                 };
+                AutomationProperties.SetAutomationId(name, "DraftDisplayName");
                 var kind = new ComboBox
                 {
                     Header = "服务器类型", HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -153,7 +154,23 @@ internal sealed partial class ShellWindow
                     DefaultButton = homeOrigin ? ContentDialogButton.Close : ContentDialogButton.Primary,
                 };
                 bool saving = false;
+                bool openLine = false;
                 ProviderDraft? saved = null;
+                // Editing a primary line is a separate action on an existing row.
+                // Never discard a pending name edit or write half of a two-file change.
+                if (prior is { Provider: DraftProvider.Emby or DraftProvider.Jellyfin })
+                {
+                    var line = new Button { Content = "配置主线路", FontFamily = BodyFont };
+                    AutomationProperties.SetAutomationId(line, "DraftPrimaryLineOpen");
+                    body.Children.Add(line);
+                    name.TextChanged += (_, _) => line.IsEnabled = name.Text == prior.Label;
+                    line.Click += (_, _) =>
+                    {
+                        if (saving || name.Text != prior.Label) return;
+                        openLine = true;
+                        dialog.Hide();
+                    };
+                }
                 // Starting on the type selector is non-mutating. On Home
                 // the dialog's default action is Close, never Save.
                 dialog.Opened += (_, _) => (prior is null ? (Control)kind : name).Focus(FocusState.Programmatic);
@@ -192,7 +209,14 @@ internal sealed partial class ShellWindow
                 var result = await dialog.ShowAsync();
                 if (IsCurrent())
                 {
-                    if (saved is not null) await Load(saved.Id, "草稿已保存。尚未连接服务器。");
+                    if (openLine && prior is not null)
+                    {
+                        string? feedback = await EditPrimaryLine(prior, root, IsCurrent);
+                        if (!IsCurrent()) return;
+                        if (feedback is not null) await Load(prior.Id, feedback);
+                        else origin.Focus(FocusState.Programmatic);
+                    }
+                    else if (saved is not null) await Load(saved.Id, "草稿已保存。尚未连接服务器。");
                     else if (result == ContentDialogResult.Secondary && prior is not null)
                         await ConfirmRemoval(prior, origin, root);
                     else origin.Focus(FocusState.Programmatic);
@@ -225,6 +249,12 @@ internal sealed partial class ShellWindow
                 if (!IsCurrent()) return;
                 await Load(feedback: "草稿已删除。");
                 if (IsCurrent()) add.Focus(FocusState.Programmatic);
+            }
+            catch (PrimaryLinePresent)
+            {
+                if (!IsCurrent()) return;
+                status.Text = "未删除草稿。请先在「配置主线路」中清除已保存的线路，再删除草稿。";
+                origin.Focus(FocusState.Programmatic);
             }
             catch (Exception error) when (DraftFailure(error))
             {
