@@ -1,0 +1,21 @@
+    public static void OwnedOverlayKey(IntPtr w,int pid,byte key){
+        if(!OwnsLibraryKeyboard(w,pid)||Title(w)!="Viora · 本地播放预览"||
+            (key!=0xdd&&key!=0xdc&&key!=0x31&&key!=0x20&&key!=0x26&&key!=0x28&&key!=0x4d&&key!=0x1b&&key!=0x4b))
+            throw new InvalidOperationException("Invalid player key or owner.");
+        SendKey(w,pid,IntPtr.Zero,key);
+    }
+    public static void DragLocalTimeline(IntPtr w,int pid,int x,int y,int endx){
+        if(!OwnsLibraryKeyboard(w,pid)||Title(w)!="Viora · 本地播放预览"||
+            !OwnsLibraryPoint(w,pid,x,y)||!OwnsLibraryPoint(w,pid,endx,y)||Math.Abs(endx-x)<30)
+            throw new InvalidOperationException("Timeline points invalid.");
+        foreach(int k in new[]{1,2,4,0x10,0x11,0x12,0x5b,0x5c})if(GetAsyncKeyState(k)<0)throw new InvalidOperationException("Unexpected input chord");
+        PointAtLibraryRow(w,pid,x,y);
+        var down=new Input{Data=new InputData{Mouse=new MouseData{Flags=2}}};
+        var up=new Input{Data=new InputData{Mouse=new MouseData{Flags=4}}};
+        int size=Marshal.SizeOf(typeof(Input));if(size!=40||SendInput(1,new[]{down},size)!=1)throw new InvalidOperationException("Timeline down failed");
+        try{
+            for(int i=1;i<=5;i++){int q=x+(endx-x)*i/5;
+                if(!OwnsLibraryKeyboard(w,pid)||!OwnsLibraryPoint(w,pid,q,y)||!SetCursorPos(q,y))throw new InvalidOperationException("Lost owned drag");
+                System.Threading.Thread.Sleep(55);}
+        }finally{if(SendInput(1,new[]{up},size)!=1)throw new InvalidOperationException("Missing pointer release");}
+    }

@@ -148,6 +148,7 @@ public sealed partial class PlayerWindow : Window
         if (!OpenButton.IsEnabled || _closed) return;
         CancelPreview();
         OpenButton.IsEnabled = false;
+        ArmVisibleBottomRefresh();
         int request = ++_request;
         try
         {
@@ -350,6 +351,69 @@ public sealed partial class PlayerWindow : Window
             }
         });
 
+        // Proof-only candidate scope: ordinary accepted, fully opened local MPEG-4.
+        // A path extension alone never arms observers; verify the live player again after attaching.
+        bool eligibleFile = video is not null && !video.FilePath.StartsWith(@"\\", StringComparison.Ordinal)
+            && string.Equals(Path.GetExtension(video.FilePath), ".mp4", StringComparison.OrdinalIgnoreCase);
+        bool observePause = false, noQuietMode = false, pauseSeen = false;
+        int observationQueued = 0;
+        void OnPauseProperty(object sender, object args)
+        {
+            if (!System.Threading.Volatile.Read(ref observePause) ||
+                System.Threading.Interlocked.Exchange(ref observationQueued, 1) != 0) return;
+            if (!queue.TryEnqueue(() =>
+            {
+                System.Threading.Interlocked.Exchange(ref observationQueued, 0);
+                if (!observePause || _closed || state.Closed || !ReferenceEquals(_progress, state) || !ReferenceEquals(_player, player)) return;
+                ArmVisibleBottomRefresh();
+            })) System.Threading.Interlocked.Exchange(ref observationQueued, 0);
+        }
+        void EndObservation()
+        {
+            if (!observePause) return;
+            System.Threading.Volatile.Write(ref observePause, false);
+            Release("removePauseVolume", () => player.VolumeChanged -= OnPauseProperty);
+            Release("removePauseMute", () => player.IsMutedChanged -= OnPauseProperty);
+            Release("removePauseRate", () => session.PlaybackRateChanged -= OnPauseProperty);
+            Release("removePauseDuration", () => session.NaturalDurationChanged -= OnPauseProperty);
+            Release("removePauseRanges", () => session.SeekableRangesChanged -= OnPauseProperty);
+            Release("removePausePosition", () => session.PositionChanged -= OnPauseProperty);
+        }
+        bool Quiet() => eligibleFile && !noQuietMode && pauseSeen && opened && !state.Closed && state.Started &&
+            ReferenceEquals(player, _player) && ReferenceEquals(state, _progress) && HasLocalOverlay &&
+            !_closed && !_asking && OpenButton.IsEnabled && _openChromeMenus == 0 && !_useSystemTransport &&
+            !Video.IsFullWindow && PlayerBottom.Visibility == Visibility.Visible &&
+            !_timelinePointerDown && _pendingTimelineOwner is null && !_seeking &&
+            _seekTimer?.IsRunning != true && _timelineCommit?.IsRunning != true &&
+            SeekPreview.Visibility != Visibility.Visible && session.PlaybackState == MediaPlaybackState.Paused &&
+            session.NaturalDuration.Ticks > 0 && session.CanSeek;
+        void SleepBottomIfQuiet()
+        {
+            try
+            {
+                if (!Quiet()) { EndObservation(); return; }
+                if (!observePause)
+                {
+                    System.Threading.Volatile.Write(ref observePause, true); // teardown also covers an exception part-way through subscription
+                    player.VolumeChanged += OnPauseProperty;
+                    player.IsMutedChanged += OnPauseProperty;
+                    session.PlaybackRateChanged += OnPauseProperty;
+                    session.NaturalDurationChanged += OnPauseProperty;
+                    session.SeekableRangesChanged += OnPauseProperty;
+                    session.PositionChanged += OnPauseProperty;
+                    RefreshBottomChrome(); // take the final snapshot AFTER all subscriptions
+                    if (_bottomRefresh?.IsRunning != true || !Quiet()) { EndObservation(); return; }
+                }
+                _bottomRefresh?.Stop();
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                noQuietMode = true;
+                EndObservation();
+                Log("pauseOverlayObserve", "pollingFallback", $"0x{ex.HResult:X8}");
+            }
+        }
+        _afterBottomRefresh = SleepBottomIfQuiet;
         _subtitleDefaults = item == null ? null : new SubtitleDefaults(item, choice);
         void ApplySubtitles()
         {
@@ -423,6 +487,9 @@ public sealed partial class PlayerWindow : Window
         void Changed(MediaPlaybackSession sender, object args) => Dispatch(() =>
         {
             if (!opened) return;
+            pauseSeen = session.PlaybackState == MediaPlaybackState.Paused;
+            if (!pauseSeen) EndObservation();
+            ArmVisibleBottomRefresh();
             if (session.PlaybackState == MediaPlaybackState.Playing)
             {
                 if (state.Playing())
@@ -460,6 +527,7 @@ public sealed partial class PlayerWindow : Window
             Dispatch(() =>
             {
                 _seeking = false;
+                ArmVisibleBottomRefresh();
 #if DEBUG
                 if (targetAtCallback <= 0 || targetAtCallback != requestedSampleResumeMs) return;
                 if (readError is not null)
@@ -539,6 +607,8 @@ public sealed partial class PlayerWindow : Window
         seekTimer.Tick += CommitSeek;
         _unhook = () =>
         {
+            _afterBottomRefresh = null;
+            EndObservation();
             Release("seekTimer", seekTimer.Stop);
             Release("unsubscribeCommit", () => seekTimer.Tick -= CommitSeek);
             Release("timer", timer.Stop);
@@ -580,6 +650,7 @@ public sealed partial class PlayerWindow : Window
         timer.Stop();
         timer.Interval = TimeSpan.FromMilliseconds(ms);
         timer.Start();
+        ArmVisibleBottomRefresh();
     }
 
     private void CancelPreview()

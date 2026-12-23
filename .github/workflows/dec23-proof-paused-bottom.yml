@@ -1,0 +1,91 @@
+name: Isolated visible paused local bottom overlay A/B
+on:
+  push:
+    branches: [proof/dec23-paused-bottom-observation]
+permissions:
+  contents: read
+jobs:
+  ordinary-clock:
+    runs-on: windows-2025
+    timeout-minutes: 42
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { w: 960, h: 540, order: 'baseline,candidate,plain' }
+          - { w: 1600, h: 900, order: 'candidate,baseline,plain' }
+    env:
+      VIORA_PROOF_W: ${{ matrix.w }}
+      VIORA_PROOF_H: ${{ matrix.h }}
+      ROLE_ORDER: ${{ matrix.order }}
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: false
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 3334464185dc8d8e8646c706f34d663abae7fac7
+          path: .github/proofs/wheel-template
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.405
+      - name: Proof scope guard
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
+              (git rev-parse HEAD^).Trim() -cne 'f6ef30dec368d7bb222b951e5328e201b1acd039' -or
+              (git -C .github/proofs/wheel-template rev-parse HEAD).Trim() -cne '3334464185dc8d8e8646c706f34d663abae7fac7'){throw 'Unexpected source or runner'}
+          $prod=@(git diff --name-only HEAD^ HEAD -- native)
+          if ($prod.Count -ne 2 -or $prod[0] -cne 'native/windows/PlayerWindow.Bottom.cs' -or $prod[1] -cne 'native/windows/PlayerWindow.xaml.cs'){throw 'Unexpected product diff'}
+      - name: Ensure exact synthetic desktop can fit
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          if([Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0){throw 'No disposable interactive session'}
+          Add-Type -AssemblyName System.Windows.Forms
+          $area=[Windows.Forms.Screen]::PrimaryScreen.Bounds
+          if($area.Width -lt ([int]$env:VIORA_PROOF_W+40) -or $area.Height -lt ([int]$env:VIORA_PROOF_H+90)){
+            $r=Get-Command Set-DisplayResolution -ErrorAction SilentlyContinue
+            if($null -ne $r){Set-DisplayResolution -Width 1920 -Height 1080 -Force | Out-Host; Start-Sleep -Seconds 1}}
+      - name: Same-runner instrumented A/B and uninstrumented candidate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'; $PSNativeCommandUseErrorActionPreference=$true
+          $root=(Get-Location).Path
+          $w=Join-Path $root '.github/proofs/ordinary-candidate'
+          $known=[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+          $profile=[IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\')
+          if(!$known.StartsWith("$profile\",[StringComparison]::OrdinalIgnoreCase)){throw 'Not disposable local profile'}
+          $data=Join-Path $known 'Viora.Native.Windows'
+          if(Test-Path -LiteralPath $data){throw 'Expected never-used hosted media profile'}
+          $stage=Join-Path $env:RUNNER_TEMP 'viora-native'
+          rustup toolchain install 1.100.1 --profile minimal
+          foreach($kind in $env:ROLE_ORDER.Split(',')){
+            $env:PAUSE_KIND=$kind; $env:CLOCK_ROLE='candidate'
+            $env:CLOCK_SHA=if($kind -ceq 'baseline'){'f6ef30dec368d7bb222b951e5328e201b1acd039'}else{$env:GITHUB_SHA}
+            if((Test-Path -LiteralPath $w) -or (Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath $data)){throw 'Unexpected pre-existing input, stage, or data'}
+            git worktree add --detach $w $env:CLOCK_SHA
+            python -B .github/proofs/dec23-prepare-paused.py $kind $w
+            Push-Location -LiteralPath $w
+            try {
+              dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+              cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+              dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $stage
+              python -B scripts/native/verify_artifact.py windows $stage --require-rust
+              $report=dotnet run --file scripts/native/VerifyWindowsStage.cs -- $stage 1.0.0.0
+              $j=($report -join [Environment]::NewLine)|ConvertFrom-Json
+              if($j.configuration -cne 'Release' -or $j.architecture -cne 'win-x64' -or $j.signature_verification -cne 'not-verified' -or $j.tree_sha256 -cnotmatch '^[0-9a-f]{64}$'){throw 'Unexpected Release stage'}
+            }finally{Pop-Location}
+            & ./.github/proofs/VerifyPause.ps1 -ExpectedStageTree $j.tree_sha256
+            if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+            if((Get-Process 'Viora.Native.Windows' -ErrorAction SilentlyContinue)){throw 'Player remained alive'}
+            if(Test-Path -LiteralPath $data){Move-Item -LiteralPath $data -Destination (Join-Path $env:RUNNER_TEMP "pause-synthetic-data-$kind")}
+            Move-Item -LiteralPath $stage -Destination (Join-Path $env:RUNNER_TEMP "pause-stage-$kind")
+            git worktree move $w (Join-Path $env:RUNNER_TEMP "pause-build-$kind")
+            Write-Host "PHASE_PASSED=$kind width=$env:VIORA_PROOF_W"
+          }

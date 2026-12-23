@@ -14,6 +14,8 @@ namespace Viora.WinUI;
 public sealed partial class PlayerWindow
 {
     private DispatcherQueueTimer? _bottomRefresh;
+    // Owner-local state lives in Bind, not in the window or the media callbacks.
+    private Action? _afterBottomRefresh;
     private DispatcherQueueTimer? _timelineCommit;
     private MediaPlayer? _pendingTimelineOwner;
     private bool _pointerOnBottom;
@@ -27,7 +29,11 @@ public sealed partial class PlayerWindow
     {
         _bottomRefresh = DispatcherQueue.CreateTimer();
         _bottomRefresh.Interval = TimeSpan.FromMilliseconds(250);
-        _bottomRefresh.Tick += (_, _) => RefreshBottomChrome();
+        _bottomRefresh.Tick += (_, _) =>
+        {
+            RefreshBottomChrome();
+            if (_bottomRefresh?.IsRunning == true) _afterBottomRefresh?.Invoke();
+        };
         _timelineCommit = DispatcherQueue.CreateTimer();
         _timelineCommit.Interval = TimeSpan.FromMilliseconds(120);
         _timelineCommit.IsRepeating = false;
@@ -37,6 +43,7 @@ public sealed partial class PlayerWindow
         PlayerTimeline.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) =>
         {
             _timelinePointerDown = true;
+            ArmVisibleBottomRefresh();
             _timelineCommit?.Stop();
             CancelPreview();
         }), true);
@@ -85,7 +92,17 @@ public sealed partial class PlayerWindow
             PlayerHeader.Visibility == Visibility.Visible;
         PlayerBottom.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
         if (visible && _bottomRefresh is { IsRunning: false }) _bottomRefresh.Start();
-        else if (!visible) _bottomRefresh?.Stop();
+        else if (!visible)
+        {
+            _bottomRefresh?.Stop();
+            _afterBottomRefresh?.Invoke(); // the current owner drops pause observers on hiding
+        }
+    }
+
+    private void ArmVisibleBottomRefresh()
+    {
+        if (!_closed && HasLocalOverlay && PlayerBottom.Visibility == Visibility.Visible &&
+            _bottomRefresh is { IsRunning: false } timer) timer.Start();
     }
 
     private void ToggleSystemTransport()
@@ -167,6 +184,7 @@ public sealed partial class PlayerWindow
     {
         if (_writingOverlay || !HasLocalOverlay || !PlayerTimeline.IsEnabled || _player is not { } player) return;
         _pendingTimelineOwner = player;
+        ArmVisibleBottomRefresh();
         PositionLabel.Text = KeyboardSeek.Clock((long)args.NewValue);
         if (!_timelinePointerDown) ArmTimeline();
     }
