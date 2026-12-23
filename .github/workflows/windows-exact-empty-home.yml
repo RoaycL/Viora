@@ -2,33 +2,35 @@ name: Windows exact empty Home pointer proof (isolated)
 
 on:
   push:
-    branches: [proof/home-routed-mouse-a066e2c]
+    branches: [proof/home-genuine-movement-clean-1223]
     paths:
       - .github/workflows/windows-exact-empty-home.yml
       - scripts/native/CaptureWindowsExactEmptyHome.ps1
       - scripts/native/WindowsExactEmptyHome.cs
       - scripts/native/FlutterHomeHoverObserver.dart
-      - scripts/native/ObserveOwnedWelcome.cs.txt
+      - scripts/native/WindowsReleaseDesktop.cs
 
 permissions:
   contents: read
 
 concurrency:
-  group: home-routed-mouse-a066e2c
+  group: home-genuine-movement-clean-1223
   cancel-in-progress: true
 
 jobs:
   exact-empty-home:
     if: >-
       github.repository == 'RoaycL/Viora' &&
-      github.ref == 'refs/heads/proof/home-routed-mouse-a066e2c' &&
+      github.ref == 'refs/heads/proof/home-genuine-movement-clean-1223' &&
       github.event_name == 'push'
     strategy:
       fail-fast: false
       matrix:
         width: [960, 1600]
+        rev: [stock, candidate]
     env:
       VIORA_TEST_WIDTH: ${{ matrix.width }}
+      VIORA_TEST_REV: ${{ matrix.rev }}
     runs-on: windows-2025
     timeout-minutes: 35
     steps:
@@ -37,41 +39,9 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          ref: bff4dbf6e10d79bee4f220e919477af76dce3feb
-          path: stable-reference
-          persist-credentials: false
-      - uses: actions/checkout@v5
-        with:
-          ref: a066e2c7eff932a668524974fe0588aeecb94ae2
+          ref: ${{ matrix.rev == 'candidate' && '2a5cf2b4cd182b79ef37fc0a263be72f1a359f62' || 'a066e2c7eff932a668524974fe0588aeecb94ae2' }}
           path: winui-reference
           persist-credentials: false
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: '3.47.7'
-          channel: stable
-          cache: false
-      - name: Build the exact legacy UI without service credentials or background updates
-        shell: pwsh
-        working-directory: stable-reference
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $head = (git rev-parse HEAD).Trim()
-          if ($LASTEXITCODE -ne 0 -or $head -cne 'bff4dbf6e10d79bee4f220e919477af76dce3feb') {
-            throw 'Pinned Flutter release source did not match.'
-          }
-          # Read-only counters in the original MouseRegion callback, not input/focus injection.
-          $f='lib/ui/focus/focusable.dart'
-          $src=[IO.File]::ReadAllText((Resolve-Path $f))
-          $anchor='onHover: (_) {'
-          if(([regex]::Matches($src,[regex]::Escape($anchor))).Count -ne 1){throw 'Unexpected old hover source'}
-          $src=$src.Replace('class VFocusable extends StatefulWidget', "int ciWelcomeHovers=0; double? ciWelcomeX, ciWelcomeY;`nclass VFocusable extends StatefulWidget")
-          $src=$src.Replace($anchor, "onHover: (e) { if(widget.semanticLabel == '添加服务器') { ciWelcomeHovers++; ciWelcomeX=e.position.dx; ciWelcomeY=e.position.dy; }")
-          [IO.File]::WriteAllText((Resolve-Path $f),$src)
-          Copy-Item -LiteralPath ../scripts/native/FlutterHomeHoverObserver.dart -Destination lib/ci_offline_reference.dart
-          flutter pub get --enforce-lockfile
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          flutter build windows --release --no-pub --target lib/ci_offline_reference.dart
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.405'
@@ -84,15 +54,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $head = (git rev-parse HEAD).Trim()
-          if ($LASTEXITCODE -ne 0 -or $head -cne 'a066e2c7eff932a668524974fe0588aeecb94ae2') {
+          if ($LASTEXITCODE -ne 0 -or $head -cne '${{ matrix.rev == 'candidate' && '2a5cf2b4cd182b79ef37fc0a263be72f1a359f62' || 'a066e2c7eff932a668524974fe0588aeecb94ae2' }}') {
             throw 'Pinned native runtime source did not match.'
           }
-          $path='native/windows/ShellWindow.Home.cs'
-          $src=[IO.File]::ReadAllText((Resolve-Path $path))
-          $anchor='WireHomeDraftKeyboard(add.Button);'
-          if(([regex]::Matches($src,[regex]::Escape($anchor))).Count -ne 1){throw 'Unexpected native action construction'}
-          $probe=[IO.File]::ReadAllText((Resolve-Path ../scripts/native/ObserveOwnedWelcome.cs.txt))
-          [IO.File]::WriteAllText((Resolve-Path $path),$src.Replace($anchor,$anchor+"`n"+$probe))
+          if(git status --porcelain){throw 'Product must be untouched'}
           dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup toolchain install 1.100.1 --profile minimal
@@ -103,9 +68,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B scripts/native/verify_artifact.py windows "$env:RUNNER_TEMP/parity-winui" --require-rust
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Compare the actual Flutter hover callback and WinUI routed mouse movement
+      - name: Ordinary untouched WinUI shell with real hover, keyboard, disabled, drag and draft dialog
         shell: pwsh
         timeout-minutes: 4
         run: |
-          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureWindowsExactEmptyHome.ps1 -StableBuild "$PWD/stable-reference/build/windows/x64/runner/Release" -NativeBuild "$env:RUNNER_TEMP/parity-winui"
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureWindowsExactEmptyHome.ps1 -NativeBuild "$env:RUNNER_TEMP/parity-winui"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -1,6 +1,5 @@
 ﻿[CmdletBinding()]
 param(
-    [Parameter(Mandatory)][string]$StableBuild,
     [Parameter(Mandatory)][string]$NativeBuild
 )
 Set-StrictMode -Version Latest
@@ -9,7 +8,7 @@ if ($PSVersionTable.PSEdition -cne 'Desktop' -or -not [Environment]::UserInterac
     (Get-Process -Id $PID).SessionId -le 0 -or
     $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
     $env:RUNNER_OS -cne 'Windows' -or $env:GITHUB_REPOSITORY -cne 'RoaycL/Viora' -or
-    $env:GITHUB_REF -cne 'refs/heads/proof/home-routed-mouse-a066e2c' -or
+    $env:GITHUB_REF -cne 'refs/heads/proof/home-genuine-movement-clean-1223' -or
     $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_JOB -cne 'exact-empty-home') {
     throw 'Exact empty Home capture is only for the isolated hosted parity branch.'
 }
@@ -37,7 +36,6 @@ Add-Type -Path @((Join-Path $PSScriptRoot 'WindowsReleaseDesktop.cs'),
 Add-Type -AssemblyName System.Drawing,UIAutomationClient,UIAutomationTypes
 $nativeTitle = 'Viora ' + [char]0x00b7 + ' ' + (-join @([char]0x539f, [char]0x751f, [char]0x9884, [char]0x89c8))
 $apps = @(
-    @{ Name='flutter'; Build=$StableBuild; Exe='Viora.exe'; Title='Viora'; Commit='bff4dbf6e10d79bee4f220e919477af76dce3feb' },
     @{ Name='winui'; Build=$NativeBuild; Exe='Viora.Native.Windows.exe'; Title=$nativeTitle; Commit='a066e2c7eff932a668524974fe0588aeecb94ae2' }
 )
 
@@ -74,41 +72,6 @@ function Owns-Focus($node, [int]$ownerPid) {
         ($focused.GetRuntimeId() -join ',') -ceq ($node.GetRuntimeId() -join ',') -and
         $node.Current.HasKeyboardFocus -and $node.Current.IsEnabled -and -not $node.Current.IsOffscreen)
 }
-$script:oldSerial=0
-function Get-OldState($profile,$owner,$size) {
-    if ($owner.HasExited) {throw 'Flutter exited before responding.'}
-    $script:oldSerial++
-    $tmp=Join-Path $profile 'Temp'
-    $req=Join-Path $tmp 'hover-request.txt'
-    [IO.File]::WriteAllText($req,[string]$script:oldSerial,[Text.Encoding]::ASCII)
-    $file=Join-Path $tmp ("hover-response-{0}.json" -f $script:oldSerial)
-    $sw=[Diagnostics.Stopwatch]::StartNew()
-    while (!(Test-Path -LiteralPath $file -PathType Leaf) -and $sw.ElapsedMilliseconds -lt 4000) {Start-Sleep -Milliseconds 45}
-    if (!(Test-Path -LiteralPath $file -PathType Leaf)) {throw "No owned Flutter observer response (nonce $script:oldSerial)."}
-    $v=Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($v.serial -ne $script:oldSerial -or $v.pid -ne $owner.Id) {throw 'Stale/wrong-owner Flutter response'}
-    if (!$v.ready) {throw ("Flutter role observation unavailable: " + $v.reason)}
-    if ($v.width -ne $size.w -or $v.height -ne $size.h) {throw ("Flutter view/Win32 client differ: " + $v.width + 'x' + $v.height)}
-    return $v
-}
-function Measure-AddInk($window,$owner,$size,$app,$origin,[double]$left,[double]$top,[double]$w,[double]$h) {
-    # Front buffer of exactly this application's controlled foreground window. Restrict
-    # to the focused Add control; record the white rounded pill rather than text metrics.
-    $image=[WindowsExactEmptyHome]::Capture($window,$owner.Id,$size.w,$size.h)
-    try {
-        $bright=0; $minx=$size.w;$miny=$size.h;$maxx=-1;$maxy=-1
-        $x0=[int][Math]::Max(0,[Math]::Floor($left)-4); $x1=[int][Math]::Min($size.w-1,[Math]::Ceiling($left+$w*1.05)+3)
-        $y0=[int][Math]::Max(0,[Math]::Floor($top)-3); $y1=[int][Math]::Min($size.h-1,[Math]::Ceiling($top+$h)+3)
-        for($y=$y0;$y -le $y1;$y++){for($x=$x0;$x -le $x1;$x++){
-            $p=$image.GetPixel($x,$y)
-            if($p.R -lt 238 -or $p.G -lt 238 -or $p.B -lt 238){continue}
-            $bright++;$minx=[Math]::Min($x,$minx);$maxx=[Math]::Max($x,$maxx);$miny=[Math]::Min($y,$miny);$maxy=[Math]::Max($y,$maxy)
-        }}
-        $record=[ordered]@{renderer=$app.Name;size=$size.w;role='add-server';box=@($left,$top,$w,$h);observedBright=$bright;rgb238Bounds=@($minx,$miny,$maxx,$maxy)}
-        Write-Host ('OWNED_FOCUSED_ADD '+($record|ConvertTo-Json -Compress))
-    }finally{$image.Dispose()}
-}
-
 $proof = @()
 $phaseErrors=@()
 $desktop = [WindowsExactEmptyHome+CaptureDesktop]::new()
@@ -156,81 +119,81 @@ try {
                 if (-not $exact) { throw "$($app.Name) refused the exact $($size.w)x$($size.h) client." }
                 Start-Sleep -Milliseconds 900
                 $origin=[WindowsExactEmptyHome]::VerifiedOrigin($window,$owner.Id,$size.w,$size.h)
-                if ($app.Name -ceq 'flutter') {
-                    $v=Get-OldState $profile $owner $size
-                    if($v.focus -ceq 'home-rail'){[WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x27); Start-Sleep -Milliseconds 650; $v=Get-OldState $profile $owner $size}
-                    if($v.focus -cne 'add-server'){throw "unexpected initial Flutter focus $($v.focus)"}
-                    Start-Sleep -Milliseconds 700
-                    $v=Get-OldState $profile $owner $size
-                    Measure-AddInk $window $owner $size $app $origin $v.left $v.top $v.w $v.h
-                    [WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x25); Start-Sleep -Milliseconds 750
-                    $b=Get-OldState $profile $owner $size
-                    if($b.focus -cne 'home-rail' -or !$b.hit){throw "Flutter prereq: $($b|ConvertTo-Json -Compress)"}
-                    # First enter from chrome through the VIEW at a neutral point; then two distinct
-                    # absolute positions within the very same target. The working pointer stream, not
-                    # SetCursorPos or a Dart hit-test lookup, is the evidence.
-                    function FMove([int]$lx,[int]$ly){
-                        $sx=$origin.X+$lx; $sy=$origin.Y+$ly
-                        [WindowsReleaseDesktop]::HomeProofMove($window,$owner.Id,$sx,$sy)
-                        Start-Sleep -Milliseconds 500
-                        if(![WindowsReleaseDesktop]::HomeProofCursorEquals($sx,$sy)){throw 'Flutter absolute input not landed'}
-                        return (Get-OldState $profile $owner $size)
-                    }
-                    $warm=FMove ([int]($size.w*.70)) ([int]($size.h*.36))
-                    if($warm.focus -cne 'home-rail' -or !$warm.hit){throw ('Legacy warm-up changed role/hit: '+($warm|ConvertTo-Json -Compress -Depth 5))}
-                    $b=$warm
-                    $first=FMove $b.x $b.y
-                    $second=FMove $b.x2 $b.y2
-                    foreach($v0 in @($b,$warm,$first,$second)){Write-Host ('LEGACY_ROUTE '+($v0|ConvertTo-Json -Compress -Depth 5))}
-                    if($second.hits -le $first.hits -or $null -eq $second.hx -or $null -eq $second.hy -or [Math]::Abs($second.hx-$b.x2) -gt 1 -or [Math]::Abs($second.hy-$b.y2) -gt 1){throw 'No actual second old Add callback at requested location'}
-                    if($second.focus -cne 'add-server'){throw 'Actual legacy move did not focus Add'}
-                    [WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x25);Start-Sleep -Milliseconds 550
-                    $stationary=Get-OldState $profile $owner $size
-                    if($stationary.focus -cne 'home-rail' -or $stationary.hits -ne $second.hits){throw 'Flutter: stationary pointer reclaimed focus'}
-                    Write-Host "LEGACY_HOME_ROUTED_OK $($size.w) second-real-move=$($second.hits) stationary=$($stationary.focus)"
-                }else{
-                    $root=$ae::FromHandle($window)
-                    $rail=Wait-Probe $owner 'Home rail' { Find-HomeButton $root $owner.Id '首页' }
-                    $add=Wait-Probe $owner 'Home Add' { Find-HomeButton $root $owner.Id '添加服务器' }
-                    if(Owns-Focus $rail $owner.Id){[WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x27)}
-                    $null=Wait-Probe $owner 'initial Home Add' {Owns-Focus $add $owner.Id}
-                    Start-Sleep -Milliseconds 700; $inkbox=$add.Current.BoundingRectangle
-                    Measure-AddInk $window $owner $size $app $origin ($inkbox.Left-$origin.X) ($inkbox.Top-$origin.Y) $inkbox.Width $inkbox.Height
-                    [WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x25)
-                    $null=Wait-Probe $owner 'keyboard rail' {Owns-Focus $rail $owner.Id}
-                    Start-Sleep -Milliseconds 750
-                    $b=$add.Current.BoundingRectangle
-                    $xx=[int]($b.Left+$b.Width*.85)
-                    $yy=[int]($b.Top+$b.Height*.49)
-                    $file=Join-Path (Join-Path $profile 'Temp') 'owned-mouse.ndjson'
-                    function NMove([int]$sx,[int]$sy){
-                        [WindowsReleaseDesktop]::HomeProofMove($window,$owner.Id,$sx,$sy)
-                        Start-Sleep -Milliseconds 500
-                        if(![WindowsReleaseDesktop]::HomeProofCursorEquals($sx,$sy)){throw 'Native absolute input not landed'}
-                    }
-                    NMove ([int]($origin.X+$size.w*.70)) ([int]($origin.Y+$size.h*.36))
-                    if(!(Owns-Focus $rail $owner.Id)){throw 'Native warm-up already changed role'}
-                    $b=$add.Current.BoundingRectangle; $xx=[int]($b.Left+$b.Width*.85); $yy=[int]($b.Top+$b.Height*.49)
-                    NMove $xx $yy
-                    $seq=0
-                    if(Test-Path $file){$seq=@(Get-Content $file).Count}
-                    NMove ($xx-3) ($yy+1)
-                    if(!(Test-Path $file)){throw 'No actual native root/add events; do not assume no hover'}
-                    $events=@(Get-Content $file | ForEach-Object {$_|ConvertFrom-Json})
-                    $events|% {Write-Host ('NATIVE_ROUTE '+($_|ConvertTo-Json -Compress))}
-                    $second=@($events|Where-Object {$_.seq -gt $seq -and $_.pid -eq $owner.Id -and $_.kind -ceq 'add-move' -and $_.target -and !$_.press -and $_.device -ceq 'Mouse' -and [Math]::Abs($_.x-($xx-3-$origin.X)) -le 1 -and [Math]::Abs($_.y-($yy+1-$origin.Y)) -le 1})
-                    if(!$second.Count){throw 'Second actual native routed movement not observed on Add'}
-                    if(!(Owns-Focus $rail $owner.Id)){throw 'Real native Add movement did not preserve role as hypothesized'}
-                    [WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x27)
-                    $null=Wait-Probe $owner 'positive controls: focus Add by keyboard' {Owns-Focus $add $owner.Id}
-                    [WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x25)
-                    $null=Wait-Probe $owner 'stationary controls: restored rail' {Owns-Focus $rail $owner.Id}
-                    if(![WindowsReleaseDesktop]::HomeProofCursorEquals(($xx-3),($yy+1))){throw 'Mouse moved during stationary control.'}
-                    Write-Host "NATIVE_HOME_ROUTED_OK $($size.w) routed=add-move second=$($second.Count) stationary=home-rail"
+                $root=$ae::FromHandle($window)
+                $rail=Wait-Probe $owner 'Home rail' {Find-HomeButton $root $owner.Id '首页'}
+                $add=Wait-Probe $owner 'Home Add' {Find-HomeButton $root $owner.Id '添加服务器'}
+                $disabled=Wait-Probe $owner 'Home TMDB' {Find-HomeButton $root $owner.Id '设置 TMDB'}
+                if($disabled.Current.IsEnabled){throw 'TMDB unexpectedly enabled'}
+                function NMove([int]$sx,[int]$sy){
+                    [WindowsReleaseDesktop]::HomeProofMove($window,$owner.Id,$sx,$sy)
+                    Start-Sleep -Milliseconds 440
+                    if(![WindowsReleaseDesktop]::HomeProofCursorEquals($sx,$sy)){throw 'Native cursor position mismatch'}
                 }
+                function Expect-No-Activation {
+                    if($owner.HasExited -or ![WindowsReleaseDesktop]::Owns($window,$owner.Id) -or
+                       [WindowsReleaseDesktop]::GetForegroundWindow() -ne $window -or
+                        (Find-HomeButton $root $owner.Id '保存草稿') -or !(Find-HomeButton $root $owner.Id '设置 TMDB')){
+                        throw 'Hover activated an editor, left Home or changed the foreground window.'
+                    }
+                }
+                function Reset-Role {
+                    if(Owns-Focus $rail $owner.Id){[WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x27)}
+                    $null=Wait-Probe $owner 'keyboard Add control' {Owns-Focus $add $owner.Id}
+                    [WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x25)
+                    $null=Wait-Probe $owner 'keyboard rail control' {Owns-Focus $rail $owner.Id}
+                    Start-Sleep -Milliseconds 550
+                }
+                Reset-Role
+                $nx=[int]($origin.X+$size.w*.72);$ny=[int]($origin.Y+$size.h*.33)
+                NMove $nx $ny
+                if(!(Owns-Focus $rail $owner.Id)){throw 'Warm-up unexpectedly changed focus'}
+                $db=$disabled.Current.BoundingRectangle
+                NMove ([int]($db.Left+$db.Width*.82)) ([int]($db.Top+$db.Height*.52))
+                if(!(Owns-Focus $rail $owner.Id)){throw 'Disabled TMDB changed focus'}
+                Expect-No-Activation
+                NMove $nx $ny
+                $b=$add.Current.BoundingRectangle; $xx=[int]($b.Left+$b.Width*.85);$yy=[int]($b.Top+$b.Height*.49)
+                [WindowsReleaseDesktop]::DragAcrossOwnedHome($window,$owner.Id,$nx,$ny,$xx,$yy,[Action]{
+                    if(Owns-Focus $add $owner.Id){throw 'Dragging across the Add button stole focus'}
+                    Expect-No-Activation
+                })
+                if(!(Owns-Focus $rail $owner.Id)){
+                    # Click of a neutral surface may clear focus; ordinary left/right only.
+                    [WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x25)
+                    $null=Wait-Probe $owner 'rail after neutral drag' {Owns-Focus $rail $owner.Id}
+                }
+                $b=$add.Current.BoundingRectangle; $xx=[int]($b.Left+$b.Width*.85);$yy=[int]($b.Top+$b.Height*.49)
+                NMove $xx $yy
+                $expected=if($env:VIORA_TEST_REV -ceq 'candidate'){$add}else{$rail}
+                $null=Wait-Probe $owner 'first normal movement role' {Owns-Focus $expected $owner.Id}
+                Expect-No-Activation
+                NMove ($xx-3) ($yy+1)
+                $null=Wait-Probe $owner 'second normal movement role' {Owns-Focus $expected $owner.Id}
+                if(Owns-Focus $rail $owner.Id){[WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x27); $null=Wait-Probe $owner 'stock positive keyboard control' {Owns-Focus $add $owner.Id}}
+                [WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x25)
+                $null=Wait-Probe $owner 'stationary went to rail' {Owns-Focus $rail $owner.Id}
+                Start-Sleep -Milliseconds 700
+                if(!(Owns-Focus $rail $owner.Id) -or ![WindowsReleaseDesktop]::HomeProofCursorEquals(($xx-3),($yy+1))){throw 'Stationary pointer reclaimed focus'}
+                # A real new move just inside the button must work again after a LEFT with no pointer movement.
+                NMove ($xx-2) $yy
+                $null=Wait-Probe $owner 'new movement after keyboard role' {Owns-Focus $expected $owner.Id}
+                Expect-No-Activation
+                [WindowsReleaseDesktop]::ClickLibraryRow($window,$owner.Id,($xx-2),$yy)
+                $cancel=Wait-Probe $owner 'ordinary click opened draft' {Find-HomeButton $root $owner.Id '取消'}
+                $save=Wait-Probe $owner 'draft save visible, never invoked' {Find-HomeButton $root $owner.Id '保存草稿'}
+                $dialogFocus=$ae::FocusedElement
+                $id=$dialogFocus.GetRuntimeId() -join ','
+                NMove ($xx-6) ($yy-1)
+                $after=$ae::FocusedElement
+                if($after.Current.ProcessId -ne $owner.Id -or ($after.GetRuntimeId() -join ',') -cne $id -or !(Find-HomeButton $root $owner.Id '取消')){throw 'Pointer stole modal focus'}
+                $cancel.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+                $null=Wait-Probe $owner 'cancel closed modal' {!(Find-HomeButton $root $owner.Id '保存草稿')}
+                Write-Host ("CLEAN_GENUINE_MOVEMENT {0} {1}: disabled-inert; drag-inert; real-twice={2}; stationary=rail; second-entry={2}; hover-no-activation; ordinary-click=draft; modal-focus-stable; cancel-no-save" -f $env:VIORA_TEST_REV,$size.w,$(if($env:VIORA_TEST_REV -ceq 'candidate'){'Add'}else{'Rail'}))
+
             }
             [void][WindowsReleaseDesktop]::Close($window, $owner.Id)
-            [void]$owner.WaitForExit(4000)
+            if(!$owner.WaitForExit(4000) -or $owner.ExitCode -ne 0){throw 'Ordinary close failed'}
+            foreach($dir in @((Join-Path $profile 'Local'),(Join-Path $profile 'Roaming'),[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData),[Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData))){foreach($name in @('Viora.NativePreview','Viora.Native.Windows')){if(Test-Path -LiteralPath (Join-Path $dir $name)){throw 'Unexpected preference root in no-save scenario'}}}
         } catch {
             $phaseErrors+=($app.Name + ': ' + $_.Exception.Message)
             Write-Warning ($phaseErrors[-1])
@@ -238,5 +201,5 @@ try {
     }
     if ($phaseErrors.Count -ne 0) { throw ($phaseErrors -join '; ') }
     if ($env:VIORA_TEST_WIDTH -notin @('960','1600')) {throw 'Unexpected size'}
-    Write-Host 'VIORA_STOCK_EMPTY_HOME_PROOF: one independent matrix size, pinned old and native, genuine alternate keyboard focus + mouse + stationary control.'
+    Write-Host 'VIORA_CLEAN_PROBE_PASSED ordinary release, owned windows, no-save and normal close.'
 } finally { $desktop.Dispose() }

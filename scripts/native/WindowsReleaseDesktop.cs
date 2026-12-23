@@ -850,6 +850,33 @@ public static partial class WindowsReleaseDesktop
         return new Input { Type = 1, Data = new InputData { Key = new KeyData { Key = key, Flags = up ? 2u : 0u } } };
     }
 
+    public static void DragAcrossOwnedHome(IntPtr shell, int pid, int nx, int ny, int ax, int ay, Action inspect)
+    {
+        if (!OwnsLibraryPoint(shell,pid,nx,ny) || !OwnsLibraryPoint(shell,pid,ax,ay) ||
+            !HomeProofCursorEquals(nx,ny) || GetAsyncKeyState(1)<0 ||
+            Title(shell)!="Viora · 原生预览") throw new InvalidOperationException("Drag must begin on the owned idle test shell.");
+        int bytes=Marshal.SizeOf(typeof(Input));
+        if(IntPtr.Size!=8 || bytes!=40) throw new InvalidOperationException("Unexpected input ABI.");
+        foreach (int k in new[]{2,4,5,6,0x10,0x11,0x12,0x5b,0x5c})
+            if(GetAsyncKeyState(k)<0) throw new InvalidOperationException("Other buttons held.");
+        if(SendInput(1,new[]{new Input{Data=new InputData{Mouse=new MouseData{Flags=2}}}},bytes)!=1)
+            throw new InvalidOperationException("Owned test press failed.");
+        try {
+            System.Threading.Thread.Sleep(90);
+            if(GetAsyncKeyState(1)>=0 || !OwnsLibraryPoint(shell,pid,ax,ay) || !SetCursorPos(ax,ay))
+                throw new InvalidOperationException("Cannot move held button on owned window.");
+            System.Threading.Thread.Sleep(250);
+            if(GetAsyncKeyState(1)>=0 || !HomeProofCursorEquals(ax,ay) || !OwnsLibraryPoint(shell,pid,ax,ay))
+                throw new InvalidOperationException("Expected held mouse on target.");
+            inspect();
+        } finally {
+            if(!OwnsLibraryPoint(shell,pid,nx,ny) || !SetCursorPos(nx,ny))
+                throw new InvalidOperationException("Neutral point no longer owned.");
+            if(SendInput(1,new[]{new Input{Data=new InputData{Mouse=new MouseData{Flags=4}}}},bytes)!=1)
+                throw new InvalidOperationException("Failed to release test drag.");
+        }
+    }
+
     public static void HomeProofArrow(IntPtr window, int pid, byte key)
     {
         if (key != 0x25 && key != 0x27) throw new ArgumentOutOfRangeException("key");
