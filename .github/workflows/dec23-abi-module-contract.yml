@@ -1,0 +1,90 @@
+name: Verify modular C header contract on ordinary Release
+on:
+  push:
+    branches: [proof/dec23-abi-module-contract]
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Validate fixtures and artifact checks
+        run: |
+          python3 -B native/fixtures/verify_playback.py
+          python3 -B native/fixtures/provider-index.py
+          python3 -B tools/native-perf/test_check.py
+          python3 -B -m unittest discover -s scripts/native
+          g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror native/fixtures/aggregation-bench.cpp -o "$RUNNER_TEMP/viora-aggregation"
+          "$RUNNER_TEMP/viora-aggregation"
+  compiled-abi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Verify only the checker and this isolated workflow changed
+        shell: bash
+        run: |
+          set -eu
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/proof/dec23-abi-module-contract
+          test "$(git rev-parse HEAD^)" = fea8fe991f20edbbca591828b37e4a91b33c3d02
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' .github/workflows/dec23-abi-module-contract.yml scripts/native/test_c_header_contract.py)"
+          test -z "$(git status --porcelain)"
+      - name: Reproduce the original checker failure against precisely its two new exported names
+        shell: bash
+        run: |
+          set -eu
+          python3 -B - <<'PY'
+          from pathlib import Path
+          import re, subprocess, unittest
+          path=Path('scripts/native/test_c_header_contract.py')
+          ns={'__file__':str(path.resolve())}
+          exec(compile(subprocess.check_output(['git','show','HEAD^:'+str(path)]),str(path),'exec'),ns)
+          case=ns['CHeaderContract']('test_prototypes_match_rust_v1_exports')
+          result=unittest.TestResult()
+          case.run(result)
+          if result.errors or len(result.failures)!=1 or set(re.findall(r"'(viora_[^']+)'",result.failures[0][1]))!={'viora_restricted_items_target_v1','viora_restricted_page_v1'}:
+              raise SystemExit('baseline did not fail on exactly the two child-module declarations')
+          print('BASELINE_HEADER_CHILDREN_REPRODUCED')
+          PY
+      - name: Build and test the unchanged Rust Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+          cargo +1.100.1 fmt --manifest-path native/core/Cargo.toml --all -- --check
+          cargo +1.100.1 test --locked --offline --release --manifest-path native/core/Cargo.toml 2>&1 | tee "$RUNNER_TEMP/rust-tests.txt"
+          python3 - "$RUNNER_TEMP/rust-tests.txt" <<'PY'
+          import sys,re
+          rows=re.findall(r'^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;',open(sys.argv[1]).read(),re.M)
+          if tuple(sum(map(int,c)) for c in zip(*rows))!=(88,0,1,0,0):raise SystemExit('expected 88 passed / one prior ignored')
+          PY
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+      - name: Link-time exported names and actual existing ABI
+        shell: bash
+        run: |
+          set -euo pipefail
+          lib="$PWD/native/core/target/release/libviora_core.so"
+          python3 -B - "$lib" <<'PY'
+          import subprocess,sys,re
+          from pathlib import Path
+          sys.path.insert(0,'scripts/native')
+          from test_c_header_contract import rust_exports
+          actual={line.split()[-1] for line in subprocess.check_output(['nm','-D','--defined-only',sys.argv[1]],text=True).splitlines() if re.match(r'^viora_\w+$',line.split()[-1])}
+          source=set(rust_exports(Path('native/core/src/abi.rs').resolve()))
+          if not actual or actual!=source:raise SystemExit(f'compiled-only={sorted(actual-source)} source-only={sorted(source-actual)}')
+          print(f'ABI_LINKED_NAMES_PASS {len(actual)} exports')
+          PY
+          python3 -B native/core/tests/replay.py "$lib"
+          dotnet run -c Release --file native/windows/tests/VerifyRestrictedAbi.cs -- "$lib" | tee "$RUNNER_TEMP/restricted-dll.log"
+          test "$(grep -c '^RESTRICTED_ABI_PASS:' "$RUNNER_TEMP/restricted-dll.log")" = 1
