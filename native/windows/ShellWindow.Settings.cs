@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Windows.System;
@@ -27,10 +28,10 @@ internal sealed partial class ShellWindow
         internal SettingsSubtitleHelp? SubtitleHelp { get; set; }
     }
 
-    private sealed record SeekCycleRow(Button Button, TextBlock Title, TextBlock Help);
+    private sealed record SeekChoiceRow(Button Button, TextBlock Title, TextBlock Value, FontIcon Arrow, MenuFlyout Menu);
     private SettingsView? _settings;
     private System.Action? _cancelSettingsPanelEntry;
-    private SeekCycleRow? _seekCycle;
+    private SeekChoiceRow? _seekChooser;
 
     private static readonly SolidColorBrush SettingsPanelFill = Brush(ShellSettingsLayout.Panel);
     private static readonly SolidColorBrush SettingsPanelBorder = Brush(ShellSettingsLayout.PanelBorder);
@@ -262,14 +263,16 @@ internal sealed partial class ShellWindow
                 ((TextBlock)button.Content).FontSize = ShellSettingsLayout.ChoiceFont * s;
             }
         }
-        if (_seekCycle is { } seek)
+        if (_seekChooser is { } seek)
         {
             seek.Button.MinHeight = 56 * s;
             seek.Button.CornerRadius = new CornerRadius(14 * s);
-            seek.Button.Padding = new Thickness(20 * s, 8 * s, 20 * s, 8 * s);
+            seek.Button.Padding = new Thickness(20 * s, 8 * s, 12 * s, 8 * s);
             seek.Button.Margin = new Thickness(0, 0, 0, ShellSettingsLayout.GroupGap * s);
             seek.Title.FontSize = 19 * s;
-            seek.Help.FontSize = 16 * s;
+            seek.Value.FontSize = 19 * s;
+            seek.Arrow.FontSize = 20 * s;
+            seek.Arrow.Margin = new Thickness(4 * s, 0, 0, 0);
         }
         if (_preferenceNotice is { } notice)
         {
@@ -285,56 +288,76 @@ internal sealed partial class ShellWindow
         }
     }
 
-    private void AddSeekCycle(Panel parent)
+    private const string SeekHelp = "选择左右快进或快退时跳过的秒数；下次打开视频时生效。";
+
+    private void AddSeekChooser(Panel parent)
     {
-        var title = new TextBlock { FontFamily = BodyFont, Foreground = White, TextWrapping = TextWrapping.Wrap };
-        var help = new TextBlock { FontFamily = BodyFont, Foreground = SettingsMuted, TextWrapping = TextWrapping.Wrap };
-        AutomationProperties.SetAccessibilityView(title, AccessibilityView.Raw);
-        AutomationProperties.SetAccessibilityView(help, AccessibilityView.Raw);
-        var body = new StackPanel { IsHitTestVisible = false };
-        body.Children.Add(title);
-        body.Children.Add(help);
+        var title = new TextBlock { Text = "快进 / 快退步长", FontFamily = BodyFont, TextWrapping = TextWrapping.Wrap };
+        var value = new TextBlock { FontFamily = BodyFont, VerticalAlignment = VerticalAlignment.Center };
+        var arrow = new FontIcon { Glyph = "\uE70D", VerticalAlignment = VerticalAlignment.Center };
+        var body = new Grid { IsHitTestVisible = false };
+        body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        body.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        body.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(value, 1);
+        Grid.SetColumn(arrow, 2);
+        foreach (FrameworkElement part in new FrameworkElement[] { title, value, arrow })
+        {
+            AutomationProperties.SetAccessibilityView(part, AccessibilityView.Raw);
+            body.Children.Add(part);
+        }
+        var menu = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
         var button = new Button
         {
-            Content = body, AllowFocusWhenDisabled = true,
-            HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Left,
-            VerticalContentAlignment = VerticalAlignment.Center, Background = SettingsChoiceFill,
-            BorderThickness = new Thickness(0),
+            Content = body, Flyout = menu, AllowFocusWhenDisabled = true, UseSystemFocusVisuals = true,
+            HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            VerticalContentAlignment = VerticalAlignment.Center, Background = SettingsChoiceFill, BorderThickness = new Thickness(0),
         };
-        var row = _seekCycle = new SeekCycleRow(button, title, help);
+        var row = _seekChooser = new SeekChoiceRow(button, title, value, arrow, menu);
         AutomationProperties.SetAutomationId(button, "VioraSettingsSeekStep");
+        AutomationProperties.SetHelpText(button, SeekHelp);
+        ToolTipService.SetToolTip(button, SeekHelp);
         button.PreviewKeyDown += (_, args) =>
         {
             if (args.KeyStatus.WasKeyDown && args.Key is (VirtualKey.Enter or VirtualKey.Space)) args.Handled = true;
         };
-        button.Click += async (_, _) =>
+        foreach (int seconds in new[] { 5, 10, 15, 30 })
         {
-            if (!ReferenceEquals(_seekCycle, row) || _selected != ShellPage.Settings) return;
-            int next = NextSeekSeconds();
-            await SavePlaybackPreferenceAsync(() => _seekPreference.Write(next), () => _seekStepMs = next * 1000L);
+            var item = new RadioMenuFlyoutItem { Text = $"{seconds} 秒", Tag = seconds, FontFamily = BodyFont };
+            AutomationProperties.SetAutomationId(item, $"VioraSettingsSeekOption{seconds}");
+            item.Click += async (_, _) =>
+            {
+                if (!ReferenceEquals(_seekChooser, row) || _selected != ShellPage.Settings || _exiting ||
+                    _writingPreference || _seekStepMs == seconds * 1000L) return;
+                await SavePlaybackPreferenceAsync(() => _seekPreference.Write(seconds), () => _seekStepMs = seconds * 1000L);
+            };
+            menu.Items.Add(item);
+        }
+        // The flyout owns directional keys/Escape and the normal return to its trigger.
+        // Checking a radio entry is visual state only; only the explicit Click writes.
+        menu.Opening += (_, _) =>
+        {
+            RefreshSeekChooser();
+            double s = ShellLayout.Scale(_root.ActualWidth);
+            var style = new Style(typeof(MenuFlyoutPresenter));
+            style.Setters.Add(new Setter(FrameworkElement.MinWidthProperty,
+                System.Math.Clamp(button.ActualWidth * .4, 280 * s, 440 * s)));
+            menu.MenuFlyoutPresenterStyle = style;
         };
+        button.Unloaded += (_, _) => { if (menu.IsOpen) menu.Hide(); };
         parent.Children.Add(button);
     }
 
-    // One activation advances through the same four choices as v0.17.8.
-    private int NextSeekSeconds() => _seekStepMs switch
+    private void RefreshSeekChooser()
     {
-        5_000 => 10,
-        10_000 => 15,
-        15_000 => 30,
-        _ => 5,
-    };
-
-    private void RefreshSeekCycle()
-    {
-        if (_seekCycle is not { } row) return;
+        if (_seekChooser is not { } row) return;
         long seconds = _seekStepMs / 1000;
         row.Button.IsEnabled = !_writingPreference;
-        row.Title.Text = $"快进 / 快退步长：{seconds} 秒";
-        row.Help.Text = $"按 Enter 或点击切换至 {NextSeekSeconds()} 秒；下次打开视频时生效。";
-        AutomationProperties.SetName(row.Button, row.Title.Text);
-        AutomationProperties.SetHelpText(row.Button, row.Help.Text);
+        row.Value.Text = $"{seconds} 秒";
+        AutomationProperties.SetName(row.Button, $"快进 / 快退步长：{seconds} 秒");
         AutomationProperties.SetItemStatus(row.Button, $"当前 {seconds} 秒");
+        foreach (RadioMenuFlyoutItem item in row.Menu.Items)
+            if ((int)item.Tag == seconds) item.IsChecked = true;
     }
 
     private Button MakeSettingChoice(string text, int value)
@@ -431,7 +454,7 @@ internal sealed partial class ShellWindow
         _pageFocus = null;
         _preferenceNotice = null;
         _seekImportButton = null;
-        _seekCycle = null;
+        _seekChooser = null;
         _subtitles.Clear();
         settings.Rows.Clear();
         settings.Section.Children.Clear();

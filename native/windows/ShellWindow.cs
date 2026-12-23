@@ -178,7 +178,7 @@ internal sealed partial class ShellWindow : Window
         _lastContent = null;
         _localLibraryAdd = null;
         _refreshHistory = null;
-        _seekCycle = null;
+        _seekChooser = null;
         _subtitles.Clear();
         _preferenceNotice = null;
         _seekImportButton = null;
@@ -256,7 +256,7 @@ internal sealed partial class ShellWindow : Window
         bool readable = ReadSeekStep() && subtitle.Readable;
         AddSubtitleChoices("默认字幕",
             [(0, "跟随片源"), (1, "简体中文"), (2, "繁体中文"), (3, "英文"), (4, "不显示")]);
-        AddSeekCycle(settings.Section);
+        AddSeekChooser(settings.Section);
         _preferenceNotice = new TextBlock { Foreground = Secondary, FontFamily = BodyFont, TextWrapping = TextWrapping.Wrap };
         AutomationProperties.SetLiveSetting(_preferenceNotice, AutomationLiveSetting.Polite);
         _preferenceNotice.Text = _writingPreference ? "正在保存设置…" :
@@ -332,7 +332,7 @@ internal sealed partial class ShellWindow : Window
             if (selected) _pageFocus = button;
             AutomationProperties.SetItemStatus(button, selected ? "已选择" : "");
         }
-        RefreshSeekCycle();
+        RefreshSeekChooser();
         if (_seekImportButton is { } importButton) importButton.IsEnabled = !_writingPreference;
     }
 
@@ -749,7 +749,7 @@ internal sealed partial class ShellWindow : Window
             (InputKeyboardSource.GetKeyStateForCurrentThread(key) & Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;
 
         _cancelSettingsPanelEntry?.Invoke();
-        if (args.Handled || _exiting || _draftDialogOpen) return;
+        if (args.Handled || _exiting || _draftDialogOpen || _seekChooser?.Menu.IsOpen == true) return;
         var key = args.Key;
         if (key is not (VirtualKey.Escape or VirtualKey.GoBack or
             VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down)) return;
@@ -810,7 +810,7 @@ internal sealed partial class ShellWindow : Window
         else if (focused is Button or ListView or ListViewItem)
         {
             int index = _subtitles.FindIndex(x => ReferenceEquals(x.Button, focused));
-            bool seek = _seekCycle is { } cycle && ReferenceEquals(cycle.Button, focused);
+            bool seek = _seekChooser is { } cycle && ReferenceEquals(cycle.Button, focused);
             if (key is VirtualKey.Left or VirtualKey.Right)
             {
                 var target = index < 0
@@ -825,7 +825,7 @@ internal sealed partial class ShellWindow : Window
             {
                 args.Handled = true;
                 if (index >= 0 && key == VirtualKey.Down)
-                    _seekCycle?.Button.Focus(FocusState.Keyboard);
+                    _seekChooser?.Button.Focus(FocusState.Keyboard);
                 else if (seek && key == VirtualKey.Up)
                     _subtitles[(int)_subtitleChoice].Button.Focus(FocusState.Keyboard);
             }
