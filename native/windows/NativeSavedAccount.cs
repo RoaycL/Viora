@@ -112,8 +112,12 @@ internal sealed class NativeSavedAccount(ProviderDraftStore store) : IDisposable
         byte[]? credentials=null, reply=null, token=null;
         try {
             var uri=LoginTarget(draft.Provider,saved);
-            if(!await Task.Run(()=>StillSaved(draft,saved),attempt.Token).ConfigureAwait(false)) throw new Failure(Reason.Changed);
             credentials=Body(username,password.Span);
+            password=default;
+            Guid install;
+            try { install=await Task.Run(()=>store.InstallIdFor(draft,saved),attempt.Token).ConfigureAwait(false); }
+            catch(Exception error) when(error is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException) { throw new Failure(Reason.Changed); }
+            string device=DeviceId(install,draft.Provider,uri,username);
             using var deadline=CancellationTokenSource.CreateLinkedTokenSource(attempt.Token);
             deadline.CancelAfter(TimeSpan.FromSeconds(6));
             using var request=new HttpRequestMessage(HttpMethod.Post,uri) {
@@ -122,7 +126,7 @@ internal sealed class NativeSavedAccount(ProviderDraftStore store) : IDisposable
             };
             request.Headers.ConnectionClose=true; request.Headers.Accept.ParseAdd("application/json");
             request.Content.Headers.ContentType=new("application/json"){CharSet="utf-8"};
-            string identity=$"MediaBrowser Client=\"Viora\", Device=\"Windows Native\", DeviceId=\"viora-{Guid.NewGuid():N}\", Version=\"1\"";
+            string identity=$"MediaBrowser Client=\"Viora\", Device=\"Windows Native\", DeviceId=\"{device}\", Version=\"1\"";
             request.Headers.Add(draft.Provider==DraftProvider.Emby?"X-Emby-Authorization":"Authorization",identity);
             deadline.Token.ThrowIfCancellationRequested();
             using var res=await Http.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,deadline.Token).ConfigureAwait(false);
@@ -140,7 +144,7 @@ internal sealed class NativeSavedAccount(ProviderDraftStore store) : IDisposable
             reply=new byte[MaxReply+1];
             int count=await stream.ReadAtLeastAsync(reply,reply.Length,false,deadline.Token).ConfigureAwait(false);
             if(count>MaxReply || (h.ContentLength is long declared && count!=declared)) throw new Failure(Reason.InvalidReply);
-            var parsed=ReadReply(draft.Id,identity,reply.AsMemory(0,count));
+            var parsed=ReadReply(draft.Id,identity,device,reply.AsMemory(0,count));
             token=parsed.token;
             if(!await Task.Run(()=>StillSaved(draft,saved),deadline.Token).ConfigureAwait(false)) throw new Failure(Reason.Changed);
             lock(gate) {
@@ -173,12 +177,23 @@ internal sealed class NativeSavedAccount(ProviderDraftStore store) : IDisposable
         }
         return false;
     }
+    private static string DeviceId(Guid install,DraftProvider provider,Uri target,string username)
+    {
+        // Same installed profile and effective service/account, even after renaming/re-adding
+        // a draft. Include the canonical port and Rust-selected route: separate reverse-proxy
+        // services on one host must not accidentally share an account/device identity.
+        string tuple=install.ToString("N")+"\n"+((int)provider).ToString(System.Globalization.CultureInfo.InvariantCulture)+"\n"+
+            target.AbsoluteUri+"\n"+username.Trim().ToLowerInvariant();
+        byte[] encoded=Utf8.GetBytes(tuple);
+        try { return "viora-"+Convert.ToHexString(SHA256.HashData(encoded)).ToLowerInvariant(); }
+        finally { CryptographicOperations.ZeroMemory(encoded); }
+    }
     private static bool SafeToken(ReadOnlySpan<byte> value)
     {
         foreach(byte c in value) if(!(char.IsAsciiLetterOrDigit((char)c) || c is (byte)'_' or (byte)'-' or (byte)'.' or (byte)'~')) return false;
         return true;
     }
-    private static (Handle account,byte[] token) ReadReply(Guid draftId,string identity,ReadOnlyMemory<byte> bytes)
+    private static (Handle account,byte[] token) ReadReply(Guid draftId,string identity,string device,ReadOnlyMemory<byte> bytes)
     {
         byte[]? decoded=null;
         try {
@@ -198,7 +213,11 @@ internal sealed class NativeSavedAccount(ProviderDraftStore store) : IDisposable
                     (obj.TryGetProperty("UserId",out _) && Id(obj,"UserId")!=uid)) throw new Failure(Reason.InvalidReply);
             }
             CheckScope(root); CheckScope(user);
-            if(root.TryGetProperty("SessionInfo",out var session) && session.ValueKind!=JsonValueKind.Null) CheckScope(session);
+            if(root.TryGetProperty("SessionInfo",out var session) && session.ValueKind!=JsonValueKind.Null) {
+                CheckScope(session);
+                if(session.TryGetProperty("DeviceId",out var echoed) &&
+                    (echoed.ValueKind!=JsonValueKind.String || !echoed.ValueEquals(device))) throw new Failure(Reason.InvalidReply);
+            }
             var r=new Utf8JsonReader(bytes.Span,new JsonReaderOptions{MaxDepth=16});
             while(r.Read()) {
                 if(r.CurrentDepth!=1 || r.TokenType!=JsonTokenType.PropertyName || !r.ValueTextEquals("AccessToken"u8)) continue;

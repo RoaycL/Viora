@@ -6,6 +6,7 @@
 #:include ../ProviderDraftStore.cs
 #:include ../ProviderDraftStore.PrimaryLine.cs
 #:include ../DraftAddress.cs
+#:include ../ProviderDraftStore.InstallId.cs
 #:include HttpsFixture.cs
 using System.Collections.Concurrent;
 using System.Net;
@@ -27,15 +28,24 @@ if(args is ["--prepare",var folder]) {
     File.WriteAllBytes(Path.Combine(folder,"issuer.pfx"),ca.Export(X509ContentType.Pkcs12));
     return;
 }
-if(args.Length!=2 || Environment.GetEnvironmentVariable("SSL_CERT_FILE")!=Path.Combine(args[0],"trust.pem") ||
+if((args.Length!=2 && !(args.Length==4 && args[2]=="--child")) || Environment.GetEnvironmentVariable("SSL_CERT_FILE")!=Path.Combine(args[0],"trust.pem") ||
     Environment.GetEnvironmentVariable("SSL_CERT_DIR")!=Path.Combine(args[0],"empty")) throw new ArgumentException("Expected isolated process trust.");
 var root=NativeLibrary.Load(Path.GetFullPath(args[1]));
 NativeLibrary.SetDllImportResolver(typeof(NativeSavedAccount).Assembly,(name,_,_)=>name=="viora_core"?root:IntPtr.Zero);
+if(args.Length==4) {
+    var copy=new ProviderDraftStore(args[3]);var d=copy.Read().Single(row=>row.Provider==DraftProvider.Emby);
+    var saved=copy.ReadLine(d)!;
+    if(!Uri.TryCreate(saved.Address,UriKind.Absolute,out var destination) || destination.Scheme!="https" || destination.Host!="127.0.0.1")throw new InvalidOperationException("Owned loopback only.");
+    using var childAuth=new NativeSavedAccount(copy);
+    var h=await childAuth.SignInAsync(d,saved,"测试 user A","  synthetic pass  ".ToCharArray(),default);
+    if(!childAuth.IsCurrent(h,d,saved))throw new InvalidOperationException("Restart state.");
+    return;
+}
 using var caRoot=X509CertificateLoader.LoadPkcs12FromFile(Path.Combine(args[0],"issuer.pfx"),null,X509KeyStorageFlags.EphemeralKeySet);
 using var good=Certificates.Create(caRoot); using var expired=Expired(caRoot); using var wrong=Certificates.Create(caRoot,true);
-await using var wire=new Fixture(good);await using var redir=new Fixture(good);
+await using var wire=new Fixture(good);await using var redir=new Fixture(good);await using var otherPort=new Fixture(good);
 await using var oldCert=new Fixture(expired);await using var badHost=new Fixture(wrong);
-await Task.WhenAll(wire.Start(),redir.Start(),oldCert.Start(),badHost.Start());
+await Task.WhenAll(wire.Start(),redir.Start(),otherPort.Start(),oldCert.Start(),badHost.Start());
 DirectoryInfo tmp=Directory.CreateTempSubdirectory("viora-owned-signin-");
 string file=Path.Combine(tmp.FullName,"drafts-v1.bin");
 const string pw="  synthetic pass  ",bearer="fixture-transient-token-0123456789";
@@ -48,26 +58,31 @@ try {
     store.SaveLine(emby,null,e); store.SaveLine(jelly,null,j);
     var files=Directory.GetFiles(tmp.FullName).ToDictionary(p=>p,p=>File.ReadAllBytes(p));
     var calls=new ConcurrentQueue<Func<HttpContext,Task>>();
-    int received=0,unexpected=0;
-    wire.SetFallback(async c=>{
+    int received=0,unexpected=0,planned=0; string observedDevice="";
+    async Task Serve(HttpContext c) {
         Interlocked.Increment(ref received);
         if(!calls.TryDequeue(out var f)){Interlocked.Increment(ref unexpected);return;}
         await f(c);
-    });
+    }
+    wire.SetFallback(Serve);otherPort.SetFallback(Serve);
     string Identity(string id) => JsonSerializer.Serialize(new {ServerId="scope",AccessToken=bearer,User=new {Id=id,ServerId="scope"},SessionInfo=new {UserId=id}});
-    void Expect(ProviderDraft d,string name,string body,int status=200,string? location=null,TaskCompletionSource? arrived=null,Task? release=null) {
+    void Expect(ProviderDraft d,string name,string body,int status=200,string? location=null,TaskCompletionSource? arrived=null,Task? release=null,string? path=null,bool echo=false,int? port=null) {
+        planned++;
         calls.Enqueue(async c=>{
             var r=c.Request;bool em=d.Provider==DraftProvider.Emby;
             string header=em?"X-Emby-Authorization":"Authorization";
             using var input=await JsonDocument.ParseAsync(r.Body);
-            bool right=c.Features.Get<IHttpRequestFeature>()?.RawTarget==(em?"/p/emby/Users/AuthenticateByName":"/j/Users/AuthenticateByName") &&
-                r.Host.Value=="127.0.0.1:"+wire.Port && r.Method=="POST" && r.ContentType=="application/json; charset=utf-8" &&
+            bool right=c.Features.Get<IHttpRequestFeature>()?.RawTarget==(path??(em?"/p/emby/Users/AuthenticateByName":"/j/Users/AuthenticateByName")) &&
+                r.Host.Value=="127.0.0.1:"+(port??wire.Port) && r.Method=="POST" && r.ContentType=="application/json; charset=utf-8" &&
                 input.RootElement.EnumerateObject().Count()==2 && input.RootElement.GetProperty("Username").GetString()==name &&
                 input.RootElement.GetProperty("Pw").GetString()==pw &&
                 r.Headers[header].ToString().StartsWith("MediaBrowser Client=\"Viora\", Device=\"Windows Native\", DeviceId=\"viora-",StringComparison.Ordinal) &&
                 !r.Headers[header].ToString().Contains("Token",StringComparison.OrdinalIgnoreCase) &&
                 !new[]{em?"Authorization":"X-Emby-Authorization","X-Emby-Token","Cookie","Proxy-Authorization","traceparent"}.Any(r.Headers.ContainsKey);
             if(!right) {Interlocked.Increment(ref unexpected);c.Response.StatusCode=400;return;}
+            var prefix="DeviceId=\"";var idh=r.Headers[header].ToString();int start=idh.IndexOf(prefix,StringComparison.Ordinal)+prefix.Length;
+            var device=idh[start..idh.IndexOf('"',start)];observedDevice=device;
+            if(echo)body=JsonSerializer.Serialize(new {ServerId="scope",AccessToken=bearer,User=new {Id="user-a"},SessionInfo=new {DeviceId=device}});
             arrived?.TrySetResult();if(release is not null)await release.WaitAsync(TimeSpan.FromSeconds(10));
             c.Response.StatusCode=status;c.Response.ContentType="application/json; charset=utf-8";
             c.Response.Headers.SetCookie="ignored=1; Secure";if(location is not null)c.Response.Headers.Location=location;
@@ -76,14 +91,47 @@ try {
     }
     using var auth=new NativeSavedAccount(store);
     Task<NativeSavedAccount.Handle> Login(ProviderDraft d,DraftLine line,string n,CancellationToken token=default)=>auth.SignInAsync(d,line,n,entered,token);
-    Expect(emby,nameA,Identity("user-a"));var a=await Login(emby,e,nameA);
+    Expect(emby,nameA,Identity("user-a"),echo:true);var a=await Login(emby,e,nameA);
+    string deviceA=observedDevice;
     Check(a.UserId=="user-a" && a.ServerId=="scope" && a.DraftId==emby.Id && a.ToString()=="Signed-in server account" && auth.IsCurrent(a,emby,e),"Emby identity");
+    Expect(emby,nameB,Identity("user-b"));await Login(emby,e,nameB);Check(observedDevice!=deviceA,"distinct accounts same source");
+    Expect(emby,"  "+nameA.ToUpperInvariant()+"  ",Identity("user-a"));await Login(emby,e,"  "+nameA.ToUpperInvariant()+"  ");
+    Check(observedDevice==deviceA,"trim/case-compatible identity; send actual input unchanged");
+    {
+        var exe=Environment.ProcessPath ?? throw new InvalidOperationException("Missing owned current executable");
+        var info=new System.Diagnostics.ProcessStartInfo(exe){UseShellExecute=false};
+        if(Path.GetFileNameWithoutExtension(exe)=="dotnet") info.ArgumentList.Add(typeof(NativeSavedAccount).Assembly.Location);
+        foreach(var arg in new[]{args[0],args[1],"--child",file})info.ArgumentList.Add(arg);
+        Expect(emby,nameA,Identity("user-a"));using var child=System.Diagnostics.Process.Start(info)!;
+        await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+        Check(child.ExitCode==0 && observedDevice==deviceA,"same identity after new process");
+    }
+    var portLine=e with{Address=otherPort.Origin+"/p"};store.SaveLine(emby,e,portLine);
+    Expect(emby,nameA,Identity("user-a"),port:otherPort.Port);await Login(emby,portLine,nameA);Check(observedDevice!=deviceA,"separate port");
+    store.SaveLine(emby,portLine,e);
+    var another=store.Save(null,DraftProvider.Emby,"re-added alias");store.SaveLine(another,null,e);
+    Expect(another,nameA,Identity("user-a"));await Login(another,e,nameA);Check(observedDevice==deviceA,"same endpoint after draft re-add");
+    store.Remove(another,e);
+    var diff=e with{Address=wire.Origin+"/other"};store.SaveLine(emby,e,diff);
+    Expect(emby,nameA,Identity("user-a"),path:"/other/emby/Users/AuthenticateByName");await Login(emby,diff,nameA);Check(observedDevice!=deviceA,"different service prefix");
+    store.SaveLine(emby,diff,e);
+    var sameJ=j with{Address=e.Address};store.SaveLine(jelly,j,sameJ);
+    Expect(jelly,nameA,Identity("user-a"),path:"/p/Users/AuthenticateByName");await Login(jelly,sameJ,nameA);Check(observedDevice!=deviceA,"different provider same source");
+    store.SaveLine(jelly,sameJ,j);
     Expect(jelly,nameB,Identity("user-b"));var b=await Login(jelly,j,nameB);
     Check(auth.IsCurrent(b,jelly,j)&&!auth.IsCurrent(a,emby,e)&&a.ClientIdentity!=b.ClientIdentity,"switch invalidates existing handle and device identity");
     auth.Forget();Check(!auth.IsCurrent(b,jelly,j),"local logout");
     foreach(var s in new[]{401,403}) {Expect(emby,nameA,"{}",s);await Reject(()=>Login(emby,e,nameA),Reason.Rejected);}
     Expect(emby,nameA,"{}",302,redir.Origin+"/ignored");await Reject(()=>Login(emby,e,nameA),Reason.Redirect);
     Expect(emby,nameA,"{}");await Reject(()=>Login(emby,e,nameA),Reason.InvalidReply);
+    Expect(emby,nameA,JsonSerializer.Serialize(new {ServerId="scope",AccessToken=bearer,User=new{Id="user-a"},SessionInfo=new{DeviceId="different-device"}}));
+    await Reject(()=>Login(emby,e,nameA),Reason.InvalidReply);
+    Expect(emby,nameA,new string('x',32769));await Reject(()=>Login(emby,e,nameA),Reason.InvalidReply);
+    {
+        var hold=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Expect(emby,nameA,Identity("delayed"),release:hold.Task);
+        try {await Reject(()=>Login(emby,e,nameA),Reason.Timeout);}finally{hold.TrySetResult();}
+    }
     Expect(emby,nameA,JsonSerializer.Serialize(new {ServerId="other",AccessToken=bearer,User=new {Id="a",ServerId="scope"}}));
     await Reject(()=>Login(emby,e,nameA),Reason.InvalidReply);
     Expect(emby,nameA,Identity("user-a"));var prior=await Login(emby,e,nameA);
@@ -121,11 +169,19 @@ try {
         await Reject(()=>Login(emby,badLine,nameA),Reason.Untrusted);store.SaveLine(emby,badLine,e);
     }
     using(var c=new CancellationTokenSource()){c.Cancel();await Reject(()=>Login(emby,e,nameA,c.Token),Reason.Cancelled);}
-    Check(calls.IsEmpty&&unexpected==0&&received==12,"no extra dispatches or retries");
-    wire.Verify();redir.Verify();oldCert.Verify();badHost.Verify();
-    Check(files.Count==Directory.GetFiles(tmp.FullName).Length && files.All(pair=>File.ReadAllBytes(pair.Key).AsSpan().SequenceEqual(pair.Value)),
+    // Only a bounded, opaque non-secret install ID may have been added.
+    string idFile=file+".client-id";
+    var install=File.ReadAllBytes(idFile);
+    Check(install.Length==20&&install.AsSpan(0,4).SequenceEqual("VSI1"u8)&&new Guid(install.AsSpan(4))!=Guid.Empty,"opaque install metadata");
+    File.WriteAllText(idFile,"damaged-owned-id");
+    await Reject(()=>Login(emby,e,nameA),Reason.Changed);
+    Check(File.ReadAllText(idFile)=="damaged-owned-id","do not regenerate damaged identity or send credentials");
+    File.WriteAllBytes(idFile,install);
+    Check(calls.IsEmpty&&unexpected==0&&received==planned,"no extra dispatches or retries");
+    wire.Verify();otherPort.Verify();redir.Verify();oldCert.Verify();badHost.Verify();
+    Check(files.Count+1==Directory.GetFiles(tmp.FullName).Length && files.All(pair=>File.ReadAllBytes(pair.Key).AsSpan().SequenceEqual(pair.Value)),
         "source/index unchanged, no password or token file");
-    Console.WriteLine("SAVED_ACCOUNT_CONTRACT_PASS: explicit Rust-planned Emby/Jellyfin POST, synthetic HTTPS only, typed errors, no automatic requests, cancel/switch/logout/changed source, no durable secrets");
+    Console.WriteLine("SAVED_ACCOUNT_CONTRACT_PASS: explicit Rust-planned Emby/Jellyfin POST, synthetic HTTPS only, typed errors, no automatic requests, cancel/switch/logout/changed source, stable scoped installation identity, no durable secrets");
 } finally {Array.Clear(entered);tmp.Delete(true);}
 static X509Certificate2 Expired(X509Certificate2 issuer)
 {

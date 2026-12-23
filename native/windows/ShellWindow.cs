@@ -95,6 +95,7 @@ internal sealed partial class ShellWindow : Window
         Closed += (_, _) =>
         {
             _exiting = true;
+            _retireDraftAccountPage?.Invoke();
             _cancelSettingsPanelEntry?.Invoke();
             _cancelHomeDraftHandoff?.Invoke();
 #if DEBUG
@@ -163,6 +164,7 @@ internal sealed partial class ShellWindow : Window
 
     private void Show(ShellPage page, bool openHomeDraft = false)
     {
+        _retireDraftAccountPage?.Invoke();
         _cancelHomeDraftHandoff?.Invoke();
 #if DEBUG
         CancelPreview();
