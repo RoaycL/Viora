@@ -1,0 +1,42 @@
+<UserControl x:Class="Viora.WinUI.SessionHistoryHeading"
+ xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ IsTabStop="False">
+ <UserControl.Resources>
+  <ResourceDictionary>
+   <ResourceDictionary.ThemeDictionaries>
+    <ResourceDictionary x:Key="Default">
+     <SolidColorBrush x:Key="HistoryPrimary" Color="#FFFFFFFF"/>
+     <SolidColorBrush x:Key="HistoryMuted" Color="#8CFFFFFF"/>
+     <SolidColorBrush x:Key="HistoryDisc" Color="#0FFFFFFF"/>
+     <SolidColorBrush x:Key="HistoryRim" Color="#14FFFFFF"/>
+    </ResourceDictionary>
+    <ResourceDictionary x:Key="HighContrast">
+     <SolidColorBrush x:Key="HistoryPrimary" Color="{ThemeResource SystemColorWindowTextColor}"/>
+     <SolidColorBrush x:Key="HistoryMuted" Color="{ThemeResource SystemColorWindowTextColor}"/>
+     <SolidColorBrush x:Key="HistoryDisc" Color="{ThemeResource SystemColorWindowColor}"/>
+     <SolidColorBrush x:Key="HistoryRim" Color="{ThemeResource SystemColorWindowTextColor}"/>
+    </ResourceDictionary>
+   </ResourceDictionary.ThemeDictionaries>
+  </ResourceDictionary>
+ </UserControl.Resources>
+ <Grid>
+  <!-- In a populated local session leave the existing heading and clickable list alone. -->
+  <TextBlock x:Name="OrdinaryTitle" Text="观看记录" FontSize="40" FontFamily="ms-appx:///Assets/Fonts/MiSans-400.ttf#MiSans" Foreground="{ThemeResource HistoryPrimary}"/>
+  <ScrollViewer x:Name="EmptyScroll" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled" IsTabStop="False" HorizontalContentAlignment="Stretch">
+   <StackPanel>
+    <!-- Both runs use one paragraph baseline, including system text enlargement. -->
+    <RichTextBlock x:Name="Heading" IsTextSelectionEnabled="False" AutomationProperties.HeadingLevel="Level1" AutomationProperties.AutomationId="SessionHistoryEmptyHeading" AutomationProperties.Name="观看记录，本次会话 0 条" Foreground="{ThemeResource HistoryPrimary}">
+     <Paragraph><Run x:Name="TitleRun" Text="观看记录" FontWeight="Black" CharacterSpacing="42" FontFamily="ms-appx:///Assets/Fonts/MiSans-700.ttf#MiSans"/><InlineUIContainer><Border x:Name="HeaderGap" Height="1"/></InlineUIContainer><Run x:Name="CountRun" Text="本次会话 0 条" FontFamily="ms-appx:///Assets/Fonts/MiSans-400.ttf#MiSans" Foreground="{ThemeResource HistoryMuted}"/></Paragraph>
+    </RichTextBlock>
+    <StackPanel x:Name="Hint" HorizontalAlignment="Center">
+     <Border x:Name="Disc" HorizontalAlignment="Center" Background="{ThemeResource HistoryDisc}" BorderBrush="{ThemeResource HistoryRim}" IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw">
+      <Viewbox x:Name="Glyph" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw"/>
+     </Border>
+     <TextBlock x:Name="EmptyTitle" Text="还没有观看记录" TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center" AutomationProperties.HeadingLevel="Level2" FontFamily="ms-appx:///Assets/Fonts/MiSans-700.ttf#MiSans" FontWeight="Bold" Foreground="{ThemeResource HistoryPrimary}"/>
+     <TextBlock x:Name="Explanation" Text="本次会话播放过的本地视频会出现在这里。" TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center" FontFamily="ms-appx:///Assets/Fonts/MiSans-400.ttf#MiSans" Foreground="{ThemeResource HistoryMuted}"/>
+    </StackPanel>
+   </StackPanel>
+  </ScrollViewer>
+ </Grid>
+</UserControl>

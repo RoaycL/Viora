@@ -182,7 +182,7 @@ internal sealed partial class ShellWindow : Window
         _subtitles.Clear();
         _preferenceNotice = null;
         _seekImportButton = null;
-        if (page is not (ShellPage.Home or ShellPage.Settings or ShellPage.Library))
+        if (page is not (ShellPage.Home or ShellPage.Settings or ShellPage.Library or ShellPage.History))
             _view.Children.Add(new TextBlock { Text = ShellLayout.Label(page), FontFamily = BodyFont, Foreground = White, FontSize = 40 });
         _pageFocus = null;
         if (page == ShellPage.Home)
@@ -587,6 +587,8 @@ internal sealed partial class ShellWindow : Window
 
     private void ShowHistory()
     {
+        var heading = new SessionHistoryHeading();
+        _view.Children.Add(heading);
         var note = new TextBlock { FontFamily = BodyFont, Foreground = Secondary, TextWrapping = TextWrapping.Wrap };
         var list = new ListView
         {
@@ -616,6 +618,9 @@ internal sealed partial class ShellWindow : Window
             foreach (var video in _history.Recent)
                 list.Items.Add(new TextBlock { Text = video.Title, Tag = video, TextTrimming = TextTrimming.CharacterEllipsis });
             bool empty = list.Items.Count == 0;
+            bool ordinaryEmpty = empty && ReferenceEquals(body, _view);
+            heading.ShowEmpty(ordinaryEmpty);
+            note.Visibility = ordinaryEmpty ? Visibility.Collapsed : Visibility.Visible;
             note.Text = empty ? "本次会话还没有本地观看记录。" : "仅显示本次会话播放过的本地视频，选择后可重新打开。";
             list.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
             _pageFocus = empty ? resume : list;
