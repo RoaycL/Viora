@@ -1,0 +1,434 @@
+//! 飞牛影视 client against a synthetic loopback server that checks every
+//! Authx signature the way the real server does.
+mod common;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use common::{identity, serve, Seen};
+use serde_json::{json, Value};
+use viora_engine::fnos::{self, FnosClient};
+use viora_engine::models::{ItemKind, ReportKind, StreamKind, VideoRange};
+use viora_engine::Error;
+
+fn path(target: &str) -> &str {
+    target.split('?').next().unwrap()
+}
+
+/// Recomputes the signature from the request, like the server.
+fn signed(seen: &Seen) -> bool {
+    let Some(header) = seen.header("Authx") else {
+        return false;
+    };
+    let field = |k: &str| {
+        header
+            .split('&')
+            .find_map(|p| p.strip_prefix(&format!("{k}=")))
+            .map(str::to_owned)
+    };
+    let (Some(nonce), Some(ts)) = (field("nonce"), field("timestamp")) else {
+        return false;
+    };
+    let url = url::Url::parse(&format!("http://x{}", seen.target)).unwrap();
+    let query: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let query: Vec<(&str, String)> = query.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    let body = (seen.method != "GET").then_some(seen.body.as_str());
+    let expected = fnos::authx(
+        path(&seen.target),
+        body,
+        &query,
+        nonce.parse().unwrap(),
+        ts.parse().unwrap(),
+    );
+    expected == header
+}
+
+fn ok(data: Value) -> (u16, String) {
+    (200, json!({"code": 0, "msg": "", "data": data}).to_string())
+}
+
+fn fail(code: i64) -> (u16, String) {
+    (200, json!({"code": code, "msg": "x"}).to_string())
+}
+
+fn body(seen: &Seen) -> Value {
+    serde_json::from_str(&seen.body).unwrap_or(Value::Null)
+}
+
+/// Common routes; `extra` answers first. Rejects unsigned or unauthenticated calls.
+fn server(
+    extra: impl Fn(&Seen) -> Option<(u16, String)> + Send + Sync + 'static,
+) -> (String, Arc<std::sync::Mutex<Vec<Seen>>>) {
+    serve(Box::new(move |seen| {
+        if !signed(seen) {
+            return fail(5000);
+        }
+        if seen.header("Cookie") != Some("mode=relay") {
+            return fail(-1);
+        }
+        if let Some(r) = extra(seen) {
+            return r;
+        }
+        let authed = seen.header("Authorization") == Some("tok");
+        match (seen.method.as_str(), path(&seen.target)) {
+            ("POST", "/v/api/v1/login") => {
+                let b = body(seen);
+                if b["app_name"] == "trimemedia-web"
+                    && b["username"] == "me"
+                    && b["password"] == "pw"
+                    && b["nonce"].is_string()
+                {
+                    ok(json!({"token": "tok"}))
+                } else {
+                    fail(-15)
+                }
+            }
+            (_, _) if !authed => fail(-2),
+            ("GET", "/v/api/v1/user/info") => ok(json!({"guid": "user-guid", "username": "me"})),
+            ("GET", "/v/api/v1/tag/genres") => ok(json!([{"id": 18, "value": "剧情"}])),
+            _ => fail(-404),
+        }
+    }))
+}
+
+fn signed_in(base: &str) -> FnosClient {
+    FnosClient::new(base, "me", identity())
+        .unwrap()
+        .with_session("user-guid", "tok")
+}
+
+#[tokio::test]
+async fn login_signs_every_call_and_retries_a_padded_password() {
+    let (base, log) = server(|_| None);
+    let mut client = FnosClient::new(&base, "me", identity()).unwrap();
+    assert!(matches!(
+        client.login("bad").await,
+        Err(Error::AuthRejected)
+    ));
+    let session = client.login("pw ").await.unwrap();
+    assert_eq!(
+        (session.user_id.as_str(), session.token.as_str()),
+        ("user-guid", "tok")
+    );
+    let seen = log.lock().unwrap().clone();
+    // bad, "pw " (rejected), "pw", user/info
+    assert_eq!(seen.len(), 4);
+    assert!(seen.iter().all(signed));
+    assert_eq!(seen[3].header("Authorization"), Some("tok"));
+    assert!(seen[0].header("Authorization").is_none());
+}
+
+#[tokio::test]
+async fn library_pages_are_complete_and_episodes_learn_their_series() {
+    let (base, log) = server(|seen| match path(&seen.target) {
+        "/v/api/v1/item/list" => {
+            let b = body(seen);
+            assert_eq!(b["ancestor_guid"], "lib");
+            assert_eq!(b["tags"]["type"], json!(["Movie", "TV"]));
+            let page = b["page"].as_i64().unwrap();
+            let range = if page == 1 { 0..100 } else { 100..150 };
+            let list: Vec<Value> = range
+                .map(|i| json!({"guid": format!("m{i}"), "type": "Movie", "title": format!("M{i}"), "release_date": "2021-05-01", "genres": [18], "runtime": 90, "vote_average": "7.5", "poster": "/p.webp"}))
+                .collect();
+            Some(ok(json!({"total": 150, "list": list})))
+        }
+        _ => None,
+    });
+    let items = signed_in(&base).library_items("lib").await.unwrap();
+    assert_eq!(items.len(), 150);
+    let first = &items[0];
+    assert_eq!(
+        (first.year, first.runtime_ms, first.community_rating),
+        (Some(2021), Some(5_400_000), Some(7.5))
+    );
+    assert_eq!(first.genres, vec!["剧情"]);
+    assert_eq!(first.primary_image_tag.as_deref(), Some("/p.webp"));
+    let pages: Vec<i64> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| path(&s.target).ends_with("item/list"))
+        .map(|s| body(s)["page"].as_i64().unwrap())
+        .collect();
+    assert_eq!(pages, vec![1, 2]);
+}
+
+#[tokio::test]
+async fn short_or_repeated_pages_are_refused() {
+    for bad in ["short", "dup"] {
+        let (base, _) = server(move |seen| match path(&seen.target) {
+            "/v/api/v1/item/list" => {
+                let page = body(seen)["page"].as_i64().unwrap();
+                let n = if bad == "short" && page == 1 { 99 } else { 100 };
+                let list: Vec<Value> = (0..n)
+                    .map(|i| json!({"guid": if bad == "dup" { format!("m{i}") } else { format!("p{page}-{i}") }, "type": "Movie"}))
+                    .collect();
+                Some(ok(json!({"total": 200, "list": list})))
+            }
+            _ => None,
+        });
+        assert!(
+            matches!(
+                signed_in(&base).library_items("lib").await,
+                Err(Error::InvalidResponse)
+            ),
+            "{bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn expired_token_signs_in_again_once() {
+    let (base, log) = server(|seen| match path(&seen.target) {
+        "/v/api/v1/mediadb/list" if seen.header("Authorization") == Some("old") => Some(fail(-2)),
+        "/v/api/v1/mediadb/list" => Some(ok(json!([
+            {"guid": "a", "title": "电影", "category": "Movie", "posters": ["/a.webp"]},
+            {"guid": "b", "title": "照片", "category": "Photo"},
+            {"guid": "c", "title": "剧集", "category": "TV"}
+        ]))),
+        _ => None,
+    });
+    let mut client = FnosClient::new(&base, "me", identity()).unwrap();
+    client.login("pw").await.unwrap();
+    client.set_session("user-guid", "old");
+    // Without a known password there is nothing to retry with.
+    assert!(matches!(
+        FnosClient::new(&base, "me", identity())
+            .unwrap()
+            .with_session("u", "old")
+            .libraries()
+            .await,
+        Err(Error::AuthRejected)
+    ));
+    let libs = client.libraries().await.unwrap();
+    assert_eq!(
+        libs.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
+        vec!["a", "c"]
+    );
+    assert_eq!(libs[0].primary_image_tag.as_deref(), Some("/a.webp"));
+    assert_eq!(libs[1].collection_type.as_deref(), Some("tvshows"));
+    assert_eq!(client.session().unwrap().token, "tok");
+    let logins = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.target.ends_with("/login"))
+        .count();
+    assert_eq!(logins, 2);
+}
+
+#[tokio::test]
+async fn bad_signature_is_retried() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let (base, _) = server(move |seen| match path(&seen.target) {
+        "/v/api/v1/play/list" if c.fetch_add(1, Ordering::SeqCst) < 2 => Some(fail(5000)),
+        "/v/api/v1/play/list" => Some(ok(json!([
+            {"guid": "m1", "type": "Movie", "title": "半", "ts": 600, "duration": 6000},
+            {"guid": "m2", "type": "Movie", "title": "完", "ts": 0},
+            {"guid": "e1", "type": "Episode", "title": "第1集", "parent_guid": "s1", "tv_title": "剧", "season_number": 1, "episode_number": 1, "watched_ts": 30}
+        ]))),
+        "/v/api/v1/item/s1" => Some(ok(
+            json!({"guid": "s1", "type": "Season", "parent_guid": "tv1"}),
+        )),
+        _ => None,
+    });
+    let resume = signed_in(&base).resume(10).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        resume.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+        vec!["m1", "e1"]
+    );
+    assert_eq!(resume[0].user_data.as_ref().unwrap().position_ms, 600_000);
+    let ep = &resume[1];
+    assert_eq!(ep.kind, ItemKind::Episode);
+    assert_eq!(
+        (
+            ep.series_id.as_deref(),
+            ep.season_id.as_deref(),
+            ep.series_name.as_deref()
+        ),
+        (Some("tv1"), Some("s1"), Some("剧"))
+    );
+}
+
+#[tokio::test]
+async fn next_up_follows_the_last_watched_episode() {
+    let (base, _) = server(|seen| match path(&seen.target) {
+        "/v/api/v1/season/list/tv1" => Some(ok(json!([
+            {"guid": "s0", "type": "Season", "season_number": 0},
+            {"guid": "s1", "type": "Season", "season_number": 1}
+        ]))),
+        "/v/api/v1/episode/list/s0" => Some(ok(
+            json!([{"guid": "sp", "type": "Episode", "parent_guid": "s0", "season_number": 0, "episode_number": 1}]),
+        )),
+        "/v/api/v1/episode/list/s1" => Some(ok(json!([
+            {"guid": "e1", "type": "Episode", "parent_guid": "s1", "season_number": 1, "episode_number": 1, "watched": 1},
+            {"guid": "e2", "type": "Episode", "parent_guid": "s1", "season_number": 1, "episode_number": 2, "watched": 1},
+            {"guid": "e3", "type": "Episode", "parent_guid": "s1", "season_number": 1, "episode_number": 3}
+        ]))),
+        _ => None,
+    });
+    let client = signed_in(&base);
+    assert_eq!(client.next_up("tv1").await.unwrap().unwrap().id, "e3");
+    let eps = client.episodes("tv1", None).await.unwrap();
+    assert_eq!(eps.len(), 4);
+    assert!(eps.iter().all(|e| e.series_id.as_deref() == Some("tv1")));
+}
+
+#[tokio::test]
+async fn playback_streams_and_reports() {
+    let (base, log) = server(|seen| match path(&seen.target) {
+        "/v/api/v1/stream/list/m1" => Some(ok(json!({
+            "files": [
+                {"guid": "f1", "file_name": "a.mkv", "size": 100},
+                {"guid": "f2", "file_name": "b.MP4", "size": 200},
+                {"guid": "f3", "file_name": "c.iso", "can_play": 0}
+            ],
+            "video_streams": [
+                {"guid": "v2", "media_guid": "f2", "index": 0, "codec_name": "HEVC", "width": 3840, "height": 2160, "bit_depth": 10, "color_range_type": "DOVI", "duration": 5400, "bps": 20000000, "avg_frame_rate": "23.976"},
+                {"guid": "v1", "media_guid": "f1", "index": 0, "codec_name": "h264", "duration": 5400}
+            ],
+            "audio_streams": [
+                {"guid": "a2", "media_guid": "f2", "index": 1, "codec_name": "eac3", "language": "und", "channels": 6},
+                {"guid": "a3", "media_guid": "f2", "index": 2, "codec_name": "aac", "language": "chi", "is_default": 1, "bps": 128000}
+            ],
+            "subtitle_streams": [
+                {"guid": "sub1", "media_guid": "f2", "index": 3, "format": "SRT", "is_external": 1, "language": "chi"}
+            ]
+        }))),
+        "/v/api/v1/play/info" => Some(ok(json!({"media_guid": "f2"}))),
+        "/v/api/v1/play/record" | "/v/api/v1/item/watched" | "/v/api/v1/item/favorite" => {
+            Some(ok(Value::Null))
+        }
+        _ => None,
+    });
+    let client = signed_in(&base);
+    let info = client.playback_info("m1", true).await.unwrap();
+    assert_eq!(
+        info.sources
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["f2", "f1"]
+    );
+    let src = &info.sources[0];
+    assert_eq!(
+        (src.container.as_str(), src.runtime_ms, src.bitrate),
+        ("mp4", Some(5_400_000), Some(20_128_000))
+    );
+    let video = src
+        .streams
+        .iter()
+        .find(|s| s.kind == StreamKind::Video)
+        .unwrap();
+    assert_eq!(
+        (video.codec.as_deref(), video.range, video.frame_rate),
+        (Some("hevc"), VideoRange::DolbyVision, Some(23.976))
+    );
+    let audio: Vec<_> = src
+        .streams
+        .iter()
+        .filter(|s| s.kind == StreamKind::Audio)
+        .collect();
+    assert_eq!(
+        (
+            audio[0].language.as_deref(),
+            audio[0].is_default,
+            audio[1].is_default
+        ),
+        (None, false, true)
+    );
+    let sub = src
+        .streams
+        .iter()
+        .find(|s| s.kind == StreamKind::Subtitle)
+        .unwrap();
+    assert_eq!(
+        (sub.codec.as_deref(), sub.delivery_url.as_deref()),
+        (Some("srt"), Some("/v/api/v1/subtitle/dl/sub1"))
+    );
+
+    let stream = client.stream_request(src, None).unwrap();
+    assert_eq!(stream.url, format!("{base}/v/api/v1/media/range/f2"));
+    assert!(stream
+        .headers
+        .iter()
+        .any(|h| h.name == "Authorization" && h.value == "tok"));
+    let subtitle = client.subtitle_request(src, sub).unwrap();
+    assert_eq!(subtitle.url, format!("{base}/v/api/v1/subtitle/dl/sub1"));
+    assert!(subtitle.headers.iter().any(|h| h.name == "Authx"));
+
+    client
+        .report(ReportKind::Stopped, src, 754_900, None, false)
+        .await
+        .unwrap();
+    client.set_played("m1", false).await.unwrap();
+    client.set_favorite("m1", true).await.unwrap();
+    let seen = log.lock().unwrap().clone();
+    let record = seen
+        .iter()
+        .find(|s| path(&s.target).ends_with("play/record"))
+        .unwrap();
+    let b = body(record);
+    assert_eq!(
+        (
+            b["item_guid"].clone(),
+            b["media_guid"].clone(),
+            b["video_guid"].clone(),
+            b["audio_guid"].clone(),
+            b["ts"].clone(),
+            b["duration"].clone()
+        ),
+        (
+            json!("m1"),
+            json!("f2"),
+            json!("v2"),
+            json!("a3"),
+            json!(754),
+            json!(5400)
+        )
+    );
+    let watched = seen
+        .iter()
+        .find(|s| path(&s.target).ends_with("item/watched"))
+        .unwrap();
+    assert_eq!(
+        (watched.method.as_str(), body(watched)["item_guid"].clone()),
+        ("DELETE", json!("m1"))
+    );
+    let fav = seen
+        .iter()
+        .find(|s| path(&s.target).ends_with("item/favorite"))
+        .unwrap();
+    assert_eq!(fav.method, "PUT");
+}
+
+#[tokio::test]
+async fn missing_item_is_unavailable_and_address_is_checked() {
+    let (base, _) = server(|seen| match path(&seen.target) {
+        "/v/api/v1/item/gone" => Some(ok(json!({}))),
+        _ => None,
+    });
+    assert!(matches!(
+        signed_in(&base).item("gone").await,
+        Err(Error::ItemUnavailable)
+    ));
+    for bad in [
+        "ftp://nas",
+        "http://u:p@nas:5666",
+        "nas:5666",
+        "http://nas/?x=1",
+    ] {
+        assert!(
+            matches!(
+                FnosClient::new(bad, "me", identity()),
+                Err(Error::InvalidAddress)
+            ),
+            "{bad}"
+        );
+    }
+}

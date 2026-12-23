@@ -105,6 +105,8 @@ pub enum VideoRange {
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct MediaStream {
     pub index: i32,
+    /// Provider stream id where it has one (fnOS reports progress with it).
+    pub guid: Option<String>,
     pub kind: StreamKind,
     pub codec: Option<String>,
     pub language: Option<String>,

@@ -751,6 +751,7 @@ fn parse_source(item_id: &str, raw: RawSource) -> Option<MediaSource> {
         .unwrap_or_default()
         .into_iter()
         .map(|m| MediaStream {
+            guid: None,
             range: parse_range(&m),
             index: m.index.unwrap_or(0),
             kind: match m.kind.as_deref() {

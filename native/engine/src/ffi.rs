@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use crate::emby::EmbyClient;
+use crate::fnos::FnosClient;
 use crate::models::{
     Library, MediaItem, MediaSource, MediaStream, PlaybackInfo, PlaybackRequest, PublicInfo,
     ReportKind, ServerKind, Session,
@@ -16,6 +17,7 @@ use crate::{ClientIdentity, Error};
 enum Client {
     Emby(EmbyClient),
     Plex(PlexClient),
+    Fnos(FnosClient),
 }
 
 /// Calls the same method on whichever client this account holds.
@@ -24,6 +26,7 @@ macro_rules! dispatch {
         match $client {
             Client::Emby($c) => $body,
             Client::Plex($c) => $body,
+            Client::Fnos($c) => $body,
         }
     };
 }
@@ -50,7 +53,7 @@ impl ServerAccount {
                 Client::Emby(EmbyClient::new(kind, &address, &username, identity)?)
             }
             ServerKind::Plex => Client::Plex(PlexClient::new(&address, &username, identity)?),
-            ServerKind::Fnos => return Err(Error::InvalidAddress),
+            ServerKind::Fnos => Client::Fnos(FnosClient::new(&address, &username, identity)?),
         };
         Ok(Arc::new(Self {
             client: RwLock::new(client),
@@ -70,8 +73,10 @@ impl ServerAccount {
         dispatch!(&*self.client.read().await, c => c.public_info().await)
     }
 
+    // Emby/Plex lend the session, fnOS returns it owned.
+    #[allow(clippy::map_clone)]
     pub async fn login(&self, password: String) -> Result<Session, Error> {
-        dispatch!(&mut *self.client.write().await, c => c.login(&password).await.cloned())
+        dispatch!(&mut *self.client.write().await, c => c.login(&password).await.map(|s| s.clone()))
     }
 
     pub async fn libraries(&self) -> Result<Vec<Library>, Error> {
@@ -161,6 +166,7 @@ impl ServerAccount {
         match &*self.client.read().await {
             Client::Emby(c) => c.set_favorite(&item_id, favorite).await,
             Client::Plex(_) => Err(Error::Unsupported),
+            Client::Fnos(c) => c.set_favorite(&item_id, favorite).await,
         }
     }
 }

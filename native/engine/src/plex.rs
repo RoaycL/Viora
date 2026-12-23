@@ -853,6 +853,7 @@ fn parse_source(item_id: &str, m: &Value) -> Option<MediaSource> {
                     c => c.to_owned(),
                 });
             Some(MediaStream {
+                guid: json_str(&s["id"]),
                 index: json_i32(&s["index"])
                     .or_else(|| json_i32(&s["id"]))
                     .unwrap_or(i as i32),

@@ -8,6 +8,7 @@
 pub mod emby;
 mod error;
 mod ffi;
+pub mod fnos;
 pub mod models;
 pub mod plex;
 

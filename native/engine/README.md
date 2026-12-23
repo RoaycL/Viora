@@ -6,7 +6,8 @@
 
 - `emby`：Emby / Jellyfin 的检测、登录（电视键盘多打空格时去空格重试一次）、媒体库、整库分页、继续观看、最近添加、详情（单条接口 5xx 时改用列表接口按 ID 取）、季 / 集 / 下一集、播放信息、直接播放地址、外挂字幕地址、播放开始 / 进度 / 停止上报、标记已看和收藏。设备 ID、授权头、Emby `/emby` 前缀与稳定版一致。整库只在所有分页完整、总数不变、没有重复时返回。播放器拿到的地址把令牌放在 URL 里，请求头不带凭据（服务器跳转到网盘 / CDN 时播放器会转发请求头）；外挂字幕在别的主机上时不附加令牌。停止上报失败会返回错误，由调用方存起来稍后补发。
 - `plex`：plex.tv 账号密码登录（两步验证码接在密码后面）或 plex.tv/link 授权码、令牌登录；登录后到 plex.tv 换取这台服务器自己的访问令牌（别人共享的服务器需要）。媒体库、整库分页、继续观看（只留看了一半的，老服务器退回 On Deck）、最近添加（集换成所属剧集）、详情、季集、下一集、版本和音视频字幕轨、播放和字幕地址、timeline 进度上报、标记已看。
-- `ffi`：用 [UniFFI](https://mozilla.github.io/uniffi-rs/) 导出统一的 `ServerAccount`（Emby、Jellyfin、Plex 同一套方法，界面不用区分服务器类型）和 `plex_create_pin` / `plex_check_pin`，生成 Kotlin（官方）和 C#（[uniffi-bindgen-cs](https://github.com/NordSecurity/uniffi-bindgen-cs) v0.12.1，对应 UniFFI 0.32.2，所以 UniFFI 版本固定）。方法都是异步的，Kotlin 里是 `suspend fun`，C# 里是 `Task`。
+- `fnos`：飞牛影视（没有官方接口，按网页端协议自己实现）：每个请求带 Authx 签名（签名错误自动重试两次），令牌过期时用内存里的密码重新登录一次；媒体库、整库分页（按页码，页不满或重复都算不完整）、继续观看、最近添加、详情、季集（集通过季查到所属剧集）、下一集、版本和音视频字幕轨（上次播放的版本排第一）、NAS 文件播放地址、外挂字幕下载请求、play/record 进度上报、标记已看和收藏。飞牛的文件地址只认请求头里的令牌，所以这一家的播放请求头带 Authorization。
+- `ffi`：用 [UniFFI](https://mozilla.github.io/uniffi-rs/) 导出统一的 `ServerAccount`（Emby、Jellyfin、Plex、飞牛同一套方法，界面不用区分服务器类型）和 `plex_create_pin` / `plex_check_pin`，生成 Kotlin（官方）和 C#（[uniffi-bindgen-cs](https://github.com/NordSecurity/uniffi-bindgen-cs) v0.12.1，对应 UniFFI 0.32.2，所以 UniFFI 版本固定）。方法都是异步的，Kotlin 里是 `suspend fun`，C# 里是 `Task`。
 - 令牌不进日志（`Session` 的 Debug 输出会隐藏），不跟随跳转转发到其他来源。
 
 ## 测试
@@ -22,4 +23,4 @@ cargo run --features bindgen --bin uniffi-bindgen -- generate \
 
 ## 接下来
 
-Plex、飞牛；播放信息与进度回写；聚合与搜索；SQLite 存储与旧配置导入；WebDAV 同步；片头片尾和弹幕的网络部分。两端界面逐步改为调用这里，删掉 C# / Kotlin 里各自的网络和解析代码。
+SQLite 存储与旧配置导入；聚合与搜索；WebDAV 同步；片头片尾和弹幕的网络部分。两端界面逐步改为调用这里，删掉 C# / Kotlin 里各自的网络和解析代码。
