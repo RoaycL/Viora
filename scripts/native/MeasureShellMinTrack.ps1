@@ -2,7 +2,7 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 if($env:GITHUB_ACTIONS -cne 'true' -or $env:GITHUB_REPOSITORY -cne 'RoaycL/Viora' -or $env:GITHUB_REF -cne 'refs/heads/proof/win-shell-mintrack-8d12814' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:GITHUB_EVENT_NAME -cne 'push' -or ![Environment]::UserInteractive -or (Get-Process -Id $PID).SessionId -le 0 -or (Get-Process -Name 'Viora','Viora.Native.Windows' -ErrorAction SilentlyContinue)){throw 'Fresh hosted Windows desktop only'}
-Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Drawing,UIAutomationClient,UIAutomationTypes
 $base="$PWD/proof-tools/scripts/native"
 Add-Type -Path @("$base/WindowsReleaseDesktop.cs","$base/WindowsExactPlayerHeader.cs","$PSScriptRoot/ShellMinimumProbe.cs") -ReferencedAssemblies @('System.dll','System.Core.dll','System.Drawing.dll')
 $job=$null;$appId=0;$shell=[IntPtr]::Zero
@@ -34,7 +34,7 @@ function StartOwned([string]$label){
 }
 function EndOwned {
  if(![WindowsReleaseDesktop]::Close($shell,$appId)){throw 'Cannot close Shell'}
- $code=$job.NativeExitCode(7000)
+ $code=$job.NativeExitCode(6000)
  if($null -eq $code -or $code -ne 0){throw "Unexpected normal exit: $code"}
  $job.Dispose();$script:job=$null
 }
@@ -67,9 +67,31 @@ function VerifyPlayer {
    $wins=@([WindowsReleaseDesktop]::Windows()|Where-Object {[WindowsReleaseDesktop]::Owns($_,$appId) -and [WindowsReleaseDesktop]::Title($_) -ceq 'Viora · 本地播放预览' -and $_ -ne $shell})
    if($wins.Count -gt 1){throw 'Ambiguous player'};if($wins.Count -eq 1){$wins[0]}
  } 20000
- $picker=Await 'real picker owned by the separate Player' {$fg=[WindowsReleaseDesktop]::GetForegroundWindow();if([WindowsReleaseDesktop]::PickerTarget($fg,$appId,$player)){$fg}} 16000
- [WindowsReleaseDesktop]::CancelHomePicker($picker,$appId,$player)
- $null=Await 'foreground empty player after cancellation' {[WindowsReleaseDesktop]::GetForegroundWindow() -eq $player}
+ $picker=Await 'visible named picker owned by the separate Player' {
+   $fg=[WindowsReleaseDesktop]::GetForegroundWindow()
+   if([WindowsReleaseDesktop]::Title($fg) -cin @('Open','Open a file','Select a file') -and [WindowsReleaseDesktop]::PickerTarget($fg,$appId,$player)){$fg}
+ } 16000
+ # Wait for a real, enabled Cancel button instead of sending Escape too early
+ # to a newly created dialog that may not yet be ready to dismiss.
+ $ae=[Windows.Automation.AutomationElement]
+ $cancel=Await 'unique enabled visible Cancel target' {
+   $root=$ae::FromHandle($picker)
+   $cond=[Windows.Automation.AndCondition]::new([Windows.Automation.Condition[]]@(
+     [Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,[Windows.Automation.ControlType]::Button),
+     [Windows.Automation.PropertyCondition]::new($ae::NameProperty,'Cancel')))
+   $buttons=@($root.FindAll([Windows.Automation.TreeScope]::Descendants,$cond) | Where-Object {$_.Current.IsEnabled -and !$_.Current.IsOffscreen -and $_.Current.ProcessId -eq $appId})
+   if($buttons.Count -gt 1){throw 'Ambiguous owned Cancel'}
+   if($buttons.Count -eq 1){$buttons[0]}
+ } 9000
+ if(![WindowsReleaseDesktop]::PickerTarget($picker,$appId,$player)){throw 'Picker lost owner/foreground before Cancel'}
+ $invoke=[Windows.Automation.InvokePattern]$cancel.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
+ $invoke.Invoke()
+ $null=Await 'Cancel actually dismissed owned picker' {$picker -notin [WindowsReleaseDesktop]::Windows()} 8000
+ $openDialogs=@([WindowsReleaseDesktop]::Windows()|Where-Object {[WindowsReleaseDesktop]::OwnedDialog($_,$player)})
+ if($openDialogs.Count -ne 0 -or $player -notin [WindowsReleaseDesktop]::Windows() -or ![WindowsReleaseDesktop]::Owns($player,$appId)){throw 'Player is missing or still modal'}
+ $null=[WindowsReleaseDesktop]::SetForegroundWindow($player)
+ $null=Await 'actual separate Player foreground before drag' {[WindowsReleaseDesktop]::GetForegroundWindow() -eq $player}
+ Write-Host "PLAYER_PREP mode=$Mode owner=$appId player=$player picker=$picker dismissed=true foreground=$([WindowsReleaseDesktop]::GetForegroundWindow())"
  $before=[ShellMinimumProbe]::Outer($shell,$appId)
  Place $player
  $v=[ShellMinimumProbe]::Drag($player,$appId,17,736,420)
