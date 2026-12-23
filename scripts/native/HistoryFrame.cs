@@ -5,6 +5,23 @@ using System.IO;
 
 public static class HistoryFrame
 {
+    [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+    static extern int DwmFlush();
+    // A real empty page is sparse. Prove its identity using actual, role-local caption ink
+    // and graphics below instead of a homepage-specific whole-frame palette threshold.
+    public static Bitmap Capture(IntPtr window,int pid,int w,int h)
+    {
+        if (DwmFlush()!=0) throw new InvalidOperationException("DWM did not flush");
+        Point p=WindowsExactEmptyHome.VerifiedOrigin(window,pid,w,h);
+        var im=new Bitmap(w,h,System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+        try {
+            using (var g=Graphics.FromImage(im)) g.CopyFromScreen(p,Point.Empty,new Size(w,h),CopyPixelOperation.SourceCopy);
+            if (p!=WindowsExactEmptyHome.VerifiedOrigin(window,pid,w,h))
+                throw new InvalidOperationException("Owned History client moved during capture");
+            return im;
+        } catch { im.Dispose(); throw; }
+    }
+
     static int Lum(Color a) { return (a.R+a.G+a.B)/3; }
     public static string Circle(string file, double[] expected)
     {

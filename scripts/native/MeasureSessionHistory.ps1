@@ -34,7 +34,7 @@ $out = Join-Path $env:RUNNER_TEMP 'history-empty-evidence'
 if (Test-Path -LiteralPath $out) { throw 'Evidence directory already exists.' }
 [void](New-Item -ItemType Directory -Path $out)
 Add-Type -Path @((Join-Path "$PWD/proof-tools/scripts/native" 'WindowsReleaseDesktop.cs'),
-    (Join-Path "$PWD/proof-tools/scripts/native" 'WindowsExactEmptyHome.cs')) -ReferencedAssemblies @('System.dll', 'System.Core.dll', 'System.Drawing.dll')
+    (Join-Path "$PWD/proof-tools/scripts/native" 'WindowsExactEmptyHome.cs'), (Join-Path $PSScriptRoot 'HistoryFrame.cs')) -ReferencedAssemblies @('System.dll', 'System.Core.dll', 'System.Drawing.dll')
 Add-Type -AssemblyName System.Drawing,UIAutomationClient,UIAutomationTypes
 $nativeTitle = 'Viora ' + [char]0x00b7 + ' ' + (-join @([char]0x539f, [char]0x751f, [char]0x9884, [char]0x89c8))
 $apps = @(
@@ -395,7 +395,7 @@ function Assert-HomePlaybackProfile([string[]]$PlaybackRoots, [string[]]$Prefere
     Write-Host 'Release Home UI: Viora app data stayed within the isolated local playback profile'
 }
 
-Add-Type -Path (Join-Path $PSScriptRoot 'HistoryFrame.cs') -ReferencedAssemblies @('System.dll','System.Core.dll','System.Drawing.dll')
+
 function RelativeRect($node,$origin){$r=$node.Current.BoundingRectangle;return ,@(($r.Left-$origin.X),($r.Top-$origin.Y),$r.Width,$r.Height)}
 function MoveAt($window,$owner,[int]$x,[int]$y){
     if(![WindowsReleaseDesktop]::HomeProofCursorEquals($x,$y)){[WindowsReleaseDesktop]::HomeProofMove($window,$owner.Id,$x,$y)}
@@ -486,7 +486,7 @@ try {
                     }
                 }
                 $file=Join-Path $out ($app.Name+'.png')
-                $im=[WindowsExactEmptyHome]::Capture($window,$owner.Id,$size.w,$size.h)
+                $im=[HistoryFrame]::Capture($window,$owner.Id,$size.w,$size.h)
                 try{$im.Save($file,[Drawing.Imaging.ImageFormat]::Png)}finally{$im.Dispose()}
                 $m.file=$file
                 $metrics[$app.Name]=$m
@@ -532,6 +532,22 @@ try {
                 $null=Wait-For 'decoded owned synthetic frame in player' 8500 {
                     [WindowsReleaseDesktop]::Color($player,$owner.Id,'B') -or [WindowsReleaseDesktop]::Color($player,$owner.Id,'G')
                 }
+                    $sliderType=[Windows.Automation.ControlType]::Slider
+                    $playerUi=$ae::FromHandle($player)
+                    $null=Wait-For 'natural green decoded chapter before pause' 6500 {[WindowsReleaseDesktop]::Color($player,$owner.Id,'G')}
+                    [WindowsReleaseDesktop]::Key($player,$owner.Id,0x4b)
+                    [WindowsReleaseDesktop]::Key($player,$owner.Id,0x38)
+                    $null=Wait-For 'first player actual red decoded chapter after 80 percent seek' 5000 {[WindowsReleaseDesktop]::Color($player,$owner.Id,'R')}
+                    $still=[Diagnostics.Stopwatch]::StartNew()
+                    while($still.ElapsedMilliseconds -lt 2250){
+                        if(![WindowsReleaseDesktop]::Color($player,$owner.Id,'R')){throw 'Owned red chapter was not stationary after pause and seek'}
+                        Start-Sleep -Milliseconds 65
+                    }
+                    $slider=Wait-For 'first player real active local timeline' 5000 {Get-Control $playerUi $sliderType '播放进度' 'VioraLocalTimeline'}
+                    $range=$slider.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern)
+                    $stored=[double]$range.Current.Value;$whole=[double]$range.Current.Maximum
+                    Write-Host "HISTORY_BOOKMARK: decoded red stationary=$($still.ElapsedMilliseconds) ms; savedMs=$stored durationMs=$whole"
+                    if($whole -lt 13500 -or $whole -gt 14500 -or [Math]::Abs($stored - (0.8 * $whole)) -gt 450){throw 'Wrong bookmark in actual first player range'}
                     if(![WindowsReleaseDesktop]::Close($player,$owner.Id)){throw 'Could not close first player'}
                     $null=Wait-For 'first player removed' 6000 {$player -notin [WindowsReleaseDesktop]::Windows()}
                     $nav=Wait-For 'return to ordinary History after playback' 5000 {Get-Control $root $button '观看记录'}
@@ -539,14 +555,52 @@ try {
                     $normal=Wait-For 'unchanged populated local note' 5000 {Get-Control $root ([Windows.Automation.ControlType]::Text) '仅显示本次会话播放过的本地视频，选择后可重新打开。'}
                     if(Get-Control $root ([Windows.Automation.ControlType]::Text) '还没有观看记录'){throw 'Stale empty state after actual playback'}
                     $row=Wait-For 'same real video in history' 6000 {Get-LocalLibraryRow $sampleName '本次会话的本地观看记录'}
+                    $rowId=$row.GetRuntimeId() -join ','
+                    $list=Get-Control $root ([Windows.Automation.ControlType]::List) '本次会话的本地观看记录'
+                    $listId=$list.GetRuntimeId() -join ','
+                    if(!$rowId -or !$listId -or !(Is-UiaDescendant $row $listId)){throw 'History item identity unknown'}
                     $rb=$row.Current.BoundingRectangle
                     $sx=[int]($rb.Left+$rb.Width*.6);$sy=[int]($rb.Top+$rb.Height*.5)
                     MoveAt $window $owner $sx $sy
                     [WindowsReleaseDesktop]::ClickLibraryRow($window,$owner.Id,$sx,$sy)
                     $again=Wait-For 'existing History row opens its ordinary player' 8000 {Get-ExactWindow 'Viora · 本地播放预览'}
-                    $null=Wait-For 'history replay decoded the owned fixture' 8500 {[WindowsReleaseDesktop]::Color($again,$owner.Id,'B') -or [WindowsReleaseDesktop]::Color($again,$owner.Id,'G')}
+                    if($again -eq $window -or ![WindowsReleaseDesktop]::Owns($again,$appPid)){throw 'Not a distinct owned replay HWND'}
+                    $null=Wait-For 'verified foreground replay HWND' 4000 {[WindowsReleaseDesktop]::GetForegroundWindow() -eq $again}
+                    $againUi=$ae::FromHandle($again)
+                    $continue=Wait-For 'owned saved-position dialog with both Continue / Start Over' 4000 {
+                        if(![WindowsReleaseDesktop]::OwnsLibraryKeyboard($again,$appPid)){return}
+                        $resume=Get-Control $againUi $button '继续播放'
+                        $restart=Get-Control $againUi $button '从头播放'
+                        if($resume -and $restart -and $resume.Current.ProcessId -eq $appPid -and $restart.Current.ProcessId -eq $appPid){$resume}
+                    }
+                    Focus-Control 'History replay: Continue saved playback' $again $continue
+                    $age=[Diagnostics.Stopwatch]::StartNew()
+                    [WindowsReleaseDesktop]::ActivateFocusedButton($again,$appPid,[IntPtr]::Zero)
+                    $firstRed=-1;$seen=$false;$position=-1.0
+                    while($age.ElapsedMilliseconds -lt 4000){
+                        if(![WindowsReleaseDesktop]::Owns($again,$appPid) -or [WindowsReleaseDesktop]::GetForegroundWindow() -ne $again){throw 'Replay lost its owned foreground HWND'}
+                        if($firstRed -lt 0 -and ([WindowsReleaseDesktop]::Color($again,$appPid,'B') -or [WindowsReleaseDesktop]::Color($again,$appPid,'G'))){throw 'Wrong first replay chapter'}
+                        if([WindowsReleaseDesktop]::Color($again,$appPid,'R')){
+                            if($firstRed -lt 0){$firstRed=$age.ElapsedMilliseconds}
+                            $sp=Get-Control $againUi $sliderType '播放进度' 'VioraLocalTimeline'
+                            if($sp -and $sp.Current.ProcessId -eq $appPid){
+                                $rg=$sp.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern)
+                                $position=[double]$rg.Current.Value
+                                if([Math]::Abs([double]$rg.Current.Maximum - $whole) -le 100 -and $position -ge ($stored-450) -and $position -le ($stored+$age.ElapsedMilliseconds+500) -and $position -le $whole -and $age.ElapsedMilliseconds -lt 4000){$seen=$true;break}
+                            }
+                        }
+                        Start-Sleep -Milliseconds 25
+                    }
+                    Write-Host "HISTORY_TRUE_CONTINUE: unique-owned-HWND=$again savedMs=$stored firstRedMs=$firstRed measuredMs=$($age.ElapsedMilliseconds) actualMs=$position durationMs=$whole"
+                    if(!$seen -or $firstRed -lt 0 -or $firstRed -ge 4000){throw 'Did not observe both the first red decoded chapter and the matching nonzero position'}
                     if(![WindowsReleaseDesktop]::Close($again,$owner.Id)){throw 'Could not close reopened player'}
                     $null=Wait-For 'replayed player gone' 6000 {$again -notin [WindowsReleaseDesktop]::Windows()}
+                    $null=Wait-For 'unchanged History list, same row and original focus after second player closes' 6000 {
+                        if([WindowsReleaseDesktop]::GetForegroundWindow() -ne $window -or ![WindowsReleaseDesktop]::OwnsLibraryKeyboard($window,$appPid)){return}
+                        $l=Get-Control $root ([Windows.Automation.ControlType]::List) '本次会话的本地观看记录'
+                        $r=Get-LocalLibraryRow $sampleName '本次会话的本地观看记录'
+                        if($l -and $r -and ($l.GetRuntimeId() -join ',') -ceq $listId -and ($r.GetRuntimeId() -join ',') -ceq $rowId -and (Owns-Focus $r $appPid)){$true}
+                    }
                     Write-Host 'HISTORY_NONEMPTY_PASS ordinary Library import -> real decoded local playback -> actual session history row -> replay -> close'
                 }
             }
@@ -568,6 +622,10 @@ try {
     $new=@([HistoryFrame]::Circle($n.file,[double[]]$o.disc).Split(',')|ForEach-Object{[int]$_})
     $t1=@([HistoryFrame]::TextInk($o.file,[double[]]$o.heading).Split(',')|ForEach-Object{[int]$_});$t2=@([HistoryFrame]::TextInk($n.file,[double[]]$n.heading).Split(',')|ForEach-Object{[int]$_})
     Write-Host ("HISTORY_GEOMETRY old/curr/new [count,l,t,w,h,fill,glyph]: "+($old -join ',')+' / '+($stock -join ',')+' / '+($new -join ',')+'; same heading ink [n,l,t,r,b] '+($t1 -join ',')+' / '+($t2 -join ','))
+    $note=@([HistoryFrame]::TextInk($s.file,[double[]]$s.note).Split(',')|ForEach-Object{[int]$_})
+    Write-Host ("HISTORY_STOCK_NOTE_FRONT [count,l,t,r,b] "+($note -join ',')+"; rail-focus old/stock/candidate="+$o.focus+"/"+$s.focus+"/"+$n.focus)
+    if($note[0] -lt 45 -or $note[3]-$note[1] -lt 35 -or $note[4]-$note[2] -lt 5){throw 'Stock note lacks actual visible localized text ink'}
+    if(!$o.focus -or !$s.focus -or !$n.focus){throw 'Actual History rail focus did not remain for all three empty pages'}
     if($old[0] -ne 1 -or $new[0] -ne 1 -or $stock[0] -ne 0 -or $old[6] -lt 25 -or $new[6] -lt 25){throw 'Expected unique old/new circular history icon and none in current native screenshot'}
     if([Math]::Abs($old[1]-$new[1]) -gt 2 -or [Math]::Abs($old[2]-$new[2]) -gt 6 -or [Math]::Abs($old[3]-$new[3]) -gt 2 -or [Math]::Abs($old[4]-$new[4]) -gt 2){throw 'Rendered circle placement/diameter does not match'}
     if($t1[0] -lt 80 -or $t2[0] -lt 80 -or [Math]::Abs(($t1[1]+$t1[3]) - ($t2[1]+$t2[3])) -gt 6 -or [Math]::Abs($t1[2]-$t2[2]) -gt 8){throw 'Centered visible title does not match'}
