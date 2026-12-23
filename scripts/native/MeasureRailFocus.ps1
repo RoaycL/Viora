@@ -159,16 +159,40 @@ try {
   if($Mode -ceq 'flutter'){
     $v=Wait 'real v0.17.8 empty Home and actual Add focus' {$s=Old;if($s -and $s.page -ceq 'home' -and $s.roles.add.focus){$s}}
     $addId=$v.roles.add.id
-    # Geometry comes from RenderMouseRegion hit testing the exact VFocusable in the current frame.
-    $q=$v.roles.library;if($null -eq $q.x){throw 'No actual old Library hit'}
-    $oldMoves=$v.moves; MoveRailCursor ([int]($client.X+$q.x)) ([int]($client.Y+$q.y))
-    $v=Wait 'expanded genuine hovered old Library before Enter' {$s=Old;if($s -and $s.page -ceq 'home' -and $s.roles.library.focus -and $s.moves -gt $oldMoves){$s}}
-    # Leave and prove actual original home focus is restored, then repeat and activate.
+    function OldTrace($v,[string]$tag){
+      if(!$v){Write-Host "RAIL_LEGACY_TRACE $tag unavailable";return}
+      Write-Host ("RAIL_LEGACY_TRACE "+$tag+" origin="+$client.X+","+$client.Y+" "+($v|ConvertTo-Json -Compress -Depth 5))
+    }
+    function ReadOldWithRoles([string]$tag){$t=Wait $tag {$z=Old;if($z -and $z.page -ceq 'home' -and $z.roles.library -and $z.roles.add){$z}};OldTrace $t $tag;return $t}
+    function HoverLibraryFromHome($v,[string]$phase){
+      $q=$v.roles.library;if($null -eq $q.x2){throw 'Missing two verified old Library MouseRegion targets'}
+      $before=$v.moves;$collapsed=$q.rw;OldTrace $v ($phase+'-before')
+      # First move enters the collapsed rail. The rail animates before individual row hover is comparable.
+      MoveRailCursor ([int]($client.X+$q.x)) ([int]($client.Y+$q.y))
+      Start-Sleep -Milliseconds 475
+      $entered=ReadOldWithRoles ($phase+'-after-enter')
+      if($entered.roles.library.rw -le $collapsed+4){throw "Rail did not measurably expand: $collapsed -> $($entered.roles.library.rw)"}
+      $q=$entered.roles.library
+      if($null -eq $q.x -or $null -eq $q.x2 -or $q.x -eq $q.x2){throw 'Expanded real row lacks two distinct physically hittable points'}
+      MoveRailCursor ([int]($client.X+$q.x)) ([int]($client.Y+$q.y))
+      $middle=ReadOldWithRoles ($phase+'-first-inside')
+      $q=$middle.roles.library
+      if($null -eq $q.x2){throw 'Lost verified second target'}
+      # No coordinate offsets: Flutter own hit test above verified x2/y2 and its event must agree below.
+      MoveRailCursor ([int]($client.X+$q.x2)) ([int]($client.Y+$q.y2))
+      $actual=ReadOldWithRoles ($phase+'-second-inside')
+      if($actual.moves -le $before -or !$actual.roles.library.focus -or !$actual.roles.library.lastHit -or
+         $actual.location -cne '/' -or [Math]::Abs($actual.mx-$q.x2) -gt .01 -or [Math]::Abs($actual.my-$q.y2) -gt .01){
+         throw 'Two in-row movements did not produce actual FlutterView-local hover at the OS-mapped point and primary Library focus without navigation'
+      }
+      return $actual
+    }
+    $v=HoverLibraryFromHome $v 'first'
     MoveRailCursor ([int]($client.X+$Width*.84)) ([int]($client.Y+$height*.76))
-    $v=Wait 'legacy restores exact prior Add on physical exit' {$s=Old;if($s -and $s.page -ceq 'home' -and $s.roles.add.id -eq $addId -and $s.roles.add.focus){$s}}
-    $q=$v.roles.library;if($null -eq $q.x){throw 'No actual old Library hit after return'}
-    MoveRailCursor ([int]($client.X+$q.x)) ([int]($client.Y+$q.y))
-    $v=Wait 'same old Library node refocused' {$s=Old;if($s -and $s.page -ceq 'home' -and $s.roles.library.focus){$s}}
+    Start-Sleep -Milliseconds 475
+    $v=ReadOldWithRoles 'first-exit'
+    if($v.roles.add.id -ne $addId -or !$v.roles.add.focus){throw 'Old original Add focus was not restored on physical exit'}
+    $v=HoverLibraryFromHome $v 'repeat';$q=$v.roles.library
     Key 13
     $v=Wait 'exact old normal library (not overlay / no nav on hover)' {$s=Old;if($s -and $s.page -ceq 'library' -and $s.location -ceq '/library'){$s}}
     Write-Host "RAIL_OLD_PASS pinned=0.17.8+81 width=$Width origin=$addId libraryFocusId=$($q.id) physicalHoverMoves=$($v.moves) final=$($v.location)"

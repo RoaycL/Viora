@@ -17,8 +17,9 @@ Future<void> main() async {
   autoCheckUpdatesOnLaunch=false;
   await app.main();
   final binding=WidgetsBinding.instance;
-  int seq=0,moves=0; Offset? last;
+  int seq=0,moves=0,allHovers=0; Offset? last,lastAny; String lastType="none";
   binding.pointerRouter.addGlobalRoute((e) {
+    if(e.kind==PointerDeviceKind.mouse){lastAny=e.position;lastType=e.runtimeType.toString();if(e is PointerHoverEvent)allHovers++;}
     if(e is PointerHoverEvent && !e.synthesized && e.kind==PointerDeviceKind.mouse && e.buttons==0){moves++;last=e.position;}
   });
   final request=File('${dir.path}/rail-request');
@@ -53,16 +54,23 @@ Future<void> main() async {
         final box=el.findRenderObject() as RenderBox;
         final rect=Rect.fromPoints(box.localToGlobal(Offset.zero),box.localToGlobal(box.size.bottomRight(Offset.zero)));
         bool descendant(RenderObject obj){for(RenderObject? p=obj;p!=null;p=p.parent){if(identical(p,box))return true;}return false;}
-        Offset? target;
-        // Use a real MouseRegion within the intended role; not a matching label outside it.
-        for(final rx in [.42,.5,.7,.8,.9,.93,.25,.1]){
-          final p=Offset((rect.left+rect.width*rx).roundToDouble(),rect.center.dy.roundToDouble());
+        bool hitHover(Offset p){
           final hit=HitTestResult();binding.hitTestInView(hit,p,view.viewId);
-          if(hit.path.any((h)=>h.target is RenderMouseRegion && descendant(h.target as RenderMouseRegion))){target=p;break;}
+          return hit.path.any((h)=>h.target is RenderMouseRegion && (h.target as RenderMouseRegion).onHover!=null && descendant(h.target as RenderMouseRegion));
         }
-        out[role]={'x':target?.dx,'y':target?.dy,'id':identityHashCode(w.focusNode),'focus':identical(primary,w.focusNode)&&w.focusNode!.hasPrimaryFocus};
+        // Require two different points well within the same real hover listener.
+        Offset? first,second;
+        for(final rx in [.34,.52,.69,.78,.84,.90,.22]){
+          final p=Offset((rect.left+rect.width*rx).roundToDouble(),rect.center.dy.roundToDouble());
+          final p2=p+const Offset(3,0);
+          if(hitHover(p)&&hitHover(p2)){first=p;second=p2;break;}
+        }
+        out[role]={'x':first?.dx,'y':first?.dy,'x2':second?.dx,'y2':second?.dy,
+          'rw':rect.width,'rleft':rect.left,'top':rect.top,'rh':rect.height,
+          'lastHit':last!=null&&hitHover(last!), 'id':identityHashCode(w.focusNode),
+          'focus':identical(primary,w.focusNode)&&w.focusNode!.hasPrimaryFocus};
       }
-      ret.addAll({'ready':true,'page':rail.active.name,'location':rail.location,'w':view.physicalSize.width,'h':view.physicalSize.height,'roles':out,'moves':moves,'mx':last?.dx,'my':last?.dy});
+      ret.addAll({'ready':true,'page':rail.active.name,'location':rail.location,'w':view.physicalSize.width,'h':view.physicalSize.height,'roles':out,'moves':moves,'all':allHovers,'kind':lastType,'rawX':lastAny?.dx,'rawY':lastAny?.dy,'mx':last?.dx,'my':last?.dy});
     }catch(e){ret['reason']=e.toString();}
     final path='${dir.path}/rail-response-$seq.json';
     File('$path.tmp')..writeAsStringSync(jsonEncode(ret))..renameSync(path);

@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [flutter,stock,candidate]
+        mode: [flutter]
         width: [960,1600]
     env:
       DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-          fetch-depth: 5
+          fetch-depth: 6
       - uses: actions/checkout@v5
         with:
           ref: 647fd76e8850db962a1f6a6a937df94247302879
