@@ -8,7 +8,7 @@ if($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-host
   $env:GITHUB_JOB -cne 'windows-library-proof' -or $env:VIORA_DRAFT_FOCUS_PROOF -notin @('candidate','baseline') -or
   $PSVersionTable.PSEdition -cne 'Desktop' -or -not [Environment]::UserInteractive -or
   [Diagnostics.Process]::GetCurrentProcess().SessionId -le 0){throw 'Disposable hosted desktop only.'}
-$nativeSha='9147badaa65d6eb3e937d2a8ce2b8a0009b40ec7'
+$nativeSha='b58d6b5cb8ac96c6bcf154b82f37751da5b16941'
 $base=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 $nativeCheckout=(Resolve-Path -LiteralPath (Join-Path $base 'winui-candidate')).Path
 if((git -C $nativeCheckout rev-parse HEAD).Trim() -cne $nativeSha -or @(git -C $nativeCheckout diff --name-only).Count -ne 0) {
@@ -193,11 +193,13 @@ try{
                 CheckStatus 'ok' '已识别 Emby 服务。尚未登录。' 1
                 CheckStatus 'denied' '服务器拒绝匿名检测。尚未登录。' 2
                 CheckStatus 'bad' '服务器响应无法识别。尚未登录。' 3
-                CheckStatus 'redirect' '服务器要求重定向，未跟随。请核对线路地址。' 4
-                CheckStatus 'unavailable' '线路当前无法访问。尚未登录。' 5
+                CheckStatus 'escaped-name' '已识别 Emby 服务。尚未登录。' 4
+                CheckStatus 'invalid-name' '服务器响应无法识别。尚未登录。' 5
+                CheckStatus 'redirect' '服务器要求重定向，未跟随。请核对线路地址。' 6
+                CheckStatus 'unavailable' '线路当前无法访问。尚未登录。' 7
                 $wire.Mode='slow'
                 InvokeOwned (ById 'DraftLineProbe')
-                $null=Wait-Proof $owner 'actual owned request is pending' 4 {$wire.Requests -eq 6}
+                $null=Wait-Proof $owner 'actual owned request is pending' 4 {$wire.Requests -eq 8}
                 (ValueOf 'DraftLineName').SetValue('不保存')
                 $null=Wait-Proof $owner 'unsaved edit makes probe unavailable' 4 {
                     $b=Native-Peer $uia $button '检测已保存线路' $owner.Id
@@ -208,7 +210,7 @@ try{
                 Wait-ExactFocus $entry 'return to original disconnected row'
                 OpenLine
                 if((ValueOf 'DraftLineName').Current.Value -cne '本机模拟'){throw 'Probe persisted a cancelled edit'}
-                CheckStatus 'ok' '已识别 Emby 服务。尚未登录。' 7
+                CheckStatus 'ok' '已识别 Emby 服务。尚未登录。' 9
                 InvokeOwned (Peer $button '取消')
                 $entry=Peer $button $row
                 Wait-ExactFocus $entry 'return after anonymous checks'

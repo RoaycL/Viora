@@ -19,14 +19,14 @@ jobs:
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
       VIORA_DRAFT_FOCUS_PROOF: candidate
       VIORA_PROOF_WIDTH: ${{ matrix.width }}
-      VIORA_FOCUS_PRODUCT: 9147badaa65d6eb3e937d2a8ce2b8a0009b40ec7
+      VIORA_FOCUS_PRODUCT: b58d6b5cb8ac96c6bcf154b82f37751da5b16941
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          ref: 9147badaa65d6eb3e937d2a8ce2b8a0009b40ec7
+          ref: b58d6b5cb8ac96c6bcf154b82f37751da5b16941
           path: winui-candidate
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
