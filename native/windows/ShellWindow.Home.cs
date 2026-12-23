@@ -1,4 +1,5 @@
 using System;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -84,7 +85,42 @@ internal sealed partial class ShellWindow
     private sealed record WelcomePage(ScrollViewer Scroll, Grid Hero, StackPanel Copy, Border Badge,
         TextBlock Tag, TextBlock Title, TranslateTransform TitleOffset, TextBlock Description, StackPanel Actions, WelcomeAction Add,
         WelcomeAction Tmdb, StackPanel Offline, TextBlock OfflineTitle, TextBlock OfflineNote,
-        StackPanel Local, TextBlock LocalLabel, Button Open);
+        StackPanel Local, TextBlock LocalLabel, Button Open)
+    {
+        internal System.Drawing.Point? LastMouseScreen { get; set; }
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out System.Drawing.Point point);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern nint GetForegroundWindow();
+
+    private static System.Drawing.Point? CurrentMouseScreen() => GetCursorPos(out var point) ? point : null;
+
+    private void OnWelcomePointerMove(object sender, PointerRoutedEventArgs e)
+    {
+        if (_welcome is not { } home || e.IsGenerated || e.Pointer.PointerDeviceType != PointerDeviceType.Mouse)
+            return;
+        // WinUI may send an extra non-generated PointerMoved at the SAME screen
+        // pixel after keyboard layout changes. The routed event alone isn't motion.
+        var previous = home.LastMouseScreen;
+        var current = home.LastMouseScreen = CurrentMouseScreen();
+        if (current is null || previous is null || current == previous || e.Pointer.IsInContact) return;
+
+        var button = home.Add.Button;
+        if (!button.IsEnabled || button.FocusState != FocusState.Unfocused || !OwnsHomeDraftOrigin(button) ||
+            !IsDescendant(e.OriginalSource as DependencyObject, button) ||
+            GetForegroundWindow() != WinRT.Interop.WindowNative.GetWindowHandle(this)) return;
+        var p = e.GetCurrentPoint(button);
+        if (p.Properties.IsLeftButtonPressed || p.Properties.IsMiddleButtonPressed ||
+            p.Properties.IsRightButtonPressed || p.Properties.IsXButton1Pressed || p.Properties.IsXButton2Pressed ||
+            p.Position.X < 0 || p.Position.X >= button.ActualWidth ||
+            p.Position.Y < 0 || p.Position.Y >= button.ActualHeight ||
+            KeyDownNow(VirtualKey.Menu) || KeyDownNow(VirtualKey.Enter) || KeyDownNow(VirtualKey.Space) ||
+            VisualTreeHelper.GetOpenPopupsForXamlRoot(button.XamlRoot).Count != 0) return;
+        button.Focus(FocusState.Pointer);
+    }
 
     private WelcomePage? _welcome;
     private readonly Grid _welcomeBackdrop = new() { IsHitTestVisible = false, Visibility = Visibility.Collapsed };
@@ -97,6 +133,14 @@ internal sealed partial class ShellWindow
 
     private void InitializeWelcomeBackdrop()
     {
+        // Watch the whole Home so a real move back to a previously visited button
+        // pixel is not confused with a stationary pointer. Enter alone never focuses.
+        _root.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler(OnWelcomePointerMove), true);
+        Activated += (_, e) =>
+        {
+            if (_welcome is { } home)
+                home.LastMouseScreen = e.WindowActivationState == WindowActivationState.Deactivated ? null : CurrentMouseScreen();
+        };
         // Flutter v0.17.8 art.dart/backdrop.dart; no images, account state or network.
         var angle = 150 * Math.PI / 180;
         var dx = Math.Sin(angle) / 2;
@@ -210,7 +254,7 @@ internal sealed partial class ShellWindow
             HorizontalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
         };
         _welcome = new WelcomePage(scroll, hero, copy, badge, tag, title, titleOffset, description, actions, add, tmdb,
-            offline, offlineTitle, offlineNote, local, localLabel, open);
+            offline, offlineTitle, offlineNote, local, localLabel, open) { LastMouseScreen = CurrentMouseScreen() };
         _view.Children.Add(scroll);
         MountHomeRows(stack);
         _pageFocus = add.Button;
