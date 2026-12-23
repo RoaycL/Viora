@@ -1,4 +1,4 @@
-name: Single and double clicks on local video (ordinary Release)
+name: Disposable diagnostic — observe local picture input delivery (not acceptance)
 on:
   push:
     branches: ['native/proof-player-picture-double-a066e2c']
@@ -12,10 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { w: 960, h: 540, kind: baseline, sha: '040060627b2bf99f89d7beabd0cb9334ce814829' }
           - { w: 960, h: 540, kind: candidate, sha: '725d24aa8112cda567e2b8be1603a4d728ccfae5' }
-          - { w: 1600, h: 900, kind: baseline, sha: '040060627b2bf99f89d7beabd0cb9334ce814829' }
-          - { w: 1600, h: 900, kind: candidate, sha: '725d24aa8112cda567e2b8be1603a4d728ccfae5' }
     env:
       CLOCK_ROLE: ${{ matrix.kind }}
       CLOCK_SHA: ${{ matrix.sha }}
@@ -35,7 +32,7 @@ jobs:
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.405'
-      - name: Pin stage and verify unsigned ordinary Release
+      - name: Build a labelled disposable instrumented copy, never a product artifact
         id: stage
         shell: pwsh
         working-directory: .github/proofs/ordinary-candidate
@@ -52,7 +49,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $stagePath = Join-Path $env:RUNNER_TEMP 'viora-native'
           if (Test-Path -LiteralPath $stagePath) { throw 'Expected a fresh offline Release stage.' }
+          # Add temporary observation only to this exact local checkout, then restore the source.
+          $src='native/windows/PlayerWindow.xaml.cs'
+          $original=[IO.File]::ReadAllText((Resolve-Path $src))
+          $diag=$original.Replace('    private void OnPictureTapped(object sender, TappedRoutedEventArgs e)','    private void TracePicture(string line) => File.AppendAllText(Path.Combine(Path.GetTempPath(), "viora-picture-stages.txt"), line + Environment.NewLine);' + [Environment]::NewLine + '    private void OnPictureTapped(object sender, TappedRoutedEventArgs e)')
+          $diag=$diag.Replace('        if (e.PointerDeviceType != PointerDeviceType.Mouse','        TracePicture("tap kind="+e.PointerDeviceType+" handled="+e.Handled+" active="+_timelineWindowActive+" can="+CanUsePictureGesture+" oldfocus="+FocusManager.GetFocusedElement(Video.XamlRoot)?.GetType().Name);' + [Environment]::NewLine + '        if (e.PointerDeviceType != PointerDeviceType.Mouse')
+          $diag=$diag.Replace('        var timer = _pictureTap = DispatcherQueue.CreateTimer();','        TracePicture("armed focus="+FocusManager.GetFocusedElement(Video.XamlRoot)?.GetType().Name);' + [Environment]::NewLine + '        var timer = _pictureTap = DispatcherQueue.CreateTimer();')
+          $diag=$diag.Replace('            if (!ReferenceEquals(_pictureTap, timer)) return;', '            TracePicture("tick owner="+ReferenceEquals(_pictureTap,timer)+" can="+CanUsePictureGesture+" same="+ReferenceEquals(owner,_player)+" focused="+FocusManager.GetFocusedElement(Video.XamlRoot)?.GetType().Name);' + [Environment]::NewLine + '            if (!ReferenceEquals(_pictureTap, timer)) return;')
+          $diag=$diag.Replace('new PointerEventHandler((_, _) => CancelPreview()), true);','new PointerEventHandler((_, p) => { TracePicture("press kind="+p.Pointer.PointerDeviceType+" src="+p.OriginalSource?.GetType().Name+" hit="+Video.IsHitTestVisible+" tapEnabled="+Video.IsTapEnabled); CancelPreview(); }), true);')
+          $diag=$diag.Replace('        _pictureTap?.Stop();','        if (_pictureTap is not null) TracePicture("cancel");' + [Environment]::NewLine + '        _pictureTap?.Stop();')
+          if(!$diag.Contains('TracePicture("armed') -or !$diag.Contains('TracePicture("tap kind=') -or !$diag.Contains('TracePicture("tick owner=') -or !$diag.Contains('TracePicture("press kind=')){throw 'Exact diagnostic anchors not found.'}
+          [IO.File]::WriteAllText((Resolve-Path $src),$diag,[Text.UTF8Encoding]::new($false))
           dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $stagePath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git restore -- native/windows/PlayerWindow.xaml.cs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B scripts/native/verify_artifact.py windows $stagePath --require-rust
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -76,11 +86,22 @@ jobs:
               if($null -ne $resolution){ Set-DisplayResolution -Width 1920 -Height 1080 -Force | Out-Host; Start-Sleep -Seconds 1 }
           }
           Write-Host "Hosted desktop: $([Windows.Forms.Screen]::PrimaryScreen.Bounds); required client $($env:VIORA_PROOF_W)x$($env:VIORA_PROOF_H)"
-      - name: Verify single-click play and pause, double-click window and input isolation
+      - name: Probe input delivery from owned picture; no screenshots, recording, or real accounts
         shell: pwsh
         env:
           VIORA_STAGE_TREE_SHA: ${{ steps.stage.outputs.tree_sha }}
         run: |
           $ErrorActionPreference='Stop'
+          $proof='.github/proofs/VerifyPictureDouble.ps1'
+          $p=[IO.File]::ReadAllText((Resolve-Path $proof))
+          $mark='        if($role -ceq ''baseline''){'
+          if($p.IndexOf($mark) -eq -1){throw 'Single gate marker changed.'}
+          $probe=@'
+                  Start-Sleep -Milliseconds 1100
+                  $tp=Join-Path (Join-Path $scratch 'Temp') 'viora-picture-stages.txt'
+                  if(Test-Path -LiteralPath $tp){Get-Content -LiteralPath $tp | ForEach-Object {Write-Host "HOSTED_INPUT_DIAG $_"}}else{Write-Host 'HOSTED_INPUT_DIAG no delivered picture events'}
+                  Write-Host "HOSTED_INPUT_DIAG observed=$(PlayLabel) slider=$(Val) focus=$([Windows.Automation.AutomationElement]::FocusedElement.Current.ClassName)"
+          '@
+          [IO.File]::WriteAllText((Resolve-Path $proof),$p.Replace($mark,$probe+[Environment]::NewLine+$mark),[Text.UTF8Encoding]::new($true))
           & ./.github/proofs/VerifyPictureDouble.ps1 -ExpectedStageTree $env:VIORA_STAGE_TREE_SHA
           if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
