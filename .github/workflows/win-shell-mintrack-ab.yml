@@ -1,0 +1,100 @@
+name: Windows: true outer-window drag vs v0.17.8
+on:
+  push:
+    branches: [proof/win-shell-mintrack-8d12814]
+permissions:
+  contents: read
+jobs:
+  ordinary:
+    if: github.repository == 'RoaycL/Viora' && github.event_name == 'push' && github.ref == 'refs/heads/proof/win-shell-mintrack-8d12814'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [flutter,stock,candidate]
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/checkout@v5
+        with:
+          ref: 647fd76e8850db962a1f6a6a937df94247302879
+          path: proof-tools
+          sparse-checkout: scripts/native
+          persist-credentials: false
+      - if: matrix.mode == 'flutter'
+        uses: actions/checkout@v5
+        with:
+          ref: bff4dbf6e10d79bee4f220e919477af76dce3feb
+          path: legacy
+          persist-credentials: false
+      - if: matrix.mode == 'flutter'
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.7'
+          channel: stable
+          cache: false
+      - if: matrix.mode == 'flutter'
+        name: Build pinned old desktop Release with its usual window and no online updater
+        working-directory: legacy
+        shell: pwsh
+        run: |
+          if((git rev-parse HEAD) -cne 'bff4dbf6e10d79bee4f220e919477af76dce3feb') {throw 'Incorrect original commit'}
+          if((git rev-parse HEAD:pubspec.yaml) -cne 'df42cfd889c41ee8a3b4c4e7876807b349405ffe' -or !(Select-String -Quiet -Path pubspec.yaml -Pattern '^version:\s*0\.17\.8\+81\s*$')){throw 'Original release identity mismatch'}
+          Write-Host "WINDOW_SOURCE legacy=$(git rev-parse HEAD) version=0.17.8+81"
+          @'
+          import 'package:viora/app/app.dart';
+          import 'package:viora/main.dart' as stable;
+          Future<void> main() async { autoCheckUpdatesOnLaunch = false; await stable.main(); }
+          '@ | Set-Content -Encoding utf8NoBOM lib/ci_mintrack_offline.dart
+          flutter pub get --enforce-lockfile
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          flutter build windows --release --no-pub --target lib/ci_mintrack_offline.dart
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+      - if: matrix.mode != 'flutter'
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - if: matrix.mode != 'flutter'
+        name: Verify production scope and build the normal Rust-backed Release
+        shell: pwsh
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          $base='8d12814fd0217444f5e46ed3b42ccb17497b997e'
+          git merge-base --is-ancestor $base HEAD
+          if($LASTEXITCODE){throw 'Unexpected comparison base'}
+          $delta=@(git diff --name-only $base HEAD -- native)
+          $allow=@('native/windows/ShellWindow.Placement.cs')
+          if($delta.Count -ne 1 -or (Compare-Object ($delta|Sort-Object) ($allow|Sort-Object))){throw 'Strict Shell-only product scope required'}
+          if($env:MODE -ceq 'stock'){
+            git worktree add --detach "$env:RUNNER_TEMP/mintrack-stock-src" $base
+            if($LASTEXITCODE){exit $LASTEXITCODE}
+            Set-Location "$env:RUNNER_TEMP/mintrack-stock-src"
+          }
+          Write-Host "WINDOW_SOURCE mode=$env:MODE commit=$(git rev-parse HEAD) placement=$(git rev-parse HEAD:native/windows/ShellWindow.Placement.cs)"
+          rustup toolchain install 1.100.1 --profile minimal
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          $dll=(Resolve-Path native/core/target/release/viora_core.dll).Path
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true "-p:VioraRustDll=$dll" -o "$env:RUNNER_TEMP/mintrack-build"
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          python -B scripts/native/verify_artifact.py windows "$env:RUNNER_TEMP/mintrack-build" --require-rust
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+      - name: Measure real non-client drags on ordinary restored, maximized and small-workspace windows
+        shell: pwsh
+        timeout-minutes: 6
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          $stage=if($env:MODE -ceq 'flutter'){"$PWD/legacy/build/windows/x64/runner/Release"}else{"$env:RUNNER_TEMP/mintrack-build"}
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/MeasureShellMinTrack.ps1 -Mode $env:MODE -Stage $stage
+          if($LASTEXITCODE){exit $LASTEXITCODE}

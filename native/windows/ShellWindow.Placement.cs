@@ -47,8 +47,52 @@ internal sealed partial class ShellWindow
         }
     }
 
+    // v0.17.8 tracks the restored Shell's whole outer rectangle in physical pixels
+    // (window_manager's WM_GETMINMAXINFO), not its XAML viewport or separate Player.
+    private void TrackShellMinimum()
+    {
+        XamlRoot? watched = null;
+        void Apply()
+        {
+            if (_exiting || AppWindow.Presenter is not OverlappedPresenter presenter) return;
+            var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest);
+            if (area is null) return;
+            var work = area.WorkArea;
+            var dpi = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this));
+            if (dpi == 0 || work.Width <= 0 || work.Height <= 0) return;
+            // If the monitor is smaller than the old minimum, leave the same
+            // proportionally fitted first placement reachable (including both edges).
+            double scale = Math.Min(dpi / 96d, Math.Min(work.Width / 960d, work.Height / 540d));
+            int width = Math.Max(1, (int)(960 * scale));
+            int height = Math.Max(1, (int)(540 * scale));
+            if (presenter.PreferredMinimumWidth != width) presenter.PreferredMinimumWidth = width;
+            if (presenter.PreferredMinimumHeight != height) presenter.PreferredMinimumHeight = height;
+        }
+        void RootChanged(XamlRoot sender, XamlRootChangedEventArgs args) => Apply();
+        void WindowChanged(AppWindow sender, AppWindowChangedEventArgs args)
+        {
+            if (args.DidPositionChange || args.DidPresenterChange) Apply();
+        }
+        _root.Loaded += (_, _) =>
+        {
+            if (watched is not null || _root.XamlRoot is not { } root) return;
+            watched = root;
+            root.Changed += RootChanged;
+            AppWindow.Changed += WindowChanged;
+            Apply();
+        };
+        _root.Unloaded += (_, _) =>
+        {
+            if (watched is null) return;
+            watched.Changed -= RootChanged;
+            watched = null;
+            AppWindow.Changed -= WindowChanged;
+        };
+    }
+
     private void SetStableFirstWindowPlacement()
     {
+        TrackShellMinimum();
         try
         {
             var screen = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest);
