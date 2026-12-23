@@ -11,6 +11,7 @@ pub mod profile_policy;
 pub mod progress;
 pub mod provider_config;
 mod search;
+pub mod segments;
 pub mod sources;
 mod subtitles;
 
