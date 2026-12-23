@@ -8,7 +8,7 @@ if($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-host
   $env:GITHUB_JOB -cne 'windows-library-proof' -or $env:VIORA_DRAFT_FOCUS_PROOF -notin @('candidate','baseline') -or
   $PSVersionTable.PSEdition -cne 'Desktop' -or -not [Environment]::UserInteractive -or
   [Diagnostics.Process]::GetCurrentProcess().SessionId -le 0){throw 'Disposable hosted desktop only.'}
-$nativeSha='97ea9e1331681987e3c4a4e1785eaa92c2871a9c'
+$nativeSha='b25961617b8da8698668c22f79275f3136112694'
 $base=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 $nativeCheckout=(Resolve-Path -LiteralPath (Join-Path $base 'winui-candidate')).Path
 if((git -C $nativeCheckout rev-parse HEAD).Trim() -cne $nativeSha -or @(git -C $nativeCheckout diff --name-only).Count -ne 0) {
@@ -189,6 +189,8 @@ try {
             InvokeOwned (Peer $button '资源库')
             if($phase -eq 1){
                 $null=Peer $text '还没有媒体服务器'
+                ClickPeer (Peer $button '添加服务器');(ValueOf 'DraftDisplayName').SetValue('other')
+                InvokeOwned (Peer $button '保存草稿');$null=Peer $button '编辑服务器草稿：other  ·  Emby  ·  未连接'
                 ClickPeer (Peer $button '添加服务器');(ValueOf 'DraftDisplayName').SetValue($name)
                 InvokeOwned (Peer $button '保存草稿')
                 OpenLine;(ValueOf 'DraftLineName').SetValue('本机模拟');(ValueOf 'DraftLineAddress').SetValue($addr)
@@ -199,7 +201,9 @@ try {
                 OpenLine;(ValueOf 'DraftLineAddress').SetValue('https://'+$addr)
                 InvokeOwned (Peer $button '保存线路');$null=Peer $text '主线路已保存。尚未连接服务器。'
                 $index=(IndexFile).FullName;$rows=[IO.File]::ReadAllBytes($index)
-                $id=([guid]::new([byte[]]($rows[5..20]))).ToString('N');$line=$index+'.'+$id+'.line'
+                if($rows[4] -ne 2 -or $rows.Length -lt 48 -or [BitConverter]::ToUInt16($rows,22) -ne 5 -or [Text.Encoding]::UTF8.GetString($rows,24,5) -cne 'other'){throw 'Expected exact two-row owned index'}
+                if([Text.Encoding]::UTF8.GetString($rows,48,[BitConverter]::ToUInt16($rows,46)) -cne $name){throw 'Selected row is not second'}
+                $id=([guid]::new([byte[]]($rows[29..44]))).ToString('N');$line=$index+'.'+$id+'.line'
                 $null=Wait-Proof $owner 'correct persisted HTTPS source' 8 { [IO.File]::ReadAllText($line).EndsWith('https://'+$addr) }
                 $before=Bytes $index;$lineBefore=Bytes $line
                 OpenAccount
@@ -233,6 +237,54 @@ try {
                 $entry=Peer $button $row;Wait-ExactFocus $entry 'exact disconnected row'
                 if($null -ne (Native-Peer $uia $button '查看媒体库' $owner.Id)){throw 'Unsuccessful authentication exposed authenticated browse'}
                 if((Bytes $index) -cne $before -or (Bytes $line) -cne $lineBefore){throw 'Sign-in changed index/line'}
+                # Change only the selected synthetic line after the password form captured A.
+                # Use the existing per-index writer lock, explicit A bytes and same GUID/provider.
+                OpenAccount
+                $source=ById 'ServerLoginSource'
+                if(-not $source.Current.Name.EndsWith(('https://'+$addr),[StringComparison]::Ordinal)){throw 'Opened line identity not A'}
+                (ValueOf 'ServerLoginUser').SetValue('owned-stale-user')
+                TypeOwnedMask
+                $secondAddr='https://127.0.0.1:'+$port+'/updated'
+                $strict=[Text.UTF8Encoding]::new($false,$true)
+                $original=$strict.GetString([Convert]::FromBase64String($lineBefore))
+                $priorParts=$original.Split([char]10)
+                if($priorParts.Count -ne 3 -or $priorParts[0] -cne ('VPL1 '+$id+' 1') -or $priorParts[2] -cne ('https://'+$addr)){throw 'Invalid owned source record'}
+                $newData=$strict.GetBytes(($priorParts[0]+[char]10+'本机更改'+[char]10+$secondAddr))
+                $expectedUpdated=[Convert]::ToBase64String($newData)
+                $lock=[IO.File]::Open(($index+'.lock'),[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+                try {
+                    if((Bytes $index) -cne $before -or (Bytes $line) -cne $lineBefore){throw 'Concurrent synthetic source mutation'}
+                    $tmp=$line+'.target.tmp';$bak=$line+'.previous.tmp'
+                    if((Test-Path -LiteralPath $tmp) -or (Test-Path -LiteralPath $bak)){throw 'Non-fresh fixture files'}
+                    [IO.File]::WriteAllBytes($tmp,$newData);[IO.File]::Replace($tmp,$line,$bak)
+                    if((Bytes $bak) -cne $lineBefore -or (Bytes $line) -cne $expectedUpdated){throw 'Owned line edit did not commit exact bytes'}
+                    [IO.File]::Delete($bak)
+                }finally{$lock.Dispose()}
+                InvokeOwned (Peer $button '连接并登录')
+                $null=Peer $text '无法核对已保存的线路或本机身份，登录已停止。请关闭后重新打开服务器。'
+                $close=Peer $button '关闭';Wait-ExactFocus $close 'stale login terminal Close, not password'
+                if($null -ne (Native-Peer $uia $button '连接并登录' $owner.Id)){throw 'Stale login still has a submit action'}
+                foreach($controlId in @('ServerLoginPassword','ServerLoginUser')){
+                    $condition=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,$controlId)
+                    foreach($el in $uia.FindAll([Windows.Automation.TreeScope]::Descendants,$condition)){
+                        if($el.Current.IsEnabled -and -not $el.Current.IsOffscreen){throw 'Obsolete credential input remains usable'}
+                    }
+                }
+                if(@(Get-ChildItem -LiteralPath $wireDir -Filter 'request-*').Count -ne 2){throw 'Stale login dispatched a connection'}
+                ClickPeer $close
+                $null=Peer $text '登录已停止。重新打开服务器可核对当前线路。'
+                $entry=Peer $button $row;Wait-ExactFocus $entry 'return to selected stale-source row'
+                OpenAccount
+                $source=ById 'ServerLoginSource'
+                if(-not $source.Current.Name.EndsWith($secondAddr,[StringComparison]::Ordinal) -or -not $source.Current.Name.Contains('本机更改')){throw 'Reopened wrong saved source'}
+                if((ValueOf 'ServerLoginUser').Current.Value -ne ''){throw 'Stale-source reopen retained username'}
+                $u=ById 'ServerLoginUser';$u.SetFocus();Wait-ExactFocus $u 'fresh source username'
+                if((CountMaskPixelDifference $blank (MaskSample)) -gt [Math]::Max(12,$d*0.30)){throw 'Fresh source retained password'}
+                InvokeOwned (Peer $button '取消')
+                $entry=Peer $button $row;Wait-ExactFocus $entry 'fresh cancel returns to original source'
+                if((Bytes $index) -cne $before -or (Bytes $line) -cne $expectedUpdated){throw 'Stale form overwrote externally changed source'}
+                $lineBefore=$expectedUpdated
+                Write-Host ('STALE_LINE_TERMINAL_PASS '+$w+' noExtraSocket=1 closedFocus=1 sourceB=1')
                 Write-Host ('ACCOUNT_UI_OWNED_TLS_AND_MASK '+$w+' typedDelta='+$d+' clearedDelta='+$clearDelta)
             }else{
                 $entry=Peer $button $row
