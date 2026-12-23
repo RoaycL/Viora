@@ -1,4 +1,4 @@
-name: Authenticated library browse and identity parity
+name: Authenticated policy-scoped item pages
 on:
   push:
     branches: [proof/dec23-saved-public-info]
@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  PRODUCT: 025c73cd7eae1d6cfbe325204dddacde7de08b34
+  PRODUCT: 97ea9e1331681987e3c4a4e1785eaa92c2871a9c
   DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
   DOTNET_CLI_TELEMETRY_OPTOUT: '1'
 jobs:
@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          ref: 025c73cd7eae1d6cfbe325204dddacde7de08b34
+          ref: 97ea9e1331681987e3c4a4e1785eaa92c2871a9c
           persist-credentials: false
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
         with:
@@ -66,7 +66,7 @@ jobs:
           # The generated trust paths apply only to this subprocess; nothing mutates OS or user trust.
           "${isolated[@]}" "SSL_CERT_FILE=$scratch/trust.pem" "SSL_CERT_DIR=$scratch/empty" \
             "$dotnet_bin" run -c Release --no-restore --file "$fixture" -- "$scratch" "$native" | tee smoke.log
-          test "$(grep -Fxc 'SAVED_ACCOUNT_CONTRACT_PASS: explicit Rust-planned Emby/Jellyfin POST, synthetic HTTPS only, typed errors, no automatic requests, cancel/switch/logout/changed source, stable scoped Unicode device identity, authenticated filtered libraries, no durable secrets' smoke.log)" = 1
+          test "$(grep -Fxc 'SAVED_ACCOUNT_CONTRACT_PASS: explicit Rust-planned Emby/Jellyfin POST, synthetic HTTPS only, typed errors, no automatic requests, cancel/switch/logout/changed source, stable scoped Unicode device identity, authenticated filtered libraries and explicitly policy-scoped item pages, no durable secrets' smoke.log)" = 1
   windows-library-proof:
     if: github.repository == 'RoaycL/Viora' && github.ref == 'refs/heads/proof/dec23-saved-public-info' && github.event_name == 'push'
     runs-on: windows-2025
@@ -80,14 +80,14 @@ jobs:
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
       VIORA_DRAFT_FOCUS_PROOF: candidate
       VIORA_PROOF_WIDTH: ${{ matrix.width }}
-      VIORA_FOCUS_PRODUCT: 025c73cd7eae1d6cfbe325204dddacde7de08b34
+      VIORA_FOCUS_PRODUCT: 97ea9e1331681987e3c4a4e1785eaa92c2871a9c
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          ref: 025c73cd7eae1d6cfbe325204dddacde7de08b34
+          ref: 97ea9e1331681987e3c4a4e1785eaa92c2871a9c
           path: winui-candidate
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
