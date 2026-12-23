@@ -73,7 +73,11 @@ public sealed partial class PlayerWindow : Window
             e.Handled = true;
             HandleWindowKey(VirtualKey.F, repeat: false);
         }), true);
-        Video.LostFocus += (_, _) => CancelPictureTap();
+        PlayerRoot.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, e) =>
+        {
+            if (_pictureTap is not null && !IsPictureElement(e.OriginalSource as DependencyObject))
+                CancelPictureTap();
+        }), true);
         Activated += (_, e) => { if (e.WindowActivationState == WindowActivationState.Deactivated) CancelPictureTap(); };
         // A direct transport-bar drag wins over an uncommitted keyboard preview.
         Video.AddHandler(UIElement.PointerPressedEvent,
@@ -575,42 +579,50 @@ public sealed partial class PlayerWindow : Window
     private static bool Down(VirtualKey key) =>
         (InputKeyboardSource.GetKeyStateForCurrentThread(key) & CoreVirtualKeyStates.Down) != 0;
 
-    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _pictureTap;
+    private (Microsoft.UI.Dispatching.DispatcherQueueTimer Timer, MediaPlayer Owner, object? Focus)? _pictureTap;
 
     private bool CanUsePictureGesture => HasLocalOverlay && !_useSystemTransport && !Video.IsFullWindow &&
         !_closed && !_asking && _timelineWindowActive && _openChromeMenus == 0 &&
         OpenButton.IsEnabled && _progress is { Started: true };
 
+    private bool IsPictureElement(DependencyObject? node)
+    {
+        for (; node is UIElement; node = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(node))
+            if (ReferenceEquals(node, Video)) return true;
+        return false;
+    }
+
     private void CancelPictureTap()
     {
-        _pictureTap?.Stop();
+        if (_pictureTap is not { } pending) return;
         _pictureTap = null;
+        pending.Timer.Stop();
+        pending.Timer.Tick -= FinishPictureTap;
+    }
+
+    private void FinishPictureTap(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object? args)
+    {
+        if (_pictureTap is not { } pending || !ReferenceEquals(pending.Timer, sender)) return;
+        CancelPictureTap();
+        if (!CanUsePictureGesture || !ReferenceEquals(_player, pending.Owner) || Video.XamlRoot is not { } root) return;
+        var focus = FocusManager.GetFocusedElement(root);
+        if (ReferenceEquals(focus, pending.Focus) || IsPictureElement(focus as DependencyObject))
+            ToggleLocalPlayback();
     }
 
     private void OnPictureTapped(object sender, TappedRoutedEventArgs e)
     {
-        // Mouse double-clicks emit Tapped first. Defer only this mouse action using the user's
-        // Windows setting; the timer is one-shot and never wakes an idle or playing window.
-        if (e.PointerDeviceType != PointerDeviceType.Mouse || !CanUsePictureGesture || _player is not { } owner ||
-            !Video.Focus(FocusState.Pointer)) return;
+        // WinUI raises Tapped on the first mouse click even for a double-click. One
+        // cancellable deadline uses the OS double-click setting; there is no idle polling.
+        if (e.PointerDeviceType != PointerDeviceType.Mouse || !CanUsePictureGesture ||
+            _player is not { } owner || Video.XamlRoot is not { } root) return;
         e.Handled = true;
-        if (_pictureTap is not null)
-        {
-            // A second Tapped, rather than DoubleTapped, is a separate single click.
-            CancelPictureTap();
-            ToggleLocalPlayback();
-        }
-        var timer = _pictureTap = DispatcherQueue.CreateTimer();
+        if (_pictureTap is { } prior) FinishPictureTap(prior.Timer, null); // Two distinct Tapped events are two singles.
+        var timer = DispatcherQueue.CreateTimer();
         timer.Interval = TimeSpan.FromMilliseconds(new Windows.UI.ViewManagement.UISettings().DoubleClickTime);
         timer.IsRepeating = false;
-        timer.Tick += (_, _) =>
-        {
-            if (!ReferenceEquals(_pictureTap, timer)) return;
-            _pictureTap = null;
-            if (CanUsePictureGesture && ReferenceEquals(_player, owner) && Video.XamlRoot is { } root &&
-                ReferenceEquals(FocusManager.GetFocusedElement(root), Video))
-                ToggleLocalPlayback();
-        };
+        _pictureTap = (timer, owner, FocusManager.GetFocusedElement(root));
+        timer.Tick += FinishPictureTap;
         timer.Start();
     }
 

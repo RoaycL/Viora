@@ -9,7 +9,7 @@ if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hos
 }
 $checkout=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'ordinary-candidate')).Path
 if ($env:CLOCK_ROLE -cnotin @('baseline','candidate') -or
-    $env:CLOCK_SHA -cne (@{baseline='040060627b2bf99f89d7beabd0cb9334ce814829';candidate='725d24aa8112cda567e2b8be1603a4d728ccfae5'}[$env:CLOCK_ROLE]) -or (git -C $checkout rev-parse HEAD).Trim() -cne $env:CLOCK_SHA -or @(git -C $checkout diff --name-only).Count -ne 0){
+    $env:CLOCK_SHA -cne (@{baseline='040060627b2bf99f89d7beabd0cb9334ce814829';candidate='6dc2e620b614bf0c6080ab9f7b83ff44249cb282'}[$env:CLOCK_ROLE]) -or (git -C $checkout rev-parse HEAD).Trim() -cne $env:CLOCK_SHA -or @(git -C $checkout diff --name-only).Count -ne 0){
     throw 'The original factory checkout was not exact.'
 }
 $directory=Join-Path $checkout 'scripts\native'
@@ -88,6 +88,32 @@ $before=@'
         Wait-Color 'R' 3000
         Start-Sleep -Milliseconds 350
         Write-Host "PLAYING_DOUBLE role=$role blue_to_green_ms=$v0->$v1 esc_restored=yes"
+        # Arm a genuine pending click, then do a different user action before its
+        # Windows deadline. Never rely on UIA assigning playback status or focus.
+        [WindowsReleaseDesktop]::SeekOwnedStart($player,$appPid);Wait-Color 'B' 3500
+        $null=Wait-For 'paused start for input handoffs' 2000 {(PlayLabel) -ceq 'paused' -and (Val) -lt 80}
+        $null=[WindowsReleaseDesktop]::ClickPicture($player,$appPid,1,'B',45)
+        $kg=[Diagnostics.Stopwatch]::StartNew()
+        [WindowsReleaseDesktop]::Key($player,$appPid,0x4b)
+        if($kg.ElapsedMilliseconds -ge [WindowsReleaseDesktop]::MouseThreshold()){throw 'Keyboard handoff did not occur inside system gesture deadline.'}
+        Start-Sleep -Milliseconds ([WindowsReleaseDesktop]::SettleDouble()+140)
+        if((PlayLabel) -cne 'playing' -or (Val) -lt 240){throw 'Deferred picture tap canceled the subsequent keyboard play command.'}
+        [WindowsReleaseDesktop]::Key($player,$appPid,0x4b)
+        $null=Wait-For 'paused after keyboard handoff' 2000 {(PlayLabel) -ceq 'paused'}
+        [WindowsReleaseDesktop]::Key($player,$appPid,0x38);Wait-Color 'R' 3000
+        Start-Sleep -Milliseconds 250
+        $v0=Val
+        $null=[WindowsReleaseDesktop]::ClickPicture($player,$appPid,1,'R',45)
+        $fg=[Diagnostics.Stopwatch]::StartNew()
+        if(![WindowsReleaseDesktop]::Owns($shell,$appPid) -or $shell -eq $player){throw 'Foreign shell; no window activation.'}
+        $null=[WindowsReleaseDesktop]::SetForegroundWindow($shell)
+        $null=Wait-For 'same owned Library foreground' 1000 {[WindowsReleaseDesktop]::GetForegroundWindow() -eq $shell}
+        if($fg.ElapsedMilliseconds -ge [WindowsReleaseDesktop]::MouseThreshold()){throw 'Deactivation did not occur inside system gesture deadline.'}
+        Start-Sleep -Milliseconds ([WindowsReleaseDesktop]::SettleDouble()+100)
+        $null=[WindowsReleaseDesktop]::SetForegroundWindow($player)
+        $null=Wait-For 'original owned player foreground' 2000 {[WindowsReleaseDesktop]::GetForegroundWindow() -eq $player}
+        if((PlayLabel) -cne 'paused' -or [Math]::Abs((Val)-$v0) -gt 20 -or ![WindowsReleaseDesktop]::Color($player,$appPid,'R')){throw 'Deferred click resumed playback after deactivation.'}
+        Write-Host "PICTURE_CANCEL role=$role keyboard_kept_playing=yes deactivation_kept_paused=yes"
         $slider=Get-Control $playerUi ([Windows.Automation.ControlType]::Slider) '播放进度' 'VioraLocalTimeline'
         if(!$slider -or $slider.Current.ProcessId -ne $appPid){throw 'Missing owned timeline control.'}
         $s=$slider.Current.BoundingRectangle
@@ -111,14 +137,17 @@ $before=@'
         }
         $rv=$slider.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern)
         $v0=$rv.Current.Value
+        $null=[WindowsReleaseDesktop]::ClickPicture($player,$appPid,1,'R',45)
+        $sg=[Diagnostics.Stopwatch]::StartNew()
         [WindowsReleaseDesktop]::PointAtLibraryRow($player,$appPid,$x,$y)
         Start-Sleep -Milliseconds 100
         [WindowsReleaseDesktop]::ClickLibraryRow($player,$appPid,$x,$y)
+        if($sg.ElapsedMilliseconds -ge [WindowsReleaseDesktop]::MouseThreshold()){throw 'Foreign-control press did not fall inside gesture deadline.'}
         Start-Sleep -Milliseconds 45
         [WindowsReleaseDesktop]::ClickLibraryRow($player,$appPid,$x,$y)
         Start-Sleep -Milliseconds ([WindowsReleaseDesktop]::SettleDouble())
         $v1=$rv.Current.Value
-        if([Math]::Abs($v0-$v1) -lt 100 -or [Math]::Abs($v1 / $rv.Current.Maximum - .5) -gt .12 -or !(Get-Control $playerUi $button '全屏' $id) -or ![WindowsReleaseDesktop]::SamePicture([WindowsReleaseDesktop]::PictureGeometry($player,$appPid),$original)){throw "Owned timeline control double-click was not independent: $v0 -> $v1."}
+        if((PlayLabel) -cne 'paused' -or [Math]::Abs($v0-$v1) -lt 100 -or [Math]::Abs($v1 / $rv.Current.Maximum - .5) -gt .12 -or !(Get-Control $playerUi $button '全屏' $id) -or ![WindowsReleaseDesktop]::SamePicture([WindowsReleaseDesktop]::PictureGeometry($player,$appPid),$original)){throw "Owned timeline control double-click was not independent: $v0 -> $v1."}
         Write-Host "PICTURE_CONTROL role=$role timeline_ms=$v0->$v1 window_restored=yes"
         # Open only the caption menu through the normal control. This owned silent fixture
         # has no subtitle track; its disabled row distinguishes a real popup from a tooltip.
