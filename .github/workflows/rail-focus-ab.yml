@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-          fetch-depth: 3
+          fetch-depth: 5
       - uses: actions/checkout@v5
         with:
           ref: 647fd76e8850db962a1f6a6a937df94247302879
