@@ -1,0 +1,38 @@
+name: Rust subtitle maximum-rank A/B
+on:
+  push:
+    branches: [proof/dec23-rust-subtitle-top-rank]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Test and build clean parent and candidate using the same offline Release profile
+        shell: bash
+        env:
+          BASE_SHA: 1677769e46920091b5f6d299b09ccd89f2696fbc
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$BASE_SHA"
+          git worktree add --detach "$RUNNER_TEMP/before" "$BASE_SHA"
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+          rustc +1.100.1 --version --verbose
+          cargo +1.100.1 fmt --manifest-path native/core/Cargo.toml --all -- --check
+          for rev in before after; do
+            dir="$GITHUB_WORKSPACE"
+            if [[ "$rev" == before ]]; then dir="$RUNNER_TEMP/before"; fi
+            cargo +1.100.1 test --locked --offline --release --manifest-path "$dir/native/core/Cargo.toml" --target-dir "$RUNNER_TEMP/$rev-target"
+            cargo +1.100.1 build --locked --offline --release --manifest-path "$dir/native/core/Cargo.toml" --target-dir "$RUNNER_TEMP/$rev-target"
+          done
+      - name: Compare actual C ABI on the same owned input, including negative controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          gcc -std=c11 -O2 -Wall -Wextra -Werror .github/proofs/subtitle-top-rank-bench.c -ldl -o "$RUNNER_TEMP/measure"
+          "$RUNNER_TEMP/measure" "$RUNNER_TEMP/before-target/release/libviora_core.so" "$RUNNER_TEMP/after-target/release/libviora_core.so"
