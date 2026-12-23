@@ -1,4 +1,4 @@
-name: Windows: true outer-window drag vs v0.17.8
+name: Windows outer-window drag vs v0.17.8
 on:
   push:
     branches: [proof/win-shell-mintrack-8d12814]
