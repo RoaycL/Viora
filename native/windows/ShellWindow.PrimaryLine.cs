@@ -33,7 +33,7 @@ internal sealed partial class ShellWindow
             address.Text = text[(https ? 8 : 7)..];
             address.SelectionStart = address.Text.Length;
         };
-        var hint = new TextBlock { Text = "仅在本机保存，不登录或连接。HTTP 仅支持内网 IPv4、回环地址或 localhost。", FontFamily = BodyFont, Foreground = Secondary, TextWrapping = TextWrapping.Wrap };
+        var hint = new TextBlock { Text = "保存不会连接服务器。可手动匿名检测已保存的线路，不会登录。HTTP 仅支持内网 IPv4、回环地址或 localhost。", FontFamily = BodyFont, Foreground = Secondary, TextWrapping = TextWrapping.Wrap };
         AutomationProperties.SetLiveSetting(hint, AutomationLiveSetting.Polite);
         var body = new StackPanel { Spacing = 8 };
         body.Children.Add(name); body.Children.Add(address); body.Children.Add(tls); body.Children.Add(hint);
@@ -44,6 +44,7 @@ internal sealed partial class ShellWindow
             PrimaryButtonText = "保存线路", SecondaryButtonText = existing is null ? "" : "清除线路",
             CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close,
         };
+        if (existing is not null) body.Children.Add(PrimaryLineProbeButton(draft, existing, name, address, tls, hint, dialog, isCurrent));
         bool writing = false;
         string? feedback = null;
         dialog.Opened += (_, _) => address.Focus(FocusState.Programmatic);
