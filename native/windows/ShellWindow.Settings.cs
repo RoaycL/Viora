@@ -138,7 +138,7 @@ internal sealed partial class ShellWindow
                     { to = i; break; }
             }
             else if (args.Key == VirtualKey.Tab && !shift && ReferenceEquals(current, searchInput) &&
-                !searchView.Composing && searchInput.Text.Length == 0 && railScroll.Visibility == Visibility.Visible)
+                !searchView.Composing && string.IsNullOrWhiteSpace(searchInput.Text) && railScroll.Visibility == Visibility.Visible)
             {
                 // The empty editor is immediately before the category list. Do
                 // not predict native focus across windows or consume IME/result keys.

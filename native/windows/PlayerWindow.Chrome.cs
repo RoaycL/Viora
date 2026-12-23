@@ -15,6 +15,7 @@ public sealed partial class PlayerWindow
     private bool _pointerOnHeader;
     private bool _chromeReady;
     private int _openChromeMenus;
+    private int _clockMinute = -1;
 
     private void InitializePlayerChrome()
     {
@@ -77,14 +78,25 @@ public sealed partial class PlayerWindow
         if (_closed) return;
         PlayerHeader.Visibility = ChromeShade.Visibility = Visibility.Visible;
         UpdateBottomChromeVisibility();
-        PlayerClock.Text = DateTime.Now.ToString("HH:mm", CultureInfo.InvariantCulture);
+        RefreshPlayerClock();
         _chromeTimer?.Stop();
         if (_player != null) _chromeTimer?.Start();
+    }
+
+    private void RefreshPlayerClock()
+    {
+        var now = DateTime.Now;
+        int minute = now.Hour * 60 + now.Minute;
+        if (minute == _clockMinute) return;
+        PlayerClock.Text = now.ToString("HH:mm", CultureInfo.InvariantCulture);
+        _clockMinute = minute;
     }
 
     private void HideChromeWhenPlaying()
     {
         if (_closed || _player is not { } player) return;
+        // Reuse the existing visibility check while controls stay up, even on pause.
+        RefreshPlayerClock();
         if (_pointerOnHeader || _pointerOnBottom || _openChromeMenus != 0 || player.PlaybackSession.PlaybackState != MediaPlaybackState.Playing)
         {
             _chromeTimer?.Start();

@@ -12,7 +12,7 @@ namespace Viora.WinUI;
 
 internal sealed partial class ShellWindow
 {
-    private sealed record LibraryChrome(Grid Header, TextBlock Title, Button Add, Border Empty,
+    private sealed record LibraryChrome(Grid Header, TextBlock Title, TextBlock Summary, Button Add, Border Empty,
         StackPanel AddContent, Viewbox AddIcon, TextBlock AddLabel,
         StackPanel Message, TextBlock EmptyTitle, TextBlock EmptyBody);
     private LibraryChrome? _libraryChrome;
@@ -28,7 +28,19 @@ internal sealed partial class ShellWindow
             TextTrimming = TextTrimming.CharacterEllipsis, CharacterSpacing = 42,
             Foreground = White, FontFamily = ChromeBold, FontWeight = new() { Weight = 900 },
         };
-        header.Children.Add(title);
+        var heading = new Grid();
+        heading.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        heading.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var summary = new TextBlock
+        {
+            Visibility = Visibility.Collapsed, FontFamily = BodyFont, Foreground = Brush(0x8CFFFFFF),
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+        Grid.SetColumn(summary, 1);
+        heading.Children.Add(title);
+        heading.Children.Add(summary);
+        header.Children.Add(heading);
         _view.Children.Add(header);
         var emptyTitle = new TextBlock
         {
@@ -65,6 +77,9 @@ internal sealed partial class ShellWindow
         var add = AddServerDrafts(header, count =>
         {
             draftStoreAvailable = count.HasValue;
+            // Only locally saved drafts are known; do not imply server connectivity or media totals.
+            summary.Text = count is > 0 ? $"{count} 个服务器草稿" : string.Empty;
+            summary.Visibility = count is > 0 ? Visibility.Visible : Visibility.Collapsed;
             empty.Visibility = count == 0 ? Visibility.Visible : Visibility.Collapsed;
             UpdateAmbient();
         }, openHomeDraft);
@@ -166,7 +181,7 @@ internal sealed partial class ShellWindow
         add.GotFocus += (_, _) => Paint();
         add.LostFocus += (_, _) => Paint();
         Paint();
-        _libraryChrome = new(header, title, add, empty, content, icon, label, message, emptyTitle, emptyBody);
+        _libraryChrome = new(header, title, summary, add, empty, content, icon, label, message, emptyTitle, emptyBody);
         return add;
     }
 
@@ -206,6 +221,7 @@ internal sealed partial class ShellWindow
         if (_libraryChrome is not { } ui) return;
         // v0.17.8 LibraryPage h1, 40 gap, 1000-wide Glass and 44 inset.
         ui.Title.FontSize = 48 * scale;
+        ui.Summary.FontSize = 20 * scale;
         ui.Title.Margin = new Thickness(0, 0, 24 * scale, 0);
         ui.AddLabel.FontSize = 24 * scale;
         ui.AddIcon.Width = ui.AddIcon.Height = 28 * scale;
