@@ -3,7 +3,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 if($env:GITHUB_ACTIONS -cne 'true' -or $env:GITHUB_REPOSITORY -cne 'RoaycL/Viora' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:GITHUB_REF -cne 'refs/heads/proof/win-rail-focus-8d12814' -or $env:GITHUB_EVENT_NAME -cne 'push' -or ![Environment]::UserInteractive -or (Get-Process -Id $PID).SessionId -le 0 -or (Get-Process -Name 'Viora','Viora.Native.Windows' -ErrorAction SilentlyContinue)){throw 'Requires a fresh isolated hosted Windows desktop'}
 $base="$PWD/proof-tools/scripts/native"
-Add-Type -AssemblyName System.Drawing,System.Windows.Forms,UIAutomationClient,UIAutomationTypes
+Add-Type -AssemblyName WindowsBase,System.Drawing,System.Windows.Forms,UIAutomationClient,UIAutomationTypes
 Add-Type -Path @("$base/WindowsReleaseDesktop.cs","$base/WindowsExactPlayerHeader.cs","$PSScriptRoot/RailInputProof.cs") -ReferencedAssemblies @('System.dll','System.Core.dll','System.Drawing.dll')
 # Parse and resolve literal type names in the actual Desktop PowerShell host before any UI actions.
 $tokens=$null;$errors=$null
@@ -100,7 +100,7 @@ function MoveRailCursor([int]$x,[int]$y,[IntPtr]$fg=$shell,[bool]$held=$false){
 function Neutral {
   # Empty-background point; UIA cannot be a button, editor, list item or nav row.
   $x=[int]($client.X+$Width*.86);$y=[int]($client.Y+$height*.76)
-  $n=$ae::FromPoint([Windows.Point]::new($x,$y))
+  $n=$ae::FromPoint([System.Windows.Point]::new($x,$y))
   if(!$n -or $n.Current.ProcessId -ne $appPid -or $n.Current.ControlType.ProgrammaticName -in @('ControlType.Button','ControlType.Edit','ControlType.ListItem')){throw 'No neutral, owned content point'}
   return ,@($x,$y)
 }
@@ -170,8 +170,8 @@ try {
     MoveRailCursor ([int]($client.X+$q.x)) ([int]($client.Y+$q.y))
     $v=Wait 'same old Library node refocused' {$s=Old;if($s -and $s.page -ceq 'home' -and $s.roles.library.focus){$s}}
     Key 13
-    $v=Wait 'exact old normal library (not overlay / no nav on hover)' {$s=Old;if($s -and $s.page -ceq 'library'){$s}}
-    Write-Host "RAIL_OLD_PASS pinned=0.17.8+81 width=$Width origin=$addId libraryFocusId=$($q.id) physicalHoverMoves=$($v.moves) final=$($v.page)"
+    $v=Wait 'exact old normal library (not overlay / no nav on hover)' {$s=Old;if($s -and $s.page -ceq 'library' -and $s.location -ceq '/library'){$s}}
+    Write-Host "RAIL_OLD_PASS pinned=0.17.8+81 width=$Width origin=$addId libraryFocusId=$($q.id) physicalHoverMoves=$($v.moves) final=$($v.location)"
     [void][WindowsReleaseDesktop]::Close($shell,$appPid)
   }else{
     $a=FocusAddByMouse;RequireFocus $a 'actual Home Add precondition'

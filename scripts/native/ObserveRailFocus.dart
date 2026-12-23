@@ -62,7 +62,7 @@ Future<void> main() async {
         }
         out[role]={'x':target?.dx,'y':target?.dy,'id':identityHashCode(w.focusNode),'focus':identical(primary,w.focusNode)&&w.focusNode!.hasPrimaryFocus};
       }
-      ret.addAll({'ready':true,'page':rail.active.name,'w':view.physicalSize.width,'h':view.physicalSize.height,'roles':out,'moves':moves,'mx':last?.dx,'my':last?.dy});
+      ret.addAll({'ready':true,'page':rail.active.name,'location':rail.location,'w':view.physicalSize.width,'h':view.physicalSize.height,'roles':out,'moves':moves,'mx':last?.dx,'my':last?.dy});
     }catch(e){ret['reason']=e.toString();}
     final path='${dir.path}/rail-response-$seq.json';
     File('$path.tmp')..writeAsStringSync(jsonEncode(ret))..renameSync(path);
