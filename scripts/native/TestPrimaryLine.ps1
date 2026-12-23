@@ -93,9 +93,10 @@ function ClickPeer($Peer) {
     $Peer.SetFocus();Wait-ExactFocus $Peer 'owned action'
     [WindowsReleaseDesktop]::ActivateFocusedLibraryItem($win,$owner.Id)
 }
-function Peer($t,[string]$label) {
-    Wait-Proof $owner ('visible enabled '+$label) 10 {
-        $x=Native-Peer $uia $t $label $owner.Id
+function Peer($t,[string]$wantedName) {
+    # Wait-Proof has a dynamically scoped $Label diagnostic; never use that as the UIA peer name.
+    Wait-Proof $owner ('visible enabled '+$wantedName) 10 {
+        $x=Native-Peer $uia $t $wantedName $owner.Id
         if($x -and $x.Current.IsEnabled){$x}
     }
 }
