@@ -894,7 +894,9 @@ public static partial class WindowsReleaseDesktop
     }
     public static void HomeProofArrow(IntPtr window, int pid, byte key)
     {
-        if (key != 0x25 && key != 0x27) throw new ArgumentOutOfRangeException("key");
+        if (key != 0x25 && key != 0x27 && key != 0x28) throw new ArgumentOutOfRangeException("key");
+        if (key == 0x28 && (!OwnsLibraryKeyboard(window,pid) || Title(window)!="Viora · 原生预览"))
+            throw new InvalidOperationException("Expected owned Home for downward shelf navigation.");
         SendKey(window, pid, IntPtr.Zero, key);
     }
 
