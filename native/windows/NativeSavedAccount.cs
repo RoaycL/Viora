@@ -15,7 +15,7 @@ namespace Viora.WinUI;
 // Session-layer contract for explicit sign-in to one already-saved source.
 // The UI must call Forget on source change/logout and Dispose on window close.
 // No credentials in the index, sidecar, logs, URI, messages, or public handle.
-internal sealed class NativeSavedAccount(ProviderDraftStore store) : IDisposable
+internal sealed partial class NativeSavedAccount(ProviderDraftStore store) : IDisposable
 {
     internal enum Reason { Changed, Cancelled, Timeout, HttpsRequired, InvalidInput, Rejected, Redirect, Untrusted, Unavailable, InvalidReply, MissingCore }
     internal sealed class Failure(Reason reason) : Exception($"Server sign-in: {reason}.") { internal Reason Code => reason; }
@@ -47,6 +47,7 @@ internal sealed class NativeSavedAccount(ProviderDraftStore store) : IDisposable
     public void Dispose() { lock(gate) { disposed=true; Clear(); } }
     private void Clear()
     {
+        CancelListing();
         var old=pending; pending=null;
         if(secret is not null) CryptographicOperations.ZeroMemory(secret);
         secret=null; current=null; owner=null; source=null;
@@ -71,13 +72,17 @@ internal sealed class NativeSavedAccount(ProviderDraftStore store) : IDisposable
     [DllImport("viora_core",EntryPoint="viora_login_target_v1",ExactSpelling=true,CallingConvention=CallingConvention.Cdecl)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
     private static extern int Target(int provider,byte[] prefix,uint length,[Out]byte[] result,uint capacity);
-    private static Uri LoginTarget(DraftProvider provider,DraftLine saved)
+    [DllImport("viora_core",EntryPoint="viora_views_target_v1",ExactSpelling=true,CallingConvention=CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    private static extern int ViewsTarget(int provider,byte[] prefix,uint length,byte[] user,uint userLength,[Out]byte[] result,uint capacity);
+    private static Uri PlannedTarget(DraftProvider provider,DraftLine saved,string? user=null)
     {
         if(provider is not (DraftProvider.Emby or DraftProvider.Jellyfin)) throw new Failure(Reason.InvalidInput);
         var (origin,prefix)=DraftAddress.Parse(saved.Address);
         if(origin.Scheme!=Uri.UriSchemeHttps) throw new Failure(Reason.HttpsRequired);
         byte[] p=Encoding.ASCII.GetBytes(prefix), output=new byte[8192];
-        int n=Target((int)provider,p,(uint)p.Length,output,(uint)output.Length);
+        byte[]? u=user is null?null:Utf8.GetBytes(user);
+        int n=u is null?Target((int)provider,p,(uint)p.Length,output,(uint)output.Length):ViewsTarget((int)provider,p,(uint)p.Length,u,(uint)u.Length,output,(uint)output.Length);
         if(n<=0 || n>output.Length) throw new Failure(Reason.InvalidInput);
         string path=Encoding.ASCII.GetString(output,0,n);
         if(!path.StartsWith('/') || path.StartsWith("//",StringComparison.Ordinal) ||
@@ -111,7 +116,7 @@ internal sealed class NativeSavedAccount(ProviderDraftStore store) : IDisposable
         }
         byte[]? credentials=null, reply=null, token=null;
         try {
-            var uri=LoginTarget(draft.Provider,saved);
+            var uri=PlannedTarget(draft.Provider,saved);
             credentials=Body(username,password.Span);
             password=default;
             Guid install;
@@ -183,7 +188,7 @@ internal sealed class NativeSavedAccount(ProviderDraftStore store) : IDisposable
         // a draft. Include the canonical port and Rust-selected route: separate reverse-proxy
         // services on one host must not accidentally share an account/device identity.
         string tuple=install.ToString("N")+"\n"+((int)provider).ToString(System.Globalization.CultureInfo.InvariantCulture)+"\n"+
-            target.AbsoluteUri+"\n"+username.Trim().ToLowerInvariant();
+            target.AbsoluteUri+"\n"+(provider==DraftProvider.Jellyfin?username.Trim().ToUpperInvariant():username.Trim().ToLowerInvariant());
         byte[] encoded=Utf8.GetBytes(tuple);
         try { return "viora-"+Convert.ToHexString(SHA256.HashData(encoded)).ToLowerInvariant(); }
         finally { CryptographicOperations.ZeroMemory(encoded); }

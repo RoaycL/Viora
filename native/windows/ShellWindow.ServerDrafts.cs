@@ -56,9 +56,31 @@ internal sealed partial class ShellWindow
             else b.Content = new DraftRowContent(d.Label, facts);
             AutomationProperties.SetName(b, $"编辑服务器草稿：{d.Label}{facts}");
         }
+        var browse = new Button { Content = "查看媒体库", FontFamily = BodyFont, Visibility = Visibility.Collapsed };
+        AutomationProperties.SetAutomationId(browse, "AccountBrowseLibraries");
+        section.Children.Insert(1, browse);
+        browse.Click += async (_, _) =>
+        {
+            if (_draftDialogOpen || !IsCurrent() || _root.XamlRoot is not { } root) return;
+            _draftDialogOpen = true;
+            try { await accountPage.ShowLibraries(root, IsCurrent); }
+            catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException)
+            { if (IsCurrent()) status.Text = "无法打开媒体库窗口，请关闭其他弹窗后重试。"; }
+            finally
+            {
+                _draftDialogOpen = false;
+                if (IsCurrent())
+                {
+                    if (accountPage.HasAccount) browse.Focus(FocusState.Programmatic);
+                    else if (items.Children.Count > 0 && items.Children[0] is Button first) first.Focus(FocusState.Programmatic);
+                    else add.Focus(FocusState.Programmatic);
+                }
+            }
+        };
         accountPage.Changed = () =>
         {
             if (!IsCurrent()) return;
+            browse.Visibility = accountPage.HasAccount ? Visibility.Visible : Visibility.Collapsed;
             foreach (var child in items.Children) if (child is Button b && b.Tag is ProviderDraft d) Paint(b, d);
         };
         _retireDraftAccountPage = () => { _retireDraftAccountPage = null; accountPage.Dispose(); };
@@ -80,7 +102,7 @@ internal sealed partial class ShellWindow
                 const string full = "服务器草稿已达上限。仍可编辑已保存的草稿。";
                 status.Text = drafts.Count >= ProviderDraftStore.Capacity
                     ? (feedback is null ? full : feedback + " " + full)
-                    : feedback ?? "草稿仅保存在本机，不连接服务器。";
+                    : feedback ?? (accountPage.HasAccount ? "已登录本页会话，可查看媒体库。" : "草稿仅保存在本机，不连接服务器。");
                 add.IsEnabled = drafts.Count < ProviderDraftStore.Capacity;
                 Button? selected = null;
                 foreach (var draft in drafts)

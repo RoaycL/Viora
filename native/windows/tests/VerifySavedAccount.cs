@@ -3,6 +3,7 @@
 #:property PublishAot=false
 #:property RunWorkingDirectory=$(MSBuildStartupDirectory)
 #:include ../NativeSavedAccount.cs
+#:include ../NativeSavedAccount.Views.cs
 #:include ../ProviderDraftStore.cs
 #:include ../ProviderDraftStore.PrimaryLine.cs
 #:include ../DraftAddress.cs
@@ -118,6 +119,10 @@ try {
     var sameJ=j with{Address=e.Address};store.SaveLine(jelly,j,sameJ);
     Expect(jelly,nameA,Identity("user-a"),path:"/p/Users/AuthenticateByName");await Login(jelly,sameJ,nameA);Check(observedDevice!=deviceA,"different provider same source");
     store.SaveLine(jelly,sameJ,j);
+    Expect(jelly,"ΟΣ",Identity("user-sigma"),echo:true);await Login(jelly,j,"ΟΣ");string sigma=observedDevice;
+    Expect(jelly," ος ",Identity("user-sigma"));await Login(jelly,j," ος ");Check(observedDevice==sigma,"Jellyfin canonical final sigma");
+    Expect(jelly,"οσ",Identity("user-sigma"));await Login(jelly,j,"οσ");Check(observedDevice==sigma,"Jellyfin canonical nonfinal sigma");
+    Expect(jelly,"οτ",Identity("different"));await Login(jelly,j,"οτ");Check(observedDevice!=sigma,"different Jellyfin Unicode identity");
     Expect(jelly,nameB,Identity("user-b"));var b=await Login(jelly,j,nameB);
     Check(auth.IsCurrent(b,jelly,j)&&!auth.IsCurrent(a,emby,e)&&a.ClientIdentity!=b.ClientIdentity,"switch invalidates existing handle and device identity");
     auth.Forget();Check(!auth.IsCurrent(b,jelly,j),"local logout");
@@ -169,6 +174,84 @@ try {
         await Reject(()=>Login(emby,badLine,nameA),Reason.Untrusted);store.SaveLine(emby,badLine,e);
     }
     using(var c=new CancellationTokenSource()){c.Cancel();await Reject(()=>Login(emby,e,nameA,c.Token),Reason.Cancelled);}
+    // Authenticated reads: assert bearer, device and Rust-planned target on the wire, never print them.
+    void ExpectViews(ProviderDraft d,NativeSavedAccount.Handle who,string body,int status=200,string? location=null,
+        TaskCompletionSource? arrived=null,Task? release=null) {
+        planned++;calls.Enqueue(async ctx=>{
+            var h=ctx.Request.Headers;bool em=d.Provider==DraftProvider.Emby;
+            string route=(em?"/p/emby":"/j")+"/Users/"+who.UserId+"/Views";
+            bool exact=ctx.Features.Get<IHttpRequestFeature>()?.RawTarget==route && ctx.Request.Method=="GET" && ctx.Request.Host.Value=="127.0.0.1:"+wire.Port &&
+                (em ? (h["X-Emby-Authorization"].ToString()==who.ClientIdentity && h["X-Emby-Token"].ToString()==bearer && !h.ContainsKey("Authorization")):
+                h["Authorization"].ToString()==who.ClientIdentity+", Token=\""+bearer+"\"" && !h.ContainsKey("X-Emby-Token") && !h.ContainsKey("X-Emby-Authorization")) &&
+                !new[]{"Cookie","Proxy-Authorization","traceparent","Content-Length"}.Any(h.ContainsKey);
+            if(!exact){Interlocked.Increment(ref unexpected);ctx.Response.StatusCode=400;return;}
+            arrived?.TrySetResult();if(release is not null)await release.WaitAsync(TimeSpan.FromSeconds(12));
+            ctx.Response.StatusCode=status;ctx.Response.ContentType="application/json";if(location is not null)ctx.Response.Headers.Location=location;
+            await ctx.Response.WriteAsync(body);
+        });
+    }
+    string shelves=JsonSerializer.Serialize(new {ServerId="scope",UserId="user-a",StartIndex=0,TotalRecordCount=4,
+        Items=new[]{new{Id="影视 A",Name="same title",CollectionType="movies"},new{Id="b",Name="same title",CollectionType="tvshows"},
+            new{Id="c",Name="hidden",CollectionType="music"},new{Id="d",Name="混合",CollectionType="mixed"}}});
+    Expect(emby,nameA,Identity("user-a"));var signed=await Login(emby,e,nameA);
+    Task<IReadOnlyList<NativeSavedAccount.LibraryEntry>> List(CancellationToken ct=default)=>auth.ViewsAsync(signed,emby,e,ct);
+    ExpectViews(emby,signed,shelves);var decoded=await List();
+    Check(decoded.Count==3 && decoded[0].Id=="影视 A" && decoded[1].Id=="b" && decoded[0].Name==decoded[1].Name &&
+        decoded[2].Kind=="mixed" && auth.Owns(signed,decoded[0]),"ordered filtered opaque same-title views");
+    ExpectViews(emby,signed,"{\"Items\":[]}");Check((await List()).Count==0 && !auth.Owns(signed,decoded[0]),"empty uncounted page invalidates old rows");
+    foreach(var badReply in new[]{shelves.Replace("user-a","other-user"),shelves.Replace("scope","other-server"),
+        "{\"Items\":[{\"Id\":\"a\",\"Name\":\"one\"},{\"Id\":\"a\",\"Name\":\"two\"}]}",
+        "{\"StartIndex\":2,\"Items\":[]}", "{\"TotalRecordCount\":1,\"Items\":[]}",
+        JsonSerializer.Serialize(new{Items=Enumerable.Range(0,101).Select(i=>new {Id=i.ToString(),Name="over"}).ToArray()}),
+        new string('x',256*1024+1),JsonSerializer.Serialize(new{Items=new[]{new{Id="one",Name=bearer}}})}) {
+        ExpectViews(emby,signed,badReply);await Reject(()=>List(),Reason.InvalidReply);
+        Check(auth.IsCurrent(signed,emby,e),"malformed listing does not revoke valid session");
+    }
+    ExpectViews(emby,signed,"{}",302,redir.Origin+"/ignored");await Reject(()=>List(),Reason.Redirect);
+    {
+        var hold=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var arrived=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ExpectViews(emby,signed,"{}",401,arrived:arrived,release:hold.Task);using var cancelListing=new CancellationTokenSource();
+        var wait=List(cancelListing.Token);await arrived.Task.WaitAsync(TimeSpan.FromSeconds(5));cancelListing.Cancel();
+        await Reject(()=>wait,Reason.Cancelled);hold.TrySetResult();Check(auth.IsCurrent(signed,emby,e),"cancelled denial did not end account");
+    }
+    {
+        var hold=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var arrived=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ExpectViews(emby,signed,shelves,arrived:arrived,release:hold.Task);var old=List();await arrived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        ExpectViews(emby,signed,shelves);var fresh=await List();await Reject(()=>old,Reason.Changed);hold.TrySetResult();
+        Check(auth.Owns(signed,fresh[0]),"superseded query cannot republish");
+        auth.LeaveViews(signed);Check(!auth.Owns(signed,fresh[0]) && auth.IsCurrent(signed,emby,e),"close listing revokes rows only");
+    }
+    {
+        var hold=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var arrived=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ExpectViews(emby,signed,"{}",403,arrived:arrived,release:hold.Task);var old=List();await arrived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Expect(jelly,nameB,Identity("user-b"));var fresh=await Login(jelly,j,nameB);
+        await Reject(()=>old,Reason.Changed);hold.TrySetResult();Check(auth.IsCurrent(fresh,jelly,j),"late old account denial cannot revoke new account");
+        ExpectViews(jelly,fresh,"{\"Items\":[{\"Id\":\"j\",\"Name\":\"library\",\"CollectionType\":null}]}");
+        var page=await auth.ViewsAsync(fresh,jelly,j,default);Check(page.Count==1 && auth.Owns(fresh,page[0]),"Jellyfin GET with bound issuer identity");
+        ExpectViews(jelly,fresh,"{}",401);await Reject(()=>auth.ViewsAsync(fresh,jelly,j,default),Reason.Rejected);
+        Check(!auth.IsCurrent(fresh,jelly,j)&&!auth.Owns(fresh,page[0]),"current denial revokes rows and account");
+    }
+    Expect(emby,nameA,Identity("user-a"));signed=await Login(emby,e,nameA);
+    {
+        var hold=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ExpectViews(emby,signed,shelves,release:hold.Task);
+        try{await Reject(()=>List(),Reason.Timeout);}finally{hold.TrySetResult();}
+        Check(auth.IsCurrent(signed,emby,e),"listing timeout is not account expiry");
+    }
+    {
+        var hold=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var arrived=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ExpectViews(emby,signed,shelves,arrived:arrived,release:hold.Task);var pending=List();await arrived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var moved=e with{Name="edited while reading"};store.SaveLine(emby,e,moved);hold.TrySetResult();
+        await Reject(()=>pending,Reason.Changed);store.SaveLine(emby,moved,e);Check(!auth.IsCurrent(signed,emby,e),"changed route reply not published");
+    }
+    Expect(emby,nameA,Identity("user-a"));signed=await Login(emby,e,nameA);
+    var renamed=e with{Name="changed during selection"};store.SaveLine(emby,e,renamed);
+    await Reject(()=>List(),Reason.Changed);store.SaveLine(emby,renamed,e);
+    Check(!auth.IsCurrent(signed,emby,e),"stale saved source rejected before dispatch");
     // Only a bounded, opaque non-secret install ID may have been added.
     string idFile=file+".client-id";
     var install=File.ReadAllBytes(idFile);
@@ -181,7 +264,7 @@ try {
     wire.Verify();otherPort.Verify();redir.Verify();oldCert.Verify();badHost.Verify();
     Check(files.Count+1==Directory.GetFiles(tmp.FullName).Length && files.All(pair=>File.ReadAllBytes(pair.Key).AsSpan().SequenceEqual(pair.Value)),
         "source/index unchanged, no password or token file");
-    Console.WriteLine("SAVED_ACCOUNT_CONTRACT_PASS: explicit Rust-planned Emby/Jellyfin POST, synthetic HTTPS only, typed errors, no automatic requests, cancel/switch/logout/changed source, stable scoped installation identity, no durable secrets");
+    Console.WriteLine("SAVED_ACCOUNT_CONTRACT_PASS: explicit Rust-planned Emby/Jellyfin POST, synthetic HTTPS only, typed errors, no automatic requests, cancel/switch/logout/changed source, stable scoped Unicode device identity, authenticated filtered libraries, no durable secrets");
 } finally {Array.Clear(entered);tmp.Delete(true);}
 static X509Certificate2 Expired(X509Certificate2 issuer)
 {

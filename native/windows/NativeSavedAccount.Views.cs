@@ -1,0 +1,147 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Viora.WinUI;
+
+internal sealed partial class NativeSavedAccount
+{
+    internal sealed class LibraryEntry(string id,string name,string? kind)
+    {
+        // Opaque service identity, not a display title or reusable global library ID.
+        internal string Id { get; } = id;
+        internal string Name { get; } = name;
+        internal string? Kind { get; } = kind;
+        public override string ToString() => "Authenticated library entry";
+    }
+    private const int MaxViewsBytes=256*1024, MaxViews=100;
+    private CancellationTokenSource? listing;
+    private HashSet<LibraryEntry>? published;
+    private void CancelListing()
+    {
+        var old=listing;listing=null;published=null;old?.Cancel();
+    }
+    internal void LeaveViews(Handle account)
+    {
+        lock(gate)if(!disposed && ReferenceEquals(account,current))CancelListing();
+    }
+    internal bool Owns(Handle account,LibraryEntry entry)
+    {
+        lock(gate)return !disposed && ReferenceEquals(account,current) && published?.Contains(entry)==true;
+    }
+    internal async Task<IReadOnlyList<LibraryEntry>> ViewsAsync(Handle account,ProviderDraft draft,DraftLine saved,CancellationToken cancel)
+    {
+        CancellationTokenSource query;
+        byte[] token;
+        lock(gate) {
+            if(cancel.IsCancellationRequested)throw new Failure(Reason.Cancelled);
+            if(disposed || !ReferenceEquals(account,current) || owner!=draft || source!=saved || secret is null) throw new Failure(Reason.Changed);
+            CancelListing();
+            listing=query=CancellationTokenSource.CreateLinkedTokenSource(cancel);
+            token=(byte[])secret.Clone();
+        }
+        byte[]? body=null;
+        void RequireCurrent()
+        {
+            if(cancel.IsCancellationRequested)throw new Failure(Reason.Cancelled);
+            if(disposed || !ReferenceEquals(account,current) || !ReferenceEquals(listing,query) || query.IsCancellationRequested)throw new Failure(Reason.Changed);
+        }
+        async Task CheckSaved(CancellationToken stop)
+        {
+            bool matches=await Task.Run(()=>StillSaved(draft,saved),stop).ConfigureAwait(false);
+            lock(gate){RequireCurrent();if(!matches){Clear();throw new Failure(Reason.Changed);}}
+        }
+        try {
+            using var deadline=CancellationTokenSource.CreateLinkedTokenSource(query.Token);
+            deadline.CancelAfter(TimeSpan.FromSeconds(6));
+            await CheckSaved(deadline.Token).ConfigureAwait(false);
+            var target=PlannedTarget(draft.Provider,saved,account.UserId);
+            using var req=new HttpRequestMessage(HttpMethod.Get,target){Version=HttpVersion.Version11,VersionPolicy=HttpVersionPolicy.RequestVersionExact};
+            req.Headers.ConnectionClose=true;req.Headers.Accept.ParseAdd("application/json");
+            // HttpClient requires header strings. These request-scoped values are not persisted,
+            // returned in row handles, or included in logs/errors.
+            var bearer=Encoding.ASCII.GetString(token);
+            if(draft.Provider==DraftProvider.Emby){
+                req.Headers.Add("X-Emby-Authorization",account.ClientIdentity);req.Headers.Add("X-Emby-Token",bearer);
+            }else req.Headers.Add("Authorization",account.ClientIdentity+", Token=\""+bearer+"\"");
+            deadline.Token.ThrowIfCancellationRequested();
+            using var res=await Http.SendAsync(req,HttpCompletionOption.ResponseHeadersRead,deadline.Token).ConfigureAwait(false);
+            deadline.Token.ThrowIfCancellationRequested();
+            int status=(int)res.StatusCode;
+            if(status is 401 or 403){
+                await CheckSaved(deadline.Token).ConfigureAwait(false);
+                lock(gate){RequireCurrent();listing=null;Clear();} // Only the same active query may retire the account.
+                throw new Failure(Reason.Rejected);
+            }
+            if(status is >=300 and <=399)throw new Failure(Reason.Redirect);
+            if(status!=200)throw new Failure(Reason.Unavailable);
+            var h=res.Content.Headers;
+            if(h.ContentLength is <=0 or >MaxViewsBytes || !string.Equals(h.ContentType?.MediaType,"application/json",StringComparison.OrdinalIgnoreCase) ||
+                (h.ContentType?.CharSet is string cs && !cs.Trim('"').Equals("utf-8",StringComparison.OrdinalIgnoreCase)) ||
+                h.ContentEncoding.Any(x=>!x.Equals("identity",StringComparison.OrdinalIgnoreCase)))throw new Failure(Reason.InvalidReply);
+            using var stream=await res.Content.ReadAsStreamAsync(deadline.Token).ConfigureAwait(false);
+            body=new byte[MaxViewsBytes+1];int read=await stream.ReadAtLeastAsync(body,body.Length,false,deadline.Token).ConfigureAwait(false);
+            if(read>MaxViewsBytes || (h.ContentLength is long declared && read!=declared))throw new Failure(Reason.InvalidReply);
+            var rows=ReadViews(body.AsMemory(0,read),account,token);
+            await CheckSaved(deadline.Token).ConfigureAwait(false);
+            lock(gate){deadline.Token.ThrowIfCancellationRequested();RequireCurrent();published=new(rows);return rows.AsReadOnly();}
+        }
+        catch(Failure) when(cancel.IsCancellationRequested){throw new Failure(Reason.Cancelled);}
+        catch(Failure) when(query.IsCancellationRequested){throw new Failure(Reason.Changed);}
+        catch(OperationCanceledException){throw new Failure(cancel.IsCancellationRequested?Reason.Cancelled:query.IsCancellationRequested?Reason.Changed:Reason.Timeout);}
+        catch(InvalidServerAddress){throw new Failure(Reason.InvalidInput);}
+        catch(Exception e) when(e is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException){throw new Failure(Reason.MissingCore);}
+        catch(HttpRequestException e) when(e.HttpRequestError==HttpRequestError.SecureConnectionError){throw new Failure(Reason.Untrusted);}
+        catch(HttpRequestException){throw new Failure(Reason.Unavailable);}
+        catch(IOException){throw new Failure(Reason.Unavailable);}
+        finally {
+            if(body is not null)CryptographicOperations.ZeroMemory(body);CryptographicOperations.ZeroMemory(token);
+            lock(gate){if(ReferenceEquals(listing,query))listing=null;query.Dispose();}
+        }
+    }
+    private static List<LibraryEntry> ReadViews(ReadOnlyMemory<byte> bytes,Handle account,byte[] token)
+    {
+        try {
+            if(!System.Text.Unicode.Utf8.IsValid(bytes.Span))throw new Failure(Reason.InvalidReply);
+            using var doc=JsonDocument.Parse(bytes,new JsonDocumentOptions{MaxDepth=16,AllowDuplicateProperties=false});
+            var root=doc.RootElement;
+            void Scope(JsonElement obj)
+            {
+                if(obj.ValueKind!=JsonValueKind.Object ||
+                    (obj.TryGetProperty("ServerId",out var s) && (s.ValueKind!=JsonValueKind.String || !s.ValueEquals(account.ServerId))) ||
+                    (obj.TryGetProperty("UserId",out var u) && (u.ValueKind!=JsonValueKind.String || !u.ValueEquals(account.UserId))))throw new Failure(Reason.InvalidReply);
+            }
+            Scope(root);
+            if(root.TryGetProperty("ErrorCode",out _) || !root.TryGetProperty("Items",out var items) || items.ValueKind!=JsonValueKind.Array)throw new Failure(Reason.InvalidReply);
+            int count=items.GetArrayLength();
+            if(count>MaxViews || (root.TryGetProperty("TotalRecordCount",out var total)&&(!total.TryGetInt32(out var n)||n!=count)) ||
+                (root.TryGetProperty("StartIndex",out var offset)&&(!offset.TryGetInt32(out var start)||start!=0)))throw new Failure(Reason.InvalidReply);
+            var ids=new HashSet<string>(StringComparer.Ordinal);var result=new List<LibraryEntry>(count);
+            string Field(JsonElement row,string key,int cap)
+            {
+                if(!row.TryGetProperty(key,out var val)||val.ValueKind!=JsonValueKind.String||val.GetString() is not {Length:>0} text||
+                    text.Length>cap||Utf8.GetByteCount(text)>cap||text.Any(char.IsControl)||string.IsNullOrWhiteSpace(text)||ContainsSecret(text,token))throw new Failure(Reason.InvalidReply);
+                return text;
+            }
+            foreach(var row in items.EnumerateArray()){
+                Scope(row);
+                if(row.TryGetProperty("UserData",out var data)&&data.ValueKind!=JsonValueKind.Null)Scope(data);
+                string id=Field(row,"Id",256);
+                if(id.Trim()!=id || !ids.Add(id))throw new Failure(Reason.InvalidReply);
+                string? kind=row.TryGetProperty("CollectionType",out var k)&&k.ValueKind!=JsonValueKind.Null?Field(row,"CollectionType",64):null;
+                if(kind is not (null or "movies" or "tvshows" or "mixed" or "homevideos" or "boxsets"))continue;
+                result.Add(new(id,Field(row,"Name",1024),kind));
+            }
+            return result;
+        }catch(Exception e) when(e is JsonException or InvalidOperationException or EncoderFallbackException){throw new Failure(Reason.InvalidReply);}
+    }
+}

@@ -12,7 +12,7 @@ internal sealed partial class ShellWindow
 {
     // Owned by one mounted Library. Navigation, shutdown, editing a different
     // source or changing its configuration revokes the local session handle.
-    private sealed class DraftAccountPage(ProviderDraftStore store) : IDisposable
+    private sealed partial class DraftAccountPage(ProviderDraftStore store) : IDisposable
     {
         private readonly NativeSavedAccount accounts = new(store);
         private readonly CancellationTokenSource lifetime = new();
@@ -21,6 +21,7 @@ internal sealed partial class ShellWindow
         private NativeSavedAccount.Handle? account;
         private bool closed;
         internal Action? Changed;
+        internal bool HasAccount => !closed && account is not null;
         internal bool Signed(ProviderDraft d) => !closed && owner==d && account is not null;
         internal void Select(ProviderDraft? d) { if(owner is not null && owner!=d) Forget(); }
         internal void Forget()
