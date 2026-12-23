@@ -4,6 +4,8 @@
 #:property RunWorkingDirectory=$(MSBuildStartupDirectory)
 #:include ../NativeSavedAccount.cs
 #:include ../NativeSavedAccount.Views.cs
+#:include ../NativeSavedAccount.Items.cs
+#:include ../DraftLibraryExit.cs
 #:include ../ProviderDraftStore.cs
 #:include ../ProviderDraftStore.PrimaryLine.cs
 #:include ../DraftAddress.cs
@@ -176,10 +178,10 @@ try {
     using(var c=new CancellationTokenSource()){c.Cancel();await Reject(()=>Login(emby,e,nameA,c.Token),Reason.Cancelled);}
     // Authenticated reads: assert bearer, device and Rust-planned target on the wire, never print them.
     void ExpectViews(ProviderDraft d,NativeSavedAccount.Handle who,string body,int status=200,string? location=null,
-        TaskCompletionSource? arrived=null,Task? release=null) {
+        TaskCompletionSource? arrived=null,Task? release=null,string? itemRoute=null) {
         planned++;calls.Enqueue(async ctx=>{
             var h=ctx.Request.Headers;bool em=d.Provider==DraftProvider.Emby;
-            string route=(em?"/p/emby":"/j")+"/Users/"+who.UserId+"/Views";
+            string route=itemRoute??((em?"/p/emby":"/j")+"/Users/"+who.UserId+"/Views");
             bool exact=ctx.Features.Get<IHttpRequestFeature>()?.RawTarget==route && ctx.Request.Method=="GET" && ctx.Request.Host.Value=="127.0.0.1:"+wire.Port &&
                 (em ? (h["X-Emby-Authorization"].ToString()==who.ClientIdentity && h["X-Emby-Token"].ToString()==bearer && !h.ContainsKey("Authorization")):
                 h["Authorization"].ToString()==who.ClientIdentity+", Token=\""+bearer+"\"" && !h.ContainsKey("X-Emby-Token") && !h.ContainsKey("X-Emby-Authorization")) &&
@@ -194,11 +196,12 @@ try {
         Items=new[]{new{Id="影视 A",Name="same title",CollectionType="movies"},new{Id="b",Name="same title",CollectionType="tvshows"},
             new{Id="c",Name="hidden",CollectionType="music"},new{Id="d",Name="混合",CollectionType="mixed"}}});
     Expect(emby,nameA,Identity("user-a"));var signed=await Login(emby,e,nameA);
-    Task<IReadOnlyList<NativeSavedAccount.LibraryEntry>> List(CancellationToken ct=default)=>auth.ViewsAsync(signed,emby,e,ct);
+    var signedView=auth.OpenViews(signed,emby,e);
+    Task<IReadOnlyList<NativeSavedAccount.LibraryEntry>> List(CancellationToken ct=default)=>auth.ViewsAsync(signedView,ct);
     ExpectViews(emby,signed,shelves);var decoded=await List();
     Check(decoded.Count==3 && decoded[0].Id=="影视 A" && decoded[1].Id=="b" && decoded[0].Name==decoded[1].Name &&
-        decoded[2].Kind=="mixed" && auth.Owns(signed,decoded[0]),"ordered filtered opaque same-title views");
-    ExpectViews(emby,signed,"{\"Items\":[]}");Check((await List()).Count==0 && !auth.Owns(signed,decoded[0]),"empty uncounted page invalidates old rows");
+        decoded[2].Kind=="mixed" && auth.Owns(signedView,decoded[0]),"ordered filtered opaque same-title views");
+    ExpectViews(emby,signed,"{\"Items\":[]}");Check((await List()).Count==0 && !auth.Owns(signedView,decoded[0]),"empty uncounted page invalidates old rows");
     foreach(var badReply in new[]{shelves.Replace("user-a","other-user"),shelves.Replace("scope","other-server"),
         "{\"Items\":[{\"Id\":\"a\",\"Name\":\"one\"},{\"Id\":\"a\",\"Name\":\"two\"}]}",
         "{\"StartIndex\":2,\"Items\":[]}", "{\"TotalRecordCount\":1,\"Items\":[]}",
@@ -213,15 +216,31 @@ try {
         var arrived=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         ExpectViews(emby,signed,"{}",401,arrived:arrived,release:hold.Task);using var cancelListing=new CancellationTokenSource();
         var wait=List(cancelListing.Token);await arrived.Task.WaitAsync(TimeSpan.FromSeconds(5));cancelListing.Cancel();
-        await Reject(()=>wait,Reason.Cancelled);hold.TrySetResult();Check(auth.IsCurrent(signed,emby,e),"cancelled denial did not end account");
+        await Reject(()=>wait,Reason.Cancelled);hold.TrySetResult();Check(auth.IsCurrent(signed,emby,e) && DraftLibraryExit.Inspect(auth,signed,emby,e) is null,"cancelled denial keeps Browse and cannot publish terminal feedback");
     }
     {
         var hold=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var arrived=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         ExpectViews(emby,signed,shelves,arrived:arrived,release:hold.Task);var old=List();await arrived.Task.WaitAsync(TimeSpan.FromSeconds(5));
         ExpectViews(emby,signed,shelves);var fresh=await List();await Reject(()=>old,Reason.Changed);hold.TrySetResult();
-        Check(auth.Owns(signed,fresh[0]),"superseded query cannot republish");
-        auth.LeaveViews(signed);Check(!auth.Owns(signed,fresh[0]) && auth.IsCurrent(signed,emby,e),"close listing revokes rows only");
+        Check(auth.Owns(signedView,fresh[0]),"superseded query cannot republish");
+        var closedVisit=signedView;
+        auth.LeaveViews(closedVisit);Check(!auth.Owns(closedVisit,fresh[0]) && auth.IsCurrent(signed,emby,e),"close listing revokes rows only");
+        signedView=auth.OpenViews(signed,emby,e); // Same account, draft, saved line and issuer; different browser.
+        var viewArrived=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ExpectViews(emby,signed,shelves,arrived:viewArrived,release:release.Task);
+        var currentRead=List();
+        try {
+            await viewArrived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            auth.LeaveViews(closedVisit); // Old dialog's finally after its earlier Closing.
+            await Reject(()=>auth.ViewsAsync(closedVisit,default),Reason.Changed);
+            await Reject(()=>Task.Run(()=>auth.OpenViews(signed,emby,e)),Reason.Busy);
+        } finally {release.TrySetResult();}
+        var validRows=await currentRead;
+        auth.LeaveViews(closedVisit);
+        Check(auth.Owns(signedView,validRows[0]) && !auth.Owns(closedVisit,validRows[0]) &&
+            auth.IsCurrent(signed,emby,e),"old same-account close cannot cancel live request or unpublish newer rows");
     }
     {
         var hold=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -230,16 +249,32 @@ try {
         Expect(jelly,nameB,Identity("user-b"));var fresh=await Login(jelly,j,nameB);
         await Reject(()=>old,Reason.Changed);hold.TrySetResult();Check(auth.IsCurrent(fresh,jelly,j),"late old account denial cannot revoke new account");
         ExpectViews(jelly,fresh,"{\"Items\":[{\"Id\":\"j\",\"Name\":\"library\",\"CollectionType\":null}]}");
-        var page=await auth.ViewsAsync(fresh,jelly,j,default);Check(page.Count==1 && auth.Owns(fresh,page[0]),"Jellyfin GET with bound issuer identity");
-        ExpectViews(jelly,fresh,"{}",401);await Reject(()=>auth.ViewsAsync(fresh,jelly,j,default),Reason.Rejected);
-        Check(!auth.IsCurrent(fresh,jelly,j)&&!auth.Owns(fresh,page[0]),"current denial revokes rows and account");
+        var jellyView=auth.OpenViews(fresh,jelly,j);
+        var page=await auth.ViewsAsync(jellyView,default);Check(page.Count==1 && auth.Owns(jellyView,page[0]),"Jellyfin GET with bound issuer identity");
+        ExpectViews(jelly,fresh,"{}",401);await Reject(()=>auth.ViewsAsync(jellyView,default),Reason.Rejected);
+        Check(!auth.IsCurrent(fresh,jelly,j)&&!auth.Owns(jellyView,page[0]),"current denial revokes rows and account");
+        var rejected=DraftLibraryExit.Inspect(auth,fresh,jelly,j,Reason.Rejected);
+        Check(rejected is not null && rejected.DraftId==jelly.Id && jelly.Id!=emby.Id && rejected.OwnsPresentation(fresh) &&
+            !rejected.OwnsPresentation(signed) && !rejected.OwnsPresentation(null) && rejected.Feedback=="服务器已拒绝本次会话，请重新登录。",
+            "terminal read returns the exact second source and a signed-out explanation");
+        var missed=DraftLibraryExit.Inspect(auth,fresh,jelly,j);
+        Check(missed is not null && missed.OwnsPresentation(fresh) && missed.DraftId==jelly.Id &&
+            missed.Feedback=="本页登录已结束。请重新打开服务器，核对线路后登录。","close before error presentation reconciles same retired sign-in");
+        Expect(jelly,nameB,Identity("user-b"));var again=await Login(jelly,j,nameB);
+        Check(!rejected!.OwnsPresentation(again) && !missed!.OwnsPresentation(again) &&
+            DraftLibraryExit.Inspect(auth,fresh,jelly,j)?.OwnsPresentation(again)==false &&
+            DraftLibraryExit.Inspect(auth,again,jelly,j) is null && auth.IsCurrent(again,jelly,j),
+            "sign in again to identical draft and user: stale presentation cannot revoke newer sign-in");
+        var againView=auth.OpenViews(again,jelly,j);
+        ExpectViews(jelly,again,"{}",403);await Reject(()=>auth.ViewsAsync(againView,default),Reason.Rejected);
+        Check(DraftLibraryExit.Inspect(auth,again,jelly,j,Reason.Rejected)?.DraftId==jelly.Id,"current 403 returns original row too");
     }
-    Expect(emby,nameA,Identity("user-a"));signed=await Login(emby,e,nameA);
+    Expect(emby,nameA,Identity("user-a"));signed=await Login(emby,e,nameA);signedView=auth.OpenViews(signed,emby,e);
     {
         var hold=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         ExpectViews(emby,signed,shelves,release:hold.Task);
         try{await Reject(()=>List(),Reason.Timeout);}finally{hold.TrySetResult();}
-        Check(auth.IsCurrent(signed,emby,e),"listing timeout is not account expiry");
+        Check(auth.IsCurrent(signed,emby,e) && DraftLibraryExit.Inspect(auth,signed,emby,e,Reason.Timeout) is null,"listing timeout is not account expiry");
     }
     {
         var hold=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -248,10 +283,121 @@ try {
         var moved=e with{Name="edited while reading"};store.SaveLine(emby,e,moved);hold.TrySetResult();
         await Reject(()=>pending,Reason.Changed);store.SaveLine(emby,moved,e);Check(!auth.IsCurrent(signed,emby,e),"changed route reply not published");
     }
-    Expect(emby,nameA,Identity("user-a"));signed=await Login(emby,e,nameA);
+    Expect(emby,nameA,Identity("user-a"));signed=await Login(emby,e,nameA);signedView=auth.OpenViews(signed,emby,e);
     var renamed=e with{Name="changed during selection"};store.SaveLine(emby,e,renamed);
     await Reject(()=>List(),Reason.Changed);store.SaveLine(emby,renamed,e);
     Check(!auth.IsCurrent(signed,emby,e),"stale saved source rejected before dispatch");
+    // This restricted-profile milestone has no production caller until an authoritative
+    // native parental adapter can issue (and revoke) the matching policy lease.
+    string ItemPath(ProviderDraft d,NativeSavedAccount.Handle h,string shelf,int start)=>
+        (d.Provider==DraftProvider.Emby?"/p/emby":"/j")+"/Users/"+h.UserId+"/Items?ParentId="+Uri.EscapeDataString(shelf)+
+        "&Recursive=true&IncludeItemTypes=Movie,Series&StartIndex="+start+"&Limit=100&EnableTotalRecordCount=true&SortBy=DateCreated,SortName&SortOrder=Descending"+
+        "&Fields=ProductionYear,PremiereDate,ProviderIds,Overview,Genres,CommunityRating,OfficialRating,DateCreated,ChildCount,OriginalTitle,CriticRating,UserData"+
+        (d.Provider==DraftProvider.Emby?",UserDataPlayCount,UserDataLastPlayedDate":"")+"&EnableImageTypes=Primary,Backdrop,Thumb,Logo&ImageTypeLimit=1";
+    foreach(var (draft,line,name) in new[]{(emby,e,nameA),(jelly,j,nameB)}) {
+        string libId="影视 &A";
+        Expect(draft,name,Identity("query-user"));var who=await Login(draft,line,name);
+        ExpectViews(draft,who,JsonSerializer.Serialize(new { Items=new[]{new{Id=libId,Name="same library",CollectionType="movies"},
+            new{Id="alt",Name="same library",CollectionType="movies"}}}));
+        var itemView=auth.OpenViews(who,draft,line);
+        var list=await auth.ViewsAsync(itemView,default);var shelf=list[0];using var policy=new CancellationTokenSource();
+        var lease=new NativeSavedAccount.PolicyLease(who,shelf,NativeSavedAccount.TitlePolicy.VerifiedUnrestricted,policy.Token);
+        NativeSavedAccount.ItemBrowse Begin()=>auth.BeginItems(auth.CaptureItems(itemView,shelf),lease);
+        Task Denied(NativeSavedAccount.PolicyLease? other)=>Task.Run(()=>auth.BeginItems(auth.CaptureItems(itemView,shelf),other));
+        foreach(var mode in new[]{NativeSavedAccount.TitlePolicy.Unknown,NativeSavedAccount.TitlePolicy.Restricted})await Reject(()=>Denied(lease with{State=mode}),Reason.PolicyUnavailable);
+        await Reject(()=>Denied(null),Reason.PolicyUnavailable);await Reject(()=>Denied(lease with {Library=list[1]}),Reason.PolicyUnavailable);
+        await Reject(()=>Denied(lease with{Changed=default}),Reason.PolicyUnavailable);
+        var staleIntent=auth.CaptureItems(itemView,shelf);
+        var cursor=Begin();
+        Task<NativeSavedAccount.ItemPage> More(CancellationToken ct=default)=>auth.ReadNextItemsAsync(cursor,ct);
+        void ServeItems(int start,string json,int code=200,TaskCompletionSource? seen=null,Task? wait=null)=>
+            ExpectViews(draft,who,json,code,arrived:seen,release:wait,itemRoute:ItemPath(draft,who,libId,start));
+        string Page(int start,int total,params string[] ids)=>JsonSerializer.Serialize(new{StartIndex=start,TotalRecordCount=total,
+            ServerId=who.ServerId,UserId=who.UserId,ParentId=libId,Items=ids.Select((id,i)=>new{Id=id,ItemId=id,Type=i==0?"Movie":"Series",Name="同名影视",
+                ParentId="real nested directory",UserData=new {UserId=who.UserId,ItemId=id}}).ToArray()});
+        // First rejection validates generation; second checks invalid authority for the
+        // current generation. Neither may cancel this real, already-received owned GET.
+        var itemArrived=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var itemRelease=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ServeItems(0,Page(0,3,"一","二"),seen:itemArrived,wait:itemRelease.Task);
+        var inProgress=More();
+        try {
+            await itemArrived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Reject(()=>Task.Run(()=>auth.BeginItems(staleIntent,lease)),Reason.Changed);
+            var applicable=auth.CaptureItems(itemView,shelf);
+            await Reject(()=>Task.Run(()=>auth.BeginItems(applicable,lease with {Library=list[1]})),Reason.PolicyUnavailable);
+            using var revokedSelection=new CancellationTokenSource();revokedSelection.Cancel();
+            await Reject(()=>Task.Run(()=>auth.BeginItems(applicable,lease with {Changed=revokedSelection.Token})),Reason.PolicyUnavailable);
+        } finally {itemRelease.TrySetResult();}
+        var first=await inProgress;Check(first is {Start:0,Total:3,HasMore:true} && first.Rows.Count==2 && first.Rows[0].Id=="一" && first.Rows[1].Id=="二" &&
+            first.Rows[0].Title==first.Rows[1].Title && first.Rows[1].Kind=="Series" && auth.Owns(cursor,first.Rows[0]),"short page, same labels, exact identities");
+        await Reject(()=>Task.Run(()=>auth.BeginItems(staleIntent,lease)),Reason.Changed);
+        Check(auth.Owns(cursor,first.Rows[0]),"stale selection cannot clear an already-visible current row");
+        ServeItems(2,Page(2,3,"三"));var next=await More();
+        Check(next is {Start:2,Total:3,HasMore:false} && next.Rows.Single().Id=="三" && auth.Owns(cursor,next.Rows[0]) && !auth.Owns(cursor,first.Rows[0]),"proper next index and ownership");
+        await Reject(()=>More(),Reason.EndOfList);
+        var beforeEnd=auth.CaptureItems(itemView,shelf);auth.EndItems(cursor);await Reject(()=>More(),Reason.Changed);
+        await Reject(()=>Task.Run(()=>auth.BeginItems(beforeEnd,lease)),Reason.Changed);
+        await Reject(()=>Task.Run(()=>auth.BeginItems(staleIntent,lease)),Reason.Changed); // Includes no-current ABA.
+        cursor=Begin();ServeItems(0,Page(0,0));Check(!(await More()).HasMore,"verified empty");
+        foreach(var body in new[]{Page(1,2,"x"),Page(0,2),Page(0,0,"x"),Page(0,100001,"x"),Page(0,2,"x","x"),
+            Page(0,1,"x").Replace("query-user","other-user"),Page(0,1,"x").Replace("scope","other-server"),Page(0,1,"x").Replace("\"ItemId\":\"x\"","\"ItemId\":\"wrong\""),
+            Page(0,1,"x").Replace("\"ParentId\":","\"Unused\":" ).Replace("\"ServerId\":","\"ParentId\":\"wrong\",\"ServerId\":"),
+            Page(0,1,"x").Replace("\"Movie\"","\"Episode\""),"{\"Items\":[]}",new string('x',1024*1024+1)}) {
+            cursor=Begin();ServeItems(0,body);await Reject(()=>More(),Reason.InvalidReply);
+            await Reject(()=>More(),Reason.Changed);Check(auth.IsCurrent(who,draft,line),"bad page is not sign-out");
+        }
+        foreach(var second in new[]{Page(1,2,"x"),Page(1,3,"other")}) {
+            cursor=Begin();ServeItems(0,Page(0,2,"x"));var prev=await More();
+            ServeItems(1,second);await Reject(()=>More(),Reason.InvalidReply);
+            Check(!auth.Owns(cursor,prev.Rows[0]),"cross-page duplicate or changing total must not be a success");
+        }
+        cursor=Begin();var arrived=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hold=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);ServeItems(0,Page(0,1,"x"),seen:arrived,wait:hold.Task);
+        var running=More();await arrived.Task.WaitAsync(TimeSpan.FromSeconds(5));await Reject(()=>More(),Reason.Busy);
+        policy.Cancel();await Reject(()=>running,Reason.PolicyUnavailable);hold.TrySetResult();
+        Check(auth.IsCurrent(who,draft,line),"policy revoked without logging out");await Reject(()=>Denied(lease),Reason.PolicyUnavailable);
+        using var again=new CancellationTokenSource();lease=lease with{Changed=again.Token};cursor=Begin();
+        arrived=new(TaskCreationOptions.RunContinuationsAsynchronously);hold=new(TaskCreationOptions.RunContinuationsAsynchronously);
+        ServeItems(0,"{}",401,seen:arrived,wait:hold.Task);var obsolete=More();await arrived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        auth.EndItems(cursor);cursor=Begin();await Reject(()=>obsolete,Reason.Changed);hold.TrySetResult();
+        ServeItems(0,Page(0,1,"new"));var visible=await More();Check(auth.Owns(cursor,visible.Rows.Single()),"old denial cannot revoke new browse");
+        // Explicit cancel never publishes a late answer; refreshing the shelf invalidates its entries.
+        cursor=Begin();arrived=new(TaskCreationOptions.RunContinuationsAsynchronously);hold=new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using(var stop=new CancellationTokenSource()){
+            ServeItems(0,Page(0,1,"late"),seen:arrived,wait:hold.Task);
+            var inFlight=More(stop.Token);await arrived.Task.WaitAsync(TimeSpan.FromSeconds(5));stop.Cancel();
+            await Reject(()=>inFlight,Reason.Cancelled);hold.TrySetResult();Check(auth.IsCurrent(who,draft,line),"cancel retains account");
+        }
+        cursor=Begin();ServeItems(0,"{}",401);await Reject(()=>More(),Reason.Rejected);Check(!auth.IsCurrent(who,draft,line),"current denied page clears account");
+    }
+    Expect(emby,nameA,Identity("midflight"));var oldWho=await Login(emby,e,nameA);
+    var lastVisit=auth.OpenViews(oldWho,emby,e);
+    ExpectViews(emby,oldWho,"{\"Items\":[{\"Id\":\"lib\",\"Name\":\"L\"}]}");var lib=(await auth.ViewsAsync(lastVisit,default)).Single();
+    using(var changed=new CancellationTokenSource()){
+        var selected=auth.BeginItems(auth.CaptureItems(lastVisit,lib),new(oldWho,lib,NativeSavedAccount.TitlePolicy.VerifiedUnrestricted,changed.Token));
+        var arrived=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);var hold=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ExpectViews(emby,oldWho,"{\"StartIndex\":0,\"TotalRecordCount\":0,\"Items\":[]}",arrived:arrived,release:hold.Task,itemRoute:ItemPath(emby,oldWho,"lib",0));
+        var reading=auth.ReadNextItemsAsync(selected,default);await arrived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var move=e with{Name="changed during owned item read"};store.SaveLine(emby,e,move);hold.TrySetResult();
+        await Reject(()=>reading,Reason.Changed);Check(!auth.IsCurrent(oldWho,emby,e),"changed source cannot publish even a valid empty page");store.SaveLine(emby,move,e);
+    }
+    Expect(emby,nameA,Identity("before-switch"));oldWho=await Login(emby,e,nameA);
+    lastVisit=auth.OpenViews(oldWho,emby,e);
+    ExpectViews(emby,oldWho,"{\"Items\":[{\"Id\":\"lib\",\"Name\":\"L\"}]}");lib=(await auth.ViewsAsync(lastVisit,default)).Single();
+    using(var rev=new CancellationTokenSource()){
+        var currentPolicy=new NativeSavedAccount.PolicyLease(oldWho,lib,NativeSavedAccount.TitlePolicy.VerifiedUnrestricted,rev.Token);
+        var selected=auth.BeginItems(auth.CaptureItems(lastVisit,lib),currentPolicy);
+        ExpectViews(emby,oldWho,"{\"Items\":[{\"Id\":\"lib\",\"Name\":\"L\"}]}");var replacement=(await auth.ViewsAsync(lastVisit,default)).Single();
+        await Reject(()=>auth.ReadNextItemsAsync(selected,default),Reason.Changed);
+        await Reject(()=>Task.Run(()=>auth.BeginItems(auth.CaptureItems(lastVisit,replacement),currentPolicy)),Reason.PolicyUnavailable);
+        selected=auth.BeginItems(auth.CaptureItems(lastVisit,replacement),currentPolicy with{Library=replacement});
+        var arrived=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);var hold=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ExpectViews(emby,oldWho,"{}",403,arrived:arrived,release:hold.Task,itemRoute:ItemPath(emby,oldWho,"lib",0));
+        var oldRead=auth.ReadNextItemsAsync(selected,default);await arrived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Expect(jelly,nameB,Identity("replacement"));var newAccount=await Login(jelly,j,nameB);
+        await Reject(()=>oldRead,Reason.Changed);hold.TrySetResult();Check(auth.IsCurrent(newAccount,jelly,j),"retired source denial cannot revoke new account");
+    }
     // Only a bounded, opaque non-secret install ID may have been added.
     string idFile=file+".client-id";
     var install=File.ReadAllBytes(idFile);
@@ -264,7 +410,9 @@ try {
     wire.Verify();otherPort.Verify();redir.Verify();oldCert.Verify();badHost.Verify();
     Check(files.Count+1==Directory.GetFiles(tmp.FullName).Length && files.All(pair=>File.ReadAllBytes(pair.Key).AsSpan().SequenceEqual(pair.Value)),
         "source/index unchanged, no password or token file");
-    Console.WriteLine("SAVED_ACCOUNT_CONTRACT_PASS: explicit Rust-planned Emby/Jellyfin POST, synthetic HTTPS only, typed errors, no automatic requests, cancel/switch/logout/changed source, stable scoped Unicode device identity, authenticated filtered libraries, no durable secrets");
+    Console.WriteLine("VISIT_OWNERSHIP_PASS: late same-account close and stale or denied item selection preserve the newer owned read");
+    Console.WriteLine("VIEWS_TERMINAL_RETURN_PASS: 401/403 exact second source, close-before-reconcile, canceled and timed-out reads, same-source relogin generation");
+    Console.WriteLine("SAVED_ACCOUNT_CONTRACT_PASS: explicit Rust-planned Emby/Jellyfin POST, synthetic HTTPS only, typed errors, no automatic requests, cancel/switch/logout/changed source, stable scoped Unicode device identity, authenticated filtered libraries and explicitly policy-scoped item pages, no durable secrets");
 } finally {Array.Clear(entered);tmp.Delete(true);}
 static X509Certificate2 Expired(X509Certificate2 issuer)
 {

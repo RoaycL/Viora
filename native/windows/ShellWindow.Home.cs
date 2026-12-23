@@ -85,10 +85,7 @@ internal sealed partial class ShellWindow
     private sealed record WelcomePage(ScrollViewer Scroll, Grid Hero, StackPanel Copy, Border Badge,
         TextBlock Tag, TextBlock Title, TranslateTransform TitleOffset, TextBlock Description, StackPanel Actions, WelcomeAction Add,
         WelcomeAction Tmdb, StackPanel Offline, TextBlock OfflineTitle, TextBlock OfflineNote,
-        StackPanel Local, TextBlock LocalLabel, Button Open)
-    {
-        internal System.Drawing.Point? LastMouseScreen { get; set; }
-    }
+        StackPanel Local, TextBlock LocalLabel, Button Open);
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool GetCursorPos(out System.Drawing.Point point);
@@ -98,28 +95,60 @@ internal sealed partial class ShellWindow
 
     private static System.Drawing.Point? CurrentMouseScreen() => GetCursorPos(out var point) ? point : null;
 
-    private void OnWelcomePointerMove(object sender, PointerRoutedEventArgs e)
-    {
-        if (_welcome is not { } home || e.IsGenerated || e.Pointer.PointerDeviceType != PointerDeviceType.Mouse)
-            return;
-        // WinUI may send an extra non-generated PointerMoved at the SAME screen
-        // pixel after keyboard layout changes. The routed event alone isn't motion.
-        var previous = home.LastMouseScreen;
-        var current = home.LastMouseScreen = CurrentMouseScreen();
-        if (current is null || previous is null || current == previous || e.Pointer.IsInContact) return;
+    private System.Drawing.Point? _lastShellMouse, _lastRailMouse;
+    private Button? _mouseFocusedRail;
 
-        var button = home.Add.Button;
-        if (!button.IsEnabled || button.FocusState != FocusState.Unfocused || !OwnsHomeDraftOrigin(button) ||
-            !IsDescendant(e.OriginalSource as DependencyObject, button) ||
-            GetForegroundWindow() != WinRT.Interop.WindowNative.GetWindowHandle(this)) return;
-        var p = e.GetCurrentPoint(button);
-        if (p.Properties.IsLeftButtonPressed || p.Properties.IsMiddleButtonPressed ||
-            p.Properties.IsRightButtonPressed || p.Properties.IsXButton1Pressed || p.Properties.IsXButton2Pressed ||
-            p.Position.X < 0 || p.Position.X >= button.ActualWidth ||
-            p.Position.Y < 0 || p.Position.Y >= button.ActualHeight ||
-            KeyDownNow(VirtualKey.Menu) || KeyDownNow(VirtualKey.Enter) || KeyDownNow(VirtualKey.Space) ||
-            VisualTreeHelper.GetOpenPopupsForXamlRoot(button.XamlRoot).Count != 0) return;
-        button.Focus(FocusState.Pointer);
+    private bool CanHoverWithMouse(PointerRoutedEventArgs e)
+    {
+        if (e.IsGenerated || e.Pointer.PointerDeviceType != PointerDeviceType.Mouse || e.Pointer.IsInContact ||
+            _exiting || _draftDialogOpen || _choosingLibraryFile || _root.XamlRoot is not { } root ||
+            GetForegroundWindow() != WinRT.Interop.WindowNative.GetWindowHandle(this) ||
+            KeyDownNow(VirtualKey.Menu) || KeyDownNow(VirtualKey.Enter) || KeyDownNow(VirtualKey.Space)) return false;
+        var p = e.GetCurrentPoint(_root).Properties;
+        return !p.IsLeftButtonPressed && !p.IsMiddleButtonPressed && !p.IsRightButtonPressed &&
+            !p.IsXButton1Pressed && !p.IsXButton2Pressed && VisualTreeHelper.GetOpenPopupsForXamlRoot(root).Count == 0;
+    }
+
+    private void LeaveMouseFocusedRail(PointerRoutedEventArgs e)
+    {
+        if (_mouseFocusedRail is not { } owner || CurrentMouseScreen() is not { } now || now == _lastRailMouse ||
+            !CanHoverWithMouse(e) || _root.XamlRoot is not { } root) return;
+        var p = e.GetCurrentPoint(_rail).Position;
+        if (p.X >= 0 && p.Y >= 0 && p.X < _rail.ActualWidth && p.Y < _rail.ActualHeight) return;
+        _mouseFocusedRail = null;
+        if (!ReferenceEquals(owner, FocusManager.GetFocusedElement(root))) return;
+        // The last content control stays valid across rail rows, not across a new page.
+        if (_lastContent is { IsLoaded: true, IsEnabled: true } prior && IsDescendant(prior, _view) &&
+            prior.Focus(FocusState.Programmatic)) return;
+        FocusContent(FocusState.Programmatic);
+    }
+
+    private void OnShellPointerMove(object sender, PointerRoutedEventArgs e)
+    {
+        if (e.IsGenerated || e.Pointer.PointerDeviceType != PointerDeviceType.Mouse) return;
+        // Layout can deliver a non-generated move at the same physical pixel.
+        var previous = _lastShellMouse;
+        var current = _lastShellMouse = CurrentMouseScreen();
+        if (current is null || previous is null || current == previous) return;
+        var source = e.OriginalSource as DependencyObject;
+        bool inRail = IsDescendant(source, _rail);
+        if (inRail) _lastRailMouse = current;
+        else if (_mouseFocusedRail is not null) LeaveMouseFocusedRail(e);
+        Button? button = null;
+        if (inRail)
+        {
+            foreach (var (_, candidate, _) in _nav)
+                if (IsDescendant(source, candidate)) { button = candidate; break; }
+        }
+        else if (_welcome is { } home && IsDescendant(source, home.Add.Button) && OwnsHomeDraftOrigin(home.Add.Button))
+            button = home.Add.Button;
+        if (button is not { IsLoaded: true, IsEnabled: true } ||
+            (button.FocusState != FocusState.Unfocused && (!inRail || ReferenceEquals(_mouseFocusedRail, button))) ||
+            !CanHoverWithMouse(e)) return;
+        var p = e.GetCurrentPoint(button).Position;
+        if (p.X < 0 || p.X >= button.ActualWidth || p.Y < 0 || p.Y >= button.ActualHeight) return;
+        if (button.FocusState == FocusState.Unfocused && !button.Focus(FocusState.Pointer)) return;
+        if (inRail) _mouseFocusedRail = button;
     }
 
     private WelcomePage? _welcome;
@@ -133,13 +162,13 @@ internal sealed partial class ShellWindow
 
     private void InitializeWelcomeBackdrop()
     {
-        // Watch the whole Home so a real move back to a previously visited button
-        // pixel is not confused with a stationary pointer. Enter alone never focuses.
-        _root.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler(OnWelcomePointerMove), true);
+        // Track physical movement across the whole shell. Enter/layout alone never focuses.
+        _root.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler(OnShellPointerMove), true);
         Activated += (_, e) =>
         {
-            if (_welcome is { } home)
-                home.LastMouseScreen = e.WindowActivationState == WindowActivationState.Deactivated ? null : CurrentMouseScreen();
+            _mouseFocusedRail = null;
+            _lastRailMouse = null;
+            _lastShellMouse = e.WindowActivationState == WindowActivationState.Deactivated ? null : CurrentMouseScreen();
         };
         // Flutter v0.17.8 art.dart/backdrop.dart; no images, account state or network.
         var angle = 150 * Math.PI / 180;
@@ -254,7 +283,8 @@ internal sealed partial class ShellWindow
             HorizontalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
         };
         _welcome = new WelcomePage(scroll, hero, copy, badge, tag, title, titleOffset, description, actions, add, tmdb,
-            offline, offlineTitle, offlineNote, local, localLabel, open) { LastMouseScreen = CurrentMouseScreen() };
+            offline, offlineTitle, offlineNote, local, localLabel, open);
+        _lastShellMouse = CurrentMouseScreen();
         _view.Children.Add(scroll);
         MountHomeRows(stack);
         _pageFocus = add.Button;

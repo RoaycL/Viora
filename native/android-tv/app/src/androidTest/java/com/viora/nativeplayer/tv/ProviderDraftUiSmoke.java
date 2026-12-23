@@ -255,7 +255,19 @@ final class ProviderDraftUiSmoke {
         if (!old.isEmpty()) {
             key(KeyEvent.KEYCODE_MOVE_END);
             for (int i = 0; i < old.length(); ++i) key(KeyEvent.KEYCODE_DEL);
-            await(() -> editable(""), "old synthetic label was not cleared");
+            try {
+                await(() -> editable(""), "old synthetic label was not cleared");
+            } catch (IllegalStateException failure) {
+                if (!"old synthetic label was not cleared".equals(failure.getMessage())) throw failure;
+                // Sample only after the unchanged five-second gate. A later AX snapshot is not the deadline.
+                String trial = TWIN.equals(old) && RENAMED.equals(name) ? "1" :
+                        RENAMED.equals(old) && TWIN.equals(name) ? "2" : "unknown";
+                String state;
+                try { state = clearFailureState(store,saved); } catch (RuntimeException ignored) { state = "unavailable"; }
+                throw new IllegalStateException(failure.getMessage() + " [rename=" + trial
+                        + ", expectedLength=" + old.length() + ", postFailure="
+                        + state + "]", failure);
+            }
         }
         ins.sendStringSync(name);
         await(() -> editable(name), "synthetic keyboard input did not reach the editor");
@@ -297,6 +309,78 @@ final class ProviderDraftUiSmoke {
         await(() -> dialogButton(title, "button1", save), "could not explicitly focus Save");
         assertEditorNotSaved(store, saved);
         key(OK);
+    }
+
+    // All sampling is post-timeout, bounded in the caller even if an accessibility IPC stalls.
+    private String clearFailureState(File store, byte[] saved) {
+        long deadline = SystemClock.elapsedRealtime() + 750;
+        var facts = new java.util.concurrent.atomic.AtomicReferenceArray<String>(
+                new String[]{"unavailable","unavailable","unavailable","unavailable"});
+        var sampled = new java.util.concurrent.CountDownLatch(1);
+        var job = new java.util.concurrent.FutureTask<Void>(() -> {
+            try {
+                String save = ins.getTargetContext().getString(R.string.provider_draft_save);
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+                    try {
+                        var fields = new java.util.ArrayList<EditText>();
+                        int dialogs = 0;
+                        for (var decor : WindowInspector.getGlobalWindowViews()) {
+                            var button = decor.findViewById(android.R.id.button1);
+                            var form = decor.findViewById(android.R.id.custom);
+                            if (button instanceof TextView positive && positive.isShown()
+                                    && save.contentEquals(positive.getText()) && form != null) {
+                                dialogs++; collectVisibleEditors(form, fields);
+                            }
+                        }
+                        if (dialogs != 1 || fields.size() != 1) {
+                            facts.set(0,"matchingDialogs=" + dialogs + ",fields=" + fields.size()); return;
+                        }
+                        var e = fields.get(0);
+                        var i = e.getRootWindowInsets();
+                        facts.set(0,"len=" + e.length() + ",sel=" + e.getSelectionStart() + ":" + e.getSelectionEnd()
+                                + ",attached=" + e.isAttachedToWindow() + ",windowFocus=" + e.hasWindowFocus()
+                                + ",fieldFocus=" + (e.hasFocus() && e.getRootView().findFocus() == e)
+                                + ",imeInsets=" + (i == null ? "unknown" : i.isVisible(WindowInsets.Type.ime())));
+                    } catch (RuntimeException ignored) { } finally { sampled.countDown(); }
+                });
+            } catch (RuntimeException ignored) { sampled.countDown(); }
+            try { facts.set(3,Boolean.toString(saved == null ? !store.exists()
+                    : store.isFile() && Arrays.equals(saved,draftBytes(store)))); } catch (Exception ignored) { }
+            if (SystemClock.elapsedRealtime() < deadline) try {
+                var top = root();
+                var e = top == null ? null : top.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+                int n = e == null || e.getText() == null ? -1 : e.getText().length();
+                boolean hint = e != null && e.isShowingHintText();
+                facts.set(1,"root=" + (top != null) + ",input=" + (e != null) + ",editable=" + (e != null && e.isEditable())
+                        + ",hint=" + hint + ",len=" + n + ",emptyNow=" + (e != null && e.isEditable() && (hint || n <= 0)));
+            } catch (RuntimeException ignored) { }
+            if (SystemClock.elapsedRealtime() < deadline) try {
+                boolean listed = false, focused = false;
+                for (var w : ins.getUiAutomation().getWindows()) if (w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                    listed = true; focused |= w.isFocused();
+                }
+                facts.set(2,"listed=" + listed + ",focused=" + focused);
+            } catch (RuntimeException ignored) { }
+            sampled.await(Math.max(0,deadline-SystemClock.elapsedRealtime()),java.util.concurrent.TimeUnit.MILLISECONDS);
+            return null;
+        });
+        var worker = new Thread(job,"draft-clear-failure-observer");
+        worker.setDaemon(true);
+        try {
+            worker.start();
+            job.get(Math.max(0,deadline-SystemClock.elapsedRealtime()),java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+        catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException ignored) { }
+        finally { job.cancel(true); }
+        return "nativeModal{" + facts.get(0) + "},topAppAx{" + facts.get(1)
+                + "},imeWindow{" + facts.get(2) + "},storeUnchanged=" + facts.get(3);
+    }
+
+    private static void collectVisibleEditors(View v, List<EditText> out) {
+        if (!v.isShown()) return;
+        if (v instanceof EditText field) out.add(field);
+        else if (v instanceof android.view.ViewGroup group)
+            for (int i=0; i<group.getChildCount(); i++) collectVisibleEditors(group.getChildAt(i),out);
     }
 
     private static void assertEditorNotSaved(File store, byte[] before) throws Exception {

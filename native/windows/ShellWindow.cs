@@ -112,6 +112,7 @@ internal sealed partial class ShellWindow : Window
 
     private void SelectPage(ShellPage page, bool openHomeDraft = false)
     {
+        _mouseFocusedRail = null; // No stale hover-return when an explicit navigation takes over.
         _cancelSettingsPanelEntry?.Invoke();
         if (!openHomeDraft) _cancelHomeDraftHandoff?.Invoke();
         if (page != _selected || _catalogOpen) Show(page, openHomeDraft);
@@ -756,6 +757,7 @@ internal sealed partial class ShellWindow : Window
         if (key is not (VirtualKey.Escape or VirtualKey.GoBack or
             VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down)) return;
         if (ModifierDown(VirtualKey.Control) || ModifierDown(VirtualKey.Shift)) return;
+        _mouseFocusedRail = null; // A keyboard navigation now owns focus.
         bool alt = args.KeyStatus.IsMenuKeyDown;
         if (!alt && key == VirtualKey.Escape && DismissSubtitleHelp())
         {
