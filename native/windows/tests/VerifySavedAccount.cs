@@ -11,6 +11,7 @@
 #:include ../DraftAddress.cs
 #:include ../ProviderDraftStore.InstallId.cs
 #:include HttpsFixture.cs
+#:include RestrictedFixtureCursor.cs
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
@@ -301,6 +302,49 @@ try {
             new{Id="alt",Name="same library",CollectionType="movies"}}}));
         var itemView=auth.OpenViews(who,draft,line);
         var list=await auth.ViewsAsync(itemView,default);var shelf=list[0];using var policy=new CancellationTokenSource();
+        // Explicit synthetic restriction inputs never grant access to the normal Windows UI.
+        {
+            string RPage(int at,int rawTotal,params (string Id,string? Rate)[] values)=>
+                JsonSerializer.Serialize(new {StartIndex=at,TotalRecordCount=rawTotal,ServerId=who.ServerId,UserId=who.UserId,ParentId=libId,
+                    Items=values.Select(v=>new {Id=v.Id,Name="Same staged label",Type="Movie",OfficialRating=v.Rate}).ToArray()});
+            NativeSavedAccount.RestrictedFixtureCursor R(int age,int block,CancellationToken? token=null)=>
+                new(auth,itemView,shelf,age,block,token??policy.Token);
+            void Reply(int at,string limit,string sampleBody,TaskCompletionSource? observation=null,Task? releaseFixture=null,int code=200)=>
+                ExpectViews(draft,who,sampleBody,code,arrived:observation,release:releaseFixture,itemRoute:ItemPath(draft,who,libId,at)+"&MaxOfficialRating="+limit);
+            int before=received;
+            await Reject(()=>R(0,1).Read(),Reason.PolicyUnavailable);await Reject(()=>R(7,2).Read(),Reason.PolicyUnavailable);
+            await Reject(()=>R(12,1,default(CancellationToken)).Read(),Reason.PolicyUnavailable);
+            Check(received==before,"unknown policy inputs made no requests");
+            foreach(var (age,cap) in new[]{(7,"G"),(12,"PG"),(16,"PG-13")}){
+                var r=R(age,1);Reply(0,cap,RPage(0,5,("hidden","R"),("missing",null)));
+                Check((await r.Read()).Length==0 && r.RawNext==2,"empty visible page advances by RAW two");
+                Reply(2,cap,RPage(2,5,("allowedG","G"),("atPG","pg"),("at13","US-PG-13")));
+                var expectedIds=age==7?new[]{"allowedG"}:age==12?new[]{"allowedG","atPG"}:new[]{"allowedG","atPG","at13"};
+                Check((await r.Read()).SequenceEqual(expectedIds) && r.RawNext==-1,"provider ignored cap: check exact local mask and order");
+                await Reject(()=>r.Read(),Reason.EndOfList);
+            }
+            {var r=R(12,0);Reply(0,"PG",RPage(0,2,("a","NR"),("b",null)));
+             Check((await r.Read()).SequenceEqual(new[]{"a","b"}),"explicit unclassified setting");}
+            {var r=R(12,1);Reply(0,"PG",RPage(0,2,("again","R")));Check((await r.Read()).Length==0 && r.RawNext==1,"keep hidden raw identity");
+             Reply(1,"PG",RPage(1,2,("again","G")));await Reject(()=>r.Read(),Reason.InvalidReply);
+             Check(r.RawNext==1,"reject cross-page raw duplicate before advancing");await Reject(()=>r.Read(),Reason.Changed);}
+            foreach(var bad in new[] {
+                RPage(0,2,("x","R"),("x","G")),RPage(1,1,("x","G")),RPage(0,0,("x","G")),
+                RPage(0,1,("x","mixed2of18")),RPage(0,1,("x","G")).Replace("\"OfficialRating\":\"G\"","\"OfficialRating\":7"),
+                RPage(0,1,("x","G")).Replace("\"OfficialRating\":\"G\"","\"OfficialRating\":\"G\",\"OfficialRating\":\"R\""),
+                RPage(0,1,("x","G")).Replace("OfficialRating","officialRating")}) {
+                var r=R(12,0);Reply(0,"PG",bad);await Reject(()=>r.Read(),Reason.InvalidReply);Check(r.RawNext==0,"no partial cursor on rejected page");
+            }
+            {var r=R(12,1);Reply(0,"PG",RPage(0,2,("x","G")));await r.Read();
+             Reply(1,"PG",RPage(1,3,("y","G")));await Reject(()=>r.Read(),Reason.InvalidReply);}
+            using var revoked=new CancellationTokenSource();
+            {var r=R(12,1,revoked.Token);var reached=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+             var release=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+             Reply(0,"PG",RPage(0,1,("late","G")),reached,release.Task);
+             var work=r.Read();try{await reached.Task.WaitAsync(TimeSpan.FromSeconds(5));revoked.Cancel();
+                 await Reject(()=>work,Reason.PolicyUnavailable);}finally{release.TrySetResult();}
+             Check(r.RawNext==0,"no publication on restricted revocation");}
+        }
         var lease=new NativeSavedAccount.PolicyLease(who,shelf,NativeSavedAccount.TitlePolicy.VerifiedUnrestricted,policy.Token);
         NativeSavedAccount.ItemBrowse Begin()=>auth.BeginItems(auth.CaptureItems(itemView,shelf),lease);
         Task Denied(NativeSavedAccount.PolicyLease? other)=>Task.Run(()=>auth.BeginItems(auth.CaptureItems(itemView,shelf),other));
@@ -410,6 +454,7 @@ try {
     wire.Verify();otherPort.Verify();redir.Verify();oldCert.Verify();badHost.Verify();
     Check(files.Count+1==Directory.GetFiles(tmp.FullName).Length && files.All(pair=>File.ReadAllBytes(pair.Key).AsSpan().SequenceEqual(pair.Value)),
         "source/index unchanged, no password or token file");
+    Console.WriteLine("RESTRICTED_RAW_PAGE_PASS: two owned TLS providers, caps G/PG/PG-13, raw offsets, local masks, hidden duplicate rejection and revocation; no product authority");
     Console.WriteLine("VISIT_OWNERSHIP_PASS: late same-account close and stale or denied item selection preserve the newer owned read");
     Console.WriteLine("VIEWS_TERMINAL_RETURN_PASS: 401/403 exact second source, close-before-reconcile, canceled and timed-out reads, same-source relogin generation");
     Console.WriteLine("SAVED_ACCOUNT_CONTRACT_PASS: explicit Rust-planned Emby/Jellyfin POST, synthetic HTTPS only, typed errors, no automatic requests, cancel/switch/logout/changed source, stable scoped Unicode device identity, authenticated filtered libraries and explicitly policy-scoped item pages, no durable secrets");

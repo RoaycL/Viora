@@ -176,11 +176,13 @@ impl PolicyGate {
         binding: Binding,
     ) -> Result<Option<&'static str>, PolicyError> {
         let r = self.rules(grant, binding)?;
-        Ok(r.enabled.then_some(match r.max_age {
-            7 => "G",
-            12 => "PG",
-            _ => "PG-13",
-        }))
+        if r.enabled {
+            restricted_cap(r.max_age)
+                .map(Some)
+                .ok_or(PolicyError::InvalidProjection)
+        } else {
+            Ok(None)
+        }
     }
     /// Only for a successful validated Movie/Series page. The host separately
     /// binds server/account/response identity, JSON, order, and echoed StartIndex.
@@ -249,21 +251,34 @@ impl Visibility {
 
 // Pinned old app_config.dart ratingAge. A stricter projection rejects malformed
 // fields rather than letting them silently turn into an unrestricted profile.
-fn rating_age(input: &str) -> Option<u8> {
-    let s = input
+pub(crate) fn restricted_cap(age: u8) -> Option<&'static str> {
+    match age {
+        7 => Some("G"),
+        12 => Some("PG"),
+        16 => Some("PG-13"),
+        _ => None,
+    }
+}
+
+fn normalized(input: &str) -> String {
+    input
         .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
         .to_uppercase()
-        .replace(' ', "");
+        .replace(' ', "")
+}
+fn without_region(s: &str) -> &str {
     let bytes = s.as_bytes();
-    let r = if bytes.len() > 3
+    if bytes.len() > 3
         && bytes[2] == b'-'
         && bytes[..2].iter().all(u8::is_ascii_uppercase)
         && !matches!(&bytes[..2], b"TV" | b"PG" | b"NC")
     {
         &s[3..]
     } else {
-        &s
-    };
+        s
+    }
+}
+fn named_age(r: &str) -> Option<u8> {
     Some(match r {
         "G" | "TV-Y" | "TV-G" | "U" | "ALL" | "E" | "APPROVED" => 0,
         "TV-Y7" | "TV-Y7-FV" => 7,
@@ -272,14 +287,53 @@ fn rating_age(input: &str) -> Option<u8> {
         "M" | "MA15+" => 15,
         "R" | "TV-MA" => 17,
         "NC-17" | "X" | "XXX" | "AO" | "R18" | "R18+" | "R-18" => 18,
-        _ => {
-            let tail = &r.as_bytes()[r.as_bytes().iter().position(u8::is_ascii_digit)?..];
-            let first = tail[0] - b'0';
+        _ => return None,
+    })
+}
+fn rating_age(input: &str) -> Option<u8> {
+    let text = normalized(input);
+    let r = without_region(&text);
+    named_age(r).or_else(|| {
+        let tail = &r.as_bytes()[r.as_bytes().iter().position(u8::is_ascii_digit)?..];
+        let first = tail[0] - b'0';
+        Some(
             tail.get(1)
                 .filter(|c| c.is_ascii_digit())
-                .map_or(first, |c| first * 10 + (c - b'0'))
-        }
+                .map_or(first, |c| first * 10 + (c - b'0')),
+        )
     })
+}
+
+/// A tightening-only wire projection: never trust incidental digits from a mixed
+/// label as a child's minimum age. Old stored-profile behavior stays unchanged.
+pub(crate) fn restricted_visible(
+    age: u8,
+    block_unrated: bool,
+    input: Option<&str>,
+) -> Result<bool, ()> {
+    restricted_cap(age).ok_or(())?;
+    let Some(input) = input else {
+        return Ok(!block_unrated);
+    };
+    if input.len() > 256 || input.chars().any(char::is_control) {
+        return Err(());
+    }
+    let text = normalized(input);
+    let r = without_region(&text);
+    let min = if let Some(min) = named_age(r) {
+        min
+    } else {
+        let raw = r.strip_prefix("FSK-").unwrap_or(r);
+        let numeric = raw.strip_suffix('+').unwrap_or(raw);
+        if (1..=2).contains(&numeric.len()) && numeric.bytes().all(|b| b.is_ascii_digit()) {
+            numeric.parse::<u8>().map_err(|_| ())?
+        } else if text.chars().any(char::is_numeric) {
+            return Err(());
+        } else {
+            return Ok(!block_unrated);
+        }
+    };
+    Ok(min <= age)
 }
 
 #[cfg(test)]

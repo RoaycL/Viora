@@ -143,6 +143,25 @@ int32_t viora_items_target_v1(int32_t provider, const uint8_t *prefix,
                                uint32_t library_len, int32_t offset,
                                uint8_t *target, uint32_t capacity);
 
+/* Tightening-only, no account/profile authorization. No secrets or IO. Both
+ * require version=1 and age=7/12/16. Distinct live input and output spans.
+ * Target returns positive byte length, -1 invalid input, -2 invalid capacity.
+ * A valid target span of 1..8192 bytes is cleared even on failure. */
+int32_t viora_restricted_items_target_v1(uint32_t version, int32_t provider,
+    const uint8_t *prefix, uint32_t prefix_len, const uint8_t *user, uint32_t user_len,
+    const uint8_t *library, uint32_t library_len, int32_t offset, int32_t age,
+    uint8_t *target, uint32_t capacity);
+/* Ratings: count little-endian uint16 lengths each followed by strict UTF-8
+ * (<=256 bytes); FFFF=null without payload. count<=100, bytes<=25800.
+ * block_unrated must be 0 or 1. Result: 24 on success, -1 invalid data,
+ * -2 invalid output. Capacity must be exactly 24; the first min(capacity,24)
+ * writable bytes are cleared before validation. Little-endian layout:
+ * u32 version=1, i32 next RAW offset (-1=end), u64 low/u64 high visible
+ * masks (bit i for original row i). No title, credential or handle is returned. */
+int32_t viora_restricted_page_v1(uint32_t version, int32_t age, int32_t block_unrated,
+    int32_t start, int32_t expected_total, int32_t total, int32_t count,
+    const uint8_t *ratings, uint32_t bytes, uint8_t *out, uint32_t capacity);
+
 // Authenticated Home artwork request target (role 1 poster, 2 first backdrop).
 // Positive byte count on success, -1 invalid input, -2 output too short.
 // The host checks account/catalog ownership and TLS before attaching auth.
