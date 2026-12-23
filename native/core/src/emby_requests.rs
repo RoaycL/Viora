@@ -16,6 +16,7 @@ pub enum Error {
     InvalidPosition,
     StaleOwner,
     NotPlaybackInfo,
+    Detail(ResolveError),
     Playback(ResolveError),
 }
 
@@ -321,6 +322,27 @@ impl<'a> Account<'a> {
         Ok(self.api(&path, Method::Get))
     }
 
+    /// Read details for an item selected from the host's authorized catalog. Keep
+    /// the handle until this read finishes; never rebuild it from the current UI.
+    pub fn detail(&'a self, item: &'a str) -> Result<DetailRead<'a>, Error> {
+        segment(item)?;
+        let path = format!(
+            "/Users/{}/Items/{}?Fields=ProductionYear,PremiereDate,ProviderIds,Overview,Genres,\
+             CommunityRating,OfficialRating,DateCreated,ChildCount,UserData,OriginalTitle,CriticRating{}",
+            encode(self.user),
+            encode(item),
+            if self.endpoint.provider == Provider::Emby {
+                ",UserDataPlayCount,UserDataLastPlayedDate"
+            } else {
+                ""
+            }
+        );
+        Ok(DetailRead {
+            request: self.api(&path, Method::Get),
+            item,
+        })
+    }
+
     /// Fresh, item-specific resume read. An unavailable reply is not zero.
     pub fn progress(&'a self, item: &str) -> Result<Plan<'a, Self>, Error> {
         segment(item)?;
@@ -395,6 +417,42 @@ impl<'a> Account<'a> {
             item: item_id,
             selected,
         })
+    }
+}
+
+/// One read, scoped to its original account generation and exact item ID.
+pub struct DetailRead<'a> {
+    request: Plan<'a, Account<'a>>,
+    item: &'a str,
+}
+
+impl<'a> DetailRead<'a> {
+    pub fn check(&self, current: &Account<'a>) -> Result<&Wire<'a>, Error> {
+        self.request.check(current)
+    }
+
+    /// Accept one transport result. The host parses a bounded response, rejects
+    /// provider errors and verifies its page/selection generation before publishing.
+    pub fn accept(
+        self,
+        current: &Account<'a>,
+        status: i32,
+        returned_id: Option<&str>,
+    ) -> Result<(), Error> {
+        self.request.check(current)?;
+        check_detail_id(status, Some(self.item), returned_id).map_err(Error::Detail)
+    }
+}
+
+pub(crate) fn check_detail_id(
+    status: i32,
+    requested: Option<&str>,
+    returned: Option<&str>,
+) -> Result<(), ResolveError> {
+    crate::emby_playback::classify_status(status)?;
+    match (requested, returned) {
+        (Some(id), Some(actual)) if id == actual && segment(id).is_ok() => Ok(()),
+        _ => Err(ResolveError::InvalidResponse),
     }
 }
 

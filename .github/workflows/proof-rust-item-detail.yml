@@ -1,0 +1,52 @@
+name: Isolated Rust detail contract
+on:
+  push:
+    branches: [proof/dec23-rust-item-detail]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check formatting, run offline tests, and load the actual shared library
+        working-directory: native/core
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+          cargo +1.100.1 test --locked --offline
+          cargo +1.100.1 build --release --locked --offline
+          python3 - <<'PY'
+          from ctypes import CDLL, POINTER, c_int32 as I, c_uint32 as N, c_char as C, c_char_p as P
+          lib=CDLL("target/release/libviora_core.so")
+          path=lib.viora_item_detail_target_v1; path.argtypes=[I,P,N,P,N,P,N,POINTER(C),N]; path.restype=I
+          reply=lib.viora_item_detail_reply_v1; reply.argtypes=[I,P,N,P,N]; reply.restype=I
+          p="/家/".encode(); u=b"user"; item="片?#".encode()
+          def target(k,p,u,i,buf,cap):
+              return path(k,p,len(p),u,len(u),i,len(i),buf,cap)
+          for provider in [1,2]:
+              buf=(C*8192).from_buffer_copy(b"!"*8192)
+              n=target(provider,p,u,item,buf,len(buf))
+              assert 0<n<len(buf)
+              expected=(b"/%E5%AE%B6"+(b"/emby" if provider==1 else b"")+b"/Users/user/Items/%E7%89%87%3F%23?Fields="
+                        b"ProductionYear,PremiereDate,ProviderIds,Overview,Genres,CommunityRating,OfficialRating,DateCreated,"
+                        b"ChildCount,UserData,OriginalTitle,CriticRating"+(b",UserDataPlayCount,UserDataLastPlayedDate" if provider==1 else b""))
+              assert bytes(buf[:n])==expected and buf[n]==b"!"
+              buf=(C*8192).from_buffer_copy(b"!"*8192)
+              assert target(provider,p,u,item,buf,n-1)==-2 and bytes(buf)==b"!"*8192
+              for invalid in [b"", b".", b"..", b"a/b", b"a\\b", b"%2F", b"\xff", b"x"*257]:
+                  assert target(provider,p,u,invalid,buf,len(buf))==-1 and bytes(buf)==b"!"*8192
+                  assert reply(200,invalid,len(invalid),invalid,len(invalid))==-9
+              assert target(provider,p,u,b"x"*256,buf,len(buf))>0
+          assert reply(200,item,len(item),item,len(item))==0
+          assert reply(200,item,len(item),None,0)==-9
+          assert reply(200,b"A",1,b"a",1)==-9
+          for status,result in [(-2,-3),(504,-2),(429,-7),(401,-5),(304,-9)]:
+              assert reply(status,None,0,None,0)==result
+          print("Rust item detail C ABI: two providers, exact targets, cancellation, malformed/foreign IDs and atomic output passed")
+          PY
+          cargo +1.100.1 fmt --all -- --check
