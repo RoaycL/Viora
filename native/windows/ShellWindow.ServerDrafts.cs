@@ -59,8 +59,9 @@ internal sealed partial class ShellWindow
                 _fullLibraryDraft = null;
                 items.Children.Clear();
                 showDraftCount(drafts.Count);
+                const string full = "服务器草稿已达上限。仍可编辑已保存的草稿。";
                 status.Text = drafts.Count >= ProviderDraftStore.Capacity
-                    ? "服务器草稿已达上限。仍可编辑已保存的草稿。"
+                    ? (feedback is null ? full : feedback + " " + full)
                     : feedback ?? "草稿仅保存在本机，不连接服务器。";
                 add.IsEnabled = drafts.Count < ProviderDraftStore.Capacity;
                 Button? selected = null;
