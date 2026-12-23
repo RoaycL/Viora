@@ -59,6 +59,7 @@ internal sealed partial class ShellWindow
         var browse = new Button { Content = "查看媒体库", FontFamily = BodyFont, Visibility = Visibility.Collapsed };
         AutomationProperties.SetAutomationId(browse, "AccountBrowseLibraries");
         section.Children.Insert(1, browse);
+        HomeDraftMount? handoff = null;
         browse.Click += async (_, _) =>
         {
             if (_draftDialogOpen || !IsCurrent() || _root.XamlRoot is not { } root) return;
@@ -82,7 +83,6 @@ internal sealed partial class ShellWindow
             foreach (var child in items.Children) if (child is Button b && b.Tag is ProviderDraft d) Paint(b, d);
         };
         _retireDraftAccountPage = () => { _retireDraftAccountPage = null; accountPage.Dispose(); };
-        HomeDraftMount? handoff = null;
         if (openHomeDraft)
             handoff = WatchHomeDraftMount(add, section, IsCurrent, () => Edit(null, add, homeOrigin: true));
 
