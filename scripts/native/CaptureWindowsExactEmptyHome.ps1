@@ -188,12 +188,25 @@ try {
                     $matches=@([WindowsReleaseDesktop]::Windows()|Where-Object {$_ -ne $window -and $_ -notin $initial -and [WindowsReleaseDesktop]::Owns($_,$owner.Id) -and [WindowsReleaseDesktop]::Title($_) -ceq 'Viora · 本地播放预览'})
                     if($matches.Count -eq 1){$matches[0]}
                 }
-                $picker=Wait-Probe $owner 'own player picker' {
+                $picker=Wait-Probe $owner 'own fully titled player picker' {
                     $p=[WindowsReleaseDesktop]::GetForegroundWindow()
-                    if($p -ne $window -and $p -ne $player -and $p -notin $initial -and [WindowsReleaseDesktop]::PickerTarget($p,$owner.Id,$player)){$p}
+                    if($p -ne $window -and $p -ne $player -and $p -notin $initial -and [WindowsReleaseDesktop]::PickerTarget($p,$owner.Id,$player) -and [WindowsReleaseDesktop]::Title($p) -cin @('Open','Open a file','Select a file')){$p}
                 }
-                [WindowsReleaseDesktop]::CancelHomePicker($picker,$owner.Id,$player)
-                $null=Wait-Probe $owner 'player now foreground' { $picker -notin [WindowsReleaseDesktop]::Windows() -and [WindowsReleaseDesktop]::GetForegroundWindow() -eq $player }
+                $pr=$ae::FromHandle($picker)
+                $cancelFile=Wait-Probe $owner 'picker-owned ready Cancel' {Find-HomeButton $pr $owner.Id 'Cancel'}
+                if(!$cancelFile.Current.IsEnabled -or ![WindowsReleaseDesktop]::PickerTarget($picker,$owner.Id,$player)){throw 'File picker Cancel not ready or no longer foreground'}
+                Write-Host ("PICKER_READY player="+$player+" picker="+$picker+" cancelRuntime="+($cancelFile.GetRuntimeId() -join ','))
+                # Invoke this exact picker-owned Cancel after it is fully present, without entering a filename.
+                $cancelFile.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+                $null=Wait-Probe $owner 'file picker genuinely dismissed' {$picker -notin [WindowsReleaseDesktop]::Windows()}
+                # Foreground player is the A/B *precondition*, not an outcome of this test.
+                # It is allowed to restore and activate only these two owned windows BEFORE sending the real background probe.
+                [void][WindowsReleaseDesktop]::ShowWindow($player,9)
+                [void][WindowsReleaseDesktop]::SetForegroundWindow($player)
+                $null=Wait-Probe $owner 'real restored foreground player before any test motion' {
+                    [WindowsReleaseDesktop]::GetForegroundWindow() -eq $player -and [WindowsReleaseDesktop]::Owns($player,$owner.Id)
+                }
+                Write-Host ("PLAYER_READY foreground="+[WindowsReleaseDesktop]::GetForegroundWindow()+" ownedLauncher="+$window)
                 [WindowsExactEmptyHome]::PutOwnedPlayerAside($player,$owner.Id); Start-Sleep -Milliseconds 400
                 $pf=$ae::FocusedElement
                 if($null -eq $pf -or $pf.Current.ProcessId -ne $owner.Id){throw 'No owned player keyboard focus'}
@@ -225,7 +238,10 @@ try {
                 $after=$ae::FocusedElement
                 if($after.Current.ProcessId -ne $owner.Id -or ($after.GetRuntimeId() -join ',') -cne $id -or !(Find-HomeButton $root $owner.Id '取消')){throw 'Pointer stole modal focus'}
                 $cancel.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
-                $null=Wait-Probe $owner 'cancel closed modal' {!(Find-HomeButton $root $owner.Id '保存草稿')}
+                $null=Wait-Probe $owner 'cancel finished and restored real Library origin' {
+                    $originControl=Find-HomeButton $root $owner.Id '添加服务器'
+                    $null -ne $originControl -and (Owns-Focus $originControl $owner.Id) -and !(Find-HomeButton $root $owner.Id '保存草稿')
+                }
                 Write-Host ("CLEAN_GENUINE_MOVEMENT {0} {1}: disabled-inert; drag-inert; real-twice={2}; stationary=rail; second-entry={2}; hover-no-activation; ordinary-click=draft; modal-focus-stable; cancel-no-save" -f $env:VIORA_TEST_REV,$size.w,$(if($env:VIORA_TEST_REV -ceq 'candidate'){'Add'}else{'Rail'}))
 
             }
@@ -234,6 +250,7 @@ try {
             if($null -eq $code -or $code -ne 0){throw "Original owned process did not exit normally ($code)"}
             foreach($dir in @((Join-Path $profile 'Local'),(Join-Path $profile 'Roaming'),[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData),[Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData))){foreach($name in @('Viora.NativePreview','Viora.Native.Windows')){if(Test-Path -LiteralPath (Join-Path $dir $name)){throw 'Unexpected preference root in no-save scenario'}}}
         } catch {
+            $fg=[WindowsReleaseDesktop]::GetForegroundWindow(); if([WindowsReleaseDesktop]::Owns($fg,$owner.Id)){Write-Host ('OWNED_FOREGROUND_DIAGNOSTIC '+$fg+' title='+[WindowsReleaseDesktop]::Title($fg))}else{Write-Host 'Foreground not owned'}
             $phaseErrors+=($app.Name + ': ' + $_.Exception.Message)
             Write-Warning ($phaseErrors[-1])
         } finally { $launch.Dispose() }
