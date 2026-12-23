@@ -181,7 +181,43 @@ try {
                 $files=@(Get-ChildItem (Split-Path $index) -Filter '*.line')
                 if($files.Count -ne 1 -or (Bytes $index) -cne $before){throw 'Expected exactly one line and untouched old index'}
                 $line=$files[0].FullName
+                # Both saves have the same UI status text. It may already be visible
+                # while the second save is completing; identify the actual durable commit.
+                $null=Wait-Proof $owner 'owned canonical HTTPS sidecar after second save' 8 {
+                    $raw=[IO.File]::ReadAllText($line,[Text.UTF8Encoding]::new($false,$true))
+                    $parts=$raw.Split([char]10)
+                    $parts.Length -eq 3 -and $parts[0] -cmatch '^VPL1 [0-9a-f]{32} 1
+            }else{
+                OpenLine
+                if((ValueOf 'DraftLineAddress').Current.Value -cne 'media.example.invalid/proxy' -or
+                   (ValueOf 'DraftLineName').Current.Value -cne '客厅'){throw 'Wrong canonical line after process restart'}
+                $toggle=ById 'DraftLineHttps'
+                if(([Windows.Automation.TogglePattern]$toggle.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)).Current.ToggleState -ne [Windows.Automation.ToggleState]::On){throw 'Reopened HTTP/HTTPS switch mismatch'}
+                $beforeCancelLine=Bytes $line
+                $beforeCancelIndex=Bytes $index
+                if($beforeCancelLine -cne $saved){throw 'Committed HTTPS bytes changed on restart before cancel'}
+                if($beforeCancelIndex -cne $before){throw 'VPD1 changed on restart before cancel'}
+                (ValueOf 'DraftLineName').SetValue('不保存')
+                InvokeOwned (Peer $button '取消')
+                $entry=Peer $button $row
+                Wait-ExactFocus $entry 'cancel restores original row'
+                if((Bytes $line) -cne $beforeCancelLine){throw 'Cancel changed canonical HTTPS sidecar'}
+                if((Bytes $index) -cne $beforeCancelIndex){throw 'Cancel changed VPD1 index'}
+                OpenLine
+                InvokeOwned (Peer $button '清除线路')
+                $null=Peer $text '主线路已清除。尚未连接服务器。'
+                if((Test-Path $line) -or (Bytes $index) -cne $before){throw 'Clear failed or changed old drafts'}
+            }
+            if(-not [WindowsReleaseDesktop]::Close($win,$owner.Id) -or -not $owner.WaitForExit(6000)){throw 'Owned shell did not close'}
+        }finally{$native.Dispose()}
+    }
+}finally{$desktop.Dispose()}
+Write-Output ("DRAFT_PRIMARY_PASS {0}x{1}" -f $w,$h)
+ -and
+                        $parts[1] -ceq '客厅' -and $parts[2] -ceq 'https://media.example.invalid/proxy'
+                }
                 $saved=Bytes $line
+                if((Bytes $index) -cne $before){throw 'Saving the confirmed HTTPS line changed VPD1'}
             }else{
                 OpenLine
                 if((ValueOf 'DraftLineAddress').Current.Value -cne 'media.example.invalid/proxy' -or
