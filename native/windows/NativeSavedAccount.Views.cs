@@ -28,6 +28,7 @@ internal sealed partial class NativeSavedAccount
     private HashSet<LibraryEntry>? published;
     private void CancelListing()
     {
+        RetireItems();
         var old=listing;listing=null;published=null;old?.Cancel();
     }
     internal void LeaveViews(Handle account)
@@ -49,7 +50,6 @@ internal sealed partial class NativeSavedAccount
             listing=query=CancellationTokenSource.CreateLinkedTokenSource(cancel);
             token=(byte[])secret.Clone();
         }
-        byte[]? body=null;
         void RequireCurrent()
         {
             if(cancel.IsCancellationRequested)throw new Failure(Reason.Cancelled);
@@ -65,33 +65,11 @@ internal sealed partial class NativeSavedAccount
             deadline.CancelAfter(TimeSpan.FromSeconds(6));
             await CheckSaved(deadline.Token).ConfigureAwait(false);
             var target=PlannedTarget(draft.Provider,saved,account.UserId);
-            using var req=new HttpRequestMessage(HttpMethod.Get,target){Version=HttpVersion.Version11,VersionPolicy=HttpVersionPolicy.RequestVersionExact};
-            req.Headers.ConnectionClose=true;req.Headers.Accept.ParseAdd("application/json");
-            // HttpClient requires header strings. These request-scoped values are not persisted,
-            // returned in row handles, or included in logs/errors.
-            var bearer=Encoding.ASCII.GetString(token);
-            if(draft.Provider==DraftProvider.Emby){
-                req.Headers.Add("X-Emby-Authorization",account.ClientIdentity);req.Headers.Add("X-Emby-Token",bearer);
-            }else req.Headers.Add("Authorization",account.ClientIdentity+", Token=\""+bearer+"\"");
-            deadline.Token.ThrowIfCancellationRequested();
-            using var res=await Http.SendAsync(req,HttpCompletionOption.ResponseHeadersRead,deadline.Token).ConfigureAwait(false);
-            deadline.Token.ThrowIfCancellationRequested();
-            int status=(int)res.StatusCode;
-            if(status is 401 or 403){
-                await CheckSaved(deadline.Token).ConfigureAwait(false);
-                lock(gate){RequireCurrent();listing=null;Clear();} // Only the same active query may retire the account.
-                throw new Failure(Reason.Rejected);
-            }
-            if(status is >=300 and <=399)throw new Failure(Reason.Redirect);
-            if(status!=200)throw new Failure(Reason.Unavailable);
-            var h=res.Content.Headers;
-            if(h.ContentLength is <=0 or >MaxViewsBytes || !string.Equals(h.ContentType?.MediaType,"application/json",StringComparison.OrdinalIgnoreCase) ||
-                (h.ContentType?.CharSet is string cs && !cs.Trim('"').Equals("utf-8",StringComparison.OrdinalIgnoreCase)) ||
-                h.ContentEncoding.Any(x=>!x.Equals("identity",StringComparison.OrdinalIgnoreCase)))throw new Failure(Reason.InvalidReply);
-            using var stream=await res.Content.ReadAsStreamAsync(deadline.Token).ConfigureAwait(false);
-            body=new byte[MaxViewsBytes+1];int read=await stream.ReadAtLeastAsync(body,body.Length,false,deadline.Token).ConfigureAwait(false);
-            if(read>MaxViewsBytes || (h.ContentLength is long declared && read!=declared))throw new Failure(Reason.InvalidReply);
-            var rows=ReadViews(body.AsMemory(0,read),account,token);
+            var rows=await ReadBounded(account,draft.Provider,token,target,MaxViewsBytes,
+                bytes=>ReadViews(bytes,account,token),async ()=>{
+                    await CheckSaved(deadline.Token).ConfigureAwait(false);
+                    lock(gate){RequireCurrent();listing=null;Clear();}
+                },deadline.Token).ConfigureAwait(false);
             await CheckSaved(deadline.Token).ConfigureAwait(false);
             lock(gate){deadline.Token.ThrowIfCancellationRequested();RequireCurrent();published=new(rows);return rows.AsReadOnly();}
         }
@@ -104,10 +82,44 @@ internal sealed partial class NativeSavedAccount
         catch(HttpRequestException){throw new Failure(Reason.Unavailable);}
         catch(IOException){throw new Failure(Reason.Unavailable);}
         finally {
-            if(body is not null)CryptographicOperations.ZeroMemory(body);CryptographicOperations.ZeroMemory(token);
+            CryptographicOperations.ZeroMemory(token);
             lock(gate){if(ReferenceEquals(listing,query))listing=null;query.Dispose();}
         }
     }
+
+    // One bounded authenticated GET; all status handling stays outside JSON parsing.
+    // The caller alone may retire its still-current generation after an auth denial.
+    private static async Task<T> ReadBounded<T>(Handle account,DraftProvider provider,byte[] token,Uri target,int maxBytes,
+        Func<ReadOnlyMemory<byte>,T> decode,Func<Task> denied,CancellationToken deadline)
+    {
+        byte[]? body=null;
+        try {
+            using var req=new HttpRequestMessage(HttpMethod.Get,target){Version=HttpVersion.Version11,VersionPolicy=HttpVersionPolicy.RequestVersionExact};
+            req.Headers.ConnectionClose=true;req.Headers.Accept.ParseAdd("application/json");
+            // HttpClient requires header strings. These request-scoped values are not persisted,
+            // returned in row handles, or included in logs/errors.
+            var bearer=Encoding.ASCII.GetString(token);
+            if(provider==DraftProvider.Emby){
+                req.Headers.Add("X-Emby-Authorization",account.ClientIdentity);req.Headers.Add("X-Emby-Token",bearer);
+            }else req.Headers.Add("Authorization",account.ClientIdentity+", Token=\""+bearer+"\"");
+            deadline.ThrowIfCancellationRequested();
+            using var res=await Http.SendAsync(req,HttpCompletionOption.ResponseHeadersRead,deadline).ConfigureAwait(false);
+            deadline.ThrowIfCancellationRequested();
+            int status=(int)res.StatusCode;
+            if(status is 401 or 403){await denied().ConfigureAwait(false);throw new Failure(Reason.Rejected);}
+            if(status is >=300 and <=399)throw new Failure(Reason.Redirect);
+            if(status!=200)throw new Failure(Reason.Unavailable);
+            var h=res.Content.Headers;
+            if((h.ContentLength is long length && (length<=0 || length>maxBytes)) || !string.Equals(h.ContentType?.MediaType,"application/json",StringComparison.OrdinalIgnoreCase) ||
+                (h.ContentType?.CharSet is string cs && !cs.Trim('"').Equals("utf-8",StringComparison.OrdinalIgnoreCase)) ||
+                h.ContentEncoding.Any(x=>!x.Equals("identity",StringComparison.OrdinalIgnoreCase)))throw new Failure(Reason.InvalidReply);
+            using var stream=await res.Content.ReadAsStreamAsync(deadline).ConfigureAwait(false);
+            body=new byte[maxBytes+1];int read=await stream.ReadAtLeastAsync(body,body.Length,false,deadline).ConfigureAwait(false);
+            if(read>maxBytes || (h.ContentLength is long declared && read!=declared))throw new Failure(Reason.InvalidReply);
+            return decode(body.AsMemory(0,read));
+        } finally { if(body is not null)CryptographicOperations.ZeroMemory(body); }
+    }
+
     private static List<LibraryEntry> ReadViews(ReadOnlyMemory<byte> bytes,Handle account,byte[] token)
     {
         try {
