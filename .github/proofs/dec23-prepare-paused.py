@@ -53,4 +53,7 @@ rpost=(root/'.github/proofs/pause-reopen.ps1').read_text(encoding='utf-8-sig')
 ptext=one(ptext,"$utf8Bom=[Text.UTF8Encoding]::new($true)","$reopen=@'\n"+rpost+"\n'@\n$closeShell='        Close-NativeShell ''Library shell'' $launchAge'\n$src=Replace-Once $src $closeShell ($reopen+[Environment]::NewLine+$closeShell)\n$utf8Bom=[Text.UTF8Encoding]::new($true)")
 # product test sources have fresh directories specific to each scenario/run
 ptext=one(ptext,"'viora_owned_wheel_observed=passed'))","'viora_owned_wheel_observed=passed','viora_pause_gate=passed','viora_pause_reopen=passed'))")
+ptext=one(ptext,"Join-Path $PSScriptRoot 'ordinary-candidate'","Join-Path $PSScriptRoot ('ordinary-'+$env:PAUSE_KIND)")
+ptext=one(ptext,"$smoke=@(& powershell.exe -NoProfile -NonInteractive -Sta -File $target -ExpectedStageTree $ExpectedStageTree 2>&1)","$savedErr=$ErrorActionPreference\n        try {\n            $ErrorActionPreference='Continue'; $PSNativeCommandUseErrorActionPreference=$false\n            $smoke=@(& powershell.exe -NoProfile -NonInteractive -Sta -File $target -ExpectedStageTree $ExpectedStageTree 2>&1 | ForEach-Object { Write-Host $_; $_ })\n            $childExit=$LASTEXITCODE\n        } finally { $ErrorActionPreference=$savedErr }\n        $LASTEXITCODE=$childExit")
+ptext=one(ptext,"$smoke | Write-Output","# Already streamed every observed line, including failures.")
 pout=root/'.github/proofs/VerifyPause.ps1';pout.write_text(ptext,encoding='utf-8-sig')
