@@ -1,4 +1,4 @@
-name: Local WinUI owned matching-pointer-frame calibration — not product acceptance
+name: Local picture wheel volume vs ordinary WinUI baseline (ordinary Release)
 on:
   push:
     branches: ['native/proof-player-picture-double-a066e2c']
@@ -12,7 +12,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { w: 960, h: 540, kind: candidate, sha: '6dc2e620b614bf0c6080ab9f7b83ff44249cb282' }
+          - { w: 960, h: 540, kind: baseline, sha: '1677769e46920091b5f6d299b09ccd89f2696fbc' }
+          - { w: 960, h: 540, kind: candidate, sha: 'f262b1bcb9b08cca10db3b053fdcf455dceb4116' }
+          - { w: 1600, h: 900, kind: baseline, sha: '1677769e46920091b5f6d299b09ccd89f2696fbc' }
+          - { w: 1600, h: 900, kind: candidate, sha: 'f262b1bcb9b08cca10db3b053fdcf455dceb4116' }
     env:
       CLOCK_ROLE: ${{ matrix.kind }}
       CLOCK_SHA: ${{ matrix.sha }}
@@ -32,7 +35,7 @@ jobs:
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.405'
-      - name: Instrument disposable pinned Release for observation only; not an acceptance binary
+      - name: Pin stage and verify unsigned ordinary Release
         id: stage
         shell: pwsh
         working-directory: .github/proofs/ordinary-candidate
@@ -49,32 +52,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $stagePath = Join-Path $env:RUNNER_TEMP 'viora-native'
           if (Test-Path -LiteralPath $stagePath) { throw 'Expected a fresh offline Release stage.' }
-          @'
-          from pathlib import Path
-          def edit(p,src,new):
-              file=Path(p)
-              s=file.read_text(encoding='utf-8')
-              if s.count(src)!=1: raise ValueError('Diagnostic anchor missing or ambiguous: '+p)
-              file.write_text(s.replace(src,new),encoding='utf-8')
-          edit("native/windows/PlayerWindow.xaml.cs","    private bool CanUsePictureGesture =>","    [System.Runtime.InteropServices.DllImport(\"user32.dll\")] private static extern int GetMessageTime();\n    [System.Runtime.InteropServices.DllImport(\"kernel32.dll\")] private static extern ulong GetTickCount64();\n    private int _snapshotSerial;\n    // Temporary hosted observation. No disk writes occur in the gesture interval.\n    private readonly System.Collections.Concurrent.ConcurrentQueue<string> _pictureTrace = new();\n    private void PicRaw(string evt, MediaPlaybackSession? session = null)\n    {\n        var stamp = Stopwatch.GetTimestamp();\n        var state = session is null ? \"\" : \" state=\" + session.PlaybackState + \" posMs=\" + (long)session.Position.TotalMilliseconds;\n        _pictureTrace.Enqueue(stamp + \" thread=\" + Environment.CurrentManagedThreadId + \" \" + evt + state);\n        if (_pictureTrace.Count > 400) _pictureTrace.TryDequeue(out _);\n    }\n    private void PicUI(string evt) => PicRaw(evt + \" pending=\" + (_pictureTap.HasValue ? \"1\":\"0\"), _player?.PlaybackSession);\n\n    private bool CanUsePictureGesture =>")
-          edit("native/windows/PlayerWindow.xaml.cs","        Video.PreviewKeyDown += OnPreviewKeyDown;","        Video.PreviewKeyDown += OnPreviewKeyDown;\n        Video.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, e) => PicUI(\"PointerPressed pointUs=\"+e.GetCurrentPoint(Video).Timestamp+\" msgMs=\"+unchecked((uint)GetMessageTime())+\" bootNow=\"+GetTickCount64()+\" src=\"+e.OriginalSource?.GetType().Name)), true);\n        Video.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler((_, e) => PicUI(\"PointerReleased pointUs=\"+e.GetCurrentPoint(Video).Timestamp+\" msgMs=\"+unchecked((uint)GetMessageTime())+\" bootNow=\"+GetTickCount64()+\" src=\"+e.OriginalSource?.GetType().Name)), true);")
-          edit("native/windows/PlayerWindow.xaml.cs","    private int _snapshotSerial;","    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]\n    private struct TracePOINT { public int x,y; }\n    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]\n    private struct TracePOINTER_INFO\n    {\n        public uint type,id,frame,flags;\n        public IntPtr source,target;\n        public TracePOINT pos,himetric,raw,himetricRaw;\n        public uint time,history;\n        public int data;\n        public uint keys;\n        public ulong qpc;\n        public uint change;\n    }\n    [System.Runtime.InteropServices.DllImport(\"user32.dll\",SetLastError=true)]\n    private static extern bool GetPointerInfo(uint pointerId,out TracePOINTER_INFO info);\n    [System.Runtime.InteropServices.DllImport(\"user32.dll\")]\n    private static extern IntPtr GetAncestor(IntPtr hwnd,uint flags);\n    [System.Runtime.InteropServices.DllImport(\"user32.dll\")]\n    private static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint pid);\n    private string OwnedMouseStamp(PointerRoutedEventArgs e,bool down)\n    {\n        var x=e.GetCurrentPoint(Video);\n        if(x.PointerDeviceType!=PointerDeviceType.Mouse) return \"skip=notmouse\";\n        if(IntPtr.Size!=8 || System.Runtime.InteropServices.Marshal.SizeOf<TracePOINTER_INFO>()!=96 || System.Runtime.InteropServices.Marshal.OffsetOf<TracePOINTER_INFO>(nameof(TracePOINTER_INFO.time)).ToInt32()!=64) throw new InvalidOperationException(\"Unexpected native pointer ABI.\");\n        var tag=\"xid=\"+x.PointerId+\" xframe=\"+x.FrameId+\" pointUs=\"+x.Timestamp;\n        if(!GetPointerInfo(x.PointerId,out var n)) { int err=System.Runtime.InteropServices.Marshal.GetLastWin32Error(); return tag+\" matched=0 err=\"+err; }\n        var h=WinRT.Interop.WindowNative.GetWindowHandle(this);\n        GetWindowThreadProcessId(n.target,out var process);\n        if(process!=(uint)Environment.ProcessId || (n.target!=h && GetAncestor(n.target,2)!=h)) return tag+\" matched=0 wrongTarget=1\";\n        bool ok=n.id==x.PointerId && n.frame==x.FrameId && n.type==4 && n.change==(down?1u:2u) && (n.flags & (down?0x10000u:0x40000u))!=0 && n.time!=0u;\n        return tag+\" matched=\"+(ok?\"1\":\"0\")+\" nativeId=\"+n.id+\" nativeFrame=\"+n.frame+\" nativeType=\"+n.type+\" button=\"+n.change+\" flags=\"+n.flags+\" nativeMs=\"+n.time+\" nativeQpc=\"+n.qpc;\n    }\n    private int _snapshotSerial;")
-          edit("native/windows/PlayerWindow.xaml.cs","PicUI(\"PointerPressed pointUs=\"+e.GetCurrentPoint(Video).Timestamp","PicUI(\"PointerPressed \"+OwnedMouseStamp(e,true)")
-          edit("native/windows/PlayerWindow.xaml.cs","PicUI(\"PointerReleased pointUs=\"+e.GetCurrentPoint(Video).Timestamp","PicUI(\"PointerReleased \"+OwnedMouseStamp(e,false)")
-          edit("native/windows/PlayerWindow.xaml.cs","    private void OnPictureTapped(object sender, TappedRoutedEventArgs e)\n    {","    private void OnPictureTapped(object sender, TappedRoutedEventArgs e)\n    {\n        PicUI(\"Tapped kind=\"+e.PointerDeviceType+\" handled=\"+e.Handled);")
-          edit("native/windows/PlayerWindow.xaml.cs","        if (_pictureTap is not { } pending) return;\n        _pictureTap = null;","        if (_pictureTap is not { } pending) return;\n        PicUI(\"cancel pending\");\n        _pictureTap = null;")
-          edit("native/windows/PlayerWindow.xaml.cs","        if (_pictureTap is not { } pending || !ReferenceEquals(pending.Timer, sender)) return;","        PicUI(\"timer-callback current=\"+(_pictureTap is {} f && ReferenceEquals(f.Timer,sender)));\n        if (_pictureTap is not { } pending || !ReferenceEquals(pending.Timer, sender)) return;")
-          edit("native/windows/PlayerWindow.xaml.cs","        timer.Tick += FinishPictureTap;\n        timer.Start();","        PicUI(\"arm timer intervalMs=\"+timer.Interval.TotalMilliseconds);\n        timer.Tick += FinishPictureTap;\n        timer.Start();")
-          edit("native/windows/PlayerWindow.xaml.cs","    private void OnPreviewKeyDown(object sender, KeyRoutedEventArgs e)\n    {","    private void OnPreviewKeyDown(object sender, KeyRoutedEventArgs e)\n    {\n        if (e.Key == VirtualKey.F7) {\n            e.Handled=true; PicUI(\"end snapshot\");\n            var path=Path.Combine(Path.GetTempPath(),\"viora-gesture-chronology-\"+(++_snapshotSerial)+\".txt\");\n            File.WriteAllLines(path+\".tmp\",System.Linq.Enumerable.Concat(new[]{\"frequency=\"+Stopwatch.Frequency},_pictureTrace.ToArray())); File.Move(path+\".tmp\",path); return;\n        }\n        if (e.Key is VirtualKey.K or VirtualKey.Number0) PicUI(\"key \"+e.Key+\" msgMs=\"+unchecked((uint)GetMessageTime())+\" bootNow=\"+GetTickCount64()+\" sender=\"+sender.GetType().Name+\" handled=\"+e.Handled+\" repeat=\"+e.KeyStatus.WasKeyDown);")
-          edit("native/windows/PlayerWindow.xaml.cs","                if (session.PlaybackState == MediaPlaybackState.Playing) player.Pause();\n                else player.Play();","                if (session.PlaybackState == MediaPlaybackState.Playing) {PicUI(\"key-command pause\");player.Pause();}\n                else {PicUI(\"key-command play\");player.Play();}")
-          edit("native/windows/PlayerWindow.xaml.cs","        void Changed(MediaPlaybackSession sender, object args) => Dispatch(() =>","        void Changed(MediaPlaybackSession sender, object args) {\n            PicRaw(\"media PlaybackStateChanged\",sender);\n            Dispatch(() =>")
-          edit("native/windows/PlayerWindow.xaml.cs","        });\n\n        void Sought(MediaPlaybackSession sender, object args)","        }); }\n\n        void Sought(MediaPlaybackSession sender, object args)")
-          edit("native/windows/PlayerWindow.Bottom.cs","            if (player.PlaybackSession.PlaybackState == MediaPlaybackState.Playing) player.Pause();\n            else player.Play();","            if (player.PlaybackSession.PlaybackState == MediaPlaybackState.Playing) {PicUI(\"picture-command pause\");player.Pause();}\n            else {PicUI(\"picture-command play\");player.Play();}")
-          '@ | python -
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $stagePath
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git restore -- native/windows/PlayerWindow.xaml.cs native/windows/PlayerWindow.Bottom.cs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B scripts/native/verify_artifact.py windows $stagePath --require-rust
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -98,7 +76,7 @@ jobs:
               if($null -ne $resolution){ Set-DisplayResolution -Width 1920 -Height 1080 -Force | Out-Host; Start-Sleep -Seconds 1 }
           }
           Write-Host "Hosted desktop: $([Windows.Forms.Screen]::PrimaryScreen.Bounds); required client $($env:VIORA_PROOF_W)x$($env:VIORA_PROOF_H)"
-      - name: Record source timestamps, injection windows, reversed pairs and double click
+      - name: Verify single-click play and pause, double-click window and input isolation
         shell: pwsh
         env:
           VIORA_STAGE_TREE_SHA: ${{ steps.stage.outputs.tree_sha }}

@@ -430,3 +430,57 @@ fn home_artwork_paths_are_bounded_origin_relative_and_owned_by_the_account() {
         );
     }
 }
+
+#[test]
+fn detail_reads_exact_account_item_and_metadata_without_opening_playback() {
+    for (provider, base, auth, suffix) in [
+        (
+            "emby",
+            "/NAS/emby",
+            Auth::EmbyApi,
+            ",UserDataPlayCount,UserDataLastPlayedDate",
+        ),
+        ("jellyfin", "/NAS", Auth::JellyfinApi, ""),
+    ] {
+        let endpoint = Endpoint::new(&route(provider), "srv", "lan", "/NAS").unwrap();
+        let account = endpoint.account(SCOPE, "u &").unwrap();
+        let first = account.detail("片?#").unwrap();
+        let second = account.detail("copy-2").unwrap();
+        let wire = first.check(&account).unwrap();
+        assert_eq!(wire.auth, auth);
+        assert!(matches!(wire.method, Method::Get));
+        assert_eq!(
+            wire.target,
+            format!(
+                "{base}/Users/u%20%26/Items/%E7%89%87%3F%23?Fields=ProductionYear,PremiereDate,\
+                 ProviderIds,Overview,Genres,CommunityRating,OfficialRating,DateCreated,ChildCount,\
+                 UserData,OriginalTitle,CriticRating{suffix}"
+            )
+        );
+        // Complete in reverse order. IDs, not equal-looking titles, bind replies.
+        assert_eq!(second.accept(&account, 200, Some("copy-2")), Ok(()));
+        assert_eq!(
+            first.accept(&account, 200, Some("copy-2")),
+            Err(Error::Detail(ResolveError::InvalidResponse))
+        );
+        let reentered = endpoint.account(SCOPE, "u &").unwrap();
+        let stale = account.detail("片?#").unwrap();
+        assert_eq!(stale.check(&reentered).err(), Some(Error::StaleOwner));
+        assert_eq!(
+            stale.accept(&reentered, 200, Some("片?#")),
+            Err(Error::StaleOwner)
+        );
+        for (status, id, error) in [
+            (-2, Some("片?#"), ResolveError::Cancelled),
+            (504, None, ResolveError::Timeout),
+            (401, None, ResolveError::AuthRejected),
+            (200, None, ResolveError::InvalidResponse),
+            (200, Some(" 片?#"), ResolveError::InvalidResponse),
+        ] {
+            assert_eq!(
+                account.detail("片?#").unwrap().accept(&account, status, id),
+                Err(Error::Detail(error))
+            );
+        }
+    }
+}

@@ -132,9 +132,7 @@ public sealed partial class PlayerWindow
         finally { _writingOverlay = false; }
     }
 
-    private void ToggleOverlayPlay(object sender, RoutedEventArgs args) => ToggleLocalPlayback();
-
-    private void ToggleLocalPlayback()
+    private void ToggleOverlayPlay(object sender, RoutedEventArgs args)
     {
         if (!HasLocalOverlay || _player is not { } player) return;
         try

@@ -9,7 +9,7 @@ if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hos
 }
 $checkout=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'ordinary-candidate')).Path
 if ($env:CLOCK_ROLE -cnotin @('baseline','candidate') -or
-    $env:CLOCK_SHA -cne (@{baseline='040060627b2bf99f89d7beabd0cb9334ce814829';candidate='6dc2e620b614bf0c6080ab9f7b83ff44249cb282'}[$env:CLOCK_ROLE]) -or (git -C $checkout rev-parse HEAD).Trim() -cne $env:CLOCK_SHA -or @(git -C $checkout diff --name-only).Count -ne 0){
+    $env:CLOCK_SHA -cne (@{baseline='1677769e46920091b5f6d299b09ccd89f2696fbc';candidate='f262b1bcb9b08cca10db3b053fdcf455dceb4116'}[$env:CLOCK_ROLE]) -or (git -C $checkout rev-parse HEAD).Trim() -cne $env:CLOCK_SHA -or @(git -C $checkout diff --name-only).Count -ne 0){
     throw 'The original factory checkout was not exact.'
 }
 $directory=Join-Path $checkout 'scripts\native'
@@ -27,76 +27,101 @@ function Replace-Once([string]$text,[string]$from,[string]$to) {
 $src=[IO.File]::ReadAllText($strict).Replace("`r`n","`n")
 $cs=[IO.File]::ReadAllText($desktop)
 $before=@'
-        $w=[int]$env:VIORA_PROOF_W; $h=[int]$env:VIORA_PROOF_H
         $role=$env:CLOCK_ROLE
-        $id='VioraLocalFullscreen'
-        if(!(Get-Control $playerUi $button '全屏' $id) -or !(Get-Control $playerUi $button '播放' 'VioraLocalPlay')){throw 'Expected windowed paused local player.'}
-        $original=[WindowsReleaseDesktop]::PictureGeometry($player,$appPid)
-        function Val { $v=Get-Control $playerUi ([Windows.Automation.ControlType]::Slider) '播放进度' 'VioraLocalTimeline'; if(!$v){throw 'Local timeline unavailable.'}; return $v.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern).Current.Value }
-        function PlayLabel {if(Get-Control $playerUi $button '暂停' 'VioraLocalPlay'){return 'playing'};if(Get-Control $playerUi $button '播放' 'VioraLocalPlay'){return 'paused'};return 'unknown'}
-        $i=0
-        function PrintCase([string]$case,[int]$index){
-            [WindowsReleaseDesktop]::ReadPictureChronology($player,$appPid)
-            $path=Join-Path (Join-Path $scratch 'Temp') "viora-gesture-chronology-$index.txt"
-            $null=Wait-For 'fresh completed timestamp snapshot' 2500 {Test-Path -LiteralPath $path}
-            $trace=@(Get-Content -LiteralPath $path)
-            if($trace.Count -lt 6 -or $trace[0] -notmatch '^frequency=(\d+)$'){throw 'Missing frequency.'}
-            $freq=[long]$Matches[1];$from=1
-            for($k=1;$k -lt $trace.Count;$k++){if($trace[$k].Contains(' key Number0 ')){$from=$k}}
-            $tail=@($trace[$from..($trace.Count-1)]);$first=[long]($tail[0].Split(' ')[0])
-            foreach($line in $tail){$st=[long]($line.Split(' ')[0]);$ms=[Math]::Round(1000.0*($st-$first)/$freq,2);Write-Host "INPUT_STAMP $case +${ms}ms $line"}
-            foreach($needle in @('PointerPressed','PointerReleased','Tapped kind=Mouse','end snapshot')){if(-not ($tail -match [regex]::Escape($needle))){throw "Missing event $needle for $case"}}
-            if($case -cne 'double' -and -not ($tail -match 'key K msgMs=')){throw "No key timestamp $case"}
-            Write-Host "INPUT_STATE $case name=$(PlayLabel) pos=$(Val) diagnostic_only=yes"
+        $t=[Windows.Automation.ControlType]::Slider
+        function Level {
+            $el=Get-Control $playerUi $t '音量'
+            if(!$el -or $el.Current.ProcessId -ne $appPid){throw 'Visible local volume slider not found.'}
+            $r=$el.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern)
+            if($r.Current.Minimum -ne 0 -or $r.Current.Maximum -ne 100){throw 'Unexpected native volume range.'}
+            return [double]$r.Current.Value
         }
-        $original=[WindowsReleaseDesktop]::PictureGeometry($player,$appPid)
-        foreach($case in @('plainMouseKey','plainKeyMouse','spacedMouseKey','spacedKeyMouse','markedMouseKey','markedKeyMouse','tieMouseKey','tieKeyMouse','double')){
-            if((PlayLabel) -ceq 'playing'){[WindowsReleaseDesktop]::Key($player,$appPid,0x4b);$null=Wait-For 'paused for new timestamp group' 2000 {(PlayLabel) -ceq 'paused'}}
-            [WindowsReleaseDesktop]::SeekOwnedStart($player,$appPid);Wait-Color 'B' 3500
-            $null=Wait-For 'blue stationary origin' 2000 {(PlayLabel) -ceq 'paused' -and (Val) -lt 80}
-            Start-Sleep -Milliseconds ([WindowsReleaseDesktop]::SettleDouble())
-            if($case -ceq 'double'){
-                $null=[WindowsReleaseDesktop]::ClickPicture($player,$appPid,2,'B',360)
-                $null=Wait-For 'double-click fullscreen plus unchanged pause' 3000 {(Get-Control $playerUi $button '退出全屏' $id) -and (PlayLabel) -ceq 'paused'}
-                Start-Sleep -Milliseconds ([WindowsReleaseDesktop]::SettleDouble())
-            }else{
-                $ticket=[WindowsReleaseDesktop]::PairStamp($player,$appPid,$case)
-                Write-Host "INPUT_SENT $case $ticket"
-                Start-Sleep -Milliseconds ([WindowsReleaseDesktop]::SettleDouble()+160)
+        function ExpectLevel([double]$number,[string]$step) {
+            Start-Sleep -Milliseconds 370
+            $actual=Level
+            if([Math]::Abs($actual-$number) -gt .15){throw "$step expected vs actual native refresh: $number vs $actual"}
+            Write-Host "WHEEL_STATE role=$role step=$step native_volume=$actual"
+        }
+        function SetLevel([double]$n){
+            $el=Get-Control $playerUi $t '音量'
+            $el.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern).SetValue($n)
+            ExpectLevel $n 'setup'
+        }
+        function DecodedWheel([int]$delta,[bool]$horizontal=$false){[WindowsReleaseDesktop]::PictureWheel($player,$appPid,$delta,$horizontal)}
+        function Expected([double]$base,[double]$next){if($role -ceq 'candidate'){return $next};return $base}
+        function MenuRow([string]$label,[bool]$enabled) {
+            $pidCond=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$appPid)
+            $nameCond=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$label)
+            $rows=@{}
+            foreach($rt in [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children,$pidCond)){
+                foreach($el in $rt.FindAll([Windows.Automation.TreeScope]::Descendants,$nameCond)){
+                    $v=$el.Current;$b=$v.BoundingRectangle
+                    if($v.ProcessId -eq $appPid -and $v.ControlType.ProgrammaticName -ceq 'ControlType.MenuItem' -and !$v.IsOffscreen -and $v.IsEnabled -eq $enabled -and !$b.IsEmpty -and $b.Width -gt 8 -and $b.Height -gt 5){$rows[$el.GetRuntimeId() -join ',']=$el}
+                }
             }
-            $i++; PrintCase $case $i
-            if($case -ceq 'double'){[WindowsReleaseDesktop]::EscapeFullscreen($player,$appPid);$null=Wait-For 'restored before close' 3000 { (Get-Control $playerUi $button '全屏' $id) -and [WindowsReleaseDesktop]::SamePicture([WindowsReleaseDesktop]::PictureGeometry($player,$appPid),$original) }}
+            if($rows.Count -gt 1){throw "Ambiguous menu row: $label"}
+            if($rows.Count -eq 1){return @($rows.Values)[0]}
         }
-        if(![WindowsReleaseDesktop]::WrapExamples()){throw '32-bit modular timestamp arithmetic failed.'}
-        Write-Host 'INPUT_WRAP deterministic math tests across unsigned/signed boundaries passed; not a real machine rollover'
-        Write-Output 'viora_gesture_chronology_observed=passed'
+        function SystemTransport([bool]$on){
+            $more=Get-Control $playerUi $button '更多播放选项' 'VioraLocalMore';if(!$more){throw 'Missing ordinary transport selector.'}
+            Activate-Button 'open ordinary transport selector' $player $more
+            $label=if($on){'切换到 Windows 系统播放控件'}else{'返回 Viora 播放控件'}
+            $row=Wait-For "owned transport row $label" 3000 {MenuRow $label $true}
+            $row.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+            $null=Wait-For 'transport mode visibly changed' 3000 {!(MenuRow $label $true) -and ([bool](Get-Control $playerUi $button '播放' 'VioraLocalPlay') -ne $on)}
+        }
+
+        if(!(Get-Control $playerUi $button '播放' 'VioraLocalPlay') -or ![WindowsReleaseDesktop]::Color($player,$appPid,'R')){throw 'Ordinary paused red decoder required.'}
+        SetLevel 50
+        DecodedWheel 120;ExpectLevel (Expected 50 55) 'up_one'
+        DecodedWheel -120;ExpectLevel 50 'down_one'
+        DecodedWheel 30;ExpectLevel (Expected 50 55) 'fine_positive_event'
+        DecodedWheel -30;ExpectLevel 50 'fine_negative_event'
+        DecodedWheel 120 $true;ExpectLevel 50 'horizontal_untouched'
+        SetLevel 98;DecodedWheel 120;ExpectLevel (Expected 98 100) 'clamp_max'
+        SetLevel 2;DecodedWheel -120;ExpectLevel (Expected 2 0) 'clamp_min'
+        SetLevel 50
+        $mute=Get-Control $playerUi $button '静音';if(!$mute){throw 'Missing native mute button.'}
+        Activate-Button 'mute real local media' $player $mute
+        $null=Wait-For 'native muted rather than gain zero' 2000 {Get-Control $playerUi $button '取消静音'}
+        DecodedWheel -120;ExpectLevel 0 'muted_down_stays_muted'
+        if(!(Get-Control $playerUi $button '取消静音')){throw 'Wheel down unmuted.'}
+        DecodedWheel 120
+        if($role -ceq 'candidate'){
+            ExpectLevel 50 'muted_up_restores_adjusted_gain'
+            if(!(Get-Control $playerUi $button '静音')){throw 'Wheel up failed to unmute.'}
+        }else{
+            ExpectLevel 0 'stock_muted_up'
+            Activate-Button 'restore stock media mute state' $player (Get-Control $playerUi $button '取消静音')
+            ExpectLevel 50 'stock_restore'
+        }
+        $time=Get-Control $playerUi $t '播放进度' 'VioraLocalTimeline'
+        $box=$time.Current.BoundingRectangle;$x=[int]($box.Left+$box.Width*.5);$y=[int]($box.Top+$box.Height*.5)
+        $atPoint=@($playerUi.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,$t)) | Where-Object {
+             !$_.Current.IsOffscreen -and $_.Current.IsEnabled -and $_.Current.BoundingRectangle.Contains([Windows.Point]::new($x,$y))
+        })
+        if($atPoint.Count -ne 1 -or ($atPoint[0].GetRuntimeId() -join ',') -cne ($time.GetRuntimeId() -join ',') -or $box.Width -lt 140){throw 'Timeline wheel point ambiguous.'}
+        [WindowsReleaseDesktop]::OwnedWheelAt($player,$appPid,$x,$y,120,$false);ExpectLevel 50 'timeline_keeps_own_wheel'
+        [WindowsReleaseDesktop]::Key($player,$appPid,0x38);Wait-Color 'R' 3500
+        $cap=Get-Control $playerUi $button '字幕' 'VioraLocalCaptions'
+        Activate-Button 'owned caption menu' $player $cap
+        $null=Wait-For 'genuine owned caption popup' 3500 {MenuRow '当前没有字幕轨道' $false}
+        DecodedWheel 120;ExpectLevel 50 'menu_blocks_picture_wheel'
+        if(MenuRow '当前没有字幕轨道' $false){[WindowsReleaseDesktop]::EscapeOwnedMenu($player,$appPid)}
+        $null=Wait-For 'caption popup closed' 2500 {!(MenuRow '当前没有字幕轨道' $false)}
+        SystemTransport $true
+        DecodedWheel 120
+        SystemTransport $false
+        ExpectLevel 50 'system_transport_does_not_run_viora_wheel'
+        if(!(Get-Control $playerUi $button '播放' 'VioraLocalPlay') -or !(Get-Control $playerUi $button '全屏' 'VioraLocalFullscreen')){throw 'Wheel changed play or fullscreen state.'}
+        Write-Output 'viora_owned_wheel_observed=passed'
 '@
 $methods=@'
-    [DllImport("user32")] private static extern uint GetDoubleClickTime();
-    public static int SettleDouble() { uint d=GetDoubleClickTime(); if(d<80 || d>5000)throw new InvalidOperationException("Unknown hosted double-click timing.");return (int)d+170; }
     public static int[] PictureGeometry(IntPtr w,int pid)
     {
         Rect c; var p=new Point();
         if(!OwnsLibraryKeyboard(w,pid)||Title(w)!="Viora · 本地播放预览"||!GetClientRect(w,out c)||!ClientToScreen(w,ref p))throw new InvalidOperationException("Foreground player not verified.");
         return new[]{p.X,p.Y,c.Right-c.Left,c.Bottom-c.Top};
-    }
-    public static bool SamePicture(int[] a,int[] b) {return a.Length==4&&b.Length==4&&a[0]==b[0]&&a[1]==b[1]&&a[2]==b[2]&&a[3]==b[3];}
-    public static void EscapeFullscreen(IntPtr w,int pid)
-    {
-        if (!ExactPrimaryClient(PictureGeometry(w,pid)))throw new InvalidOperationException("Only the owned fullscreen player accepts Escape.");
-        SendKey(w,pid,IntPtr.Zero,0x1b);
-    }
-    public static bool ExactPrimaryClient(int[] g) {return g.Length==4&&g[0]==0&&g[1]==0&&g[2]==GetSystemMetrics(0)&&g[3]==GetSystemMetrics(1);}
-    public static void ReadPictureChronology(IntPtr w,int pid) { PictureGeometry(w,pid);SendKey(w,pid,IntPtr.Zero,0x76); }
-    public static void SeekOwnedStart(IntPtr w,int pid) {PictureGeometry(w,pid);SendKey(w,pid,IntPtr.Zero,0x30);}
-    public static int MouseThreshold() { return SettleDouble()-170; }
-    public static string ClickPicture(IntPtr window,int pid,int count,char expected,int gap)
-    {
-        if((count!=1&&count!=2)||(expected!='R'&&expected!='G'&&expected!='B')||gap<1||gap>=MouseThreshold())throw new ArgumentOutOfRangeException("gesture");
-        var pt=PreparePicture(window,pid,expected);int x=pt[0],y=pt[1];
-        ClickLibraryRow(window,pid,x,y);
-        if(count==2){System.Threading.Thread.Sleep(gap);ClickLibraryRow(window,pid,x,y);}
-        return x+","+y;
     }
     private static int[] PreparePicture(IntPtr window,int pid,char expected){
         var g=PictureGeometry(window,pid);
@@ -122,31 +147,18 @@ $methods=@'
 
         return new[]{x,y};
     }
-    [DllImport("kernel32")] private static extern ulong GetTickCount64();
-    public static bool WrapExamples(){
-        return unchecked((int)(2u-0xfffffffdu))==5 && unchecked((int)(0xfffffffdu-2u))==-5 &&
-            unchecked((int)(0x80000001u-0x7ffffffeu))==3 && unchecked((int)(17u-17u))==0;
+    public static void PictureWheel(IntPtr w,int pid,int delta,bool horizontal){
+        var xy=PreparePicture(w,pid,'R');OwnedWheelAt(w,pid,xy[0],xy[1],delta,horizontal);
     }
-    public static string PairStamp(IntPtr w,int pid,string name){
-        if(name!="plainMouseKey"&&name!="plainKeyMouse"&&name!="spacedMouseKey"&&name!="spacedKeyMouse"&&name!="markedMouseKey"&&name!="markedKeyMouse"&&name!="tieMouseKey"&&name!="tieKeyMouse")throw new ArgumentException("Unknown fixed pair.");
-        var pt=PreparePicture(w,pid,'B');var x=pt[0];var y=pt[1];
-        bool keyFirst=name.EndsWith("KeyMouse",StringComparison.Ordinal), marked=name.StartsWith("marked",StringComparison.Ordinal), spaced=name.StartsWith("spaced",StringComparison.Ordinal);
-        var ticket=""; uint first=unchecked((uint)(GetTickCount64()-173)),second=unchecked(first+47u);
-        for(int i=0;i<2;i++){
-            bool key=i==0?keyFirst:!keyFirst;
-            if(i==1&&spaced)System.Threading.Thread.Sleep(45);
-            Point cursor;if(!GetCursorPos(out cursor)||cursor.X!=x||cursor.Y!=y||!OwnsLibraryPoint(w,pid,x,y)||!OwnsLibraryKeyboard(w,pid)||Title(w)!="Viora · 本地播放预览"||!InputDesktopReady())throw new InvalidOperationException("Input not owned.");
-            foreach(int k in new[]{1,0x4b,0x10,0x11,0x12,0x5b,0x5c})if(GetAsyncKeyState(k)<0)throw new InvalidOperationException("Held key or button.");
-            uint stamp=name.StartsWith("tie",StringComparison.Ordinal)?first:(marked?(i==0?first:second):0);
-            var pair=key?new[]{KeyboardInput(0x4b,false),KeyboardInput(0x4b,true)}:new[]{new Input{Data=new InputData{Mouse=new MouseData{Flags=2}}},new Input{Data=new InputData{Mouse=new MouseData{Flags=4}}}};
-            for(int n=0;n<2;n++){if(key)pair[n].Data.Key.Time=stamp;else pair[n].Data.Mouse.Time=stamp;}
-            int bytes=System.Runtime.InteropServices.Marshal.SizeOf(typeof(Input));if(IntPtr.Size!=8||bytes!=40)throw new InvalidOperationException("Unexpected pointer ABI.");
-            var before=GetTickCount64();var q0=System.Diagnostics.Stopwatch.GetTimestamp();
-            var sent=SendInput(2,pair,bytes);var q1=System.Diagnostics.Stopwatch.GetTimestamp();var after=GetTickCount64();
-            if(sent!=2){if(sent==1&&OwnsLibraryPoint(w,pid,x,y)&&OwnsLibraryKeyboard(w,pid))SendInput(1,new[]{pair[1]},bytes);throw new InvalidOperationException("Input incomplete; no retry.");}
-            ticket+=(i==0?"":" ")+(key?"K":"M")+":tag="+stamp+",bootLo="+before+",bootHi="+after+",qLo="+q0+",qHi="+q1;
-        }
-        return ticket;
+    public static void EscapeOwnedMenu(IntPtr w,int pid){PictureGeometry(w,pid);SendKey(w,pid,IntPtr.Zero,0x1b);}
+    public static void OwnedWheelAt(IntPtr w,int pid,int x,int y,int delta,bool horizontal){
+        if(delta!=120&&delta!=-120&&delta!=30&&delta!=-30)throw new ArgumentOutOfRangeException("wheel delta");
+        if(!OwnsLibraryKeyboard(w,pid)||Title(w)!="Viora · 本地播放预览"||!OwnsLibraryPoint(w,pid,x,y))throw new InvalidOperationException("Wheel owner unavailable.");
+        PointAtLibraryRow(w,pid,x,y);
+        Point pos;if(!GetCursorPos(out pos)||pos.X!=x||pos.Y!=y||!OwnsLibraryPoint(w,pid,x,y)||!OwnsLibraryKeyboard(w,pid))throw new InvalidOperationException("Wheel target moved.");
+        foreach(int key in new[]{1,2,4,0x10,0x11,0x12,0x5b,0x5c})if(GetAsyncKeyState(key)<0)throw new InvalidOperationException("Unexpected chord in wheel proof.");
+        var ev=new Input{Data=new InputData{Mouse=new MouseData{Flags=horizontal?0x1000u:0x800u,Data=unchecked((uint)delta)}}};
+        int bytes=Marshal.SizeOf(typeof(Input));if(IntPtr.Size!=8||bytes!=40||SendInput(1,new[]{ev},bytes)!=1)throw new InvalidOperationException("Single wheel event not accepted.");
     }
     [DllImport("user32")] private static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32", SetLastError=true)] private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
@@ -199,7 +211,7 @@ try {
     } finally { Pop-Location }
     $smoke | Write-Output
     if($proofExit -eq 0) {
-        foreach($key in @('viora_winui_release_library_offline=passed','viora_gesture_chronology_observed=passed')) {
+        foreach($key in @('viora_winui_release_library_offline=passed','viora_owned_wheel_observed=passed')) {
             if(@($smoke | Where-Object { $_ -ceq $key }).Count -ne 1) {throw "Missing unchanged or targeted strict marker: $key"}
         }
     }

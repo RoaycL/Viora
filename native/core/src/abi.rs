@@ -655,6 +655,69 @@ pub unsafe extern "C" fn viora_fixture_stream_target_v1(
     }
 }
 
+/// Copies a read-only, user-scoped detail target. The host owns TLS, account,
+/// row identity and cancellation; this neither reads a server nor starts playback.
+///
+/// # Safety
+/// Inputs must be readable for their lengths; output must be writable for capacity.
+#[no_mangle]
+pub unsafe extern "C" fn viora_item_detail_target_v1(
+    provider: i32,
+    prefix: *const u8,
+    prefix_len: u32,
+    user: *const u8,
+    user_len: u32,
+    item: *const u8,
+    item_len: u32,
+    target: *mut u8,
+    capacity: u32,
+) -> i32 {
+    // SAFETY: the caller provides readable user and item spans.
+    let (Some(user), Some(item)) =
+        (unsafe { (provider_id(user, user_len), provider_id(item, item_len)) })
+    else {
+        return -1;
+    };
+    // SAFETY: forwards caller-owned prefix and target spans unchanged.
+    unsafe {
+        copy_provider_target(
+            provider,
+            prefix,
+            prefix_len,
+            target,
+            capacity,
+            ProviderTarget::Detail(user, item),
+        )
+    }
+}
+
+/// Validates the decoded Id on the original detail request's response. This does
+/// not validate the JSON object or the host's account/page/selection generation.
+///
+/// # Safety
+/// On HTTP 200, non-null input spans must be readable for their supplied lengths.
+#[no_mangle]
+pub unsafe extern "C" fn viora_item_detail_reply_v1(
+    status: i32,
+    requested: *const u8,
+    requested_len: u32,
+    returned: *const u8,
+    returned_len: u32,
+) -> i32 {
+    if let Err(error) = crate::emby_playback::classify_status(status) {
+        return error as i32;
+    }
+    // SAFETY: the caller supplies readable spans; helper bounds lengths before reading.
+    let (expected, actual) = unsafe {
+        (
+            provider_id(requested, requested_len),
+            provider_id(returned, returned_len),
+        )
+    };
+    crate::emby_requests::check_detail_id(status, expected, actual)
+        .map_or_else(|e| e as i32, |()| 0)
+}
+
 /// Copies one account- and item-specific resume readback target without I/O or credentials.
 ///
 /// # Safety
@@ -734,6 +797,7 @@ enum ProviderTarget<'a> {
     PlaybackMetadata(&'a str, &'a str),
     DirectMp4(&'a str),
     Progress(&'a str, &'a str),
+    Detail(&'a str, &'a str),
     Stopped,
     FixtureStream(&'a str, &'a str, &'a str, &'a str),
 }
@@ -819,6 +883,17 @@ unsafe fn copy_provider_target(
             .and_then(|account| {
                 account
                     .playback_info(item, None)?
+                    .check(&account)
+                    .map(|wire| wire.target.clone())
+            }),
+        ProviderTarget::Detail(user, item) => endpoint
+            .account(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                user,
+            )
+            .and_then(|account| {
+                account
+                    .detail(item)?
                     .check(&account)
                     .map(|wire| wire.target.clone())
             }),

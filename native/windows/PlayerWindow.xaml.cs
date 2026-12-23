@@ -65,23 +65,36 @@ public sealed partial class PlayerWindow : Window
         // Only the decoded picture owns this gesture. Header, timeline, dialogs and the
         // optional Windows transport keep their own input and never bubble through Video.
         Video.IsDoubleTapEnabled = true;
-        Video.AddHandler(UIElement.TappedEvent, new TappedEventHandler(OnPictureTapped), true);
         Video.AddHandler(UIElement.DoubleTappedEvent, new DoubleTappedEventHandler((_, e) =>
         {
-            CancelPictureTap();
-            if (!CanUsePictureGesture) return;
+            if (!CanUsePictureInput) return;
             e.Handled = true;
             HandleWindowKey(VirtualKey.F, repeat: false);
         }), true);
-        PlayerRoot.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, e) =>
-        {
-            if (_pictureTap is not null && !IsPictureElement(e.OriginalSource as DependencyObject))
-                CancelPictureTap();
-        }), true);
-        Activated += (_, e) => { if (e.WindowActivationState == WindowActivationState.Deactivated) CancelPictureTap(); };
+        Video.PointerWheelChanged += OnPictureWheel;
         // A direct transport-bar drag wins over an uncommitted keyboard preview.
         Video.AddHandler(UIElement.PointerPressedEvent,
             new PointerEventHandler((_, _) => CancelPreview()), true);
+    }
+
+    private bool CanUsePictureInput => HasLocalOverlay && !_useSystemTransport && !Video.IsFullWindow &&
+        !_closed && !_asking && _openChromeMenus == 0 && OpenButton.IsEnabled && _progress is { Started: true };
+
+    private void OnPictureWheel(object sender, PointerRoutedEventArgs e)
+    {
+        if (!CanUsePictureInput || _player is not { } player) return;
+        var point = e.GetCurrentPoint(Video);
+        var wheel = point.Properties;
+        if (point.PointerDeviceType != PointerDeviceType.Mouse || wheel.IsHorizontalMouseWheel || wheel.MouseWheelDelta == 0) return;
+        e.Handled = true;
+        try
+        {
+            // The legacy picture surface stepped once per delivered event, including fine wheel deltas.
+            KeyboardVolume.Apply(player, wheel.MouseWheelDelta > 0 ? VirtualKey.Up : VirtualKey.Down, repeat: false);
+            ShowPlayerChrome();
+            RefreshBottomChrome();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { ControlFailed("pictureWheelVolume", ex); }
     }
 
 #if VIORA_CI_LOCAL_PLAYER_STAGES
@@ -579,53 +592,6 @@ public sealed partial class PlayerWindow : Window
     private static bool Down(VirtualKey key) =>
         (InputKeyboardSource.GetKeyStateForCurrentThread(key) & CoreVirtualKeyStates.Down) != 0;
 
-    private (Microsoft.UI.Dispatching.DispatcherQueueTimer Timer, MediaPlayer Owner, object? Focus)? _pictureTap;
-
-    private bool CanUsePictureGesture => HasLocalOverlay && !_useSystemTransport && !Video.IsFullWindow &&
-        !_closed && !_asking && _timelineWindowActive && _openChromeMenus == 0 &&
-        OpenButton.IsEnabled && _progress is { Started: true };
-
-    private bool IsPictureElement(DependencyObject? node)
-    {
-        for (; node is UIElement; node = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(node))
-            if (ReferenceEquals(node, Video)) return true;
-        return false;
-    }
-
-    private void CancelPictureTap()
-    {
-        if (_pictureTap is not { } pending) return;
-        _pictureTap = null;
-        pending.Timer.Stop();
-        pending.Timer.Tick -= FinishPictureTap;
-    }
-
-    private void FinishPictureTap(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object? args)
-    {
-        if (_pictureTap is not { } pending || !ReferenceEquals(pending.Timer, sender)) return;
-        CancelPictureTap();
-        if (!CanUsePictureGesture || !ReferenceEquals(_player, pending.Owner) || Video.XamlRoot is not { } root) return;
-        var focus = FocusManager.GetFocusedElement(root);
-        if (ReferenceEquals(focus, pending.Focus) || IsPictureElement(focus as DependencyObject))
-            ToggleLocalPlayback();
-    }
-
-    private void OnPictureTapped(object sender, TappedRoutedEventArgs e)
-    {
-        // WinUI raises Tapped on the first mouse click even for a double-click. One
-        // cancellable deadline uses the OS double-click setting; there is no idle polling.
-        if (e.PointerDeviceType != PointerDeviceType.Mouse || !CanUsePictureGesture ||
-            _player is not { } owner || Video.XamlRoot is not { } root) return;
-        e.Handled = true;
-        if (_pictureTap is { } prior) FinishPictureTap(prior.Timer, null); // Two distinct Tapped events are two singles.
-        var timer = DispatcherQueue.CreateTimer();
-        timer.Interval = TimeSpan.FromMilliseconds(new Windows.UI.ViewManagement.UISettings().DoubleClickTime);
-        timer.IsRepeating = false;
-        _pictureTap = (timer, owner, FocusManager.GetFocusedElement(root));
-        timer.Tick += FinishPictureTap;
-        timer.Start();
-    }
-
     private void HandleWindowKey(VirtualKey key, bool repeat)
     {
         // Keep a held Escape from closing the file after it exits full-window mode.
@@ -697,7 +663,6 @@ public sealed partial class PlayerWindow : Window
     {
         // Let the active XAML menu own Escape, arrows and Enter. The root
         // playback shortcuts must not close or seek the movie underneath it.
-        CancelPictureTap();
         if (_asking || _closed || e.Handled || _openChromeMenus != 0) return;
         bool repeat = e.KeyStatus.WasKeyDown;
         var key = e.Key;
@@ -846,7 +811,6 @@ public sealed partial class PlayerWindow : Window
 
     private void Stop(bool ended = false)
     {
-        CancelPictureTap();
         CancelPreview();
         _seekTimer = null;
 #if DEBUG
