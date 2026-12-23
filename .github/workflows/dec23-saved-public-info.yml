@@ -1,4 +1,4 @@
-name: Anonymous saved endpoint probe in ordinary WinUI Release
+name: Observed stale line cannot rearm an anonymous probe
 on:
   push:
     branches: [proof/dec23-saved-public-info]
@@ -14,19 +14,20 @@ jobs:
       fail-fast: false
       matrix:
         width: [960, 1600]
+        identity: [baseline, candidate]
     env:
       DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
-      VIORA_DRAFT_FOCUS_PROOF: candidate
+      VIORA_DRAFT_FOCUS_PROOF: ${{ matrix.identity }}
       VIORA_PROOF_WIDTH: ${{ matrix.width }}
-      VIORA_FOCUS_PRODUCT: b58d6b5cb8ac96c6bcf154b82f37751da5b16941
+      VIORA_FOCUS_PRODUCT: ${{ matrix.identity == 'baseline' && '1677769e46920091b5f6d299b09ccd89f2696fbc' || '773a52e9afc46734986ffc24e617f9b73d29428c' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          ref: b58d6b5cb8ac96c6bcf154b82f37751da5b16941
+          ref: ${{ matrix.identity == 'baseline' && '1677769e46920091b5f6d299b09ccd89f2696fbc' || '773a52e9afc46734986ffc24e617f9b73d29428c' }}
           path: winui-candidate
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -68,12 +69,15 @@ jobs:
           if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
               $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Unverified staged Windows candidate.' }
           "tree_sha256=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
-      - name: Verify endpoint persistence and validation in normal editor
+      - name: Verify observed pre- and post-request saved-line changes in normal editor
         shell: pwsh
         timeout-minutes: 8
         run: |
           $ErrorActionPreference='Stop'
           powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/TestSavedPublicInfo.ps1 | Tee-Object -Variable proof
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $calls = if ($env:VIORA_DRAFT_FOCUS_PROOF -ceq 'baseline'){14}else{12}
+          $expected = "STALE_PROBE_AB_PASS $env:VIORA_DRAFT_FOCUS_PROOF $env:VIORA_PROOF_WIDTH calls=$calls alternate=0 source=restored lockAnd503=retryable"
+          if (@($proof | Where-Object { $_ -ceq $expected }).Count -ne 1){throw 'Missing exact stale probe A/B signal.'}
           $h = if ($env:VIORA_PROOF_WIDTH -eq '960') {540} else {900}
           if (@($proof | Where-Object { $_ -ceq "DRAFT_PROBE_PASS ${env:VIORA_PROOF_WIDTH}x$h" }).Count -ne 1){throw 'Missing exact completed UI proof.'}

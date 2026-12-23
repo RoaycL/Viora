@@ -8,9 +8,9 @@ if($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-host
   $env:GITHUB_JOB -cne 'windows-library-proof' -or $env:VIORA_DRAFT_FOCUS_PROOF -notin @('candidate','baseline') -or
   $PSVersionTable.PSEdition -cne 'Desktop' -or -not [Environment]::UserInteractive -or
   [Diagnostics.Process]::GetCurrentProcess().SessionId -le 0){throw 'Disposable hosted desktop only.'}
-$nativeSha='b58d6b5cb8ac96c6bcf154b82f37751da5b16941'
 $base=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 $nativeCheckout=(Resolve-Path -LiteralPath (Join-Path $base 'winui-candidate')).Path
+$nativeSha=if($env:VIORA_DRAFT_FOCUS_PROOF -ceq 'baseline'){'1677769e46920091b5f6d299b09ccd89f2696fbc'}else{'773a52e9afc46734986ffc24e617f9b73d29428c'}
 if((git -C $nativeCheckout rev-parse HEAD).Trim() -cne $nativeSha -or @(git -C $nativeCheckout diff --name-only).Count -ne 0) {
    throw 'Expected the unmodified exact candidate renderer.'
 }
@@ -141,6 +141,26 @@ function OpenLine {
     InvokeOwned (ById 'DraftPrimaryLineOpen')
     $null=ById 'DraftLineAddress'
 }
+
+# Only the disposable profile's exact selected, already verified GUID/provider VPL1.
+function Write-VerifiedLine([string]$from,[string]$to) {
+    $lock=[IO.File]::Open(($index+'.lock'),[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    try {
+        if((Bytes $index) -cne $before -or (Bytes $line) -cne $from){throw 'Concurrent fixture mutation'}
+        $tmp=$line+'.swap.tmp';$bak=$line+'.swap.prev'
+        if((Test-Path -LiteralPath $tmp) -or (Test-Path -LiteralPath $bak)){throw 'Expected fresh swap paths'}
+        [IO.File]::WriteAllBytes($tmp,[Convert]::FromBase64String($to));[IO.File]::Replace($tmp,$line,$bak)
+        if((Bytes $bak) -cne $from -or (Bytes $line) -cne $to){throw 'Wrong persisted swap bytes'}
+        [IO.File]::Delete($bak)
+    }finally{$lock.Dispose()}
+}
+function Assert-ProbeState([bool]$enabled) {
+    $null=Wait-Proof $owner 'exact stale button enabled state' 4 {
+        $b=Native-Peer $uia $button '检测已保存线路' $owner.Id
+        $null -ne $b -and $b.Current.IsEnabled -eq $enabled
+    }
+}
+
 function CheckStatus([string]$scenario,[string]$expectedStatus,[int]$expectedRequests) {
     $wire.Mode=$scenario
     InvokeOwned (ById 'DraftLineProbe')
@@ -152,6 +172,7 @@ function CheckStatus([string]$scenario,[string]$expectedStatus,[int]$expectedReq
 }
 Add-Type -Path (Join-Path $nativeCheckout 'native\windows\tests\OwnedPublicInfoWire.cs') -ReferencedAssemblies @('System.dll','System.Core.dll')
 $wire=[OwnedPublicInfoWire]::new()
+$wireB=[OwnedPublicInfoWire]::new()
 $addr='127.0.0.1:'+$wire.Port+'/demo'
 $desktop=[WindowsExactPlayerHeader+CaptureDesktop]::new()
 try{
@@ -168,6 +189,8 @@ try{
             InvokeOwned (Peer $button '资源库')
             if($phase -eq 1){
                 $null=Peer $text '还没有媒体服务器'
+                ClickPeer (Peer $button '添加服务器');(ValueOf 'DraftDisplayName').SetValue('other')
+                InvokeOwned (Peer $button '保存草稿');$null=Peer $button '编辑服务器草稿：other  ·  Emby  ·  未连接'
                 ClickPeer (Peer $button '添加服务器')
                 (ValueOf 'DraftDisplayName').SetValue($name)
                 InvokeOwned (Peer $button '保存草稿')
@@ -178,8 +201,9 @@ try{
                 $null=Peer $text '主线路已保存。尚未连接服务器。'
                 $index=(IndexFile).FullName
                 $rows=[IO.File]::ReadAllBytes($index)
-                if($rows.Length -lt 25 -or $rows[4] -ne 1){throw 'Expected one owned VPD1 row'}
-                $id=([guid]::new([byte[]]($rows[5..20]))).ToString('N')
+                if($rows[4] -ne 2 -or $rows.Length -lt 48 -or [BitConverter]::ToUInt16($rows,22) -ne 5 -or [Text.Encoding]::UTF8.GetString($rows,24,5) -cne 'other'){throw 'Expected exact two-row owned index'}
+                if([Text.Encoding]::UTF8.GetString($rows,48,[BitConverter]::ToUInt16($rows,46)) -cne $name){throw 'Named source was not second'}
+                $id=([guid]::new([byte[]]($rows[29..44]))).ToString('N')
                 $line=$index+'.'+$id+'.line'
                 $canonical='VPL1 '+$id+' 1'+[char]10+'本机模拟'+[char]10+'http://'+$addr
                 $null=Wait-Proof $owner 'durable exact mock line' 8 {
@@ -193,13 +217,11 @@ try{
                 CheckStatus 'ok' '已识别 Emby 服务。尚未登录。' 1
                 CheckStatus 'denied' '服务器拒绝匿名检测。尚未登录。' 2
                 CheckStatus 'bad' '服务器响应无法识别。尚未登录。' 3
-                CheckStatus 'escaped-name' '已识别 Emby 服务。尚未登录。' 4
-                CheckStatus 'invalid-name' '服务器响应无法识别。尚未登录。' 5
-                CheckStatus 'redirect' '服务器要求重定向，未跟随。请核对线路地址。' 6
-                CheckStatus 'unavailable' '线路当前无法访问。尚未登录。' 7
+                CheckStatus 'redirect' '服务器要求重定向，未跟随。请核对线路地址。' 4
+                CheckStatus 'unavailable' '线路当前无法访问。尚未登录。' 5
                 $wire.Mode='slow'
                 InvokeOwned (ById 'DraftLineProbe')
-                $null=Wait-Proof $owner 'actual owned request is pending' 4 {$wire.Requests -eq 8}
+                $null=Wait-Proof $owner 'actual owned request is pending' 4 {$wire.Requests -eq 6}
                 (ValueOf 'DraftLineName').SetValue('不保存')
                 $null=Wait-Proof $owner 'unsaved edit makes probe unavailable' 4 {
                     $b=Native-Peer $uia $button '检测已保存线路' $owner.Id
@@ -210,14 +232,74 @@ try{
                 Wait-ExactFocus $entry 'return to original disconnected row'
                 OpenLine
                 if((ValueOf 'DraftLineName').Current.Value -cne '本机模拟'){throw 'Probe persisted a cancelled edit'}
-                CheckStatus 'ok' '已识别 Emby 服务。尚未登录。' 9
+                CheckStatus 'ok' '已识别 Emby 服务。尚未登录。' 7
                 InvokeOwned (Peer $button '取消')
                 $entry=Peer $button $row
                 Wait-ExactFocus $entry 'return after anonymous checks'
                 if((Bytes $index) -cne $before -or (Bytes $line) -cne $lineBefore){throw 'Anonymous checks must not modify stored drafts or mark connected'}
+                # Retryable read error: the disposable writer lock is held, no socket should open.
+                OpenLine
+                $gate=[IO.File]::Open(($index+'.lock'),[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+                try{
+                    InvokeOwned (ById 'DraftLineProbe')
+                    $null=Peer $text '无法核对已保存的线路，未采用检测结果。'
+                    Assert-ProbeState $true
+                    if($wire.Requests -ne 7){throw 'Locked line unexpectedly probed'}
+                }finally{$gate.Dispose()}
+                CheckStatus 'unavailable' '线路当前无法访问。尚未登录。' 8
+                CheckStatus 'ok' '已识别 Emby 服务。尚未登录。' 9
+                $candidate=$env:VIORA_DRAFT_FOCUS_PROOF -ceq 'candidate'
+                $strict=[Text.UTF8Encoding]::new($false,$true)
+                $altRaw='VPL1 '+$id+' 1'+[char]10+'明确修改的第二条'+[char]10+'http://127.0.0.1:'+$wireB.Port+'/demo'
+                $alt=[Convert]::ToBase64String($strict.GetBytes($altRaw))
+                Write-VerifiedLine $lineBefore $alt
+                InvokeOwned (ById 'DraftLineProbe')
+                $null=Peer $text '线路已更改，请取消并重新打开。未检测。'
+                Assert-ProbeState (!$candidate)
+                if($wire.Requests -ne 9 -or $wireB.Requests -ne 0){throw 'Pre-dispatch mismatch opened a socket'}
+                Write-VerifiedLine $alt $lineBefore
+                # Resync actual text and toggle events; a latched snapshot must remain unusable.
+                (ValueOf 'DraftLineName').SetValue('暂时更改')
+                (ValueOf 'DraftLineName').SetValue('本机模拟')
+                Assert-ProbeState (!$candidate)
+                $expected=9
+                if(!$candidate){
+                    $expected++;CheckStatus 'ok' '已识别 Emby 服务。尚未登录。' $expected
+                }else{
+                    $null=Peer $text '线路已更改，请取消并重新打开。未检测。'
+                }
+                InvokeOwned (Peer $button '取消')
+                $entry=Peer $button $row;Wait-ExactFocus $entry 'precheck close restores exact edited row'
+                if($wire.Requests -ne $expected -or $wireB.Requests -ne 0){throw 'Restored bytes unexpectedly rearmed old editor'}
+                OpenLine
+                $expected++;CheckStatus 'ok' '已识别 Emby 服务。尚未登录。' $expected
+                # Change while the request is in flight, without changing the open form.
+                $wire.Mode='slow'
+                InvokeOwned (ById 'DraftLineProbe')
+                $expected++
+                $null=Wait-Proof $owner 'original synthetic endpoint received manual request' 4 {$wire.Requests -eq $expected}
+                Write-VerifiedLine $lineBefore $alt
+                $post=if($candidate){'线路已更改，已丢弃检测结果。请取消并重新打开。'}else{'线路已更改，已丢弃检测结果。'}
+                $null=Peer $text $post
+                Assert-ProbeState (!$candidate)
+                Write-VerifiedLine $alt $lineBefore
+                (ValueOf 'DraftLineName').SetValue('编辑后撤回')
+                (ValueOf 'DraftLineName').SetValue('本机模拟')
+                Assert-ProbeState (!$candidate)
+                if(!$candidate){$expected++;CheckStatus 'ok' '已识别 Emby 服务。尚未登录。' $expected}
+                InvokeOwned (Peer $button '取消')
+                $entry=Peer $button $row;Wait-ExactFocus $entry 'postcheck close restores exact edited row'
+                if($wire.Requests -ne $expected -or $wireB.Requests -ne 0){throw 'Unexpected late, automatic, or alternate endpoint request'}
+                OpenLine
+                $expected++;CheckStatus 'ok' '已识别 Emby 服务。尚未登录。' $expected
+                InvokeOwned (Peer $button '取消')
+                $entry=Peer $button $row;Wait-ExactFocus $entry 'fresh reopened source restores focus'
+                if((Bytes $index) -cne $before -or (Bytes $line) -cne $lineBefore -or $wireB.Requests -ne 0 -or $wireB.Unexpected -ne 0){throw 'Unrequested fixture write or alternate connection'}
+                Write-Host ('STALE_PROBE_AB_PASS '+$env:VIORA_DRAFT_FOCUS_PROOF+' '+$w+' calls='+$expected+' alternate=0 source=restored lockAnd503=retryable')
+
             }
             if(-not [WindowsReleaseDesktop]::Close($win,$owner.Id) -or -not $owner.WaitForExit(6000)){throw 'Owned shell did not close'}
         }finally{$native.Dispose()}
     }
-}finally{$desktop.Dispose();$wire.Dispose()}
+}finally{$desktop.Dispose();$wire.Dispose();$wireB.Dispose()}
 Write-Output ("DRAFT_PROBE_PASS {0}x{1}" -f $w,$h)
