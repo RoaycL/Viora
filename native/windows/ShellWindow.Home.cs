@@ -1,4 +1,5 @@
 using System;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -162,6 +163,23 @@ internal sealed partial class ShellWindow
         };
         var add = MakeWelcomeAction("添加服务器", Symbol.Add, enabled: true);
         WireHomeDraftKeyboard(add.Button);
+        // The old desktop pill takes focus on actual movement, not when layout
+        // slides a control under a stationary pointer during keyboard navigation.
+        add.Button.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler((_, e) =>
+        {
+            var button = add.Button;
+            if (e.IsGenerated || e.Pointer.PointerDeviceType != PointerDeviceType.Mouse ||
+                e.Pointer.IsInContact || !button.IsEnabled || button.FocusState != FocusState.Unfocused ||
+                !OwnsHomeDraftOrigin(button)) return;
+            var p = e.GetCurrentPoint(button);
+            if (p.Properties.IsLeftButtonPressed || p.Properties.IsMiddleButtonPressed ||
+                p.Properties.IsRightButtonPressed || p.Properties.IsXButton1Pressed || p.Properties.IsXButton2Pressed ||
+                p.Position.X < 0 || p.Position.X >= button.ActualWidth ||
+                p.Position.Y < 0 || p.Position.Y >= button.ActualHeight ||
+                KeyDownNow(VirtualKey.Menu) || KeyDownNow(VirtualKey.Enter) || KeyDownNow(VirtualKey.Space) ||
+                VisualTreeHelper.GetOpenPopupsForXamlRoot(button.XamlRoot).Count != 0) return;
+            button.Focus(FocusState.Pointer);
+        }), handledEventsToo: true);
         AutomationProperties.SetHelpText(add.Button, "打开本机服务器草稿，不连接服务器。");
         var tmdb = MakeWelcomeAction("设置 TMDB", Symbol.Video, enabled: false);
         AutomationProperties.SetHelpText(tmdb.Button, "原生预览尚未接入 TMDB 设置。");
