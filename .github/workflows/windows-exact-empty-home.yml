@@ -1,4 +1,4 @@
-name: Windows exact empty Home pointer proof (isolated)
+name: Windows Home routed stationary cause (isolated)
 
 on:
   push:
@@ -58,6 +58,32 @@ jobs:
             throw 'Pinned native runtime source did not match.'
           }
           if(git status --porcelain){throw 'Product must be untouched'}
+          # Evidence-only: observe events/focus immediately before ordinary product routing,
+          # without modifying, setting, or re-dispatching any event, focus or pointer.
+          $path='native/windows/ShellWindow.Home.cs';$src=[IO.File]::ReadAllText((Resolve-Path $path))
+          $anchor='WireHomeDraftKeyboard(add.Button);'
+          if(([regex]::Matches($src,[regex]::Escape($anchor))).Count -ne 1){throw 'Unexpected native source'}
+          $observer=@'
+                  var ciDir=System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetTempPath());
+                  if(!ciDir.EndsWith(@"\viora-parity-empty-profile-winui\Temp",StringComparison.OrdinalIgnoreCase))throw new InvalidOperationException("Expected hosted CI TEMP.");
+                  var ciTrace=System.IO.Path.Combine(ciDir,"routed-trace.txt");
+                  int ciN=0;
+                  void Log(string fact) {
+                      if(++ciN>250)return;
+                      var focused=FocusManager.GetFocusedElement(_root.XamlRoot) as Microsoft.UI.Xaml.DependencyObject;
+                      string role=focused==null?"null":AutomationProperties.GetName(focused);
+                      System.IO.File.AppendAllText(ciTrace, System.DateTime.UtcNow.ToString("O")+" "+ciN+" "+fact+" focus="+role+Environment.NewLine);
+                  }
+                  void PM(string phase, PointerRoutedEventArgs e) {
+                      var p=e.GetCurrentPoint(_root); Log(phase+" generated="+e.IsGenerated+" device="+e.Pointer.PointerDeviceType+" root="+p.Position+" contact="+e.Pointer.IsInContact+" source="+e.OriginalSource?.GetType().Name);
+                  }
+                  add.Button.AddHandler(UIElement.PointerMovedEvent,new PointerEventHandler((_,e)=>PM("add moved",e)),true);
+                  add.Button.PointerEntered+=(_,e)=>PM("add entered",e);
+                  add.Button.GotFocus+=(_,_)=>Log("add got focus");
+                  _root.AddHandler(UIElement.PointerMovedEvent,new PointerEventHandler((_,e)=>PM("root moved",e)),true);
+                  _root.AddHandler(UIElement.PreviewKeyDownEvent,new KeyEventHandler((_,e)=>Log("key "+e.Key)),true);
+          '@
+          [IO.File]::WriteAllText((Resolve-Path $path),$src.Replace($anchor,$observer+[Environment]::NewLine+$anchor))
           dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup toolchain install 1.100.1 --profile minimal
@@ -68,9 +94,27 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B scripts/native/verify_artifact.py windows "$env:RUNNER_TEMP/parity-winui" --require-rust
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Ordinary untouched WinUI shell with real hover, keyboard, disabled, drag and draft dialog
+      - name: Trace native real movement versus stationary focus and owned close
         shell: pwsh
         timeout-minutes: 4
         run: |
+          $p='scripts/native/CaptureWindowsExactEmptyHome.ps1'
+          $c=[IO.File]::ReadAllText((Resolve-Path $p))
+          $s="if(!(Owns-Focus `$rail `$owner.Id) -or ![WindowsReleaseDesktop]::HomeProofCursorEquals((`$xx-3),(`$yy+1))){throw 'Stationary pointer reclaimed focus'}"
+          $s2=@'
+                          $same=([WindowsReleaseDesktop]::HomeProofCursorEquals(($xx-3),($yy+1)))
+                          $role=if(Owns-Focus $rail $owner.Id){'rail'}elseif(Owns-Focus $add $owner.Id){'Add'}else{'other: '+$ae::FocusedElement.Current.Name}
+                          Write-Host "STATIONARY at=$($xx-3),$($yy+1) sameCursor=$same focus=$role"
+                          if(!$same -or $role -cne 'rail'){throw 'Stationary control did not pass; see trace'}
+          '@
+          if(!$c.Contains($s)){throw 'Expected stationary controls'}
+          $c=$c.Replace($s,$s2)
+          $s="if(!`$owner.WaitForExit(4000) -or `$owner.ExitCode -ne 0){throw 'Ordinary close failed'}"
+          if(!$c.Contains($s)){throw 'Expected close controls'}
+          $c=$c.Replace($s, '$code=$launch.NativeExitCode(8000); Write-Host ("CLOSE_RESULT="+$code); if($null -eq $code -or $code -ne 0){throw "Owned process did not exit cleanly ($code)"}')
+          [IO.File]::WriteAllText((Resolve-Path $p),$c,(New-Object Text.UTF8Encoding($true)))
           powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureWindowsExactEmptyHome.ps1 -NativeBuild "$env:RUNNER_TEMP/parity-winui"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rc=$LASTEXITCODE
+          $trace=Join-Path $env:RUNNER_TEMP 'viora-parity-empty-profile-winui/Temp/routed-trace.txt'
+          if(Test-Path -LiteralPath $trace){Get-Content -Encoding utf8 -LiteralPath $trace | ForEach-Object {Write-Host ('OWNED_TRACE '+$_)}}
+          exit $rc
