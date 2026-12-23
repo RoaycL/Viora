@@ -2,26 +2,33 @@ name: Windows exact empty Home pointer proof (isolated)
 
 on:
   push:
-    branches: [native/proof-home-hitgrid-1e128ed]
+    branches: [proof/home-routed-mouse-a066e2c]
     paths:
       - .github/workflows/windows-exact-empty-home.yml
       - scripts/native/CaptureWindowsExactEmptyHome.ps1
       - scripts/native/WindowsExactEmptyHome.cs
       - scripts/native/FlutterHomeHoverObserver.dart
+      - scripts/native/ObserveOwnedWelcome.cs.txt
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-home-hitgrid-1e128ed
+  group: home-routed-mouse-a066e2c
   cancel-in-progress: true
 
 jobs:
   exact-empty-home:
     if: >-
       github.repository == 'RoaycL/Viora' &&
-      github.ref == 'refs/heads/native/proof-home-hitgrid-1e128ed' &&
+      github.ref == 'refs/heads/proof/home-routed-mouse-a066e2c' &&
       github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        width: [960, 1600]
+    env:
+      VIORA_TEST_WIDTH: ${{ matrix.width }}
     runs-on: windows-2025
     timeout-minutes: 35
     steps:
@@ -35,7 +42,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          ref: 1e128ed621ce06fd4608752d96f1e0fb39a414cd
+          ref: a066e2c7eff932a668524974fe0588aeecb94ae2
           path: winui-reference
           persist-credentials: false
       - uses: subosito/flutter-action@v2
@@ -52,6 +59,14 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $head -cne 'bff4dbf6e10d79bee4f220e919477af76dce3feb') {
             throw 'Pinned Flutter release source did not match.'
           }
+          # Read-only counters in the original MouseRegion callback, not input/focus injection.
+          $f='lib/ui/focus/focusable.dart'
+          $src=[IO.File]::ReadAllText((Resolve-Path $f))
+          $anchor='onHover: (_) {'
+          if(([regex]::Matches($src,[regex]::Escape($anchor))).Count -ne 1){throw 'Unexpected old hover source'}
+          $src=$src.Replace('class VFocusable extends StatefulWidget', "int ciWelcomeHovers=0; double? ciWelcomeX, ciWelcomeY;`nclass VFocusable extends StatefulWidget")
+          $src=$src.Replace($anchor, "onHover: (e) { if(widget.semanticLabel == '添加服务器') { ciWelcomeHovers++; ciWelcomeX=e.position.dx; ciWelcomeY=e.position.dy; }")
+          [IO.File]::WriteAllText((Resolve-Path $f),$src)
           Copy-Item -LiteralPath ../scripts/native/FlutterHomeHoverObserver.dart -Destination lib/ci_offline_reference.dart
           flutter pub get --enforce-lockfile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -69,9 +84,15 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $head = (git rev-parse HEAD).Trim()
-          if ($LASTEXITCODE -ne 0 -or $head -cne '1e128ed621ce06fd4608752d96f1e0fb39a414cd') {
+          if ($LASTEXITCODE -ne 0 -or $head -cne 'a066e2c7eff932a668524974fe0588aeecb94ae2') {
             throw 'Pinned native runtime source did not match.'
           }
+          $path='native/windows/ShellWindow.Home.cs'
+          $src=[IO.File]::ReadAllText((Resolve-Path $path))
+          $anchor='WireHomeDraftKeyboard(add.Button);'
+          if(([regex]::Matches($src,[regex]::Escape($anchor))).Count -ne 1){throw 'Unexpected native action construction'}
+          $probe=[IO.File]::ReadAllText((Resolve-Path ../scripts/native/ObserveOwnedWelcome.cs.txt))
+          [IO.File]::WriteAllText((Resolve-Path $path),$src.Replace($anchor,$anchor+"`n"+$probe))
           dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup toolchain install 1.100.1 --profile minimal
@@ -82,16 +103,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B scripts/native/verify_artifact.py windows "$env:RUNNER_TEMP/parity-winui" --require-rust
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Compare exact Flutter primary focus and WinUI UIA under owned real input
+      - name: Compare the actual Flutter hover callback and WinUI routed mouse movement
         shell: pwsh
         timeout-minutes: 4
         run: |
           powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/CaptureWindowsExactEmptyHome.ps1 -StableBuild "$PWD/stable-reference/build/windows/x64/runner/Release" -NativeBuild "$env:RUNNER_TEMP/parity-winui"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@v6
-        if: always()
-        with:
-          name: viora-empty-home-stock-pointer-focus-and-rgb
-          path: ${{ runner.temp }}/viora-exact-empty-home/empty-home-pointer.json
-          if-no-files-found: ignore
-          retention-days: 3

@@ -21,8 +21,10 @@ Future<void> main() async {
   }
   final binding = WidgetsBinding.instance;
   int moves = 0;
+  final types=<String,int>{};
   Offset? last;
   binding.pointerRouter.addGlobalRoute((e) {
+    types.update(e.runtimeType.toString(),(v)=>v+1,ifAbsent:()=>1);
     if (e is PointerHoverEvent && e.kind == PointerDeviceKind.mouse && e.buttons == 0 && !e.synthesized) {
       moves++;
       last = e.position;
@@ -78,24 +80,18 @@ Future<void> main() async {
         }
         return false;
       }
-      bool mouseHit=false;
-      int x=0, y=0;
-      for(final yr in [.50,.35,.65]){
-        for(final xr in [.5,.65,.75,.85,.90,.94,.30,.10]){
-          final px=(rect.left+rect.width*xr).round(), py=(rect.top+rect.height*yr).round();
-          final hit=HitTestResult();
-          binding.hitTestInView(hit, Offset(px.toDouble(),py.toDouble()),v.viewId);
-          if(hit.path.any((e)=>e.target is RenderMouseRegion && belongs(e.target as RenderMouseRegion))){
-            x=px; y=py; mouseHit=true; break;
-          }
-        }
-        if(mouseHit) break;
+      bool addHit(int x,int y) {
+        final hit=HitTestResult();
+        binding.hitTestInView(hit, Offset(x.toDouble(),y.toDouble()),v.viewId);
+        return hit.path.any((e)=>e.target is RenderMouseRegion && belongs(e.target as RenderMouseRegion));
       }
+      final x=(rect.left+rect.width*.85).round(), y=(rect.top+rect.height*.49).round();
+      final x2=x-3, y2=y+1;
       response.addAll({'ready': true, 'width': v.physicalSize.width, 'height': v.physicalSize.height,
         'focus': identical(focus,addNode) && addNode.hasPrimaryFocus ? 'add-server'
           : identical(focus,railNode) && railNode.hasPrimaryFocus ? 'home-rail' : 'other',
         'left': rect.left, 'top': rect.top, 'w': rect.width, 'h': rect.height, 'x': x, 'y': y,
-        'hit': mouseHit, 'moves': moves, 'mx': last?.dx, 'my': last?.dy});
+        'hit': addHit(x,y)&&addHit(x2,y2),'x2':x2,'y2':y2,'types':types,'hits':ciWelcomeHovers,'hx':ciWelcomeX,'hy':ciWelcomeY, 'moves': moves, 'mx': last?.dx, 'my': last?.dy});
     } catch(e) { response['reason'] = e.toString(); }
     final path = directory.path + r'\hover-response-' + n.toString() + '.json';
     File(path+'.tmp')..writeAsStringSync(jsonEncode(response))..renameSync(path);

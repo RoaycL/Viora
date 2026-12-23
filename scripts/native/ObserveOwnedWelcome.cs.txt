@@ -1,0 +1,21 @@
+        // Disposable hosted comparison only. Never changes focus, hit testing, input or product files.
+        var ciTemp=System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetTempPath());
+        if(!ciTemp.EndsWith(@"\viora-parity-empty-profile-winui\Temp",StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Expected hosted disposable native profile");
+        var ciFile=System.IO.Path.Combine(ciTemp,"owned-mouse.ndjson");
+        int ciSerial=0;
+        void Sample(string kind, PointerRoutedEventArgs e) {
+            if(ciSerial>=200) return;
+            var p=e.GetCurrentPoint(_root);
+            var source=e.OriginalSource as DependencyObject;
+            var target=source is not null && (ReferenceEquals(source,add.Button)||IsDescendant(source,add.Button));
+            var corner=add.Button.TransformToVisual(_root).TransformPoint(new Point(0,0));
+            System.IO.File.AppendAllText(ciFile,System.Text.Json.JsonSerializer.Serialize(new {
+                seq=++ciSerial, pid=Environment.ProcessId,kind,target,
+                device=e.Pointer.PointerDeviceType.ToString(),press=p.Properties.IsLeftButtonPressed,
+                x=p.Position.X,y=p.Position.Y, left=corner.X,top=corner.Y, source=source?.GetType().Name
+            })+Environment.NewLine);
+        }
+        _root.AddHandler(UIElement.PointerMovedEvent,new PointerEventHandler((_,e)=>Sample("root-move",e)),true);
+        add.Button.PointerEntered+=(_,e)=>Sample("add-enter",e);
+        add.Button.AddHandler(UIElement.PointerMovedEvent,new PointerEventHandler((_,e)=>Sample("add-move",e)),true);
