@@ -281,20 +281,36 @@ internal sealed partial class ShellWindow
         var item = new WelcomeAction(button, content, label, icon, glyph, scale);
         if (enabled)
         {
+            // Listen only while this Home action is in the visual tree.
+            void MotionChanged(Windows.UI.ViewManagement.UISettings sender, object args) =>
+                DispatcherQueue.TryEnqueue(() => { if (button.IsLoaded) PaintWelcomeAction(item); });
+            button.Loaded += (_, _) =>
+            {
+                _welcomeMotion.AnimationsEnabledChanged += MotionChanged;
+                PaintWelcomeAction(item);
+            };
+            button.Unloaded += (_, _) => _welcomeMotion.AnimationsEnabledChanged -= MotionChanged;
             button.GotFocus += (_, _) => PaintWelcomeAction(item);
             button.LostFocus += (_, _) => DispatcherQueue.TryEnqueue(() => PaintWelcomeAction(item));
         }
         return item;
     }
 
-    private static void PaintWelcomeAction(WelcomeAction item)
+    private readonly Windows.UI.ViewManagement.UISettings _welcomeMotion = new();
+
+    private void PaintWelcomeAction(WelcomeAction item)
     {
         bool focused = item.Button.IsEnabled && item.Button.FocusState != FocusState.Unfocused;
         item.Button.Background = focused ? White : SearchIdle;
-        item.Button.BorderBrush = focused ? Neutral : WelcomePillBorder;
+        // The desktop PillButton paints one uninterrupted surface. Retain the existing
+        // system-contrast appearance when contrast is on or has not been determined.
+        bool standardFocus = focused && _chromeThemeSettings is { HighContrast: false };
+        item.Button.BorderBrush = !focused ? WelcomePillBorder : standardFocus ? item.Button.Background : Neutral;
         item.Label.Foreground = item.Icon.Foreground =
             !item.Button.IsEnabled ? WelcomeDisabled : focused ? RailFocusInk : White;
-        item.Scale.ScaleX = item.Scale.ScaleY = focused ? ShellLayout.RailFocusScale : 1;
+        // PillButton's 4% zoom is halved on desktop and suppressed for reduced motion.
+        item.Scale.ScaleX = item.Scale.ScaleY = focused && _welcomeMotion.AnimationsEnabled
+            ? (standardFocus ? 1.02 : ShellLayout.RailFocusScale) : 1;
     }
 
     private void LayoutWelcome(double s)

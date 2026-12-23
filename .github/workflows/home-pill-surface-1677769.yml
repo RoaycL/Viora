@@ -1,0 +1,90 @@
+name: Home Add pill surface against the old desktop
+
+on:
+  push:
+    branches: [proof/home-pill-surface-1677769]
+permissions:
+  contents: read
+jobs:
+  home-pill:
+    if: github.repository == 'RoaycL/Viora' && github.ref == 'refs/heads/proof/home-pill-surface-1677769' && github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        width: [960, 1600]
+    env:
+      VIORA_TEST_WIDTH: ${{ matrix.width }}
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/checkout@v5
+        with:
+          ref: 66729d58b0802d77ae5846a7cba0695a93d98e76
+          path: stable-reference
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: a9a72c5a689dcba3c98b8647618c3a6f30aeaff4
+          path: proof-tools
+          sparse-checkout: scripts/native
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.7'
+          channel: stable
+          cache: false
+      - name: Pinned Flutter reference, real focus and media-query observer
+        shell: pwsh
+        working-directory: stable-reference
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((git rev-parse HEAD).Trim() -cne '66729d58b0802d77ae5846a7cba0695a93d98e76') {throw 'Wrong legacy checkout'}
+          Copy-Item ../scripts/native/ObserveWelcomeFocusBounds.dart lib/ci_local_pill.dart
+          flutter pub get --enforce-lockfile
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          flutter build windows --release --no-pub --target lib/ci_local_pill.dart
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Build stock and candidate ordinary native Release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $base='1677769e46920091b5f6d299b09ccd89f2696fbc'
+          if((git rev-parse HEAD^).Trim() -cne $base){throw 'Unexpected native base'}
+          $prod=@(git diff --name-only $base HEAD -- native)
+          if($prod.Count -ne 1 -or $prod[0] -cne 'native/windows/ShellWindow.Home.cs'){throw 'Expected one product file'}
+          git worktree add --detach "$env:RUNNER_TEMP/pill-stock-src" $base
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          $candidate=(Get-Location).Path
+          rustup toolchain install 1.100.1 --profile minimal
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          $dll=(Resolve-Path native/core/target/release/viora_core.dll).Path
+          foreach($v in @('stock','candidate')){
+            if($v -ceq 'stock'){Set-Location "$env:RUNNER_TEMP/pill-stock-src"}else{Set-Location $candidate}
+            dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+            if($LASTEXITCODE){exit $LASTEXITCODE}
+            dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true "-p:VioraRustDll=$dll" -o "$env:RUNNER_TEMP/pill-$v"
+            if($LASTEXITCODE){exit $LASTEXITCODE}
+            python -B scripts/native/verify_artifact.py windows "$env:RUNNER_TEMP/pill-$v" --require-rust
+            if($LASTEXITCODE){exit $LASTEXITCODE}
+          }
+      - name: Same foreground Home at normal, reduced motion and high contrast
+        shell: pwsh
+        timeout-minutes: 7
+        run: |
+          $errs=@()
+          foreach($mode in @('normal','reduced','contrast')){
+            powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/MeasureHomePillSurface.ps1 -StableBuild "$PWD/stable-reference/build/windows/x64/runner/Release" -NativeBuild "$env:RUNNER_TEMP/pill-stock" -CandidateBuild "$env:RUNNER_TEMP/pill-candidate" -mode $mode
+            if($LASTEXITCODE){$errs+=$mode}
+          }
+          if($errs){throw ('Failed modes: '+($errs -join ', '))}
