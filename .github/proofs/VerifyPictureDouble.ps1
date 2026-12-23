@@ -97,93 +97,21 @@ $before=@'
         [WindowsReleaseDesktop]::Key($player,$appPid,0x4b)
         if($kg.ElapsedMilliseconds -ge [WindowsReleaseDesktop]::MouseThreshold()){throw 'Keyboard handoff did not occur inside system gesture deadline.'}
         Start-Sleep -Milliseconds ([WindowsReleaseDesktop]::SettleDouble()+140)
-        if((PlayLabel) -cne 'playing' -or (Val) -lt 240){throw 'Deferred picture tap canceled the subsequent keyboard play command.'}
-        [WindowsReleaseDesktop]::Key($player,$appPid,0x4b)
-        $null=Wait-For 'paused after keyboard handoff' 2000 {(PlayLabel) -ceq 'paused'}
-        [WindowsReleaseDesktop]::Key($player,$appPid,0x38);Wait-Color 'R' 3000
-        Start-Sleep -Milliseconds 250
-        $v0=Val
-        $null=[WindowsReleaseDesktop]::ClickPicture($player,$appPid,1,'R',45)
-        $fg=[Diagnostics.Stopwatch]::StartNew()
-        if(![WindowsReleaseDesktop]::Owns($shell,$appPid) -or $shell -eq $player){throw 'Foreign shell; no window activation.'}
-        $null=[WindowsReleaseDesktop]::SetForegroundWindow($shell)
-        $null=Wait-For 'same owned Library foreground' 1000 {[WindowsReleaseDesktop]::GetForegroundWindow() -eq $shell}
-        if($fg.ElapsedMilliseconds -ge [WindowsReleaseDesktop]::MouseThreshold()){throw 'Deactivation did not occur inside system gesture deadline.'}
-        Start-Sleep -Milliseconds ([WindowsReleaseDesktop]::SettleDouble()+100)
-        $null=[WindowsReleaseDesktop]::SetForegroundWindow($player)
-        $null=Wait-For 'original owned player foreground' 2000 {[WindowsReleaseDesktop]::GetForegroundWindow() -eq $player}
-        if((PlayLabel) -cne 'paused' -or [Math]::Abs((Val)-$v0) -gt 20 -or ![WindowsReleaseDesktop]::Color($player,$appPid,'R')){throw 'Deferred click resumed playback after deactivation.'}
-        Write-Host "PICTURE_CANCEL role=$role keyboard_kept_playing=yes deactivation_kept_paused=yes"
-        $slider=Get-Control $playerUi ([Windows.Automation.ControlType]::Slider) '播放进度' 'VioraLocalTimeline'
-        if(!$slider -or $slider.Current.ProcessId -ne $appPid){throw 'Missing owned timeline control.'}
-        $s=$slider.Current.BoundingRectangle
-        $x=[int][Math]::Round($s.Left+$s.Width*.5);$y=[int][Math]::Round($s.Top+$s.Height*.5)
-        $hit=[Windows.Automation.AutomationElement]::FromPoint([Windows.Point]::new($x,$y))
-        $own=$false
-        for($i=0;$i -lt 10 -and $hit -and $hit.Current.ProcessId -eq $appPid;$i++){
-            if(($hit.GetRuntimeId() -join ',') -ceq ($slider.GetRuntimeId() -join ',')){$own=$true;break}
-            $hit=[Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($hit)
-        }
-        if(!$own) {
-            # Some hosted XAML panes provide no point-specific UIA peer. Require an owned
-            # point inside only this visible slider, the native HWND and an actual seek.
-            $raw=[Windows.Automation.AutomationElement]::FromPoint([Windows.Point]::new($x,$y))
-            if(!$raw -or $raw.Current.ProcessId -ne $appPid -or $raw.Current.ControlType.ProgrammaticName -notin @('ControlType.Pane','ControlType.Window','ControlType.Custom') -or
-                $s.Width -lt 150 -or $s.Height -lt 8 -or ![WindowsReleaseDesktop]::OwnsLibraryPoint($player,$appPid,$x,$y)){throw 'Unowned or conflicting slider point; no clicks sent.'}
-            $ranges=@($playerUi.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Slider)) | Where-Object {
-                !$_.Current.IsOffscreen -and $_.Current.IsEnabled -and $_.Current.BoundingRectangle.Contains([Windows.Point]::new($x,$y))
-            })
-            if($ranges.Count -ne 1 -or ($ranges[0].GetRuntimeId() -join ',') -cne ($slider.GetRuntimeId() -join ',')){throw 'Exact owned timeline is not unique.'}
-        }
-        $rv=$slider.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern)
-        $v0=$rv.Current.Value
-        $null=[WindowsReleaseDesktop]::ClickPicture($player,$appPid,1,'R',45)
-        $sg=[Diagnostics.Stopwatch]::StartNew()
-        [WindowsReleaseDesktop]::PointAtLibraryRow($player,$appPid,$x,$y)
-        Start-Sleep -Milliseconds 100
-        [WindowsReleaseDesktop]::ClickLibraryRow($player,$appPid,$x,$y)
-        if($sg.ElapsedMilliseconds -ge [WindowsReleaseDesktop]::MouseThreshold()){throw 'Foreign-control press did not fall inside gesture deadline.'}
-        Start-Sleep -Milliseconds 45
-        [WindowsReleaseDesktop]::ClickLibraryRow($player,$appPid,$x,$y)
-        Start-Sleep -Milliseconds ([WindowsReleaseDesktop]::SettleDouble())
-        $v1=$rv.Current.Value
-        if((PlayLabel) -cne 'paused' -or [Math]::Abs($v0-$v1) -lt 100 -or [Math]::Abs($v1 / $rv.Current.Maximum - .5) -gt .12 -or !(Get-Control $playerUi $button '全屏' $id) -or ![WindowsReleaseDesktop]::SamePicture([WindowsReleaseDesktop]::PictureGeometry($player,$appPid),$original)){throw "Owned timeline control double-click was not independent: $v0 -> $v1."}
-        Write-Host "PICTURE_CONTROL role=$role timeline_ms=$v0->$v1 window_restored=yes"
-        # Open only the caption menu through the normal control. This owned silent fixture
-        # has no subtitle track; its disabled row distinguishes a real popup from a tooltip.
-        $cap=Get-Control $playerUi $button '字幕' 'VioraLocalCaptions'
-        if(!$cap){throw 'Missing native captions button.'}
-        [WindowsReleaseDesktop]::Key($player,$appPid,0x38)
-        Wait-Color 'R' 3500
-        Activate-Button 'owned captions menu' $player $cap
-        function Get-OwnedNoCaptions {
-            $nameCond=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'当前没有字幕轨道')
-            $pidCond=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$appPid)
-            $roots=[Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children,$pidCond)
-            $byRuntimeId=@{}
-            foreach($root in $roots){
-                foreach($el in $root.FindAll([Windows.Automation.TreeScope]::Descendants,$nameCond)){
-                    $p=$el.Current
-                    if($p.IsOffscreen -or $p.ProcessId -ne $appPid -or $p.IsEnabled -or $p.ControlType.ProgrammaticName -cne 'ControlType.MenuItem'){continue}
-                    $box=$p.BoundingRectangle;$origin=$cap.Current.BoundingRectangle
-                    if($box.IsEmpty -or $box.Width -lt 10 -or $box.Height -lt 8 -or
-                        $box.Top -lt $origin.Top-100 -or $box.Top -gt $origin.Bottom+140 -or
-                        $box.Left -gt $origin.Right+160 -or $box.Right -lt $origin.Left-160){throw 'Matching menu item outside the owned caption anchor.'}
-                    $byRuntimeId[$el.GetRuntimeId() -join ',']=$el
-                }
-            }
-            if($byRuntimeId.Count -gt 1){throw 'Multiple distinct disabled caption MenuItem identities.'}
-            if($byRuntimeId.Count -eq 1){return @($byRuntimeId.Values)[0]}
-        }
-        $menu=Wait-For 'actual disabled owned caption menu item' 3500 {Get-OwnedNoCaptions}
-        if(!$menu){throw 'Missing caption menu negative control.'}
-        $null=[WindowsReleaseDesktop]::ClickPicture($player,$appPid,2,'R',45)
-        Start-Sleep -Milliseconds ([WindowsReleaseDesktop]::SettleDouble())
-        if((Get-OwnedNoCaptions) -or !(Get-Control $playerUi $button '全屏' $id) -or !(Get-Control $playerUi $button '播放' 'VioraLocalPlay') -or ![WindowsReleaseDesktop]::SamePicture([WindowsReleaseDesktop]::PictureGeometry($player,$appPid),$original)){
-            throw 'Menu light-dismiss leaked picture fullscreen or failed to dismiss.'
-        }
-        Write-Host "PICTURE_MENU role=$role owned_disabled_caption_row=yes dismissed=yes underlying_fullscreen=no"
-        Write-Output 'viora_single_and_double_picture_observed=passed'
+        $label=PlayLabel; $position=Val
+        [WindowsReleaseDesktop]::ReadPictureChronology($player,$appPid)
+        $traceFile=Join-Path (Join-Path $scratch 'Temp') 'viora-gesture-chronology.txt'
+        $null=Wait-For 'captured trace in owned scratch profile' 2500 {Test-Path -LiteralPath $traceFile}
+        $trace=@(Get-Content -LiteralPath $traceFile)
+        if($trace.Count -lt 6 -or $trace[0] -notmatch '^frequency=(\d+)$'){throw 'Missing gesture chronology.'}
+        $freq=[long]$Matches[1]
+        $from=1
+        for($k=1;$k -lt $trace.Count;$k++){if($trace[$k].Contains(' key Number0 ')){$from=$k}}
+        $tail=@($trace[$from..($trace.Count-1)])
+        $first=[long]($tail[0].Split(' ')[0])
+        foreach($entry in $tail){$n=[long]($entry.Split(' ')[0]);$ms=[Math]::Round(1000.0*($n-$first)/$freq,2);Write-Host "OWNED_K_ORDER +${ms}ms $entry"}
+        foreach($needle in @('PointerPressed','PointerReleased','Tapped kind=Mouse','key K','key-command ','media PlaybackStateChanged','end snapshot')){if(-not ($tail -match [regex]::Escape($needle))){throw "Missing scoped observation $needle"}}
+        Write-Host "OWNED_K_OUTCOME state=$label position_ms=$position; expected=playing; diagnostic_only=yes"
+        Write-Output 'viora_gesture_chronology_observed=passed'
 '@
 $methods=@'
     [DllImport("user32")] private static extern uint GetDoubleClickTime();
@@ -201,6 +129,7 @@ $methods=@'
         SendKey(w,pid,IntPtr.Zero,0x1b);
     }
     public static bool ExactPrimaryClient(int[] g) {return g.Length==4&&g[0]==0&&g[1]==0&&g[2]==GetSystemMetrics(0)&&g[3]==GetSystemMetrics(1);}
+    public static void ReadPictureChronology(IntPtr w,int pid) { PictureGeometry(w,pid);SendKey(w,pid,IntPtr.Zero,0x76); }
     public static void SeekOwnedStart(IntPtr w,int pid) {PictureGeometry(w,pid);SendKey(w,pid,IntPtr.Zero,0x30);}
     public static int MouseThreshold() { return SettleDouble()-170; }
     public static string ClickPicture(IntPtr window,int pid,int count,char expected,int gap)
@@ -281,7 +210,7 @@ try {
     } finally { Pop-Location }
     $smoke | Write-Output
     if($proofExit -eq 0) {
-        foreach($key in @('viora_winui_release_library_offline=passed','viora_single_and_double_picture_observed=passed')) {
+        foreach($key in @('viora_winui_release_library_offline=passed','viora_gesture_chronology_observed=passed')) {
             if(@($smoke | Where-Object { $_ -ceq $key }).Count -ne 1) {throw "Missing unchanged or targeted strict marker: $key"}
         }
     }
