@@ -1,0 +1,66 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using uniffi.viora_engine;
+
+static void Check(bool ok, string what)
+{
+    if (!ok) throw new Exception("FAILED: " + what);
+    Console.WriteLine("ok - " + what);
+}
+
+var port = Random.Shared.Next(20000, 60000);
+var prefix = $"http://127.0.0.1:{port}/";
+using var listener = new HttpListener();
+listener.Prefixes.Add(prefix);
+listener.Start();
+var starts = new List<string>();
+_ = Task.Run(async () =>
+{
+    while (listener.IsListening)
+    {
+        var ctx = await listener.GetContextAsync();
+        var path = ctx.Request.Url!.AbsolutePath;
+        object body;
+        var status = 200;
+        if (path == "/emby/System/Info/Public")
+            body = new { Id = "srv", ServerName = "Home", Version = "4.8", ProductName = "Emby Server" };
+        else if (path == "/emby/Users/AuthenticateByName")
+        {
+            using var r = new StreamReader(ctx.Request.InputStream);
+            var pw = JsonDocument.Parse(await r.ReadToEndAsync()).RootElement.GetProperty("Pw").GetString();
+            body = pw == "pw" ? new { AccessToken = "tok", User = new { Id = "u1" } } : new { };
+            if (pw != "pw") status = 401;
+        }
+        else if (path == "/emby/Users/u1/Views")
+            body = new { Items = new[] { new { Id = "lib", Name = "电影", CollectionType = "movies" } } };
+        else if (path == "/emby/Users/u1/Items")
+        {
+            var start = int.Parse(ctx.Request.QueryString["StartIndex"]!);
+            lock (starts) starts.Add(start.ToString());
+            var rows = Enumerable.Range(start, Math.Min(100, 150 - start))
+                .Select(i => new { Id = $"i{i}", Name = $"T{i}", Type = "Movie" }).ToArray();
+            body = new { Items = rows, TotalRecordCount = 150 };
+        }
+        else { status = 404; body = new { }; }
+        var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(body));
+        ctx.Response.StatusCode = status;
+        ctx.Response.ContentType = "application/json";
+        await ctx.Response.OutputStream.WriteAsync(bytes);
+        ctx.Response.Close();
+    }
+});
+
+var identity = new ClientIdentity("Viora", "Smoke PC", "install", "0.18.0", "Viora/0.18.0");
+using var account = new EmbyAccount(ServerKind.Emby, prefix, "alice", identity);
+var info = await account.PublicInfo();
+Check(info.ServerId == "srv" && info.Kind == ServerKind.Emby, "public info");
+try { await account.Login("wrong"); Check(false, "wrong password rejected"); }
+catch (EngineException.AuthRejected) { Check(true, "wrong password rejected as AuthRejected"); }
+var session = await account.Login("pw");
+Check(session.UserId == "u1" && session.Token == "tok", "login returns session");
+var libs = await account.Libraries();
+Check(libs.Length == 1 && libs[0].Name == "电影", "libraries");
+var items = await account.LibraryItems("lib");
+Check(items.Length == 150 && string.Join(",", starts) == "0,100", "library items over two pages");
+Console.WriteLine("C# binding smoke passed");

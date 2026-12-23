@@ -1,0 +1,33 @@
+[package]
+name = "viora-engine"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Viora shared engine: media-server clients, aggregation and storage for the native Windows and Android TV apps"
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+viora-core = { path = "../core" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+# Pinned to the version uniffi-bindgen-cs v0.12.1 targets (C# for WinUI).
+uniffi = { version = "=0.32.2", features = ["tokio"] }
+url = "2"
+
+[features]
+# Builds the `uniffi-bindgen` binary used to generate Kotlin bindings.
+bindgen = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

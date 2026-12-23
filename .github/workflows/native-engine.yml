@@ -1,0 +1,67 @@
+name: Native engine
+
+on:
+  pull_request:
+    paths:
+      - 'native/core/**'
+      - 'native/engine/**'
+      - '.github/workflows/native-engine.yml'
+  push:
+    branches: ['claude/**']
+    paths:
+      - 'native/core/**'
+      - 'native/engine/**'
+      - '.github/workflows/native-engine.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-engine-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+      - name: Core tests
+        working-directory: native/core
+        run: |
+          cargo +1.100.1 fmt --all -- --check
+          cargo +1.100.1 test --locked --offline
+      - name: Engine format and tests
+        working-directory: native/engine
+        run: |
+          cargo +1.100.1 fmt --all -- --check
+          cargo +1.100.1 test --locked
+      - name: Generate Kotlin bindings
+        if: runner.os == 'Linux'
+        working-directory: native/engine
+        run: |
+          cargo +1.100.1 build --release --locked
+          cargo +1.100.1 run --locked --features bindgen --bin uniffi-bindgen -- generate \
+            --library target/release/libviora_engine.so --language kotlin --no-format --out-dir target/bindings/kotlin
+          test -s target/bindings/kotlin/uniffi/viora_engine/viora_engine.kt
+      - uses: actions/setup-dotnet@v5
+        if: runner.os == 'Linux'
+        with:
+          dotnet-version: '10.0.405'
+      - name: C# bindings smoke (loopback server)
+        if: runner.os == 'Linux'
+        env:
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          cargo +1.100.1 install --locked uniffi-bindgen-cs \
+            --git https://github.com/NordSecurity/uniffi-bindgen-cs --tag v0.12.1+v0.32.2
+          native/engine/smoke/run-csharp.sh
