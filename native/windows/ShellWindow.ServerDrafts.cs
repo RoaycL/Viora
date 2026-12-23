@@ -13,6 +13,7 @@ internal sealed partial class ShellWindow
 {
     private readonly ProviderDraftStore _providerDrafts;
     private bool _draftDialogOpen;
+    private Action? _retireDraftAccountPage;
 
     // Only for normal Library entry; the explicit Home → Add Server route keeps its own handoff.
     private Button? _fullLibraryDraft;
@@ -45,6 +46,44 @@ internal sealed partial class ShellWindow
         _view.Children.Add(section);
 
         bool IsCurrent() => !_exiting && IsDescendant(section, _view);
+        _retireDraftAccountPage?.Invoke();
+        var accountPage = new DraftAccountPage(_providerDrafts);
+        void Paint(Button b, ProviderDraft d)
+        {
+            string state = accountPage.Signed(d) ? "已登录（本页）" : "未连接";
+            string facts = $"  ·  {ProviderName(d.Provider)}  ·  {state}";
+            if (b.Content is DraftRowContent content) content.SetFacts(facts);
+            else b.Content = new DraftRowContent(d.Label, facts);
+            AutomationProperties.SetName(b, $"编辑服务器草稿：{d.Label}{facts}");
+        }
+        var browse = new Button { Content = "查看媒体库", FontFamily = BodyFont, Visibility = Visibility.Collapsed };
+        AutomationProperties.SetAutomationId(browse, "AccountBrowseLibraries");
+        section.Children.Insert(1, browse);
+        browse.Click += async (_, _) =>
+        {
+            if (_draftDialogOpen || !IsCurrent() || _root.XamlRoot is not { } root) return;
+            _draftDialogOpen = true;
+            try { await accountPage.ShowLibraries(root, IsCurrent); }
+            catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException)
+            { if (IsCurrent()) status.Text = "无法打开媒体库窗口，请关闭其他弹窗后重试。"; }
+            finally
+            {
+                _draftDialogOpen = false;
+                if (IsCurrent())
+                {
+                    if (accountPage.HasAccount) browse.Focus(FocusState.Programmatic);
+                    else if (items.Children.Count > 0 && items.Children[0] is Button first) first.Focus(FocusState.Programmatic);
+                    else add.Focus(FocusState.Programmatic);
+                }
+            }
+        };
+        accountPage.Changed = () =>
+        {
+            if (!IsCurrent()) return;
+            browse.Visibility = accountPage.HasAccount ? Visibility.Visible : Visibility.Collapsed;
+            foreach (var child in items.Children) if (child is Button b && b.Tag is ProviderDraft d) Paint(b, d);
+        };
+        _retireDraftAccountPage = () => { _retireDraftAccountPage = null; accountPage.Dispose(); };
         HomeDraftMount? handoff = null;
         if (openHomeDraft)
             handoff = WatchHomeDraftMount(add, section, IsCurrent, () => Edit(null, add, homeOrigin: true));
@@ -55,6 +94,7 @@ internal sealed partial class ShellWindow
             try
             {
                 var drafts = await Task.Run(_providerDrafts.Read);
+                await accountPage.Revalidate();
                 if (!IsCurrent()) return;
                 _fullLibraryDraft = null;
                 items.Children.Clear();
@@ -62,19 +102,18 @@ internal sealed partial class ShellWindow
                 const string full = "服务器草稿已达上限。仍可编辑已保存的草稿。";
                 status.Text = drafts.Count >= ProviderDraftStore.Capacity
                     ? (feedback is null ? full : feedback + " " + full)
-                    : feedback ?? "草稿仅保存在本机，不连接服务器。";
+                    : feedback ?? (accountPage.HasAccount ? "已登录本页会话，可查看媒体库。" : "草稿仅保存在本机，不连接服务器。");
                 add.IsEnabled = drafts.Count < ProviderDraftStore.Capacity;
                 Button? selected = null;
                 foreach (var draft in drafts)
                 {
-                    string details = $"  ·  {ProviderName(draft.Provider)}  ·  未连接";
                     var button = new Button
                     {
-                        Content = new DraftRowContent(draft.Label, details),
+                        Tag = draft,
                         HorizontalAlignment = HorizontalAlignment.Stretch,
                         FontFamily = BodyFont,
                     };
-                    AutomationProperties.SetName(button, $"编辑服务器草稿：{draft.Label}{details}");
+                    Paint(button, draft);
                     button.Click += async (_, _) => await Edit(draft, button);
                     items.Children.Add(button);
                     if (draft.Id == select) selected = button;
@@ -121,6 +160,7 @@ internal sealed partial class ShellWindow
         {
             if (_draftDialogOpen || !IsCurrent() || _root.XamlRoot is not { } root) return;
             _draftDialogOpen = true;
+            accountPage.Select(prior);
             try
             {
                 var name = new TextBox
@@ -138,7 +178,7 @@ internal sealed partial class ShellWindow
                 kind.SelectedIndex = (int)(prior?.Provider ?? DraftProvider.Emby) - 1;
                 var hint = new TextBlock
                 {
-                    Text = "这是服务器草稿。请勿填写地址、账号、密码或令牌。",
+                    Text = "这里只保存服务器类型和显示名称。请勿把账号、密码或令牌写入名称。",
                     FontFamily = BodyFont, Foreground = Secondary, TextWrapping = TextWrapping.Wrap,
                 };
                 AutomationProperties.SetLiveSetting(hint, AutomationLiveSetting.Polite);
@@ -148,14 +188,14 @@ internal sealed partial class ShellWindow
                 body.Children.Add(hint);
                 var dialog = new ContentDialog
                 {
-                    XamlRoot = root, FontFamily = BodyFont, Content = body,
+                    XamlRoot = root, FontFamily = BodyFont, Content = new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled },
                     Title = prior is null ? "添加服务器" : "编辑服务器",
                     PrimaryButtonText = "保存草稿", CloseButtonText = "取消",
                     SecondaryButtonText = prior is null ? "" : "删除草稿…",
                     DefaultButton = homeOrigin ? ContentDialogButton.Close : ContentDialogButton.Primary,
                 };
                 bool saving = false;
-                bool openLine = false;
+                bool openLine = false, openAccount = false;
                 ProviderDraft? saved = null;
                 // Editing a primary line is a separate action on an existing row.
                 // Never discard a pending name edit or write half of a two-file change.
@@ -164,7 +204,15 @@ internal sealed partial class ShellWindow
                     var line = new Button { Content = "配置主线路", FontFamily = BodyFont };
                     AutomationProperties.SetAutomationId(line, "DraftPrimaryLineOpen");
                     body.Children.Add(line);
-                    name.TextChanged += (_, _) => line.IsEnabled = name.Text == prior.Label;
+                    var login = new Button { Content = accountPage.Signed(prior) ? "退出本页登录" : "连接并登录", FontFamily = BodyFont };
+                    AutomationProperties.SetAutomationId(login, "DraftAccountOpen");
+                    body.Children.Add(login);
+                    name.TextChanged += (_, _) => login.IsEnabled = line.IsEnabled = name.Text == prior.Label;
+                    login.Click += (_, _) =>
+                    {
+                        if (saving || name.Text != prior.Label) return;
+                        openAccount = true; dialog.Hide();
+                    };
                     line.Click += (_, _) =>
                     {
                         if (saving || name.Text != prior.Label) return;
@@ -210,16 +258,27 @@ internal sealed partial class ShellWindow
                 var result = await dialog.ShowAsync();
                 if (IsCurrent())
                 {
-                    if (openLine && prior is not null)
+                    if (openAccount && prior is not null)
                     {
+                        string? feedback = await accountPage.LoginOrLogout(prior, root, IsCurrent);
+                        if (!IsCurrent()) return;
+                        if (feedback is not null) await Load(prior.Id, feedback);
+                        else origin.Focus(FocusState.Programmatic);
+                    }
+                    else if (openLine && prior is not null)
+                    {
+                        accountPage.Forget();
                         string? feedback = await EditPrimaryLine(prior, root, IsCurrent);
                         if (!IsCurrent()) return;
                         if (feedback is not null) await Load(prior.Id, feedback);
                         else origin.Focus(FocusState.Programmatic);
                     }
-                    else if (saved is not null) await Load(saved.Id, "草稿已保存。尚未连接服务器。");
+                    else if (saved is not null) { accountPage.Forget(); await Load(saved.Id, "草稿已保存。尚未连接服务器。"); }
                     else if (result == ContentDialogResult.Secondary && prior is not null)
+                    {
+                        accountPage.Forget();
                         await ConfirmRemoval(prior, origin, root);
+                    }
                     else origin.Focus(FocusState.Programmatic);
                 }
             }
@@ -316,6 +375,8 @@ internal sealed partial class ShellWindow
             Children.Add(_name);
             Children.Add(_facts);
         }
+
+        public void SetFacts(string value) { if (_facts.Text != value) _facts.Text = value; }
 
         protected override Size MeasureOverride(Size available)
         {

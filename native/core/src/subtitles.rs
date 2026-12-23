@@ -85,7 +85,9 @@ pub(crate) fn pick(pref: i32, mut input: &[u8]) -> Option<i32> {
         input = rest;
         let language = field(&mut input)?;
         let title = field(&mut input)?;
-        if matches!(pref, 1..=3) {
+        // A first embedded score of 4 cannot be beaten, even by another embedded track.
+        // Still parse every later field above so malformed packets never produce a decision.
+        if matches!(pref, 1..=3) && best != (4, true) {
             let rank = (score(pref, language, title), external == 0);
             if rank.0 > 0 && rank > best {
                 decision = 2 + i32::from(index);
@@ -179,6 +181,24 @@ mod tests {
         }
         assert_eq!(select(1, &packet(&[(0, "", "zh--cn")])), 0);
         assert_eq!(select(2, &packet(&[(0, "cmn", "")])), 0);
+    }
+
+    #[test]
+    fn only_an_embedded_top_score_is_final_and_late_rows_are_still_validated() {
+        for (pref, lang, title) in [(1, "zh", "简"), (2, "zh", "繁"), (3, "en", "English")] {
+            let mut tracks = vec![(1, lang, title); 128];
+            tracks[126].0 = 0;
+            tracks[127].0 = 0;
+            assert_eq!(select(pref, &packet(&tracks)), 128);
+            tracks[0].0 = 0;
+            assert_eq!(select(pref, &packet(&tracks)), 2);
+            tracks[127].0 = 2;
+            assert_eq!(select(pref, &packet(&tracks)), -1);
+            tracks[127].0 = 0;
+            let mut invalid = packet(&tracks);
+            *invalid.last_mut().unwrap() = 0xff;
+            assert_eq!(select(pref, &invalid), -1);
+        }
     }
 
     #[test]

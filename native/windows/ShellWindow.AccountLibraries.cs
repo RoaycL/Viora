@@ -1,0 +1,70 @@
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
+using Microsoft.UI.Xaml.Controls;
+
+namespace Viora.WinUI;
+
+internal sealed partial class ShellWindow
+{
+    private sealed partial class DraftAccountPage
+    {
+        internal async Task ShowLibraries(XamlRoot root,Func<bool> mounted)
+        {
+            if(closed || !mounted() || owner is not { } sourceDraft || line is not { } sourceLine || account is not { } active)return;
+            bool closing=false,reading=false;
+            using var stop=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+            var note=new TextBlock{Text="正在读取媒体库…",FontFamily=BodyFont,Foreground=Secondary,TextWrapping=TextWrapping.Wrap};
+            AutomationProperties.SetLiveSetting(note,AutomationLiveSetting.Polite);
+            var rows=new StackPanel{Spacing=8};
+            var body=new StackPanel{Spacing=12};body.Children.Add(note);body.Children.Add(rows);
+            var dialog=new ContentDialog{Title=sourceDraft.Label+" · 媒体库",XamlRoot=root,FontFamily=BodyFont,
+                Content=new ScrollViewer{Content=body,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Auto},
+                PrimaryButtonText="刷新",CloseButtonText="关闭",DefaultButton=ContentDialogButton.Close};
+            bool Visible()=>!closed && !closing && !stop.IsCancellationRequested && mounted();
+            async Task Read()
+            {
+                if(!Visible() || reading || !ReferenceEquals(active,account))return;
+                reading=true;dialog.IsPrimaryButtonEnabled=false;rows.Children.Clear();note.Text="正在读取媒体库…";
+                try {
+                    var list=await accounts.ViewsAsync(active,sourceDraft,sourceLine,stop.Token);
+                    if(!Visible() || !ReferenceEquals(active,account))return;
+                    if(!await Task.Run(()=>accounts.IsCurrent(active,sourceDraft,sourceLine))){if(Visible()) { Forget();note.Text="本机线路已更改，请重新登录。"; }return;}
+                    if(!Visible() || !ReferenceEquals(active,account))return;
+                    foreach(var entry in list){
+                        if(!accounts.Owns(active,entry)){rows.Children.Clear();note.Text="媒体库列表已更改，请重新读取。";return;}
+                        // This stage reads library names; do not present unimplemented item navigation.
+                        rows.Children.Add(new TextBlock{Text=entry.Name,Tag=entry,FontFamily=BodyFont,TextWrapping=TextWrapping.Wrap});
+                    }
+                    note.Text=list.Count==0?"没有可显示的影视媒体库。":$"共 {list.Count} 个影视媒体库";
+                }catch(NativeSavedAccount.Failure ex){
+                    if(!Visible() || !ReferenceEquals(active,account))return;
+                    bool stillSigned=true;
+                    if(ex.Code is NativeSavedAccount.Reason.Rejected or NativeSavedAccount.Reason.Changed) {
+                        stillSigned=await Task.Run(()=>accounts.IsCurrent(active,sourceDraft,sourceLine));
+                        if(!Visible() || !ReferenceEquals(active,account))return;
+                        if(!stillSigned)Forget();
+                    }
+                    note.Text=ex.Code switch {
+                        NativeSavedAccount.Reason.Rejected=>"服务器已拒绝本次会话，请重新登录。",
+                        NativeSavedAccount.Reason.Changed=>stillSigned?"本次读取已结束，可刷新媒体库。":"本机线路或会话已更改，请重新登录。",
+                        NativeSavedAccount.Reason.Redirect=>"服务器要求重定向，未发送到其他地址。",
+                        NativeSavedAccount.Reason.Untrusted=>"HTTPS 安全连接失败，未读取媒体库。",
+                        NativeSavedAccount.Reason.Timeout=>"读取媒体库超时，可点击刷新重试。",
+                        NativeSavedAccount.Reason.InvalidReply=>"媒体库响应不完整或不属于当前账号，未显示结果。",
+                        _=>"无法读取媒体库，请稍后重试。"
+                    };
+                }finally{reading=false;if(Visible())dialog.IsPrimaryButtonEnabled=ReferenceEquals(active,account);}
+            }
+            dialog.Opened+=async (_,_)=>await Read();
+            dialog.PrimaryButtonClick+=async (_,args)=>{args.Cancel=true;await Read();};
+            dialog.Closing+=(_,_)=>{closing=true;stop.Cancel();rows.Children.Clear();accounts.LeaveViews(active);};
+            using var retire=lifetime.Token.Register(()=>{if(!closing)dialog.Hide();});
+            try { await dialog.ShowAsync(); }
+            finally { closing=true;stop.Cancel();rows.Children.Clear();accounts.LeaveViews(active); }
+        }
+    }
+}

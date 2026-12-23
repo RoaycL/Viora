@@ -67,14 +67,34 @@ public sealed partial class PlayerWindow : Window
         Video.IsDoubleTapEnabled = true;
         Video.AddHandler(UIElement.DoubleTappedEvent, new DoubleTappedEventHandler((_, e) =>
         {
-            if (!HasLocalOverlay || _useSystemTransport || Video.IsFullWindow || _closed || _asking ||
-                _openChromeMenus != 0 || !OpenButton.IsEnabled || _progress is not { Started: true }) return;
+            if (!CanUsePictureInput) return;
             e.Handled = true;
             HandleWindowKey(VirtualKey.F, repeat: false);
         }), true);
+        Video.PointerWheelChanged += OnPictureWheel;
         // A direct transport-bar drag wins over an uncommitted keyboard preview.
         Video.AddHandler(UIElement.PointerPressedEvent,
             new PointerEventHandler((_, _) => CancelPreview()), true);
+    }
+
+    private bool CanUsePictureInput => HasLocalOverlay && !_useSystemTransport && !Video.IsFullWindow &&
+        !_closed && !_asking && _openChromeMenus == 0 && OpenButton.IsEnabled && _progress is { Started: true };
+
+    private void OnPictureWheel(object sender, PointerRoutedEventArgs e)
+    {
+        if (!CanUsePictureInput || _player is not { } player) return;
+        var point = e.GetCurrentPoint(Video);
+        var wheel = point.Properties;
+        if (point.PointerDeviceType != PointerDeviceType.Mouse || wheel.IsHorizontalMouseWheel || wheel.MouseWheelDelta == 0) return;
+        e.Handled = true;
+        try
+        {
+            // The legacy picture surface stepped once per delivered event, including fine wheel deltas.
+            KeyboardVolume.Apply(player, wheel.MouseWheelDelta > 0 ? VirtualKey.Up : VirtualKey.Down, repeat: false);
+            ShowPlayerChrome();
+            RefreshBottomChrome();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { ControlFailed("pictureWheelVolume", ex); }
     }
 
 #if VIORA_CI_LOCAL_PLAYER_STAGES
