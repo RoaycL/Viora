@@ -8,7 +8,7 @@ if($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-host
   $env:GITHUB_JOB -cne 'windows-library-proof' -or $env:VIORA_DRAFT_FOCUS_PROOF -notin @('candidate','baseline') -or
   $PSVersionTable.PSEdition -cne 'Desktop' -or -not [Environment]::UserInteractive -or
   [Diagnostics.Process]::GetCurrentProcess().SessionId -le 0){throw 'Disposable hosted desktop only.'}
-$nativeSha='1314891db1de34f0dd78cc3681a4e2105aac2d5a'
+$nativeSha='025c73cd7eae1d6cfbe325204dddacde7de08b34'
 $base=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 $nativeCheckout=(Resolve-Path -LiteralPath (Join-Path $base 'winui-candidate')).Path
 if((git -C $nativeCheckout rev-parse HEAD).Trim() -cne $nativeSha -or @(git -C $nativeCheckout diff --name-only).Count -ne 0) {
@@ -231,6 +231,7 @@ try {
                 if((CountMaskPixelDifference $blank (MaskSample)) -gt [Math]::Max(12,$d*0.30)){throw 'Reopen retained password'}
                 InvokeOwned (Peer $button '取消')
                 $entry=Peer $button $row;Wait-ExactFocus $entry 'exact disconnected row'
+                if($null -ne (Native-Peer $uia $button '查看媒体库' $owner.Id)){throw 'Unsuccessful authentication exposed authenticated browse'}
                 if((Bytes $index) -cne $before -or (Bytes $line) -cne $lineBefore){throw 'Sign-in changed index/line'}
                 Write-Host ('ACCOUNT_UI_OWNED_TLS_AND_MASK '+$w+' typedDelta='+$d+' clearedDelta='+$clearDelta)
             }else{
