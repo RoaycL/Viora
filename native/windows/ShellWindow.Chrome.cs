@@ -27,7 +27,6 @@ internal sealed partial class ShellWindow
         internal ShapePath Icon { get; } = icon;
         internal Viewbox Glyph { get; } = glyph;
         internal ScaleTransform Scale { get; } = scale;
-        internal bool Hovered { get; set; }
     }
 
     private static readonly SolidColorBrush ChromeBackground = Brush(ShellLayout.Background);
@@ -100,10 +99,10 @@ internal sealed partial class ShellWindow
         _rail.BorderBrush = ChromeBorder;
         _rail.Loaded += InitializeRailContrast;
         _rail.PointerEntered += (_, _) => { _hover = true; Layout(); };
-        _rail.PointerExited += (_, _) =>
+        _rail.PointerExited += (_, e) =>
         {
             _hover = false;
-            if (!_exiting && !_keyboard && OnRail()) FocusContent(FocusState.Programmatic);
+            LeaveMouseFocusedRail(e);
             Layout();
         };
         _rail.GotFocus += (_, _) => Layout();
@@ -186,8 +185,6 @@ internal sealed partial class ShellWindow
         var nav = new NavigationRow(page, button, label, row, iconSlot, icon, glyph, scale);
         AutomationProperties.SetName(button, label.Text);
         button.Click += (_, _) => SelectPage(page);
-        button.PointerEntered += (_, _) => { nav.Hovered = true; PaintRow(nav); };
-        button.PointerExited += (_, _) => { nav.Hovered = false; PaintRow(nav); };
         parent.Children.Add(button);
         _nav.Add((page, button, nav));
     }
@@ -283,7 +280,7 @@ internal sealed partial class ShellWindow
     private void PaintRow(NavigationRow nav)
     {
         bool active = nav.Page == _selected;
-        bool focused = nav.Hovered || (_keyboard && nav.Button.FocusState != FocusState.Unfocused);
+        bool focused = nav.Button.FocusState != FocusState.Unfocused;
         nav.Button.Background = focused ? White : active ? RailSelected : Neutral;
         nav.Label.Foreground = nav.Icon.Fill = focused ? RailFocusInk : active ? White : RailIdleInk;
         nav.Label.FontFamily = active ? ChromeBold : BodyFont;

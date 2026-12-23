@@ -1,0 +1,486 @@
+name: Combined native accounts, sidebar focus and unchanged full TV gates
+on:
+  push:
+    branches: [proof/dec23-native-integrated-focus-tv]
+permissions:
+  contents: read
+env:
+  PRODUCT: ${{ github.sha }}
+  DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+jobs:
+  candidate-tree:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Reconstruct net tree without two isolated proof files
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git log -1 --format=%P)" = 8d12814fd0217444f5e46ed3b42ccb17497b997e
+          tempdir=$(mktemp -d "${RUNNER_TEMP%/}/viora-index.XXXXXXXX")
+          export GIT_INDEX_FILE="$tempdir/index"
+          git read-tree HEAD
+          git update-index --force-remove -- .github/workflows/dec23-native-integrated-focus-tv.yml .github/proofs/dec23-stale-rail-cross.py
+          net=$(git write-tree)
+          test "$net" = 0314375cc07d637367bab55ed8de1266e0c6fd41
+          test "$(git diff --name-only 8d12814fd0217444f5e46ed3b42ccb17497b997e "$net" | wc -l)" = 16
+          echo "NET_NATIVE_TREE=$net (16 persistent files, no proof scaffolding)"
+  saved-account-wire:
+    if: github.repository == 'RoaycL/Viora' && github.ref == 'refs/heads/proof/dec23-native-integrated-focus-tv'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: '10.0.405'
+      - name: Build the same Rust route implementation offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$PRODUCT"
+          test -z "$(git status --porcelain)"
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 test --locked --offline --release --manifest-path native/core/Cargo.toml 2>&1 | tee "$RUNNER_TEMP/viora-rust-tests.log"
+          python3 - "$RUNNER_TEMP/viora-rust-tests.log" <<'PY'
+          import re,sys
+          summary=re.findall(r'^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;',open(sys.argv[1]).read(),re.M)
+          totals=tuple(sum(map(int,v)) for v in zip(*summary))
+          if totals!=(82,0,1,0,0):raise SystemExit("Expected original Rust 82 passed, 1 explicitly ignored, zero failures")
+          print("RUST_COMBINED=82 passed / 1 ignored")
+          PY
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+      - name: Exercise explicit saved-source sessions with temporary process trust
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          [[ "$RUNNER_TEMP" == /* && -d "$RUNNER_TEMP" && ! -L "$RUNNER_TEMP" ]]
+          scratch=$(mktemp -d "${RUNNER_TEMP%/}/viora-https-session.XXXXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          mkdir "$scratch/home" "$scratch/tmp"
+          fixture="$PWD/native/windows/tests/VerifySavedAccount.cs"
+          native="$PWD/native/core/target/release/libviora_core.so"
+          [[ -s "$fixture" && ! -L "$fixture" && -s "$native" && ! -L "$native" ]]
+          dotnet_bin=$(readlink -f "$(type -P dotnet)")
+          cd "$scratch"
+          printf '%s\n' '{"sdk":{"version":"10.0.405","rollForward":"disable"}}' > global.json
+          printf '%s\n' '<configuration><packageSources><clear /></packageSources></configuration>' > NuGet.Config
+          # Run only with build inputs and explicit fixture environment; no inherited proxies, creds or trust.
+          isolated=(env -i "HOME=$scratch/home" "TMPDIR=$scratch/tmp" "LANG=C.UTF-8"
+              "PATH=$(dirname "$dotnet_bin"):/usr/bin:/bin" "DOTNET_ROOT=$(dirname "$dotnet_bin")"
+              "DOTNET_CLI_HOME=$scratch/home" DOTNET_GENERATE_ASPNET_CERTIFICATE=false DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
+              "RestoreConfigFile=$scratch/NuGet.Config" NuGetAudit=false)
+          [[ $("${isolated[@]}" "$dotnet_bin" --version) == 10.0.405 ]]
+          "${isolated[@]}" "$dotnet_bin" run -c Release --file "$fixture" -- --prepare "$scratch"
+          [[ -s trust.pem && -f trust.pem && ! -L trust.pem && -s issuer.pfx && -f issuer.pfx && ! -L issuer.pfx ]]
+          [[ -d empty && ! -L empty && -z $(find empty -mindepth 1 -maxdepth 1 -print -quit) ]]
+          [[ $(stat -c '%a' "$scratch" trust.pem issuer.pfx empty) == $'700\n600\n600\n700' ]]
+          if "${isolated[@]}" "$dotnet_bin" run -c Release --no-restore --file "$fixture" -- "$scratch" "$native" > refusal.log 2>&1; then
+            echo 'The fixture accepted a process without its exact generated trust environment.' >&2
+            exit 1
+          fi
+          grep -Fq "Expected isolated process trust." refusal.log
+          # The generated trust paths apply only to this subprocess; nothing mutates OS or user trust.
+          "${isolated[@]}" "SSL_CERT_FILE=$scratch/trust.pem" "SSL_CERT_DIR=$scratch/empty" \
+            "$dotnet_bin" run -c Release --no-restore --file "$fixture" -- "$scratch" "$native" | tee smoke.log
+          test "$(grep -Fxc 'SAVED_ACCOUNT_CONTRACT_PASS: explicit Rust-planned Emby/Jellyfin POST, synthetic HTTPS only, typed errors, no automatic requests, cancel/switch/logout/changed source, stable scoped Unicode device identity, authenticated filtered libraries and explicitly policy-scoped item pages, no durable secrets' smoke.log)" = 1
+          test "$(grep -Fxc 'VIEWS_TERMINAL_RETURN_PASS: 401/403 exact second source, close-before-reconcile, canceled and timed-out reads, same-source relogin generation' smoke.log)" = 1
+          test "$(grep -Fxc 'VISIT_OWNERSHIP_PASS: late same-account close and stale or denied item selection preserve the newer owned read' smoke.log)" = 1
+  windows-library-proof:
+    if: github.repository == 'RoaycL/Viora' && github.ref == 'refs/heads/proof/dec23-native-integrated-focus-tv' && github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 24
+    strategy:
+      fail-fast: false
+      matrix:
+        width: [960, 1600]
+        scenario: [login, probe, rail]
+    env:
+      VIORA_PROOF_SCENARIO: ${{ matrix.scenario }}
+      ARCHIVE: ${{ matrix.scenario == 'login' && '1d645eae6a9e333f1d607ba6249802359e21fc3e' || 'b84e991b268bbe32fad34c5ce2f45e3d4b145f78' }}
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      VIORA_DRAFT_FOCUS_PROOF: candidate
+      VIORA_PROOF_WIDTH: ${{ matrix.width }}
+      VIORA_FOCUS_PRODUCT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ env.ARCHIVE }}
+          path: archived-checks
+          persist-credentials: false
+          sparse-checkout: scripts/native
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          path: winui-candidate
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: 89a1c444da4b35748e3f425773a04c6bb934c3f2
+          path: library-tools
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: '10.0.405'
+      - if: matrix.scenario != 'probe'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: c047456fb311be8495432f4f54888500eadbd925
+          path: rail-tools
+          sparse-checkout: scripts/native
+          persist-credentials: false
+      - if: matrix.scenario == 'rail'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: 647fd76e8850db962a1f6a6a937df94247302879
+          path: proof-tools
+          sparse-checkout: scripts/native
+          persist-credentials: false
+      - name: Compile exact ordinary Windows Release candidate
+        id: stage
+        shell: pwsh
+        working-directory: winui-candidate
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
+              (git rev-parse HEAD).Trim() -cne $env:VIORA_FOCUS_PRODUCT -or
+              @(git status --porcelain).Count -ne 0) { throw 'Expected unmodified exact candidate.' }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --file native/windows/tests/VerifyProviderDrafts.cs -- native/core/target/release/viora_core.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --file native/windows/tests/VerifyNativePublicProbe.cs -- native/core/target/release/viora_core.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = Join-Path $env:RUNNER_TEMP 'viora-native'
+          if (Test-Path -LiteralPath $out) { throw 'Expected new temporary output.' }
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows $out --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- $out 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($report -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Unverified staged Windows candidate.' }
+          "tree_sha256=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
+      - name: Run original candidate rail input, modal, drag and focus-return assertions
+        if: matrix.scenario == 'rail'
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference='Stop'
+          $archive='c047456fb311be8495432f4f54888500eadbd925'
+          if((git -C rail-tools rev-parse HEAD).Trim() -cne $archive -or
+             (git -C proof-tools rev-parse HEAD).Trim() -cne '647fd76e8850db962a1f6a6a937df94247302879' -or
+             (git -C rail-tools rev-parse 'HEAD:scripts/native/MeasureRailFocus.ps1').Trim() -cne '51ee3d4c303cb27bf02701f993c9feb8cb9c3c71' -or
+             (git -C rail-tools rev-parse 'HEAD:scripts/native/RailInputProof.cs').Trim() -cne '8c9b3c41a1f6f19bdfbfa54c4f3959c555dad301'){throw 'Unexpected rail proof source'}
+          $dir='rail-execution';if(Test-Path $dir){throw 'Nonfresh proof output'}
+          $null=New-Item -ItemType Directory $dir
+          Copy-Item rail-tools/scripts/native/RailInputProof.cs $dir/
+          $s=[IO.File]::ReadAllText((Resolve-Path rail-tools/scripts/native/MeasureRailFocus.ps1))
+          $old='refs/heads/proof/win-rail-focus-8d12814'
+          if(([regex]::Matches($s,[regex]::Escape($old))).Count -ne 1){throw 'Unexpected rail guard'}
+          $s=$s.Replace($old,$env:GITHUB_REF)
+          [IO.File]::WriteAllText((Join-Path $PWD "$dir/MeasureRailFocus.ps1"),$s,[Text.UTF8Encoding]::new($true))
+          $w=$env:VIORA_PROOF_WIDTH
+          powershell.exe -NoProfile -NonInteractive -Sta -File "$dir/MeasureRailFocus.ps1" -Mode candidate -Width $w -Stage "$env:RUNNER_TEMP/viora-native" | Tee-Object -Variable rail
+          if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+          if(@($rail | Where-Object {$_ -like "RAIL_CANDIDATE_ENTER width=$w *"}).Count -ne 1 -or
+             @($rail | Where-Object {$_ -like "RAIL_NEGATIVES_PASS width=$w *"}).Count -ne 1){throw 'Incomplete native rail verification'}
+      - name: Run preserved ordinary Release UI checks on the integrated commit
+        if: matrix.scenario != 'rail'
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference='Stop'
+          if($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$' -or
+             $env:GITHUB_REF -cne 'refs/heads/proof/dec23-native-integrated-focus-tv' -or $env:VIORA_FOCUS_PRODUCT -cne $env:GITHUB_SHA -or
+             (git -C archived-checks rev-parse HEAD).Trim() -cne $env:ARCHIVE){throw 'Wrong proof source.'}
+          $login=$env:VIORA_PROOF_SCENARIO -ceq 'login'
+          if($login){$name='TestSavedLogin.ps1';$old='04f61ef41699735a29b8116f737daefc1d9130f2';$blob='9a917c158be6142169da8978c580f0773b0edc12'}
+          elseif($env:VIORA_PROOF_SCENARIO -ceq 'probe'){$name='TestSavedPublicInfo.ps1';$old='773a52e9afc46734986ffc24e617f9b73d29428c';$blob='8ba5c80e43ad6bb3376f9c7bf54b5ed8246295f5'}
+          else{throw 'Unknown isolated scenario.'}
+          $p='scripts/native/'+$name
+          if((git -C archived-checks rev-parse ("HEAD:"+$p)).Trim() -cne $blob -or (Test-Path -LiteralPath 'scripts')){throw 'Unexpected proof script or existing output.'}
+          $null=New-Item -ItemType Directory -Path scripts/native -Force
+          # Only rebind the immutable old proof's branch/commit guards; keep every assertion and safety check.
+          $s=[IO.File]::ReadAllText((Resolve-Path ('archived-checks/'+$p)))
+          $oldBranch='refs/heads/proof/dec23-saved-public-info'
+          if(([regex]::Matches($s,[regex]::Escape($oldBranch))).Count -ne 1 -or ([regex]::Matches($s,$old)).Count -ne 1){throw 'Unexpected original proof anchors.'}
+          $s=$s.Replace($oldBranch,$env:GITHUB_REF).Replace($old,$env:VIORA_FOCUS_PRODUCT)
+          [IO.File]::WriteAllText((Join-Path $pwd $p),$s,[Text.UTF8Encoding]::new($true))
+          if($login){
+            $tls='scripts/native/OwnedSignInTls.cs'
+            if((git -C archived-checks rev-parse ("HEAD:"+$tls)).Trim() -cne 'c5fd3abd785b4a25fb947ee49bd401f2874df2d3'){throw 'Wrong owned negative TLS fixture.'}
+            Copy-Item -LiteralPath ('archived-checks/'+$tls) -Destination $tls
+          }
+          if($login){
+            python -B winui-candidate/.github/proofs/dec23-stale-rail-cross.py
+            if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+          }
+          powershell.exe -NoProfile -NonInteractive -Sta -File $p | Tee-Object -Variable proof
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $w=$env:VIORA_PROOF_WIDTH
+          $h=if($w -eq '960'){540}else{900}
+          $must=if($login){@("STALE_LINE_TERMINAL_PASS $w noExtraSocket=1 closedFocus=1 sourceB=1","DRAFT_RAIL_CROSS_PASS $w exactSecondRow=1 modalGuard=1 returnByPointer=1 socketDelta=0","DRAFT_LOGIN_PASS ${w}x$h")}
+          else{@("STALE_PROBE_AB_PASS candidate $w calls=12 alternate=0 source=restored lockAnd503=retryable","DRAFT_PROBE_PASS ${w}x$h")}
+          foreach($m in $must){if(@($proof | Where-Object {$_ -ceq $m}).Count -ne 1){throw "Missing completed UI proof: $m"}}
+  android-tv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Cross-build Rust for ARM64, ARMv7 and x64 Android
+        run: |
+          set -e
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          rustup target add --toolchain 1.100.1 aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          # The hosted SDK has platforms but doesn't guarantee sdkmanager on PATH.
+          # Pin the Linux archive and verified SHA-256, as in the local build.
+          ndk="$RUNNER_TEMP/viora-ndk"
+          mkdir -p "$ndk"
+          curl --fail --location --retry 3 --connect-timeout 15 --max-time 300 \
+            --output "$ndk/ndk.zip" https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+          printf '%s  %s\n' 59c2f6dc96743b5daf5d1626684640b20a6bd2b1d85b13156b90333741bad5cc "$ndk/ndk.zip" | sha256sum --check
+          unzip -q "$ndk/ndk.zip" 'android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/*' -d "$ndk"
+          scripts/native/build-tv-rust.sh "$ndk/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64"
+      - name: Test and build native TV debug APK
+        working-directory: native/android-tv
+        env:
+          VIORA_MAVEN_CENTRAL_MIRROR: google-cloud
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/viora-gradle.log"
+          for attempt in 1 2 3; do
+            if gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest 2>&1 | tee "$log"; then
+              exit 0
+            fi
+            # Maven Central occasionally rate-limits CI; never retry a test assertion.
+            if [[ "$attempt" == 3 ]] || ! grep -Eq "(repo\.maven\.apache\.org|maven-central\.storage-download\.googleapis\.com).*Received status code (429|50[0234])" "$log"; then
+              exit 1
+            fi
+            sleep "$((15 * attempt))"
+          done
+      - name: Confirm the TV HTTPS login tests ran against the local fixture
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          report = Path('native/android-tv/app/build/test-results/testDebugUnitTest/TEST-com.viora.nativeplayer.tv.HttpsProviderTest.xml')
+          suite = ET.parse(report).getroot()
+          cases = suite.findall('testcase')
+          required = {
+              'fixtureRangeReturnsExactDisjointAndTailBytesOnlyAfterMetadataForBothProviders',
+              'fixtureRangeNeverFallsBackOrReplaysOnAmbiguousHeadersAndTransport',
+              'fixtureRangeRejectsInvalidIntervalsWrongOwnerAndRetiredGenerationsWithoutARequest',
+              'fixtureRangeClaimIsExclusiveAndClosePreventsLatePublication',
+              'cancellingOneFixtureOpenPreservesTheReceiptForASubsequentRead',
+              'retiringAnOldFixtureOwnerCannotRevokeTheNewReceipt',
+              'catalogPublishesCompletePagesAndOnlyOffersAccountSnapshotOwnedSelections',
+              'catalogTreatsExplicitEmptyAsSuccessAndNeverMasksUnfinishedPages',
+              'catalogRejectsReplayedAndContradictoryPagesAndCapsRowsAndRounds',
+              'catalogNewViewerGenerationRevokesPreviousAccountAndSnapshotHandles',
+              'catalogSupersessionCancelsOldPageWithoutPublishingIntoNewView',
+              'replacingReceiptWipesAPartiallyConsumedReadWindowBeforePublishingAnotherOwner',
+              'catalogBackRetiresBytesAndAllowsOnlyCurrentItemsToBeSelectedAgain',
+          }
+          if (suite.get('name') != 'com.viora.nativeplayer.tv.HttpsProviderTest'
+              or int(suite.get('tests', '0')) != len(cases) or len(cases) < 26
+              or not required.issubset({case.get('name') for case in cases})
+              or any(suite.get(field) != '0' for field in ('failures', 'errors', 'skipped'))):
+              raise SystemExit('Expected all synthetic TV HTTPS login cases to execute and pass.')
+          print(f'VIORA_TV_HTTPS_LOGIN: {len(cases)} synthetic TLS cases passed.')
+          progress_required = {
+              'oneProgressGetUsesExactAuthenticatedCatalogReceiptForBothProviders',
+              'progressTlsDistinguishesUnknownExplicitZeroAndRawPositiveTicks',
+              'progressRejectsBadCompletenessAndNeverReplaysOrFollowsAuthFailures',
+              'progressNeverUsesDirectMetadataOrUnverifiedTlsAsCatalogAuthority',
+              'progressLateSuccessAndAuthFailureCannotReachFreshSameAccountAfterAtoBtoA',
+              'progressRetirementReturnsToCatalogButCannotReuseTheOldReceipt',
+              'delayedProgressBodyTimesOutWithoutAnObservationOrRetry',
+          }
+          wire = ET.parse(report.with_name('TEST-com.viora.nativeplayer.tv.ProviderProgressWireTest.xml')).getroot()
+          if (not progress_required.issubset({case.get('name') for case in cases})
+              or wire.get('name') != 'com.viora.nativeplayer.tv.ProviderProgressWireTest'
+              or {case.get('name') for case in wire.findall('testcase')} != {
+                  'rejectsAnythingButAnUnsignedRawDecimalI64TokenOrMissingValue',
+                  'rejectsContradictoryRootAndNestedIdentitiesWithoutLastOneWins',
+                  'errorKeysAndContradictoryCompletionCannotBecomeZeroOrUnavailable',
+              }
+              or wire.get('tests') != '3' or len(wire.findall('testcase')) != 3
+              or any(wire.get(k) != '0' for k in ('failures', 'errors', 'skipped'))):
+              raise SystemExit('Expected read-only TV HTTPS progress and ownership tests to pass.')
+          print('VIORA_TV_HTTPS_PROGRESS: exact read-only target, wire values, timeout and stale ownership verified.')
+          slot = ET.parse(report.with_name('TEST-com.viora.nativeplayer.tv.FixtureActionSlotTest.xml')).getroot()
+          slot_cases = slot.findall('testcase')
+          if (slot.get('name') != 'com.viora.nativeplayer.tv.FixtureActionSlotTest'
+              or slot.get('tests') != '2' or len(slot_cases) != 2
+              or {case.get('name') for case in slot_cases} != {
+                  'aPrivateActionIsExactOneUseAndCanOnlyBeCancelledByItsOwner',
+                  'returnsToTheActualItemEvenWhenTwoLabelsLookIdentical',
+              }
+              or any(slot.get(field) != '0' for field in ('failures', 'errors', 'skipped'))):
+              raise SystemExit('Expected both synthetic TV token and focus ownership tests to execute and pass.')
+          print('VIORA_TV_HTTPS_CATALOG_OWNERSHIP: token and focus ownership tests passed.')
+          PY
+      - name: Confirm exact Media3 extractor hint coverage
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          name = 'com.viora.nativeplayer.tv.FixtureExtractorHeadersTest'
+          path = f'native/android-tv/app/build/test-results/testDebugUnitTest/TEST-{name}.xml'
+          suite = ET.parse(path).getroot()
+          tests = [case.get('name') for case in suite.findall('testcase')]
+          if (suite.get('name') != name or suite.get('tests') != '1'
+              or tests != ['permitsOnlyThePinnedMedia3IcyHintAndNoCallerHeaders']
+              or any(suite.get(k) != '0' for k in ('failures', 'errors', 'skipped'))):
+              raise SystemExit('The expected Media3 synthetic adapter header test did not pass.')
+          print('VIORA_TV_HTTPS_DATA_SPEC: exact extractor hint and rejection cases passed.')
+          PY
+      - name: Confirm authenticated TV sparse ranges and identity changes
+        run: |
+          python3 -B - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          name = 'com.viora.nativeplayer.tv.VerifiedRepresentationFixtureTest'
+          directory = Path('native/android-tv/app/build/test-results/testDebugUnitTest')
+          suite = ET.parse(directory / f'TEST-{name}.xml').getroot()
+          cases = suite.findall('testcase')
+          required = {
+              'realTlsCapturesOpaqueStrongTagAndReadsSparseBytesPastTwoGiBAndAtTail',
+              'bootstrapRejectsWeakAbsentAmbiguousMalformedAndWrongFramingBeforeCapture',
+              'reportsNoBytesForSameSecondSameLengthReplacementOrUnstableEnd',
+              'noWholeBodyRedirectOrRetryFallbackAndNoForeignCapture',
+              'closeRetiresInFlightGenerationBeforeAnyLateDecoderDelivery',
+          }
+          if (suite.get('name') != name or int(suite.get('tests', '0')) != len(cases)
+              or not required.issubset({case.get('name') for case in cases})
+              or any(suite.get(k) != '0' for k in ('failures', 'errors', 'skipped'))):
+              raise SystemExit('Authenticated sparse range tests did not all execute and pass.')
+          print('VIORA_TV_HTTPS_SPARSE_RANGE: strict 64-bit ranges and identity changes verified.')
+          PY
+      - name: Verify Android package contents
+        id: tv_artifact
+        run: python3 -B scripts/native/verify_artifact.py android-tv native/android-tv/app/build/outputs/apk/debug/app-debug.apk --require-rust
+      - name: Confirm native TV seek import uses bounded, atomic writes
+        run: |
+          python3 -B - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          name = 'com.viora.nativeplayer.tv.SeekStepImportTest'
+          reports = Path('native/android-tv/app/build/test-results/testDebugUnitTest')
+          suite = ET.parse(reports / f'TEST-{name}.xml').getroot()
+          cases = suite.findall('testcase')
+          required = {
+              'acceptsOnlyMatchingCanonicalSeekNumbersAndValidKnownIgnoredFields',
+              'rejectsUnknownSchemaDuplicateEscapesAndOversizeWithoutGoodPrefixParsing',
+              'atomicConfirmChangesOnlySeekAndReReadsTheNewValue',
+              'cancelledPreviewAndQueuedConfirmationNeverPublish',
+              'oldPreviewCannotOverwriteABAChangeMaterializedDefaultOrCorruption',
+              'atomicWriterMustReallyPublishAndRereadBeforeReportingSuccess',
+          }
+          if (suite.get('name') != name or int(suite.get('tests', '0')) != len(cases)
+              or not required.issubset({case.get('name') for case in cases})
+              or any(suite.get(k) != '0' for k in ('failures', 'errors', 'skipped'))):
+              raise SystemExit('Expected all bounded TV seek-import cases to execute and pass.')
+          print('VIORA_TV_SEEK_IMPORT: review, cancel, race and atomic read-back verified.')
+          PY
+      - name: Confirm the isolated TV provider draft store cases ran
+        run: |
+          python3 -B - <<'PYTHON'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          name = 'com.viora.nativeplayer.tv.ProviderDraftStoreTest'
+          directory = Path('native/android-tv/app/build/test-results/testDebugUnitTest')
+          suite = ET.parse(directory / f'TEST-{name}.xml').getroot()
+          cases = suite.findall('testcase')
+          required = {
+              'privateBoundedLifecycleKeepsExactIdentityDespiteDuplicateTitles',
+              'capAndUtf8BoundsCannotModifyASavedDraft',
+              'malformedCountIdsUtf8AndSpansStayCorruptAndAreNeverOverwritten',
+              'staleExactRowAndAbaCannotModifyADifferentDraft',
+              'successfulPublicationMustBeRereadAndFailedRenameKeepsPriorFile',
+              'sharedRustDraftContractRunsThroughTvJni',
+              'moveSwapsOnlyAdjacentUuidsAndKeepsExactFocusAndDurableOrder',
+              'impossibleStaleAndFailedMovesDoNotReplaceTheExistingFile',
+          }
+          if (suite.tag != 'testsuite' or suite.get('name') != name or suite.get('tests') != str(len(required))
+              or len(cases) != len(required) or {case.get('name') for case in cases} != required
+              or any(suite.get(key) != '0' for key in ('failures', 'errors', 'skipped'))
+              or any(case.find(field) is not None for case in cases for field in ('failure', 'error', 'skipped'))):
+              raise SystemExit('Expected all isolated TV provider draft store cases to pass.')
+          print('VIORA_TV_PROVIDER_DRAFT_STORE: bounded local storage, exact identity and atomic read-back verified.')
+          PYTHON
+      - name: Verify first nonblank frame in Android TV emulator
+        env:
+          VIORA_TV_READONLY_LIBRARY_UI: '1'
+          VIORA_TV_SUBTITLE_SHORTCUT: '1'
+        run: |
+          if scripts/native/run-tv-frame-ci.sh; then exit 0; else status=$?; fi
+          if [[ "$status" != 75 ]]; then exit "$status"; fi
+          echo "::warning::Android TV boot failed before instrumentation; trying one clean boot"
+          scripts/native/run-tv-frame-ci.sh
+      - name: Compare identical playback checks on Google TV emulator
+        if: ${{ !cancelled() && steps.tv_artifact.outcome == 'success' }}
+        env:
+          VIORA_TV_IMAGE: google-tv
+          VIORA_TV_READONLY_LIBRARY_UI: '1'
+          VIORA_TV_SUBTITLE_SHORTCUT: '1'
+        run: |
+          if scripts/native/run-tv-frame-ci.sh; then exit 0; else status=$?; fi
+          if [[ "$status" != 75 ]]; then exit "$status"; fi
+          echo "::warning::Google TV emulator became unavailable before instrumentation; trying one clean boot"
+          scripts/native/run-tv-frame-ci.sh
+      - name: Build and check the unsigned native TV Release package
+        if: ${{ !cancelled() && steps.tv_artifact.outcome == 'success' }}
+        working-directory: native/android-tv
+        env:
+          VIORA_MAVEN_CENTRAL_MIRROR: google-cloud
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/viora-gradle-release.log"
+          for attempt in 1 2 3; do
+            if gradle --no-daemon :app:assembleRelease 2>&1 | tee "$log"; then
+              python3 -B ../../scripts/native/verify_tv_release.py \
+                app/build/outputs/apk/release/app-release-unsigned.apk \
+                --build-tools "$ANDROID_HOME/build-tools/36.0.0"
+              exit 0
+            fi
+            if [[ "$attempt" == 3 ]] || ! grep -Eq "(repo\.maven\.apache\.org|maven-central\.storage-download\.googleapis\.com).*Received status code (429|50[0234])" "$log"; then
+              exit 1
+            fi
+            sleep "$((15 * attempt))"
+          done
