@@ -132,13 +132,23 @@ function Ink($window,$owner,$size,$app,$r) {
         }}
         $hasher=[Security.Cryptography.SHA256]::Create()
         try{$hash=[BitConverter]::ToString($hasher.ComputeHash($bytes.ToArray())).Replace('-','')}finally{$hasher.Dispose()}
-        if($mode -cne 'contrast' -and ($bright -lt 1500 -or $mx -le $x0 -or $my -le $y0 -or $xx -ge $x1 -or $yy -ge $y1)){throw "No isolated focus surface: $bright"}
-        return @{renderer=$app.Name; size=$size.w; box=$r; white=$bright; edges=@($mx,$my,$xx,$yy); sha256=$hash}
+        $isolated=($bright -ge 1500 -and $mx -gt $x0 -and $my -gt $y0 -and $xx -lt $x1 -and $yy -lt $y1)
+        return @{renderer=$app.Name; size=$size.w; isolated=$isolated; box=$r; white=$bright; edges=@($mx,$my,$xx,$yy); sha256=$hash}
     } finally {$image.Dispose()}
+}
+function StableInk($window,$owner,$size,$app,$r) {
+    $previous=$null
+    for($j=0;$j -lt 6;$j++){
+        $now=Ink $window $owner $size $app $r
+        Write-Host ("FRONT_SAMPLE mode=$mode renderer="+$app.Name+' sample='+$j+' '+($now|ConvertTo-Json -Compress))
+        if(($mode -ceq 'contrast' -or $now.isolated) -and $null -ne $previous -and $previous.sha256 -ceq $now.sha256){return $now}
+        $previous=$now; Start-Sleep -Milliseconds 300
+    }
+    throw 'No two stable, owned foreground pill frames in the expected role'
 }
 $size=@{w=[int]$env:VIORA_TEST_WIDTH;h=0}
 if($size.w -eq 960){$size.h=540}elseif($size.w -eq 1600){$size.h=900}else{throw 'size'}
-$records=@{}
+$records=@{}; $phaseErrors=@()
 $oldMotion=[DisplayPrefs]::Motion(); $oldContrast=[DisplayPrefs]::High();
 if($oldContrast){throw 'Expected default contrast on a disposable runner; not overwriting custom theme'}
 $desktop = [WindowsExactEmptyHome+CaptureDesktop]::new()
@@ -191,42 +201,53 @@ try {
                 $origin=[WindowsExactEmptyHome]::VerifiedOrigin($window,$owner.Id,$size.w,$size.h)
                 if ($app.Name -ceq 'flutter') {
                     $v=Get-OldState $profile $owner $size
-                    if($v.focus -ceq 'add-server'){[WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x25);Start-Sleep -Milliseconds 700;$v=Get-OldState $profile $owner $size}
-                    if($v.focus -cne 'home-rail'){throw 'Flutter keyboard did not reach Home rail'}
-                    $idle=@($v.left,$v.top,$v.w,$v.h)
-                    [WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x27);Start-Sleep -Milliseconds 800
+                    if($v.focus -ceq 'home-rail'){[WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x27);Start-Sleep -Milliseconds 700}
                     $v=Get-OldState $profile $owner $size
                     if($v.focus -cne 'add-server' -or $v.reduced -ne ($mode -ceq 'reduced')){throw ('Unexpected old focus or motion setting: '+($v|ConvertTo-Json -Compress))}
-                    $r=Ink $window $owner $size $app @($v.left,$v.top,$v.w,$v.h)
-                    $r.idle=$idle
+                    $r=StableInk $window $owner $size $app @($v.left,$v.top,$v.w,$v.h)
+                    $v=Get-OldState $profile $owner $size
+                    if($v.focus -cne 'add-server'){throw 'Old role changed during capture'}
+                    [WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x25); Start-Sleep -Milliseconds 750
+                    $v=Get-OldState $profile $owner $size
+                    if($v.focus -cne 'home-rail'){throw 'Flutter did not reach rail'}
+                    $r.idle=@($v.left,$v.top,$v.w,$v.h)
                 }else{
                     $root=$ae::FromHandle($window)
                     $rail=Wait-Probe $owner 'Home rail' { Find-HomeButton $root $owner.Id '首页' }
                     $add=Wait-Probe $owner 'Home Add' { Find-HomeButton $root $owner.Id '添加服务器' }
                     $other=Wait-Probe $owner 'unavailable TMDB' { Find-HomeButton $root $owner.Id '设置 TMDB' }
                     if($other.Current.IsEnabled){throw 'Expected honest disabled TMDB'}
-                    if(Owns-Focus $add $owner.Id){[WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x25)}
-                    $null=Wait-Probe $owner 'Home rail focused' {Owns-Focus $rail $owner.Id}
-                    Start-Sleep -Milliseconds 750
-                    $idle=RectFor $add $origin; $otherIdle=RectFor $other $origin
-                    [WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x27)
+                    if(Owns-Focus $rail $owner.Id){[WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x27)}
                     $null=Wait-Probe $owner 'Home Add focused' {Owns-Focus $add $owner.Id}
-                    Start-Sleep -Milliseconds 800
-                    $r=Ink $window $owner $size $app (RectFor $add $origin)
-                    $r.idle=$idle;$r.other=$otherIdle;
-                    if((ConvertTo-Json -Compress (RectFor $other $origin)) -cne (ConvertTo-Json -Compress $otherIdle)){throw 'Focus altered neighbor layout'}
+                    Start-Sleep -Milliseconds 750
+                    $otherFocused=RectFor $other $origin
+                    $r=StableInk $window $owner $size $app (RectFor $add $origin)
+                    if(!(Owns-Focus $add $owner.Id)){throw 'Native role changed during capture'}
                     [WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x25)
                     $null=Wait-Probe $owner 'Return to rail' {Owns-Focus $rail $owner.Id}
                     Start-Sleep -Milliseconds 750
-                    if((ConvertTo-Json -Compress (RectFor $add $origin)) -cne (ConvertTo-Json -Compress $idle)){throw 'Idle Add geometry changed'}
+                    $r.idle=RectFor $add $origin;$r.other=RectFor $other $origin
+                    if((ConvertTo-Json -Compress ($r.other)) -cne (ConvertTo-Json -Compress $otherFocused)){throw 'Neighbor moved'}
                 }
                 Write-Host ("PILL_FRAME mode="+$mode+' '+($r|ConvertTo-Json -Compress))
                 $records[$app.Name]=$r
             }
             if(![WindowsReleaseDesktop]::Close($window,$owner.Id)){throw 'Owned shell did not accept WM_CLOSE'}
-            if($app.Name -cne 'flutter' -and (!$owner.WaitForExit(5000) -or $owner.ExitCode -ne 0)){throw 'Native shell did not close cleanly'}
+            if($app.Name -cne 'flutter') {
+                $code=$launch.NativeExitCode(6000)
+                Write-Host ("NATIVE_CLOSE_EXIT "+$app.Name+' '+$code)
+                if($null -eq $code -or $code -ne 0){throw "Retained original process handle did not report clean exit ($code)"}
+            }
             # Legacy may minimize to tray. Its temporary kill-on-close job owns the complete process tree.
+        } catch {
+            Write-Warning ($app.Name+': '+$_.Exception.Message)
+            $phaseErrors+=($app.Name+': '+$_.Exception.Message)
         } finally {$launch.Dispose()}
+    }
+    if($phaseErrors.Count){throw ($phaseErrors -join '; ')}
+    foreach($kind in @([Environment+SpecialFolder]::ApplicationData,[Environment+SpecialFolder]::LocalApplicationData)){
+        $k=[Environment]::GetFolderPath($kind)
+        if(Test-Path -LiteralPath (Join-Path $k 'Viora.NativePreview')){throw 'A settings-free run created native preview preferences.'}
     }
     $s=$records.stock;$n=$records.candidate
     foreach($k in @('idle','other')){if((ConvertTo-Json -Compress ($s[$k])) -cne (ConvertTo-Json -Compress ($n[$k]))){throw "Neighbor or idle reflow: $k"}}

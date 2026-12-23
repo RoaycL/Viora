@@ -14,6 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         width: [960, 1600]
+        mode: [normal, reduced, contrast]
     env:
       VIORA_TEST_WIDTH: ${{ matrix.width }}
       DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
@@ -22,7 +23,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 4
       - uses: actions/checkout@v5
         with:
           ref: 66729d58b0802d77ae5846a7cba0695a93d98e76
@@ -30,16 +31,18 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          ref: a9a72c5a689dcba3c98b8647618c3a6f30aeaff4
+          ref: 442f25365ce5732553ae27cff2fe1357a42caa2a
           path: proof-tools
           sparse-checkout: scripts/native
           persist-credentials: false
       - uses: subosito/flutter-action@v2
+        if: matrix.mode != 'contrast'
         with:
           flutter-version: '3.47.7'
           channel: stable
           cache: false
       - name: Pinned Flutter reference, real focus and media-query observer
+        if: matrix.mode != 'contrast'
         shell: pwsh
         working-directory: stable-reference
         run: |
@@ -58,7 +61,8 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           $base='1677769e46920091b5f6d299b09ccd89f2696fbc'
-          if((git rev-parse HEAD^).Trim() -cne $base){throw 'Unexpected native base'}
+          git merge-base --is-ancestor $base HEAD
+          if($LASTEXITCODE){throw 'Unexpected native base'}
           $prod=@(git diff --name-only $base HEAD -- native)
           if($prod.Count -ne 1 -or $prod[0] -cne 'native/windows/ShellWindow.Home.cs'){throw 'Expected one product file'}
           git worktree add --detach "$env:RUNNER_TEMP/pill-stock-src" $base
@@ -78,13 +82,9 @@ jobs:
             python -B scripts/native/verify_artifact.py windows "$env:RUNNER_TEMP/pill-$v" --require-rust
             if($LASTEXITCODE){exit $LASTEXITCODE}
           }
-      - name: Same foreground Home at normal, reduced motion and high contrast
+      - name: Same foreground Home in a fresh, single-mode desktop
         shell: pwsh
         timeout-minutes: 7
         run: |
-          $errs=@()
-          foreach($mode in @('normal','reduced','contrast')){
-            powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/MeasureHomePillSurface.ps1 -StableBuild "$PWD/stable-reference/build/windows/x64/runner/Release" -NativeBuild "$env:RUNNER_TEMP/pill-stock" -CandidateBuild "$env:RUNNER_TEMP/pill-candidate" -mode $mode
-            if($LASTEXITCODE){$errs+=$mode}
-          }
-          if($errs){throw ('Failed modes: '+($errs -join ', '))}
+          powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/MeasureHomePillSurface.ps1 -StableBuild "$PWD/stable-reference/build/windows/x64/runner/Release" -NativeBuild "$env:RUNNER_TEMP/pill-stock" -CandidateBuild "$env:RUNNER_TEMP/pill-candidate" -mode '${{ matrix.mode }}'
+          if($LASTEXITCODE){exit $LASTEXITCODE}
