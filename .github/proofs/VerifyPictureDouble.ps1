@@ -107,9 +107,20 @@ $before=@'
             $nameCond=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'当前没有字幕轨道')
             $pidCond=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$appPid)
             $roots=[Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children,$pidCond)
-            $owned=@(foreach($root in $roots){foreach($el in $root.FindAll([Windows.Automation.TreeScope]::Descendants,$nameCond)){if(!$el.Current.IsOffscreen -and $el.Current.ProcessId -eq $appPid){$el}}})
-            if($owned.Count -gt 1){throw 'Ambiguous menu identity.'}
-            if($owned.Count -eq 1 -and !$owned[0].Current.IsEnabled){return $owned[0]}
+            $byRuntimeId=@{}
+            foreach($root in $roots){
+                foreach($el in $root.FindAll([Windows.Automation.TreeScope]::Descendants,$nameCond)){
+                    $p=$el.Current
+                    if($p.IsOffscreen -or $p.ProcessId -ne $appPid -or $p.IsEnabled -or $p.ControlType.ProgrammaticName -cne 'ControlType.MenuItem'){continue}
+                    $box=$p.BoundingRectangle;$origin=$cap.Current.BoundingRectangle
+                    if($box.IsEmpty -or $box.Width -lt 10 -or $box.Height -lt 8 -or
+                        $box.Top -lt $origin.Top-100 -or $box.Top -gt $origin.Bottom+140 -or
+                        $box.Left -gt $origin.Right+160 -or $box.Right -lt $origin.Left-160){throw 'Matching menu item outside the owned caption anchor.'}
+                    $byRuntimeId[$el.GetRuntimeId() -join ',']=$el
+                }
+            }
+            if($byRuntimeId.Count -gt 1){throw 'Multiple distinct disabled caption MenuItem identities.'}
+            if($byRuntimeId.Count -eq 1){return @($byRuntimeId.Values)[0]}
         }
         $menu=Wait-For 'actual disabled owned caption menu item' 3500 {Get-OwnedNoCaptions}
         if(!$menu){throw 'Missing caption menu negative control.'}
@@ -191,9 +202,10 @@ $methods=@'
 $shellMoment="        Write-Host 'Release UI: Library offline playback; Home Open Video/Ctrl+O is outside this gate'"
 $shellNew='        [WindowsReleaseDesktop]::SizeContinueClient($shell,$appPid,[int]$env:VIORA_PROOF_W,[int]$env:VIORA_PROOF_H)'
 $src=Replace-Once $src $shellMoment ($shellNew+[Environment]::NewLine+$shellMoment)
-$videoMoment="        Write-Host 'Release UI: verify visible playback chapters'"
+# The harness also contains a Home scenario; target exactly the local Library paused red checkpoint.
+$videoMoment="        Assert-Stationary 'R' 2250 # Red is only 2 seconds, seek must remain paused."
 $videoNew='        [WindowsReleaseDesktop]::SizeContinueClient($player,$appPid,[int]$env:VIORA_PROOF_W,[int]$env:VIORA_PROOF_H)'
-$src=Replace-Once $src $videoMoment ($videoNew+[Environment]::NewLine+$videoMoment)
+$src=Replace-Once $src $videoMoment ($videoMoment+[Environment]::NewLine+$videoNew+[Environment]::NewLine+"        Assert-Stationary 'R' 400 # exact frame still paused after sizing the isolated HWND")
 $sourceMarker='    public static void ActivateFocusedLibraryItem(IntPtr shell, int pid)'
 $cs=Replace-Once $cs $sourceMarker ($methods+[Environment]::NewLine+$sourceMarker)
 $src=Replace-Once $src "'WindowsReleaseDesktop.cs'" "'WindowsOwnedOrdinaryFullscreenFocus.cs'"
