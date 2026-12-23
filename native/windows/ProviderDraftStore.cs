@@ -99,15 +99,46 @@ internal sealed partial class ProviderDraftStore(string path)
         return draft;
     }
 
-    public void Remove(ProviderDraft prior)
+    // Capture the exact owner + line shown to the user; the write rechecks both
+    // under the same lock shared with older VPD1 editors.
+    public DraftLine? ReadRemovalLine(ProviderDraft owner)
     {
-        using var writeLock = File.Open(path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-        var records = Read();
-        if (!records.Remove(prior)) throw new IOException("Draft list changed before removal.");
-        // Keep a removal to one durable file. A caller must explicitly clear a saved
-        // address first; never report success after deleting only one of two files.
-        if (ReadLineFile(prior) is not null) throw new PrimaryLinePresent();
-        Write(records);
+        using var gate = File.Open(path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        if (!Read().Contains(owner)) throw new IOException("Draft has changed.");
+        return ReadLineFile(owner);
+    }
+
+    // A non-null result means the VPD1 deletion COMMITTED but this particular
+    // verified line was not removed. Only the originating dialog gets a retry;
+    // nothing scans old profiles or automatically removes orphaned addresses.
+    public Action? Remove(ProviderDraft prior, DraftLine? expected = null)
+    {
+        using var gate = File.Open(path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        var rows = Read();
+        if (!rows.Remove(prior) || ReadLineFile(prior) != expected)
+            throw new IOException("Draft or primary line changed; nothing removed.");
+        Write(rows);
+        if (expected is null) return null;
+
+        void ClearConfirmedLine()
+        {
+            var current = ReadLineFile(prior);
+            if (current is null) return;
+            if (current != expected) throw new IOException("Line changed; not removed.");
+            File.Delete(LinePath(prior));
+        }
+
+        try { ClearConfirmedLine(); return null; }
+        catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            return () =>
+            {
+                using var retryGate = File.Open(path + ".lock", FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                if (!File.Exists(path) || Read().Any(record => record.Id == prior.Id))
+                    throw new IOException("Missing index or restored draft; not removed.");
+                ClearConfirmedLine();
+            };
+        }
     }
 
     private void Write(List<ProviderDraft> records)

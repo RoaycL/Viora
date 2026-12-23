@@ -9,7 +9,6 @@ internal sealed record DraftLine(string Name, string Address)
 {
     public override string ToString() => "Primary server line";
 }
-internal sealed class PrimaryLinePresent() : IOException("Clear the primary line before removing this draft.") { }
 
 internal sealed partial class ProviderDraftStore
 {
@@ -33,7 +32,13 @@ internal sealed partial class ProviderDraftStore
     private DraftLine? ReadLineFile(ProviderDraft draft)
     {
         FileStream stream;
-        try { stream = File.Open(LinePath(draft), FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete); }
+        try
+        {
+            string target = LinePath(draft);
+            if ((File.GetAttributes(target) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
+                throw new InvalidDataException("Primary line is not a regular file.");
+            stream = File.Open(target, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        }
         catch (FileNotFoundException) { return null; }
         catch (DirectoryNotFoundException) { return null; }
         using (stream)
@@ -45,7 +50,8 @@ internal sealed partial class ProviderDraftStore
             try
             {
                 string[] fields = Utf8.GetString(bytes).Split('\n');
-                if (fields.Length != 3 || fields[0] != Header(draft)) throw new InvalidDataException("Wrong primary line owner or format.");
+                if (draft.Provider is not (DraftProvider.Emby or DraftProvider.Jellyfin) ||
+                    fields.Length != 3 || fields[0] != Header(draft)) throw new InvalidDataException("Wrong primary line owner or format.");
                 var line = NormalizeLine(fields[1], fields[2]);
                 if (line.Name != fields[1] || line.Address != fields[2]) throw new InvalidDataException("Noncanonical primary line.");
                 return line;

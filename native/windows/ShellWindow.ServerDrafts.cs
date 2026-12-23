@@ -231,10 +231,19 @@ internal sealed partial class ShellWindow
 
         async Task ConfirmRemoval(ProviderDraft draft, Button origin, XamlRoot root)
         {
+            DraftLine? expected;
+            try { expected = await Task.Run(() => _providerDrafts.ReadRemovalLine(draft)); }
+            catch (Exception e) when (DraftFailure(e))
+            {
+                if (IsCurrent()) { status.Text = "未删除草稿。无法验证这条草稿或线路，请重新进入资源库。"; origin.Focus(FocusState.Programmatic); }
+                return;
+            }
+            if (!IsCurrent()) return;
             var confirm = new ContentDialog
             {
                 XamlRoot = root, FontFamily = BodyFont, Title = "删除服务器草稿？",
-                Content = "仅删除这条本机草稿，不会改动服务器或其他设备。",
+                Content = expected is null ? "仅删除这条本机草稿，不会改动服务器或其他设备。"
+                    : $"将删除本机草稿「{draft.Label}」及其主线路「{expected.Name}」。不会改动服务器或其他设备。",
                 PrimaryButtonText = "删除", CloseButtonText = "取消",
                 DefaultButton = ContentDialogButton.Close,
             };
@@ -243,27 +252,44 @@ internal sealed partial class ShellWindow
                 if (IsCurrent()) origin.Focus(FocusState.Programmatic);
                 return;
             }
-            try
-            {
-                await Task.Run(() => _providerDrafts.Remove(draft));
-                if (!IsCurrent()) return;
-                await Load(feedback: "草稿已删除。");
-                if (IsCurrent()) add.Focus(FocusState.Programmatic);
-            }
-            catch (PrimaryLinePresent)
-            {
-                if (!IsCurrent()) return;
-                status.Text = "未删除草稿。请先在「配置主线路」中清除已保存的线路，再删除草稿。";
-                origin.Focus(FocusState.Programmatic);
-            }
-            catch (Exception error) when (DraftFailure(error))
+            Action? retry;
+            try { retry = await Task.Run(() => _providerDrafts.Remove(draft, expected)); }
+            catch (Exception e) when (DraftFailure(e))
             {
                 if (!IsCurrent()) return;
                 await Load();
-                if (!IsCurrent()) return;
-                status.Text = "未删除草稿。记录可能已更改，或应用无法写入。";
-                add.Focus(FocusState.Programmatic);
+                if (IsCurrent()) { status.Text = "未删除草稿。记录可能已更改，或应用无法写入。"; add.Focus(FocusState.Programmatic); }
+                return;
             }
+            if (!IsCurrent()) return;
+            const string retained = "草稿已删除，本机主线路文件未清除。";
+            string result = "草稿已删除。";
+            if (retry is not null)
+            {
+                result = retained;
+                var partial = new ContentDialog
+                {
+                    XamlRoot = root, FontFamily = BodyFont, Title = "主线路文件未清除",
+                    Content = retained + "可重试清除本次删除对应的线路，不会清理其他文件。",
+                    PrimaryButtonText = "重试清除", CloseButtonText = "关闭",
+                    DefaultButton = ContentDialogButton.Close,
+                };
+                // The first part has already committed. Never say that the draft
+                // deletion failed, even if the retry UI cannot be reopened.
+                try
+                {
+                    if (await partial.ShowAsync() == ContentDialogResult.Primary && IsCurrent())
+                    {
+                        await Task.Run(retry);
+                        result = "草稿已删除，主线路已清除。";
+                    }
+                }
+                catch (Exception e) when (DraftFailure(e) || e is InvalidOperationException or System.Runtime.InteropServices.COMException)
+                { result = retained; }
+            }
+            if (!IsCurrent()) return;
+            await Load(feedback: result);
+            if (IsCurrent()) add.Focus(FocusState.Programmatic);
         }
 
         add.Click += async (_, _) =>

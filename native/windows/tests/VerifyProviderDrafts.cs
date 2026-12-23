@@ -42,7 +42,7 @@ try
     store.SaveLine(renamed, lan, new("外网", "HTTPS://MEDIA.EXAMPLE.INVALID:443/reverse/"));
     Check(store.ReadLine(renamed) == tls, "canonical HTTPS reverse-proxy address");
     Reject<IOException>(() => store.SaveLine(renamed, lan, null));
-    Reject<PrimaryLinePresent>(() => store.Remove(renamed));
+    Reject<IOException>(() => store.Remove(renamed)); // stale confirmation omitted the configured line
     foreach (string invalid in new[] { "http://example.invalid:8096", "http://8.8.8.8", "http://192.168.1.9?x=1", "https://user@media.example.invalid", "https://media.example.invalid/a/../z" })
         Reject<InvalidServerAddress>(() => store.SaveLine(renamed, tls, new("主线路", invalid)));
     using (File.Open(file + ".lock", FileMode.Open, FileAccess.ReadWrite, FileShare.None))
@@ -61,6 +61,67 @@ try
     File.WriteAllBytes(lineFile, good);
     store.SaveLine(renamed, tls, null);
     Check(store.ReadLine(renamed) == null && !File.Exists(lineFile) && File.ReadAllBytes(file).SequenceEqual(untouched), "explicit clear never rewrites index");
+    // Normal deletion requires one confirmation of the exact draft + line,
+    // leaves other entries alone, and does not rewrite VPD1 into another format.
+    string lifePath = Path.Combine(root.FullName, "lifecycle-v1.bin");
+    var owned = new ProviderDraftStore(lifePath);
+    var chosen = owned.Save(null, DraftProvider.Jellyfin, "同名");
+    var keep = owned.Save(null, DraftProvider.Emby, "同名");
+    owned.SaveLine(chosen, null, lan);
+    owned.SaveLine(keep, null, tls);
+    string chosenFile = lifePath + "." + chosen.Id.ToString("N") + ".line";
+    string keepFile = lifePath + "." + keep.Id.ToString("N") + ".line";
+    byte[] keepBytes = File.ReadAllBytes(keepFile), preDeleteIndex = File.ReadAllBytes(lifePath);
+    byte[] oldLine = File.ReadAllBytes(chosenFile);
+    var confirmed = owned.ReadRemovalLine(chosen);
+    Check(confirmed == lan, "exact route in deletion snapshot");
+    owned.SaveLine(chosen, lan, tls);
+    Reject<IOException>(() => owned.Remove(chosen, confirmed));
+    Check(owned.Read().Count == 2 && owned.ReadLine(chosen) == tls, "changed route requires fresh confirmation");
+    owned.SaveLine(chosen, tls, lan);
+    File.WriteAllBytes(chosenFile, keepBytes);
+    Reject<InvalidDataException>(() => owned.Remove(chosen, confirmed));
+    Check(File.ReadAllBytes(lifePath).SequenceEqual(preDeleteIndex), "foreign route leaves index untouched");
+    File.WriteAllBytes(chosenFile, oldLine);
+    Check(owned.Remove(chosen, confirmed) == null && !File.Exists(chosenFile) &&
+        owned.Read().SequenceEqual([keep]) && File.ReadAllBytes(keepFile).SequenceEqual(keepBytes),
+        "single confirmation removes exact row+route only");
+    byte[] afterDeleteIndex = File.ReadAllBytes(lifePath);
+
+    // An older VPD1 preview never knew the line file. Its deletion must not
+    // attach old addresses by name, and no background scan erases old sidecars.
+    File.WriteAllBytes(chosenFile, oldLine);
+    var sameName = owned.Save(null, chosen.Provider, chosen.Label);
+    Check(sameName.Id != chosen.Id && owned.ReadLine(sameName) == null &&
+        File.ReadAllBytes(chosenFile).SequenceEqual(oldLine), "old orphan not inherited by a fresh same-name draft or automatically deleted");
+    owned.Remove(sameName);
+    File.WriteAllBytes(lifePath, preDeleteIndex);
+    Check(owned.ReadLine(chosen) == lan, "restoring the exact old identity can restore its matching residual line");
+
+    // Real Windows share denial after the index commit. Retrying never deletes
+    // a changed/rebound file, never follows name and refuses a restored owner.
+    if (OperatingSystem.IsWindows())
+    {
+        Action? retry;
+        using (File.Open(chosenFile, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            retry = owned.Remove(chosen, owned.ReadRemovalLine(chosen));
+            Check(retry != null && owned.Read().SequenceEqual([keep]) &&
+                File.ReadAllBytes(chosenFile).SequenceEqual(oldLine), "partial = row gone, route retained");
+            Reject<IOException>(() => retry!());
+        }
+        File.WriteAllBytes(lifePath, preDeleteIndex);
+        Reject<IOException>(() => retry!());
+        Check(owned.ReadLine(chosen) == lan, "retry refuses restored GUID");
+        File.WriteAllBytes(lifePath, afterDeleteIndex);
+        File.WriteAllBytes(chosenFile, keepBytes);
+        Reject<InvalidDataException>(() => retry!());
+        Check(File.ReadAllBytes(chosenFile).SequenceEqual(keepBytes), "retry refuses foreign contents");
+        File.WriteAllBytes(chosenFile, oldLine);
+        retry!();
+        Check(!File.Exists(chosenFile) && File.ReadAllBytes(keepFile).SequenceEqual(keepBytes) &&
+            File.ReadAllBytes(lifePath).SequenceEqual(afterDeleteIndex), "specific retry leaves sibling and index untouched");
+    }
     byte[] before = File.ReadAllBytes(file);
     Reject<IOException>(() => store.Save(film, film.Provider, "旧窗口不覆盖"));
     Reject<ArgumentException>(() => store.Save(renamed, DraftProvider.FnOs, "不更改原类型"));
@@ -108,7 +169,7 @@ try
     Check(store.Read().Count == ProviderDraftStore.Capacity, "cap cannot truncate existing drafts");
 }
 finally { root.Delete(recursive: true); }
-Console.WriteLine("Native server drafts: Rust validation, same-ID edit, remove, reopen, UTF-8, stale writer, corrupt storage and capacity passed.");
+Console.WriteLine("Native server drafts: primary-line compatibility, one-confirmation removal, partial-failure retry, restore rules, Rust validation, UTF-8, stale writer and capacity passed.");
 
 static void Check(bool ok, string message)
 {
