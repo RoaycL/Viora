@@ -158,7 +158,7 @@ function MaskSample {
         return ,($a.ToArray())
     }finally{$img.Dispose()}
 }
-function Diff($a,$b){$n=0;for($i=0;$i -lt $a.Length;$i++){if([Math]::Abs($a[$i]-$b[$i]) -gt 40){$n++}};return $n}
+function CountMaskPixelDifference($a,$b){$n=0;for($i=0;$i -lt $a.Length;$i++){if([Math]::Abs($a[$i]-$b[$i]) -gt 40){$n++}};return $n}
 function TypeOwnedMask {
     $pw=ById 'ServerLoginPassword';if(-not $pw.Current.IsPassword){throw 'Expected masked control'}
     $pw.SetFocus();Wait-ExactFocus $pw 'owned password field'
@@ -210,13 +210,13 @@ try {
                 $blank=MaskSample
                 (ValueOf 'ServerLoginUser').SetValue('owned-demo-user')
                 TypeOwnedMask;Start-Sleep -Milliseconds 350
-                $typed=MaskSample;$d=Diff $blank $typed
+                $typed=MaskSample;$d=CountMaskPixelDifference $blank $typed
                 if($d -lt 20){throw ('Masked input did not render: '+$d)}
                 InvokeOwned (Peer $button '连接并登录')
                 $null=Peer $text 'HTTPS 安全连接失败。请检查证书和地址，未登录。'
                 $null=Wait-Proof $owner 'default TLS reached owned untrusted leaf' 5 {Test-Path -LiteralPath (Join-Path $wireDir 'request-1')}
                 $u=ById 'ServerLoginUser';$u.SetFocus();Wait-ExactFocus $u 'restore same focus for mask comparison'
-                Start-Sleep -Milliseconds 350;$cleared=MaskSample;$clearDelta=Diff $blank $cleared
+                Start-Sleep -Milliseconds 350;$cleared=MaskSample;$clearDelta=CountMaskPixelDifference $blank $cleared
                 if($clearDelta -gt [Math]::Max(12,$d*0.30)){throw ('Password field not visually cleared: '+$d+' / '+$clearDelta)}
                 [IO.File]::WriteAllText((Join-Path $wireDir 'mode'),'wait')
                 TypeOwnedMask
@@ -228,7 +228,7 @@ try {
                 OpenAccount
                 if((ValueOf 'ServerLoginUser').Current.Value -ne ''){throw 'Reopen retained username'}
                 $u=ById 'ServerLoginUser';$u.SetFocus();Wait-ExactFocus $u 'reopened empty form'
-                if((Diff $blank (MaskSample)) -gt [Math]::Max(12,$d*0.30)){throw 'Reopen retained password'}
+                if((CountMaskPixelDifference $blank (MaskSample)) -gt [Math]::Max(12,$d*0.30)){throw 'Reopen retained password'}
                 InvokeOwned (Peer $button '取消')
                 $entry=Peer $button $row;Wait-ExactFocus $entry 'exact disconnected row'
                 if((Bytes $index) -cne $before -or (Bytes $line) -cne $lineBefore){throw 'Sign-in changed index/line'}
@@ -238,7 +238,7 @@ try {
                 OpenAccount
                 if((ValueOf 'ServerLoginUser').Current.Value -ne ''){throw 'Restart retained username'}
                 $u=ById 'ServerLoginUser';$u.SetFocus();Wait-ExactFocus $u 'restart empty form'
-                if((Diff $blank (MaskSample)) -gt [Math]::Max(12,$d*0.30)){throw 'Restart retained password'}
+                if((CountMaskPixelDifference $blank (MaskSample)) -gt [Math]::Max(12,$d*0.30)){throw 'Restart retained password'}
                 InvokeOwned (Peer $button '取消')
                 if(@(Get-ChildItem -LiteralPath $wireDir -Filter 'request-*').Count -ne 2 -or (Test-Path -LiteralPath (Join-Path $wireDir 'unexpected-http'))){throw 'Unexpected network or application credentials reached fixture'}
                 if((Bytes $index) -cne $before -or (Bytes $line) -cne $lineBefore){throw 'Restart changed persisted source'}
