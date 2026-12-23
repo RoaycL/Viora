@@ -57,7 +57,9 @@ jobs:
         run: cargo +1.100.1 build --release --locked --offline
       - name: Replay native ABI contract (Linux)
         if: runner.os == 'Linux'
-        run: python3 -B native/core/tests/replay.py native/core/target/release/libviora_core.so
+        run: |
+          python3 -B native/core/tests/replay.py native/core/target/release/libviora_core.so
+          python3 -B scripts/native/test_c_header_contract.py --linked native/core/target/release/libviora_core.so
       - uses: actions/setup-dotnet@v5
         if: runner.os == 'Linux'
         with:
