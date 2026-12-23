@@ -1,0 +1,97 @@
+name: Saved-source session contract (owned TLS)
+on:
+  push:
+    branches: [proof/dec23-saved-public-info]
+    paths: [.github/workflows/dec23-saved-account-contract.yml]
+permissions:
+  contents: read
+env:
+  PRODUCT: dc02f88346302e6c8a547931da524ff871d81637
+  DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+jobs:
+  saved-account-wire:
+    if: github.repository == 'RoaycL/Viora' && github.ref == 'refs/heads/proof/dec23-saved-public-info'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: dc02f88346302e6c8a547931da524ff871d81637
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: '10.0.405'
+      - name: Build the same Rust route implementation offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$PRODUCT"
+          test -z "$(git status --porcelain)"
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+      - name: Exercise explicit saved-source sessions with temporary process trust
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          [[ "$RUNNER_TEMP" == /* && -d "$RUNNER_TEMP" && ! -L "$RUNNER_TEMP" ]]
+          scratch=$(mktemp -d "${RUNNER_TEMP%/}/viora-https-session.XXXXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          mkdir "$scratch/home" "$scratch/tmp"
+          fixture="$PWD/native/windows/tests/VerifySavedAccount.cs"
+          native="$PWD/native/core/target/release/libviora_core.so"
+          [[ -s "$fixture" && ! -L "$fixture" && -s "$native" && ! -L "$native" ]]
+          dotnet_bin=$(readlink -f "$(type -P dotnet)")
+          cd "$scratch"
+          printf '%s\n' '{"sdk":{"version":"10.0.405","rollForward":"disable"}}' > global.json
+          printf '%s\n' '<configuration><packageSources><clear /></packageSources></configuration>' > NuGet.Config
+          # Run only with build inputs and explicit fixture environment; no inherited proxies, creds or trust.
+          isolated=(env -i "HOME=$scratch/home" "TMPDIR=$scratch/tmp" "LANG=C.UTF-8"
+              "PATH=$(dirname "$dotnet_bin"):/usr/bin:/bin" "DOTNET_ROOT=$(dirname "$dotnet_bin")"
+              "DOTNET_CLI_HOME=$scratch/home" DOTNET_GENERATE_ASPNET_CERTIFICATE=false DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
+              "RestoreConfigFile=$scratch/NuGet.Config" NuGetAudit=false)
+          [[ $("${isolated[@]}" "$dotnet_bin" --version) == 10.0.405 ]]
+          "${isolated[@]}" "$dotnet_bin" run -c Release --file "$fixture" -- --prepare "$scratch"
+          [[ -s trust.pem && -f trust.pem && ! -L trust.pem && -s issuer.pfx && -f issuer.pfx && ! -L issuer.pfx ]]
+          [[ -d empty && ! -L empty && -z $(find empty -mindepth 1 -maxdepth 1 -print -quit) ]]
+          [[ $(stat -c '%a' "$scratch" trust.pem issuer.pfx empty) == $'700\n600\n600\n700' ]]
+          if "${isolated[@]}" "$dotnet_bin" run -c Release --no-restore --file "$fixture" -- "$scratch" "$native" > refusal.log 2>&1; then
+            echo 'The fixture accepted a process without its exact generated trust environment.' >&2
+            exit 1
+          fi
+          grep -Fq "Expected isolated process trust." refusal.log
+          # The generated trust paths apply only to this subprocess; nothing mutates OS or user trust.
+          "${isolated[@]}" "SSL_CERT_FILE=$scratch/trust.pem" "SSL_CERT_DIR=$scratch/empty" \
+            "$dotnet_bin" run -c Release --no-restore --file "$fixture" -- "$scratch" "$native" | tee smoke.log
+          test "$(grep -Fxc 'SAVED_ACCOUNT_CONTRACT_PASS: explicit Rust-planned Emby/Jellyfin POST, synthetic HTTPS only, typed errors, no automatic requests, cancel/switch/logout/changed source, no durable secrets' smoke.log)" = 1
+  ordinary-windows-release:
+    if: github.repository == 'RoaycL/Viora' && github.ref == 'refs/heads/proof/dec23-saved-public-info'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: dc02f88346302e6c8a547931da524ff871d81637
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: '10.0.405'
+      - name: Compile clean ordinary WinUI Release including the account contract
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or (git rev-parse HEAD).Trim() -cne $env:PRODUCT -or @(git status --porcelain).Count -ne 0) { throw 'Expected clean hosted product revision.' }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward disable
+          if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+          dotnet build native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64
+          if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+          $files=@(Get-ChildItem -LiteralPath native/windows/bin -Recurse -File -Filter Viora.Native.Windows.dll | Where-Object FullName -match 'Release')
+          if ($files.Count -ne 1 -or !([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($files[0].FullName))).Contains('NativeSavedAccount')) { throw 'No single ordinary Release application assembly containing the contract.' }
+          'SAVED_ACCOUNT_WINDOWS_COMPILED'
