@@ -153,12 +153,14 @@ int32_t viora_restricted_items_target_v1(uint32_t version, int32_t provider,
     uint8_t *target, uint32_t capacity);
 /* Ratings: count little-endian uint16 lengths each followed by strict UTF-8
  * (<=256 bytes); FFFF=explicit null without payload. count<=100, bytes<=25800.
- * block_unrated=0 admits only explicit unrated forms as unrated: absent, empty,
+ * block_unrated=0 admits only explicit unrated forms as unrated: explicit null, empty,
  * NR, UNRATED, NOT RATED or NOTRATED (ASCII case-insensitive, outer ASCII spaces ignored).
  * Other unknown nonempty classifications are hidden; malformed mixed numeric
  * labels or invalid UTF-8/control data reject the whole page without partial rows.
  * The host must reject missing/misspelled/duplicates, not encode them as null.
- * Known US/DE/GB/JP codes are mapped in their own namespaces, not interchangeably.
+ * Accepted named labels and US/DE/GB/JP codes use explicit vocabularies.
+ * Bare canonical numeric age is 0..99 (optional +, no leading zero); FSK and
+ * DE/DE-FSK admit only exact 0/6/12/16/18, never this generic numeric grammar.
  * block_unrated must be 0 or 1. Result: 24 on success, -1 invalid data,
  * -2 invalid output. Capacity must be exactly 24; the first min(capacity,24)
  * writable bytes are cleared before validation. Little-endian layout:

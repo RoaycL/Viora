@@ -335,40 +335,51 @@ pub(crate) fn restricted_visible(
             && region.bytes().all(|b| b.is_ascii_uppercase())
             && !matches!(*region, "TV" | "PG" | "NC")
     });
+    // FSK has its own five-element vocabulary. Prefix removal must never route
+    // into the generic age parser, e.g. FSK-2 or FSK-07+ is not a classification.
+    let fsk = |code: &str| match code {
+        "0" => Some(0),
+        "6" => Some(6),
+        "12" => Some(12),
+        "16" => Some(16),
+        "18" => Some(18),
+        _ => None,
+    };
+    // Unqualified marks use only the explicit movie/TV vocabulary below. Old
+    // E/APPROVED/ALL/M/UC are ambiguous, not verified minimum-age labels.
+    let movie_tv = |code: &str| match code {
+        "G" | "PG" | "PG-13" | "R" | "NC-17" | "TV-Y" | "TV-Y7" | "TV-Y7-FV" | "TV-G" | "TV-PG"
+        | "TV-14" | "TV-MA" => named_age(code),
+        _ => None,
+    };
     let min = if let Some((region, code)) = regional {
         match (region, code) {
-            (
-                "US",
-                "G" | "PG" | "PG-13" | "R" | "NC-17" | "TV-Y" | "TV-Y7" | "TV-Y7-FV" | "TV-G"
-                | "TV-PG" | "TV-14" | "TV-MA",
-            ) => named_age(code),
+            ("US", _) => movie_tv(code),
             ("GB", "U" | "PG") => named_age(code),
             ("GB", "12") => Some(12),
             ("GB", "15") => Some(15),
             ("GB", "18") => Some(18),
-            ("DE", _) => match code.strip_prefix("FSK-").unwrap_or(code) {
-                "0" => Some(0),
-                "6" => Some(6),
-                "12" => Some(12),
-                "16" => Some(16),
-                "18" => Some(18),
-                _ => None,
-            },
+            ("DE", _) => fsk(code.strip_prefix("FSK-").unwrap_or(code)),
             ("JP", "G") => Some(0),
             ("JP", "PG12") => Some(12),
             ("JP", "R15+") => Some(15),
             ("JP", "R18+") => Some(18),
             _ => None,
         }
-    } else if text == "M" {
-        None
+    } else if let Some(code) = text.strip_prefix("FSK-") {
+        fsk(code)
     } else {
-        named_age(&text).or_else(|| {
-            let raw = text.strip_prefix("FSK-").unwrap_or(&text);
-            let numeric = raw.strip_suffix('+').unwrap_or(raw);
-            ((1..=2).contains(&numeric.len()) && numeric.bytes().all(|b| b.is_ascii_digit()))
-                .then(|| numeric.parse::<u8>().ok())
-                .flatten()
+        movie_tv(&text).or_else(|| {
+            let numeric = text.strip_suffix('+').unwrap_or(&text);
+            // Canonical unqualified age: 0..99, optionally '+', no leading zero.
+            if (1..=2).contains(&numeric.len())
+                && (numeric.len() == 1 || !numeric.starts_with('0'))
+                && numeric.bytes().all(|b| b.is_ascii_digit())
+            {
+                numeric.parse::<u8>().ok()
+            } else {
+                None
+            }
         })
     };
     match min {

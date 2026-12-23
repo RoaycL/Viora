@@ -39,9 +39,11 @@ try {
             BinaryPrimitives.ReadInt32LittleEndian(result.AsSpan(4))!=-1 ||
             BinaryPrimitives.ReadUInt64LittleEndian(result.AsSpan(8))!=(flag==0?327UL:64UL) ||
             BinaryPrimitives.ReadUInt64LittleEndian(result.AsSpan(16))!=0)throw new InvalidDataException("Unknown is not unrated");
-        var mixed=Encoded("G","TV-MA 2");
-        if(page(1,12,flag,0,-1,2,2,mixed,(uint)mixed.Length,result,24)!=-1 || result.Any(x=>x!=0))
-            throw new InvalidDataException("Mixed rating leaves no visible rows");
+        foreach(var invalid in new[]{"TV-MA 2","FSK-2","FSK-00+","DE-FSK-07+"}){
+            var mixed=Encoded("G",invalid);
+            if(page(1,12,flag,0,-1,2,2,mixed,(uint)mixed.Length,result,24)!=-1 || result.Any(x=>x!=0))
+                throw new InvalidDataException("Malformed rating leaves no visible rows");
+        }
     }
     Console.WriteLine("RESTRICTED_ABI_PASS: real library, strict version and cap, raw continuation, erased failure buffer, unknown never treated as unrated");
 } finally {NativeLibrary.Free(h);}

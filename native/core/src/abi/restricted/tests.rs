@@ -193,6 +193,87 @@ fn explicit_unrated_is_not_unknown_or_decorated() {
 }
 
 #[test]
+fn restricted_rating_namespaces_do_not_fall_through() {
+    for block in [0, 1] {
+        // Positive thresholds per explicitly supported grammar, not just parsing.
+        for (label, min) in [
+            ("US-TV-Y7-FV", 7),
+            ("US-PG-13", 13),
+            ("GB-U", 0),
+            ("GB-PG", 8),
+            ("GB-12", 12),
+            ("GB-15", 15),
+            ("GB-18", 18),
+            ("JP-G", 0),
+            ("JP-PG12", 12),
+            ("JP-R15+", 15),
+            ("JP-R18+", 18),
+            ("0", 0),
+            ("7+", 7),
+            ("12", 12),
+            ("99+", 99),
+        ] {
+            for age in [7, 12, 16] {
+                assert_eq!(
+                    restricted_visible(age, block != 0, Some(label)),
+                    Ok(min <= age),
+                    "{label}"
+                );
+            }
+        }
+        for number in [0u8, 6, 12, 16, 18] {
+            for prefix in ["FSK-", "DE-", "DE-FSK-"] {
+                let label = format!("{prefix}{number}");
+                for age in [7, 12, 16] {
+                    assert_eq!(
+                        restricted_visible(age, block != 0, Some(&label)),
+                        Ok(number <= age),
+                        "{label}"
+                    );
+                }
+            }
+        }
+        for number in ["1", "2", "07+", "00+", "6+", "012", "6/12", "６"] {
+            for prefix in ["FSK-", "DE-", "DE-FSK-"] {
+                let label = format!("{prefix}{number}");
+                assert_eq!(
+                    restricted_visible(7, block != 0, Some(&label)),
+                    Err(()),
+                    "{label}"
+                );
+            }
+        }
+        for label in [
+            "07", "00+", "US-2", "GB-13", "GB-12+", "JP-15", "JP-PG-12", "XX-2G",
+        ] {
+            assert_eq!(
+                restricted_visible(16, block != 0, Some(label)),
+                Err(()),
+                "{label}"
+            );
+        }
+        for label in [
+            "APPROVED",
+            "E",
+            "M",
+            "ALL",
+            "UC",
+            "UNCLASSIFIED",
+            "US-APPROVED",
+            "DE-G",
+            "GB-G",
+            "JP-PG",
+            "XX-G",
+        ] {
+            assert_eq!(
+                restricted_visible(16, block != 0, Some(label)),
+                Ok(false),
+                "{label}"
+            );
+        }
+    }
+}
+#[test]
 fn restricted_page_abi_failures_erase_stale_results_not_canaries() {
     for (v, a, block, n, payload) in [
         (2, 12, 1, 0, vec![]),

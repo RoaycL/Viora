@@ -330,7 +330,7 @@ try {
                     ("known","uS-g"),("over","dE-16"),("usdesc","US-TV-MA-L"),("f","NOTRATED"),("jpm","JP-M"),("gbm","GB-M"),("fsk","de-FSK-6")));
                 Check((await r.Read()).SequenceEqual(block==0?new[]{"a","b","c","d","e","known","f","fsk"}:new[]{"known","fsk"}) &&
                     r.RawNext==-1,"distinguish explicit unrated from unknown, decorated adult, or confusable on both policies");
-                var oldest=R(16,block);Reply(0,"PG-13",RPage(0,4,("m","M"),("local","JP-M"),("gb","GB-M"),("badregion","XX-M")));
+                var oldest=R(16,block);Reply(0,"PG-13",RPage(0,6,("m","M"),("local","JP-M"),("gb","GB-M"),("badregion","XX-M"),("exempt","E"),("approved","APPROVED")));
                 Check((await oldest.Read()).Length==0 && oldest.RawNext==-1,"ambiguous regional M cannot become admitted at age 16");
                 string firstGood=RPage(0,2,("first","G"),("second",null));
                 foreach(var badProperty in new[]{firstGood.Replace(",\"OfficialRating\":null",""),
@@ -342,7 +342,7 @@ try {
                     r=R(12,block);Reply(0,"PG",badProperty);await Reject(()=>r.Read(),Reason.InvalidReply);
                     Check(r.RawNext==0,"missing, ambiguous, nonexact or wrong form cannot commit a partial page");
                 }
-                foreach(var badRating in new[]{"PG-13 / R","TV-MA 2","Ｇ７"}){
+                foreach(var badRating in new[]{"PG-13 / R","TV-MA 2","Ｇ７","FSK-1","FSK-07+","DE-FSK-2","FSK-00+"}){
                     r=R(12,block);Reply(0,"PG",RPage(0,2,("before","G"),("malformed",badRating)));
                     await Reject(()=>r.Read(),Reason.InvalidReply);Check(r.RawNext==0,"malformed after safe row commits nothing");
                 }
