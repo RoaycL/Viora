@@ -1,97 +1,15 @@
 //! Emby / Jellyfin client against a synthetic loopback server. No real
 //! server, account or network.
-use std::io::{BufRead, BufReader, Read, Write};
+mod common;
+
 use std::net::TcpListener;
-use std::sync::{Arc, Mutex};
-use std::thread;
+
+use common::{identity, query, serve};
 
 use serde_json::{json, Value};
 use viora_engine::emby::EmbyClient;
 use viora_engine::models::{ItemKind, ServerKind};
-use viora_engine::{ClientIdentity, Error};
-
-#[derive(Clone, Debug)]
-struct Seen {
-    method: String,
-    target: String,
-    headers: Vec<(String, String)>,
-    body: String,
-}
-
-impl Seen {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
-}
-
-type Handler = dyn Fn(&Seen) -> (u16, String) + Send + Sync;
-
-/// Serves each connection once and closes it. Returns base URL and the log.
-fn serve(handler: Box<Handler>) -> (String, Arc<Mutex<Vec<Seen>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let seen_log = log.clone();
-    thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { return };
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            if reader.read_line(&mut line).is_err() || line.is_empty() {
-                continue;
-            }
-            let mut parts = line.split_whitespace();
-            let method = parts.next().unwrap_or_default().to_owned();
-            let target = parts.next().unwrap_or_default().to_owned();
-            let mut headers = Vec::new();
-            let mut length = 0;
-            loop {
-                let mut h = String::new();
-                reader.read_line(&mut h).unwrap();
-                let h = h.trim_end();
-                if h.is_empty() {
-                    break;
-                }
-                if let Some((k, v)) = h.split_once(':') {
-                    if k.eq_ignore_ascii_case("content-length") {
-                        length = v.trim().parse().unwrap_or(0);
-                    }
-                    headers.push((k.to_owned(), v.trim().to_owned()));
-                }
-            }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            let seen = Seen {
-                method,
-                target,
-                headers,
-                body: String::from_utf8_lossy(&body).into_owned(),
-            };
-            let (status, payload) = handler(&seen);
-            seen_log.lock().unwrap().push(seen);
-            let response = format!(
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                payload.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
-        }
-    });
-    (base, log)
-}
-
-fn identity() -> ClientIdentity {
-    ClientIdentity::new("install", "Test TV", "0.18.0")
-}
-
-fn query(target: &str, key: &str) -> Option<String> {
-    let url = url::Url::parse(&format!("http://x{target}")).unwrap();
-    url.query_pairs()
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.into_owned())
-}
+use viora_engine::Error;
 
 fn item(id: &str) -> Value {
     json!({

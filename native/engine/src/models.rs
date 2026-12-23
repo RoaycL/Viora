@@ -132,6 +132,8 @@ pub struct MediaSource {
     pub bitrate: Option<i64>,
     pub runtime_ms: Option<i64>,
     pub is_remote: bool,
+    /// Provider path for the file (Plex part key); None builds the default.
+    pub stream_key: Option<String>,
     pub streams: Vec<MediaStream>,
 }
 

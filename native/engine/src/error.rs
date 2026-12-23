@@ -23,6 +23,8 @@ pub enum EngineError {
     InvalidResponse,
     #[error("not signed in")]
     NotSignedIn,
+    #[error("this server does not support the operation")]
+    Unsupported,
 }
 
 impl From<ResolveError> for EngineError {

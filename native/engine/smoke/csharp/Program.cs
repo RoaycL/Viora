@@ -61,7 +61,7 @@ _ = Task.Run(async () =>
 });
 
 var identity = new ClientIdentity("Viora", "Smoke PC", "install", "0.18.0", "Viora/0.18.0");
-using var account = new EmbyAccount(ServerKind.Emby, prefix, "alice", identity);
+using var account = new ServerAccount(ServerKind.Emby, prefix, "alice", identity);
 var info = await account.PublicInfo();
 Check(info.ServerId == "srv" && info.Kind == ServerKind.Emby, "public info");
 try { await account.Login("wrong"); Check(false, "wrong password rejected"); }

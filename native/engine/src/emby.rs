@@ -781,6 +781,7 @@ fn parse_source(item_id: &str, raw: RawSource) -> Option<MediaSource> {
         bitrate: raw.bitrate.map(|v| v as i64),
         runtime_ms: ticks_to_ms(raw.run_time_ticks),
         is_remote: raw.is_remote.unwrap_or(false),
+        stream_key: None,
         streams,
     })
 }

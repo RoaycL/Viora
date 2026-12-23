@@ -1,0 +1,907 @@
+//! Plex client. Same requests as the stable app (lib/data/plex/plex_client.dart):
+//! plex.tv sign-in or plex.tv/link PIN, then the server's own access token
+//! from plex.tv resources (needed for shared servers), falling back to the
+//! account token.
+use std::collections::HashSet;
+use std::time::Duration;
+
+use serde_json::Value;
+use sha1::{Digest, Sha1};
+use url::Url;
+
+use crate::error::check_status;
+use crate::models::{
+    Header, ItemKind, Library, MediaItem, MediaSource, MediaStream, PlaybackInfo, PlaybackRequest,
+    PublicInfo, ReportKind, ServerKind, Session, StreamKind, UserData, VideoRange,
+};
+use crate::{ClientIdentity, Error};
+
+const PAGE_LIMIT: i32 = 100;
+
+/// plex.tv/link code shown on the TV; poll `check_pin` with `id`.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PlexPin {
+    pub id: i64,
+    pub code: String,
+}
+
+pub struct PlexClient {
+    base: Url,
+    plex_tv: Url,
+    identity: ClientIdentity,
+    username: String,
+    client_id: String,
+    session: Option<Session>,
+    http: reqwest::Client,
+}
+
+fn http(identity: &ClientIdentity) -> Result<reqwest::Client, Error> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(20))
+        .user_agent(identity.user_agent.clone())
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| Error::Transport)
+}
+
+fn identity_headers(identity: &ClientIdentity, platform: &str) -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "X-Plex-Client-Identifier",
+            format!("{}-plex", identity.install_id),
+        ),
+        ("X-Plex-Product", identity.client_name.clone()),
+        ("X-Plex-Version", identity.app_version.clone()),
+        ("X-Plex-Device-Name", identity.device_name.clone()),
+        ("X-Plex-Device", identity.device_name.clone()),
+        ("X-Plex-Platform", platform.to_owned()),
+        ("Accept", "application/json".to_owned()),
+    ]
+}
+
+fn platform() -> &'static str {
+    if cfg!(target_os = "android") {
+        "Android"
+    } else if cfg!(windows) {
+        "Windows"
+    } else {
+        std::env::consts::OS
+    }
+}
+
+fn parse_base(address: &str) -> Result<Url, Error> {
+    let mut base = Url::parse(address.trim()).map_err(|_| Error::InvalidAddress)?;
+    if !matches!(base.scheme(), "http" | "https")
+        || base.host_str().is_none_or(str::is_empty)
+        || !base.username().is_empty()
+        || base.password().is_some()
+        || base.query().is_some()
+        || base.fragment().is_some()
+    {
+        return Err(Error::InvalidAddress);
+    }
+    let path = base.path().trim_end_matches('/').to_owned();
+    base.set_path(&path);
+    Ok(base)
+}
+
+/// Request a plex.tv/link PIN (4 characters, entered on another device).
+pub async fn create_pin(
+    identity: &ClientIdentity,
+    plex_tv: Option<&str>,
+) -> Result<PlexPin, Error> {
+    let base =
+        Url::parse(plex_tv.unwrap_or("https://plex.tv")).map_err(|_| Error::InvalidAddress)?;
+    let mut url = base
+        .join("/api/v2/pins")
+        .map_err(|_| Error::InvalidAddress)?;
+    url.query_pairs_mut().append_pair("strong", "false");
+    let mut req = http(identity)?.post(url);
+    for (k, v) in identity_headers(identity, platform()) {
+        req = req.header(k, v);
+    }
+    let response = req.send().await?;
+    check_status(response.status().as_u16())?;
+    let v: Value = response.json().await.map_err(|_| Error::InvalidResponse)?;
+    match (v["id"].as_i64(), json_str(&v["code"])) {
+        (Some(id), Some(code)) => Ok(PlexPin { id, code }),
+        _ => Err(Error::InvalidResponse),
+    }
+}
+
+/// The account token once the user entered the code; None while waiting.
+/// An expired PIN is `ItemUnavailable`.
+pub async fn check_pin(
+    identity: &ClientIdentity,
+    id: i64,
+    plex_tv: Option<&str>,
+) -> Result<Option<String>, Error> {
+    let base =
+        Url::parse(plex_tv.unwrap_or("https://plex.tv")).map_err(|_| Error::InvalidAddress)?;
+    let url = base
+        .join(&format!("/api/v2/pins/{id}"))
+        .map_err(|_| Error::InvalidAddress)?;
+    let mut req = http(identity)?.get(url);
+    for (k, v) in identity_headers(identity, platform()) {
+        req = req.header(k, v);
+    }
+    let response = req.send().await?;
+    check_status(response.status().as_u16())?;
+    let v: Value = response.json().await.map_err(|_| Error::InvalidResponse)?;
+    Ok(json_str(&v["authToken"]))
+}
+
+impl PlexClient {
+    /// `username` empty means `password` passed to `login` is an account
+    /// token (from plex.tv/link or pasted X-Plex-Token).
+    pub fn new(address: &str, username: &str, identity: ClientIdentity) -> Result<Self, Error> {
+        Ok(Self {
+            base: parse_base(address)?,
+            plex_tv: Url::parse("https://plex.tv").expect("valid"),
+            client_id: format!("{}-plex", identity.install_id),
+            http: http(&identity)?,
+            identity,
+            username: username.trim().to_owned(),
+            session: None,
+        })
+    }
+
+    /// Tests point plex.tv at a loopback server.
+    pub fn with_plex_tv(mut self, plex_tv: &str) -> Result<Self, Error> {
+        self.plex_tv = Url::parse(plex_tv).map_err(|_| Error::InvalidAddress)?;
+        Ok(self)
+    }
+
+    pub fn with_session(mut self, user_id: &str, token: &str) -> Self {
+        self.set_session(user_id, token);
+        self
+    }
+
+    pub fn set_session(&mut self, user_id: &str, token: &str) {
+        self.session = Some(Session {
+            user_id: user_id.to_owned(),
+            token: token.to_owned(),
+            device_id: self.client_id.clone(),
+        });
+    }
+
+    pub fn session(&self) -> Option<&Session> {
+        self.session.as_ref()
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.client_id
+    }
+
+    fn url(&self, path: &str, query: &[(&str, String)]) -> Url {
+        let mut url = self.base.clone();
+        url.set_path(&format!(
+            "{}{}",
+            self.base.path().trim_end_matches('/'),
+            path
+        ));
+        if !query.is_empty() {
+            url.query_pairs_mut()
+                .extend_pairs(query.iter().map(|(k, v)| (*k, v.as_str())));
+        }
+        url
+    }
+
+    fn with_identity(
+        &self,
+        mut req: reqwest::RequestBuilder,
+        token: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        for (k, v) in identity_headers(&self.identity, platform()) {
+            req = req.header(k, v);
+        }
+        if let Some(t) = token {
+            req = req.header("X-Plex-Token", t);
+        }
+        req
+    }
+
+    async fn get(&self, path: &str, query: &[(&str, String)], auth: bool) -> Result<Value, Error> {
+        let token = if auth {
+            Some(
+                self.session
+                    .as_ref()
+                    .ok_or(Error::NotSignedIn)?
+                    .token
+                    .as_str(),
+            )
+        } else {
+            None
+        };
+        let response = self
+            .with_identity(self.http.get(self.url(path, query)), token)
+            .send()
+            .await?;
+        check_status(response.status().as_u16())?;
+        response.json().await.map_err(|_| Error::InvalidResponse)
+    }
+
+    async fn container(&self, path: &str, query: &[(&str, String)]) -> Result<Value, Error> {
+        let mut v = self.get(path, query, true).await?;
+        match v.get_mut("MediaContainer").map(Value::take) {
+            Some(c @ Value::Object(_)) => Ok(c),
+            _ => Err(Error::InvalidResponse),
+        }
+    }
+
+    pub async fn public_info(&self) -> Result<PublicInfo, Error> {
+        let v = self.get("/identity", &[], false).await?;
+        let c = &v["MediaContainer"];
+        let id = json_str(&c["machineIdentifier"]).ok_or(Error::InvalidResponse)?;
+        let mut info = PublicInfo {
+            server_id: id,
+            server_name: String::new(),
+            version: json_str(&c["version"]).unwrap_or_default(),
+            kind: ServerKind::Plex,
+        };
+        // The server name needs a signed-in request.
+        if self.session.is_some() {
+            if let Ok(root) = self.container("/", &[]).await {
+                info.server_name = json_str(&root["friendlyName"]).unwrap_or_default();
+            }
+        }
+        Ok(info)
+    }
+
+    fn plex_tv_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+    ) -> Result<reqwest::RequestBuilder, Error> {
+        let url = self.plex_tv.join(path).map_err(|_| Error::InvalidAddress)?;
+        Ok(self.with_identity(self.http.request(method, url), None))
+    }
+
+    /// Username + password (2FA: the 6-digit code appended to the password),
+    /// or an account token when the username is empty. Then the server's own
+    /// access token, verified against /library/sections.
+    pub async fn login(&mut self, password: &str) -> Result<&Session, Error> {
+        let (account_token, user_id) = if self.username.is_empty() {
+            let token = password.trim();
+            if token.is_empty() {
+                return Err(Error::AuthRejected);
+            }
+            // The token is the credential: its digest names the account.
+            let digest: String = Sha1::digest(token.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            (token.to_owned(), format!("token-{}", &digest[..12]))
+        } else {
+            let response = self
+                .plex_tv_request(reqwest::Method::POST, "/users/sign_in.json")?
+                .form(&[
+                    ("user[login]", self.username.as_str()),
+                    ("user[password]", password),
+                ])
+                .send()
+                .await?;
+            let status = response.status().as_u16();
+            if status == 422 {
+                return Err(Error::AuthRejected);
+            }
+            check_status(status)?;
+            let v: Value = response.json().await.map_err(|_| Error::InvalidResponse)?;
+            let user = &v["user"];
+            let token = json_str(&user["authToken"]).ok_or(Error::InvalidResponse)?;
+            let id = json_str(&user["id"])
+                .or_else(|| json_str(&user["uuid"]))
+                .unwrap_or_else(|| self.username.to_lowercase());
+            (token, id)
+        };
+        let server_token = self
+            .server_access_token(&account_token)
+            .await
+            .unwrap_or(account_token);
+        let previous = self.session.take();
+        self.set_session(&user_id, &server_token);
+        if let Err(e) = self.container("/library/sections", &[]).await {
+            self.session = previous;
+            return Err(e);
+        }
+        Ok(self.session.as_ref().expect("just set"))
+    }
+
+    async fn server_access_token(&self, account_token: &str) -> Option<String> {
+        let machine = json_str(
+            &self.get("/identity", &[], false).await.ok()?["MediaContainer"]["machineIdentifier"],
+        )?;
+        let response = self
+            .plex_tv_request(
+                reqwest::Method::GET,
+                "/api/v2/resources?includeHttps=1&includeRelay=1",
+            )
+            .ok()?
+            .header("X-Plex-Token", account_token)
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let list: Vec<Value> = response.json().await.ok()?;
+        list.iter()
+            .find(|r| json_str(&r["clientIdentifier"]).as_deref() == Some(machine.as_str()))
+            .and_then(|r| json_str(&r["accessToken"]))
+    }
+
+    async fn sections(&self) -> Result<Vec<Section>, Error> {
+        let c = self.container("/library/sections", &[]).await?;
+        let dirs = c["Directory"].as_array().ok_or(Error::InvalidResponse)?;
+        Ok(dirs
+            .iter()
+            .filter_map(|d| {
+                let kind = d["type"].as_str()?;
+                if !matches!(kind, "movie" | "show") {
+                    return None;
+                }
+                Some(Section {
+                    key: json_str(&d["key"])?,
+                    title: json_str(&d["title"]).unwrap_or_default(),
+                    movies: kind == "movie",
+                    composite: json_str(&d["composite"]),
+                })
+            })
+            .collect::<Vec<_>>())
+    }
+
+    pub async fn libraries(&self) -> Result<Vec<Library>, Error> {
+        Ok(self
+            .sections()
+            .await?
+            .into_iter()
+            .map(|s| Library {
+                id: s.key,
+                name: s.title,
+                collection_type: Some(if s.movies { "movies" } else { "tvshows" }.to_owned()),
+                primary_image_tag: s.composite,
+            })
+            .collect())
+    }
+
+    /// Whole section, complete or an error (same paging rules as Emby).
+    pub async fn library_items(&self, library_id: &str) -> Result<Vec<MediaItem>, Error> {
+        let section = self
+            .sections()
+            .await?
+            .into_iter()
+            .find(|s| s.key == library_id)
+            .ok_or(Error::ItemUnavailable)?;
+        let path = format!("/library/sections/{}/all", encode(&section.key));
+        let kind = if section.movies { "1" } else { "2" };
+        let mut staged = Vec::new();
+        let mut seen = HashSet::new();
+        let (mut offset, mut expected_total) = (0, -1);
+        loop {
+            let query = [
+                ("type", kind.to_owned()),
+                ("sort", "addedAt:desc".to_owned()),
+                ("includeGuids", "1".to_owned()),
+                ("X-Plex-Container-Start", offset.to_string()),
+                ("X-Plex-Container-Size", PAGE_LIMIT.to_string()),
+            ];
+            let c = self.container(&path, &query).await?;
+            let total = c["totalSize"]
+                .as_i64()
+                .and_then(|t| i32::try_from(t).ok())
+                .ok_or(Error::InvalidResponse)?;
+            let rows = metadata(&c);
+            let count = i32::try_from(rows.len()).map_err(|_| Error::InvalidResponse)?;
+            let next = viora_core::catalog::next_page(200, offset, expected_total, total, count)?;
+            for row in rows {
+                let item = parse_item(row).ok_or(Error::InvalidResponse)?;
+                if !seen.insert(item.id.clone()) {
+                    return Err(Error::InvalidResponse);
+                }
+                staged.push(item);
+            }
+            expected_total = total;
+            match next {
+                Some(n) => offset = n,
+                None => return Ok(staged),
+            }
+        }
+    }
+
+    /// Continue Watching: only partly watched items (Plex also lists
+    /// unstarted next episodes). Older servers fall back to On Deck.
+    pub async fn resume(&self, limit: i32) -> Result<Vec<MediaItem>, Error> {
+        let limit = limit.clamp(1, 100);
+        let page = [
+            ("X-Plex-Container-Start", "0".to_owned()),
+            ("X-Plex-Container-Size", (limit * 2).to_string()),
+        ];
+        let c = match self.container("/hubs/continueWatching/items", &page).await {
+            Err(Error::ItemUnavailable | Error::InvalidResponse) => {
+                self.container("/library/onDeck", &page).await?
+            }
+            other => other?,
+        };
+        Ok(metadata(&c)
+            .into_iter()
+            .filter_map(parse_item)
+            .filter(|i| i.user_data.as_ref().is_some_and(|u| u.position_ms > 0))
+            .take(limit as usize)
+            .collect())
+    }
+
+    /// Recently added; episodes and seasons are shown as their series.
+    pub async fn latest(
+        &self,
+        library_id: Option<&str>,
+        limit: i32,
+    ) -> Result<Vec<MediaItem>, Error> {
+        let limit = limit.clamp(1, 100);
+        let path = match library_id {
+            Some(id) => format!("/library/sections/{}/recentlyAdded", encode(id)),
+            None => "/library/recentlyAdded".to_owned(),
+        };
+        let query = [
+            ("includeGuids", "1".to_owned()),
+            ("X-Plex-Container-Start", "0".to_owned()),
+            ("X-Plex-Container-Size", (limit * 3).to_string()),
+        ];
+        let c = self.container(&path, &query).await?;
+        let mut seen = HashSet::new();
+        Ok(metadata(&c)
+            .into_iter()
+            .filter(|j| {
+                matches!(
+                    j["type"].as_str(),
+                    Some("movie" | "show" | "season" | "episode")
+                )
+            })
+            .filter_map(as_series)
+            .filter(|i| seen.insert(i.id.clone()))
+            .take(limit as usize)
+            .collect())
+    }
+
+    async fn metadata_of(&self, id: &str) -> Result<Value, Error> {
+        let c = self
+            .container(
+                &format!("/library/metadata/{}", encode(id)),
+                &[("includeGuids", "1".to_owned())],
+            )
+            .await?;
+        metadata(&c)
+            .into_iter()
+            .next()
+            .cloned()
+            .ok_or(Error::ItemUnavailable)
+    }
+
+    pub async fn item(&self, id: &str) -> Result<MediaItem, Error> {
+        parse_item(&self.metadata_of(id).await?).ok_or(Error::InvalidResponse)
+    }
+
+    pub async fn seasons(&self, series_id: &str) -> Result<Vec<MediaItem>, Error> {
+        let path = format!("/library/metadata/{}/children", encode(series_id));
+        let c = self
+            .container(&path, &[("includeGuids", "1".to_owned())])
+            .await?;
+        Ok(metadata(&c)
+            .into_iter()
+            .filter(|j| j["type"] == "season")
+            .filter_map(parse_item)
+            .collect())
+    }
+
+    pub async fn episodes(
+        &self,
+        series_id: &str,
+        season_id: Option<&str>,
+    ) -> Result<Vec<MediaItem>, Error> {
+        let path = match season_id {
+            Some(s) => format!("/library/metadata/{}/children", encode(s)),
+            None => format!("/library/metadata/{}/allLeaves", encode(series_id)),
+        };
+        let c = self
+            .container(&path, &[("includeGuids", "1".to_owned())])
+            .await?;
+        Ok(metadata(&c)
+            .into_iter()
+            .filter(|j| j["type"] == "episode")
+            .filter_map(parse_item)
+            .collect())
+    }
+
+    /// A partly watched episode; else the first unwatched after the last
+    /// watched one; else the first regular episode (specials skipped).
+    pub async fn next_up(&self, series_id: &str) -> Result<Option<MediaItem>, Error> {
+        let regular: Vec<MediaItem> = self
+            .episodes(series_id, None)
+            .await?
+            .into_iter()
+            .filter(|e| e.season_number.unwrap_or(1) > 0)
+            .collect();
+        let user = |e: &MediaItem| e.user_data.clone().unwrap_or_default();
+        if let Some(p) = regular.iter().find(|e| user(e).position_ms > 0) {
+            return Ok(Some(p.clone()));
+        }
+        Ok(match regular.iter().rposition(|e| user(e).played) {
+            None => regular.first().cloned(),
+            Some(last) => regular[last + 1..]
+                .iter()
+                .find(|e| !user(e).played)
+                .cloned(),
+        })
+    }
+
+    /// Versions come from the item's Media list; the session id is local.
+    pub async fn playback_info(
+        &self,
+        item_id: &str,
+        _is_playback: bool,
+    ) -> Result<PlaybackInfo, Error> {
+        let j = self.metadata_of(item_id).await?;
+        let media = j["Media"].as_array().ok_or(Error::InvalidResponse)?;
+        let sources = media
+            .iter()
+            .filter(|m| m["Part"].as_array().is_some_and(|p| !p.is_empty()))
+            .map(|m| parse_source(item_id, m))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Error::InvalidResponse)?;
+        Ok(PlaybackInfo {
+            sources,
+            play_session_id: Some(session_id()),
+        })
+    }
+
+    fn stream_headers(&self) -> Vec<Header> {
+        vec![Header {
+            name: "User-Agent".into(),
+            value: self.identity.user_agent.clone(),
+        }]
+    }
+
+    pub fn stream_request(
+        &self,
+        source: &MediaSource,
+        _play_session_id: Option<&str>,
+    ) -> Result<PlaybackRequest, Error> {
+        let token = &self.session.as_ref().ok_or(Error::NotSignedIn)?.token;
+        let container = source
+            .container
+            .split(',')
+            .next()
+            .unwrap_or_default()
+            .trim();
+        let key = source.stream_key.clone().unwrap_or_else(|| {
+            let ext = if container.is_empty() {
+                String::new()
+            } else {
+                format!(".{container}")
+            };
+            format!("/library/parts/{}/0/file{ext}", encode(&source.id))
+        });
+        let url = self.url(&key, &[("X-Plex-Token", token.clone())]);
+        Ok(PlaybackRequest {
+            url: url.into(),
+            headers: self.stream_headers(),
+        })
+    }
+
+    pub fn subtitle_request(
+        &self,
+        _source: &MediaSource,
+        stream: &MediaStream,
+    ) -> Option<PlaybackRequest> {
+        let key = stream
+            .delivery_url
+            .as_deref()
+            .filter(|k| k.starts_with('/'))?;
+        let token = &self.session.as_ref()?.token;
+        let url = self.url(key, &[("X-Plex-Token", token.clone())]);
+        Some(PlaybackRequest {
+            url: url.into(),
+            headers: self.stream_headers(),
+        })
+    }
+
+    /// Plex timeline: the server marks watched at 90% by itself.
+    pub async fn report(
+        &self,
+        kind: ReportKind,
+        source: &MediaSource,
+        position_ms: i64,
+        play_session_id: Option<&str>,
+        paused: bool,
+    ) -> Result<(), Error> {
+        let time = u64::try_from(position_ms)
+            .ok()
+            .and_then(|ms| viora_core::report_times(ms).ok())
+            .ok_or(Error::InvalidResponse)?
+            .plex_ms;
+        let state = match (kind, paused) {
+            (ReportKind::Stopped, _) => "stopped",
+            (_, true) => "paused",
+            _ => "playing",
+        };
+        let mut query = vec![
+            ("ratingKey", source.item_id.clone()),
+            ("key", format!("/library/metadata/{}", source.item_id)),
+            ("state", state.to_owned()),
+            ("time", time),
+            ("duration", source.runtime_ms.unwrap_or(0).to_string()),
+        ];
+        if let Some(id) = play_session_id {
+            query.push(("X-Plex-Session-Identifier", id.to_owned()));
+        }
+        self.get("/:/timeline", &query, true)
+            .await
+            .map(drop)
+            .or_else(|e| match e {
+                // timeline often answers with an empty or XML body
+                Error::InvalidResponse => Ok(()),
+                e => Err(e),
+            })
+    }
+
+    pub async fn set_played(&self, item_id: &str, played: bool) -> Result<(), Error> {
+        let path = if played {
+            "/:/scrobble"
+        } else {
+            "/:/unscrobble"
+        };
+        let query = [
+            ("identifier", "com.plexapp.plugins.library".to_owned()),
+            ("key", item_id.to_owned()),
+        ];
+        self.get(path, &query, true)
+            .await
+            .map(drop)
+            .or_else(|e| match e {
+                Error::InvalidResponse => Ok(()),
+                e => Err(e),
+            })
+    }
+}
+
+struct Section {
+    key: String,
+    title: String,
+    movies: bool,
+    composite: Option<String>,
+}
+
+fn encode(segment: &str) -> String {
+    url::form_urlencoded::byte_serialize(segment.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20")
+}
+
+fn session_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+    );
+    format!("{:016x}", h.finish())
+}
+
+/// Plex sends ids as numbers or strings.
+fn json_str(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn json_i32(v: &Value) -> Option<i32> {
+    v.as_i64().and_then(|n| i32::try_from(n).ok())
+}
+
+fn metadata(container: &Value) -> Vec<&Value> {
+    container["Metadata"]
+        .as_array()
+        .map(|a| a.iter().filter(|m| m.is_object()).collect())
+        .unwrap_or_default()
+}
+
+fn as_series(j: &Value) -> Option<MediaItem> {
+    let parent = match j["type"].as_str() {
+        Some("episode") if !j["grandparentRatingKey"].is_null() => serde_json::json!({
+            "ratingKey": j["grandparentRatingKey"], "type": "show", "title": j["grandparentTitle"],
+            "thumb": j["grandparentThumb"], "art": j["grandparentArt"],
+            "contentRating": j["contentRating"], "addedAt": j["addedAt"],
+        }),
+        Some("season") if !j["parentRatingKey"].is_null() => serde_json::json!({
+            "ratingKey": j["parentRatingKey"], "type": "show", "title": j["parentTitle"],
+            "thumb": j["parentThumb"], "art": j["art"], "year": j["parentYear"],
+            "contentRating": if j["contentRating"].is_null() { &j["parentContentRating"] } else { &j["contentRating"] },
+            "addedAt": j["addedAt"],
+        }),
+        _ => return parse_item(j),
+    };
+    parse_item(&parent)
+}
+
+fn parse_item(j: &Value) -> Option<MediaItem> {
+    let id = json_str(&j["ratingKey"])?;
+    let kind = match j["type"].as_str() {
+        Some("movie") => ItemKind::Movie,
+        Some("show") => ItemKind::Series,
+        Some("season") => ItemKind::Season,
+        Some("episode") => ItemKind::Episode,
+        _ => ItemKind::Other,
+    };
+    let guid = |scheme: &str| {
+        j["Guid"].as_array()?.iter().find_map(|g| {
+            let id = g["id"].as_str()?;
+            id.strip_prefix(scheme)?
+                .strip_prefix("://")
+                .map(str::to_owned)
+        })
+    };
+    let offset = j["viewOffset"].as_i64().unwrap_or(0);
+    let played = if matches!(kind, ItemKind::Series | ItemKind::Season) {
+        let leaves = j["leafCount"].as_i64().unwrap_or(0);
+        leaves > 0 && j["viewedLeafCount"].as_i64().unwrap_or(0) >= leaves
+    } else {
+        j["viewCount"].as_i64().unwrap_or(0) > 0
+    };
+    let first = |keys: &[&str]| keys.iter().find_map(|k| json_str(&j[*k]));
+    Some(MediaItem {
+        id,
+        name: json_str(&j["title"]).unwrap_or_default(),
+        original_title: json_str(&j["originalTitle"]),
+        kind,
+        year: json_i32(&j["year"]),
+        genres: j["Genre"]
+            .as_array()
+            .map(|g| g.iter().filter_map(|t| json_str(&t["tag"])).collect())
+            .unwrap_or_default(),
+        overview: json_str(&j["summary"]),
+        tmdb_id: guid("tmdb"),
+        imdb_id: guid("imdb"),
+        runtime_ms: j["duration"].as_i64(),
+        community_rating: j["audienceRating"]
+            .as_f64()
+            .or_else(|| j["rating"].as_f64()),
+        official_rating: first(&[
+            "contentRating",
+            "grandparentContentRating",
+            "parentContentRating",
+        ]),
+        primary_image_tag: first(&["thumb", "parentThumb", "grandparentThumb"]),
+        backdrop_image_tag: first(&["art", "grandparentArt", "parentArt"]),
+        user_data: Some(UserData {
+            position_ms: offset,
+            played,
+            favorite: false,
+        }),
+        series_id: json_str(if kind == ItemKind::Season {
+            &j["parentRatingKey"]
+        } else {
+            &j["grandparentRatingKey"]
+        }),
+        series_name: json_str(if kind == ItemKind::Season {
+            &j["parentTitle"]
+        } else {
+            &j["grandparentTitle"]
+        }),
+        season_id: if kind == ItemKind::Episode {
+            json_str(&j["parentRatingKey"])
+        } else {
+            None
+        },
+        season_number: match kind {
+            ItemKind::Episode => json_i32(&j["parentIndex"]),
+            ItemKind::Season => json_i32(&j["index"]),
+            _ => None,
+        },
+        episode_number: if kind == ItemKind::Episode {
+            json_i32(&j["index"])
+        } else {
+            None
+        },
+        child_count: json_i32(if kind == ItemKind::Season {
+            &j["leafCount"]
+        } else {
+            &j["childCount"]
+        }),
+    })
+}
+
+/// One Plex `Media` (version); its id is the first Part's id. A version
+/// split into several files can only play the first one.
+fn parse_source(item_id: &str, m: &Value) -> Option<MediaSource> {
+    let parts = m["Part"].as_array()?;
+    let part = parts.first()?;
+    let streams = part["Stream"]
+        .as_array()
+        .map(|s| s.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            let kind = match s["streamType"].as_i64() {
+                Some(1) => StreamKind::Video,
+                Some(2) => StreamKind::Audio,
+                Some(3) => StreamKind::Subtitle,
+                _ => return None,
+            };
+            let trc = s["colorTrc"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let range = if s["DOVIPresent"] == true {
+                VideoRange::DolbyVision
+            } else if trc == "smpte2084" {
+                VideoRange::Hdr10
+            } else if trc == "arib-std-b67" {
+                VideoRange::Hlg
+            } else {
+                VideoRange::Sdr
+            };
+            let key = json_str(&s["key"]);
+            let codec = s["codec"]
+                .as_str()
+                .map(|c| match c.to_ascii_lowercase().as_str() {
+                    "dca" => "dts".to_owned(),
+                    c => c.to_owned(),
+                });
+            Some(MediaStream {
+                index: json_i32(&s["index"])
+                    .or_else(|| json_i32(&s["id"]))
+                    .unwrap_or(i as i32),
+                kind,
+                codec,
+                language: json_str(&s["languageCode"]).or_else(|| json_str(&s["language"])),
+                title: json_str(&s["displayTitle"]).or_else(|| json_str(&s["title"])),
+                is_default: s["default"] == true || s["selected"] == true,
+                is_external: kind == StreamKind::Subtitle && key.is_some(),
+                width: json_i32(&s["width"]),
+                height: json_i32(&s["height"]),
+                channels: json_i32(&s["channels"]),
+                bit_depth: json_i32(&s["bitDepth"]),
+                frame_rate: s["frameRate"].as_f64(),
+                range,
+                delivery_url: if kind == StreamKind::Subtitle {
+                    key
+                } else {
+                    None
+                },
+            })
+        })
+        .collect();
+    let file_name = part["file"]
+        .as_str()
+        .and_then(|f| f.rsplit(['/', '\\']).next());
+    let mut name: Vec<String> = json_str(&m["title"])
+        .or(file_name.map(str::to_owned))
+        .into_iter()
+        .collect();
+    if parts.len() > 1 {
+        name.push(format!("共 {} 段，只能播放第 1 段", parts.len()));
+    }
+    Some(MediaSource {
+        id: json_str(&part["id"])?,
+        item_id: item_id.to_owned(),
+        container: json_str(&part["container"])
+            .or_else(|| json_str(&m["container"]))
+            .unwrap_or_default(),
+        name: (!name.is_empty()).then(|| name.join(" · ")),
+        size: part["size"].as_i64(),
+        bitrate: m["bitrate"].as_i64().map(|b| b * 1000),
+        runtime_ms: if parts.len() > 1 {
+            part["duration"].as_i64()
+        } else {
+            m["duration"].as_i64().or(part["duration"].as_i64())
+        },
+        is_remote: false,
+        stream_key: json_str(&part["key"]),
+        streams,
+    })
+}
