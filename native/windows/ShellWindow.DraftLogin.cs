@@ -59,14 +59,33 @@ internal sealed partial class ShellWindow
             var feedback=new TextBlock{Text="账号和密码不会保存。退出本页或切换服务器会结束本次登录。",FontFamily=BodyFont,Foreground=Secondary,TextWrapping=TextWrapping.Wrap};
             AutomationProperties.SetLiveSetting(feedback,AutomationLiveSetting.Polite);
             var at=new TextBlock{Text=$"{ProviderName(draft.Provider)} · {draft.Label}\n{saved.Name}：{saved.Address}",FontFamily=BodyFont,TextWrapping=TextWrapping.Wrap};
+            AutomationProperties.SetAutomationId(at,"ServerLoginSource");
             var body=new StackPanel{Spacing=12};body.Children.Add(at);body.Children.Add(fields);body.Children.Add(feedback);
             var dialog=new ContentDialog{Title="登录媒体服务器",XamlRoot=root,FontFamily=BodyFont,
                 Content=new ScrollViewer{Content=body,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Auto},
                 PrimaryButtonText="连接并登录",CloseButtonText="取消",DefaultButton=ContentDialogButton.None,IsPrimaryButtonEnabled=false};
             using var stop=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
-            bool busy=false,acknowledged=false,closing=false;
+            bool busy=false,acknowledged=false,closing=false,terminal=false;
             bool Current()=>!closed && !closing && !stop.IsCancellationRequested && mounted();
-            void Refresh(){dialog.IsPrimaryButtonEnabled=Current() && !busy && !string.IsNullOrWhiteSpace(user.Text);}
+            void Refresh(){dialog.IsPrimaryButtonEnabled=Current() && !terminal && !busy && !string.IsNullOrWhiteSpace(user.Text);}
+            void StopStaleLogin()
+            {
+                // The immutable saved line cannot be repaired in this form. Never
+                // invite a second credential submission against that obsolete snapshot.
+                if(!Current() || terminal)return;
+                terminal=true;accounts.Forget();user.Text="";pass.Password="";
+                dialog.IsPrimaryButtonEnabled=false;dialog.PrimaryButtonText="";
+                dialog.CloseButtonText="关闭";dialog.DefaultButton=ContentDialogButton.Close;
+                var terminalNote=new TextBlock{Text="无法核对已保存的线路或本机身份，登录已停止。请关闭后重新打开服务器。",
+                    FontFamily=BodyFont,Foreground=Secondary,TextWrapping=TextWrapping.Wrap};
+                AutomationProperties.SetLiveSetting(terminalNote,AutomationLiveSetting.Polite);
+                dialog.Content=terminalNote;
+                // After replacement, the stock Close button is the sole focusable action.
+                dialog.DispatcherQueue.TryEnqueue(()=>{
+                    if(Current() && terminal && Microsoft.UI.Xaml.Input.FocusManager.FindFirstFocusableElement(dialog) is Control close)
+                        close.Focus(FocusState.Programmatic);
+                });
+            }
             user.TextChanged+=(_,_)=>Refresh();
             dialog.Opened+=(_,_)=>user.Focus(FocusState.Programmatic);
             dialog.Closing+=(_,_)=>{
@@ -77,7 +96,7 @@ internal sealed partial class ShellWindow
             // completion can no longer display status or publish a new identity.
             dialog.PrimaryButtonClick+=async (_,args)=>{
                 args.Cancel=true;
-                if(!Current() || busy || string.IsNullOrWhiteSpace(user.Text))return;
+                if(!Current() || terminal || busy || string.IsNullOrWhiteSpace(user.Text))return;
                 busy=true;Refresh();user.IsEnabled=false;pass.IsEnabled=false;
                 string username=user.Text;
                 char[] password=pass.Password.ToCharArray();pass.Password="";
@@ -88,19 +107,19 @@ internal sealed partial class ShellWindow
                     var authenticated=await operation;
                     if(!Current())return;
                     if(!await Task.Run(()=>accounts.IsCurrent(authenticated,draft,saved))) {
-                        if(Current())feedback.Text="线路已更改，未采用登录结果。";
+                        StopStaleLogin();
                         return;
                     }
                     if(!Current())return;
                     owner=draft;line=saved;account=authenticated;acknowledged=true;Changed?.Invoke();dialog.Hide();
                 } catch(NativeSavedAccount.Failure ex) {
+                    if(ex.Code==NativeSavedAccount.Reason.Changed) { StopStaleLogin(); return; }
                     if(Current())feedback.Text=ex.Code switch {
                         NativeSavedAccount.Reason.Rejected=>"服务器拒绝登录。请核对账号和密码后重试。",
                         NativeSavedAccount.Reason.Untrusted=>"HTTPS 安全连接失败。请检查证书和地址，未登录。",
                         NativeSavedAccount.Reason.Redirect=>"服务器要求重定向，未跟随。请核对线路地址。",
                         NativeSavedAccount.Reason.Timeout=>"登录超时。可重新输入密码后再试。",
                         NativeSavedAccount.Reason.InvalidReply=>"服务器未返回可核验的登录信息，未登录。",
-                        NativeSavedAccount.Reason.Changed=>"本机线路或身份不可用，未采用登录结果。",
                         NativeSavedAccount.Reason.InvalidInput=>"账号或密码格式无效，未登录。",
                         NativeSavedAccount.Reason.HttpsRequired=>"仅 HTTPS 线路支持登录。",
                         NativeSavedAccount.Reason.Cancelled=>"已取消登录。",
@@ -109,7 +128,7 @@ internal sealed partial class ShellWindow
                     };
                 } finally {
                     Array.Clear(password);
-                    if(Current() && !acknowledged) {
+                    if(Current() && !acknowledged && !terminal) {
                         busy=false;user.IsEnabled=true;pass.IsEnabled=true;Refresh();
                         pass.Focus(FocusState.Programmatic);
                     }
@@ -118,6 +137,7 @@ internal sealed partial class ShellWindow
             using var retire=lifetime.Token.Register(()=>{if(!closing)dialog.Hide();});
             try { await dialog.ShowAsync(); }
             finally { closing=true; stop.Cancel(); pass.Password="";user.Text="";if(!acknowledged)Forget(); }
+            if(terminal && mounted() && !closed)return "登录已停止。重新打开服务器可核对当前线路。";
             return acknowledged && mounted() && !closed ? "已登录本页会话。离开资源库会退出；不会保存账号或密码。" : null;
         }
     }

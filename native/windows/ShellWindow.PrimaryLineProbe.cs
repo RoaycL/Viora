@@ -14,12 +14,12 @@ internal sealed partial class ShellWindow
         var button = new Button { Content = "检测已保存线路", FontFamily = BodyFont };
         AutomationProperties.SetAutomationId(button, "DraftLineProbe");
         string normalHint = hint.Text, lastHint = "";
-        bool closed = false;
+        bool closed = false, stale = false;
         CancellationTokenSource? active = null;
         bool Matches()
         {
             bool https = saved.Address.StartsWith("https://", StringComparison.Ordinal);
-            return !closed && isCurrent() && name.Text == saved.Name && tls.IsOn == https &&
+            return !closed && !stale && isCurrent() && name.Text == saved.Name && tls.IsOn == https &&
                 address.Text == saved.Address[(https ? 8 : 7)..];
         }
         void Update() => button.IsEnabled = active is null && Matches();
@@ -32,6 +32,14 @@ internal sealed partial class ShellWindow
             Update();
         }
         void Show(string msg) { hint.Text = lastHint = msg; }
+        void RetireSavedSnapshot(string msg)
+        {
+            // A different persisted line was actually observed. Matching text
+            // again does not make this editor authoritative after an A→B→A edit.
+            stale = true;
+            lastHint = "";
+            hint.Text = msg;
+        }
         name.TextChanged += (_, _) => Invalidate(); address.TextChanged += (_, _) => Invalidate();
         tls.Toggled += (_, _) => Invalidate();
         dialog.PrimaryButtonClick += (_, _) => Invalidate();
@@ -49,12 +57,12 @@ internal sealed partial class ShellWindow
                 Show("正在匿名检测已保存的线路…");
                 var before = await Task.Run(() => _providerDrafts.ReadLine(draft));
                 if (!Current()) return;
-                if (before != saved) { Show("线路已更改，请取消并重新打开。未检测。"); return; }
+                if (before != saved) { RetireSavedSnapshot("线路已更改，请取消并重新打开。未检测。"); return; }
                 var result = await NativePublicProbe.CheckAsync(draft.Provider, saved, attempt.Token);
                 if (!Current()) return;
                 var after = await Task.Run(() => _providerDrafts.ReadLine(draft));
                 if (!Current()) return;
-                if (after != saved) { Show("线路已更改，已丢弃检测结果。"); return; }
+                if (after != saved) { RetireSavedSnapshot("线路已更改，已丢弃检测结果。请取消并重新打开。"); return; }
                 Show(result switch
                 {
                     NativePublicProbe.Outcome.Identified => $"已识别 {ProviderName(draft.Provider)} 服务。尚未登录。",

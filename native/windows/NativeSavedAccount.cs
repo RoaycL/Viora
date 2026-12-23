@@ -17,7 +17,7 @@ namespace Viora.WinUI;
 // No credentials in the index, sidecar, logs, URI, messages, or public handle.
 internal sealed partial class NativeSavedAccount(ProviderDraftStore store) : IDisposable
 {
-    internal enum Reason { Changed, Cancelled, Timeout, HttpsRequired, InvalidInput, Rejected, Redirect, Untrusted, Unavailable, InvalidReply, MissingCore }
+    internal enum Reason { Changed, Cancelled, Timeout, HttpsRequired, InvalidInput, Rejected, Redirect, Untrusted, Unavailable, InvalidReply, MissingCore, PolicyUnavailable, Busy, EndOfList }
     internal sealed class Failure(Reason reason) : Exception($"Server sign-in: {reason}.") { internal Reason Code => reason; }
     internal sealed class Handle(Guid draftId, string serverId, string userId, string clientIdentity)
     {

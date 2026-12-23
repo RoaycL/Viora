@@ -7,6 +7,7 @@ pub mod emby_playback;
 pub mod emby_requests;
 mod favorites;
 pub mod grouping;
+pub mod profile_policy;
 pub mod progress;
 pub mod provider_config;
 mod search;
