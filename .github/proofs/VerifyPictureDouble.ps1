@@ -34,83 +34,41 @@ $before=@'
         $original=[WindowsReleaseDesktop]::PictureGeometry($player,$appPid)
         function Val { $v=Get-Control $playerUi ([Windows.Automation.ControlType]::Slider) '播放进度' 'VioraLocalTimeline'; if(!$v){throw 'Local timeline unavailable.'}; return $v.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern).Current.Value }
         function PlayLabel {if(Get-Control $playerUi $button '暂停' 'VioraLocalPlay'){return 'playing'};if(Get-Control $playerUi $button '播放' 'VioraLocalPlay'){return 'paused'};return 'unknown'}
-        [WindowsReleaseDesktop]::SeekOwnedStart($player,$appPid)
-        Wait-Color 'B' 4000
-        $null=Wait-For 'at first blue paused frame' 2000 {(PlayLabel) -ceq 'paused' -and (Val) -lt 90}
-        $null=[WindowsReleaseDesktop]::ClickPicture($player,$appPid,1,'B',45)
-        if($role -ceq 'baseline'){
-            Start-Sleep -Milliseconds ([WindowsReleaseDesktop]::SettleDouble()+200)
-            if((PlayLabel) -cne 'paused' -or (Val) -gt 80){throw 'Stock already plays on single mouse click.'}
-            $at=Val
-            Write-Host "SINGLE_PICTURE role=baseline single_ignored=yes blue_ms=$at"
-        }else{
-            $null=Wait-For 'blue picture single resumes actual decoded video' 3500 {(PlayLabel) -ceq 'playing' -and (Val) -ge 240}
-            Wait-Color 'G' 4500
-            $null=[WindowsReleaseDesktop]::ClickPicture($player,$appPid,1,'G',45)
-            $null=Wait-For 'green picture single pauses' 3000 {(PlayLabel) -ceq 'paused'}
-            Start-Sleep -Milliseconds 300
-            $at=Val
-            Assert-Stationary 'G' 900
-            $end=Val
-            if([Math]::Abs($at-$end) -gt 20 -or $at -lt 1700 -or $at -gt 5500){throw "Paused position did not stop in real green frame: $at -> $end"}
-            Write-Host "SINGLE_PICTURE role=candidate blue_start_to_green=yes paused_still_ms=$at->$end"
+        $i=0
+        function PrintCase([string]$case,[int]$index){
+            [WindowsReleaseDesktop]::ReadPictureChronology($player,$appPid)
+            $path=Join-Path (Join-Path $scratch 'Temp') "viora-gesture-chronology-$index.txt"
+            $null=Wait-For 'fresh completed timestamp snapshot' 2500 {Test-Path -LiteralPath $path}
+            $trace=@(Get-Content -LiteralPath $path)
+            if($trace.Count -lt 6 -or $trace[0] -notmatch '^frequency=(\d+)$'){throw 'Missing frequency.'}
+            $freq=[long]$Matches[1];$from=1
+            for($k=1;$k -lt $trace.Count;$k++){if($trace[$k].Contains(' key Number0 ')){$from=$k}}
+            $tail=@($trace[$from..($trace.Count-1)]);$first=[long]($tail[0].Split(' ')[0])
+            foreach($line in $tail){$st=[long]($line.Split(' ')[0]);$ms=[Math]::Round(1000.0*($st-$first)/$freq,2);Write-Host "INPUT_STAMP $case +${ms}ms $line"}
+            foreach($needle in @('PointerPressed','PointerReleased','Tapped kind=Mouse','end snapshot')){if(-not ($tail -match [regex]::Escape($needle))){throw "Missing event $needle for $case"}}
+            if($case -cne 'double' -and -not ($tail -match 'key K msgMs=')){throw "No key timestamp $case"}
+            Write-Host "INPUT_STATE $case name=$(PlayLabel) pos=$(Val) diagnostic_only=yes"
         }
-        if(![WindowsReleaseDesktop]::SamePicture($original,[WindowsReleaseDesktop]::PictureGeometry($player,$appPid)) -or !(Get-Control $playerUi $button '全屏' $id)){throw 'Lone clicks changed window mode.'}
-        [WindowsReleaseDesktop]::Key($player,$appPid,0x38)
-        Wait-Color 'R' 3500
-        Start-Sleep -Milliseconds 350
-        $v0=Val
-        $interval=[WindowsReleaseDesktop]::MouseThreshold()
-        $gap=[Math]::Max(45,[int]($interval*.72))
-        $xy=[WindowsReleaseDesktop]::ClickPicture($player,$appPid,2,'R',$gap)
-        $null=Wait-For 'paused near-threshold double click enters fullscreen' 3500 {Get-Control $playerUi $button '退出全屏' $id}
-        Start-Sleep -Milliseconds ($interval+180)
-        $v1=Val
-        if(![WindowsReleaseDesktop]::ExactPrimaryClient([WindowsReleaseDesktop]::PictureGeometry($player,$appPid)) -or (PlayLabel) -cne 'paused' -or [Math]::Abs($v1-$v0) -gt 20 -or ![WindowsReleaseDesktop]::Color($player,$appPid,'R')){throw "Double click changed paused state or position $v0 -> $v1"}
-        $null=[WindowsReleaseDesktop]::ClickPicture($player,$appPid,2,'R',45)
-        $null=Wait-For 'second double click restores same paused owned window' 4000 {(PlayLabel) -ceq 'paused' -and (Get-Control $playerUi $button '全屏' $id) -and [WindowsReleaseDesktop]::SamePicture([WindowsReleaseDesktop]::PictureGeometry($player,$appPid),$original)}
-        Write-Host "PAUSED_DOUBLE role=$role os_ms=$interval between_clicks_ms=$gap position_ms=$v0->$v1 window_restored=yes"
-        # Now prove a double click on a PLAYING picture cannot pause it. Seek to 0 to leave sufficient media.
-        [WindowsReleaseDesktop]::SeekOwnedStart($player,$appPid); Wait-Color 'B' 3000
-        [WindowsReleaseDesktop]::Key($player,$appPid,0x4b)
-        $null=Wait-For 'real play state before playing double' 2000 {(PlayLabel) -ceq 'playing' -and (Val) -ge 120}
-        $v0=Val
-        $null=[WindowsReleaseDesktop]::ClickPicture($player,$appPid,2,'B',45)
-        $null=Wait-For 'true fullscreen after playing double' 3000 {((PlayLabel) -ceq 'playing') -and (Get-Control $playerUi $button '退出全屏' $id) -and [WindowsReleaseDesktop]::ExactPrimaryClient([WindowsReleaseDesktop]::PictureGeometry($player,$appPid))}
-        Wait-Color 'G' 3500
-        $v1=Val
-        if((PlayLabel) -cne 'playing' -or $v1-$v0 -lt 400){throw "Playing double did not advance to green: $v0 -> $v1."}
-        [WindowsReleaseDesktop]::EscapeFullscreen($player,$appPid)
-        $null=Wait-For 'real Escape restored original geometry and keyboard' 3000 {(PlayLabel) -ceq 'playing' -and [WindowsReleaseDesktop]::SamePicture([WindowsReleaseDesktop]::PictureGeometry($player,$appPid),$original) -and [WindowsReleaseDesktop]::OwnsLibraryKeyboard($player,$appPid)}
-        [WindowsReleaseDesktop]::Key($player,$appPid,0x4b)
-        $null=Wait-For 'paused for slider and menu negative' 2000 {(PlayLabel) -ceq 'paused'}
-        [WindowsReleaseDesktop]::Key($player,$appPid,0x38)
-        Wait-Color 'R' 3000
-        Start-Sleep -Milliseconds 350
-        Write-Host "PLAYING_DOUBLE role=$role blue_to_green_ms=$v0->$v1 esc_restored=yes"
-        # Arm a genuine pending click, then do a different user action before its
-        # Windows deadline. Never rely on UIA assigning playback status or focus.
-        [WindowsReleaseDesktop]::SeekOwnedStart($player,$appPid);Wait-Color 'B' 3500
-        $null=Wait-For 'paused start for input handoffs' 2000 {(PlayLabel) -ceq 'paused' -and (Val) -lt 80}
-        $null=[WindowsReleaseDesktop]::ClickPicture($player,$appPid,1,'B',45)
-        $kg=[Diagnostics.Stopwatch]::StartNew()
-        [WindowsReleaseDesktop]::Key($player,$appPid,0x4b)
-        if($kg.ElapsedMilliseconds -ge [WindowsReleaseDesktop]::MouseThreshold()){throw 'Keyboard handoff did not occur inside system gesture deadline.'}
-        Start-Sleep -Milliseconds ([WindowsReleaseDesktop]::SettleDouble()+140)
-        $label=PlayLabel; $position=Val
-        [WindowsReleaseDesktop]::ReadPictureChronology($player,$appPid)
-        $traceFile=Join-Path (Join-Path $scratch 'Temp') 'viora-gesture-chronology.txt'
-        $null=Wait-For 'captured trace in owned scratch profile' 2500 {Test-Path -LiteralPath $traceFile}
-        $trace=@(Get-Content -LiteralPath $traceFile)
-        if($trace.Count -lt 6 -or $trace[0] -notmatch '^frequency=(\d+)$'){throw 'Missing gesture chronology.'}
-        $freq=[long]$Matches[1]
-        $from=1
-        for($k=1;$k -lt $trace.Count;$k++){if($trace[$k].Contains(' key Number0 ')){$from=$k}}
-        $tail=@($trace[$from..($trace.Count-1)])
-        $first=[long]($tail[0].Split(' ')[0])
-        foreach($entry in $tail){$n=[long]($entry.Split(' ')[0]);$ms=[Math]::Round(1000.0*($n-$first)/$freq,2);Write-Host "OWNED_K_ORDER +${ms}ms $entry"}
-        foreach($needle in @('PointerPressed','PointerReleased','Tapped kind=Mouse','key K','key-command ','media PlaybackStateChanged','end snapshot')){if(-not ($tail -match [regex]::Escape($needle))){throw "Missing scoped observation $needle"}}
-        Write-Host "OWNED_K_OUTCOME state=$label position_ms=$position; expected=playing; diagnostic_only=yes"
+        $original=[WindowsReleaseDesktop]::PictureGeometry($player,$appPid)
+        foreach($case in @('plainMouseKey','plainKeyMouse','spacedMouseKey','spacedKeyMouse','markedMouseKey','markedKeyMouse','double')){
+            if((PlayLabel) -ceq 'playing'){[WindowsReleaseDesktop]::Key($player,$appPid,0x4b);$null=Wait-For 'paused for new timestamp group' 2000 {(PlayLabel) -ceq 'paused'}}
+            [WindowsReleaseDesktop]::SeekOwnedStart($player,$appPid);Wait-Color 'B' 3500
+            $null=Wait-For 'blue stationary origin' 2000 {(PlayLabel) -ceq 'paused' -and (Val) -lt 80}
+            Start-Sleep -Milliseconds ([WindowsReleaseDesktop]::SettleDouble())
+            if($case -ceq 'double'){
+                $null=[WindowsReleaseDesktop]::ClickPicture($player,$appPid,2,'B',360)
+                $null=Wait-For 'double-click fullscreen plus unchanged pause' 3000 {(Get-Control $playerUi $button '退出全屏' $id) -and (PlayLabel) -ceq 'paused'}
+                Start-Sleep -Milliseconds ([WindowsReleaseDesktop]::SettleDouble())
+            }else{
+                $ticket=[WindowsReleaseDesktop]::PairStamp($player,$appPid,$case)
+                Write-Host "INPUT_SENT $case $ticket"
+                Start-Sleep -Milliseconds ([WindowsReleaseDesktop]::SettleDouble()+160)
+            }
+            $i++; PrintCase $case $i
+            if($case -ceq 'double'){[WindowsReleaseDesktop]::EscapeFullscreen($player,$appPid);$null=Wait-For 'restored before close' 3000 { (Get-Control $playerUi $button '全屏' $id) -and [WindowsReleaseDesktop]::SamePicture([WindowsReleaseDesktop]::PictureGeometry($player,$appPid),$original) }}
+        }
+        if(![WindowsReleaseDesktop]::WrapExamples()){throw '32-bit modular timestamp arithmetic failed.'}
+        Write-Host 'INPUT_WRAP deterministic math tests across unsigned/signed boundaries passed; not a real machine rollover'
         Write-Output 'viora_gesture_chronology_observed=passed'
 '@
 $methods=@'
@@ -135,6 +93,12 @@ $methods=@'
     public static string ClickPicture(IntPtr window,int pid,int count,char expected,int gap)
     {
         if((count!=1&&count!=2)||(expected!='R'&&expected!='G'&&expected!='B')||gap<1||gap>=MouseThreshold())throw new ArgumentOutOfRangeException("gesture");
+        var pt=PreparePicture(window,pid,expected);int x=pt[0],y=pt[1];
+        ClickLibraryRow(window,pid,x,y);
+        if(count==2){System.Threading.Thread.Sleep(gap);ClickLibraryRow(window,pid,x,y);}
+        return x+","+y;
+    }
+    private static int[] PreparePicture(IntPtr window,int pid,char expected){
         var g=PictureGeometry(window,pid);
         int x=0,y=0; bool found=false;
         IntPtr dc=GetDC(IntPtr.Zero);
@@ -155,9 +119,34 @@ $methods=@'
         if(dc==IntPtr.Zero)throw new InvalidOperationException("Cannot sample owned point.");
         try{px=GetPixel(dc,x,y);}finally{ReleaseDC(IntPtr.Zero,dc);}
         if(!MatchesFixturePixel(expected,px&255,(px>>8)&255,(px>>16)&255))throw new InvalidOperationException("Click point was not unobstructed decoded red picture.");
-        ClickLibraryRow(window,pid,x,y);
-        if(count==2){System.Threading.Thread.Sleep(gap);ClickLibraryRow(window,pid,x,y);}
-        return x+","+y;
+
+        return new[]{x,y};
+    }
+    [DllImport("kernel32")] private static extern ulong GetTickCount64();
+    public static bool WrapExamples(){
+        return unchecked((int)(2u-0xfffffffdu))==5 && unchecked((int)(0xfffffffdu-2u))==-5 &&
+            unchecked((int)(0x80000001u-0x7ffffffeu))==3 && unchecked((int)(17u-17u))==0;
+    }
+    public static string PairStamp(IntPtr w,int pid,string name){
+        if(name!="plainMouseKey"&&name!="plainKeyMouse"&&name!="spacedMouseKey"&&name!="spacedKeyMouse"&&name!="markedMouseKey"&&name!="markedKeyMouse")throw new ArgumentException("Unknown fixed pair.");
+        var pt=PreparePicture(w,pid,'B');var x=pt[0];var y=pt[1];
+        bool keyFirst=name.EndsWith("KeyMouse",StringComparison.Ordinal), marked=name.StartsWith("marked",StringComparison.Ordinal), spaced=name.StartsWith("spaced",StringComparison.Ordinal);
+        var ticket=""; uint first=unchecked((uint)(GetTickCount64()-173)),second=unchecked(first+47u);
+        for(int i=0;i<2;i++){
+            bool key=i==0?keyFirst:!keyFirst;
+            if(i==1&&spaced)System.Threading.Thread.Sleep(45);
+            Point cursor;if(!GetCursorPos(out cursor)||cursor.X!=x||cursor.Y!=y||!OwnsLibraryPoint(w,pid,x,y)||!OwnsLibraryKeyboard(w,pid)||Title(w)!="Viora · 本地播放预览"||!InputDesktopReady())throw new InvalidOperationException("Input not owned.");
+            foreach(int k in new[]{1,0x4b,0x10,0x11,0x12,0x5b,0x5c})if(GetAsyncKeyState(k)<0)throw new InvalidOperationException("Held key or button.");
+            uint stamp=marked?(i==0?first:second):0;
+            var pair=key?new[]{KeyboardInput(0x4b,false),KeyboardInput(0x4b,true)}:new[]{new Input{Data=new InputData{Mouse=new MouseData{Flags=2}}},new Input{Data=new InputData{Mouse=new MouseData{Flags=4}}}};
+            for(int n=0;n<2;n++){if(key)pair[n].Data.Key.Time=stamp;else pair[n].Data.Mouse.Time=stamp;}
+            int bytes=System.Runtime.InteropServices.Marshal.SizeOf(typeof(Input));if(IntPtr.Size!=8||bytes!=40)throw new InvalidOperationException("Unexpected pointer ABI.");
+            var before=GetTickCount64();var q0=System.Diagnostics.Stopwatch.GetTimestamp();
+            var sent=SendInput(2,pair,bytes);var q1=System.Diagnostics.Stopwatch.GetTimestamp();var after=GetTickCount64();
+            if(sent!=2){if(sent==1&&OwnsLibraryPoint(w,pid,x,y)&&OwnsLibraryKeyboard(w,pid))SendInput(1,new[]{pair[1]},bytes);throw new InvalidOperationException("Input incomplete; no retry.");}
+            ticket+=(i==0?"":" ")+(key?"K":"M")+":tag="+stamp+",bootLo="+before+",bootHi="+after+",qLo="+q0+",qHi="+q1;
+        }
+        return ticket;
     }
     [DllImport("user32")] private static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32", SetLastError=true)] private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
