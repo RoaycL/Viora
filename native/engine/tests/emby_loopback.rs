@@ -306,3 +306,269 @@ async fn unreachable_server_is_a_transport_error() {
     let client = EmbyClient::new(ServerKind::Emby, &base, "alice", identity()).unwrap();
     assert_eq!(client.public_info().await.unwrap_err(), Error::Transport);
 }
+
+fn signed_in(kind: ServerKind, base: &str) -> EmbyClient {
+    EmbyClient::new(kind, base, "alice", identity())
+        .unwrap()
+        .with_session("user1", "tok")
+}
+
+#[tokio::test]
+async fn resume_rejects_empty_list_with_positive_total() {
+    let (base, log) = serve(Box::new(|_| {
+        (200, json!({"Items": [], "TotalRecordCount": 3}).to_string())
+    }));
+    let client = signed_in(ServerKind::Jellyfin, &base);
+    assert_eq!(client.resume(20).await.unwrap_err(), Error::InvalidResponse);
+    let seen = log.lock().unwrap()[0].clone();
+    assert!(seen.target.starts_with("/Users/user1/Items/Resume?"));
+    assert_eq!(query(&seen.target, "MediaTypes").as_deref(), Some("Video"));
+}
+
+#[tokio::test]
+async fn latest_reads_a_bare_array_scoped_to_a_library() {
+    let (base, log) = serve(Box::new(|_| {
+        (200, json!([item("a"), item("b")]).to_string())
+    }));
+    let client = signed_in(ServerKind::Emby, &base);
+    assert_eq!(client.latest(Some("lib"), 12).await.unwrap().len(), 2);
+    let seen = log.lock().unwrap()[0].clone();
+    assert_eq!(query(&seen.target, "ParentId").as_deref(), Some("lib"));
+    assert!(query(&seen.target, "Fields")
+        .unwrap()
+        .contains("UserDataLastPlayedDate"));
+}
+
+#[tokio::test]
+async fn item_falls_back_to_the_list_endpoint_on_server_error() {
+    let (base, log) = serve(Box::new(|seen| {
+        if seen.target.starts_with("/emby/Users/user1/Items/ep%201") {
+            (502, "{}".into())
+        } else {
+            let mut row = item("ep 1");
+            row["Type"] = json!("Episode");
+            row["IndexNumber"] = json!(3);
+            row["ParentIndexNumber"] = json!(2);
+            row["SeriesId"] = json!("show");
+            (
+                200,
+                json!({"Items": [row], "TotalRecordCount": 1}).to_string(),
+            )
+        }
+    }));
+    let client = signed_in(ServerKind::Emby, &base);
+    let ep = client.item("ep 1").await.unwrap();
+    assert_eq!(
+        (ep.kind, ep.season_number, ep.episode_number),
+        (ItemKind::Episode, Some(2), Some(3))
+    );
+    assert_eq!(ep.series_id.as_deref(), Some("show"));
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    assert_eq!(query(&log[1].target, "Ids").as_deref(), Some("ep 1"));
+}
+
+#[tokio::test]
+async fn item_does_not_mask_auth_or_missing_items() {
+    for (status, expected) in [(401, Error::AuthRejected), (404, Error::ItemUnavailable)] {
+        let (base, log) = serve(Box::new(move |_| (status, "{}".into())));
+        let client = signed_in(ServerKind::Jellyfin, &base);
+        assert_eq!(client.item("x").await.unwrap_err(), expected);
+        assert_eq!(log.lock().unwrap().len(), 1, "no fallback for {status}");
+    }
+}
+
+#[tokio::test]
+async fn seasons_episodes_and_next_up_use_show_endpoints() {
+    let (base, log) = serve(Box::new(|seen| {
+        let path = seen.target.split('?').next().unwrap().to_owned();
+        let rows = match path.as_str() {
+            "/Shows/show/Seasons" => {
+                json!([{"Id": "s1", "Name": "第 1 季", "Type": "Season", "IndexNumber": 1}])
+            }
+            "/Shows/show/Episodes" => {
+                json!([{"Id": "e1", "Name": "E1", "Type": "Episode", "IndexNumber": 1, "ParentIndexNumber": 1}])
+            }
+            "/Shows/NextUp" => json!([]),
+            _ => return (404, "{}".into()),
+        };
+        (200, json!({"Items": rows}).to_string())
+    }));
+    let client = signed_in(ServerKind::Jellyfin, &base);
+    let seasons = client.seasons("show").await.unwrap();
+    assert_eq!(seasons[0].season_number, Some(1));
+    assert_eq!(seasons[0].episode_number, None);
+    let eps = client.episodes("show", Some("s1")).await.unwrap();
+    assert_eq!(eps[0].episode_number, Some(1));
+    assert_eq!(client.next_up("show").await.unwrap(), None);
+    let log = log.lock().unwrap();
+    assert_eq!(query(&log[1].target, "SeasonId").as_deref(), Some("s1"));
+    assert_eq!(query(&log[2].target, "SeriesId").as_deref(), Some("show"));
+    assert!(log
+        .iter()
+        .all(|s| query(&s.target, "UserId").as_deref() == Some("user1")));
+}
+
+fn playback_body() -> String {
+    json!({
+        "PlaySessionId": "ps1",
+        "MediaSources": [{
+            "Id": "src1", "Container": "mkv,webm", "Name": "4K", "Size": 1.5e10, "Bitrate": 40_000_000,
+            "RunTimeTicks": 72_000_000_000_i64,
+            "MediaStreams": [
+                {"Index": 0, "Type": "Video", "Codec": "hevc", "Width": 3840, "Height": 2160, "VideoRangeType": "DOVIWithHDR10", "BitDepth": 10},
+                {"Index": 1, "Type": "Audio", "Codec": "eac3", "Language": "chi", "Channels": 6, "IsDefault": true},
+                {"Index": 2, "Type": "Subtitle", "Codec": "subrip", "Language": "chi", "IsExternal": true},
+                {"Index": 3, "Type": "Subtitle", "Codec": "ass", "IsExternal": true, "DeliveryUrl": "/emby/Videos/x/src1/Subtitles/3/0/Stream.ass?Foo=1"},
+                {"Index": 4, "Type": "Subtitle", "Codec": "srt", "IsExternal": true, "DeliveryUrl": "https://subs.example/a.srt"},
+                {"Index": 5, "Type": "Subtitle", "Codec": "pgssub"}
+            ]
+        }]
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn playback_info_parses_versions_and_builds_token_safe_urls() {
+    let (base, log) = serve(Box::new(|_| (200, playback_body())));
+    let client = signed_in(ServerKind::Emby, &base);
+    let info = client.playback_info("x", true).await.unwrap();
+    {
+        let seen = log.lock().unwrap()[0].clone();
+        assert_eq!(seen.method, "POST");
+        assert!(seen.target.starts_with("/emby/Items/x/PlaybackInfo?"));
+        assert_eq!(query(&seen.target, "IsPlayback").as_deref(), Some("true"));
+    }
+    assert_eq!(info.play_session_id.as_deref(), Some("ps1"));
+    let src = &info.sources[0];
+    assert_eq!((src.runtime_ms, src.streams.len()), (Some(7_200_000), 6));
+    assert_eq!(
+        src.streams[0].range,
+        viora_engine::models::VideoRange::DolbyVision
+    );
+
+    let stream = client
+        .stream_request(src, info.play_session_id.as_deref())
+        .unwrap();
+    let url = url::Url::parse(&stream.url).unwrap();
+    assert_eq!(url.path(), "/emby/Videos/x/stream.mkv");
+    let q = |k: &str| {
+        url.query_pairs()
+            .find(|(a, _)| a == k)
+            .map(|(_, v)| v.into_owned())
+    };
+    assert_eq!(q("Static").as_deref(), Some("true"));
+    assert_eq!(q("MediaSourceId").as_deref(), Some("src1"));
+    assert_eq!(q("PlaySessionId").as_deref(), Some("ps1"));
+    assert_eq!(q("api_key").as_deref(), Some("tok"));
+    assert!(
+        stream.headers.iter().all(|h| !h.value.contains("tok")),
+        "no credentials in headers"
+    );
+    assert!(!format!("{stream:?}").contains("tok"));
+
+    let sub = |i: usize| client.subtitle_request(src, &src.streams[i]).map(|r| r.url);
+    let built = sub(2).unwrap();
+    assert!(
+        built.contains("/emby/Videos/x/src1/Subtitles/2/Stream.srt?api_key=tok"),
+        "{built}"
+    );
+    let given = sub(3).unwrap();
+    assert!(
+        given.contains("/emby/Videos/x/src1/Subtitles/3/0/Stream.ass?Foo=1&api_key=tok"),
+        "{given}"
+    );
+    assert_eq!(
+        sub(4).as_deref(),
+        Some("https://subs.example/a.srt"),
+        "no token to another host"
+    );
+    assert_eq!(
+        sub(5),
+        None,
+        "embedded subtitles are played from the stream"
+    );
+}
+
+#[tokio::test]
+async fn missing_media_sources_is_not_an_item_without_versions() {
+    let (base, _) = serve(Box::new(|_| {
+        (200, json!({"PlaySessionId": "p"}).to_string())
+    }));
+    let client = signed_in(ServerKind::Jellyfin, &base);
+    assert_eq!(
+        client.playback_info("x", false).await.unwrap_err(),
+        Error::InvalidResponse
+    );
+}
+
+#[tokio::test]
+async fn reports_send_ticks_and_surface_unconfirmed_stops() {
+    use viora_engine::models::ReportKind;
+    let (base, log) = serve(Box::new(|seen| {
+        if seen.target.ends_with("/Stopped") {
+            (503, "{}".into())
+        } else {
+            (204, String::new())
+        }
+    }));
+    let client = signed_in(ServerKind::Jellyfin, &base);
+    let (pbase, _) = serve(Box::new(|_| (200, playback_body())));
+    let src = signed_in(ServerKind::Jellyfin, &pbase)
+        .playback_info("x", true)
+        .await
+        .unwrap()
+        .sources
+        .remove(0);
+    client
+        .report(ReportKind::Start, &src, 0, Some("ps1"), false)
+        .await
+        .unwrap();
+    client
+        .report(ReportKind::Progress, &src, 65_432, Some("ps1"), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .report(ReportKind::Stopped, &src, 6_543_219, Some("ps1"), false)
+            .await
+            .unwrap_err(),
+        Error::ServerError
+    );
+    assert_eq!(
+        client
+            .report(ReportKind::Progress, &src, -1, None, false)
+            .await
+            .unwrap_err(),
+        Error::InvalidResponse
+    );
+    let log = log.lock().unwrap();
+    let bodies: Vec<Value> = log
+        .iter()
+        .map(|s| serde_json::from_str(&s.body).unwrap())
+        .collect();
+    assert_eq!(log[0].target, "/Sessions/Playing");
+    assert_eq!(bodies[1]["PositionTicks"], 654_320_000);
+    assert_eq!(bodies[1]["IsPaused"], true);
+    assert_eq!(bodies[1]["EventName"], "TimeUpdate");
+    assert_eq!(bodies[2]["PositionTicks"], 65_432_190_000_i64);
+    assert_eq!(bodies[2]["PlaySessionId"], "ps1");
+    assert_eq!(log.len(), 3, "a negative position is never sent");
+}
+
+#[tokio::test]
+async fn played_and_favorite_toggle_with_post_and_delete() {
+    let (base, log) = serve(Box::new(|_| (200, "{}".into())));
+    let client = signed_in(ServerKind::Emby, &base);
+    client.set_played("x", true).await.unwrap();
+    client.set_favorite("x", false).await.unwrap();
+    let log = log.lock().unwrap();
+    assert_eq!(
+        (log[0].method.as_str(), log[0].target.as_str()),
+        ("POST", "/emby/Users/user1/PlayedItems/x")
+    );
+    assert_eq!(
+        (log[1].method.as_str(), log[1].target.as_str()),
+        ("DELETE", "/emby/Users/user1/FavoriteItems/x")
+    );
+}

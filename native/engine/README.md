@@ -4,7 +4,7 @@
 
 ## 现在有什么
 
-- `emby`：Emby / Jellyfin 免登录检测、账号密码登录（电视键盘多打空格时去空格重试一次）、视频媒体库、整库条目分页。设备 ID、授权头、Emby `/emby` 前缀与稳定版一致。整库只在所有分页完整、总数不变、没有重复时返回，否则报错，调用方不能拿到半截列表。
+- `emby`：Emby / Jellyfin 的检测、登录（电视键盘多打空格时去空格重试一次）、媒体库、整库分页、继续观看、最近添加、详情（单条接口 5xx 时改用列表接口按 ID 取）、季 / 集 / 下一集、播放信息、直接播放地址、外挂字幕地址、播放开始 / 进度 / 停止上报、标记已看和收藏。设备 ID、授权头、Emby `/emby` 前缀与稳定版一致。整库只在所有分页完整、总数不变、没有重复时返回。播放器拿到的地址把令牌放在 URL 里，请求头不带凭据（服务器跳转到网盘 / CDN 时播放器会转发请求头）；外挂字幕在别的主机上时不附加令牌。停止上报失败会返回错误，由调用方存起来稍后补发。
 - `ffi`：用 [UniFFI](https://mozilla.github.io/uniffi-rs/) 导出 `EmbyAccount`，生成 Kotlin（官方）和 C#（[uniffi-bindgen-cs](https://github.com/NordSecurity/uniffi-bindgen-cs) v0.12.1，对应 UniFFI 0.32.2，所以 UniFFI 版本固定）。方法都是异步的，Kotlin 里是 `suspend fun`，C# 里是 `Task`。
 - 令牌不进日志（`Session` 的 Debug 输出会隐藏），不跟随跳转转发到其他来源。
 

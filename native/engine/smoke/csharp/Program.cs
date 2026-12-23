@@ -42,6 +42,15 @@ _ = Task.Run(async () =>
                 .Select(i => new { Id = $"i{i}", Name = $"T{i}", Type = "Movie" }).ToArray();
             body = new { Items = rows, TotalRecordCount = 150 };
         }
+        else if (path == "/emby/Items/i0/PlaybackInfo")
+            body = new { PlaySessionId = "ps", MediaSources = new[] { new { Id = "src", Container = "mp4", RunTimeTicks = 600_000_000L } } };
+        else if (path == "/emby/Sessions/Playing/Stopped")
+        {
+            using var r = new StreamReader(ctx.Request.InputStream);
+            var ticks = JsonDocument.Parse(await r.ReadToEndAsync()).RootElement.GetProperty("PositionTicks").GetInt64();
+            lock (starts) starts.Add("stop@" + ticks);
+            status = 204; body = new { };
+        }
         else { status = 404; body = new { }; }
         var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(body));
         ctx.Response.StatusCode = status;
@@ -63,4 +72,13 @@ var libs = await account.Libraries();
 Check(libs.Length == 1 && libs[0].Name == "电影", "libraries");
 var items = await account.LibraryItems("lib");
 Check(items.Length == 150 && string.Join(",", starts) == "0,100", "library items over two pages");
+var playback = await account.PlaybackInfo("i0", true);
+Check(playback.PlaySessionId == "ps" && playback.Sources[0].RuntimeMs == 60_000, "playback info");
+var stream = await account.StreamRequest(playback.Sources[0], playback.PlaySessionId);
+Check(stream.Url.Contains("/emby/Videos/i0/stream.mp4?") && stream.Url.Contains("api_key=tok")
+      && stream.Headers.All(h => !h.Value.Contains("tok")), "stream url carries the token, headers do not");
+await account.Report(ReportKind.Stopped, playback.Sources[0], 12_345, playback.PlaySessionId, false);
+Check(starts.Contains("stop@123450000"), "stop report in ticks");
+try { await account.Item("missing"); Check(false, "missing item"); }
+catch (EngineException.ItemUnavailable) { Check(true, "missing item is ItemUnavailable"); }
 Console.WriteLine("C# binding smoke passed");

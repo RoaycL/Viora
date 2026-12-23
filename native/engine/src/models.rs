@@ -64,8 +64,10 @@ pub struct UserData {
 pub struct MediaItem {
     pub id: String,
     pub name: String,
+    pub original_title: Option<String>,
     pub kind: ItemKind,
     pub year: Option<i32>,
+    pub genres: Vec<String>,
     pub overview: Option<String>,
     pub tmdb_id: Option<String>,
     pub imdb_id: Option<String>,
@@ -75,4 +77,96 @@ pub struct MediaItem {
     pub primary_image_tag: Option<String>,
     pub backdrop_image_tag: Option<String>,
     pub user_data: Option<UserData>,
+    pub series_id: Option<String>,
+    pub series_name: Option<String>,
+    pub season_id: Option<String>,
+    pub season_number: Option<i32>,
+    pub episode_number: Option<i32>,
+    pub child_count: Option<i32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum StreamKind {
+    Video,
+    Audio,
+    Subtitle,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum VideoRange {
+    Sdr,
+    Hdr10,
+    Hdr10Plus,
+    Hlg,
+    DolbyVision,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct MediaStream {
+    pub index: i32,
+    pub kind: StreamKind,
+    pub codec: Option<String>,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub is_default: bool,
+    pub is_external: bool,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub channels: Option<i32>,
+    pub bit_depth: Option<i32>,
+    pub frame_rate: Option<f64>,
+    pub range: VideoRange,
+    /// Server-relative or absolute; resolve with `subtitle_request`.
+    pub delivery_url: Option<String>,
+}
+
+/// One playable version of an item.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct MediaSource {
+    pub id: String,
+    pub item_id: String,
+    pub container: String,
+    pub name: Option<String>,
+    pub size: Option<i64>,
+    pub bitrate: Option<i64>,
+    pub runtime_ms: Option<i64>,
+    pub is_remote: bool,
+    pub streams: Vec<MediaStream>,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct PlaybackInfo {
+    pub sources: Vec<MediaSource>,
+    pub play_session_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct Header {
+    pub name: String,
+    pub value: String,
+}
+
+/// What the player opens. API credentials are never in `headers`, because
+/// players forward headers when a server redirects to a CDN or cloud drive.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PlaybackRequest {
+    pub url: String,
+    pub headers: Vec<Header>,
+}
+
+impl std::fmt::Debug for PlaybackRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The URL may carry api_key.
+        f.debug_struct("PlaybackRequest")
+            .field("headers", &self.headers)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ReportKind {
+    Start,
+    Progress,
+    Stopped,
 }
