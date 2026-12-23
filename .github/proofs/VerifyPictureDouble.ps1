@@ -9,7 +9,7 @@ if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hos
 }
 $checkout=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'ordinary-candidate')).Path
 if ($env:CLOCK_ROLE -cnotin @('baseline','candidate') -or
-    $env:CLOCK_SHA -cne (@{baseline='a066e2c7eff932a668524974fe0588aeecb94ae2';candidate='040060627b2bf99f89d7beabd0cb9334ce814829'}[$env:CLOCK_ROLE]) -or (git -C $checkout rev-parse HEAD).Trim() -cne $env:CLOCK_SHA -or @(git -C $checkout diff --name-only).Count -ne 0){
+    $env:CLOCK_SHA -cne (@{baseline='040060627b2bf99f89d7beabd0cb9334ce814829';candidate='725d24aa8112cda567e2b8be1603a4d728ccfae5'}[$env:CLOCK_ROLE]) -or (git -C $checkout rev-parse HEAD).Trim() -cne $env:CLOCK_SHA -or @(git -C $checkout diff --name-only).Count -ne 0){
     throw 'The original factory checkout was not exact.'
 }
 $directory=Join-Path $checkout 'scripts\native'
@@ -32,38 +32,62 @@ $before=@'
         $id='VioraLocalFullscreen'
         if(!(Get-Control $playerUi $button '全屏' $id) -or !(Get-Control $playerUi $button '播放' 'VioraLocalPlay')){throw 'Expected windowed paused local player.'}
         $original=[WindowsReleaseDesktop]::PictureGeometry($player,$appPid)
-        $null=[WindowsReleaseDesktop]::ClickRedPicture($player,$appPid,1)
-        Start-Sleep -Milliseconds ([WindowsReleaseDesktop]::SettleDouble())
-        if(![WindowsReleaseDesktop]::SamePicture($original,[WindowsReleaseDesktop]::PictureGeometry($player,$appPid)) -or !(Get-Control $playerUi $button '全屏' $id)){throw 'Single picture click incorrectly changed window mode.'}
-        $single=if(Get-Control $playerUi $button '暂停' 'VioraLocalPlay'){'playing'}elseif(Get-Control $playerUi $button '播放' 'VioraLocalPlay'){'paused'}else{throw 'No observable transport state after single click.'}
-        if($single -ceq 'playing'){[WindowsReleaseDesktop]::Key($player,$appPid,0x4b)}
-        $null=Wait-For 'paused again prior to picture double click' 3000 {Get-Control $playerUi $button '播放' 'VioraLocalPlay'}
+        function Val { $v=Get-Control $playerUi ([Windows.Automation.ControlType]::Slider) '播放进度' 'VioraLocalTimeline'; if(!$v){throw 'Local timeline unavailable.'}; return $v.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern).Current.Value }
+        function PlayLabel {if(Get-Control $playerUi $button '暂停' 'VioraLocalPlay'){return 'playing'};if(Get-Control $playerUi $button '播放' 'VioraLocalPlay'){return 'paused'};return 'unknown'}
+        [WindowsReleaseDesktop]::SeekOwnedStart($player,$appPid)
+        Wait-Color 'B' 4000
+        $null=Wait-For 'at first blue paused frame' 2000 {(PlayLabel) -ceq 'paused' -and (Val) -lt 90}
+        $null=[WindowsReleaseDesktop]::ClickPicture($player,$appPid,1,'B',45)
+        if($role -ceq 'baseline'){
+            Start-Sleep -Milliseconds ([WindowsReleaseDesktop]::SettleDouble()+200)
+            if((PlayLabel) -cne 'paused' -or (Val) -gt 80){throw 'Stock already plays on single mouse click.'}
+            $at=Val
+            Write-Host "SINGLE_PICTURE role=baseline single_ignored=yes blue_ms=$at"
+        }else{
+            $null=Wait-For 'blue picture single resumes actual decoded video' 3500 {(PlayLabel) -ceq 'playing' -and (Val) -ge 240}
+            Wait-Color 'G' 4500
+            $null=[WindowsReleaseDesktop]::ClickPicture($player,$appPid,1,'G',45)
+            $null=Wait-For 'green picture single pauses' 3000 {(PlayLabel) -ceq 'paused'}
+            Start-Sleep -Milliseconds 300
+            $at=Val
+            Assert-Stationary 'G' 900
+            $end=Val
+            if([Math]::Abs($at-$end) -gt 20 -or $at -lt 1700 -or $at -gt 5500){throw "Paused position did not stop in real green frame: $at -> $end"}
+            Write-Host "SINGLE_PICTURE role=candidate blue_start_to_green=yes paused_still_ms=$at->$end"
+        }
+        if(![WindowsReleaseDesktop]::SamePicture($original,[WindowsReleaseDesktop]::PictureGeometry($player,$appPid)) -or !(Get-Control $playerUi $button '全屏' $id)){throw 'Lone clicks changed window mode.'}
+        [WindowsReleaseDesktop]::Key($player,$appPid,0x38)
+        Wait-Color 'R' 3500
+        Start-Sleep -Milliseconds 350
+        $v0=Val
+        $interval=[WindowsReleaseDesktop]::MouseThreshold()
+        $gap=[Math]::Max(45,[int]($interval*.72))
+        $xy=[WindowsReleaseDesktop]::ClickPicture($player,$appPid,2,'R',$gap)
+        $null=Wait-For 'paused near-threshold double click enters fullscreen' 3500 {Get-Control $playerUi $button '退出全屏' $id}
+        Start-Sleep -Milliseconds ($interval+180)
+        $v1=Val
+        if(![WindowsReleaseDesktop]::ExactPrimaryClient([WindowsReleaseDesktop]::PictureGeometry($player,$appPid)) -or (PlayLabel) -cne 'paused' -or [Math]::Abs($v1-$v0) -gt 20 -or ![WindowsReleaseDesktop]::Color($player,$appPid,'R')){throw "Double click changed paused state or position $v0 -> $v1"}
+        $null=[WindowsReleaseDesktop]::ClickPicture($player,$appPid,2,'R',45)
+        $null=Wait-For 'second double click restores same paused owned window' 4000 {(PlayLabel) -ceq 'paused' -and (Get-Control $playerUi $button '全屏' $id) -and [WindowsReleaseDesktop]::SamePicture([WindowsReleaseDesktop]::PictureGeometry($player,$appPid),$original)}
+        Write-Host "PAUSED_DOUBLE role=$role os_ms=$interval between_clicks_ms=$gap position_ms=$v0->$v1 window_restored=yes"
+        # Now prove a double click on a PLAYING picture cannot pause it. Seek to 0 to leave sufficient media.
+        [WindowsReleaseDesktop]::SeekOwnedStart($player,$appPid); Wait-Color 'B' 3000
+        [WindowsReleaseDesktop]::Key($player,$appPid,0x4b)
+        $null=Wait-For 'real play state before playing double' 2000 {(PlayLabel) -ceq 'playing' -and (Val) -ge 120}
+        $v0=Val
+        $null=[WindowsReleaseDesktop]::ClickPicture($player,$appPid,2,'B',45)
+        $null=Wait-For 'true fullscreen after playing double' 3000 {((PlayLabel) -ceq 'playing') -and (Get-Control $playerUi $button '退出全屏' $id) -and [WindowsReleaseDesktop]::ExactPrimaryClient([WindowsReleaseDesktop]::PictureGeometry($player,$appPid))}
+        Wait-Color 'G' 3500
+        $v1=Val
+        if((PlayLabel) -cne 'playing' -or $v1-$v0 -lt 400){throw "Playing double did not advance to green: $v0 -> $v1."}
+        [WindowsReleaseDesktop]::EscapeFullscreen($player,$appPid)
+        $null=Wait-For 'real Escape restored original geometry and keyboard' 3000 {(PlayLabel) -ceq 'playing' -and [WindowsReleaseDesktop]::SamePicture([WindowsReleaseDesktop]::PictureGeometry($player,$appPid),$original) -and [WindowsReleaseDesktop]::OwnsLibraryKeyboard($player,$appPid)}
+        [WindowsReleaseDesktop]::Key($player,$appPid,0x4b)
+        $null=Wait-For 'paused for slider and menu negative' 2000 {(PlayLabel) -ceq 'paused'}
         [WindowsReleaseDesktop]::Key($player,$appPid,0x38)
         Wait-Color 'R' 3000
-        Start-Sleep -Milliseconds 300
-        $xy=[WindowsReleaseDesktop]::ClickRedPicture($player,$appPid,2)
-        Start-Sleep -Milliseconds ([WindowsReleaseDesktop]::SettleDouble())
-        $now=[WindowsReleaseDesktop]::PictureGeometry($player,$appPid)
-        $inFull=!!(Get-Control $playerUi $button '退出全屏' $id)
-        Write-Host "PICTURE_DOUBLE_MEASURE role=$role matrix=${w}x$h SHA=$env:CLOCK_SHA point=$xy before=$original after=$now single_play_state=$single full=$inFull"
-        if($role -ceq 'baseline'){
-            if($inFull -or ![WindowsReleaseDesktop]::SamePicture($now,$original)){throw 'Stock already responds by changing window geometry; reject this finding.'}
-        } else {
-            if(!$inFull -or ![WindowsReleaseDesktop]::ExactPrimaryClient($now)){throw 'Double click did not enter true display-filling fullscreen.'}
-            if(!(Get-Control $playerUi $button '播放' 'VioraLocalPlay') -or ![WindowsReleaseDesktop]::Color($player,$appPid,'R')){throw 'Double click changed playback instead of only toggling fullscreen.'}
-            $null=[WindowsReleaseDesktop]::ClickRedPicture($player,$appPid,2)
-            $null=Wait-For 'same paused restored picture after second double click' 4000 {
-                (Get-Control $playerUi $button '全屏' $id) -and (Get-Control $playerUi $button '播放' 'VioraLocalPlay') -and [WindowsReleaseDesktop]::SamePicture([WindowsReleaseDesktop]::PictureGeometry($player,$appPid),$original)
-            }
-            Start-Sleep -Milliseconds ([WindowsReleaseDesktop]::SettleDouble())
-            $null=[WindowsReleaseDesktop]::ClickRedPicture($player,$appPid,2)
-            $null=Wait-For 'fullscreen in the same HWND prior to real Escape' 3000 {Get-Control $playerUi $button '退出全屏' $id}
-            [WindowsReleaseDesktop]::EscapeFullscreen($player,$appPid)
-            $null=Wait-For 'same restored foreground local paused red picture after Escape' 4000 {
-                (Get-Control $playerUi $button '全屏' $id) -and [WindowsReleaseDesktop]::SamePicture([WindowsReleaseDesktop]::PictureGeometry($player,$appPid),$original) -and
-                [WindowsReleaseDesktop]::OwnsLibraryKeyboard($player,$appPid) -and [WindowsReleaseDesktop]::Color($player,$appPid,'R')
-            }
-        }
+        Start-Sleep -Milliseconds 350
+        Write-Host "PLAYING_DOUBLE role=$role blue_to_green_ms=$v0->$v1 esc_restored=yes"
         $slider=Get-Control $playerUi ([Windows.Automation.ControlType]::Slider) '播放进度' 'VioraLocalTimeline'
         if(!$slider -or $slider.Current.ProcessId -ne $appPid){throw 'Missing owned timeline control.'}
         $s=$slider.Current.BoundingRectangle
@@ -124,13 +148,13 @@ $before=@'
         }
         $menu=Wait-For 'actual disabled owned caption menu item' 3500 {Get-OwnedNoCaptions}
         if(!$menu){throw 'Missing caption menu negative control.'}
-        $null=[WindowsReleaseDesktop]::ClickRedPicture($player,$appPid,2)
+        $null=[WindowsReleaseDesktop]::ClickPicture($player,$appPid,2,'R',45)
         Start-Sleep -Milliseconds ([WindowsReleaseDesktop]::SettleDouble())
         if((Get-OwnedNoCaptions) -or !(Get-Control $playerUi $button '全屏' $id) -or !(Get-Control $playerUi $button '播放' 'VioraLocalPlay') -or ![WindowsReleaseDesktop]::SamePicture([WindowsReleaseDesktop]::PictureGeometry($player,$appPid),$original)){
             throw 'Menu light-dismiss leaked picture fullscreen or failed to dismiss.'
         }
         Write-Host "PICTURE_MENU role=$role owned_disabled_caption_row=yes dismissed=yes underlying_fullscreen=no"
-        Write-Output 'viora_picture_double_observed=passed'
+        Write-Output 'viora_single_and_double_picture_observed=passed'
 '@
 $methods=@'
     [DllImport("user32")] private static extern uint GetDoubleClickTime();
@@ -148,9 +172,11 @@ $methods=@'
         SendKey(w,pid,IntPtr.Zero,0x1b);
     }
     public static bool ExactPrimaryClient(int[] g) {return g.Length==4&&g[0]==0&&g[1]==0&&g[2]==GetSystemMetrics(0)&&g[3]==GetSystemMetrics(1);}
-    public static string ClickRedPicture(IntPtr window,int pid,int count)
+    public static void SeekOwnedStart(IntPtr w,int pid) {PictureGeometry(w,pid);SendKey(w,pid,IntPtr.Zero,0x30);}
+    public static int MouseThreshold() { return SettleDouble()-170; }
+    public static string ClickPicture(IntPtr window,int pid,int count,char expected,int gap)
     {
-        if(count!=1&&count!=2)throw new ArgumentOutOfRangeException("count");
+        if((count!=1&&count!=2)||(expected!='R'&&expected!='G'&&expected!='B')||gap<1||gap>=MouseThreshold())throw new ArgumentOutOfRangeException("gesture");
         var g=PictureGeometry(window,pid);
         int x=0,y=0; bool found=false;
         IntPtr dc=GetDC(IntPtr.Zero);
@@ -160,19 +186,19 @@ $methods=@'
             var tx=g[0]+g[2]*xp/100;var ty=g[1]+g[3]*yp/100;
             if(!OwnsLibraryPoint(window,pid,tx,ty))continue;
             uint c=GetPixel(dc,tx,ty);
-            if(c!=uint.MaxValue&&MatchesFixturePixel('R',c&255,(c>>8)&255,(c>>16)&255)){ x=tx;y=ty;found=true;break; }
+            if(c!=uint.MaxValue&&MatchesFixturePixel(expected,c&255,(c>>8)&255,(c>>16)&255)){ x=tx;y=ty;found=true;break; }
           } if(found)break; }
         }finally{ReleaseDC(IntPtr.Zero,dc);}
         if(!found)throw new InvalidOperationException("No verified red target among known frame locations.");
-        if(!OwnsLibraryPoint(window,pid,x,y)||!Color(window,pid,'R'))throw new InvalidOperationException("Expected owned red playing surface.");
+        if(!OwnsLibraryPoint(window,pid,x,y)||!Color(window,pid,expected))throw new InvalidOperationException("Expected owned red playing surface.");
         PointAtLibraryRow(window,pid,x,y);
         System.Threading.Thread.Sleep(100);
         dc=GetDC(IntPtr.Zero); uint px;
         if(dc==IntPtr.Zero)throw new InvalidOperationException("Cannot sample owned point.");
         try{px=GetPixel(dc,x,y);}finally{ReleaseDC(IntPtr.Zero,dc);}
-        if(!MatchesFixturePixel('R',px&255,(px>>8)&255,(px>>16)&255))throw new InvalidOperationException("Click point was not unobstructed decoded red picture.");
+        if(!MatchesFixturePixel(expected,px&255,(px>>8)&255,(px>>16)&255))throw new InvalidOperationException("Click point was not unobstructed decoded red picture.");
         ClickLibraryRow(window,pid,x,y);
-        if(count==2){System.Threading.Thread.Sleep(Math.Min(50,SettleDouble()/8));ClickLibraryRow(window,pid,x,y);}
+        if(count==2){System.Threading.Thread.Sleep(gap);ClickLibraryRow(window,pid,x,y);}
         return x+","+y;
     }
     [DllImport("user32")] private static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
@@ -226,7 +252,7 @@ try {
     } finally { Pop-Location }
     $smoke | Write-Output
     if($proofExit -eq 0) {
-        foreach($key in @('viora_winui_release_library_offline=passed','viora_picture_double_observed=passed')) {
+        foreach($key in @('viora_winui_release_library_offline=passed','viora_single_and_double_picture_observed=passed')) {
             if(@($smoke | Where-Object { $_ -ceq $key }).Count -ne 1) {throw "Missing unchanged or targeted strict marker: $key"}
         }
     }

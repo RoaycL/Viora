@@ -1,4 +1,4 @@
-name: Player picture double-click parity (ordinary Release)
+name: Single and double clicks on local video (ordinary Release)
 on:
   push:
     branches: ['native/proof-player-picture-double-a066e2c']
@@ -12,10 +12,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { w: 960, h: 540, kind: baseline, sha: 'a066e2c7eff932a668524974fe0588aeecb94ae2' }
-          - { w: 960, h: 540, kind: candidate, sha: '040060627b2bf99f89d7beabd0cb9334ce814829' }
-          - { w: 1600, h: 900, kind: baseline, sha: 'a066e2c7eff932a668524974fe0588aeecb94ae2' }
-          - { w: 1600, h: 900, kind: candidate, sha: '040060627b2bf99f89d7beabd0cb9334ce814829' }
+          - { w: 960, h: 540, kind: baseline, sha: '040060627b2bf99f89d7beabd0cb9334ce814829' }
+          - { w: 960, h: 540, kind: candidate, sha: '725d24aa8112cda567e2b8be1603a4d728ccfae5' }
+          - { w: 1600, h: 900, kind: baseline, sha: '040060627b2bf99f89d7beabd0cb9334ce814829' }
+          - { w: 1600, h: 900, kind: candidate, sha: '725d24aa8112cda567e2b8be1603a4d728ccfae5' }
     env:
       CLOCK_ROLE: ${{ matrix.kind }}
       CLOCK_SHA: ${{ matrix.sha }}
@@ -76,7 +76,7 @@ jobs:
               if($null -ne $resolution){ Set-DisplayResolution -Width 1920 -Height 1080 -Force | Out-Host; Start-Sleep -Seconds 1 }
           }
           Write-Host "Hosted desktop: $([Windows.Forms.Screen]::PrimaryScreen.Bounds); required client $($env:VIORA_PROOF_W)x$($env:VIORA_PROOF_H)"
-      - name: Observe actual picture double click, surface ownership and fullscreen restoration
+      - name: Verify single-click play and pause, double-click window and input isolation
         shell: pwsh
         env:
           VIORA_STAGE_TREE_SHA: ${{ steps.stage.outputs.tree_sha }}
