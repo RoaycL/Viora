@@ -86,7 +86,7 @@ internal sealed partial class ShellWindow
         if (openHomeDraft)
             handoff = WatchHomeDraftMount(add, section, IsCurrent, () => Edit(null, add, homeOrigin: true));
 
-        async Task Load(Guid? select = null, string? feedback = null)
+        async Task Load(Guid? select = null, string? feedback = null, bool orderSaved = false)
         {
             add.IsEnabled = false;
             try
@@ -103,8 +103,9 @@ internal sealed partial class ShellWindow
                     : feedback ?? (accountPage.HasAccount ? "已登录本页会话，可查看媒体库。" : "草稿仅保存在本机，不连接服务器。");
                 add.IsEnabled = drafts.Count < ProviderDraftStore.Capacity;
                 Button? selected = null;
-                foreach (var draft in drafts)
+                for (int i = 0; i < drafts.Count; i++)
                 {
+                    var draft = drafts[i];
                     var button = new Button
                     {
                         Tag = draft,
@@ -113,6 +114,32 @@ internal sealed partial class ShellWindow
                     };
                     Paint(button, draft);
                     button.Click += async (_, _) => await Edit(draft, button);
+                    var menu = new MenuFlyout();
+                    var edit = new MenuFlyoutItem { Text = "编辑", FontFamily = BodyFont };
+                    edit.Click += async (_, _) => await Edit(draft, button);
+                    menu.Items.Add(edit);
+                    void AddMove(string label, ProviderDraft adjacent, int step)
+                    {
+                        var move = new MenuFlyoutItem { Text = label, FontFamily = BodyFont };
+                        move.Click += async (_, _) =>
+                        {
+                            if (_draftDialogOpen || !IsCurrent() || !items.Children.Contains(button)) return;
+                            _draftDialogOpen = true;
+                            try
+                            {
+                                bool saved = false;
+                                try { await Task.Run(() => _providerDrafts.MoveAdjacent(draft, adjacent, step)); saved = true; }
+                                catch (Exception error) when (DraftFailure(error)) { }
+                                if (IsCurrent()) await Load(draft.Id, saved ? "已调整草稿顺序。" :
+                                    "未调整顺序。草稿可能已变更，或文件暂时无法写入。", orderSaved: saved);
+                            }
+                            finally { _draftDialogOpen = false; }
+                        };
+                        menu.Items.Add(move);
+                    }
+                    if (i > 0) AddMove("向前移动", drafts[i - 1], -1);
+                    if (i + 1 < drafts.Count) AddMove("向后移动", drafts[i + 1], 1);
+                    button.ContextFlyout = menu;
                     items.Children.Add(button);
                     if (draft.Id == select) selected = button;
                 }
@@ -153,7 +180,8 @@ internal sealed partial class ShellWindow
                 _fullLibraryDraft = null;
                 items.Children.Clear();
                 showDraftCount(null);
-                status.Text = "无法读取服务器草稿，未修改原文件。请检查应用数据目录后重新进入资源库。";
+                status.Text = orderSaved ? "草稿顺序已保存，但无法重新读取。请重新进入资源库。" :
+                    "无法读取服务器草稿，未修改原文件。请检查应用数据目录后重新进入资源库。";
             }
         }
 

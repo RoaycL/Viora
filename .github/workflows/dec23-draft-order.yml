@@ -1,0 +1,135 @@
+name: Offline Library draft order and legacy menu
+on:
+  push:
+    branches: [proof/dec23-draft-order]
+permissions:
+  contents: read
+jobs:
+  draft-order:
+    if: github.repository == 'RoaycL/Viora' && github.ref == 'refs/heads/proof/dec23-draft-order' && github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [baseline, candidate]
+        width: [960, 1600]
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      VIORA_DRAFT_FOCUS_PROOF: ${{ matrix.lane }}
+      VIORA_WIDTH: ${{ matrix.width }}
+      VIORA_FOCUS_PRODUCT: ${{ matrix.lane == 'candidate' && github.sha || 'afdeac2772f9f805ae89e277335fca4c11d9a672' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.lane == 'candidate' && github.sha || 'afdeac2772f9f805ae89e277335fca4c11d9a672' }}
+          path: winui-candidate
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 89a1c444da4b35748e3f425773a04c6bb934c3f2
+          path: library-tools
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Compile exact ordinary Windows Release candidate
+        id: stage
+        shell: pwsh
+        working-directory: winui-candidate
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
+              (git rev-parse HEAD).Trim() -cne $env:VIORA_FOCUS_PRODUCT -or
+              @(git status --porcelain).Count -ne 0) { throw 'Expected unmodified exact candidate.' }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = Join-Path $env:RUNNER_TEMP 'viora-native'
+          if (Test-Path -LiteralPath $out) { throw 'Expected new temporary output.' }
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/native/verify_artifact.py windows $out --require-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = dotnet run --file scripts/native/VerifyWindowsStage.cs -- $out 1.0.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ($report -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
+          if ($stage.configuration -cne 'Release' -or $stage.architecture -cne 'win-x64' -or
+              $stage.tree_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Unverified staged Windows candidate.' }
+          "tree_sha256=$($stage.tree_sha256)" >> $env:GITHUB_OUTPUT
+      - name: Exercise the actual store comparer and framework menu on a clean desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $env:PROOF_ROOT=(Get-Location).Path
+          if ($env:VIORA_DRAFT_FOCUS_PROOF -ceq 'candidate') {
+            dotnet run --file winui-candidate/native/windows/tests/VerifyProviderDrafts.cs -- "$env:RUNNER_TEMP/viora-native/viora_core.dll"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $p=Join-Path $env:RUNNER_TEMP 'viora-draft-order.ps1'
+          Set-Content -LiteralPath $p -Value (Get-Content .github/proofs/DraftOrder.ps1 -Raw) -Encoding utf8BOM
+          powershell.exe -NoProfile -NonInteractive -Sta -File $p | Tee-Object -Variable evidence
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $marker="ORDER_UI_PASS " + $env:VIORA_DRAFT_FOCUS_PROOF + " " + $env:VIORA_WIDTH
+          if (@($evidence | Where-Object { $_ -ceq $marker }).Count -ne 1) { throw 'Missing exact order UI marker' }
+  legacy:
+    if: >-
+      github.repository == 'RoaycL/Viora' &&
+      github.ref == 'refs/heads/proof/dec23-draft-order' &&
+      github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 28
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: bff4dbf6e10d79bee4f220e919477af76dce3feb
+          path: legacy-reference
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 89a1c444da4b35748e3f425773a04c6bb934c3f2
+          path: helpers
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.7'
+          channel: stable
+          cache: false
+      - name: Prepare old production renderer with an offline synthetic startup only
+        shell: pwsh
+        run: |
+          $env:PROOF_ROOT=(Get-Location).Path
+          $p=Join-Path $env:RUNNER_TEMP 'viora-old-order.ps1'
+          Set-Content -LiteralPath $p -Value (Get-Content .github/proofs/OldOrder.ps1 -Raw) -Encoding utf8BOM
+          & $p -Phase PrepareLegacy
+      - name: Build Flutter v0.17.8 hosted Release evidence entry
+        shell: pwsh
+        working-directory: legacy-reference
+        run: |
+          flutter pub get --enforce-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          flutter build windows --release --no-pub --target lib/ci_owned_empty_library.dart
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Observe the old actual keyboard and secondary-button menu at both sizes
+        shell: pwsh
+        run: |
+          $env:PROOF_ROOT=(Get-Location).Path
+          $p=Join-Path $env:RUNNER_TEMP 'viora-old-order.ps1'
+          powershell.exe -NoProfile -NonInteractive -Sta -File $p -Phase Capture | Tee-Object -Variable proof
+          if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+          foreach ($width in @(960,1600)) {
+            if (@($proof | Where-Object { $_ -ceq "OLD_ORDER_PASS $width" }).Count -ne 1){throw 'Incomplete original renderer evidence.'}
+          }

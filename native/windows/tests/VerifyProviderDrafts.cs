@@ -88,6 +88,36 @@ try
         "single confirmation removes exact row+route only");
     byte[] afterDeleteIndex = File.ReadAllBytes(lifePath);
 
+    // Same display name AND provider; move must use identity, never display text.
+    var orderPath = Path.Combine(root.FullName, "order.bin");
+    var order = new ProviderDraftStore(orderPath);
+    var one = order.Save(null, DraftProvider.Emby, "重复");
+    var two = order.Save(null, DraftProvider.Emby, "重复");
+    var three = order.Save(null, DraftProvider.Jellyfin, "第三");
+    order.SaveLine(two, null, lan);
+    var lineBytes = File.ReadAllBytes(orderPath + "." + two.Id.ToString("N") + ".line");
+    var firstOrder = File.ReadAllBytes(orderPath);
+    order.MoveAdjacent(two, one, -1);
+    Check(new ProviderDraftStore(orderPath).Read().SequenceEqual([two, one, three]), "identical drafts move and reopen by ID");
+    var alternateOrder = File.ReadAllBytes(orderPath);
+    Reject<IOException>(() => order.MoveAdjacent(two, one, -1));
+    Reject<IOException>(() => order.MoveAdjacent(two, three, 1));
+    Reject<ArgumentOutOfRangeException>(() => order.MoveAdjacent(one, two, 0));
+    using (File.Open(orderPath + ".lock", FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        Reject<IOException>(() => order.MoveAdjacent(two, one, 1));
+    Check(File.ReadAllBytes(orderPath).SequenceEqual(alternateOrder), "stale pair, invalid direction or lock must not write");
+    order.MoveAdjacent(two, one, 1);
+    Check(File.ReadAllBytes(orderPath).SequenceEqual(firstOrder), "roundtrip preserves exact old VPD1 bytes");
+    var thirdEdit = order.Save(three, three.Provider, "来自另一窗口");
+    order.MoveAdjacent(two, one, -1);
+    var concurrent = File.ReadAllBytes(orderPath);
+    Reject<IOException>(() => order.MoveAdjacent(one, three, 1)); // neighbour label changed
+    Reject<IOException>(() => order.MoveAdjacent(three, one, -1)); // source label changed
+    Check(order.Read().SequenceEqual([two, one, thirdEdit]) && concurrent.SequenceEqual(File.ReadAllBytes(orderPath)),
+        "unrelated edit preserved, changed source/neighbour rejected");
+    Check(order.ReadLine(two) == lan && lineBytes.SequenceEqual(File.ReadAllBytes(orderPath + "." + two.Id.ToString("N") + ".line")),
+        "sidecar bytes and owner independent of order");
+
     // An older VPD1 preview never knew the line file. Its deletion must not
     // attach old addresses by name, and no background scan erases old sidecars.
     File.WriteAllBytes(chosenFile, oldLine);

@@ -99,6 +99,20 @@ internal sealed partial class ProviderDraftStore(string path)
         return draft;
     }
 
+    // An operation targets these two exact adjacent records, not two indexes or names.
+    // Re-read under the existing VPD1 writer lock so unrelated edits survive.
+    public void MoveAdjacent(ProviderDraft source, ProviderDraft neighbour, int step)
+    {
+        if (step is not (-1 or 1)) throw new ArgumentOutOfRangeException(nameof(step));
+        using var gate = File.Open(path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        var records = Read();
+        int from = records.IndexOf(source), to = from + step;
+        if (from < 0 || to < 0 || to >= records.Count || records[to] != neighbour)
+            throw new IOException("Draft or adjacent record changed; order not saved.");
+        (records[from], records[to]) = (records[to], records[from]);
+        Write(records);
+    }
+
     // Capture the exact owner + line shown to the user; the write rechecks both
     // under the same lock shared with older VPD1 editors.
     public DraftLine? ReadRemovalLine(ProviderDraft owner)
