@@ -8,7 +8,7 @@ if($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-host
   $env:GITHUB_JOB -cne 'windows-library-proof' -or $env:VIORA_DRAFT_FOCUS_PROOF -notin @('candidate','baseline') -or
   $PSVersionTable.PSEdition -cne 'Desktop' -or -not [Environment]::UserInteractive -or
   [Diagnostics.Process]::GetCurrentProcess().SessionId -le 0){throw 'Disposable hosted desktop only.'}
-$nativeSha='025c73cd7eae1d6cfbe325204dddacde7de08b34'
+$nativeSha='97ea9e1331681987e3c4a4e1785eaa92c2871a9c'
 $base=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 $nativeCheckout=(Resolve-Path -LiteralPath (Join-Path $base 'winui-candidate')).Path
 if((git -C $nativeCheckout rev-parse HEAD).Trim() -cne $nativeSha -or @(git -C $nativeCheckout diff --name-only).Count -ne 0) {
