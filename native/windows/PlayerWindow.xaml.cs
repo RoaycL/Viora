@@ -65,13 +65,16 @@ public sealed partial class PlayerWindow : Window
         // Only the decoded picture owns this gesture. Header, timeline, dialogs and the
         // optional Windows transport keep their own input and never bubble through Video.
         Video.IsDoubleTapEnabled = true;
+        Video.AddHandler(UIElement.TappedEvent, new TappedEventHandler(OnPictureTapped), true);
         Video.AddHandler(UIElement.DoubleTappedEvent, new DoubleTappedEventHandler((_, e) =>
         {
-            if (!HasLocalOverlay || _useSystemTransport || Video.IsFullWindow || _closed || _asking ||
-                _openChromeMenus != 0 || !OpenButton.IsEnabled || _progress is not { Started: true }) return;
+            CancelPictureTap();
+            if (!CanUsePictureGesture) return;
             e.Handled = true;
             HandleWindowKey(VirtualKey.F, repeat: false);
         }), true);
+        Video.LostFocus += (_, _) => CancelPictureTap();
+        Activated += (_, e) => { if (e.WindowActivationState == WindowActivationState.Deactivated) CancelPictureTap(); };
         // A direct transport-bar drag wins over an uncommitted keyboard preview.
         Video.AddHandler(UIElement.PointerPressedEvent,
             new PointerEventHandler((_, _) => CancelPreview()), true);
@@ -572,6 +575,45 @@ public sealed partial class PlayerWindow : Window
     private static bool Down(VirtualKey key) =>
         (InputKeyboardSource.GetKeyStateForCurrentThread(key) & CoreVirtualKeyStates.Down) != 0;
 
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _pictureTap;
+
+    private bool CanUsePictureGesture => HasLocalOverlay && !_useSystemTransport && !Video.IsFullWindow &&
+        !_closed && !_asking && _timelineWindowActive && _openChromeMenus == 0 &&
+        OpenButton.IsEnabled && _progress is { Started: true };
+
+    private void CancelPictureTap()
+    {
+        _pictureTap?.Stop();
+        _pictureTap = null;
+    }
+
+    private void OnPictureTapped(object sender, TappedRoutedEventArgs e)
+    {
+        // Mouse double-clicks emit Tapped first. Defer only this mouse action using the user's
+        // Windows setting; the timer is one-shot and never wakes an idle or playing window.
+        if (e.PointerDeviceType != PointerDeviceType.Mouse || !CanUsePictureGesture || _player is not { } owner ||
+            !Video.Focus(FocusState.Pointer)) return;
+        e.Handled = true;
+        if (_pictureTap is not null)
+        {
+            // A second Tapped, rather than DoubleTapped, is a separate single click.
+            CancelPictureTap();
+            ToggleLocalPlayback();
+        }
+        var timer = _pictureTap = DispatcherQueue.CreateTimer();
+        timer.Interval = TimeSpan.FromMilliseconds(new Windows.UI.ViewManagement.UISettings().DoubleClickTime);
+        timer.IsRepeating = false;
+        timer.Tick += (_, _) =>
+        {
+            if (!ReferenceEquals(_pictureTap, timer)) return;
+            _pictureTap = null;
+            if (CanUsePictureGesture && ReferenceEquals(_player, owner) && Video.XamlRoot is { } root &&
+                ReferenceEquals(FocusManager.GetFocusedElement(root), Video))
+                ToggleLocalPlayback();
+        };
+        timer.Start();
+    }
+
     private void HandleWindowKey(VirtualKey key, bool repeat)
     {
         // Keep a held Escape from closing the file after it exits full-window mode.
@@ -643,6 +685,7 @@ public sealed partial class PlayerWindow : Window
     {
         // Let the active XAML menu own Escape, arrows and Enter. The root
         // playback shortcuts must not close or seek the movie underneath it.
+        CancelPictureTap();
         if (_asking || _closed || e.Handled || _openChromeMenus != 0) return;
         bool repeat = e.KeyStatus.WasKeyDown;
         var key = e.Key;
@@ -791,6 +834,7 @@ public sealed partial class PlayerWindow : Window
 
     private void Stop(bool ended = false)
     {
+        CancelPictureTap();
         CancelPreview();
         _seekTimer = null;
 #if DEBUG
