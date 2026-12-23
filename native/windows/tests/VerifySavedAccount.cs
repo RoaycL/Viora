@@ -323,8 +323,30 @@ try {
                 Check((await r.Read()).SequenceEqual(expectedIds) && r.RawNext==-1,"provider ignored cap: check exact local mask and order");
                 await Reject(()=>r.Read(),Reason.EndOfList);
             }
-            {var r=R(12,0);Reply(0,"PG",RPage(0,2,("a","NR"),("b",null)));
-             Check((await r.Read()).SequenceEqual(new[]{"a","b"}),"explicit unclassified setting");}
+            foreach(var block in new[]{0,1}){
+                var r=R(12,block);
+                Reply(0,"PG",RPage(0,17,("a","nR"),("b",null),("c","  "),("d","uNrAtEd"),("e","NOT RATED"),
+                    ("adult","tV-mA-L"),("described","R RESTRICTED"),("unknown","未识别"),("wide","ＮＲ"),("region","XX-G"),
+                    ("known","uS-g"),("over","dE-16"),("usdesc","US-TV-MA-L"),("f","NOTRATED"),("jpm","JP-M"),("gbm","GB-M"),("fsk","de-FSK-6")));
+                Check((await r.Read()).SequenceEqual(block==0?new[]{"a","b","c","d","e","known","f","fsk"}:new[]{"known","fsk"}) &&
+                    r.RawNext==-1,"distinguish explicit unrated from unknown, decorated adult, or confusable on both policies");
+                var oldest=R(16,block);Reply(0,"PG-13",RPage(0,4,("m","M"),("local","JP-M"),("gb","GB-M"),("badregion","XX-M")));
+                Check((await oldest.Read()).Length==0 && oldest.RawNext==-1,"ambiguous regional M cannot become admitted at age 16");
+                string firstGood=RPage(0,2,("first","G"),("second",null));
+                foreach(var badProperty in new[]{firstGood.Replace(",\"OfficialRating\":null",""),
+                        firstGood.Replace("\"OfficialRating\":null","\"offical_rating\":null"),
+                        firstGood.Replace("\"OfficialRating\":null","\"officialrating\":null"),
+                        firstGood.Replace("\"OfficialRating\":null","\"OfficialRating\":{}"),
+                        firstGood.Replace("\"OfficialRating\":null","\"OfficialRating\":null,\"OfficialRating\":null")}) {
+                    Check(badProperty!=firstGood,"synthetic field mutation must change response");
+                    r=R(12,block);Reply(0,"PG",badProperty);await Reject(()=>r.Read(),Reason.InvalidReply);
+                    Check(r.RawNext==0,"missing, ambiguous, nonexact or wrong form cannot commit a partial page");
+                }
+                foreach(var badRating in new[]{"PG-13 / R","TV-MA 2","Ｇ７"}){
+                    r=R(12,block);Reply(0,"PG",RPage(0,2,("before","G"),("malformed",badRating)));
+                    await Reject(()=>r.Read(),Reason.InvalidReply);Check(r.RawNext==0,"malformed after safe row commits nothing");
+                }
+            }
             {var r=R(12,1);Reply(0,"PG",RPage(0,2,("again","R")));Check((await r.Read()).Length==0 && r.RawNext==1,"keep hidden raw identity");
              Reply(1,"PG",RPage(1,2,("again","G")));await Reject(()=>r.Read(),Reason.InvalidReply);
              Check(r.RawNext==1,"reject cross-page raw duplicate before advancing");await Reject(()=>r.Read(),Reason.Changed);}
@@ -454,7 +476,7 @@ try {
     wire.Verify();otherPort.Verify();redir.Verify();oldCert.Verify();badHost.Verify();
     Check(files.Count+1==Directory.GetFiles(tmp.FullName).Length && files.All(pair=>File.ReadAllBytes(pair.Key).AsSpan().SequenceEqual(pair.Value)),
         "source/index unchanged, no password or token file");
-    Console.WriteLine("RESTRICTED_RAW_PAGE_PASS: two owned TLS providers, caps G/PG/PG-13, raw offsets, local masks, hidden duplicate rejection and revocation; no product authority");
+    Console.WriteLine("RESTRICTED_RAW_PAGE_PASS: two owned TLS providers, caps G/PG/PG-13, raw offsets, local masks, hidden duplicate rejection, explicit unrated versus unknown, and revocation; no product authority");
     Console.WriteLine("VISIT_OWNERSHIP_PASS: late same-account close and stale or denied item selection preserve the newer owned read");
     Console.WriteLine("VIEWS_TERMINAL_RETURN_PASS: 401/403 exact second source, close-before-reconcile, canceled and timed-out reads, same-source relogin generation");
     Console.WriteLine("SAVED_ACCOUNT_CONTRACT_PASS: explicit Rust-planned Emby/Jellyfin POST, synthetic HTTPS only, typed errors, no automatic requests, cancel/switch/logout/changed source, stable scoped Unicode device identity, authenticated filtered libraries and explicitly policy-scoped item pages, no durable secrets");

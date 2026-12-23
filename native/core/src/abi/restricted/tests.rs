@@ -123,7 +123,7 @@ fn restricted_ratings_keep_unknown_separate_from_malformed() {
         Some("TV-y7-fv"),
     ]);
     assert_eq!(page(12, 1, 0, -1, 8, 8, &raw).unwrap()[8], 0b10100000);
-    assert_eq!(page(12, 0, 0, -1, 8, 8, &raw).unwrap()[8], 0b10101111);
+    assert_eq!(page(12, 0, 0, -1, 8, 8, &raw).unwrap()[8], 0b10100111);
     for s in ["rating2of18", "PG\u{0}", "123", "DE-17/6"] {
         assert!(page(12, 0, 0, -1, 1, 1, &encoded(&[Some(s)])).is_none());
     }
@@ -134,6 +134,64 @@ fn restricted_ratings_keep_unknown_separate_from_malformed() {
     assert_eq!(full[8..16], u64::MAX.to_le_bytes());
     assert_eq!(full[16..24], ((1u64 << 36) - 1).to_le_bytes());
 }
+#[test]
+fn explicit_unrated_is_not_unknown_or_decorated() {
+    let rows = encoded(&[
+        None,
+        Some("   "),
+        Some(" nr "),
+        Some("UnRaTeD"),
+        Some("not rated"),
+        Some("TV-MA-L"),
+        Some("R RESTRICTED"),
+        Some("未识别"),
+        Some("ＮＲ"),
+        Some("N R"),
+        Some("XX-G"),
+        Some("ｇ"),
+        Some("N\u{200b}R"),
+        Some("\u{a0}"),
+        Some("uS-g"),
+        Some("GB-PG"),
+        Some("jp-R18+"),
+        Some("DE-16"),
+        Some("NOTRATED"),
+        Some("US-TV-MA-L"),
+        Some("JP-M"),
+        Some("DE-M"),
+        Some("GB-M"),
+        Some("US-M"),
+        Some("M"),
+        Some("DE-FSK-6"),
+        Some("JP-PG12"),
+    ]);
+    for block in [0, 1] {
+        let result = page(12, block, 0, -1, 27, 27, &rows).unwrap();
+        let bits = u64::from_le_bytes(result[8..16].try_into().unwrap());
+        assert_eq!(
+            bits,
+            (1 << 14)
+                | (1 << 15)
+                | (1 << 25)
+                | (1 << 26)
+                | if block == 0 { (1 << 18) | 31 } else { 0 }
+        );
+        assert_eq!(result[4..8], (-1i32).to_le_bytes());
+        let names = encoded(&[
+            Some("M"),
+            Some("JP-M"),
+            Some("DE-M"),
+            Some("GB-M"),
+            Some("US-M"),
+            Some("XX-M"),
+        ]);
+        assert_eq!(page(16, block, 0, -1, 6, 6, &names).unwrap()[8..], [0; 16]);
+        for mixed in ["PG-13 / R", "TV-MA 2", "Ｇ７", "rating2of18", "XX-2G"] {
+            assert!(page(12, block, 0, -1, 1, 1, &encoded(&[Some(mixed)])).is_none());
+        }
+    }
+}
+
 #[test]
 fn restricted_page_abi_failures_erase_stale_results_not_canaries() {
     for (v, a, block, n, payload) in [

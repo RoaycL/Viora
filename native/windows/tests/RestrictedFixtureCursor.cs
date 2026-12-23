@@ -88,17 +88,20 @@ internal sealed partial class NativeSavedAccount
                     var id=item.GetProperty("Id").GetString();
                     if(string.IsNullOrWhiteSpace(id)||id.Trim()!=id||Utf8.GetByteCount(id)>256||id.Any(char.IsControl)||!distinct.Add(id) ||
                         item.GetProperty("Type").GetString() is not ("Movie" or "Series"))throw new Failure(Reason.InvalidReply);
-                    all.Add(id);byte[]? bytes=null;
+                    all.Add(id);byte[]? bytes=null;bool sawRating=false;
                     foreach(var pair in item.EnumerateObject()) {
                         // Reject case-confusable rating properties rather than treating a typo as absent.
                         if(!pair.Name.Equals("OfficialRating",StringComparison.OrdinalIgnoreCase))continue;
-                        if(pair.Name!="OfficialRating")throw new Failure(Reason.InvalidReply);
+                        if(pair.Name!="OfficialRating" || sawRating)throw new Failure(Reason.InvalidReply);
+                        sawRating=true;
                         if(pair.Value.ValueKind==JsonValueKind.Null)continue;
                         if(pair.Value.ValueKind!=JsonValueKind.String)throw new Failure(Reason.InvalidReply);
                         var rating=pair.Value.GetString()!;
                         if(Utf8.GetByteCount(rating)>256)throw new Failure(Reason.InvalidReply);
                         bytes=Utf8.GetBytes(rating);
                     }
+                    // This fixture contract requires an explicit property, including for null.
+                    if(!sawRating)throw new Failure(Reason.InvalidReply);
                     int len=bytes?.Length??65535;
                     ratings.WriteByte((byte)len);ratings.WriteByte((byte)(len>>8));
                     if(bytes is not null)ratings.Write(bytes);

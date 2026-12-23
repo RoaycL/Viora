@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
         with:
@@ -29,7 +29,8 @@ jobs:
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(git rev-parse HEAD)" = "$PRODUCT"
           test -z "$(git status --porcelain)"
-          test "$(git log -1 --format=%P)" = f6ef30dec368d7bb222b951e5328e201b1acd039
+          test "$(git log -1 --format=%P)" = ee5187552bea4a5c1ca9601a623830d5b7343084
+          test "$(git rev-parse HEAD~2)" = f6ef30dec368d7bb222b951e5328e201b1acd039
           git diff --exit-code f6ef30dec368d7bb222b951e5328e201b1acd039 HEAD -- native/windows/ ':(exclude)native/windows/tests/**'
           rustup toolchain install 1.100.1 --profile minimal --component rustfmt
           cargo +1.100.1 fmt --manifest-path native/core/Cargo.toml --all -- --check
@@ -38,10 +39,10 @@ jobs:
           import re,sys
           summary=re.findall(r'^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;',open(sys.argv[1]).read(),re.M)
           totals=tuple(sum(map(int,v)) for v in zip(*summary))
-          if totals!=(86,0,1,0,0):raise SystemExit("Expected original 82 plus 4 new Rust passes, 1 explicitly ignored, zero failures")
-          print("RUST_RESTRICTED=86 passed / 1 ignored")
+          if totals!=(87,0,1,0,0):raise SystemExit("Expected original 82 plus 5 new Rust passes, 1 explicitly ignored, zero failures")
+          print("RUST_RESTRICTED=87 passed / 1 ignored")
           PY
-          for t in restricted_targets_are_exact_and_never_downgrade restricted_raw_cursor_is_independent_of_visible_rows restricted_ratings_keep_unknown_separate_from_malformed restricted_page_abi_failures_erase_stale_results_not_canaries; do grep -Fq "$t ... ok" "$RUNNER_TEMP/viora-rust-tests.log"; done
+          for t in restricted_targets_are_exact_and_never_downgrade restricted_raw_cursor_is_independent_of_visible_rows restricted_ratings_keep_unknown_separate_from_malformed restricted_page_abi_failures_erase_stale_results_not_canaries explicit_unrated_is_not_unknown_or_decorated; do grep -Fq "$t ... ok" "$RUNNER_TEMP/viora-rust-tests.log"; done
           cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
       - name: Exercise explicit saved-source sessions with temporary process trust
         shell: bash

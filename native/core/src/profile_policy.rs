@@ -318,22 +318,64 @@ pub(crate) fn restricted_visible(
     if input.len() > 256 || input.chars().any(char::is_control) {
         return Err(());
     }
-    let text = normalized(input);
-    let r = without_region(&text);
-    let min = if let Some(min) = named_age(r) {
-        min
-    } else {
-        let raw = r.strip_prefix("FSK-").unwrap_or(r);
-        let numeric = raw.strip_suffix('+').unwrap_or(raw);
-        if (1..=2).contains(&numeric.len()) && numeric.bytes().all(|b| b.is_ascii_digit()) {
-            numeric.parse::<u8>().map_err(|_| ())?
-        } else if text.chars().any(char::is_numeric) {
-            return Err(());
-        } else {
-            return Ok(!block_unrated);
+    // A provider-supplied nonempty label is not an explicit "unrated" declaration.
+    // Fold ASCII case only, and trim outer ASCII spaces, not arbitrary invisible
+    // Unicode or embedded characters. Unknown classifications are never low ratings.
+    let text = input.trim_matches(' ').to_ascii_uppercase();
+    if matches!(
+        text.as_str(),
+        "" | "NR" | "UNRATED" | "NOT RATED" | "NOTRATED"
+    ) {
+        return Ok(!block_unrated);
+    }
+    // A namespace is not interchangeable with the unqualified vocabulary: in
+    // particular a regional "M" must never inherit a guessed minimum age.
+    let regional = text.split_once('-').filter(|(region, _)| {
+        region.len() == 2
+            && region.bytes().all(|b| b.is_ascii_uppercase())
+            && !matches!(*region, "TV" | "PG" | "NC")
+    });
+    let min = if let Some((region, code)) = regional {
+        match (region, code) {
+            (
+                "US",
+                "G" | "PG" | "PG-13" | "R" | "NC-17" | "TV-Y" | "TV-Y7" | "TV-Y7-FV" | "TV-G"
+                | "TV-PG" | "TV-14" | "TV-MA",
+            ) => named_age(code),
+            ("GB", "U" | "PG") => named_age(code),
+            ("GB", "12") => Some(12),
+            ("GB", "15") => Some(15),
+            ("GB", "18") => Some(18),
+            ("DE", _) => match code.strip_prefix("FSK-").unwrap_or(code) {
+                "0" => Some(0),
+                "6" => Some(6),
+                "12" => Some(12),
+                "16" => Some(16),
+                "18" => Some(18),
+                _ => None,
+            },
+            ("JP", "G") => Some(0),
+            ("JP", "PG12") => Some(12),
+            ("JP", "R15+") => Some(15),
+            ("JP", "R18+") => Some(18),
+            _ => None,
         }
+    } else if text == "M" {
+        None
+    } else {
+        named_age(&text).or_else(|| {
+            let raw = text.strip_prefix("FSK-").unwrap_or(&text);
+            let numeric = raw.strip_suffix('+').unwrap_or(raw);
+            ((1..=2).contains(&numeric.len()) && numeric.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| numeric.parse::<u8>().ok())
+                .flatten()
+        })
     };
-    Ok(min <= age)
+    match min {
+        Some(value) => Ok(value <= age),
+        None if text.chars().any(char::is_numeric) => Err(()),
+        None => Ok(false),
+    }
 }
 
 #[cfg(test)]
