@@ -50,7 +50,7 @@ $before=@'
             Write-Host "INPUT_STATE $case name=$(PlayLabel) pos=$(Val) diagnostic_only=yes"
         }
         $original=[WindowsReleaseDesktop]::PictureGeometry($player,$appPid)
-        foreach($case in @('plainMouseKey','plainKeyMouse','spacedMouseKey','spacedKeyMouse','markedMouseKey','markedKeyMouse','double')){
+        foreach($case in @('plainMouseKey','plainKeyMouse','spacedMouseKey','spacedKeyMouse','markedMouseKey','markedKeyMouse','tieMouseKey','tieKeyMouse','double')){
             if((PlayLabel) -ceq 'playing'){[WindowsReleaseDesktop]::Key($player,$appPid,0x4b);$null=Wait-For 'paused for new timestamp group' 2000 {(PlayLabel) -ceq 'paused'}}
             [WindowsReleaseDesktop]::SeekOwnedStart($player,$appPid);Wait-Color 'B' 3500
             $null=Wait-For 'blue stationary origin' 2000 {(PlayLabel) -ceq 'paused' -and (Val) -lt 80}
@@ -128,7 +128,7 @@ $methods=@'
             unchecked((int)(0x80000001u-0x7ffffffeu))==3 && unchecked((int)(17u-17u))==0;
     }
     public static string PairStamp(IntPtr w,int pid,string name){
-        if(name!="plainMouseKey"&&name!="plainKeyMouse"&&name!="spacedMouseKey"&&name!="spacedKeyMouse"&&name!="markedMouseKey"&&name!="markedKeyMouse")throw new ArgumentException("Unknown fixed pair.");
+        if(name!="plainMouseKey"&&name!="plainKeyMouse"&&name!="spacedMouseKey"&&name!="spacedKeyMouse"&&name!="markedMouseKey"&&name!="markedKeyMouse"&&name!="tieMouseKey"&&name!="tieKeyMouse")throw new ArgumentException("Unknown fixed pair.");
         var pt=PreparePicture(w,pid,'B');var x=pt[0];var y=pt[1];
         bool keyFirst=name.EndsWith("KeyMouse",StringComparison.Ordinal), marked=name.StartsWith("marked",StringComparison.Ordinal), spaced=name.StartsWith("spaced",StringComparison.Ordinal);
         var ticket=""; uint first=unchecked((uint)(GetTickCount64()-173)),second=unchecked(first+47u);
@@ -137,7 +137,7 @@ $methods=@'
             if(i==1&&spaced)System.Threading.Thread.Sleep(45);
             Point cursor;if(!GetCursorPos(out cursor)||cursor.X!=x||cursor.Y!=y||!OwnsLibraryPoint(w,pid,x,y)||!OwnsLibraryKeyboard(w,pid)||Title(w)!="Viora · 本地播放预览"||!InputDesktopReady())throw new InvalidOperationException("Input not owned.");
             foreach(int k in new[]{1,0x4b,0x10,0x11,0x12,0x5b,0x5c})if(GetAsyncKeyState(k)<0)throw new InvalidOperationException("Held key or button.");
-            uint stamp=marked?(i==0?first:second):0;
+            uint stamp=name.StartsWith("tie",StringComparison.Ordinal)?first:(marked?(i==0?first:second):0);
             var pair=key?new[]{KeyboardInput(0x4b,false),KeyboardInput(0x4b,true)}:new[]{new Input{Data=new InputData{Mouse=new MouseData{Flags=2}}},new Input{Data=new InputData{Mouse=new MouseData{Flags=4}}}};
             for(int n=0;n<2;n++){if(key)pair[n].Data.Key.Time=stamp;else pair[n].Data.Mouse.Time=stamp;}
             int bytes=System.Runtime.InteropServices.Marshal.SizeOf(typeof(Input));if(IntPtr.Size!=8||bytes!=40)throw new InvalidOperationException("Unexpected pointer ABI.");
