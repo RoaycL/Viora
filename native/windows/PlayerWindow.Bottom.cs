@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -20,6 +21,7 @@ public sealed partial class PlayerWindow
     private bool _timelinePointerDown;
     private bool _writingOverlay;
     private bool _useSystemTransport;
+    private bool _bottomMinimized;
 
     private bool HasLocalOverlay => _localRateOwner is not null && _player is not null;
 
@@ -28,6 +30,10 @@ public sealed partial class PlayerWindow
         _bottomRefresh = DispatcherQueue.CreateTimer();
         _bottomRefresh.Interval = TimeSpan.FromMilliseconds(250);
         _bottomRefresh.Tick += (_, _) => RefreshBottomChrome();
+        var window = AppWindow;
+        _bottomMinimized = window.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized };
+        window.Changed += OnBottomWindowChanged;
+        Closed += (_, _) => Release("detachBottomWindow", () => window.Changed -= OnBottomWindowChanged);
         _timelineCommit = DispatcherQueue.CreateTimer();
         _timelineCommit.Interval = TimeSpan.FromMilliseconds(120);
         _timelineCommit.IsRepeating = false;
@@ -44,6 +50,20 @@ public sealed partial class PlayerWindow
             new PointerEventHandler((_, _) => FinishTimelineGesture()), true);
         PlayerTimeline.PointerCaptureLost += (_, _) => FinishTimelineGesture();
         PlayerTimeline.PointerCanceled += (_, _) => ClearTimeline();
+    }
+
+    private void OnBottomWindowChanged(AppWindow window, AppWindowChangedEventArgs args)
+    {
+        if (_closed) return;
+        var minimized = window.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized };
+        if (_bottomMinimized == minimized) return;
+        _bottomMinimized = minimized;
+        if (minimized) _bottomRefresh?.Stop();
+        else
+        {
+            UpdateBottomChromeVisibility();
+            RefreshBottomChrome();
+        }
     }
 
     private void LayoutBottomChrome(PlayerChrome layout)
@@ -84,7 +104,7 @@ public sealed partial class PlayerWindow
         var visible = !_closed && HasLocalOverlay && !Video.IsFullWindow && !_useSystemTransport &&
             PlayerHeader.Visibility == Visibility.Visible;
         PlayerBottom.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
-        if (visible && _bottomRefresh is { IsRunning: false }) _bottomRefresh.Start();
+        if (visible && !_bottomMinimized && _bottomRefresh is { IsRunning: false }) _bottomRefresh.Start();
         else if (!visible) _bottomRefresh?.Stop();
     }
 
@@ -99,7 +119,7 @@ public sealed partial class PlayerWindow
 
     private void RefreshBottomChrome()
     {
-        if (_closed || !HasLocalOverlay || PlayerBottom.Visibility != Visibility.Visible || _player is not { } player) return;
+        if (_closed || _bottomMinimized || !HasLocalOverlay || PlayerBottom.Visibility != Visibility.Visible || _player is not { } player) return;
         try
         {
             var session = player.PlaybackSession;

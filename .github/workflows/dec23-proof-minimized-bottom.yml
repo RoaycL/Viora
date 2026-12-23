@@ -1,0 +1,96 @@
+name: Actual minimized player overlay A/B
+on:
+  push:
+    branches: [proof/dec23-minimized-bottom-observation]
+permissions:
+  contents: read
+jobs:
+  minimized-clock:
+    runs-on: windows-2025
+    timeout-minutes: 42
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { w: 960, h: 540, order: 'baseline,candidate,plain' }
+          - { w: 1600, h: 900, order: 'candidate,baseline,plain' }
+    env:
+      VIORA_PROOF_W: ${{ matrix.w }}
+      VIORA_PROOF_H: ${{ matrix.h }}
+      ROLE_ORDER: ${{ matrix.order }}
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: false
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.405
+      - name: Proof scope guard
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:GITHUB_REF -cne 'refs/heads/proof/dec23-minimized-bottom-observation' -or
+              (git rev-parse HEAD^).Trim() -cne 'fea8fe991f20edbbca591828b37e4a91b33c3d02'){throw 'Unexpected source or runner'}
+          $prev=@(git diff --name-only HEAD^ HEAD)
+          $paths=@('.github/proofs/dec23-prepare-minimized.py','.github/workflows/dec23-proof-minimized-bottom.yml','native/windows/PlayerWindow.Bottom.cs')
+          if($prev.Count -ne $paths.Count -or (Compare-Object $paths $prev -CaseSensitive)){throw 'Unexpected paths in isolated proof'}
+          if((git rev-parse HEAD^:native/windows/PlayerWindow.Bottom.cs).Trim() -cne 'fc87488a18bb5eaef1b04a75d226d0aa35e61afb'){throw 'Underlying UI baseline changed'}
+      - name: Ensure exact synthetic desktop can fit
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          if([Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0){throw 'No disposable interactive session'}
+          Add-Type -AssemblyName System.Windows.Forms
+          $area=[Windows.Forms.Screen]::PrimaryScreen.Bounds
+          if($area.Width -lt ([int]$env:VIORA_PROOF_W+40) -or $area.Height -lt ([int]$env:VIORA_PROOF_H+90)){
+            $r=Get-Command Set-DisplayResolution -ErrorAction SilentlyContinue
+            if($null -ne $r){Set-DisplayResolution -Width 1920 -Height 1080 -Force | Out-Host; Start-Sleep -Seconds 1}}
+      - name: Same-runner instrumented A/B and uninstrumented candidate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'; $PSNativeCommandUseErrorActionPreference=$true
+          $root=(Get-Location).Path
+          $failed=@()
+          $known=[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+          $profile=[IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\')
+          if(!$known.StartsWith("$profile\",[StringComparison]::OrdinalIgnoreCase)){throw 'Not disposable local profile'}
+          $data=Join-Path $known 'Viora.Native.Windows'
+          if(Test-Path -LiteralPath $data){throw 'Expected never-used hosted media profile'}
+          $stage=Join-Path $env:RUNNER_TEMP 'viora-native'
+          rustup toolchain install 1.100.1 --profile minimal
+          foreach($kind in $env:ROLE_ORDER.Split(',')){
+            $w=Join-Path $root ('.github/proofs/ordinary-'+$kind)
+            $env:MIN_KIND=$kind
+            $env:CLOCK_SHA=if($kind -ceq 'baseline'){'fea8fe991f20edbbca591828b37e4a91b33c3d02'}else{$env:GITHUB_SHA}
+            if((Test-Path -LiteralPath $w) -or (Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath $data)){throw 'Unexpected pre-existing input, stage, or data'}
+            git worktree add --detach $w $env:CLOCK_SHA
+            python -B .github/proofs/dec23-prepare-minimized.py $kind $w
+            Push-Location -LiteralPath $w
+            try {
+              dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+              cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+              dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $stage
+              python -B scripts/native/verify_artifact.py windows $stage --require-rust
+              $report=dotnet run --file scripts/native/VerifyWindowsStage.cs -- $stage 1.0.0.0
+              $j=($report -join [Environment]::NewLine)|ConvertFrom-Json
+              if($j.configuration -cne 'Release' -or $j.architecture -cne 'win-x64' -or $j.signature_verification -cne 'not-verified' -or $j.tree_sha256 -cnotmatch '^[0-9a-f]{64}$'){throw 'Unexpected Release stage'}
+            }finally{Pop-Location}
+            $PSNativeCommandUseErrorActionPreference=$false
+            $smoke=@()
+            try {
+              Push-Location -LiteralPath $w
+              $saved=$ErrorActionPreference;$ErrorActionPreference='Continue'
+              try { $smoke=@(& powershell.exe -NoProfile -NonInteractive -Sta -File scripts/native/VerifyMinProof.ps1 -ExpectedStageTree $j.tree_sha256 2>&1 | ForEach-Object { Write-Host $_; $_ });$rc=$LASTEXITCODE }
+              finally { $ErrorActionPreference=$saved }
+            } finally { Pop-Location }
+            $PSNativeCommandUseErrorActionPreference=$true
+            if($rc -eq 0){foreach($key in @('MIN_UI_GATES_PASS','MIN_REOPEN_PASS','viora_winui_release_library_offline=passed')){if(@($smoke | Where-Object { $_ -ceq $key }).Count -ne 1){throw "Missing unchanged or added strict marker: $key"}}}
+            if($rc -ne 0){$failed+=("$kind exit="+$rc);Write-Host "PHASE_FAILED role=$kind exit=$rc"}else{Write-Host "PHASE_PASSED role=$kind"}
+            if((Get-Process 'Viora.Native.Windows' -ErrorAction SilentlyContinue)){throw 'Player remained alive'}
+            if(Test-Path -LiteralPath $data){Move-Item -LiteralPath $data -Destination (Join-Path $env:RUNNER_TEMP "min-synthetic-data-$kind")}
+            Move-Item -LiteralPath $stage -Destination (Join-Path $env:RUNNER_TEMP "min-stage-$kind")
+          }
+          if($failed.Count -gt 0){throw ("Unsuccessful phases: "+($failed -join ', '))}
