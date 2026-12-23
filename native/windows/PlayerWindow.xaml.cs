@@ -62,6 +62,16 @@ public sealed partial class PlayerWindow : Window
         // The full-window presenter can put the video outside the root Grid's key route.
         // Handled events are ignored if both elements see the same press.
         Video.PreviewKeyDown += OnPreviewKeyDown;
+        // Only the decoded picture owns this gesture. Header, timeline, dialogs and the
+        // optional Windows transport keep their own input and never bubble through Video.
+        Video.IsDoubleTapEnabled = true;
+        Video.AddHandler(UIElement.DoubleTappedEvent, new DoubleTappedEventHandler((_, e) =>
+        {
+            if (!HasLocalOverlay || _useSystemTransport || Video.IsFullWindow || _closed || _asking ||
+                _openChromeMenus != 0 || !OpenButton.IsEnabled || _progress is not { Started: true }) return;
+            e.Handled = true;
+            HandleWindowKey(VirtualKey.F, repeat: false);
+        }), true);
         // A direct transport-bar drag wins over an uncommitted keyboard preview.
         Video.AddHandler(UIElement.PointerPressedEvent,
             new PointerEventHandler((_, _) => CancelPreview()), true);
