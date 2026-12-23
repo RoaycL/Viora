@@ -76,29 +76,12 @@ internal static class NativePublicProbe
             stop.Token.ThrowIfCancellationRequested();
             if (read > MaxBody || (declared is long expected && expected != read) ||
                 !System.Text.Unicode.Utf8.IsValid(bytes.AsSpan(0, read))) return Outcome.Unrecognized;
-            using var doc = JsonDocument.Parse(bytes.AsMemory(0, read), new JsonDocumentOptions { MaxDepth = 16 });
-            if (doc.RootElement.ValueKind != JsonValueKind.Object) return Outcome.Unrecognized;
-            string? product = null, id = null;
-            foreach (var prop in doc.RootElement.EnumerateObject())
+            try
             {
-                if (prop.NameEquals("ProductName"))
-                {
-                    if (product is not null || prop.Value.ValueKind != JsonValueKind.String) return Outcome.Unrecognized;
-                    try { product = prop.Value.GetString(); } catch (InvalidOperationException) { return Outcome.Unrecognized; }
-                }
-                else if (prop.NameEquals("Id"))
-                {
-                    if (id is not null || prop.Value.ValueKind != JsonValueKind.String) return Outcome.Unrecognized;
-                    try { id = prop.Value.GetString(); } catch (InvalidOperationException) { return Outcome.Unrecognized; }
-                }
+                using var doc = JsonDocument.Parse(bytes.AsMemory(0, read), new JsonDocumentOptions { MaxDepth = 16 });
+                return ReadIdentity(provider, doc.RootElement);
             }
-            if (string.IsNullOrWhiteSpace(id) || id.Length > 128 ||
-                !id.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-') ||
-                string.IsNullOrWhiteSpace(product) || product.Length > 128)
-                return Outcome.Unrecognized;
-            // Do not display/store response strings or produce an authenticated account handle.
-            return product.Equals(provider == DraftProvider.Emby ? "Emby Server" : "Jellyfin Server",
-                StringComparison.OrdinalIgnoreCase) ? Outcome.Identified : Outcome.WrongProvider;
+            catch (JsonException) { return Outcome.Unrecognized; }
         }
         catch (InvalidServerAddress) { return Outcome.BadRoute; }
         catch (Exception e) when (e is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException) { return Outcome.MissingCore; }
@@ -106,6 +89,37 @@ internal static class NativePublicProbe
         catch (HttpRequestException e) when (e.HttpRequestError == HttpRequestError.SecureConnectionError) { return Outcome.TlsFailed; }
         catch (HttpRequestException) { return Outcome.Unavailable; }
         catch (IOException) { return Outcome.Unavailable; }
-        catch (JsonException) { return Outcome.Unrecognized; }
+    }
+
+    // JsonDocument can defer decoding both names and string values until read.
+    // Keep malformed metadata separate from request, transport and cancellation errors.
+    internal static Outcome ReadIdentity(DraftProvider provider, JsonElement root)
+    {
+        try
+        {
+            if (root.ValueKind != JsonValueKind.Object) return Outcome.Unrecognized;
+            string? product = null, id = null;
+            foreach (var prop in root.EnumerateObject())
+            {
+                switch (prop.Name)
+                {
+                    case "ProductName":
+                        if (product is not null || prop.Value.ValueKind != JsonValueKind.String) return Outcome.Unrecognized;
+                        product = prop.Value.GetString();
+                        break;
+                    case "Id":
+                        if (id is not null || prop.Value.ValueKind != JsonValueKind.String) return Outcome.Unrecognized;
+                        id = prop.Value.GetString();
+                        break;
+                }
+            }
+            if (string.IsNullOrWhiteSpace(id) || id.Length > 128 ||
+                !id.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-') ||
+                string.IsNullOrWhiteSpace(product) || product.Length > 128)
+                return Outcome.Unrecognized;
+            return product.Equals(provider == DraftProvider.Emby ? "Emby Server" : "Jellyfin Server",
+                StringComparison.OrdinalIgnoreCase) ? Outcome.Identified : Outcome.WrongProvider;
+        }
+        catch (InvalidOperationException) { return Outcome.Unrecognized; }
     }
 }

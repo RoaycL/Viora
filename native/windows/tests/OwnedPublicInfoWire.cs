@@ -65,6 +65,8 @@ public sealed class OwnedPublicInfoWire : IDisposable
                     case "forbidden": status="403 Forbidden";body="{}";break;
                     case "redirect": status="302 Found";extra="Location: http://127.0.0.1:"+Port+"/redirect-target\r\n";body="";break;
                     case "bad":body="not json";break;
+                    case "invalid-name":body="{123:\"ignored\"}";break;
+                    case "escaped-name":body="{\"\\u0050roductName\":\"Emby Server\",\"I\\u0064\":\"owned-id\",\"\\u7535\\u5f71\":true}";break;
                     case "foreign":body="{\"ProductName\":\"Other\",\"Id\":\"synthetic-id\"}";break;
                     case "duplicate":body="{\"ProductName\":\"Emby Server\",\"Id\":\"a\",\"Id\":\"b\"}";break;
                     case "oversized":body=new string('x',32769);break;

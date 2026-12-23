@@ -29,9 +29,14 @@ try
     store.SaveLine(emby,null,new("主线路",local+"/demo"));
     store.SaveLine(jelly,null,new("主线路",$"http://localhost:{wire.Port}/jelly"));
     var embyLine=store.ReadLine(emby)!;var jellyLine=store.ReadLine(jelly)!;
+    // A metadata read that throws InvalidOperationException must stay local to the parser.
+    // Invalidate a borrowed JsonElement without constructing a hostile service response.
+    var view = System.Text.Json.JsonDocument.Parse("{}");
+    var borrowed = view.RootElement; view.Dispose();
+    Check(NativePublicProbe.ReadIdentity(emby.Provider, borrowed)==O.Unrecognized,"unreadable metadata");
     int expected=0;
     foreach(var (mode, result) in new[]{("ok",O.Identified),("denied",O.AnonymousDenied),("forbidden",O.AnonymousDenied),
-        ("redirect",O.Redirect),("bad",O.Unrecognized),("foreign",O.WrongProvider),("duplicate",O.Unrecognized),
+        ("redirect",O.Redirect),("bad",O.Unrecognized),("invalid-name",O.Unrecognized),("escaped-name",O.Identified),("foreign",O.WrongProvider),("duplicate",O.Unrecognized),
         ("oversized",O.Unrecognized),("unavailable",O.Unavailable),("slow",O.Timeout)})
     {
         wire.Mode=mode;
