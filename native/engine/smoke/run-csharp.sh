@@ -7,6 +7,7 @@ engine="$here/.."
 cargo build --release --locked --manifest-path "$engine/Cargo.toml"
 out="$engine/target/bindings/cs"
 rm -rf "$out" && mkdir -p "$out"
-uniffi-bindgen-cs --library "$engine/target/release/libviora_engine.so" --out-dir "$out" >/dev/null
+# The generator reads `cargo metadata`, so run it from the crate.
+(cd "$engine" && uniffi-bindgen-cs --library target/release/libviora_engine.so --out-dir "$out" >/dev/null)
 LD_LIBRARY_PATH="$engine/target/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
   dotnet run --project "$here/csharp/Smoke.csproj" -p:BindingsDir="$out"
