@@ -173,6 +173,15 @@ public static class WindowsExactEmptyHome
             throw new Win32Exception(Marshal.GetLastWin32Error(), "Hosted resizing failed.");
     }
 
+    public static void PutOwnedPlayerAside(IntPtr player, int pid)
+    {
+        if(!WindowsReleaseDesktop.Owns(player,pid)||WindowsReleaseDesktop.GetForegroundWindow()!=player||
+            WindowsReleaseDesktop.Title(player)!="Viora · 本地播放预览"||!WindowsReleaseDesktop.InputDesktopReady())
+            throw new InvalidOperationException("Not our foreground empty player.");
+        var w=ReadWorkArea();
+        if(!SetWindowPos(player,IntPtr.Zero,w.Right-620,w.Top+90,590,400,0x14))
+            throw new InvalidOperationException("Cannot place the test-owned player.");
+    }
     public static bool HasClientSize(IntPtr window, int pid, int width, int height)
     {
         CheckViewport(width, height);

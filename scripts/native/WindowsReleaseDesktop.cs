@@ -877,6 +877,21 @@ public static partial class WindowsReleaseDesktop
         }
     }
 
+    public static void HoverBehindOwnedPlayer(IntPtr shell, IntPtr player, int pid, int x, int y)
+    {
+        var point=new Point {X=x,Y=y};
+        if(!Owns(shell,pid)||!Owns(player,pid)||shell==player||
+          GetForegroundWindow()!=player || !InputDesktopReady() || GetAncestor(WindowFromPoint(point),2)!=shell ||
+          Title(player)!="Viora · 本地播放预览"|| Title(shell)!="Viora · 原生预览"||HomeProofCursorEquals(x,y))
+            throw new InvalidOperationException("Expected an exposed point on this Home and its foreground player.");
+        foreach(int key in new[]{1,2,4,5,6,0x10,0x11,0x12,0x5b,0x5c})if(GetAsyncKeyState(key)<0)
+            throw new InvalidOperationException("Unexpected held input.");
+        int left=GetSystemMetrics(76),top=GetSystemMetrics(77),width=GetSystemMetrics(78),height=GetSystemMetrics(79);
+        if(width<=0||height<=0||x<left||x>=left+width||y<top||y>=top+height)throw new InvalidOperationException("Outside desktop");
+        var m=new MouseData {X=(int)(((long)(x-left)*65536+32768)/width),Y=(int)(((long)(y-top)*65536+32768)/height),Flags=0x8000|0x4000|0x2000|1};
+        int bytes=Marshal.SizeOf(typeof(Input));
+        if(IntPtr.Size!=8||bytes!=40||SendInput(1,new[]{new Input{Data=new InputData{Mouse=m}}},bytes)!=1)throw new InvalidOperationException("No input inserted");
+    }
     public static void HomeProofArrow(IntPtr window, int pid, byte key)
     {
         if (key != 0x25 && key != 0x27) throw new ArgumentOutOfRangeException("key");

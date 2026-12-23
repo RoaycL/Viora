@@ -173,11 +173,49 @@ try {
                 [WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x25)
                 $null=Wait-Probe $owner 'stationary went to rail' {Owns-Focus $rail $owner.Id}
                 Start-Sleep -Milliseconds 700
-                if(!(Owns-Focus $rail $owner.Id) -or ![WindowsReleaseDesktop]::HomeProofCursorEquals(($xx-3),($yy+1))){throw 'Stationary pointer reclaimed focus'}
+                $same=[WindowsReleaseDesktop]::HomeProofCursorEquals(($xx-3),($yy+1));$onRail=Owns-Focus $rail $owner.Id
+                Write-Host "STATIONARY_PIXEL sameCursor=$same rail=$onRail actual=$($ae::FocusedElement.Current.Name)"
+                if(!$same -or !$onRail){throw 'Unchanged pointer/rail gate failed'}
                 # A real new move just inside the button must work again after a LEFT with no pointer movement.
                 NMove ($xx-2) $yy
                 $null=Wait-Probe $owner 'new movement after keyboard role' {Owns-Focus $expected $owner.Id}
                 Expect-No-Activation
+                if(Owns-Focus $add $owner.Id){[WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x25)}
+                $null=Wait-Probe $owner 'rail before original player' {Owns-Focus $rail $owner.Id}
+                $initial=[WindowsReleaseDesktop]::Windows()
+                [WindowsReleaseDesktop]::OpenHomeShortcut($window,$owner.Id)
+                $player=Wait-Probe $owner 'own distinct empty player' {
+                    $matches=@([WindowsReleaseDesktop]::Windows()|Where-Object {$_ -ne $window -and $_ -notin $initial -and [WindowsReleaseDesktop]::Owns($_,$owner.Id) -and [WindowsReleaseDesktop]::Title($_) -ceq 'Viora · 本地播放预览'})
+                    if($matches.Count -eq 1){$matches[0]}
+                }
+                $picker=Wait-Probe $owner 'own player picker' {
+                    $p=[WindowsReleaseDesktop]::GetForegroundWindow()
+                    if($p -ne $window -and $p -ne $player -and $p -notin $initial -and [WindowsReleaseDesktop]::PickerTarget($p,$owner.Id,$player)){$p}
+                }
+                [WindowsReleaseDesktop]::CancelHomePicker($picker,$owner.Id,$player)
+                $null=Wait-Probe $owner 'player now foreground' { $picker -notin [WindowsReleaseDesktop]::Windows() -and [WindowsReleaseDesktop]::GetForegroundWindow() -eq $player }
+                [WindowsExactEmptyHome]::PutOwnedPlayerAside($player,$owner.Id); Start-Sleep -Milliseconds 400
+                $pf=$ae::FocusedElement
+                if($null -eq $pf -or $pf.Current.ProcessId -ne $owner.Id){throw 'No owned player keyboard focus'}
+                $pfid=$pf.GetRuntimeId() -join ','
+                $bb=$add.Current.BoundingRectangle;$ax=[int]($bb.Left+$bb.Width*.82);$ay=[int]($bb.Top+$bb.Height*.46)
+                [WindowsReleaseDesktop]::HoverBehindOwnedPlayer($window,$player,$owner.Id,$ax,$ay)
+                Start-Sleep -Milliseconds 290
+                [WindowsReleaseDesktop]::HoverBehindOwnedPlayer($window,$player,$owner.Id,($ax-2),($ay+2))
+                Start-Sleep -Milliseconds 480
+                $af=$ae::FocusedElement
+                if(![WindowsReleaseDesktop]::HomeProofCursorEquals(($ax-2),($ay+2)) -or [WindowsReleaseDesktop]::GetForegroundWindow() -ne $player -or $af.Current.ProcessId -ne $owner.Id -or ($af.GetRuntimeId() -join ',') -cne $pfid){throw 'Background Home changed active player or its actual focus'}
+                if(![WindowsReleaseDesktop]::SetForegroundWindow($window)){throw 'No ordinary reactivation for retained-focus check'}
+                $null=Wait-Probe $owner 'no recalled Add on background hover' {[WindowsReleaseDesktop]::GetForegroundWindow() -eq $window -and (Owns-Focus $rail $owner.Id)}
+                Write-Host 'BACKGROUND_PLAYER verified own HWND, exposed same-process Home point, same player runtime ID, recalled Home rail'
+                if(![WindowsReleaseDesktop]::Close($player,$owner.Id)){throw 'Cannot close owned player'}
+                $null=Wait-Probe $owner 'player closed before next Home step' {$player -notin [WindowsReleaseDesktop]::Windows() -and [WindowsReleaseDesktop]::GetForegroundWindow() -eq $window}
+                if(!(Owns-Focus $rail $owner.Id) -and !(Owns-Focus $add $owner.Id)){
+                    [WindowsReleaseDesktop]::HomeProofArrow($window,$owner.Id,0x25)
+                    $null=Wait-Probe $owner 'home rail after closing independent player' {Owns-Focus $rail $owner.Id}
+                }
+                $bb=$add.Current.BoundingRectangle; $xx=[int]($bb.Left+$bb.Width*.85);$yy=[int]($bb.Top+$bb.Height*.49)
+                NMove ($xx-2) $yy
                 [WindowsReleaseDesktop]::ClickLibraryRow($window,$owner.Id,($xx-2),$yy)
                 $cancel=Wait-Probe $owner 'ordinary click opened draft' {Find-HomeButton $root $owner.Id '取消'}
                 $save=Wait-Probe $owner 'draft save visible, never invoked' {Find-HomeButton $root $owner.Id '保存草稿'}
@@ -192,7 +230,8 @@ try {
 
             }
             [void][WindowsReleaseDesktop]::Close($window, $owner.Id)
-            if(!$owner.WaitForExit(4000) -or $owner.ExitCode -ne 0){throw 'Ordinary close failed'}
+            $code=$launch.NativeExitCode(6000); Write-Host ("NATIVE_CLOSE_EXIT="+$code)
+            if($null -eq $code -or $code -ne 0){throw "Original owned process did not exit normally ($code)"}
             foreach($dir in @((Join-Path $profile 'Local'),(Join-Path $profile 'Roaming'),[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData),[Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData))){foreach($name in @('Viora.NativePreview','Viora.Native.Windows')){if(Test-Path -LiteralPath (Join-Path $dir $name)){throw 'Unexpected preference root in no-save scenario'}}}
         } catch {
             $phaseErrors+=($app.Name + ': ' + $_.Exception.Message)
