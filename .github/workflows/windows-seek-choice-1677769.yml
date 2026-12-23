@@ -12,7 +12,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [flutter,stock,candidate]
+        # Old real desktop already passed both sizes on 63eadc6e / run 51243563447.
+        mode: [stock,candidate]
         width: [960,1600]
     env:
       DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'

@@ -5,6 +5,12 @@ if($env:GITHUB_ACTIONS -cne 'true' -or $env:GITHUB_REPOSITORY -cne 'RoaycL/Viora
 $base="$PWD/proof-tools/scripts/native"
 Add-Type -AssemblyName System.Drawing,UIAutomationClient,UIAutomationTypes
 Add-Type -Path @("$base/WindowsReleaseDesktop.cs","$base/WindowsExactPlayerHeader.cs","$PSScriptRoot/SeekChooserProof.cs") -ReferencedAssemblies @('System.dll','System.Core.dll','System.Drawing.dll')
+# Parse and resolve literal type names in the actual Desktop PowerShell host before any UI actions.
+$tokens=$null;$errors=$null
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($PSCommandPath,[ref]$tokens,[ref]$errors)
+if($errors.Length -ne 0){throw ('Desktop PowerShell parse errors: '+($errors -join '; '))}
+$types=$ast.FindAll({param($node) $node -is [System.Management.Automation.Language.TypeConstraintAst] -or $node -is [System.Management.Automation.Language.TypeExpressionAst]},$true)
+foreach($tn in $types){if($null -eq $tn.TypeName.GetReflectionType()){throw ('Unresolved Desktop PowerShell type: '+$tn.TypeName.FullName)}}
 $desktop=[WindowsExactPlayerHeader+CaptureDesktop]::new()
 $known=Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)) 'Viora.NativePreview'
 $profile=Join-Path $env:RUNNER_TEMP 'viora-seek-reference'
@@ -50,7 +56,7 @@ function CloseOwned {
   if($null -eq $exitCode -or $exitCode -ne 0){throw "App did not exit normally: $exitCode"}
   $job.Dispose();$script:job=$null
 }
-function Key([int]$vk){[WindowsReleaseDesktop]::SeekProofKey($shell,$appPid,[ushort]$vk)}
+function Key([int]$vk){[WindowsReleaseDesktop]::SeekProofKey($shell,$appPid,[System.UInt16]$vk)}
 function Item([string]$id,[string]$name=''){
   $cond=[Windows.Automation.PropertyCondition]::new($ae::AutomationIdProperty,$id)
   if(!$id){$cond=[Windows.Automation.PropertyCondition]::new($ae::NameProperty,$name)}
