@@ -164,13 +164,29 @@ try {
       Write-Host ("RAIL_LEGACY_TRACE "+$tag+" origin="+$client.X+","+$client.Y+" "+($v|ConvertTo-Json -Compress -Depth 5))
     }
     function ReadOldWithRoles([string]$tag){$t=Wait $tag {$z=Old;if($z -and $z.page -ceq 'home' -and $z.roles.library -and $z.roles.add){$z}};OldTrace $t $tag;return $t}
+    function WaitRailEndpoint([double]$target,[string]$tag){
+      # Measured in the verified bff4 1600x900, 96-DPI run, not a transient frame.
+      # Require three distinct observer replies at the true geometric endpoint, not a duration since a move.
+      if($Width -ne 1600){throw 'This final proof only samples the unresolved 1600 reference'}
+      $sw=[Diagnostics.Stopwatch]::StartNew();$stable=0;$lastWidth=[double]-1;$prev=-1
+      do{
+        $v=Old
+        if($v -and $v.location -ceq '/' -and $v.roles.library -and $v.roles.add){
+          $now=[double]$v.roles.library.rw
+          if(($v.seq -gt $prev) -and [Math]::Abs($now-$target) -lt .04){$stable++}else{$stable=0}
+          $lastWidth=$now;$prev=$v.seq
+          if($stable -ge 3){OldTrace $v $tag;return $v}
+        }else{$stable=0}
+        Start-Sleep -Milliseconds 85
+      }while($sw.ElapsedMilliseconds -lt 9000)
+      throw "Real rail endpoint not reached: $tag target=$target last=$lastWidth stable=$stable"
+    }
     function HoverLibraryFromHome($v,[string]$phase){
       $q=$v.roles.library;if($null -eq $q.x2){throw 'Missing two verified old Library MouseRegion targets'}
       $before=$v.moves;$collapsed=$q.rw;OldTrace $v ($phase+'-before')
       # First move enters the collapsed rail. The rail animates before individual row hover is comparable.
       MoveRailCursor ([int]($client.X+$q.x)) ([int]($client.Y+$q.y))
-      Start-Sleep -Milliseconds 475
-      $entered=ReadOldWithRoles ($phase+'-after-enter')
+      $entered=WaitRailEndpoint $expectedExpanded ($phase+'-after-enter')
       if($entered.roles.library.rw -le $collapsed+4){throw "Rail did not measurably expand: $collapsed -> $($entered.roles.library.rw)"}
       $q=$entered.roles.library
       if($null -eq $q.x -or $null -eq $q.x2 -or $q.x -eq $q.x2){throw 'Expanded real row lacks two distinct physically hittable points'}
@@ -187,10 +203,12 @@ try {
       }
       return $actual
     }
+    # Exact endpoint values already observed on this same 1600 reference, job 158371027605.
+    $expectedCollapsed=38.57142857142858;$expectedExpanded=175.71428571428572
+    $v=WaitRailEndpoint $expectedCollapsed 'initial-closed';if(!$v.roles.add.focus -or $v.roles.add.id -ne $addId){throw 'Original Add focus changed before moving'}
     $v=HoverLibraryFromHome $v 'first'
     MoveRailCursor ([int]($client.X+$Width*.84)) ([int]($client.Y+$height*.76))
-    Start-Sleep -Milliseconds 475
-    $v=ReadOldWithRoles 'first-exit'
+    $v=WaitRailEndpoint $expectedCollapsed 'first-exit'
     if($v.roles.add.id -ne $addId -or !$v.roles.add.focus){throw 'Old original Add focus was not restored on physical exit'}
     $v=HoverLibraryFromHome $v 'repeat';$q=$v.roles.library
     Key 13
