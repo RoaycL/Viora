@@ -59,9 +59,10 @@ internal sealed partial class ShellWindow
                 _fullLibraryDraft = null;
                 items.Children.Clear();
                 showDraftCount(drafts.Count);
+                const string full = "服务器草稿已达上限。仍可编辑已保存的草稿。";
                 status.Text = drafts.Count >= ProviderDraftStore.Capacity
-                    ? "服务器草稿已达上限。仍可编辑已保存的草稿。"
-                    : feedback ?? "仅保存服务器类型与显示名称，不连接服务器。";
+                    ? (feedback is null ? full : feedback + " " + full)
+                    : feedback ?? "草稿仅保存在本机，不连接服务器。";
                 add.IsEnabled = drafts.Count < ProviderDraftStore.Capacity;
                 Button? selected = null;
                 foreach (var draft in drafts)
@@ -127,6 +128,7 @@ internal sealed partial class ShellWindow
                     Header = "显示名称", Text = prior?.Label ?? "", MaxLength = 256,
                     PlaceholderText = "例如：客厅媒体库",
                 };
+                AutomationProperties.SetAutomationId(name, "DraftDisplayName");
                 var kind = new ComboBox
                 {
                     Header = "服务器类型", HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -153,7 +155,23 @@ internal sealed partial class ShellWindow
                     DefaultButton = homeOrigin ? ContentDialogButton.Close : ContentDialogButton.Primary,
                 };
                 bool saving = false;
+                bool openLine = false;
                 ProviderDraft? saved = null;
+                // Editing a primary line is a separate action on an existing row.
+                // Never discard a pending name edit or write half of a two-file change.
+                if (prior is { Provider: DraftProvider.Emby or DraftProvider.Jellyfin })
+                {
+                    var line = new Button { Content = "配置主线路", FontFamily = BodyFont };
+                    AutomationProperties.SetAutomationId(line, "DraftPrimaryLineOpen");
+                    body.Children.Add(line);
+                    name.TextChanged += (_, _) => line.IsEnabled = name.Text == prior.Label;
+                    line.Click += (_, _) =>
+                    {
+                        if (saving || name.Text != prior.Label) return;
+                        openLine = true;
+                        dialog.Hide();
+                    };
+                }
                 // Starting on the type selector is non-mutating. On Home
                 // the dialog's default action is Close, never Save.
                 dialog.Opened += (_, _) => (prior is null ? (Control)kind : name).Focus(FocusState.Programmatic);
@@ -192,7 +210,14 @@ internal sealed partial class ShellWindow
                 var result = await dialog.ShowAsync();
                 if (IsCurrent())
                 {
-                    if (saved is not null) await Load(saved.Id, "草稿已保存。尚未连接服务器。");
+                    if (openLine && prior is not null)
+                    {
+                        string? feedback = await EditPrimaryLine(prior, root, IsCurrent);
+                        if (!IsCurrent()) return;
+                        if (feedback is not null) await Load(prior.Id, feedback);
+                        else origin.Focus(FocusState.Programmatic);
+                    }
+                    else if (saved is not null) await Load(saved.Id, "草稿已保存。尚未连接服务器。");
                     else if (result == ContentDialogResult.Secondary && prior is not null)
                         await ConfirmRemoval(prior, origin, root);
                     else origin.Focus(FocusState.Programmatic);
@@ -207,10 +232,19 @@ internal sealed partial class ShellWindow
 
         async Task ConfirmRemoval(ProviderDraft draft, Button origin, XamlRoot root)
         {
+            DraftLine? expected;
+            try { expected = await Task.Run(() => _providerDrafts.ReadRemovalLine(draft)); }
+            catch (Exception e) when (DraftFailure(e))
+            {
+                if (IsCurrent()) { status.Text = "未删除草稿。无法验证这条草稿或线路，请重新进入资源库。"; origin.Focus(FocusState.Programmatic); }
+                return;
+            }
+            if (!IsCurrent()) return;
             var confirm = new ContentDialog
             {
                 XamlRoot = root, FontFamily = BodyFont, Title = "删除服务器草稿？",
-                Content = "仅删除这条本机草稿，不会改动服务器或其他设备。",
+                Content = expected is null ? "仅删除这条本机草稿，不会改动服务器或其他设备。"
+                    : $"将删除本机草稿「{draft.Label}」及其主线路「{expected.Name}」。不会改动服务器或其他设备。",
                 PrimaryButtonText = "删除", CloseButtonText = "取消",
                 DefaultButton = ContentDialogButton.Close,
             };
@@ -219,21 +253,44 @@ internal sealed partial class ShellWindow
                 if (IsCurrent()) origin.Focus(FocusState.Programmatic);
                 return;
             }
-            try
-            {
-                await Task.Run(() => _providerDrafts.Remove(draft));
-                if (!IsCurrent()) return;
-                await Load(feedback: "草稿已删除。");
-                if (IsCurrent()) add.Focus(FocusState.Programmatic);
-            }
-            catch (Exception error) when (DraftFailure(error))
+            Action? retry;
+            try { retry = await Task.Run(() => _providerDrafts.Remove(draft, expected)); }
+            catch (Exception e) when (DraftFailure(e))
             {
                 if (!IsCurrent()) return;
                 await Load();
-                if (!IsCurrent()) return;
-                status.Text = "未删除草稿。记录可能已更改，或应用无法写入。";
-                add.Focus(FocusState.Programmatic);
+                if (IsCurrent()) { status.Text = "未删除草稿。记录可能已更改，或应用无法写入。"; add.Focus(FocusState.Programmatic); }
+                return;
             }
+            if (!IsCurrent()) return;
+            const string retained = "草稿已删除，本机主线路文件未清除。";
+            string result = "草稿已删除。";
+            if (retry is not null)
+            {
+                result = retained;
+                var partial = new ContentDialog
+                {
+                    XamlRoot = root, FontFamily = BodyFont, Title = "主线路文件未清除",
+                    Content = retained + "可重试清除本次删除对应的线路，不会清理其他文件。",
+                    PrimaryButtonText = "重试清除", CloseButtonText = "关闭",
+                    DefaultButton = ContentDialogButton.Close,
+                };
+                // The first part has already committed. Never say that the draft
+                // deletion failed, even if the retry UI cannot be reopened.
+                try
+                {
+                    if (await partial.ShowAsync() == ContentDialogResult.Primary && IsCurrent())
+                    {
+                        await Task.Run(retry);
+                        result = "草稿已删除，主线路已清除。";
+                    }
+                }
+                catch (Exception e) when (DraftFailure(e) || e is InvalidOperationException or System.Runtime.InteropServices.COMException)
+                { result = retained; }
+            }
+            if (!IsCurrent()) return;
+            await Load(feedback: result);
+            if (IsCurrent()) add.Focus(FocusState.Programmatic);
         }
 
         add.Click += async (_, _) =>

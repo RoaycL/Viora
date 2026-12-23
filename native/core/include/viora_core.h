@@ -180,6 +180,22 @@ int32_t viora_fixture_stream_target_v1(int32_t provider, const uint8_t *prefix,
                                         uint32_t source_len, const uint8_t *session,
                                         uint32_t session_len, uint8_t *target, uint32_t capacity);
 
+/* Read-only item metadata for an authenticated account. Same buffer result
+ * contract as progress; this does not request playback, sources, or a stream. */
+int32_t viora_item_detail_target_v1(int32_t provider, const uint8_t *prefix,
+                                    uint32_t prefix_len, const uint8_t *user,
+                                    uint32_t user_len, const uint8_t *item,
+                                    uint32_t item_len, uint8_t *target, uint32_t capacity);
+
+/* Compare the returned UTF-8 Id to the original request's opaque item ID.
+ * Returns 0 on exact match; -9 for invalid/missing/mismatched IDs; otherwise
+ * the usual negative provider status (including -3 for cancellation).
+ * For non-200 status no identifier buffers are read. The host still checks
+ * bounded JSON, server/account, current selection generation and cancellation. */
+int32_t viora_item_detail_reply_v1(int32_t status, const uint8_t *requested,
+                                   uint32_t requested_len, const uint8_t *returned,
+                                   uint32_t returned_len);
+
 /* Same span contract as playback info; read progress for the account/item. */
 int32_t viora_progress_target_v1(int32_t provider, const uint8_t *prefix,
                                  uint32_t prefix_len, const uint8_t *user,

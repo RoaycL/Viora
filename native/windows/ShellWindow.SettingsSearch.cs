@@ -24,7 +24,7 @@ internal sealed partial class ShellWindow
     // search, old configuration data, or disabled categories enter this table.
     private static readonly SearchableSetting[] SearchableSettings =
     [
-        new(SearchCategory.Playback, "默认字幕", "字幕语言 简体 繁体 英文 跟随片源 subtitle"),
+        new(SearchCategory.Playback, "默认字幕", "字幕语言 简体 繁体 英文 内封 内嵌 跟随片源 subtitle"),
         new(SearchCategory.Playback, "快进 / 快退步长", "快进 快退 步长 秒 seek step"),
         new(SearchCategory.Appearance, "左侧导航栏", "导航 紧凑 居中 navigation"),
     ];
