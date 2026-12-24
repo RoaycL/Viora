@@ -61,6 +61,8 @@ const SCHEMA: &[&str] = &[
     "CREATE TABLE segment_cache (key TEXT PRIMARY KEY, fetched_ms INTEGER NOT NULL, candidates TEXT NOT NULL)",
     // 5: TMDB replies (public metadata, no key in the cache key)
     "CREATE TABLE tmdb_cache (key TEXT PRIMARY KEY, fetched_ms INTEGER NOT NULL, body TEXT NOT NULL)",
+    // 6: external ratings (hashed keys, parsed scores only, never a key)
+    "CREATE TABLE ratings_cache (key TEXT PRIMARY KEY, fetched_ms INTEGER NOT NULL, data TEXT NOT NULL)",
 ];
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
