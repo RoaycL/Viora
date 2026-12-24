@@ -15,7 +15,23 @@ android {
         versionName = "0.2.0"
         testInstrumentationRunner = "com.viora.nativeplayer.tv.NativePlaybackSmoke"
         // The Rust libraries exist only for these; JNA would otherwise add x86/mips folders without them.
-        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
+        // (With per-ABI splits, the split list does this filtering instead.)
+        if (!providers.gradleProperty("viora.abiSplits").isPresent) {
+            ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
+        }
+    }
+
+    // `-Pviora.abiSplits`: one APK per processor type (about a third of the size each) next to
+    // nothing else; the default build stays the single three-ABI APK the guard and CI expect.
+    // Same versionCode for all: a box only ever installs its own ABI, and moving between the
+    // universal and a split package stays an ordinary upgrade.
+    splits {
+        abi {
+            isEnable = providers.gradleProperty("viora.abiSplits").isPresent
+            reset()
+            include("arm64-v8a", "armeabi-v7a", "x86_64")
+            isUniversalApk = false
+        }
     }
 
     sourceSets.getByName("main").jniLibs.directories.add(layout.buildDirectory.dir("viora-rust/jniLibs").get().asFile.absolutePath)

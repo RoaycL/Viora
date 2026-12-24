@@ -28,15 +28,16 @@ def sdk(tool: str, *args: str | Path) -> str:
         raise ValueError(f"{tool} failed ({type(error).__name__}); check the SDK and APK.") from error
 
 
-def verify_cores(apk: Path) -> None:
+def verify_cores(apk: Path, abis: tuple[str, ...] = TV_RUST_ABIS) -> None:
+    """Exactly these ABIs (one, for a per-ABI split), each with its Rust core."""
     with ZipFile(apk) as archive:
         names = archive.namelist()
         if len(set(names)) != len(names):
             raise ValueError("Duplicate APK entries.")
-        if any(name.startswith("lib/") and name.endswith(".so") and name.split("/")[1] not in TV_RUST_ABIS
+        if any(name.startswith("lib/") and name.endswith(".so") and name.split("/")[1] not in abis
                for name in names):
             raise ValueError("Unexpected ABI in TV preview.")
-        for abi in TV_RUST_ABIS:
+        for abi in abis:
             name = f"lib/{abi}/libviora_core.so"
             if name not in names:
                 raise ValueError(f"Expected exact Rust library path {name}.")

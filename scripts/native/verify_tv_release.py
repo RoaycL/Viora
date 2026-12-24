@@ -147,11 +147,11 @@ def check_zip(apk: Path) -> None:
                     raise ValueError("TV Release core contains the Debug fixture bridge.")
 
 
-def check_engine(apk: Path) -> None:
+def check_engine(apk: Path, abis: tuple[str, ...] = TV_RUST_ABIS) -> None:
     """Every Rust ABI also carries the engine (media servers), as an ELF library."""
     with ZipFile(apk) as archive:
         names = set(archive.namelist())
-        for name in sorted(ENGINE_LIBRARIES):
+        for name in sorted(f"lib/{abi}/libviora_engine.so" for abi in abis):
             if name not in names:
                 raise ValueError(f"Expected the Rust engine at {name}.")
             with archive.open(name) as library:
@@ -163,16 +163,19 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("apk", type=Path)
     parser.add_argument("--build-tools", type=Path, required=True, help="trusted Android SDK build-tools directory")
+    parser.add_argument("--abi", choices=TV_RUST_ABIS,
+                        help="a per-ABI split: exactly this ABI instead of all three")
     options = parser.parse_args()
+    abis = (options.abi,) if options.abi else TV_RUST_ABIS
     apk = options.apk.resolve()
     tools = options.build_tools.resolve()
     try:
         if apk.suffix.casefold() != ".apk" or not apk.is_file() or apk.stat().st_size > MAX_APK_BYTES:
             raise ValueError("Expected a regular .apk file within the TV Release size budget.")
-        if errors := check_artifact(apk, "android-tv", "", require_rust=True):
+        if errors := check_artifact(apk, "android-tv", "", require_rust=True, tv_abis=abis):
             raise ValueError(errors[0])
-        verify_cores(apk)
-        check_engine(apk)
+        verify_cores(apk, abis)
+        check_engine(apk, abis)
         check_zip(apk)
         version, debuggable = inspect_manifest(apk, tools)
         if debuggable:
@@ -182,7 +185,7 @@ def main() -> int:
     except (OSError, BadZipFile, ZipDataError, RuntimeError, ValueError) as error:
         print(f"TV Release guard failed: {error}", file=sys.stderr)
         return 1
-    print(f"Unsigned native TV Release APK verified (versionCode {version}; {', '.join(TV_RUST_ABIS)}).")
+    print(f"Unsigned native TV Release APK verified (versionCode {version}; {', '.join(abis)}).")
     print("Static package check only; no install, signing, upgrade, runtime or real-device evidence.")
     return 0
 

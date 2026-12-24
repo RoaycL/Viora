@@ -121,6 +121,19 @@ jobs:
           python3 -B scripts/native/verify_tv_release.py \
             native/android-tv/app/build/outputs/apk/release/app-release-unsigned.apk \
             --build-tools "$ANDROID_HOME/build-tools/36.0.0"
+      - name: Per-ABI Release packages (smaller downloads), each checked
+        working-directory: native/android-tv
+        env:
+          VIORA_MAVEN_CENTRAL_MIRROR: google-cloud
+        run: |
+          set -euo pipefail
+          gradle --no-daemon :app:assembleRelease -Pviora.abiSplits
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            apk="app/build/outputs/apk/release/app-$abi-release-unsigned.apk"
+            python3 -B ../../scripts/native/verify_tv_release.py "$apk" --abi "$abi" --build-tools "$ANDROID_HOME/build-tools/36.0.0"
+            printf '%s: %s MB\n' "$abi" "$(( $(stat -c %s "$apk") / 1048576 ))" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          printf 'universal: %s MB\n' "$(( $(stat -c %s app/build/outputs/apk/release/app-release-unsigned.apk) / 1048576 ))" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Confirm the engine page test ran
         run: |
           python3 - <<'PY'
@@ -141,6 +154,11 @@ jobs:
         with:
           name: viora-tv-release-unsigned-apk
           path: native/android-tv/app/build/outputs/apk/release/app-release-unsigned.apk
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viora-tv-release-unsigned-per-abi
+          path: native/android-tv/app/build/outputs/apk/release/app-*-release-unsigned.apk
           retention-days: 14
       - uses: actions/upload-artifact@v4
         with:
