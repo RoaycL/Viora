@@ -902,6 +902,7 @@ class EngineBrowseActivity : ComponentActivity() {
             addView(webDavButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         }
         val danmakuButton = button("弹幕").apply { setOnClickListener { openDanmaku() } }
+        val linesButton = button("线路测速").apply { setOnClickListener { openLines() } }
         val forgetButton = button("忘记保存的密码").apply {
             setOnClickListener {
                 browser.forgetCurrent()
@@ -912,6 +913,7 @@ class EngineBrowseActivity : ComponentActivity() {
         val extras2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(danmakuButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+            addView(linesButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
             addView(forgetButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         }
         status = TextView(this).apply { setTextColor(0xFFFFB4A9.toInt()); textSize = 15f }
@@ -1103,6 +1105,38 @@ class EngineBrowseActivity : ComponentActivity() {
             }
             .setNegativeButton("取消", null)
             .show()
+    }
+
+    /** Measures every line of the current (or last) server and lets the person pick one, or automatic. */
+    private fun openLines() {
+        if (job?.isActive == true) return
+        status.text = "正在测每条线路…"
+        job = scope.launch {
+            try {
+                val (record, lines) = browser.probeServerLines() ?: run {
+                    status.text = "先登录一个服务器"
+                    return@launch
+                }
+                status.text = ""
+                val labels = listOf("自动（用最快的）" + if (record.activeLineId == null) " · 当前" else "") + lines.map { line ->
+                    val speed = line.latencyMs?.let { "$it ms" } ?: "连不上"
+                    "${line.name.ifEmpty { line.url }} · $speed" + (if (line.proxied) " · 走反代" else "") +
+                        (if (line.id == record.activeLineId) " · 当前" else "")
+                }
+                AlertDialog.Builder(this@EngineBrowseActivity)
+                    .setTitle("线路（${record.name.ifEmpty { record.username }}）")
+                    .setItems(labels.toTypedArray()) { _, which ->
+                        browser.chooseLine(if (which == 0) null else lines[which - 1].id)
+                        browser.lastServer()?.let { saved -> address.setText(saved.address) }
+                        resume()
+                    }
+                    .show()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                status.text = EngineBrowser.describe(failure)
+            }
+        }
     }
 
     /** Long press on a movie or episode: play it, or download it (version chooser when there are several). */

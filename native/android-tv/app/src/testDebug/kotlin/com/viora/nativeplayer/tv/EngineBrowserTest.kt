@@ -62,6 +62,7 @@ class EngineBrowserTest {
                     200 to """{"isMatched":true,"matches":[{"episodeId":77,"animeId":7,"animeTitle":"流浪地球","episodeTitle":"电影"}]}"""
                 path == "/dtok/api/v2/comment/77" -> 200 to """{"comments":[{"p":"1.5,1,16777215","m":"开场"}]}"""
                 path.startsWith("/Videos/m1/stream") -> 200 to "VIDEO-BYTES-0123456789"
+                path == "/System/Info/Public" -> 200 to """{"ServerName":"loopback","Version":"10.9.0","Id":"srv"}"""
                 !auth.contains("tok-123") -> 401 to "{}"
                 path == "/Users/u1/Views" ->
                     200 to """{"Items":[{"Id":"lib1","Name":"电影","CollectionType":"movies"}],"TotalRecordCount":1}"""
@@ -234,6 +235,21 @@ class EngineBrowserTest {
             assertTrue("offline playback reports nothing", seen.none { it.contains("Sessions") })
             browser.downloads(target).remove(entry.id)
             assertFalse(File(entry.path).exists())
+        }
+    }
+
+    @Test
+    fun linesAreMeasuredAndAPickIsUsedNextTime() = runBlocking {
+        browser().use { browser ->
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            val (record, lines) = browser.probeServerLines()!!
+            assertEquals(1, lines.size)
+            assertTrue("loopback line is reachable", lines[0].latencyMs != null)
+            browser.chooseLine(lines[0].id)
+            assertEquals(lines[0].id, browser.probeServerLines()!!.first.activeLineId)
+            assertEquals(address, browser.lastServer()!!.address)
+            browser.chooseLine(null)
+            assertEquals(record.id, browser.serverId)
         }
     }
 

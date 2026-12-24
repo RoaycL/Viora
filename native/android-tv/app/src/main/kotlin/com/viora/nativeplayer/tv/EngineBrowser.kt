@@ -53,6 +53,11 @@ import uniffi.viora_engine.DownloadEntry
 import uniffi.viora_engine.DownloadListener
 import uniffi.viora_engine.DownloadState
 import uniffi.viora_engine.Downloads
+import uniffi.viora_engine.LineProbe
+import uniffi.viora_engine.ServerLine
+import uniffi.viora_engine.bestLine
+import uniffi.viora_engine.lineAddress
+import uniffi.viora_engine.probeLines
 import uniffi.viora_engine.syncIndex
 import uniffi.viora_engine.DanmakuColorMode
 import uniffi.viora_engine.DanmakuConfig
@@ -153,9 +158,33 @@ internal class EngineBrowser(
     /** Every server in the store, e.g. after a sync, with the password if one is known. */
     fun savedServers(): List<Pair<Saved, String?>> = store.servers().map { saved(it) to secrets.get(PW + it.id) }
 
+    /** The line to use: the user's pick, else the fastest measured, else the first (through the proxy when marked). */
     private fun saved(record: ServerRecord): Saved {
-        val line = record.lines.firstOrNull { it.id == record.activeLineId } ?: record.lines.firstOrNull()
-        return Saved(record.kind, line?.url.orEmpty(), record.username)
+        val line = bestLine(record)
+        val address = line?.let { runCatching { lineAddress(it, settings.proxyBase) }.getOrNull() ?: it.url }.orEmpty()
+        return Saved(record.kind, address, record.username)
+    }
+
+    /** The current (or last) server's lines with a fresh latency each (null = can't be reached). */
+    suspend fun probeServerLines(): Pair<ServerRecord, List<ServerLine>>? {
+        val id = serverId ?: store.setting(LAST_SERVER) ?: return null
+        val record = store.server(id) ?: return null
+        val session = secrets.get(SESSION + id)?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val probed = probeLines(LineProbe(
+            kind = record.kind, username = record.username, lines = record.lines, proxyBase = settings.proxyBase,
+            userId = session?.optString("userId")?.ifEmpty { null }, token = session?.optString("token")?.ifEmpty { null },
+            timeoutMs = 4_000u,
+        ), identity)
+        val updated = record.copy(lines = probed)
+        store.saveServer(updated)
+        return updated to probed
+    }
+
+    /** Picks a line (null = automatic, the fastest); the next sign-in uses it. */
+    fun chooseLine(lineId: String?) {
+        val id = serverId ?: store.setting(LAST_SERVER) ?: return
+        val record = store.server(id) ?: return
+        store.saveServer(record.copy(activeLineId = lineId))
     }
 
     /** The WebDAV form as last used; the password and passphrase are in the vault. */
