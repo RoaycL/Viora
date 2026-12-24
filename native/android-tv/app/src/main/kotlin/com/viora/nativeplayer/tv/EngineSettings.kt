@@ -12,6 +12,7 @@ import uniffi.viora_engine.ratingNormalizeKey
 import uniffi.viora_engine.setParental
 import uniffi.viora_engine.settingsGet
 import uniffi.viora_engine.settingsSet
+import uniffi.viora_engine.segmentConfigFromSettings
 
 /**
  * The stable app's settings sections, kept in the engine (`config.<section>`, same JSON
@@ -35,6 +36,42 @@ internal class EngineSettings(private val store: Store, private val secrets: Sec
     var userAgent: String
         get() = read(SettingsSection.PLAYBACK).optString("userAgent").trim()
         set(value) = edit(SettingsSection.PLAYBACK) { put("userAgent", value.trim()) }
+
+    /** One 片头片尾 database: switch, address and personal key (the key lives in the vault). */
+    data class SegmentSource(val id: String, val enabled: Boolean, val baseUrl: String, val apiKey: String) {
+        val label: String get() = SEGMENT_LABELS[id] ?: id
+    }
+    data class Segments(val sources: List<SegmentSource>, val serverMarkers: Boolean, val chapterNames: Boolean, val useProxy: Boolean)
+
+    private fun segmentKeys(): Map<String, String> =
+        SEGMENT_LABELS.keys.associateWith { secrets.get("segments.$it").orEmpty() }.filterValues { it.isNotEmpty() }
+
+    /** 片头片尾 data sources, in priority order, as the stable app saves them (synced as is). */
+    fun segments(): Segments {
+        val saved = settingsGet(store, SettingsSection.SEGMENTS)
+        val config = segmentConfigFromSettings(saved, segmentKeys(), "")
+        return Segments(
+            config.providers.map { SegmentSource(it.id, it.enabled, it.baseUrl, it.apiKey) },
+            config.serverMarkers, config.chapterNames, read(SettingsSection.SEGMENTS).optBoolean("use_proxy", false),
+        )
+    }
+
+    /** Keeps the stable app's other fields (skip modes and friends) as they are. */
+    fun saveSegments(segments: Segments) {
+        edit(SettingsSection.SEGMENTS) {
+            put("providers", JSONArray().apply {
+                for (source in segments.sources) put(JSONObject().put("id", source.id).put("base_url", source.baseUrl.trim()).put("enabled", source.enabled))
+            })
+            put("server_markers", segments.serverMarkers)
+            put("chapter_names", segments.chapterNames)
+            put("use_proxy", segments.useProxy)
+        }
+        for (source in segments.sources) secrets.put("segments.${source.id}", source.apiKey.trim().ifEmpty { null })
+    }
+
+    /** What playback looks up: saved order and switches, keys from the vault, the proxy when chosen. */
+    fun segmentConfig(): uniffi.viora_engine.SegmentConfig =
+        segmentConfigFromSettings(settingsGet(store, SettingsSection.SEGMENTS), segmentKeys(), proxyBase)
 
     data class Tmdb(val apiKey: String, val useProxy: Boolean)
 
@@ -141,6 +178,7 @@ internal class EngineSettings(private val store: Store, private val secrets: Sec
     fun applyParental() = setParental(parental())
 
     companion object {
+        val SEGMENT_LABELS = linkedMapOf("theintrodb" to "TheIntroDB", "introdb" to "IntroDB", "publicmetadb" to "PublicMetaDB（需要个人 Key）")
         const val TMDB_KEY = "tmdb.apiKey"
         const val OS_PASSWORD = "subtitles.osPassword"
         const val ASSRT_TOKEN = "subtitles.assrtToken"

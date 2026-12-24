@@ -1341,6 +1341,7 @@ class EngineBrowseActivity : ComponentActivity() {
             "外部评分（OMDb / Trakt / MDBList）" to ::editRatings,
             (if (kids.enabled) "儿童模式（已开启，${kids.maxAge} 岁以下）" else "儿童模式") to ::editParental,
             "弹幕" to ::openDanmaku,
+            "片头片尾数据源" to ::editSegments,
             "WebDAV 同步" to ::openWebDav,
             "检查更新" to ::openUpdate,
         )
@@ -1470,6 +1471,55 @@ class EngineBrowseActivity : ComponentActivity() {
         form("外部评分", column(*fields.map { it.second }.toTypedArray(), sync)) {
             browser.settings.saveRatings(fields.associate { (id, field) -> id to field.text.toString() }, sync.isChecked)
             null
+        }
+    }
+
+    /** 片头片尾: which databases, in which order, their keys; server markers and chapter names. */
+    private fun editSegments() {
+        val settings = browser.settings
+        val current = settings.segments()
+        val order = current.sources.toMutableList()
+        val boxes = order.associate { it.id to CheckBox(this).apply { isChecked = it.enabled } }.toMutableMap()
+        val keys = order.associate { it.id to input("${it.label} 个人 Key（可不填）", it.apiKey, secret = true) }
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun render() {
+            list.removeAllViews()
+            order.forEachIndexed { index, source ->
+                val box = boxes.getValue(source.id).apply { text = "${index + 1}. ${source.label}" }
+                (box.parent as? ViewGroup)?.removeView(box)
+                val up = android.widget.Button(this).apply {
+                    text = "上移"
+                    isEnabled = index > 0
+                    setOnClickListener {
+                        java.util.Collections.swap(order, index, index - 1)
+                        render()
+                        boxes.getValue(source.id).requestFocus()
+                    }
+                }
+                list.addView(LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    addView(box, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    addView(up)
+                })
+            }
+        }
+        render()
+        val markers = CheckBox(this).apply { text = "先用媒体服务器自带的标记（优先级最高）"; isChecked = current.serverMarkers }
+        val chapters = CheckBox(this).apply { text = "都没有时按章节名识别（OP / ED / 片头 / 片尾）"; isChecked = current.chapterNames }
+        val proxy = CheckBox(this).apply {
+            text = if (settings.proxyBase.isEmpty()) "经反向代理访问（先在「反向代理」里填地址）" else "经反向代理访问"
+            isChecked = current.useProxy
+        }
+        val note = TextView(this).apply { text = "从上到下依次查询，查到就停。"; textSize = 13f }
+        val scroll = android.widget.ScrollView(this).apply {
+            addView(column(note, markers, list, *keys.values.toTypedArray(), chapters, proxy))
+        }
+        form("片头片尾数据源", scroll) {
+            settings.saveSegments(EngineSettings.Segments(
+                order.map { it.copy(enabled = boxes.getValue(it.id).isChecked, apiKey = keys.getValue(it.id).text.toString()) },
+                markers.isChecked, chapters.isChecked, proxy.isChecked,
+            ))
+            "片头片尾设置已保存"
         }
     }
 

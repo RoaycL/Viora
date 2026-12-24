@@ -13,6 +13,12 @@ namespace Viora.WinUI.EngineTrial;
 internal sealed record TmdbSettings(string ApiKey, bool UseProxy);
 internal sealed record SubtitleSettings(string OsUsername, string OsPassword, string AssrtToken);
 internal sealed record DanmakuSettings(bool Enabled, string[] Servers, bool UseBuiltin);
+/// <summary>One 片头片尾 database: switch, address and personal key (the key lives in the vault).</summary>
+internal sealed record SegmentSource(string Id, bool Enabled, string BaseUrl, string ApiKey)
+{
+    public string Label => EngineSettings.SegmentLabels.TryGetValue(Id, out var l) ? l : Id;
+}
+internal sealed record SegmentSettings(SegmentSource[] Sources, bool ServerMarkers, bool ChapterNames, bool UseProxy);
 
 internal sealed class EngineSettings(Store store, ISecretVault secrets, string deviceId)
 {
@@ -112,6 +118,44 @@ internal sealed class EngineSettings(Store store, ISecretVault secrets, string d
                 (key.Length > 0 || VioraEngineMethods.RatingBuiltinKeyAvailable(r.Provider)) && !Off(r.Id), "", key);
         }).ToArray(), "");
     }
+
+    public static readonly Dictionary<string, string> SegmentLabels = new()
+    {
+        ["theintrodb"] = "TheIntroDB", ["introdb"] = "IntroDB", ["publicmetadb"] = "PublicMetaDB（需要个人 Key）",
+    };
+
+    private Dictionary<string, string> SegmentKeys() => SegmentLabels.Keys
+        .Select(id => (id, key: secrets.Get("segments." + id) ?? ""))
+        .Where(p => p.key.Length > 0).ToDictionary(p => p.id, p => p.key);
+
+    /// <summary>片头片尾 data sources, in priority order, as the stable app saves them (synced as is).</summary>
+    public SegmentSettings Segments()
+    {
+        var config = VioraEngineMethods.SegmentConfigFromSettings(VioraEngineMethods.SettingsGet(store, SettingsSection.Segments), SegmentKeys(), "");
+        return new SegmentSettings(
+            config.Providers.Select(p => new SegmentSource(p.Id, p.Enabled, p.BaseUrl, p.ApiKey)).ToArray(),
+            config.ServerMarkers, config.ChapterNames, Flag(Read(SettingsSection.Segments), "use_proxy"));
+    }
+
+    /// <summary>Keeps the stable app's other fields (skip modes and friends) as they are.</summary>
+    public void SaveSegments(SegmentSettings value)
+    {
+        Edit(SettingsSection.Segments, o =>
+        {
+            o["providers"] = new JsonArray(value.Sources.Select(p => (JsonNode)new JsonObject
+            {
+                ["id"] = p.Id, ["base_url"] = p.BaseUrl.Trim(), ["enabled"] = p.Enabled,
+            }).ToArray());
+            o["server_markers"] = value.ServerMarkers;
+            o["chapter_names"] = value.ChapterNames;
+            o["use_proxy"] = value.UseProxy;
+        });
+        foreach (var p in value.Sources) secrets.Put("segments." + p.Id, p.ApiKey.Trim() is { Length: > 0 } k ? k : null);
+    }
+
+    /// <summary>What playback looks up: saved order and switches, keys from the vault, the proxy when chosen.</summary>
+    public SegmentConfig SegmentLookup() =>
+        VioraEngineMethods.SegmentConfigFromSettings(VioraEngineMethods.SettingsGet(store, SettingsSection.Segments), SegmentKeys(), ProxyBase);
 
     public SubtitleSettings Subtitles
     {

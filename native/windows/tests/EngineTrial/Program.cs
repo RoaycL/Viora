@@ -285,6 +285,19 @@ try
         a.Settings.Tmdb = new TmdbSettings(" tmdb-key ", true);
         a.Settings.SaveRatings(new Dictionary<string, string> { ["omdb"] = "https://www.omdbapi.com/?apikey=abcd1234" }, false);
         Check(vaultA.Get("tmdb.apiKey") == "tmdb-key" && vaultA.Get("ratings.omdb") == "abcd1234", "keys in the vault, normalized");
+        var seg = a.Settings.Segments();
+        Check(seg.Sources.Select(p => p.Id).SequenceEqual(["theintrodb", "introdb", "publicmetadb"]), "片头片尾: the stable app's default order");
+        a.Settings.ProxyBase = "https://proxy.example";
+        a.Settings.SaveSegments(seg with
+        {
+            Sources = [seg.Sources[2] with { Enabled = true, ApiKey = " pmdb-key " }, seg.Sources[0], seg.Sources[1] with { Enabled = false }],
+            ChapterNames = false, UseProxy = true,
+        });
+        var lookup = a.Settings.SegmentLookup();
+        Check(vaultA.Get("segments.publicmetadb") == "pmdb-key" && lookup.Providers[0] is { Id: "publicmetadb", Enabled: true, ApiKey: "pmdb-key" }
+            && lookup.Providers[0].BaseUrl.StartsWith("https://proxy.example/https/publicmetadb.com") && !lookup.Providers[2].Enabled && !lookup.ChapterNames,
+            "片头片尾: order, switches, key in the vault, through the proxy");
+        a.Settings.ProxyBase = "";
         await a.SignIn(ServerKind.Emby, address, "alice", "secret-pw");
         try
         {
@@ -309,7 +322,7 @@ try
     foreach (var file in dir.EnumerateFiles())
     {
         var text = System.Text.Encoding.UTF8.GetString(File.ReadAllBytes(file.FullName));
-        Check(!text.Contains("tmdb-key") && !text.Contains("abcd1234"), $"no key in {file.Name}");
+        Check(!text.Contains("tmdb-key") && !text.Contains("abcd1234") && !text.Contains("pmdb-key"), $"no key in {file.Name}");
     }
     Console.WriteLine("Windows engine trial test passed");
 }

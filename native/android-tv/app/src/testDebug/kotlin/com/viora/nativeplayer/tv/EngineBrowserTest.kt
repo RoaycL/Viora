@@ -193,6 +193,25 @@ class EngineBrowserTest {
             assertEquals("abcd1234", vault.get("ratings.omdb"))
             assertEquals(EngineSettings.Tmdb("tmdb-key", true), settings.tmdb)
             assertEquals("https://proxy.example/p/", settings.proxyBase)
+            // 片头片尾: PublicMetaDB first with a key, IntroDB off, through the proxy.
+            val segments = settings.segments()
+            assertEquals(listOf("theintrodb", "introdb", "publicmetadb"), segments.sources.map { it.id })
+            settings.saveSegments(segments.copy(
+                sources = listOf(
+                    segments.sources[2].copy(enabled = true, apiKey = " pmdb-key "),
+                    segments.sources[0],
+                    segments.sources[1].copy(enabled = false),
+                ),
+                chapterNames = false, useProxy = true,
+            ))
+            assertEquals("pmdb-key", vault.get("segments.publicmetadb"))
+            val lookup = settings.segmentConfig()
+            assertEquals(listOf("publicmetadb", "theintrodb", "introdb"), lookup.providers.map { it.id })
+            assertEquals(listOf(true, true, false), lookup.providers.map { it.enabled })
+            assertEquals("pmdb-key", lookup.providers[0].apiKey)
+            assertTrue(lookup.providers[0].baseUrl.startsWith("https://proxy.example/p/https/publicmetadb.com"))
+            assertFalse(lookup.chapterNames)
+            assertTrue(settings.segments().useProxy)
 
             browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
             try {
@@ -206,7 +225,7 @@ class EngineBrowserTest {
             }
         }
         for (file in dir.listFiles().orEmpty()) {
-            for (secret in listOf("tmdb-key", "abcd1234")) {
+            for (secret in listOf("tmdb-key", "abcd1234", "pmdb-key")) {
                 assertFalse("$secret in ${file.name}", file.readBytes().containsSlice(secret.toByteArray()))
             }
         }

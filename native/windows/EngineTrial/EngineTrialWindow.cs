@@ -464,7 +464,7 @@ internal sealed class EngineTrialWindow : Window
     // ---- 设置（EngineMode.Settings）: the stable app's sections, one dialog each. ----
 
     private static readonly string[] SettingNames =
-        ["反向代理", "播放 User-Agent", "TMDB", "在线字幕（OpenSubtitles / 射手网）", "外部评分（OMDb / Trakt / MDBList）", "儿童模式", "弹幕", "WebDAV 同步", "检查更新", "从稳定版导入"];
+        ["反向代理", "播放 User-Agent", "TMDB", "在线字幕（OpenSubtitles / 射手网）", "外部评分（OMDb / Trakt / MDBList）", "儿童模式", "弹幕", "WebDAV 同步", "检查更新", "从稳定版导入", "片头片尾数据源"];
 
     private void ShowSettings()
     {
@@ -478,6 +478,13 @@ internal sealed class EngineTrialWindow : Window
 
     private static TextBox Field(string header, string value) => new() { Header = header, Text = value };
     private static PasswordBox Secret(string header, string value) => new() { Header = header, Password = value };
+
+    private static StackPanel Stack(IEnumerable<UIElement> fields)
+    {
+        var panel = new StackPanel { Spacing = 12 };
+        foreach (var f in fields) panel.Children.Add(f);
+        return panel;
+    }
 
     private async Task<bool> Ask(string title, params UIElement[] fields)
     {
@@ -587,6 +594,36 @@ internal sealed class EngineTrialWindow : Window
                 case 8:
                     await OpenUpdate();
                     break;
+                case 10:
+                {
+                    var current = settings.Segments();
+                    var order = new System.Collections.ObjectModel.ObservableCollection<string>(current.Sources.Select(p => p.Label));
+                    var list = new ListView
+                    {
+                        Header = "查询顺序（拖动排序，从上到下，查到就停）", ItemsSource = order,
+                        CanReorderItems = true, AllowDrop = true, CanDragItems = true, SelectionMode = ListViewSelectionMode.Single,
+                    };
+                    var boxes = current.Sources.ToDictionary(p => p.Id, p => new CheckBox { Content = "使用 " + p.Label, IsChecked = p.Enabled });
+                    var keys = current.Sources.ToDictionary(p => p.Id, p => Secret($"{p.Label} 个人 Key（可不填）", p.ApiKey));
+                    var markers = new CheckBox { Content = "先用媒体服务器自带的标记（优先级最高）", IsChecked = current.ServerMarkers };
+                    var chapters = new CheckBox { Content = "都没有时按章节名识别（OP / ED / 片头 / 片尾）", IsChecked = current.ChapterNames };
+                    var proxy = new CheckBox
+                    {
+                        Content = settings.ProxyBase.Length == 0 ? "经反向代理访问（先在「反向代理」里填地址）" : "经反向代理访问", IsChecked = current.UseProxy,
+                    };
+                    var fields = new List<UIElement> { markers, list };
+                    fields.AddRange(boxes.Values);
+                    fields.AddRange(keys.Values);
+                    fields.Add(chapters);
+                    fields.Add(proxy);
+                    if (!await Ask("片头片尾数据源", new ScrollViewer { Content = Stack(fields), MaxHeight = 560 })) break;
+                    var byLabel = current.Sources.ToDictionary(p => p.Label);
+                    settings.SaveSegments(new SegmentSettings(
+                        order.Select(label => byLabel[label]).Select(p => p with { Enabled = boxes[p.Id].IsChecked == true, ApiKey = keys[p.Id].Password }).ToArray(),
+                        markers.IsChecked == true, chapters.IsChecked == true, proxy.IsChecked == true));
+                    _heading.Text = "片头片尾设置已保存";
+                    break;
+                }
                 case 9:
                 {
                     var path = Field("稳定版的设置文件", EngineTrialSession.StablePrefsPath);

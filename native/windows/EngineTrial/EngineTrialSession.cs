@@ -392,7 +392,7 @@ internal sealed class EngineTrialSession : IDisposable
     public async Task<SkipSegment[]> Segments(TrialPlayback playback, long durationMs)
     {
         if (playback.Offline) return [];
-        var result = await Account.Segments(_store, playback.Item, playback.Source.Id, durationMs, VioraEngineMethods.SegmentConfigDefaults());
+        var result = await Account.Segments(_store, playback.Item, playback.Source.Id, durationMs, Settings.SegmentLookup());
         return result.Segments;
     }
 
