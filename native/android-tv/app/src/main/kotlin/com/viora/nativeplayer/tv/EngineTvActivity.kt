@@ -1338,7 +1338,20 @@ class EngineTvActivity : ComponentActivity() {
                 if (episodes.isNotEmpty()) column.addView(row("选集 · ${episodes.size} 集", episodes.map { itemTile(it, true) })
                     .apply { tag = EPISODES }, margins(top = 40))
             }
+            if (detail != null) addTmdbRows(column, detail) { closeDetail(restoreFocus = false); show(page); openDetail(item) }
         }
+    }
+
+    /** 演职员 (round photos; a person opens their work) and 相似推荐, as on the stable detail page. */
+    private fun addTmdbRows(column: LinearLayout, detail: EngineBrowser.Detail, reopen: () -> Unit) {
+        if (detail.cast.isNotEmpty()) column.addView(row("演职员", detail.cast.map { person ->
+            Tile(person.name, person.role, false, person.profilePath?.let { "tmdb|$it|w185" },
+                person.profilePath?.let { p -> { PlaybackRequest(browser.tmdbImage(p, "w185"), emptyList()) } }, shape = PERSON) {
+                closeDetail(restoreFocus = false)
+                goDeeper(reopen) { showCards(person.name, "参与的作品") { browser.personCredits(person.id) } }
+            }
+        }), margins(top = 40))
+        if (detail.similar.isNotEmpty()) column.addView(row("相似推荐", detail.similar.map { tileOf(it, false) }), margins(top = 40))
     }
 
     /** A TMDB title that this server doesn't have: its facts, no server actions. */

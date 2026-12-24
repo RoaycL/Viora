@@ -796,7 +796,13 @@ internal class EngineBrowser(
     }
 
     /** A title's details: the server's facts, TMDB (overview, cast) and external ratings when available. */
-    data class Detail(val title: String, val lines: List<String>)
+    data class Detail(
+        val title: String,
+        val lines: List<String>,
+        /** TMDB cast (with photos) and 相似推荐, each recommendation with this server's copy when it has one. */
+        val cast: List<uniffi.viora_engine.TmdbPerson> = emptyList(),
+        val similar: List<HomeEntry> = emptyList(),
+    )
 
     suspend fun detail(item: MediaItem): Detail {
         val lines = mutableListOf<String>()
@@ -811,22 +817,23 @@ internal class EngineBrowser(
         var overview = item.overview?.trim().orEmpty()
         val tmdbId = item.tmdbId?.toLongOrNull()
         val config = tmdbConfig()
+        var cast = emptyList<uniffi.viora_engine.TmdbPerson>()
+        var similar = emptyList<HomeEntry>()
         if (tmdbId != null && item.kind != ItemKind.EPISODE && uniffi.viora_engine.tmdbEnabled(config)) {
             runCatching {
                 uniffi.viora_engine.TmdbClient(store, identity, config).use { it.title(item.kind == ItemKind.SERIES, tmdbId) }
             }.onSuccess { d ->
                 d.tagline?.takeIf { it.isNotBlank() }?.let { lines += "「$it」" }
                 if (overview.isEmpty()) overview = d.card.overview
-                if (d.cast.isNotEmpty()) lines += "演员：" + d.cast.take(8).joinToString("、") { p ->
-                    p.name + (p.role?.takeIf { it.isNotBlank() }?.let { "（$it）" } ?: "")
-                }
                 d.seasons?.let { lines += "共 $it 季" }
+                cast = d.cast
+                similar = d.recommendations.map { HomeEntry.Card(it, runCatching { onServer(it) }.getOrNull()) }
             }.onFailure { Log.i("VioraEngine", "detail tmdb: ${it.javaClass.simpleName}") }
         }
         val ratings = ratings(item)
         if (ratings.isNotEmpty()) lines += "评分：" + ratings.joinToString("　")
         if (overview.isNotEmpty()) lines += overview
-        return Detail(caption(item), lines)
+        return Detail(caption(item), lines, cast, similar)
     }
 
     /** IMDb / 烂番茄 / Metacritic / Trakt from the providers that have a key; failures stay out. */
