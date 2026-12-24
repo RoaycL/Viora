@@ -27,9 +27,14 @@ internal sealed record ServerStream(
     /// <summary>片头片尾 for a known length (asked once the length is known).</summary>
     public Func<long, Task<IReadOnlyList<ServerSkip>>>? Segments { get; init; }
     public Func<Task<(uniffi.viora_engine.DanmakuComment[] Comments, long ShiftMs)?>>? Danmaku { get; init; }
+    /// <summary>在线字幕 (OpenSubtitles / 射手网) for this title: the 字幕 menu offers a search.</summary>
+    public Func<Task<ServerOnlineSubtitles>>? OnlineSubtitles { get; init; }
 }
 
 internal sealed record ServerSkip(long StartMs, long EndMs, string Label);
+
+/// <summary>What an online search found: one line per subtitle, sources that failed, and a download to a local file.</summary>
+internal sealed record ServerOnlineSubtitles(IReadOnlyList<string> Labels, IReadOnlyList<string> Errors, Func<int, Task<string>> Download);
 
 public sealed partial class PlayerWindow
 {
@@ -115,6 +120,7 @@ public sealed partial class PlayerWindow
     private void WatchServerSegments(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
     {
         if (_server is not { } stream || _player is not { } player) { ShowServerSkip(null); return; }
+        ShowWantedSubtitle();
         long at, duration;
         try
         {
@@ -210,6 +216,89 @@ public sealed partial class PlayerWindow
             if (url is null) { Stop(); Status.Text = "这个片源 Windows 解不了，服务器也没法转码。"; return; }
             OpenServerStream(stream with { Url = url, StartMs = at }, transcoded: true);
         }
+    }
+
+    // ---- 在线字幕: search, pick one, then the same title goes on from the same spot with it shown. ----
+
+    private Uri? _serverWantedSubtitle;
+    private int _serverWantedTicks;
+
+    private void AddOnlineSubtitleRow(IList<MenuFlyoutItemBase> rows)
+    {
+        if (_server is not { OnlineSubtitles: { } search } stream) return;
+        if (rows.Count > 0) rows.Add(new MenuFlyoutSeparator());
+        var row = new MenuFlyoutItem { Text = "在线搜索字幕…" };
+        row.Click += (_, _) => _ = SearchOnlineSubtitles(stream, search);
+        rows.Add(row);
+    }
+
+    private async Task SearchOnlineSubtitles(ServerStream stream, Func<Task<ServerOnlineSubtitles>> search)
+    {
+        Status.Text = "正在找字幕…";
+        try
+        {
+            var found = await search();
+            if (!ReferenceEquals(_server, stream)) return;
+            if (found.Labels.Count == 0)
+            {
+                Status.Text = "没找到字幕" + (found.Errors.Count > 0 ? "（" + string.Join("；", found.Errors) + "）" : "");
+                return;
+            }
+            Status.Text = "";
+            var list = new ListView { ItemsSource = found.Labels.ToList(), SelectedIndex = 0, MaxHeight = 420 };
+            var dialog = new ContentDialog
+            {
+                Title = "在线字幕", Content = list, PrimaryButtonText = "使用", CloseButtonText = "取消",
+                XamlRoot = PlayerRoot.XamlRoot, RequestedTheme = ElementTheme.Dark,
+            };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary || !ReferenceEquals(_server, stream)) return;
+            Status.Text = "正在下载字幕…";
+            var path = await found.Download(Math.Max(0, list.SelectedIndex));
+            if (!ReferenceEquals(_server, stream) || _player is not { } player) return;
+            if (System.IO.Path.GetExtension(path).ToLowerInvariant() is ".ass" or ".ssa")
+            {
+                Status.Text = "这条是 ASS 特效字幕，Windows 系统播放器显示不了，换一条 SRT 的试试";
+                return;
+            }
+            long at = stream.StartMs;
+            Release("onlineSubtitlePosition", () => at = (long)player.PlaybackSession.Position.TotalMilliseconds);
+            var subtitle = new Uri(path);
+            var transcoded = _serverTranscoded;
+            // Same title, same spot: no stop report, danmaku and 片头片尾 stay (as after a transcode switch).
+            OpenServerStream(stream with { StartMs = at, Subtitles = [.. stream.Subtitles, subtitle] }, transcoded: true);
+            _serverTranscoded = transcoded;
+            _serverWantedSubtitle = subtitle;
+            _serverWantedTicks = 0;
+            Status.Text = "";
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Log("onlineSubtitles", "failed", ex.GetType().Name);
+            if (ReferenceEquals(_server, stream)) Status.Text = "字幕没下载成功：" + EngineTrialSession.Describe(ex);
+        }
+    }
+
+    /// <summary>Tracks show up a moment after opening: turn the chosen online subtitle on (and keep it on for a few seconds over the default pick).</summary>
+    private void ShowWantedSubtitle()
+    {
+        if (_serverWantedSubtitle is null || _localRateOwner is not { } item) return;
+        if (++_serverWantedTicks > 20) { _serverWantedSubtitle = null; return; }
+        try
+        {
+            var tracks = item.TimedMetadataTracks;
+            int wanted = -1;
+            for (int i = 0; i < tracks.Count; i++)
+                if (tracks[i].TimedMetadataKind is TimedMetadataKind.Caption or TimedMetadataKind.Subtitle &&
+                    item.Source.ExternalTimedMetadataTracks.Contains(tracks[i])) wanted = i;
+            if (wanted < 0) return;
+            for (int i = 0; i < tracks.Count; i++)
+            {
+                if (tracks[i].TimedMetadataKind is not (TimedMetadataKind.Caption or TimedMetadataKind.Subtitle)) continue;
+                var mode = i == wanted ? TimedMetadataTrackPresentationMode.PlatformPresented : TimedMetadataTrackPresentationMode.ApplicationPresented;
+                if (tracks.GetPresentationMode((uint)i) != mode) tracks.SetPresentationMode((uint)i, mode);
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { Log("onlineSubtitleShow", "failed", $"0x{ex.HResult:X8}"); _serverWantedSubtitle = null; }
     }
 
 #if DEBUG

@@ -77,7 +77,15 @@ public sealed partial class PlayerWindow
     {
         if (_localRateOwner is not { } item || !IsCurrentTrackOwner(item)) return;
         var menu = new MenuFlyout();
-        try { ShowTracksMenu(menu, PlayerCaptions, FillCaptionMenu(item, menu.Items)); }
+        try
+        {
+            var empty = FillCaptionMenu(item, menu.Items);
+#if VIORA_ENGINE
+            if (menu.Items.Count == 0 && _server?.OnlineSubtitles is not null) menu.Items.Add(new MenuFlyoutItem { Text = empty, IsEnabled = false });
+            AddOnlineSubtitleRow(menu.Items);
+#endif
+            ShowTracksMenu(menu, PlayerCaptions, empty);
+        }
         catch (Exception error) when (error is not OutOfMemoryException) { ControlFailed("listCaptionTracks", error); }
     }
 
@@ -119,6 +127,14 @@ public sealed partial class PlayerWindow
         var menu = new MenuFlyout();
         AddMoreGroup(menu, "音轨", rows => FillAudioMenu(item, rows));
         AddMoreGroup(menu, "字幕", rows => FillCaptionMenu(item, rows));
+#if VIORA_ENGINE
+        if (_server?.OnlineSubtitles is not null)
+        {
+            var online = new List<MenuFlyoutItemBase>();
+            AddOnlineSubtitleRow(online);
+            foreach (var row in online) menu.Items.Add(row);
+        }
+#endif
         AddMoreGroup(menu, "倍速", rows =>
         {
             FillOverlayRateMenu(player, rows, Current);

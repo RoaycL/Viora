@@ -372,6 +372,20 @@ internal sealed partial class ShellWindow
             Segments = async duration => (await Engine.Segments(current, duration))
                 .Select(s => new ServerSkip(s.StartMs, s.EndMs, EngineTrialSession.SkipLabel(s.Kind))).ToList(),
             Danmaku = async () => await Engine.Danmaku(current) is { } found ? (found.Track.Comments, found.ShiftMs) : null,
+            OnlineSubtitles = () => OnlineSubtitlesFor(current),
+        });
+    }
+
+    private async Task<ServerOnlineSubtitles> OnlineSubtitlesFor(TrialPlayback playback)
+    {
+        var found = await Engine.OnlineSubtitles(playback);
+        var labels = found.Subtitles.Select(o =>
+            $"{o.Name} · {o.Provider}{(o.Language is { } l ? " · " + l : "")}{(o.Format is { } f ? " · " + f : "")}").ToList();
+        return new ServerOnlineSubtitles(labels, found.Errors, async index =>
+        {
+            var dir = System.IO.Path.Combine(EngineTrialWindow.DataDir, "subtitles");
+            System.IO.Directory.CreateDirectory(dir);
+            return await Engine.DownloadSubtitle(found.Subtitles[index], dir);
         });
     }
 
