@@ -125,7 +125,7 @@ internal sealed class EngineTrialWindow : Window
     private UIElement Layout()
     {
         _signIn.Click += (_, _) => _ = SignIn();
-        _password.KeyDown += (_, e) => { if (e.Key == Windows.System.VirtualKey.Enter) _ = SignIn(); };
+        _password.KeyDown += (sender, e) => { if (e.Key == Windows.System.VirtualKey.Enter) _ = SignIn(); };
         _forget.Click += (_, _) =>
         {
             _trial.ForgetCurrent();
@@ -138,7 +138,7 @@ internal sealed class EngineTrialWindow : Window
         {
             if (_libraryList.SelectedIndex is var i and >= 0 && i < _libraries.Length) _ = OpenLibrary(_libraries[i]);
         };
-        _itemList.ItemClick += (_, e) =>
+        _itemList.ItemClick += (sender, e) =>
         {
             var i = _itemList.Items.IndexOf(e.ClickedItem);
             if (i >= 0 && i < _shown.Length) _ = Choose(_shown[i]);
@@ -183,7 +183,7 @@ internal sealed class EngineTrialWindow : Window
         _playerLayer.Children.Add(_video);
         _playerLayer.Children.Add(_playerStatus);
         _playerLayer.Children.Add(closePlayer);
-        _playerLayer.KeyDown += (_, e) => { if (e.Key == Windows.System.VirtualKey.Escape) ClosePlayer(); };
+        _playerLayer.KeyDown += (sender, e) => { if (e.Key == Windows.System.VirtualKey.Escape) ClosePlayer(); };
 
         var root = new Grid();
         root.Children.Add(browse);
@@ -328,7 +328,7 @@ internal sealed class EngineTrialWindow : Window
             if (playback.StartMs > 0) player.PlaybackSession.Position = TimeSpan.FromMilliseconds(playback.StartMs);
             _playerStatus.Text = playback.Title;
         });
-        player.MediaFailed += (_, args) => queue.TryEnqueue(() =>
+        player.MediaFailed += (sender, args) => queue.TryEnqueue(() =>
         {
             if (_player != player) return;
             // Windows can't decode it (or the container): let the server transcode, once.
