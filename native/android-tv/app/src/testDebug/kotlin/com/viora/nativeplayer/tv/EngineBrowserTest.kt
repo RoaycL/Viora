@@ -120,6 +120,10 @@ class EngineBrowserTest {
             assertTrue(playback.url, playback.url.startsWith("$address/Videos/m1/stream.mp4?"))
             assertTrue(playback.url, playback.url.contains("MediaSourceId=src1") && playback.url.contains("PlaySessionId=ps1"))
             assertEquals(60_000L, playback.startMs)
+            val transcoded = browser.transcoded(playback, 30_000L)
+            assertTrue(transcoded.url, transcoded.url.startsWith("$address/Videos/m1/master.m3u8?") && transcoded.url.contains("VideoCodec=h264"))
+            assertEquals(30_000L to true, transcoded.startMs to transcoded.transcoded)
+            assertEquals(playback.subtitles, transcoded.subtitles)
             browser.report(ReportKind.START, playback, playback.startMs, false)
             browser.report(ReportKind.STOPPED, playback, 75_000L, false)
         }

@@ -24,6 +24,7 @@ import androidx.activity.addCallback
 import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
@@ -250,9 +251,17 @@ class EngineBrowseActivity : ComponentActivity() {
         video.requestFocus()
         next.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
-                Log.w(TAG, "playback failed: ${error.errorCodeName}")
+                Log.w(TAG, "playback failed: ${error.errorCodeName} (transcoded=${playback.transcoded})")
+                if (!playback.transcoded && needsTranscode(error)) {
+                    video.post { transcode(playback) }
+                    return
+                }
                 closePlayer()
                 heading.text = "${playback.title}\n播放失败：${error.errorCodeName}"
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                if (!playback.transcoded && cannotDecode(tracks)) video.post { transcode(playback) }
             }
 
             override fun onPlaybackStateChanged(state: Int) {
@@ -285,7 +294,43 @@ class EngineBrowseActivity : ComponentActivity() {
         }
     }
 
-    private fun closePlayer() {
+    /** The file reached the device but its video or every audio track cannot be decoded here. */
+    private fun cannotDecode(tracks: Tracks): Boolean {
+        val video = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
+        val audio = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+        return (video.isNotEmpty() && video.none { it.isSupported }) ||
+            (audio.isNotEmpty() && audio.none { it.isSupported })
+    }
+
+    private fun needsTranscode(error: PlaybackException) = error.errorCode in setOf(
+        PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+        PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+        PlaybackException.ERROR_CODE_DECODING_FAILED,
+        PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+        PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+        PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+    )
+
+    /** Swap the direct stream for a server transcode at the same position, once. */
+    private fun transcode(playback: EngineBrowser.Playback) {
+        if (playing !== playback) return
+        val at = player?.currentPosition?.takeIf { it > 0 } ?: playback.startMs
+        closePlayer(sendStop = false)
+        heading.text = "${playback.title} · 这台电视解不了原文件，正在让服务器转码…"
+        job = scope.launch {
+            try {
+                startPlayer(browser.transcoded(playback, at))
+                heading.text = "${playback.title} · 服务器转码播放"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                report(ReportKind.STOPPED, playback, at, false)
+                heading.text = "${playback.title}\n${EngineBrowser.describe(failure)}"
+            }
+        }
+    }
+
+    private fun closePlayer(sendStop: Boolean = true) {
         val p = player ?: return
         val playback = playing
         val position = p.currentPosition.takeIf { it != C.TIME_UNSET } ?: 0L
@@ -296,7 +341,7 @@ class EngineBrowseActivity : ComponentActivity() {
         video.player = null
         video.visibility = View.GONE
         p.release()
-        if (playback != null) scope.launch { report(ReportKind.STOPPED, playback, position, false) }
+        if (sendStop && playback != null) scope.launch { report(ReportKind.STOPPED, playback, position, false) }
         itemList.requestFocus()
     }
 

@@ -234,6 +234,35 @@ impl ServerAccount {
         dispatch!(&*self.client.read().await, "stream_request", c => c.stream_request(&source, play_session_id.as_deref()))
     }
 
+    /// HLS transcode (H.264/AAC stereo) for a source the device cannot
+    /// decode, starting at `start_ms` (the stream itself then starts at 0).
+    /// Emby and Jellyfin only for now: other servers return `Unsupported`.
+    pub async fn transcode_request(
+        &self,
+        source: MediaSource,
+        play_session_id: Option<String>,
+        max_bitrate: Option<i64>,
+        start_ms: i64,
+    ) -> Result<PlaybackRequest, Error> {
+        id_arg("source.id", &source.id)?;
+        if start_ms < 0 || max_bitrate.is_some_and(|b| b <= 0) {
+            return Err(Error::InvalidArgument(format!(
+                "start_ms {start_ms} and max_bitrate {max_bitrate:?} must be positive"
+            )));
+        }
+        let client = self.client.read().await;
+        let result = match &*client {
+            Client::Emby(c) => {
+                c.transcode_request(&source, play_session_id.as_deref(), max_bitrate, start_ms)
+            }
+            Client::Plex(_) | Client::Fnos(_) => Err(Error::Unsupported(format!(
+                "{} transcoding is not wired yet; offer direct play only",
+                client.name()
+            ))),
+        };
+        traced(client.name(), "transcode_request", result)
+    }
+
     /// None when the stream is not an external subtitle this server serves.
     pub async fn subtitle_request(
         &self,

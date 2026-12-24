@@ -20,6 +20,8 @@ const TICKS_PER_MS: i64 = 10_000;
 /// Whole-library reads: Emby/Jellyfin rescan from the start for every StartIndex,
 /// so 100-row pages made a 12k-title library 121 ever-slower requests.
 const PAGE_LIMIT: i32 = viora_core::catalog::MAX_PAGE_LIMIT;
+/// 20 Mbit/s: 1080p H.264 on a home network.
+const DEFAULT_TRANSCODE_BITRATE: i64 = 20_000_000;
 const BASE_FIELDS: &str =
     "ProductionYear,PremiereDate,ProviderIds,Overview,Genres,CommunityRating,\
 OfficialRating,DateCreated,DateLastMediaAdded,ChildCount,UserData,OriginalTitle,CriticRating";
@@ -499,6 +501,53 @@ impl EmbyClient {
                 value: "zh-CN,zh;q=0.9".into(),
             },
         ]
+    }
+
+    /// Server-side transcode to HLS H.264/AAC stereo, for files the device
+    /// cannot decode. `max_bitrate` caps the video; the server picks below it.
+    /// Ending playback with a Stopped report lets the server stop the encode.
+    pub fn transcode_request(
+        &self,
+        source: &MediaSource,
+        play_session_id: Option<&str>,
+        max_bitrate: Option<i64>,
+        start_ms: i64,
+    ) -> Result<PlaybackRequest, Error> {
+        let token = &self
+            .session
+            .as_ref()
+            .ok_or(Error::NotSignedIn(String::new()))?
+            .token;
+        let mut query = vec![
+            ("MediaSourceId", source.id.clone()),
+            ("DeviceId", self.device_id.clone()),
+            ("VideoCodec", "h264".to_owned()),
+            ("AudioCodec", "aac".to_owned()),
+            ("TranscodingMaxAudioChannels", "2".to_owned()),
+            ("SegmentContainer", "ts".to_owned()),
+            ("MinSegments", "1".to_owned()),
+            ("BreakOnNonKeyFrames", "True".to_owned()),
+            (
+                "MaxStreamingBitrate",
+                max_bitrate.unwrap_or(DEFAULT_TRANSCODE_BITRATE).to_string(),
+            ),
+        ];
+        if start_ms > 0 {
+            // The server starts the encode here, so the player begins at 0.
+            query.push(("StartTimeTicks", (start_ms * 10_000).to_string()));
+        }
+        if let Some(id) = play_session_id {
+            query.push(("PlaySessionId", id.to_owned()));
+        }
+        query.push(("api_key", token.clone()));
+        let url = self.url(
+            &format!("/Videos/{}/master.m3u8", encode(&source.item_id)),
+            &query,
+        );
+        Ok(PlaybackRequest {
+            url: url.into(),
+            headers: self.stream_headers(),
+        })
     }
 
     /// Direct play (Static=true, no transcoding). The token rides in the

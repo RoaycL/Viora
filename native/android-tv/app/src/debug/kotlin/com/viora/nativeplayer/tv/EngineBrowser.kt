@@ -34,6 +34,8 @@ internal class EngineBrowser(storePath: String, appVersion: String, deviceName: 
         val source: MediaSource,
         val playSessionId: String?,
         val subtitles: List<Subtitle>,
+        /** True once the server transcodes because this device could not decode the file. */
+        val transcoded: Boolean = false,
     )
 
     /** An external subtitle file; embedded ones the player finds in the stream itself. */
@@ -108,6 +110,20 @@ internal class EngineBrowser(storePath: String, appVersion: String, deviceName: 
         )
     }
 
+    /**
+     * The same version, transcoded by the server to H.264/AAC. The stream starts at
+     * the beginning so side-loaded subtitles stay aligned; the player seeks to [atMs].
+     */
+    suspend fun transcoded(playback: Playback, atMs: Long): Playback {
+        val request = signedIn().transcodeRequest(playback.source, playback.playSessionId, null, 0L)
+        return playback.copy(
+            url = request.url,
+            headers = request.headers.associate { it.name to it.value },
+            startMs = atMs.coerceAtLeast(0L),
+            transcoded = true,
+        )
+    }
+
     /** Start / progress / stop for the server's "continue watching". */
     suspend fun report(kind: ReportKind, playback: Playback, positionMs: Long, paused: Boolean) =
         signedIn().report(kind, playback.source, positionMs.coerceAtLeast(0L), playback.playSessionId, paused)
@@ -152,6 +168,7 @@ internal class EngineBrowser(storePath: String, appVersion: String, deviceName: 
                 is EngineException.InvalidArgument -> "请填写完整"
                 is EngineException.RateLimited -> "请求太频繁，稍后再试"
                 is EngineException.ItemUnavailable -> "这部片子现在放不了"
+                is EngineException.Unsupported -> "这台电视解不了这个文件，这类服务器暂时也不能转码"
                 else -> "出错了"
             }
             val detail = failure.message?.takeIf { it.isNotBlank() } ?: failure.javaClass.simpleName

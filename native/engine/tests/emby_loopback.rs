@@ -426,6 +426,36 @@ async fn playback_info_parses_versions_and_builds_token_safe_urls() {
 }
 
 #[tokio::test]
+async fn transcode_asks_for_hls_h264_aac_from_the_resume_point() {
+    let (base, _log) = serve(Box::new(|_| (200, playback_body())));
+    let client = signed_in(ServerKind::Jellyfin, &base);
+    let info = client.playback_info("x", true).await.unwrap();
+    let request = client
+        .transcode_request(&info.sources[0], Some("ps1"), None, 90_000)
+        .unwrap();
+    let url = url::Url::parse(&request.url).unwrap();
+    assert_eq!(url.path(), "/Videos/x/master.m3u8");
+    let q = |k: &str| {
+        url.query_pairs()
+            .find(|(a, _)| a == k)
+            .map(|(_, v)| v.into_owned())
+    };
+    assert_eq!(q("MediaSourceId").as_deref(), Some("src1"));
+    assert_eq!(q("VideoCodec").as_deref(), Some("h264"));
+    assert_eq!(q("AudioCodec").as_deref(), Some("aac"));
+    assert_eq!(q("StartTimeTicks").as_deref(), Some("900000000"));
+    assert_eq!(q("MaxStreamingBitrate").as_deref(), Some("20000000"));
+    assert_eq!(q("PlaySessionId").as_deref(), Some("ps1"));
+    assert_eq!(q("api_key").as_deref(), Some("tok"));
+    assert!(request.headers.iter().all(|h| !h.value.contains("tok")));
+    let from_start = client
+        .transcode_request(&info.sources[0], None, Some(4_000_000), 0)
+        .unwrap();
+    assert!(!from_start.url.contains("StartTimeTicks"));
+    assert!(from_start.url.contains("MaxStreamingBitrate=4000000"));
+}
+
+#[tokio::test]
 async fn missing_media_sources_is_not_an_item_without_versions() {
     let (base, _) = serve(Box::new(|_| {
         (200, json!({"PlaySessionId": "p"}).to_string())
