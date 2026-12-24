@@ -102,9 +102,18 @@ pub fn segment_config_from_settings(
     let via_proxy = saved.get("use_proxy").and_then(Value::as_bool) == Some(true)
         && !proxy_base.trim().is_empty();
     let mut providers: Vec<SegmentProviderConfig> = Vec::new();
-    for row in saved.get("providers").and_then(Value::as_array).into_iter().flatten() {
-        let Some(id) = row["id"].as_str() else { continue };
-        let Some(default) = defaults.providers.iter().find(|p| p.id == id) else { continue };
+    for row in saved
+        .get("providers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(id) = row["id"].as_str() else {
+            continue;
+        };
+        let Some(default) = defaults.providers.iter().find(|p| p.id == id) else {
+            continue;
+        };
         if providers.iter().any(|p| p.id == id) {
             continue;
         }
@@ -126,10 +135,15 @@ pub fn segment_config_from_settings(
         }
     }
     for p in &mut providers {
-        p.api_key = keys.get(&p.id).map(|k| k.trim().to_owned()).unwrap_or_default();
+        p.api_key = keys
+            .get(&p.id)
+            .map(|k| k.trim().to_owned())
+            .unwrap_or_default();
         if via_proxy {
             if let Ok(url) = Url::parse(&p.base_url) {
-                p.base_url = crate::tmdb::proxify(&url, &proxy_base).trim_end_matches('/').to_owned();
+                p.base_url = crate::tmdb::proxify(&url, &proxy_base)
+                    .trim_end_matches('/')
+                    .to_owned();
             }
         }
     }
@@ -940,21 +954,39 @@ pub fn segment_cache_clear(store: Arc<Store>) -> Result<(), Error> {
 mod tests {
     #[test]
     fn stable_settings_become_a_lookup_config() {
-        let keys = std::collections::HashMap::from([("publicmetadb".to_owned(), " k1 ".to_owned())]);
+        let keys =
+            std::collections::HashMap::from([("publicmetadb".to_owned(), " k1 ".to_owned())]);
         let none = super::segment_config_from_settings(None, keys.clone(), String::new());
         assert_eq!(none.providers.len(), 3);
         assert!(!none.providers[2].enabled && none.providers[2].api_key == "k1");
         let raw = r#"{"providers":[{"id":"publicmetadb","base_url":"https://p.example/","enabled":true},
             {"id":"bogus","base_url":"https://x"},{"id":"introdb","base_url":"ftp://no","enabled":false}],
             "server_markers":false,"chapter_names":true,"use_proxy":true}"#;
-        let c = super::segment_config_from_settings(Some(raw.into()), keys, "https://proxy.example".into());
+        let c = super::segment_config_from_settings(
+            Some(raw.into()),
+            keys,
+            "https://proxy.example".into(),
+        );
         let ids: Vec<_> = c.providers.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, ["publicmetadb", "introdb", "theintrodb"]);
         assert!(c.providers[0].enabled && !c.providers[1].enabled && c.providers[2].enabled);
-        assert!(c.providers[0].base_url.starts_with("https://proxy.example/"), "{}", c.providers[0].base_url);
-        assert!(c.providers[1].base_url.contains("api.introdb.app"), "bad URL falls back to the default");
+        assert!(
+            c.providers[0]
+                .base_url
+                .starts_with("https://proxy.example/"),
+            "{}",
+            c.providers[0].base_url
+        );
+        assert!(
+            c.providers[1].base_url.contains("api.introdb.app"),
+            "bad URL falls back to the default"
+        );
         assert!(!c.server_markers && c.chapter_names);
-        let direct = super::segment_config_from_settings(Some(raw.into()), Default::default(), String::new());
+        let direct = super::segment_config_from_settings(
+            Some(raw.into()),
+            Default::default(),
+            String::new(),
+        );
         assert_eq!(direct.providers[0].base_url, "https://p.example");
     }
 
