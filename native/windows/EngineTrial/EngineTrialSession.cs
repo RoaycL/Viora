@@ -161,6 +161,52 @@ internal sealed class EngineTrialSession : IDisposable
         _store.SaveServer(record with { ActiveLineId = lineId });
     }
 
+    // ---- 从稳定版导入: the stable (Flutter) app's settings file on this PC. ----
+
+    /// <summary>Where the stable Windows app keeps its settings (%APPDATA%\Viora\Viora).</summary>
+    public static string StablePrefsPath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Viora", "Viora", "shared_preferences.json");
+
+    /// <summary>
+    /// Imports servers, settings, play times and unsent reports (existing ones stay), and moves
+    /// the secrets that sat in the file in plain text into the vault. Secrets the stable app kept
+    /// in its own encrypted store can't be read here: those servers ask for the password again.
+    /// </summary>
+    public string ImportStable(string path)
+    {
+        var summary = _store.ImportFlutterPrefs(File.ReadAllText(path));
+        int moved = 0, missing = 0;
+        foreach (var secret in summary.Secrets)
+        {
+            var key = secret.Field switch
+            {
+                "password" when secret.ServerId is { } id => Pw + id,
+                "webdav_password" => "webdav.password",
+                "webdav_passphrase" => "webdav.passphrase",
+                "opensubtitles_password" => EngineSettings.OsPassword,
+                "tmdb_api_key" => EngineSettings.TmdbKey,
+                "assrt_token" => EngineSettings.AssrtToken,
+                "danmaku_servers" => EngineSettings.DanmakuServers,
+                _ => null, // tokens: a fresh sign-in makes a new one
+            };
+            if (key is null) continue;
+            if (secret.Value is { Length: > 0 } value)
+            {
+                if (string.IsNullOrEmpty(_secrets.Get(key))) _secrets.Put(key, value);
+                moved++;
+            }
+            else if (secret.Field == "password") missing++;
+        }
+        var parts = new List<string> { $"服务器 {summary.ServersAdded} 台" };
+        if (summary.ServersSkipped > 0) parts.Add($"已有的 {summary.ServersSkipped} 台没动");
+        parts.Add($"设置 {summary.Settings} 项");
+        if (summary.PlayTimes > 0) parts.Add($"播放时间 {summary.PlayTimes} 条");
+        if (moved > 0) parts.Add($"{moved} 个密码或 Key 已存进凭据管理器");
+        var text = "已导入：" + string.Join("，", parts);
+        if (missing > 0) text += $"。稳定版把 {missing} 台服务器的密码加密存着，这里读不到，登录时再输一次";
+        return text;
+    }
+
     // ---- 检查更新: a latest.json address only. The GitHub releases hold the stable (Flutter)
     // app, whose installers and version numbers are not this app's, so they are never offered.
 

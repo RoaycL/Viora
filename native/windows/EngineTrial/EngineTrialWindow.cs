@@ -442,7 +442,7 @@ internal sealed class EngineTrialWindow : Window
     // ---- 设置（EngineMode.Settings）: the stable app's sections, one dialog each. ----
 
     private static readonly string[] SettingNames =
-        ["反向代理", "播放 User-Agent", "TMDB", "在线字幕（OpenSubtitles / 射手网）", "外部评分（OMDb / Trakt / MDBList）", "儿童模式", "弹幕", "WebDAV 同步", "检查更新"];
+        ["反向代理", "播放 User-Agent", "TMDB", "在线字幕（OpenSubtitles / 射手网）", "外部评分（OMDb / Trakt / MDBList）", "儿童模式", "弹幕", "WebDAV 同步", "检查更新", "从稳定版导入"];
 
     private void ShowSettings()
     {
@@ -565,6 +565,24 @@ internal sealed class EngineTrialWindow : Window
                 case 8:
                     await OpenUpdate();
                     break;
+                case 9:
+                {
+                    var path = Field("稳定版的设置文件", EngineTrialSession.StablePrefsPath);
+                    var note = new TextBlock
+                    {
+                        Text = "导入服务器、设置、播放时间，已有的不覆盖，稳定版的文件只读不改。", TextWrapping = TextWrapping.Wrap, Opacity = 0.8,
+                    };
+                    if (!await Ask("从稳定版导入", note, path)) break;
+                    if (!File.Exists(path.Text.Trim())) { _heading.Text = "没找到这个文件：电脑上可能没装过稳定版"; break; }
+                    _heading.Text = _trial.ImportStable(path.Text.Trim());
+                    if (_trial.LastServer() is { } saved)
+                    {
+                        _kind.SelectedIndex = Math.Max(0, Array.FindIndex(Kinds, k => k.Kind == saved.Kind));
+                        _address.Text = saved.Address;
+                        _username.Text = saved.Username;
+                    }
+                    break;
+                }
                 default:
                     await EditWebDav();
                     break;

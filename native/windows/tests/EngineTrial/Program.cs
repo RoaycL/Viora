@@ -181,6 +181,17 @@ try
             "danmaku servers kept once, in the vault");
         Check(vault.Get("danmaku.servers")?.StartsWith("[") == true, "danmaku servers saved as the sync's JSON array");
         Check(!trial.Settings.Read(SettingsSection.Danmaku).ToJsonString().Contains("secret-token"), "no danmaku token in the database");
+        var stable = Path.Combine(dir.FullName, "shared_preferences.json");
+        var oldConfig = JsonSerializer.Serialize(new
+        {
+            servers = new[] { new { id = "old1", type = "jellyfin", name = "家里", lines = new[] { new { id = "l1", name = "内网", url = "http://10.0.0.9:8096" } }, username = "bob", password = "old-pw" } },
+            tmdb = new { apiKey = "old-tmdb" },
+        });
+        File.WriteAllText(stable, JsonSerializer.Serialize(new Dictionary<string, string> { ["flutter.viora.config.v1"] = oldConfig }));
+        var imported = trial.ImportStable(stable);
+        Check(imported.Contains("服务器 1 台") && vault.Get("pw.old1") == "old-pw" && vault.Get("tmdb.apiKey") == "old-tmdb",
+            "stable app's servers and plain-text secrets come over: " + imported);
+        Check(!imported.Contains("old-pw"), "the summary names no secret");
         trial.Settings.Danmaku = new DanmakuSettings(false, [], false);
         Check(await trial.Danmaku(playback) is null, "danmaku off: nothing is looked up");
     }
