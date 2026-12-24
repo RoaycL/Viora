@@ -14,7 +14,9 @@ import org.junit.Before
 import org.junit.Test
 import uniffi.viora_engine.EngineException
 import uniffi.viora_engine.ReportKind
+import uniffi.viora_engine.SegmentType
 import uniffi.viora_engine.SyncAction
+import uniffi.viora_engine.segmentConfigDefaults
 import uniffi.viora_engine.WebDavConfig
 import uniffi.viora_engine.ServerKind
 import java.io.File
@@ -75,6 +77,9 @@ class EngineBrowserTest {
                          "MediaStreams":[{"Type":"Video","Index":0,"Codec":"hevc","Height":2160}]}
                     ],"PlaySessionId":"ps1"}"""
                 path.startsWith("/Sessions/Playing") -> 204 to ""
+                path == "/MediaSegments/m1" ->
+                    200 to """{"Items":[{"Type":"Intro","StartTicks":0,"EndTicks":900000000},{"Type":"Outro","StartTicks":64000000000,"EndTicks":72000000000}]}"""
+                path == "/Users/u1/Items/m1" -> 200 to """{"Id":"m1","Chapters":[]}"""
                 else -> 404 to "{}"
             }
             val bytes = reply.toByteArray()
@@ -156,11 +161,21 @@ class EngineBrowserTest {
             assertEquals(playback.subtitles, transcoded.subtitles)
             browser.report(ReportKind.START, playback, playback.startMs, false)
             browser.report(ReportKind.STOPPED, playback, 75_000L, false)
+            // Server markers only (the online databases stay off in a test).
+            val offline = segmentConfigDefaults().copy(providers = emptyList())
+            val segments = browser.segments(playback, 7_200_000L, offline)
+            assertEquals(
+                listOf(Triple(SegmentType.INTRO, 0L, 90_000L), Triple(SegmentType.CREDITS, 6_400_000L, 7_200_000L)),
+                segments.map { Triple(it.kind, it.startMs, it.endMs) },
+            )
+            assertEquals("跳过片尾", EngineBrowser.skipLabel(segments[1].kind))
+            assertTrue("second lookup is cached", browser.segments(playback, 7_200_000L, offline).isNotEmpty())
         }
         assertEquals(
             listOf("POST /Items/m1/PlaybackInfo", "POST /Sessions/Playing", "POST /Sessions/Playing/Stopped"),
-            seen.drop(3),
+            seen.drop(3).filter { it.startsWith("POST") },
         )
+        assertEquals("one lookup reaches the server", 1, seen.count { it == "GET /MediaSegments/m1" })
     }
 
     @Test

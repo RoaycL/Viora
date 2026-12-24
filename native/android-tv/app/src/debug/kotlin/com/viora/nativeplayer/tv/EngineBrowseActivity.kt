@@ -46,6 +46,7 @@ import uniffi.viora_engine.MediaSource
 import uniffi.viora_engine.PlaybackInfo
 import uniffi.viora_engine.ReportKind
 import uniffi.viora_engine.ServerKind
+import uniffi.viora_engine.SkipSegment
 import uniffi.viora_engine.WebDavConfig
 import uniffi.viora_engine.setLogger
 import java.io.File
@@ -84,6 +85,12 @@ class EngineBrowseActivity : ComponentActivity() {
     private var player: ExoPlayer? = null
     private var playing: EngineBrowser.Playback? = null
     private var reporter: Job? = null
+    private lateinit var skip: Button
+    private var segments: List<SkipSegment> = emptyList()
+    private var current: SkipSegment? = null
+    /** Segments the viewer skipped or let play; the button does not come back for them. */
+    private val dismissed = mutableSetOf<SkipSegment>()
+    private var watcher: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -381,6 +388,7 @@ class EngineBrowseActivity : ComponentActivity() {
             }
 
             override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_READY && watcher == null) watchSegments(playback, next)
                 if (state == Player.STATE_ENDED) closePlayer()
             }
         })
@@ -408,6 +416,57 @@ class EngineBrowseActivity : ComponentActivity() {
                 report(ReportKind.PROGRESS, playback, p.currentPosition, !p.isPlaying)
             }
         }
+    }
+
+    /**
+     * Looks the segments up once the length is known (playback never waits for it), then
+     * offers a skip button while the position is inside one. OK on the button jumps past it.
+     */
+    private fun watchSegments(playback: EngineBrowser.Playback, p: ExoPlayer) {
+        watcher = scope.launch {
+            val duration = p.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: return@launch
+            segments = try {
+                browser.segments(playback, duration)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Log.w(TAG, "segments: ${failure.message}")
+                emptyList()
+            }
+            Log.i(TAG, "segments: ${segments.joinToString { "${it.kind} ${it.startMs}-${it.endMs} ${it.provider}" }}")
+            while (isActive && player === p) {
+                val at = p.currentPosition
+                val inside = segments.firstOrNull { at >= it.startMs && at < it.endMs && it !in dismissed }
+                if (inside != current) {
+                    current?.let { dismissed += it }
+                    current = inside
+                    showSkip(inside)
+                }
+                delay(SEGMENT_CHECK_MS)
+            }
+        }
+    }
+
+    private fun showSkip(segment: SkipSegment?) {
+        if (segment == null) {
+            val hadFocus = skip.hasFocus()
+            skip.visibility = View.GONE
+            if (hadFocus) video.requestFocus()
+            return
+        }
+        skip.text = EngineBrowser.skipLabel(segment.kind)
+        skip.visibility = View.VISIBLE
+        skip.requestFocus()
+    }
+
+    private fun skipCurrent() {
+        val segment = current ?: return
+        val p = player ?: return
+        dismissed += segment
+        current = null
+        showSkip(null)
+        // Credits that run to the end: leave the player at the end, as the stable app's "next" would.
+        p.seekTo((segment.endMs).coerceAtMost(p.duration.takeIf { it > 0 } ?: segment.endMs))
     }
 
     /** The file reached the device but its video or every audio track cannot be decoded here. */
@@ -452,6 +511,12 @@ class EngineBrowseActivity : ComponentActivity() {
         val position = p.currentPosition.takeIf { it != C.TIME_UNSET } ?: 0L
         reporter?.cancel()
         reporter = null
+        watcher?.cancel()
+        watcher = null
+        segments = emptyList()
+        current = null
+        dismissed.clear()
+        skip.visibility = View.GONE
         player = null
         playing = null
         video.player = null
@@ -598,9 +663,16 @@ class EngineBrowseActivity : ComponentActivity() {
             setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS)
             setShowSubtitleButton(true)
         }
+        skip = button("跳过片头").apply {
+            visibility = View.GONE
+            setOnClickListener { skipCurrent() }
+        }
         return FrameLayout(this).apply {
             addView(browse, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
             addView(video, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            addView(skip, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
+                setMargins(0, 0, dp(48), dp(120))
+            })
         }
     }
 
@@ -628,6 +700,7 @@ class EngineBrowseActivity : ComponentActivity() {
     private companion object {
         const val TAG = "VioraEngine"
         const val REPORT_EVERY_MS = 10_000L
+        const val SEGMENT_CHECK_MS = 500L
         const val PIN_POLL_MS = 2_000L
         const val PIN_WAIT_MS = 5 * 60_000L
         @Volatile var loggerInstalled = false

@@ -19,6 +19,11 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import uniffi.viora_engine.ServerRecord
 import uniffi.viora_engine.Store
+import android.util.Log
+import uniffi.viora_engine.SegmentConfig
+import uniffi.viora_engine.SegmentType
+import uniffi.viora_engine.SkipSegment
+import uniffi.viora_engine.segmentConfigDefaults
 import uniffi.viora_engine.SyncAction
 import uniffi.viora_engine.SyncHost
 import uniffi.viora_engine.SyncMode
@@ -50,6 +55,7 @@ internal class EngineBrowser(storePath: String, appVersion: String, private val 
         val subtitles: List<Subtitle>,
         /** True once the server transcodes because this device could not decode the file. */
         val transcoded: Boolean = false,
+        val item: MediaItem? = null,
     )
 
     /** An external subtitle file; embedded ones the player finds in the stream itself. */
@@ -178,7 +184,19 @@ internal class EngineBrowser(storePath: String, appVersion: String, private val 
             source = source,
             playSessionId = info.playSessionId,
             subtitles = subtitles,
+            item = item,
         )
+    }
+
+    /**
+     * Intro / recap / credits / preview times for what is playing: the server's markers,
+     * TheIntroDB and IntroDB (the stable app's defaults), then chapter names. Cached in the store.
+     */
+    suspend fun segments(playback: Playback, durationMs: Long, config: SegmentConfig = segmentConfigDefaults()): List<SkipSegment> {
+        val item = playback.item ?: return emptyList()
+        val result = signedIn().segments(store, item, playback.source.id, durationMs, config)
+        for (failure in result.failures) Log.i("VioraEngine", "segments: ${failure.provider} ${failure.kind}")
+        return result.segments
     }
 
     /**
@@ -238,6 +256,13 @@ internal class EngineBrowser(storePath: String, appVersion: String, private val 
 
         /** WebDAV password and passphrase, kept for the process only. */
         @Volatile private var webDavSecrets = "" to ""
+
+        fun skipLabel(kind: SegmentType) = when (kind) {
+            SegmentType.INTRO -> "跳过片头"
+            SegmentType.RECAP -> "跳过前情提要"
+            SegmentType.CREDITS -> "跳过片尾"
+            SegmentType.PREVIEW -> "跳过预告"
+        }
 
         fun describe(outcome: SyncOutcome): String {
             val where = outcome.from?.let { "云端（$it）" } ?: "云端"
