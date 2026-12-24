@@ -14,6 +14,8 @@ import org.junit.Before
 import org.junit.Test
 import uniffi.viora_engine.EngineException
 import uniffi.viora_engine.ReportKind
+import uniffi.viora_engine.SyncAction
+import uniffi.viora_engine.WebDavConfig
 import uniffi.viora_engine.ServerKind
 import java.io.File
 import java.net.InetSocketAddress
@@ -28,6 +30,7 @@ class EngineBrowserTest {
     private val seen: MutableList<String> = Collections.synchronizedList(mutableListOf())
     private lateinit var server: HttpServer
     private lateinit var dir: File
+    @Volatile private var cloud: String? = null
 
     @Before
     fun start() {
@@ -46,6 +49,13 @@ class EngineBrowserTest {
                 path == "/Users/AuthenticateByName" && body.contains("\"Pw\":\"secret-pw\"") ->
                     200 to """{"AccessToken":"tok-123","User":{"Id":"u1"}}"""
                 path == "/Users/AuthenticateByName" -> 401 to "{}"
+                path == "/dav/Viora/" && exchange.requestMethod == "MKCOL" -> 201 to ""
+                path == "/dav/Viora/config.json" && exchange.requestMethod == "PUT" -> {
+                    cloud = body
+                    201 to ""
+                }
+                path == "/dav/Viora/config.json" && exchange.requestMethod == "GET" ->
+                    cloud?.let { 200 to it } ?: (404 to "")
                 !auth.contains("tok-123") -> 401 to "{}"
                 path == "/Users/u1/Views" ->
                     200 to """{"Items":[{"Id":"lib1","Name":"电影","CollectionType":"movies"}],"TotalRecordCount":1}"""
@@ -82,7 +92,27 @@ class EngineBrowserTest {
     }
 
     private val address get() = "http://127.0.0.1:${server.address.port}"
-    private fun browser() = EngineBrowser(File(dir, "engine.sqlite").absolutePath, "0.2.0", "JVM test")
+    private fun browser(name: String = "engine") = EngineBrowser(File(dir, "$name.sqlite").absolutePath, "0.2.0", "JVM test")
+
+    @Test
+    fun webDavCarriesTheServerListToAnotherDevice() = runBlocking {
+        val dav = WebDavConfig("$address/dav", "Viora/config.json", "", "", "口令")
+        browser("tv").use { tv ->
+            tv.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            assertEquals(SyncAction.CREATED, tv.sync(dav).action)
+        }
+        val sealed = cloud!!
+        assertTrue(sealed.contains("AES-256-GCM"))
+        assertFalse("password is encrypted", sealed.contains("secret-pw") || sealed.contains("alice"))
+        browser("phone").use { phone ->
+            val outcome = phone.sync(dav)
+            // A device that never synced merges (nothing is lost), like the stable app.
+            assertEquals(SyncAction.MERGED, outcome.action)
+            assertEquals("已合并云端（Android TV · JVM test）的配置并上传：新增服务器 1 台", EngineBrowser.describe(outcome))
+            assertEquals(listOf(EngineBrowser.Saved(ServerKind.JELLYFIN, address, "alice") to "secret-pw"), phone.savedServers())
+            assertEquals(SyncAction.UNCHANGED, phone.sync(dav).action)
+        }
+    }
 
     @Test
     fun signInListsLibrariesThenTitlesAndRemembersOnlyTheForm() = runBlocking {
@@ -92,7 +122,7 @@ class EngineBrowserTest {
             val items = browser.items("lib1")
             assertEquals(listOf("流浪地球 · 2019 · 电影", "三体 · 2023 · 剧集"), items.map(EngineBrowser::caption))
         }
-        assertEquals(listOf("POST /Users/AuthenticateByName", "GET /Users/u1/Views", "GET /Users/u1/Items"), seen)
+        assertEquals(listOf("POST /Users/AuthenticateByName", "GET /Users/u1/Views", "GET /Users/u1/Items"), seen.toList())
         browser().use { reopened ->
             assertEquals(EngineBrowser.Saved(ServerKind.JELLYFIN, address, "alice"), reopened.lastServer())
         }

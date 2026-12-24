@@ -14,18 +14,29 @@ import uniffi.viora_engine.StreamKind
 import uniffi.viora_engine.ReportKind
 import uniffi.viora_engine.ServerAccount
 import uniffi.viora_engine.ServerKind
-import uniffi.viora_engine.ServerLine
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import uniffi.viora_engine.ServerRecord
 import uniffi.viora_engine.Store
+import uniffi.viora_engine.SyncAction
+import uniffi.viora_engine.SyncHost
+import uniffi.viora_engine.SyncMode
+import uniffi.viora_engine.SyncOutcome
+import uniffi.viora_engine.WebDavConfig
+import uniffi.viora_engine.syncMergeServers
+import uniffi.viora_engine.syncServersPayload
+import uniffi.viora_engine.webdavSync
 
 /**
  * Debug trial of the Rust engine: sign in, list libraries, list one library.
  *
  * The engine does the network and storage; this class only keeps the signed-in
- * account. The password and token stay in memory and are never written: the store
+ * account. Passwords and tokens stay in memory and are never written: the store
  * keeps the kind, address and username so the form can be filled next time.
+ * WebDAV sync carries the server list between devices in the stable app's format.
  */
-internal class EngineBrowser(storePath: String, appVersion: String, deviceName: String) : AutoCloseable {
+internal class EngineBrowser(storePath: String, appVersion: String, private val deviceName: String) : AutoCloseable {
     data class Saved(val kind: ServerKind, val address: String, val username: String)
 
     /** One stream to hand to the system player, plus what progress reports need. */
@@ -54,9 +65,60 @@ internal class EngineBrowser(storePath: String, appVersion: String, deviceName: 
     )
     @Volatile private var account: ServerAccount? = null
 
-    fun lastServer(): Saved? = store.server(SERVER_ID)?.let { record ->
+    /** Server id to password, for this process only (a real vault comes with the app shell). */
+    private val vault = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    fun lastServer(): Saved? {
+        val id = store.setting(LAST_SERVER) ?: return null
+        return store.server(id)?.let(::saved)
+    }
+
+    /** Every server in the store, e.g. after a sync, with the password if one is known. */
+    fun savedServers(): List<Pair<Saved, String?>> = store.servers().map { saved(it) to vault[it.id] }
+
+    private fun saved(record: ServerRecord): Saved {
         val line = record.lines.firstOrNull { it.id == record.activeLineId } ?: record.lines.firstOrNull()
-        line?.let { Saved(record.kind, it.url, record.username) }
+        return Saved(record.kind, line?.url.orEmpty(), record.username)
+    }
+
+    /** The WebDAV form as last used; the password and passphrase only while the app runs. */
+    fun webDav(): WebDavConfig {
+        val saved = store.setting(WEBDAV)?.let { runCatching { JsonParser.parseString(it).asJsonObject }.getOrNull() }
+        fun text(key: String, default: String = "") = saved?.get(key)?.takeIf { it.isJsonPrimitive }?.asString ?: default
+        return WebDavConfig(
+            url = text("url"), path = text("path", "Viora/viora-config.json"), username = text("username"),
+            password = webDavSecrets.first, passphrase = webDavSecrets.second,
+        )
+    }
+
+    private fun rememberWebDav(config: WebDavConfig) {
+        store.setSetting(WEBDAV, JsonObject().apply {
+            addProperty("url", config.url.trim())
+            addProperty("path", config.path.trim())
+            addProperty("username", config.username.trim())
+        }.toString())
+        webDavSecrets = config.password to config.passphrase
+    }
+
+    /** One WebDAV sync of the server list; see the engine's `webdav_sync` for the rules. */
+    suspend fun sync(config: WebDavConfig, mode: SyncMode = SyncMode.AUTO): SyncOutcome =
+        webdavSync(store, config, host, mode).also { rememberWebDav(config) }
+
+    private val host = object : SyncHost {
+        override fun payload(): String = JsonObject().apply {
+            addProperty("viora", 1)
+            addProperty("from", "Android TV · $deviceName")
+            add("servers", JsonParser.parseString(syncServersPayload(store, HashMap(vault))))
+        }.toString()
+
+        override fun apply(remote: String, replaceServers: Boolean): String {
+            val servers = JsonParser.parseString(remote).asJsonObject.get("servers")
+            if (servers == null || !servers.isJsonArray) return "云端没有服务器列表"
+            val merge = syncMergeServers(store, servers.toString(), HashMap(vault), replaceServers)
+            for (credential in merge.credentials) vault[credential.serverId] = credential.password
+            for (id in merge.removedIds) vault.remove(id)
+            return merge.summary.ifEmpty { "没有变化" }
+        }
     }
 
     /** A code to enter at plex.tv/link; [plexToken] tells when it is linked. */
@@ -76,7 +138,7 @@ internal class EngineBrowser(storePath: String, appVersion: String, deviceName: 
             val session = next.login(password)
             val libraries = next.libraries()
             account = next
-            remember(kind, url, user, session.userId)
+            remember(kind, url, user, password)
             return libraries
         } catch (failure: Throwable) {
             next.close()
@@ -149,21 +211,44 @@ internal class EngineBrowser(storePath: String, appVersion: String, deviceName: 
         store.close()
     }
 
-    private fun remember(kind: ServerKind, address: String, username: String, userId: String) {
-        val line = ServerLine(id = "main", name = "主线路", url = address, proxied = false, latencyMs = null)
-        store.saveServer(
-            ServerRecord(
-                id = SERVER_ID, kind = kind, name = address, lines = listOf(line), activeLineId = line.id,
-                username = username, userId = userId, userAgent = null, adult = false, aggregate = true,
-                indexEnabled = false, note = null, lastAccessMs = System.currentTimeMillis(),
-                movieCount = null, seriesCount = null,
-            ),
-        )
+    /** Adds or updates the server with the sync merge rules, so a synced copy is not duplicated. */
+    private fun remember(kind: ServerKind, address: String, username: String, password: String) {
+        val server = JsonObject().apply {
+            addProperty("type", kind.name.lowercase())
+            addProperty("name", "")
+            add("lines", JsonArray().apply { add(JsonObject().apply { addProperty("name", "主线路"); addProperty("url", address) }) })
+            addProperty("username", username)
+            addProperty("password", password)
+        }
+        val merge = syncMergeServers(store, JsonArray().apply { add(server) }.toString(), HashMap(vault), false)
+        for (credential in merge.credentials) vault[credential.serverId] = credential.password
+        val id = store.servers().firstOrNull { record ->
+            record.kind == kind && record.username == username &&
+                record.lines.any { it.url.trimEnd('/').equals(address.trimEnd('/'), ignoreCase = true) }
+        }?.id ?: return
+        // Plex signs in with an account token: keep it out of the vault copy that syncs.
+        if (kind != ServerKind.PLEX || username.isNotEmpty()) vault[id] = password else vault.remove(id)
+        store.setSetting(LAST_SERVER, id)
     }
 
     companion object {
-        /** One remembered server for the trial page. */
-        const val SERVER_ID = "engine-trial"
+        /** The server the form shows first. */
+        const val LAST_SERVER = "trial.last_server"
+        const val WEBDAV = "trial.webdav"
+
+        /** WebDAV password and passphrase, kept for the process only. */
+        @Volatile private var webDavSecrets = "" to ""
+
+        fun describe(outcome: SyncOutcome): String {
+            val where = outcome.from?.let { "云端（$it）" } ?: "云端"
+            return when (outcome.action) {
+                SyncAction.UNCHANGED -> "已是最新"
+                SyncAction.CREATED -> "云端还没有配置，已上传本机的服务器列表"
+                SyncAction.UPLOADED -> "已上传本机的修改"
+                SyncAction.DOWNLOADED -> "已从${where}下载：${outcome.applied.orEmpty()}"
+                SyncAction.MERGED -> "已合并${where}的配置并上传：${outcome.applied.orEmpty()}"
+            }
+        }
 
         /** What a person sees; the engine's own text names the step that failed. */
         fun describe(failure: Throwable): String {

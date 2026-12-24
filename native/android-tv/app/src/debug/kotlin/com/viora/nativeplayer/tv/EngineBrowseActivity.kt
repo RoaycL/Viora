@@ -46,6 +46,7 @@ import uniffi.viora_engine.MediaSource
 import uniffi.viora_engine.PlaybackInfo
 import uniffi.viora_engine.ReportKind
 import uniffi.viora_engine.ServerKind
+import uniffi.viora_engine.WebDavConfig
 import uniffi.viora_engine.setLogger
 import java.io.File
 
@@ -145,6 +146,81 @@ class EngineBrowseActivity : ComponentActivity() {
             }
         }
     }
+
+    /** Pick a server from the store (e.g. synced from another device) to fill the form. */
+    private fun chooseSaved() {
+        val servers = browser.savedServers()
+        if (servers.isEmpty()) {
+            status.text = "还没有保存的服务器。登录一次，或用 WebDAV 同步从别的设备拿过来。"
+            return
+        }
+        val labels = servers.map { (saved, password) ->
+            "${kindLabel(saved.kind)} · ${saved.address}" + (if (saved.username.isNotEmpty()) " · ${saved.username}" else "") +
+                (if (password.isNullOrEmpty()) "" else " · 已带密码")
+        }
+        AlertDialog.Builder(this)
+            .setTitle("已保存的服务器")
+            .setItems(labels.toTypedArray()) { _, which ->
+                val (saved, password) = servers[which]
+                chooseKind(saved.kind)
+                address.setText(saved.address)
+                username.setText(saved.username)
+                password?.let { this.password.setText(it) }
+                (if (password.isNullOrEmpty()) this.password else signIn).requestFocus()
+            }
+            .show()
+    }
+
+    /** WebDAV address and account, then one sync of the server list. */
+    private fun openWebDav() {
+        if (job?.isActive == true) return
+        val current = browser.webDav()
+        fun dp(value: Int) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
+        fun field(hint: String, value: String, type: Int) = EditText(this).apply {
+            this.hint = hint
+            setText(value)
+            inputType = type
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_NEXT or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+        }
+        val secret = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        val url = field("WebDAV 地址，例如 https://dav.jianguoyun.com/dav/", current.url, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        val path = field("文件路径", current.path, InputType.TYPE_CLASS_TEXT)
+        val user = field("WebDAV 用户名", current.username, InputType.TYPE_CLASS_TEXT)
+        val pass = field("WebDAV 密码（应用密码）", current.password, secret)
+        val phrase = field("加密口令（和其他设备一致；不加密就留空）", current.passphrase, secret)
+        val fields = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), 0)
+            for (view in listOf(url, path, user, pass, phrase)) addView(view)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("WebDAV 同步服务器列表")
+            .setView(fields)
+            .setPositiveButton("同步") { _, _ ->
+                runSync(WebDavConfig(url.text.toString(), path.text.toString(), user.text.toString(),
+                    pass.text.toString(), phrase.text.toString()))
+            }
+            .setNegativeButton("取消", null)
+            .show()
+        url.requestFocus()
+    }
+
+    private fun runSync(config: WebDavConfig) {
+        status.text = "正在同步…"
+        job = scope.launch {
+            try {
+                status.text = EngineBrowser.describe(browser.sync(config))
+                browser.lastServer() ?: browser.savedServers().firstOrNull()?.let { chooseSaved() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                status.text = EngineBrowser.describe(failure)
+            }
+        }
+    }
+
+    private fun kindLabel(kind: ServerKind) = kinds.firstOrNull { it.first == kind }?.second?.text ?: kind.name
 
     /** Shows a plex.tv/link code and signs in once the person has entered it there. */
     private fun linkPlex() {
@@ -457,6 +533,13 @@ class EngineBrowseActivity : ComponentActivity() {
         }
         signIn = button("登录").apply { setOnClickListener { submit() } }
         plexLink = button("用 plex.tv/link 登录码登录").apply { setOnClickListener { linkPlex() } }
+        val savedButton = button("已保存的服务器").apply { setOnClickListener { chooseSaved() } }
+        val webDavButton = button("WebDAV 同步").apply { setOnClickListener { openWebDav() } }
+        val extras = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(savedButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+            addView(webDavButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
         status = TextView(this).apply { setTextColor(0xFFFFB4A9.toInt()); textSize = 15f }
 
         val title = TextView(this).apply {
@@ -476,7 +559,7 @@ class EngineBrowseActivity : ComponentActivity() {
         }
         form = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            for (view in listOf(note, kindRow, address, username, password, signIn, plexLink, status)) {
+            for (view in listOf(note, kindRow, address, username, password, signIn, plexLink, extras, status)) {
                 addView(view, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) })
             }
         }
