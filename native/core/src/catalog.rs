@@ -4,6 +4,8 @@
 use crate::emby_playback::{classify_status, ResolveError};
 pub(crate) const MAX_ROWS: i32 = 100_000;
 pub(crate) const PAGE_LIMIT: i32 = 100;
+/// Largest page a caller may ask for with [`next_page_sized`].
+pub const MAX_PAGE_LIMIT: i32 = 1000;
 
 /// Returns None for a verified end, or Some(next StartIndex). Errors use the same
 /// transport reasons as PlaybackInfo. Missing total/count is never empty.
@@ -14,10 +16,32 @@ pub fn next_page(
     reported_total: i32,
     count: i32,
 ) -> Result<Option<i32>, ResolveError> {
+    next_page_sized(
+        status,
+        offset,
+        expected_total,
+        reported_total,
+        count,
+        PAGE_LIMIT,
+    )
+}
+
+/// [`next_page`] for callers that ask for pages of `limit` rows (at most
+/// [`MAX_PAGE_LIMIT`]). Servers that scan from the start on every page make
+/// small pages quadratic, so whole-library reads use large ones.
+pub fn next_page_sized(
+    status: i32,
+    offset: i32,
+    expected_total: i32,
+    reported_total: i32,
+    count: i32,
+    limit: i32,
+) -> Result<Option<i32>, ResolveError> {
     classify_status(status)?;
+    let limit = limit.clamp(1, MAX_PAGE_LIMIT);
     if !(0..=MAX_ROWS).contains(&reported_total)
         || !(0..=reported_total).contains(&offset)
-        || !(0..=PAGE_LIMIT).contains(&count)
+        || !(0..=limit).contains(&count)
         || (if offset == 0 {
             expected_total != -1
         } else {
@@ -46,6 +70,28 @@ pub(crate) fn resume_feed_shape(status: i32, total: i32, count: i32) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sized_pages_accept_up_to_their_limit_only() {
+        assert_eq!(
+            next_page_sized(200, 0, -1, 2500, 1000, 1000),
+            Ok(Some(1000))
+        );
+        assert_eq!(next_page_sized(200, 2000, 2500, 2500, 500, 1000), Ok(None));
+        assert_eq!(
+            next_page_sized(200, 0, -1, 2500, 1001, 1000),
+            Err(ResolveError::InvalidResponse)
+        );
+        // A limit above the cap is clamped, so 5000 rows in one page stay refused.
+        assert_eq!(
+            next_page_sized(200, 0, -1, 9000, 5000, 5000),
+            Err(ResolveError::InvalidResponse)
+        );
+        assert_eq!(
+            next_page(200, 0, -1, 2500, 101),
+            Err(ResolveError::InvalidResponse)
+        );
+    }
 
     #[test]
     fn continues_after_server_returns_short_page() {

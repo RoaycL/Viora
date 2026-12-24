@@ -17,7 +17,9 @@ use crate::net::{self, encode};
 use crate::{ClientIdentity, Error};
 
 const TICKS_PER_MS: i64 = 10_000;
-const PAGE_LIMIT: i32 = 100;
+/// Whole-library reads: Emby/Jellyfin rescan from the start for every StartIndex,
+/// so 100-row pages made a 12k-title library 121 ever-slower requests.
+const PAGE_LIMIT: i32 = viora_core::catalog::MAX_PAGE_LIMIT;
 const BASE_FIELDS: &str =
     "ProductionYear,PremiereDate,ProviderIds,Overview,Genres,CommunityRating,\
 OfficialRating,DateCreated,DateLastMediaAdded,ChildCount,UserData,OriginalTitle,CriticRating";
@@ -709,13 +711,20 @@ impl EmbyClient {
         loop {
             let (rows, total) = self.items_page(parent_id, since_ms, offset).await?;
             let count = i32::try_from(rows.len()).unwrap_or(i32::MAX);
-            let next = viora_core::catalog::next_page(200, offset, expected_total, total, count)
-                .map_err(|e| {
-                    Error::from(e).context(&format!(
-                        "{}: page of {count} with total {total} (was {expected_total})",
-                        at(offset)
-                    ))
-                })?;
+            let next = viora_core::catalog::next_page_sized(
+                200,
+                offset,
+                expected_total,
+                total,
+                count,
+                PAGE_LIMIT,
+            )
+            .map_err(|e| {
+                Error::from(e).context(&format!(
+                    "{}: page of {count} with total {total} (was {expected_total})",
+                    at(offset)
+                ))
+            })?;
             for row in rows {
                 let item = parse_item(row).ok_or_else(|| {
                     Error::InvalidResponse(format!("{}: item without Id", at(offset)))
