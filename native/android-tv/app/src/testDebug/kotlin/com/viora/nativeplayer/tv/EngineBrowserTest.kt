@@ -13,6 +13,7 @@ import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
 import uniffi.viora_engine.EngineException
+import uniffi.viora_engine.ReportKind
 import uniffi.viora_engine.ServerKind
 import java.io.File
 import java.net.InetSocketAddress
@@ -50,14 +51,19 @@ class EngineBrowserTest {
                     200 to """{"Items":[{"Id":"lib1","Name":"电影","CollectionType":"movies"}],"TotalRecordCount":1}"""
                 path == "/Users/u1/Items" && exchange.requestURI.query.orEmpty().contains("ParentId=lib1") ->
                     200 to """{"Items":[
-                        {"Id":"m1","Name":"流浪地球","Type":"Movie","ProductionYear":2019},
+                        {"Id":"m1","Name":"流浪地球","Type":"Movie","ProductionYear":2019,
+                         "UserData":{"PlaybackPositionTicks":600000000,"Played":false}},
                         {"Id":"s1","Name":"三体","Type":"Series","ProductionYear":2023}
                     ],"TotalRecordCount":2}"""
+                path == "/Items/m1/PlaybackInfo" ->
+                    200 to """{"MediaSources":[{"Id":"src1","Container":"mp4","Protocol":"File",
+                        "SupportsDirectPlay":true,"MediaStreams":[]}],"PlaySessionId":"ps1"}"""
+                path.startsWith("/Sessions/Playing") -> 204 to ""
                 else -> 404 to "{}"
             }
             val bytes = reply.toByteArray()
             exchange.responseHeaders.add("Content-Type", "application/json")
-            exchange.sendResponseHeaders(status, bytes.size.toLong())
+            exchange.sendResponseHeaders(status, if (bytes.isEmpty()) -1 else bytes.size.toLong())
             exchange.responseBody.use { it.write(bytes) }
         }
         server.start()
@@ -91,6 +97,24 @@ class EngineBrowserTest {
                 assertFalse("$secret in ${file.name}", bytes.containsSlice(secret.toByteArray()))
             }
         }
+    }
+
+    @Test
+    fun movieOpensAtSavedPositionAndReportsToTheServer() = runBlocking {
+        browser().use { browser ->
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            val movie = browser.items("lib1").first { it.id == "m1" }
+            val playback = browser.playback(movie)
+            assertTrue(playback.url, playback.url.startsWith("$address/Videos/m1/stream.mp4?"))
+            assertTrue(playback.url, playback.url.contains("MediaSourceId=src1") && playback.url.contains("PlaySessionId=ps1"))
+            assertEquals(60_000L, playback.startMs)
+            browser.report(ReportKind.START, playback, playback.startMs, false)
+            browser.report(ReportKind.STOPPED, playback, 75_000L, false)
+        }
+        assertEquals(
+            listOf("POST /Items/m1/PlaybackInfo", "POST /Sessions/Playing", "POST /Sessions/Playing/Stopped"),
+            seen.drop(3),
+        )
     }
 
     @Test

@@ -20,7 +20,7 @@ adb shell am start -n com.viora.nativeplayer.tv/.MainActivity
 
 ## 新引擎试验页（仅 Debug）
 
-Debug 包在电视桌面多一个「Viora 新引擎试验」图标，由 `native/engine` 的 Rust 引擎联网：选择 Emby、Jellyfin 或飞牛影视，填地址、用户名和密码，登录后左侧列出媒体库，右侧列出所选媒体库的全部影片。密码和令牌只在内存里；本地只记住类型、地址和用户名。暂不支持播放和 Plex。Release 不含此页，仍不申请联网权限。
+Debug 包在电视桌面多一个「Viora 新引擎试验」图标，由 `native/engine` 的 Rust 引擎联网：选择 Emby、Jellyfin 或飞牛影视，填地址、用户名和密码，登录后左侧列出媒体库，右侧列出所选媒体库的全部影片；选剧集进入分集列表，选影片或单集用 Media3 从上次位置播放，引擎每 10 秒向服务器汇报进度，返回键停止。密码和令牌只在内存里；本地只记住类型、地址和用户名。暂不支持 Plex、字幕选择和转码。Debug 的网络安全配置因此允许明文 HTTP（家用服务器常是 http://192.168.x.x）；Release 不含此页，仍不申请联网权限。
 
 构建前另需执行（与上面的 NDK 路径相同；需要联网下载 crates）：
 

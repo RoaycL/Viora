@@ -11,6 +11,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.widget.ArrayAdapter
+import android.widget.FrameLayout
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -18,23 +19,37 @@ import android.widget.ListView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.addCallback
+import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import uniffi.viora_engine.EngineLogger
+import uniffi.viora_engine.ItemKind
 import uniffi.viora_engine.Level
 import uniffi.viora_engine.MediaLibrary
 import uniffi.viora_engine.MediaItem
+import uniffi.viora_engine.ReportKind
 import uniffi.viora_engine.ServerKind
 import uniffi.viora_engine.setLogger
 import java.io.File
 
 /**
  * Debug-only page (its own launcher tile) that runs on the Rust engine: server form, then libraries on the
- * left and the chosen library's titles on the right. Playback is not wired yet.
+ * left and the chosen library's titles on the right. A movie or episode plays in
+ * Media3 from the stream address the engine returns; the engine reports progress.
  */
+@androidx.annotation.OptIn(UnstableApi::class)
 class EngineBrowseActivity : ComponentActivity() {
     private val scope = MainScope()
     private var job: Job? = null
@@ -52,6 +67,16 @@ class EngineBrowseActivity : ComponentActivity() {
     private lateinit var itemList: ListView
     private var kind = ServerKind.EMBY
     private var libraries: List<MediaLibrary> = emptyList()
+    /** What the right list shows: a library's titles, or one series' episodes. */
+    private var shown: List<MediaItem> = emptyList()
+    private var library: MediaLibrary? = null
+    private var libraryItems: List<MediaItem> = emptyList()
+    private var series: MediaItem? = null
+
+    private lateinit var video: PlayerView
+    private var player: ExoPlayer? = null
+    private var playing: EngineBrowser.Playback? = null
+    private var reporter: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -69,8 +94,19 @@ class EngineBrowseActivity : ComponentActivity() {
             password.requestFocus()
         } ?: address.requestFocus()
         onBackPressedDispatcher.addCallback(this) {
-            if (libraryList.visibility == View.VISIBLE) showForm() else finish()
+            when {
+                player != null -> closePlayer()
+                series != null -> library?.let { showItems(it, libraryItems) }
+                libraryList.visibility == View.VISIBLE -> showForm()
+                else -> finish()
+            }
         }
+    }
+
+    override fun onStop() {
+        // Leaving the page (Home, screen off) ends playback and sends the stop report.
+        if (player != null) closePlayer()
+        super.onStop()
     }
 
     override fun onDestroy() {
@@ -108,14 +144,126 @@ class EngineBrowseActivity : ComponentActivity() {
         itemList.adapter = null
         job = scope.launch {
             try {
-                val items = browser.items(library.id)
-                heading.text = "${library.name} · ${items.size} 部"
-                itemList.adapter = rows(items.map(EngineBrowser::caption))
+                showItems(library, browser.items(library.id))
+                itemList.requestFocus()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 heading.text = "${library.name}\n${EngineBrowser.describe(failure)}"
             }
+        }
+    }
+
+    private fun showItems(of: MediaLibrary, items: List<MediaItem>) {
+        library = of
+        libraryItems = items
+        series = null
+        show(items, "${of.name} · ${items.size} 部")
+    }
+
+    private fun show(items: List<MediaItem>, title: String) {
+        shown = items
+        heading.text = title
+        itemList.adapter = rows(items.map(EngineBrowser::caption))
+    }
+
+    private fun choose(item: MediaItem) {
+        if (item.kind == ItemKind.SERIES) openSeries(item) else play(item)
+    }
+
+    private fun openSeries(item: MediaItem) {
+        job?.cancel()
+        heading.text = "${item.name} · 正在读取…"
+        job = scope.launch {
+            try {
+                val episodes = browser.episodes(item)
+                series = item
+                show(episodes, "${item.name} · ${episodes.size} 集（返回键回到列表）")
+                itemList.requestFocus()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                heading.text = "${item.name}\n${EngineBrowser.describe(failure)}"
+            }
+        }
+    }
+
+    private fun play(item: MediaItem) {
+        if (job?.isActive == true || player != null) return
+        val before = heading.text
+        heading.text = "${item.name} · 正在打开…"
+        job = scope.launch {
+            try {
+                val playback = browser.playback(item)
+                heading.text = before
+                startPlayer(playback)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                heading.text = "${item.name}\n${EngineBrowser.describe(failure)}"
+            }
+        }
+    }
+
+    private fun startPlayer(playback: EngineBrowser.Playback) {
+        // The stream address and its headers come from the engine; Media3 only fetches bytes.
+        val http = DefaultHttpDataSource.Factory()
+            .setUserAgent("Viora/TV-engine-trial")
+            .setDefaultRequestProperties(playback.headers)
+            .setAllowCrossProtocolRedirects(true)
+        val next = ExoPlayer.Builder(this).setMediaSourceFactory(DefaultMediaSourceFactory(http)).build()
+        player = next
+        playing = playback
+        video.player = next
+        video.visibility = View.VISIBLE
+        video.requestFocus()
+        next.addListener(object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                Log.w(TAG, "playback failed: ${error.errorCodeName}")
+                closePlayer()
+                heading.text = "${playback.title}\n播放失败：${error.errorCodeName}"
+            }
+
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_ENDED) closePlayer()
+            }
+        })
+        next.setMediaItem(androidx.media3.common.MediaItem.fromUri(playback.url), playback.startMs)
+        next.playWhenReady = true
+        next.prepare()
+        reporter = scope.launch {
+            report(ReportKind.START, playback, playback.startMs, false)
+            while (isActive) {
+                delay(REPORT_EVERY_MS)
+                val p = player ?: break
+                report(ReportKind.PROGRESS, playback, p.currentPosition, !p.isPlaying)
+            }
+        }
+    }
+
+    private fun closePlayer() {
+        val p = player ?: return
+        val playback = playing
+        val position = p.currentPosition.takeIf { it != C.TIME_UNSET } ?: 0L
+        reporter?.cancel()
+        reporter = null
+        player = null
+        playing = null
+        video.player = null
+        video.visibility = View.GONE
+        p.release()
+        if (playback != null) scope.launch { report(ReportKind.STOPPED, playback, position, false) }
+        itemList.requestFocus()
+    }
+
+    private suspend fun report(kind: ReportKind, playback: EngineBrowser.Playback, positionMs: Long, paused: Boolean) {
+        try {
+            browser.report(kind, playback, positionMs, paused)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            // Progress is best effort on this trial page; the engine already logged the step.
+            Log.w(TAG, "report $kind failed: ${failure.message}")
         }
     }
 
@@ -130,6 +278,10 @@ class EngineBrowseActivity : ComponentActivity() {
 
     private fun showForm() {
         job?.cancel()
+        closePlayer()
+        series = null
+        library = null
+        shown = emptyList()
         browser.signOut()
         libraries = emptyList()
         libraryList.visibility = View.GONE
@@ -181,7 +333,7 @@ class EngineBrowseActivity : ComponentActivity() {
             setTextColor(Color.WHITE)
         }
         val note = TextView(this).apply {
-            text = "地址示例：http://192.168.1.10:8096\n由 Rust 引擎联网。密码只用于这次登录，不会保存。暂不支持播放和 Plex。"
+            text = "地址示例：http://192.168.1.10:8096\n由 Rust 引擎联网。密码只用于这次登录，不会保存。暂不支持 Plex。"
             textSize = 14f
             setTextColor(0xB3FFFFFF.toInt())
         }
@@ -207,19 +359,31 @@ class EngineBrowseActivity : ComponentActivity() {
             addView(libraryList, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(12) })
         }
         heading = TextView(this).apply { textSize = 18f; setTextColor(Color.WHITE) }
-        itemList = ListView(this)
+        itemList = ListView(this).apply {
+            setOnItemClickListener { _, _, position, _ -> shown.getOrNull(position)?.let(::choose) }
+        }
         val right = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(heading)
             addView(itemList, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(12) })
         }
-        return LinearLayout(this).apply {
+        val browse = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(0xFF10131C.toInt())
             setPadding(dp(48), dp(32), dp(48), dp(32))
             gravity = Gravity.TOP
             addView(left, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 2f).apply { marginEnd = dp(40) })
             addView(right, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 3f))
+        }
+        video = PlayerView(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(Color.BLACK)
+            isFocusable = true
+            setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS)
+        }
+        return FrameLayout(this).apply {
+            addView(browse, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            addView(video, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         }
     }
 
@@ -246,6 +410,7 @@ class EngineBrowseActivity : ComponentActivity() {
 
     private companion object {
         const val TAG = "VioraEngine"
+        const val REPORT_EVERY_MS = 10_000L
         @Volatile var loggerInstalled = false
     }
 }

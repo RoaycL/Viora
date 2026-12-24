@@ -5,6 +5,8 @@ import uniffi.viora_engine.EngineException
 import uniffi.viora_engine.ItemKind
 import uniffi.viora_engine.MediaLibrary
 import uniffi.viora_engine.MediaItem
+import uniffi.viora_engine.MediaSource
+import uniffi.viora_engine.ReportKind
 import uniffi.viora_engine.ServerAccount
 import uniffi.viora_engine.ServerKind
 import uniffi.viora_engine.ServerLine
@@ -20,6 +22,16 @@ import uniffi.viora_engine.Store
  */
 internal class EngineBrowser(storePath: String, appVersion: String, deviceName: String) : AutoCloseable {
     data class Saved(val kind: ServerKind, val address: String, val username: String)
+
+    /** One stream to hand to the system player, plus what progress reports need. */
+    data class Playback(
+        val title: String,
+        val url: String,
+        val headers: Map<String, String>,
+        val startMs: Long,
+        val source: MediaSource,
+        val playSessionId: String?,
+    )
 
     private val store = Store.open(storePath)
     private val identity = ClientIdentity(
@@ -56,8 +68,34 @@ internal class EngineBrowser(storePath: String, appVersion: String, deviceName: 
     }
 
     /** The whole library, or an error; never a partial list. */
-    suspend fun items(libraryId: String): List<MediaItem> =
-        checkNotNull(account) { "Sign in before listing a library." }.libraryItems(libraryId)
+    suspend fun items(libraryId: String): List<MediaItem> = signedIn().libraryItems(libraryId)
+
+    /** All episodes of a series, in order. */
+    suspend fun episodes(series: MediaItem): List<MediaItem> = signedIn().episodes(series.id, null)
+
+    /** The first source the server offers, opened for playback from the saved position. */
+    suspend fun playback(item: MediaItem): Playback {
+        val account = signedIn()
+        val info = account.playbackInfo(item.id, true)
+        val source = info.sources.firstOrNull()
+            ?: throw EngineException.ItemUnavailable("${item.name}: the server offers no playable version")
+        val request = account.streamRequest(source, info.playSessionId)
+        val resume = item.userData?.takeUnless { it.played }?.positionMs ?: 0L
+        return Playback(
+            title = caption(item),
+            url = request.url,
+            headers = request.headers.associate { it.name to it.value },
+            startMs = resume.coerceAtLeast(0L),
+            source = source,
+            playSessionId = info.playSessionId,
+        )
+    }
+
+    /** Start / progress / stop for the server's "continue watching". */
+    suspend fun report(kind: ReportKind, playback: Playback, positionMs: Long, paused: Boolean) =
+        signedIn().report(kind, playback.source, positionMs.coerceAtLeast(0L), playback.playSessionId, paused)
+
+    private fun signedIn(): ServerAccount = checkNotNull(account) { "Sign in before listing a library." }
 
     fun signOut() {
         account?.close()
@@ -96,6 +134,7 @@ internal class EngineBrowser(storePath: String, appVersion: String, deviceName: 
                 is EngineException.InvalidResponse -> "服务器的回应看不懂，可能选错了服务器类型"
                 is EngineException.InvalidArgument -> "请填写完整"
                 is EngineException.RateLimited -> "请求太频繁，稍后再试"
+                is EngineException.ItemUnavailable -> "这部片子现在放不了"
                 else -> "出错了"
             }
             val detail = failure.message?.takeIf { it.isNotBlank() } ?: failure.javaClass.simpleName
@@ -103,6 +142,11 @@ internal class EngineBrowser(storePath: String, appVersion: String, deviceName: 
         }
 
         fun caption(item: MediaItem): String = buildString {
+            if (item.kind == ItemKind.EPISODE) {
+                item.seasonNumber?.let { append("S").append(it) }
+                item.episodeNumber?.let { append("E").append(it) }
+                if (isNotEmpty()) append(" · ")
+            }
             append(item.name)
             item.year?.let { append(" · ").append(it) }
             when (item.kind) {
