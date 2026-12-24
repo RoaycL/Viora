@@ -470,7 +470,7 @@ internal sealed class EngineTrialWindow : Window
         _ = LoadPoster(container, image, item);
     }
 
-    private async Task LoadPoster(SelectorItem container, Image image, MediaItem item)
+    private async Task LoadPoster(Microsoft.UI.Xaml.Controls.Primitives.SelectorItem container, Image image, MediaItem item)
     {
         var path = await _posters!.File(item, PosterWidth);
         if (path is null || !ReferenceEquals(container.Content, item)) return;
