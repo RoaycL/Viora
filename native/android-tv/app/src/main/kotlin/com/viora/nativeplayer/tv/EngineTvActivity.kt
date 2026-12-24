@@ -380,6 +380,18 @@ class EngineTvActivity : ComponentActivity() {
                 val wide = title == "继续观看"
                 column.addView(row(title, entries.map { tileOf(it, wide) }))
             }
+            if (home.people.isNotEmpty()) column.addView(row("热门人物", home.people.map { person ->
+                Tile(person.name, person.role, false, person.profilePath?.let { "tmdb|$it|w185" },
+                    person.profilePath?.let { p -> { PlaybackRequest(browser.tmdbImage(p, "w185"), emptyList()) } }, shape = PERSON) {
+                    goDeeper({ show(Page.HOME) }) { showCards(person.name, "参与的作品") { browser.personCredits(person.id) } }
+                }
+            }))
+            if (home.networks.isNotEmpty()) column.addView(row("播出平台", home.networks.map { network ->
+                Tile(network.name, null, false, "tmdb|${network.logoPath}|w300",
+                    { PlaybackRequest(browser.tmdbImage(network.logoPath, "w300"), emptyList()) }, shape = BRAND) {
+                    goDeeper({ show(Page.HOME) }) { showCards(network.name, "正在播出的剧") { browser.networkTitles(network.id) } }
+                }
+            }))
             if (home.shelves.isEmpty()) column.addView(text(24, TEXT3).apply {
                 text = "这个服务器还没有内容"
                 setPadding(SAFE_H, 24, SAFE_H, 0)
@@ -554,6 +566,8 @@ class EngineTvActivity : ComponentActivity() {
         val progress: Float? = null,
         /** False where the picture already names it (a library's own image). */
         val label: Boolean = true,
+        /** [POSTER], [WIDE], [PERSON] (round 160) or [BRAND] (300×170 logo on light grey). */
+        val shape: Int = if (wide) WIDE else POSTER,
         val onLongClick: (() -> Unit)? = null,
         val onClick: () -> Unit,
     )
@@ -609,7 +623,7 @@ class EngineTvActivity : ComponentActivity() {
         val subtitle: TextView,
         val fill: View,
         val track: View,
-        val wide: Boolean,
+        val shape: Int,
     ) : RecyclerView.ViewHolder(root) {
         var job: Job? = null
         var tile: Tile? = null
@@ -617,12 +631,11 @@ class EngineTvActivity : ComponentActivity() {
         fun bind(t: Tile) {
             tile = t
             title.text = t.title
-            title.visibility = if (t.label) View.VISIBLE else View.INVISIBLE
+            title.visibility = if (shape == BRAND) View.GONE else if (t.label) View.VISIBLE else View.INVISIBLE
             subtitle.text = t.subtitle.orEmpty()
-            subtitle.visibility = if (t.subtitle.isNullOrEmpty()) View.GONE else View.VISIBLE
+            subtitle.visibility = if (t.subtitle.isNullOrEmpty() || shape == BRAND) View.GONE else View.VISIBLE
             placeholder.text = t.title
-            val w = if (wide) 400 else 220
-            val h = if (wide) 225 else 330
+            val (w, h) = size(shape)
             track.visibility = if (t.progress != null) View.VISIBLE else View.GONE
             fill.visibility = track.visibility
             fill.layoutParams = (fill.layoutParams as FrameLayout.LayoutParams).apply { width = ((w - 24) * (t.progress ?: 0f)).toInt() }
@@ -641,10 +654,20 @@ class EngineTvActivity : ComponentActivity() {
         }
     }
 
-    private fun cardView(wide: Boolean): TileHolder {
-        val w = if (wide) 400 else 220
-        val h = if (wide) 225 else 330
-        val image = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+    private fun size(shape: Int) = when (shape) {
+        WIDE -> 400 to 225
+        PERSON -> 160 to 160
+        BRAND -> 300 to 170
+        else -> 220 to 330
+    }
+
+    private fun cardView(shape: Int): TileHolder {
+        val (w, h) = size(shape)
+        val radius = if (shape == PERSON) 80f else 16f
+        val image = ImageView(this).apply {
+            scaleType = if (shape == BRAND) ImageView.ScaleType.FIT_CENTER else ImageView.ScaleType.CENTER_CROP
+            if (shape == BRAND) setPadding(40, 30, 40, 30)
+        }
         val placeholder = text(24, TEXT3, lines = 3).apply {
             gravity = Gravity.CENTER
             setPadding(16, 16, 16, 16)
@@ -652,7 +675,7 @@ class EngineTvActivity : ComponentActivity() {
         val track = View(this).apply { background = round(0x33FFFFFF, 2f) }
         val fill = View(this).apply { background = round(Color.WHITE, 2f) }
         val frame = FrameLayout(this).apply {
-            background = round(0xFF1F2433.toInt(), 16f)
+            background = round(if (shape == BRAND) 0xFFF2F2F5.toInt() else 0xFF1F2433.toInt(), radius)
             clipToOutline = true
             outlineProvider = ViewOutlineProvider.BACKGROUND
             addView(placeholder, FrameLayout.LayoutParams(w, h))
@@ -660,8 +683,8 @@ class EngineTvActivity : ComponentActivity() {
             addView(track, FrameLayout.LayoutParams(w - 24, 4, Gravity.BOTTOM or Gravity.START).apply { leftMargin = 12; bottomMargin = 12 })
             addView(fill, FrameLayout.LayoutParams(0, 4, Gravity.BOTTOM or Gravity.START).apply { leftMargin = 12; bottomMargin = 12 })
         }
-        val title = text(22, 0xE0FFFFFF.toInt())
-        val subtitle = text(18, TEXT3)
+        val title = text(if (shape == PERSON) 20 else 22, 0xE0FFFFFF.toInt()).apply { if (shape == PERSON) gravity = Gravity.CENTER_HORIZONTAL }
+        val subtitle = text(if (shape == PERSON) 16 else 18, TEXT3).apply { if (shape == PERSON) gravity = Gravity.CENTER_HORIZONTAL }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             isFocusable = true
@@ -671,13 +694,13 @@ class EngineTvActivity : ComponentActivity() {
             addView(title, LinearLayout.LayoutParams(w, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 12 })
             addView(subtitle, LinearLayout.LayoutParams(w, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 4 })
         }
-        root.layoutParams = RecyclerView.LayoutParams(w, h + 12 + 64)
-        val holder = TileHolder(root, frame, image, placeholder, title, subtitle, fill, track, wide)
+        root.layoutParams = RecyclerView.LayoutParams(w, h + if (shape == BRAND) 0 else 12 + 64)
+        val holder = TileHolder(root, frame, image, placeholder, title, subtitle, fill, track, shape)
         root.setOnFocusChangeListener { _, focused ->
             frame.pivotX = w / 2f
             frame.pivotY = h / 2f
             frame.animate().scaleX(if (focused) 1.08f else 1f).scaleY(if (focused) 1.08f else 1f).setDuration(150).withLayer().start()
-            frame.foreground = if (focused) round(0, 16f, stroke = 4, strokeColor = Color.WHITE) else null
+            frame.foreground = if (focused) round(0, radius, stroke = 4, strokeColor = Color.WHITE) else null
             frame.elevation = if (focused) 12f else 0f
             title.setTextColor(if (focused) Color.WHITE else 0xE0FFFFFF.toInt())
             title.typeface = if (focused) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
@@ -689,8 +712,8 @@ class EngineTvActivity : ComponentActivity() {
 
     private inner class Tiles(var list: List<Tile>) : RecyclerView.Adapter<TileHolder>() {
         override fun getItemCount() = list.size
-        override fun getItemViewType(position: Int) = if (list[position].wide) 1 else 0
-        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) = cardView(viewType == 1)
+        override fun getItemViewType(position: Int) = list[position].shape
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) = cardView(viewType)
         override fun onBindViewHolder(holder: TileHolder, position: Int) = holder.bind(list[position])
         override fun onViewRecycled(holder: TileHolder) {
             holder.job?.cancel()
@@ -708,8 +731,8 @@ class EngineTvActivity : ComponentActivity() {
 
     /** One stable row: its title, then a horizontal list with room for the focus scale. */
     private fun row(title: String, tiles: List<Tile>): View {
-        val wide = tiles.firstOrNull()?.wide == true
-        val h = (if (wide) 225 else 330) + 12 + 64
+        val shape = tiles.firstOrNull()?.shape ?: POSTER
+        val h = size(shape).second + if (shape == BRAND) 0 else 12 + 64
         val list = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@EngineTvActivity, RecyclerView.HORIZONTAL, false)
             adapter = Tiles(tiles)
@@ -809,6 +832,16 @@ class EngineTvActivity : ComponentActivity() {
             addView(text(24, TEXT3, lines = 4).apply { text = detail }, LinearLayout.LayoutParams(1100, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 16 })
             if (action != null) addView(pill(action, primary = true, onClick = onAction), margins(top = 36))
         }
+
+    /** TMDB titles (a person's work, a network's shows); the ones on this server open their detail. */
+    private fun showCards(title: String, subtitle: String, read: suspend () -> List<EngineBrowser.HomeEntry>) {
+        showTopBar(true)
+        mount(loadingPage(title))
+        load(title) {
+            val entries = read()
+            mount(gridPage(title, subtitle, entries.map { tileOf(it, false) }, false, empty = "TMDB 上没有找到"))
+        }
+    }
 
     // ---- 收藏、观看记录 ----
 
@@ -1654,6 +1687,10 @@ class EngineTvActivity : ComponentActivity() {
         /** Debug only: sign in to this public Jellyfin demo (user demo, no password) when nothing is saved. */
         const val DEMO = "demo"
         private const val EPISODES = "episodes"
+        private const val POSTER = 0
+        private const val WIDE = 1
+        private const val PERSON = 2
+        private const val BRAND = 3
         private const val W = 1920
         private const val H = 1080
         private const val SAFE_H = 96

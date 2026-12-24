@@ -439,6 +439,8 @@ internal class EngineBrowser(
         val heroBadge: String,
         val shelves: List<Pair<String, List<HomeEntry>>>,
         val notes: List<String>,
+        val people: List<uniffi.viora_engine.TmdbPerson> = emptyList(),
+        val networks: List<uniffi.viora_engine.TmdbNetwork> = emptyList(),
     )
 
     /**
@@ -455,12 +457,15 @@ internal class EngineBrowser(
         latest.await().takeIf { it.isNotEmpty() }?.let { shelves += "最近入库" to it.map { item -> HomeEntry.Item(item) } }
         var hero: List<HomeEntry> = emptyList()
         var badge = "最近入库"
+        var people: List<uniffi.viora_engine.TmdbPerson> = emptyList()
+        var networks: List<uniffi.viora_engine.TmdbNetwork> = emptyList()
         val config = tmdbConfig()
         if (tmdbEnabled(config)) {
             val failures = mutableListOf<String>()
             TmdbClient(store, identity, config).use { tmdb ->
                 val rows = HOME_TMDB_ROWS.map { (row, title) -> title to async { runCatching { tmdb.row(row) } } }
                 val trending = async { runCatching { tmdb.row(TmdbRow.TRENDING_DAY) } }
+                val popular = async { runCatching { tmdb.popularPeople() } }
                 trending.await().getOrNull()?.filter { !it.backdropPath.isNullOrEmpty() }?.take(HERO_COUNT)
                     ?.takeIf { it.isNotEmpty() }?.let { cards ->
                         hero = cards.map { HomeEntry.Card(it, onServer(it)) }
@@ -475,14 +480,24 @@ internal class EngineBrowser(
                     if (cards.isEmpty()) continue
                     shelves += title to cards.take(HOME_ROW).map { HomeEntry.Card(it, onServer(it)) }
                 }
+                people = popular.await().getOrDefault(emptyList()).take(HOME_ROW)
             }
+            networks = uniffi.viora_engine.tmdbNetworks()
             if (failures.isNotEmpty()) notes += "TMDB 暂时读不到：${failures.joinToString("、")}"
         }
         if (hero.isEmpty()) {
             hero = latest.await().filter { !it.backdropImageTag.isNullOrEmpty() }.take(HERO_COUNT).map { HomeEntry.Item(it) }
         }
-        HomePage(hero, badge, shelves, notes)
+        HomePage(hero, badge, shelves, notes, people, networks)
     }
+
+    /** A person's work from TMDB, each with this server's copy when it has one. */
+    suspend fun personCredits(id: Long): List<HomeEntry> =
+        TmdbClient(store, identity, tmdbConfig()).use { it.person(id) }.credits.map { HomeEntry.Card(it, onServer(it)) }
+
+    /** A network's shows from TMDB, each with this server's copy when it has one. */
+    suspend fun networkTitles(id: Long): List<HomeEntry> =
+        TmdbClient(store, identity, tmdbConfig()).use { it.network(id) }.map { HomeEntry.Card(it, onServer(it)) }
 
     /** One title by id on the current server (a hand-over from another page). */
     suspend fun item(id: String): MediaItem = signedIn().item(id)
