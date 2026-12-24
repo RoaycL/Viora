@@ -64,8 +64,9 @@ async fn dropped_truncated_and_non_json_responses_are_named_errors() {
     assert!(emby(&base).libraries().await.is_err());
 
     // Nothing listening.
+    // Refused at once on Linux; Windows retries the SYN and may time out.
     let e = emby("http://127.0.0.1:9").libraries().await.unwrap_err();
-    assert!(matches!(e, Error::Transport(_)), "{e}");
+    assert!(matches!(e, Error::Transport(_) | Error::Timeout(_)), "{e}");
 }
 
 #[tokio::test]
