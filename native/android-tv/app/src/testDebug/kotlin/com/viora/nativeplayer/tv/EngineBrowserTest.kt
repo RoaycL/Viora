@@ -58,6 +58,9 @@ class EngineBrowserTest {
                 }
                 path == "/dav/Viora/config.json" && exchange.requestMethod == "GET" ->
                     cloud?.let { 200 to it } ?: (404 to "")
+                path == "/dtok/api/v2/match" ->
+                    200 to """{"isMatched":true,"matches":[{"episodeId":77,"animeId":7,"animeTitle":"流浪地球","episodeTitle":"电影"}]}"""
+                path == "/dtok/api/v2/comment/77" -> 200 to """{"comments":[{"p":"1.5,1,16777215","m":"开场"}]}"""
                 !auth.contains("tok-123") -> 401 to "{}"
                 path == "/Users/u1/Views" ->
                     200 to """{"Items":[{"Id":"lib1","Name":"电影","CollectionType":"movies"}],"TotalRecordCount":1}"""
@@ -97,7 +100,53 @@ class EngineBrowserTest {
     }
 
     private val address get() = "http://127.0.0.1:${server.address.port}"
-    private fun browser(name: String = "engine") = EngineBrowser(File(dir, "$name.sqlite").absolutePath, "0.2.0", "JVM test")
+    private fun browser(name: String = "engine", vault: SecretVault = MemoryVault()) =
+        EngineBrowser(File(dir, "$name.sqlite").absolutePath, "0.2.0", "JVM test", vault)
+
+    @Test
+    fun restartSignsInWithTheSavedSessionThenThePassword() = runBlocking {
+        val vault = MemoryVault()
+        val id = browser(vault = vault).use {
+            it.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            it.serverId!!
+        }
+        assertEquals("secret-pw", vault.get("pw.$id"))
+        seen.clear()
+        // Restart: the saved session is restored, no password is sent.
+        browser(vault = vault).use { browser ->
+            assertEquals(listOf("lib1"), browser.resume()!!.map { it.id })
+            assertTrue(browser.serverId != null)
+        }
+        assertEquals(listOf("GET /Users/u1/Views"), seen.toList())
+        // The token expired on the server: fall back to the saved password once.
+        vault.put("session.$id", """{"userId":"u1","token":"expired"}""")
+        seen.clear()
+        browser(vault = vault).use { assertEquals(1, it.resume()!!.size) }
+        assertEquals("POST /Users/AuthenticateByName", seen.first { it.startsWith("POST") })
+        assertTrue(vault.get("session.$id")!!.contains("tok-123"))
+        // Forgetting leaves nothing to resume with.
+        browser(vault = vault).use { browser ->
+            browser.forgetCurrent()
+            assertEquals(null, browser.resume())
+            assertEquals(null, vault.get("pw.$id"))
+        }
+    }
+
+    @Test
+    fun danmakuForThePlayingMovieFromTheUsersServer() = runBlocking {
+        browser().use { browser ->
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            browser.saveDanmakuSettings(EngineBrowser.DanmakuSettings(true, listOf("$address/dtok/"), false))
+            assertEquals(listOf("$address/dtok"), browser.danmakuSettings().servers)
+            val movie = browser.items("lib1").first { it.id == "m1" }
+            val info = browser.versions(movie)
+            val (track, shift) = browser.danmaku(browser.playback(movie, info, info.sources[0]))!!
+            assertEquals(listOf(1_500L to "开场"), track.comments.map { it.timeMs to it.text })
+            assertEquals(0L, shift)
+            browser.saveDanmakuSettings(EngineBrowser.DanmakuSettings(false, listOf("$address/dtok"), false))
+            assertEquals(null, browser.danmaku(browser.playback(movie, info, info.sources[0])))
+        }
+    }
 
     @Test
     fun webDavCarriesTheServerListToAnotherDevice() = runBlocking {

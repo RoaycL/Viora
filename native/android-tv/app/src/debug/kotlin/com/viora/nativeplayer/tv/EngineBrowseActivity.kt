@@ -48,6 +48,11 @@ import uniffi.viora_engine.ReportKind
 import uniffi.viora_engine.ServerKind
 import uniffi.viora_engine.SkipSegment
 import uniffi.viora_engine.WebDavConfig
+import uniffi.viora_engine.EngineException
+import uniffi.viora_engine.danmakuBuiltinAvailable
+import uniffi.viora_engine.danmakuTest
+import android.widget.CheckBox
+import android.widget.Toast
 import uniffi.viora_engine.setLogger
 import java.io.File
 
@@ -91,6 +96,8 @@ class EngineBrowseActivity : ComponentActivity() {
     /** Segments the viewer skipped or let play; the button does not come back for them. */
     private val dismissed = mutableSetOf<SkipSegment>()
     private var watcher: Job? = null
+    private lateinit var danmaku: DanmakuView
+    private var danmakuJob: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -99,6 +106,7 @@ class EngineBrowseActivity : ComponentActivity() {
             File(filesDir, "engine-trial.sqlite").absolutePath,
             packageManager.getPackageInfo(packageName, 0).versionName ?: "0",
             Build.MODEL ?: "Android TV",
+            KeystoreVault(this),
         )
         setContentView(layout())
         chooseKind(kind)
@@ -107,6 +115,7 @@ class EngineBrowseActivity : ComponentActivity() {
             address.setText(saved.address)
             username.setText(saved.username)
             password.requestFocus()
+            resume()
         } ?: address.requestFocus()
         onBackPressedDispatcher.addCallback(this) {
             when {
@@ -128,6 +137,24 @@ class EngineBrowseActivity : ComponentActivity() {
         scope.cancel()
         browser.close()
         super.onDestroy()
+    }
+
+    /** Signs in to the last server with what the Keystore kept, so a restart needs no password. */
+    private fun resume() {
+        status.text = "正在用保存的登录信息登录…"
+        signIn.isEnabled = false
+        job = scope.launch {
+            try {
+                val found = browser.resume()
+                if (found == null) status.text = "" else showLibraries(found)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                status.text = EngineBrowser.describe(failure)
+            } finally {
+                signIn.isEnabled = true
+            }
+        }
     }
 
     private fun submit(token: String? = null) {
@@ -387,6 +414,10 @@ class EngineBrowseActivity : ComponentActivity() {
                 if (!playback.transcoded && cannotDecode(tracks)) video.post { transcode(playback) }
             }
 
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                danmaku.running = isPlaying
+            }
+
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_READY && watcher == null) watchSegments(playback, next)
                 if (state == Player.STATE_ENDED) closePlayer()
@@ -405,6 +436,8 @@ class EngineBrowseActivity : ComponentActivity() {
             .setUri(playback.url)
             .setSubtitleConfigurations(subtitles)
             .build()
+        danmaku.clock = { player?.takeIf { it === next }?.currentPosition }
+        loadDanmaku(playback)
         next.setMediaItem(media, playback.startMs)
         next.playWhenReady = true
         next.prepare()
@@ -445,6 +478,87 @@ class EngineBrowseActivity : ComponentActivity() {
                 delay(SEGMENT_CHECK_MS)
             }
         }
+    }
+
+    /** Finds this episode's danmaku in the background; playback never waits for it. */
+    private fun loadDanmaku(playback: EngineBrowser.Playback) {
+        danmakuJob?.cancel()
+        danmakuJob = scope.launch {
+            val found = try {
+                browser.danmaku(playback)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Log.w(TAG, "danmaku: ${failure.message}")
+                Toast.makeText(this@EngineBrowseActivity, "弹幕加载失败：${EngineBrowser.describe(failure)}", Toast.LENGTH_SHORT).show()
+                null
+            } ?: return@launch
+            if (playing?.source != playback.source) return@launch
+            val (track, shift) = found
+            danmaku.shiftMs = shift
+            danmaku.comments = track.comments
+            Toast.makeText(this@EngineBrowseActivity, "弹幕：${track.source}（${track.comments.size} 条）", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** Danmaku servers (your danmu_api, address with its token) and the on/off switch. */
+    private fun openDanmaku() {
+        val current = browser.danmakuSettings()
+        fun dp(value: Int) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
+        val servers = EditText(this).apply {
+            hint = "弹幕服务器，一行一个，最多 3 个\n例如 https://域名/token"
+            setText(current.servers.joinToString("\n"))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_VARIATION_URI
+            minLines = 2
+            imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
+        }
+        val enabled = CheckBox(this).apply { text = "播放时显示弹幕"; isChecked = current.enabled }
+        val builtin = CheckBox(this).apply {
+            val available = danmakuBuiltinAvailable()
+            text = if (available) "同时使用内置弹弹play" else "内置弹弹play（这个版本没有内置，需正式构建）"
+            isChecked = current.useBuiltin
+            isEnabled = available
+        }
+        val fields = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), 0)
+            for (view in listOf(enabled, servers, builtin)) addView(view)
+        }
+        fun read() = EngineBrowser.DanmakuSettings(enabled.isChecked, servers.text.lines(), builtin.isChecked)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("弹幕")
+            .setView(fields)
+            .setPositiveButton("保存") { _, _ ->
+                browser.saveDanmakuSettings(read())
+                status.text = "弹幕设置已保存"
+            }
+            .setNeutralButton("测试", null)
+            .setNegativeButton("取消", null)
+            .show()
+        // Test without closing the dialog.
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+            val first = read().servers.map(String::trim).firstOrNull(String::isNotEmpty)
+            if (first == null) {
+                Toast.makeText(this, "先填一个弹幕服务器", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            scope.launch {
+                val message = try {
+                    danmakuTest(first)
+                    "连接成功"
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (refused: EngineException.AuthRejected) {
+                    "token 不对（地址格式：https://域名/token）"
+                } catch (missing: EngineException.ItemUnavailable) {
+                    "地址不对，找不到弹幕接口（地址格式：https://域名/token）"
+                } catch (failure: Exception) {
+                    EngineBrowser.describe(failure)
+                }
+                Toast.makeText(this@EngineBrowseActivity, message, Toast.LENGTH_LONG).show()
+            }
+        }
+        enabled.requestFocus()
     }
 
     private fun showSkip(segment: SkipSegment?) {
@@ -513,6 +627,11 @@ class EngineBrowseActivity : ComponentActivity() {
         reporter = null
         watcher?.cancel()
         watcher = null
+        danmakuJob?.cancel()
+        danmakuJob = null
+        danmaku.running = false
+        danmaku.clock = null
+        danmaku.comments = emptyList()
         segments = emptyList()
         current = null
         dismissed.clear()
@@ -605,6 +724,19 @@ class EngineBrowseActivity : ComponentActivity() {
             addView(savedButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
             addView(webDavButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         }
+        val danmakuButton = button("弹幕").apply { setOnClickListener { openDanmaku() } }
+        val forgetButton = button("忘记保存的密码").apply {
+            setOnClickListener {
+                browser.forgetCurrent()
+                password.text.clear()
+                status.text = "已删除这台服务器保存的密码和登录状态"
+            }
+        }
+        val extras2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(danmakuButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+            addView(forgetButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
         status = TextView(this).apply { setTextColor(0xFFFFB4A9.toInt()); textSize = 15f }
 
         val title = TextView(this).apply {
@@ -624,7 +756,7 @@ class EngineBrowseActivity : ComponentActivity() {
         }
         form = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            for (view in listOf(note, kindRow, address, username, password, signIn, plexLink, extras, status)) {
+            for (view in listOf(note, kindRow, address, username, password, signIn, plexLink, extras, extras2, status)) {
                 addView(view, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) })
             }
         }
@@ -663,6 +795,9 @@ class EngineBrowseActivity : ComponentActivity() {
             setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS)
             setShowSubtitleButton(true)
         }
+        // Under the controller, over the picture.
+        danmaku = DanmakuView(this)
+        video.overlayFrameLayout?.addView(danmaku, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         skip = button("跳过片头").apply {
             visibility = View.GONE
             setOnClickListener { skipCurrent() }

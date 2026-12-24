@@ -7,7 +7,8 @@
         <!-- Debug builds get a second TV launcher tile for the Rust engine trial page,
              so the main shell and its UI tests stay unchanged. -->
         <activity android:name=".EngineBrowseActivity" android:exported="true"
-            android:label="Viora 新引擎试验" android:windowSoftInputMode="adjustPan">
+            android:label="Viora 新引擎试验" android:banner="@drawable/tv_banner"
+            android:windowSoftInputMode="adjustPan">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
