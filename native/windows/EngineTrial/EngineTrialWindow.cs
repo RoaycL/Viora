@@ -65,7 +65,7 @@ internal sealed class CredentialVault : ISecretVault
 }
 
 /// <summary>What the window shows after sign-in, besides the libraries.</summary>
-internal enum EngineMode { Home, Library, History, Favorites, Search, Settings }
+internal enum EngineMode { Home, Library, History, Favorites, Search, Settings, Downloads }
 
 internal sealed class EngineTrialWindow : Window
 {
@@ -87,6 +87,7 @@ internal sealed class EngineTrialWindow : Window
     private readonly ListView _itemList = new() { SelectionMode = ListViewSelectionMode.None, IsItemClickEnabled = true };
     private readonly Button _back = new() { Content = "返回" };
     private readonly Button _sync = new() { Content = "WebDAV 同步" };
+    private readonly Button _lines = new() { Content = "线路测速" };
     private readonly ListView _settingsList = new() { SelectionMode = ListViewSelectionMode.None, IsItemClickEnabled = true, Visibility = Visibility.Collapsed };
     private readonly TextBox _searchBox = new() { Header = "搜索", PlaceholderText = "片名、拼音或首字母，回车搜索", Visibility = Visibility.Collapsed };
     private readonly EngineMode _mode;
@@ -122,9 +123,10 @@ internal sealed class EngineTrialWindow : Window
             EngineMode.Search => "Viora · 搜索",
             EngineMode.Settings => "Viora · 设置",
             EngineMode.Home => "Viora · 首页",
+            EngineMode.Downloads => "Viora · 下载",
             _ => "Viora · 媒体服务器",
         };
-        var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Viora", "engine-trial");
+        var dir = DataDir;
         Directory.CreateDirectory(dir);
         _trial = new EngineTrialSession(
             Path.Combine(dir, "engine.sqlite"),
@@ -137,9 +139,11 @@ internal sealed class EngineTrialWindow : Window
         Closed += (_, _) =>
         {
             ClosePlayer();
+            _trial.Downloads(DownloadDir).SetListener(null);
             _trial.Dispose();
         };
 
+        if (mode == EngineMode.Downloads) ShowDownloads();
         if (mode == EngineMode.Settings) ShowSettings();
         else if (_trial.LastServer() is { } saved)
         {
@@ -173,6 +177,11 @@ internal sealed class EngineTrialWindow : Window
         _itemList.ItemClick += (sender, e) =>
         {
             var i = _itemList.Items.IndexOf(e.ClickedItem);
+            if (_downloadEntries is { } downloads)
+            {
+                if (i >= 0 && i < downloads.Length) _ = ChooseDownload(downloads[i]);
+                return;
+            }
             if (_homeEntries is { } home && _series is null)
             {
                 if (i < 0 || i >= home.Count) return;
@@ -186,6 +195,14 @@ internal sealed class EngineTrialWindow : Window
             }
             if (i >= 0 && i < _shown.Length) _ = Choose(_shown[i]);
         };
+        _itemList.RightTapped += (_, e) =>
+        {
+            if ((e.OriginalSource as FrameworkElement)?.DataContext is not { } row) return;
+            var i = _itemList.Items.IndexOf(row);
+            if (_downloadEntries is { } downloads) { if (i >= 0 && i < downloads.Length) _ = RemoveDownload(downloads[i]); }
+            else if (_homeEntries is null && i >= 0 && i < _shown.Length) _ = OfferDownload(_shown[i]);
+        };
+        _lines.Click += (_, _) => _ = OpenLines();
         _back.Click += (_, _) => Back();
         _sync.Click += (_, _) => _ = EditWebDav();
         _settingsList.ItemClick += (_, e) =>
@@ -206,7 +223,7 @@ internal sealed class EngineTrialWindow : Window
                      new TextBlock { Text = "Rust 引擎负责联网和数据，这个窗口只画界面。密码存在 Windows 凭据管理器，不进引擎数据库；下次打开自动登录。", TextWrapping = TextWrapping.Wrap, Opacity = 0.8 },
                      _searchBox,
                      _kind, _address, _username, _password,
-                     new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { _signIn, _forget, _sync } },
+                     new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { _signIn, _forget, _sync, _lines } },
                      _status,
                      new TextBlock { Text = "媒体库", FontSize = 18, Margin = new Thickness(0, 12, 0, 0) },
                  })
@@ -241,6 +258,9 @@ internal sealed class EngineTrialWindow : Window
         _playerLayer.Children.Add(_video);
         _playerLayer.Children.Add(_playerStatus);
         _playerLayer.Children.Add(closePlayer);
+        var subtitles = new Button { Content = "在线字幕", Margin = new Thickness(16, 16, 128, 16), HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top };
+        subtitles.Click += (_, _) => _ = OpenOnlineSubtitles();
+        _playerLayer.Children.Add(subtitles);
         _playerLayer.KeyDown += (sender, e) => { if (e.Key == Windows.System.VirtualKey.Escape) ClosePlayer(); };
 
         var root = new Grid();
@@ -285,6 +305,7 @@ internal sealed class EngineTrialWindow : Window
         _libraries = found;
         _libraryList.ItemsSource = found.Select(l => l.Name).ToList();
         _status.Text = found.Length == 0 ? "登录成功，但这个账号看不到任何媒体库" : $"已登录，{found.Length} 个媒体库";
+        if (_downloadEntries is not null) return; // the downloads page stays; signing in only lets paused ones resume
         _heading.Text = "选一个媒体库";
         _itemList.ItemsSource = null;
         if (found.Length > 0) _libraryList.Focus(FocusState.Programmatic);
@@ -313,6 +334,7 @@ internal sealed class EngineTrialWindow : Window
 
     private void ShowHome(List<HomeEntry> entries)
     {
+        _downloadEntries = null;
         _homeEntries = entries;
         _modeItems = null;
         _library = null;
@@ -357,6 +379,7 @@ internal sealed class EngineTrialWindow : Window
 
     private void Show(MediaItem[] items, string title)
     {
+        _downloadEntries = null;
         _shown = items;
         _itemList.ItemsSource = items.Select(Describe).ToList();
         _heading.Text = title;
@@ -558,7 +581,7 @@ internal sealed class EngineTrialWindow : Window
         var player = new MediaPlayer { AutoPlay = true };
         _player = player;
         _playing = playback;
-        _triedTranscode = playback.Url.Contains("master.m3u8") || playback.Url.Contains("start.m3u8");
+        _triedTranscode = playback.Offline || playback.Url.Contains("master.m3u8") || playback.Url.Contains("start.m3u8");
         var queue = DispatcherQueue;
         player.MediaOpened += (_, _) => queue.TryEnqueue(() =>
         {
@@ -584,7 +607,20 @@ internal sealed class EngineTrialWindow : Window
         _video.SetMediaPlayer(player);
         _playerLayer.Visibility = Visibility.Visible;
         _playerStatus.Text = $"{playback.Title} · 正在打开…";
-        player.Source = WinMediaSource.CreateFromUri(new Uri(playback.Url));
+        var media = WinMediaSource.CreateFromUri(new Uri(playback.Url));
+        if (playback.SubtitlePath is { } subtitle)
+        {
+            // Windows shows SRT / WebVTT / TTML itself; the track is turned on once it is read.
+            media.ExternalTimedTextSources.Add(Windows.Media.Core.TimedTextSource.CreateFromUri(new Uri(subtitle)));
+            var withSubtitle = new MediaPlaybackItem(media);
+            withSubtitle.TimedMetadataTracksChanged += (item, change) =>
+            {
+                for (uint t = 0; t < item.TimedMetadataTracks.Count; t++)
+                    item.TimedMetadataTracks.SetPresentationMode(t, TimedMetadataTrackPresentationMode.PlatformPresented);
+            };
+            player.Source = withSubtitle;
+        }
+        else player.Source = media;
         _video.Focus(FocusState.Programmatic);
 
         _ = Report(ReportKind.Start, playback, playback.StartMs, false);
@@ -631,6 +667,174 @@ internal sealed class EngineTrialWindow : Window
         if (sendStop && playback is not null) _ = Report(ReportKind.Stopped, playback, position, false);
         _itemList.Focus(FocusState.Programmatic);
     }
+
+    // ---- 在线字幕: OpenSubtitles / 射手网 for what is playing, then the same spot with the subtitle on. ----
+
+    private async Task OpenOnlineSubtitles()
+    {
+        if (_playing is not { } playback || _player is not { } player) return;
+        _playerStatus.Text = $"{playback.Title} · 正在找字幕…";
+        try
+        {
+            var found = await _trial.OnlineSubtitles(playback);
+            if (_playing != playback) return;
+            if (found.Subtitles.Length == 0)
+            {
+                _playerStatus.Text = $"{playback.Title} · 没找到字幕" + (found.Errors.Length > 0 ? "（" + string.Join("；", found.Errors) + "）" : "");
+                return;
+            }
+            var list = new ListView
+            {
+                ItemsSource = found.Subtitles.Select(o =>
+                    $"{o.Name} · {o.Provider}{(o.Language is { } l ? " · " + l : "")}{(o.Format is { } f ? " · " + f : "")}").ToList(),
+                SelectedIndex = 0, MaxHeight = 420,
+            };
+            var dialog = new ContentDialog
+            {
+                Title = "在线字幕", Content = list, PrimaryButtonText = "使用", CloseButtonText = "取消", XamlRoot = Content.XamlRoot,
+            };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary || _playing != playback) { _playerStatus.Text = playback.Title; return; }
+            var chosen = found.Subtitles[Math.Max(0, list.SelectedIndex)];
+            _playerStatus.Text = $"{playback.Title} · 正在下载字幕…";
+            var dir = Path.Combine(DataDir, "subtitles");
+            Directory.CreateDirectory(dir);
+            var path = await _trial.DownloadSubtitle(chosen, dir);
+            if (_playing != playback || _player != player) return;
+            if (Path.GetExtension(path).ToLowerInvariant() is ".ass" or ".ssa")
+            {
+                _playerStatus.Text = $"{playback.Title} · 这条是 ASS 特效字幕，Windows 系统播放器显示不了，换一条 SRT 的试试";
+                return;
+            }
+            var at = (long)player.PlaybackSession.Position.TotalMilliseconds;
+            var tried = _triedTranscode;
+            StartPlayer(playback with { StartMs = at, SubtitlePath = new Uri(path).AbsoluteUri });
+            _triedTranscode = tried;
+        }
+        catch (Exception e)
+        {
+            _playerStatus.Text = $"{playback.Title} · {EngineTrialSession.Describe(e)}";
+        }
+    }
+
+    // ---- 线路测速: every line of the current server, then pin one or go automatic. ----
+
+    private Task OpenLines() => Run("正在测每条线路…", async () =>
+    {
+        if (await _trial.ProbeServerLines() is not { } probed)
+        {
+            _status.Text = "先登录一个服务器";
+            return;
+        }
+        var (record, lines) = probed;
+        _status.Text = "";
+        var labels = new List<string> { "自动（用最快的）" + (record.ActiveLineId is null ? " · 当前" : "") };
+        labels.AddRange(lines.Select(l =>
+            $"{(string.IsNullOrEmpty(l.Name) ? l.Url : l.Name)} · {(l.LatencyMs is { } ms ? $"{ms} ms" : "连不上")}" +
+            (l.Proxied ? " · 走反代" : "") + (l.Id == record.ActiveLineId ? " · 当前" : "")));
+        var list = new ListView { ItemsSource = labels, SelectedIndex = 0 };
+        var dialog = new ContentDialog
+        {
+            Title = $"线路（{(string.IsNullOrEmpty(record.Name) ? record.Username : record.Name)}）", Content = list,
+            PrimaryButtonText = "使用", CloseButtonText = "取消", XamlRoot = Content.XamlRoot,
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        var pick = list.SelectedIndex;
+        _trial.ChooseLine(pick <= 0 ? null : lines[pick - 1].Id);
+        if (_trial.LastServer() is { } saved) _address.Text = saved.Address;
+        _status.Text = "已保存，下次登录用这条线路";
+    });
+
+    // ---- 下载（EngineMode.Downloads）: the engine downloads in the background, the list follows it. ----
+
+    private static string DataDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Viora", "engine-trial");
+    private static string DownloadDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "Viora");
+
+    /// <summary>The downloads list while it is shown; null on any other list.</summary>
+    private DownloadEntry[]? _downloadEntries;
+
+    private sealed class Listener(EngineTrialWindow window) : DownloadListener
+    {
+        public void Changed() => window.DispatcherQueue.TryEnqueue(() =>
+        {
+            if (window._downloadEntries is not null) window.RenderDownloads();
+        });
+    }
+
+    private void ShowDownloads()
+    {
+        _homeEntries = null;
+        _modeItems = null;
+        _library = null;
+        _series = null;
+        _shown = [];
+        _back.Visibility = Visibility.Collapsed;
+        Directory.CreateDirectory(DownloadDir);
+        _trial.Downloads(DownloadDir).SetListener(new Listener(this));
+        RenderDownloads();
+    }
+
+    private void RenderDownloads()
+    {
+        var entries = _trial.Downloads(DownloadDir).Entries();
+        _downloadEntries = entries;
+        _itemList.ItemsSource = entries.Select(EngineTrialSession.DownloadCaption).ToList();
+        _heading.Text = entries.Length == 0
+            ? "下载 · 还没有。在片子上点右键就能下载"
+            : $"下载 · {entries.Length} 项（点一下播放或暂停/继续，右键删除）";
+    }
+
+    private async Task ChooseDownload(DownloadEntry entry)
+    {
+        try
+        {
+            switch (entry.State)
+            {
+                case DownloadState.Done:
+                    StartPlayer(EngineTrialSession.Offline(entry));
+                    break;
+                case DownloadState.Downloading or DownloadState.Queued:
+                    _trial.Downloads(DownloadDir).Pause(entry.Id);
+                    break;
+                default:
+                    await _trial.ResumeDownload(entry, DownloadDir);
+                    break;
+            }
+        }
+        catch (Exception e)
+        {
+            _heading.Text = EngineTrialSession.Describe(e);
+        }
+    }
+
+    private async Task RemoveDownload(DownloadEntry entry)
+    {
+        var dialog = new ContentDialog
+        {
+            Title = "删除下载", Content = $"删除《{EngineTrialSession.Caption(entry.Item)}》和已下载的文件？",
+            PrimaryButtonText = "删除", CloseButtonText = "取消", XamlRoot = Content.XamlRoot,
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        _trial.Downloads(DownloadDir).Remove(entry.Id);
+        RenderDownloads();
+    }
+
+    /// <summary>Right click on a movie or episode: pick a version and download it.</summary>
+    private Task OfferDownload(MediaItem item) => item.Kind is not (ItemKind.Movie or ItemKind.Episode)
+        ? Task.CompletedTask
+        : Run($"{item.Name} · 正在读取版本…", async () =>
+        {
+            var info = await _trial.Versions(item);
+            var list = new ListView { ItemsSource = info.Sources.Select(VersionCaption).ToList(), SelectedIndex = 0 };
+            var dialog = new ContentDialog
+            {
+                Title = $"下载《{EngineTrialSession.Caption(item)}》", Content = list,
+                PrimaryButtonText = "下载", CloseButtonText = "取消", XamlRoot = Content.XamlRoot,
+            };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) { _heading.Text = item.Name; return; }
+            Directory.CreateDirectory(DownloadDir);
+            await _trial.Download(item, info, info.Sources[Math.Max(0, list.SelectedIndex)], DownloadDir);
+            _heading.Text = $"{item.Name} · 已开始下载，在「下载」页看进度";
+        }, _heading);
 
     private async Task Report(ReportKind kind, TrialPlayback playback, long positionMs, bool paused)
     {

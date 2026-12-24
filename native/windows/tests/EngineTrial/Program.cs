@@ -46,6 +46,18 @@ _ = Task.Run(async () =>
             if (pw == "secret-pw") reply = new { AccessToken = "tok-1", User = new { Id = "u1" } };
             else status = 401;
         }
+        else if (path == "/emby/System/Info/Public") reply = new { ServerName = "loopback", Version = "4.8.0", Id = "srv" };
+        else if (path.StartsWith("/emby/Videos/m1/stream"))
+        {
+            if (token != "tok-1") status = 401;
+            else
+            {
+                var bytes = System.Text.Encoding.UTF8.GetBytes("VIDEO-BYTES-0123456789");
+                ctx.Response.ContentType = "video/mp4";
+                ctx.Response.ContentLength64 = bytes.Length;
+                await ctx.Response.OutputStream.WriteAsync(bytes);
+            }
+        }
         else if (token != "tok-1") status = 401;
         else if (path == "/emby/Users/u1/Views")
             reply = new { Items = new[] { new { Id = "lib", Name = "电影", CollectionType = "movies" } }, TotalRecordCount = 1 };
@@ -96,6 +108,30 @@ try
         await trial.Report(ReportKind.Stopped, playback, 75_000, false);
         lock (seen) Check(seen.Contains("POST /emby/Sessions/Playing") && seen.Contains("POST /emby/Sessions/Playing/Stopped"), "start and stop reported");
         Check(vault.Get("pw." + trial.ServerId) == "secret-pw", "password in the vault");
+
+        var probed = await trial.ProbeServerLines();
+        Check(probed is { Lines: [{ LatencyMs: not null }] }, "the line is measured");
+        trial.ChooseLine(probed!.Value.Lines[0].Id);
+        Check((await trial.ProbeServerLines())!.Value.Record.ActiveLineId == probed.Value.Lines[0].Id, "the picked line is kept");
+        trial.ChooseLine(null);
+
+        var downloads = Path.Combine(dir.FullName, "downloads");
+        Directory.CreateDirectory(downloads);
+        var started = await trial.Download(items[0], info, info.Sources[0], downloads);
+        DownloadEntry? done = null;
+        for (var i = 0; i < 100 && done is null; i++)
+        {
+            await Task.Delay(100);
+            done = trial.Downloads(downloads).Entries().FirstOrDefault(e => e.Id == started.Id && e.State == DownloadState.Done);
+        }
+        Check(done is not null && File.ReadAllText(done.Path) == "VIDEO-BYTES-0123456789", "download finishes");
+        var offline = EngineTrialSession.Offline(done!);
+        Check(offline.Offline && offline.Url.StartsWith("file:"), "downloaded copy plays from disk");
+        int before; lock (seen) before = seen.Count;
+        await trial.Report(ReportKind.Start, offline, 0, false);
+        lock (seen) Check(seen.Count == before, "offline playback reports nothing");
+        Check(EngineTrialSession.DownloadCaption(done!).EndsWith("已下载"), "download caption");
+        trial.Downloads(downloads).Remove(done!.Id);
     }
     var stored = File.ReadAllBytes(db);
     Check(!System.Text.Encoding.UTF8.GetString(stored).Contains("secret-pw") && !System.Text.Encoding.UTF8.GetString(stored).Contains("tok-1"),

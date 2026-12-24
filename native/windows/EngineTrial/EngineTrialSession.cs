@@ -61,7 +61,7 @@ internal abstract record HomeEntry
 /// <summary>One stream for the system player plus what the progress reports need.</summary>
 internal sealed record TrialPlayback(
     string Title, string Url, IReadOnlyDictionary<string, string> Headers, long StartMs,
-    MediaSource Source, string? PlaySessionId, MediaItem Item);
+    MediaSource Source, string? PlaySessionId, MediaItem Item, bool Offline = false, string? SubtitlePath = null);
 
 /// <summary>
 /// The engine does network and storage; this keeps the signed-in account.
@@ -88,8 +88,11 @@ internal sealed class EngineTrialSession : IDisposable
     public EngineSettings Settings { get; }
     private readonly string _deviceName;
 
+    private readonly string _storePath;
+
     public EngineTrialSession(string storePath, string appVersion, string deviceName, ISecretVault secrets)
     {
+        _storePath = storePath;
         _store = Store.Open(storePath);
         _secrets = secrets;
         _deviceName = deviceName;
@@ -107,10 +110,132 @@ internal sealed class EngineTrialSession : IDisposable
         return record is null ? null : Saved(record);
     }
 
-    private static SavedServer Saved(ServerRecord record)
+    /// <summary>The line to use: the user's pick, else the fastest measured, else the first (through the proxy when marked).</summary>
+    private SavedServer Saved(ServerRecord record)
     {
-        var line = record.Lines.FirstOrDefault(l => l.Id == record.ActiveLineId) ?? record.Lines.FirstOrDefault();
-        return new SavedServer(record.Kind, line?.Url ?? "", record.Username);
+        var line = VioraEngineMethods.BestLine(record);
+        string address = "";
+        if (line is not null)
+        {
+            try { address = VioraEngineMethods.LineAddress(line, Settings.ProxyBase); }
+            catch (EngineException) { address = line.Url; }
+        }
+        return new SavedServer(record.Kind, address, record.Username);
+    }
+
+    /// <summary>The current (or last) server's lines with a fresh latency each (null = can't be reached).</summary>
+    public async Task<(ServerRecord Record, ServerLine[] Lines)?> ProbeServerLines()
+    {
+        var id = ServerId ?? _store.Setting(LastServerKey);
+        var record = id is null ? null : _store.Server(id);
+        if (id is null || record is null) return null;
+        string? userId = null, token = null;
+        try
+        {
+            if (_secrets.Get(SessionKey + id) is { } json && JsonNode.Parse(json) is JsonObject o)
+            {
+                userId = o["userId"]?.GetValue<string>();
+                token = o["token"]?.GetValue<string>();
+            }
+        }
+        catch (JsonException) { }
+        var probed = await VioraEngineMethods.ProbeLines(
+            new LineProbe(record.Kind, record.Username, record.Lines, Settings.ProxyBase, userId, token, 4000), _identity);
+        var updated = record with { Lines = probed };
+        _store.SaveServer(updated);
+        return (updated, probed);
+    }
+
+    /// <summary>Picks a line (null = automatic, the fastest); the next sign-in uses it.</summary>
+    public void ChooseLine(string? lineId)
+    {
+        var id = ServerId ?? _store.Setting(LastServerKey);
+        if (id is null || _store.Server(id) is not { } record) return;
+        _store.SaveServer(record with { ActiveLineId = lineId });
+    }
+
+    // ---- Online subtitles (OpenSubtitles, 射手网) for what is playing. ----
+
+    private SubtitleSearch SubtitleSearch()
+    {
+        var own = Settings.Subtitles;
+        return new SubtitleSearch(new SubtitleSourcesConfig(own.OsUsername, own.OsPassword, own.AssrtToken), _identity.AppVersion);
+    }
+
+    /// <summary>By TMDB / IMDb id when the server knows them, else by title, season and episode. Failed sources come back as lines.</summary>
+    public async Task<SubtitleSearchResult> OnlineSubtitles(TrialPlayback playback, SubtitleLanguage language = SubtitleLanguage.Chinese)
+    {
+        var item = playback.Item;
+        var episode = item.Kind == ItemKind.Episode;
+        var query = new SubtitleQuery(
+            episode ? item.SeriesName ?? item.Name : item.Name, item.OriginalTitle, item.Year,
+            long.TryParse(item.TmdbId, out var tmdb) ? tmdb : null, item.ImdbId,
+            episode ? item.SeasonNumber : null, episode ? item.EpisodeNumber : null);
+        using var search = SubtitleSearch();
+        return await search.Search(query, language);
+    }
+
+    /// <summary>Downloads one online subtitle into <paramref name="dir"/> and returns the file's path.</summary>
+    public async Task<string> DownloadSubtitle(OnlineSubtitle online, string dir)
+    {
+        using var search = SubtitleSearch();
+        var file = await search.Download(online);
+        return VioraEngineMethods.SubtitleSave(dir, file);
+    }
+
+    // ---- Downloads: one engine downloader per store for the whole process; it keeps going. ----
+
+    private static readonly Dictionary<string, Downloads> Downloaders = new();
+
+    public Downloads Downloads(string dir)
+    {
+        lock (Downloaders)
+        {
+            if (!Downloaders.TryGetValue(_storePath, out var d)) Downloaders[_storePath] = d = new Downloads(_store, dir);
+            return d;
+        }
+    }
+
+    private string Scope(string id)
+    {
+        var record = _store.Server(id) ?? throw new InvalidOperationException("server gone");
+        return VioraEngineMethods.AccountScope(id, record.Kind, record.Username, _userId);
+    }
+
+    /// <summary>Starts (or resumes) downloading one version from the signed-in server.</summary>
+    public async Task<DownloadEntry> Download(MediaItem item, PlaybackInfo info, MediaSource source, string dir)
+    {
+        var account = Account;
+        var id = ServerId ?? throw new InvalidOperationException("Sign in first.");
+        var request = await account.StreamRequest(source, info.PlaySessionId);
+        return await Downloads(dir).Add(id, Scope(id), item, source, request);
+    }
+
+    /// <summary>Continues a paused or failed download with a fresh address from its own server.</summary>
+    public async Task ResumeDownload(DownloadEntry entry, string dir)
+    {
+        var account = Account;
+        if (entry.ServerId != ServerId) throw new InvalidOperationException("先登录这个下载所在的服务器");
+        await Downloads(dir).Resume(entry.Id, await account.StreamRequest(entry.Source, null));
+    }
+
+    /// <summary>A finished download as a local playback (nothing reported to the server).</summary>
+    public static TrialPlayback Offline(DownloadEntry entry) => new(
+        Caption(entry.Item) + " · 已下载", new Uri(entry.Path).AbsoluteUri, new Dictionary<string, string>(),
+        entry.Played ? 0 : entry.PositionMs, entry.Source, null, entry.Item, Offline: true);
+
+    public static string DownloadCaption(DownloadEntry entry)
+    {
+        var percent = entry.Total is long total && total > 0 ? $" {entry.Received * 100 / total}%" : "";
+        var state = entry.State switch
+        {
+            DownloadState.Queued => "排队中",
+            DownloadState.Downloading => "下载中" + percent,
+            DownloadState.Paused => "已暂停" + percent,
+            DownloadState.Done => "已下载",
+            _ => "失败：" + entry.Error,
+        };
+        return $"{Caption(entry.Item)} · {state}";
     }
 
     private Dictionary<string, string> Passwords()
@@ -407,7 +532,8 @@ internal sealed class EngineTrialSession : IDisposable
     }
 
     public Task Report(ReportKind kind, TrialPlayback playback, long positionMs, bool paused) =>
-        Account.Report(kind, playback.Source, Math.Max(0, positionMs), playback.PlaySessionId, paused);
+        playback.Offline ? Task.CompletedTask
+            : Account.Report(kind, playback.Source, Math.Max(0, positionMs), playback.PlaySessionId, paused);
 
     public void SignOut()
     {
