@@ -215,7 +215,12 @@ internal sealed class EngineTrialWindow : Window
         {
             if (e.Key != Windows.System.VirtualKey.Enter) return;
             var query = _searchBox.Text.Trim();
-            if (query.Length > 0) _ = LoadMode($"搜索「{query}」", () => _trial.Search(query));
+            if (query.Length > 0) _ = LoadMode($"搜索「{query}」", async () =>
+            {
+                var found = await _trial.Search(query);
+                _status.Text = _trial.SearchMissed.Count > 0 ? $"没连上：{string.Join("、", _trial.SearchMissed)}，结果里没有它们" : "";
+                return found;
+            });
         };
 
         var form = new StackPanel { Spacing = 12, Width = 360 };
@@ -370,6 +375,23 @@ internal sealed class EngineTrialWindow : Window
         if (items.Length > 0) _itemList.Focus(FocusState.Programmatic);
     }, _heading);
 
+    /// <summary>A search result from another server: that server becomes the current one, then the title opens.</summary>
+    private async Task SwitchThenChoose(string serverId, MediaItem item)
+    {
+        var switched = false;
+        await Run($"切换到「{_trial.ServerName(serverId)}」…", async () =>
+        {
+            var found = await _trial.SwitchTo(serverId);
+            _libraries = found;
+            _libraryList.ItemsSource = found.Select(l => l.Name).ToList();
+            _status.Text = $"已切换，{found.Length} 个媒体库";
+            switched = true;
+        }, _heading);
+        if (!switched) return;
+        if (_modeItems is { } items) Show(items, $"{_modeTitle} · {items.Length} 项");
+        await Choose(item);
+    }
+
     private Task OpenLibrary(MediaLibrary library) => Run($"{library.Name} · 正在读取…", async () =>
     {
         var items = await _trial.Items(library.Id);
@@ -385,7 +407,7 @@ internal sealed class EngineTrialWindow : Window
     {
         _downloadEntries = null;
         _shown = items;
-        _itemList.ItemsSource = items.Select(Describe).ToList();
+        _itemList.ItemsSource = items.Select(i => Describe(i) + (_trial.ServerOf(i) is { } on ? $" · 在「{_trial.ServerName(on)}」" : "")).ToList();
         _heading.Text = title;
         _back.Visibility = _series is null ? Visibility.Collapsed : Visibility.Visible;
     }
@@ -407,7 +429,7 @@ internal sealed class EngineTrialWindow : Window
         else if (_library is { } library) Show(_libraryItems, $"{library.Name} · {_libraryItems.Length} 项");
     }
 
-    private Task Choose(MediaItem item) => item.Kind switch
+    private Task Choose(MediaItem item) => _trial.ServerOf(item) is { } elsewhere ? SwitchThenChoose(elsewhere, item) : item.Kind switch
     {
         ItemKind.Series => Run($"{item.Name} · 正在读取分集…", async () =>
         {

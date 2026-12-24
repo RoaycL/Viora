@@ -254,6 +254,67 @@ class EngineBrowserTest {
         }
     }
 
+    /** A second Jellyfin with one title the first server doesn't have. */
+    private fun secondServer(): HttpServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
+        createContext("/") { exchange ->
+            val path = exchange.requestURI.path
+            val auth = exchange.requestHeaders.getFirst("Authorization").orEmpty()
+            val body = exchange.requestBody.readBytes().toString(Charsets.UTF_8)
+            val (status, reply) = when {
+                path == "/Users/AuthenticateByName" && body.contains("\"Pw\":\"other-pw\"") ->
+                    200 to """{"AccessToken":"tok-b","User":{"Id":"u2"}}"""
+                path == "/Users/AuthenticateByName" -> 401 to "{}"
+                !auth.contains("tok-b") -> 401 to "{}"
+                path == "/Users/u2/Views" ->
+                    200 to """{"Items":[{"Id":"libB","Name":"纪录片","CollectionType":"movies"}],"TotalRecordCount":1}"""
+                // The library read and the incremental index read get the same two titles.
+                path == "/Users/u2/Items" ->
+                    200 to """{"Items":[{"Id":"b1","Name":"地球脉动","Type":"Movie","ProductionYear":2006,"ImageTags":{"Primary":"tb"}},
+                        {"Id":"b2","Name":"流浪地球","Type":"Movie","ProductionYear":2019}],"TotalRecordCount":2}"""
+                else -> 404 to "{}"
+            }
+            val bytes = reply.toByteArray()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(status, if (bytes.isEmpty()) -1 else bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        start()
+    }
+
+    @Test
+    fun searchCoversEverySavedServerAndOpensACopyOnAnother() = runBlocking {
+        val other = secondServer()
+        try {
+            val otherAddress = "http://127.0.0.1:${other.address.port}"
+            browser().use { browser ->
+                browser.signIn(ServerKind.JELLYFIN, otherAddress, "bob", "other-pw")
+                val second = checkNotNull(browser.serverId)
+                browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+                val first = checkNotNull(browser.serverId)
+                // Found only on the other server: shown with its name, its poster from that server.
+                val found = browser.search("dqmd")
+                assertEquals(listOf("b1"), found.map { it.id })
+                assertEquals(second, browser.serverOf(found.single()))
+                assertTrue(browser.captionOf(found.single()).contains("在「"))
+                assertTrue(browser.posterRequest(found.single(), 300)!!.url.startsWith(otherAddress))
+                // On both: the current server's copy wins, no hop needed.
+                val both = browser.search("流浪地球")
+                assertEquals(listOf("m1"), both.map { it.id })
+                assertNull(browser.serverOf(both.single()))
+                assertTrue(browser.searchMissed.isEmpty())
+                // Opening the other server's title makes it current; the first server's index stays.
+                browser.search("dqmd")
+                assertEquals(listOf("纪录片"), browser.switchTo(second).map { it.name })
+                assertEquals(second, browser.serverId)
+                assertNull(browser.serverOf(found.single()))
+                assertEquals(listOf("b2"), browser.search("lldq").map { it.id })
+                assertEquals(first, browser.serverOf(browser.search("三体").single()))
+            }
+        } finally {
+            other.stop(0)
+        }
+    }
+
     @Test
     fun historyFavoritesAndSearchForTheShellTabs() = runBlocking {
         browser().use { browser ->

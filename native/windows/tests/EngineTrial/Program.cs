@@ -104,6 +104,46 @@ _ = Task.Run(async () =>
     }
 });
 
+// A second Emby with a title the first server doesn't have.
+var port2 = port == 60000 ? port - 1 : port + 1;
+var address2 = $"http://127.0.0.1:{port2}";
+using var listener2 = new HttpListener();
+listener2.Prefixes.Add(address2 + "/");
+listener2.Start();
+_ = Task.Run(async () =>
+{
+    while (listener2.IsListening)
+    {
+        var ctx = await listener2.GetContextAsync();
+        var path = ctx.Request.Url!.AbsolutePath;
+        var token = ctx.Request.Headers["X-Emby-Token"] ?? "";
+        using var reader = new StreamReader(ctx.Request.InputStream);
+        var body = await reader.ReadToEndAsync();
+        object? reply = null;
+        var status = 200;
+        if (path == "/emby/Users/AuthenticateByName")
+        {
+            if (JsonDocument.Parse(body).RootElement.GetProperty("Pw").GetString() == "other-pw")
+                reply = new { AccessToken = "tok-2", User = new { Id = "u2" } };
+            else status = 401;
+        }
+        else if (token != "tok-2") status = 401;
+        else if (path == "/emby/Users/u2/Views")
+            reply = new { Items = new[] { new { Id = "libB", Name = "纪录片", CollectionType = "movies" } }, TotalRecordCount = 1 };
+        else if (path == "/emby/Users/u2/Items")
+            reply = new { Items = new object[] { new { Id = "b1", Name = "Planet Earth", Type = "Movie", ProductionYear = 2006 } }, TotalRecordCount = 1 };
+        else status = 404;
+        ctx.Response.StatusCode = status;
+        if (reply is not null)
+        {
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(reply);
+            ctx.Response.ContentType = "application/json";
+            await ctx.Response.OutputStream.WriteAsync(bytes);
+        }
+        ctx.Response.Close();
+    }
+});
+
 var dir = Directory.CreateTempSubdirectory("viora-win-trial");
 var db = Path.Combine(dir.FullName, "engine.sqlite");
 var vault = new MemoryVault();
@@ -219,6 +259,22 @@ try
         lock (seen) Check(seen.Contains("POST /emby/Users/AuthenticateByName"), "password sign-in after expiry");
         trial.ForgetCurrent();
         Check(await trial.Resume() is null, "forgotten: nothing to resume");
+    }
+
+    // Search covers every saved server; a title on another one switches over to open it.
+    using (var trial = new EngineTrialSession(Path.Combine(dir.FullName, "multi.sqlite"), "0.2.0", "CI", new MemoryVault()))
+    {
+        await trial.SignIn(ServerKind.Emby, address2, "bob", "other-pw");
+        var second = trial.ServerId!;
+        await trial.SignIn(ServerKind.Emby, address, "alice", "secret-pw");
+        var first = trial.ServerId!;
+        var found = await trial.Search("planet");
+        Check(found is [{ Id: "b1" }] && trial.ServerOf(found[0]) == second && trial.SearchMissed.Count == 0,
+            "search finds a title on the other saved server");
+        Check((await trial.Search("movie")) is [{ Id: "m1" } own] && trial.ServerOf(own) is null, "the current server's titles need no switch");
+        await trial.Search("planet");
+        Check((await trial.SwitchTo(second)) is [{ Name: "纪录片" }] && trial.ServerId == second, "opening it makes that server current");
+        Check((await trial.Search("movie")) is [{ Id: "m1" } back] && trial.ServerOf(back) == first, "the first server's index is kept");
     }
 
     // Settings live in the engine, keys in the vault; kids mode filters lists.

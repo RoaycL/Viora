@@ -128,7 +128,7 @@ jobs:
           import xml.etree.ElementTree as ET
           report = Path('native/android-tv/app/build/test-results/testDebugUnitTest/TEST-com.viora.nativeplayer.tv.EngineBrowserTest.xml')
           suite = ET.parse(report).getroot()
-          if suite.get('tests') != '11' or any(suite.get(k) != '0' for k in ('failures', 'errors', 'skipped')):
+          if suite.get('tests') != '12' or any(suite.get(k) != '0' for k in ('failures', 'errors', 'skipped')):
               raise SystemExit(f'EngineBrowserTest did not fully pass: {suite.attrib}')
           print('Engine page: sign-in, libraries, titles and playback start verified over the loopback server.')
           PY

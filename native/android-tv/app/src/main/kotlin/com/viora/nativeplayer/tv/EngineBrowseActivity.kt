@@ -354,7 +354,32 @@ class EngineBrowseActivity : ComponentActivity() {
     }
 
     private fun choose(item: MediaItem) {
+        val elsewhere = browser.serverOf(item)
+        if (elsewhere != null) return switchThenChoose(elsewhere, item)
         if (item.kind == ItemKind.SERIES) openSeries(item) else play(item)
+    }
+
+    /** A search result from another server: that server becomes the current one, then the title opens. */
+    private fun switchThenChoose(serverId: String, item: MediaItem) {
+        if (job?.isActive == true) return
+        val before = heading.text
+        heading.text = "切换到「${browser.serverName(serverId)}」…"
+        job = scope.launch {
+            try {
+                val found = browser.switchTo(serverId)
+                libraries = found
+                libraryList.adapter = rows(found.map { it.name })
+                heading.text = before
+                posterGrid.adapter?.notifyDataSetChanged() // captions: which results now need a hop
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                heading.text = "${item.name}\n${EngineBrowser.describe(failure)}"
+                return@launch
+            }
+            job = null
+            choose(item)
+        }
     }
 
     private fun openSeries(item: MediaItem) {
@@ -852,7 +877,14 @@ class EngineBrowseActivity : ComponentActivity() {
     private fun search() {
         val query = searchBox.text.toString().trim()
         if (query.isEmpty()) return
-        loadMode("搜索「$query」") { browser.search(query) }
+        loadMode("搜索「$query」") {
+            browser.search(query).also {
+                val missed = browser.searchMissed
+                if (missed.isNotEmpty()) {
+                    android.widget.Toast.makeText(this, "没连上：${missed.joinToString("、")}，结果里没有它们", android.widget.Toast.LENGTH_LONG).show()
+                }
+            }
+        }
     }
 
     private fun showForm() {
@@ -1001,7 +1033,7 @@ class EngineBrowseActivity : ComponentActivity() {
                 true
             }
         }
-        posterGrid = PosterGrid(this, PosterLoader(this, scope, browser::posterRequest), EngineBrowser::caption,
+        posterGrid = PosterGrid(this, PosterLoader(this, scope, browser::posterRequest), browser::captionOf,
             onClick = { position -> shown.getOrNull(position)?.let(::choose) },
             onLongClick = { position -> shown.getOrNull(position)?.let(::offerDownload) },
         ).apply { visibility = View.GONE }

@@ -14,6 +14,11 @@ import uniffi.viora_engine.StreamKind
 import uniffi.viora_engine.ReportKind
 import uniffi.viora_engine.ServerAccount
 import uniffi.viora_engine.ServerKind
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import uniffi.viora_engine.SettingsSection
@@ -132,6 +137,13 @@ internal class EngineBrowser(
     @Volatile private var userId: String? = null
     /** The index of the signed-in server was brought up to date in this session. */
     @Volatile private var indexed: String? = null
+    /** Other saved servers signed in for a search across servers: id to (account, user id). */
+    private val others = java.util.concurrent.ConcurrentHashMap<String, Pair<ServerAccount, String?>>()
+    /** Search results that live on another server than the current one: item id to server id. */
+    private val itemServer = java.util.concurrent.ConcurrentHashMap<String, String>()
+    /** Servers the last search couldn't reach, by name. */
+    @Volatile var searchMissed: List<String> = emptyList()
+        private set
 
     /** Server id to password, for the sync payload and merge. */
     private fun passwords(): HashMap<String, String> = HashMap<String, String>().apply {
@@ -403,13 +415,97 @@ internal class EngineBrowser(
     private suspend fun ensureIndex() {
         val account = signedIn()
         val id = checkNotNull(serverId) { "Sign in first." }
-        val record = store.server(id) ?: return
-        val scope = accountScope(id, record.kind, record.username, userId)
+        val scopes = indexScopes()
+        val scope = scopes[id] ?: return
         if (indexed != scope) {
-            store.bindIndexAccounts(mapOf(id to scope))
+            // Every known server stays bound, so the current one's sync keeps the others' indexes.
+            store.bindIndexAccounts(scopes)
             syncIndex(store, account, id, scope, false)
             indexed = scope
         }
+    }
+
+    /** Index identity of every saved server whose user is known (signed in now, or a saved session). */
+    private fun indexScopes(): Map<String, String> = store.servers().filter { it.indexEnabled }.mapNotNull { record ->
+        val user = when (record.id) {
+            serverId -> userId
+            else -> if (others.containsKey(record.id)) others[record.id]?.second
+                else savedSession(record.id)?.first ?: record.userId
+        }
+        if (record.id != serverId && user.isNullOrEmpty()) null
+        else record.id to accountScope(record.id, record.kind, record.username, user)
+    }.toMap()
+
+    private fun savedSession(id: String): Pair<String, String>? {
+        val session = secrets.get(SESSION + id)?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return null
+        val user = session.optString("userId")
+        val token = session.optString("token")
+        return if (user.isNotEmpty() && token.isNotEmpty()) user to token else null
+    }
+
+    /** Another saved server signed in without asking: saved session, else saved password. Null if neither works. */
+    private suspend fun openSide(record: ServerRecord): Pair<ServerAccount, String?>? {
+        val address = saved(record).address
+        if (address.isEmpty()) return null
+        savedSession(record.id)?.let { (user, token) ->
+            val next = ServerAccount(record.kind, address, record.username, identity)
+            try {
+                next.restore(user, token)
+                next.libraries()
+                return next to user
+            } catch (cancelled: CancellationException) {
+                next.close()
+                throw cancelled
+            } catch (_: Exception) {
+                next.close()
+            }
+        }
+        val password = secrets.get(PW + record.id) ?: return null
+        val next = ServerAccount(record.kind, address, record.username, identity)
+        return try {
+            val session = next.login(password)
+            secrets.put(SESSION + record.id, JSONObject().apply {
+                put("userId", session.userId)
+                put("token", session.token)
+            }.toString())
+            next to session.userId
+        } catch (cancelled: CancellationException) {
+            next.close()
+            throw cancelled
+        } catch (_: Exception) {
+            next.close()
+            null
+        }
+    }
+
+    /**
+     * Signs the other saved servers in (at most once per session) and brings their
+     * indexes up to date when older than [SIDE_INDEX_MAX_AGE_MS]. A server that can't be
+     * reached in time is left out and named in [searchMissed]; the search still runs.
+     */
+    private suspend fun prepareOtherServers() = coroutineScope {
+        val missed = java.util.Collections.synchronizedList(ArrayList<String>())
+        val records = store.servers().filter { it.indexEnabled && it.aggregate && it.id != serverId }
+        records.filter { !others.containsKey(it.id) }.map { record ->
+            async {
+                val side = withTimeoutOrNull(SIDE_TIMEOUT_MS) { openSide(record) }
+                if (side != null) others[record.id] = side else missed += record.name.ifEmpty { record.username }
+            }
+        }.awaitAll()
+        val scopes = indexScopes()
+        store.bindIndexAccounts(scopes)
+        records.mapNotNull { record -> others[record.id]?.let { record to it.first } }.map { (record, side) ->
+            async {
+                val scope = scopes[record.id] ?: return@async
+                val at = store.indexSyncedAt(record.id)
+                if (at != null && System.currentTimeMillis() - at < SIDE_INDEX_MAX_AGE_MS) return@async
+                val done = withTimeoutOrNull(SIDE_TIMEOUT_MS * 4) {
+                    runCatching { syncIndex(store, side, record.id, scope, false) }.isSuccess
+                }
+                if (done != true && at == null) missed += record.name.ifEmpty { record.username }
+            }
+        }.awaitAll()
+        searchMissed = missed.toList()
     }
 
     private fun subtitleSearch(): SubtitleSearch {
@@ -503,9 +599,52 @@ internal class EngineBrowser(
     suspend fun search(query: String): List<MediaItem> {
         val id = checkNotNull(serverId) { "Sign in before searching." }
         ensureIndex()
+        prepareOtherServers()
+        itemServer.clear()
         return store.searchIndex(query, SEARCH_LIMIT.toUInt()).mapNotNull { title ->
-            title.copies.firstOrNull { it.serverId == id }?.item
+            // The current server's copy when it has one, else a copy on a server signed in now.
+            val copy = title.copies.firstOrNull { it.serverId == id }
+                ?: title.copies.firstOrNull { others.containsKey(it.serverId) }
+                ?: return@mapNotNull null
+            if (copy.serverId != id) itemServer[copy.item.id] = copy.serverId
+            copy.item
         }
+    }
+
+    /** The other server a search result lives on, or null when it's on the current one. */
+    fun serverOf(item: MediaItem): String? = itemServer[item.id]
+
+    /** Display name of a saved server. */
+    fun serverName(id: String): String = store.server(id)?.let { it.name.ifEmpty { it.username } }.orEmpty()
+
+    /** The caption, plus the server's name for a search result from another server. */
+    fun captionOf(item: MediaItem): String =
+        caption(item) + (serverOf(item)?.let { " · 在「${serverName(it)}」" } ?: "")
+
+    /**
+     * Makes a server signed in for search the current one (the old current one stays
+     * signed in on the side) and lists its libraries.
+     */
+    suspend fun switchTo(id: String): List<MediaLibrary> {
+        val (next, user) = others.remove(id) ?: throw IllegalStateException("That server is not signed in.")
+        val libraries = try {
+            next.libraries()
+        } catch (failure: Throwable) {
+            next.close()
+            throw failure
+        }
+        val previous = account
+        val previousId = serverId
+        if (previous != null && previousId != null) others[previousId] = previous to userId else previous?.close()
+        account = next
+        serverId = id
+        userId = user
+        indexed = null
+        store.setSetting(LAST_SERVER, id)
+        // Results from the new current server no longer need the hop; the old one's do.
+        val moved = itemServer.filterValues { it == id }.keys
+        moved.forEach { itemServer.remove(it) }
+        return libraries
     }
 
     /** All episodes of a series, in order. */
@@ -573,7 +712,7 @@ internal class EngineBrowser(
 
     /** The poster scaled by the server to about [width] pixels; null without one or when signed out. */
     suspend fun posterRequest(item: MediaItem, width: Int): uniffi.viora_engine.PlaybackRequest? =
-        account?.imageRequest(item, width.toUInt())
+        (itemServer[item.id]?.let { others[it]?.first } ?: account)?.imageRequest(item, width.toUInt())
 
     /** Adds to or removes from the server's favorites (Plex servers have none). */
     suspend fun setFavorite(item: MediaItem, favorite: Boolean) = signedIn().setFavorite(item.id, favorite)
@@ -696,6 +835,9 @@ internal class EngineBrowser(
     fun signOut() {
         account?.close()
         account = null
+        others.values.forEach { it.first.close() }
+        others.clear()
+        itemServer.clear()
         serverId = null
         userId = null
         indexed = null
@@ -812,6 +954,11 @@ internal class EngineBrowser(
             if (parts.isEmpty()) parts += source.container
             return parts.joinToString(" · ")
         }
+
+        /** A side server answers sign-in within this, or the search goes on without it. */
+        private const val SIDE_TIMEOUT_MS = 8_000L
+        /** Another server's index is refreshed before a search when older than this. */
+        private const val SIDE_INDEX_MAX_AGE_MS = 6 * 60 * 60 * 1000L
 
         fun caption(item: MediaItem): String = buildString {
             if (item.kind == ItemKind.EPISODE) {
