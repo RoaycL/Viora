@@ -127,7 +127,11 @@ jobs:
           VIORA_MAVEN_CENTRAL_MIRROR: google-cloud
         run: |
           set -euo pipefail
+          out=app/build/outputs/apk/release
+          # The split build clears the output folder: keep the universal APK the later steps upload.
+          cp "$out/app-release-unsigned.apk" "$RUNNER_TEMP/universal.apk"
           gradle --no-daemon :app:assembleRelease -Pviora.abiSplits
+          cp "$RUNNER_TEMP/universal.apk" "$out/app-release-unsigned.apk"
           for abi in arm64-v8a armeabi-v7a x86_64; do
             apk="app/build/outputs/apk/release/app-$abi-release-unsigned.apk"
             python3 -B ../../scripts/native/verify_tv_release.py "$apk" --abi "$abi" --build-tools "$ANDROID_HOME/build-tools/36.0.0"
