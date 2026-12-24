@@ -179,6 +179,25 @@ class EngineBrowserTest {
             assertEquals(listOf(EngineBrowser.Saved(ServerKind.JELLYFIN, address, "alice") to "secret-pw"), phone.savedServers())
             assertEquals(SyncAction.UNCHANGED, phone.sync(dav).action)
         }
+        // 局域网: the TV sends to a third device that has 接收配置 open, with its code.
+        browser("tv").use { tv ->
+            browser("box").use { box ->
+                tv.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw") // each test vault starts empty
+                val imported = Collections.synchronizedList(mutableListOf<String>())
+                val receiver = box.lanReceive(changed = {}, imported = { imported += it })
+                try {
+                    val where = "127.0.0.1:${receiver.port()}"
+                    val wrong = if (receiver.code() == "1111") "2222" else "1111"
+                    val refused = runCatching { tv.lanSend(where, wrong) }.exceptionOrNull()!!
+                    assertEquals("配对码不对，请看电视屏幕上的 4 位数字", EngineBrowser.lanMessage(refused))
+                    assertEquals("新增服务器 1 台、WebDAV 同步", tv.lanSend(where, receiver.code()))
+                    assertEquals(listOf("来自Android TV · JVM test：新增服务器 1 台、WebDAV 同步"), imported.toList())
+                    assertEquals(listOf(EngineBrowser.Saved(ServerKind.JELLYFIN, address, "alice") to "secret-pw"), box.savedServers())
+                } finally {
+                    receiver.stop()
+                }
+            }
+        }
     }
 
     @Test

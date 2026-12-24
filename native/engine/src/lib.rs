@@ -12,6 +12,7 @@ mod error;
 pub mod ffi;
 pub mod fnos;
 pub mod index;
+pub mod lan_sync;
 mod legacy;
 pub mod lines;
 pub mod local_stream;

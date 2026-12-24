@@ -464,7 +464,7 @@ internal sealed class EngineTrialWindow : Window
     // ---- 设置（EngineMode.Settings）: the stable app's sections, one dialog each. ----
 
     private static readonly string[] SettingNames =
-        ["反向代理", "播放 User-Agent", "TMDB", "在线字幕（OpenSubtitles / 射手网）", "外部评分（OMDb / Trakt / MDBList）", "儿童模式", "弹幕", "WebDAV 同步", "检查更新", "从稳定版导入", "片头片尾数据源"];
+        ["反向代理", "播放 User-Agent", "TMDB", "在线字幕（OpenSubtitles / 射手网）", "外部评分（OMDb / Trakt / MDBList）", "儿童模式", "弹幕", "WebDAV 同步", "检查更新", "从稳定版导入", "片头片尾数据源", "局域网接收配置（手机扫码 / 别的设备发来）", "发送配置到局域网里的设备"];
 
     private void ShowSettings()
     {
@@ -478,6 +478,60 @@ internal sealed class EngineTrialWindow : Window
 
     private static TextBox Field(string header, string value) => new() { Header = header, Text = value };
     private static PasswordBox Secret(string header, string value) => new() { Header = header, Password = value };
+
+    /// <summary>Open while the dialog is: a phone page and an entry other Viora apps send to.</summary>
+    private async Task OpenLanReceive()
+    {
+        var text = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 16, Text = "正在打开…" };
+        var dialog = new ContentDialog { Title = "接收配置", Content = text, CloseButtonText = "关闭", XamlRoot = Content.XamlRoot };
+        LanReceiver? receiver = null;
+        void Render()
+        {
+            if (receiver is not { } r) return;
+            if (!r.IsRunning()) { text.Text = r.ClosedByTimeout() ? "5 分钟没有操作，已自动关闭" : "已关闭"; return; }
+            var url = r.Url();
+            text.Text = $"配对码  {r.Code()}\n\n"
+                + (url is null ? "没找到这台电脑的局域网地址，确认已连上网络。\n\n" : $"手机和电脑连同一个网络，用手机浏览器打开：\n{url}\n\n")
+                + "也可以在电视或另一台电脑的 Viora 里选「发送配置」，找到这台后输入配对码。（Windows 防火墙可能会询问，选允许专用网络）";
+        }
+        var showing = dialog.ShowAsync();
+        try
+        {
+            receiver = await _trial.LanReceive(
+                () => DispatcherQueue.TryEnqueue(Render),
+                summary => DispatcherQueue.TryEnqueue(() => _heading.Text = summary));
+            Render();
+        }
+        catch (Exception e)
+        {
+            text.Text = EngineTrialSession.LanMessage(e);
+        }
+        await showing;
+        receiver?.Stop();
+    }
+
+    /// <summary>Finds devices with 接收配置 open (or takes an address), then sends with their code.</summary>
+    private async Task OpenLanSend()
+    {
+        _heading.Text = "正在找局域网里开着「接收配置」的设备…";
+        LanTarget[] found;
+        try { found = await _trial.LanDiscover(); }
+        catch (Exception) { found = []; }
+        var targets = new ComboBox
+        {
+            Header = found.Length == 0 ? "没找到设备（对方要先打开「接收配置」），请填地址" : "发送到",
+            ItemsSource = found.Select(t => $"{t.Name} · {t.Host}").Append("手动输入地址").ToList(), SelectedIndex = 0,
+        };
+        var address = Field("对方的地址（手动输入时），例如 192.168.1.20", "");
+        var code = Field("对方屏幕上的 4 位配对码", "");
+        _heading.Text = "";
+        if (!await Ask("发送配置", targets, address, code)) return;
+        var where = targets.SelectedIndex >= 0 && targets.SelectedIndex < found.Length
+            ? $"{found[targets.SelectedIndex].Host}:{found[targets.SelectedIndex].Port}" : address.Text;
+        _heading.Text = "正在发送…";
+        try { _heading.Text = "已发送：" + await _trial.LanSend(where, code.Text); }
+        catch (Exception e) { _heading.Text = EngineTrialSession.LanMessage(e); }
+    }
 
     private static StackPanel Stack(IEnumerable<UIElement> fields)
     {
@@ -593,6 +647,12 @@ internal sealed class EngineTrialWindow : Window
                 }
                 case 8:
                     await OpenUpdate();
+                    break;
+                case 11:
+                    await OpenLanReceive();
+                    break;
+                case 12:
+                    await OpenLanSend();
                     break;
                 case 10:
                 {

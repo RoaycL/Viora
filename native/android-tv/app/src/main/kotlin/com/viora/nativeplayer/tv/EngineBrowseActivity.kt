@@ -1343,6 +1343,8 @@ class EngineBrowseActivity : ComponentActivity() {
             "弹幕" to ::openDanmaku,
             "片头片尾数据源" to ::editSegments,
             "WebDAV 同步" to ::openWebDav,
+            "局域网接收配置（手机扫码 / 别的设备发来）" to ::openLanReceive,
+            "发送配置到局域网里的设备" to ::openLanSend,
             "检查更新" to ::openUpdate,
         )
         AlertDialog.Builder(this)
@@ -1471,6 +1473,80 @@ class EngineBrowseActivity : ComponentActivity() {
         form("外部评分", column(*fields.map { it.second }.toTypedArray(), sync)) {
             browser.settings.saveRatings(fields.associate { (id, field) -> id to field.text.toString() }, sync.isChecked)
             null
+        }
+    }
+
+    /** Open while the dialog is: a phone page and an entry other Viora apps send to. */
+    private fun openLanReceive() {
+        val text = TextView(this).apply { textSize = 18f; setPadding(dp(24), dp(12), dp(24), dp(12)) }
+        var receiver: uniffi.viora_engine.LanReceiver? = null
+        fun render() {
+            val r = receiver ?: return
+            text.text = if (!r.isRunning()) {
+                if (r.closedByTimeout()) "5 分钟没有操作，已自动关闭" else "已关闭"
+            } else buildString {
+                append("配对码  ").append(r.code()).append("\n\n")
+                val url = r.url()
+                if (url != null) append("手机和电视连同一个网络，用手机浏览器打开：\n").append(url).append("\n\n")
+                else append("没找到这台设备的局域网地址，确认已连上 Wi‑Fi 或网线。\n\n")
+                append("也可以在电脑或另一台电视的 Viora 里选「发送配置」，找到这台后输入配对码。")
+            }
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("接收配置")
+            .setView(text)
+            .setNegativeButton("关闭", null)
+            .setOnDismissListener { receiver?.stop() }
+            .show()
+        text.text = "正在打开…"
+        scope.launch {
+            try {
+                receiver = browser.lanReceive(
+                    changed = { runOnUiThread { render() } },
+                    imported = { summary -> runOnUiThread { Toast.makeText(this@EngineBrowseActivity, summary, Toast.LENGTH_LONG).show() } },
+                )
+                if (!dialog.isShowing) receiver?.stop() else render()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                text.text = EngineBrowser.lanMessage(failure)
+            }
+        }
+    }
+
+    /** Finds devices with 接收配置 open (or takes an address), then sends with their code. */
+    private fun openLanSend() {
+        val busy = AlertDialog.Builder(this).setTitle("发送配置").setMessage("正在找局域网里开着「接收配置」的设备…")
+            .setNegativeButton("取消", null).show()
+        scope.launch {
+            val found = runCatching { browser.lanDiscover() }.getOrDefault(emptyList())
+            if (!busy.isShowing) return@launch
+            busy.dismiss()
+            val labels = found.map { "${it.name} · ${it.host}" } + "手动输入地址…"
+            AlertDialog.Builder(this@EngineBrowseActivity)
+                .setTitle(if (found.isEmpty()) "没找到设备（对方要先打开「接收配置」）" else "发送到")
+                .setItems(labels.toTypedArray()) { _, which ->
+                    val target = found.getOrNull(which)
+                    val address = input("对方的地址，例如 192.168.1.20", "")
+                    val code = input("对方屏幕上的 4 位配对码", "").apply { inputType = InputType.TYPE_CLASS_NUMBER }
+                    val fields = if (target == null) column(address, code) else column(code)
+                    form("发送到${target?.name ?: "这台设备"}", fields) {
+                        val where = target?.let { "${it.host}:${it.port}" } ?: address.text.toString()
+                        scope.launch {
+                            val message = try {
+                                "已发送：" + browser.lanSend(where, code.text.toString())
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (failure: Exception) {
+                                EngineBrowser.lanMessage(failure)
+                            }
+                            Toast.makeText(this@EngineBrowseActivity, message, Toast.LENGTH_LONG).show()
+                        }
+                        "正在发送…"
+                    }
+                }
+                .setNegativeButton("取消", null)
+                .show()
         }
     }
 

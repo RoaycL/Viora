@@ -119,6 +119,10 @@ internal sealed class EngineTrialSession : IDisposable
             AppVersion: appVersion, UserAgent: $"Viora/{appVersion} (Windows)");
     }
 
+    /// <summary>Every server in the store (after a sync or a LAN import), with the password if one is known.</summary>
+    public (SavedServer Saved, string? Password)[] SavedServers() =>
+        _store.Servers().Select(r => (Saved(r), _secrets.Get(Pw + r.Id))).ToArray();
+
     public SavedServer? LastServer()
     {
         var id = _store.Setting(LastServerKey);
@@ -543,6 +547,47 @@ internal sealed class EngineTrialSession : IDisposable
             map[key.StartsWith(Pw, StringComparison.Ordinal) ? "server." + key[Pw.Length..] : key] = value;
         }
         return map;
+    }
+
+    /// <summary>
+    /// 局域网接收配置 (the stable app's protocol): a phone browser or another Viora sends
+    /// servers and settings with the code on screen; merged like a sync, servers kept.
+    /// <paramref name="changed"/> and <paramref name="imported"/> run on a background thread.
+    /// </summary>
+    public Task<LanReceiver> LanReceive(Action changed, Action<string> imported, ushort[]? ports = null) =>
+        VioraEngineMethods.LanReceive($"Viora · {_deviceName}", _identity.AppVersion, new LanHandler(this, changed, imported), ports);
+
+    /// <summary>Devices on this network with 接收配置 open.</summary>
+    public Task<LanTarget[]> LanDiscover() => VioraEngineMethods.LanDiscover(700, null, null);
+
+    /// <summary>Sends every server and setting to <paramref name="address"/> with the other screen's code.</summary>
+    public Task<string> LanSend(string address, string code) => VioraEngineMethods.LanSend(address, code, new Host(this).Payload());
+
+    /// <summary>LAN sync failures are already worded for people: the part after the category.</summary>
+    public static string LanMessage(Exception failure)
+    {
+        var m = failure.Message;
+        var i = m.IndexOf(": ", StringComparison.Ordinal);
+        return i >= 0 ? m[(i + 2)..] : Describe(failure);
+    }
+
+    private sealed class LanHandler(EngineTrialSession session, Action changed, Action<string> imported) : LanImportHandler
+    {
+        public LanImportReply Import(string payload, string from)
+        {
+            try
+            {
+                var summary = new Host(session).Apply(payload, false);
+                imported(from.Length == 0 ? summary : $"来自{from}：{summary}");
+                return new LanImportReply(true, summary);
+            }
+            catch (Exception e)
+            {
+                return new LanImportReply(false, LanMessage(e));
+            }
+        }
+
+        public void Changed() => changed();
     }
 
     private sealed class Host(EngineTrialSession session) : SyncHost

@@ -277,6 +277,30 @@ try
         Check((await trial.Search("movie")) is [{ Id: "m1" } back] && trial.ServerOf(back) == first, "the first server's index is kept");
     }
 
+    // 局域网: one device sends its servers to another that has 接收配置 open.
+    using (var sender = new EngineTrialSession(Path.Combine(dir.FullName, "lan-a.sqlite"), "0.2.0", "A", new MemoryVault()))
+    using (var box = new EngineTrialSession(Path.Combine(dir.FullName, "lan-b.sqlite"), "0.2.0", "B", new MemoryVault()))
+    {
+        await sender.SignIn(ServerKind.Emby, address2, "bob", "other-pw");
+        var free = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        free.Start();
+        var lanPort = (ushort)((IPEndPoint)free.LocalEndpoint).Port;
+        free.Stop();
+        var imported = new List<string>();
+        var receiver = await box.LanReceive(() => { }, m => { lock (imported) imported.Add(m); }, [lanPort]);
+        try
+        {
+            var where = $"127.0.0.1:{receiver.Port()}";
+            var wrong = receiver.Code() == "1111" ? "2222" : "1111";
+            try { await sender.LanSend(where, wrong); Check(false, "wrong LAN code"); }
+            catch (EngineException e) { Check(EngineTrialSession.LanMessage(e) == "配对码不对，请看电视屏幕上的 4 位数字", "a wrong pairing code is refused in words"); }
+            Check(await sender.LanSend(where, receiver.Code()) == "新增服务器 1 台", "LAN send: the other device merges the server");
+            lock (imported) Check(imported is [var only] && only.StartsWith("来自Windows · A"), "the receiver is told who sent it");
+            Check(box.SavedServers() is [{ Saved.Username: "bob", Password: "other-pw" }], "the server arrives with its password");
+        }
+        finally { receiver.Stop(); }
+    }
+
     // Settings live in the engine, keys in the vault; kids mode filters lists.
     var vaultA = new MemoryVault();
     var dav = new WebDavConfig($"{address}/dav", "Viora/config.json", "", "", "口令");

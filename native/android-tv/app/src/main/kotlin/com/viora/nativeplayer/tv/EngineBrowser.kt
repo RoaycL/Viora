@@ -20,6 +20,10 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
+import uniffi.viora_engine.LanImportHandler
+import uniffi.viora_engine.LanImportReply
+import uniffi.viora_engine.LanReceiver
+import uniffi.viora_engine.LanTarget
 import org.json.JSONObject
 import uniffi.viora_engine.SettingsSection
 import uniffi.viora_engine.SyncSection
@@ -281,6 +285,31 @@ internal class EngineBrowser(
             return applied.summary.ifEmpty { "没有变化" }
         }
     }
+
+    /**
+     * 局域网接收配置 (the stable app's protocol): a phone browser or another Viora sends
+     * servers and settings with the code on screen. Merged like a sync, servers kept.
+     * [changed] runs on a background thread when the code changes or it closes;
+     * [imported] with the summary after each import.
+     */
+    suspend fun lanReceive(changed: () -> Unit, imported: (String) -> Unit): LanReceiver =
+        uniffi.viora_engine.lanReceive("Viora · $deviceName", identity.appVersion, object : LanImportHandler {
+            override fun import(payload: String, from: String): LanImportReply = try {
+                val summary = host.apply(payload, false)
+                imported(if (from.isEmpty()) summary else "来自$from：$summary")
+                LanImportReply(true, summary)
+            } catch (failure: Exception) {
+                LanImportReply(false, lanMessage(failure))
+            }
+
+            override fun changed() = changed()
+        }, null)
+
+    /** Devices on this network with 接收配置 open. */
+    suspend fun lanDiscover(): List<LanTarget> = uniffi.viora_engine.lanDiscover(700u, null, null)
+
+    /** Sends every server and setting (keys included, as the stable app does) to [address]. */
+    suspend fun lanSend(address: String, code: String): String = uniffi.viora_engine.lanSend(address, code, host.payload())
 
     /** A code to enter at plex.tv/link; [plexToken] tells when it is linked. */
     suspend fun plexPin(): PlexPin = plexCreatePin(identity)
@@ -916,6 +945,10 @@ internal class EngineBrowser(
         }
 
         /** What a person sees; the engine's own text names the step that failed. */
+        /** LAN sync failures are already worded for people: the part after the category. */
+        fun lanMessage(failure: Throwable): String =
+            (failure.message ?: "").substringAfter(": ", failure.message ?: "").ifEmpty { describe(failure) }
+
         fun describe(failure: Throwable): String {
             val headline = when (failure) {
                 is EngineException.InvalidAddress -> "地址不对，示例：http://192.168.1.10:8096"
