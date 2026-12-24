@@ -68,7 +68,12 @@ internal abstract record HomeTile
 
 internal sealed record HomeShelf(string Title, IReadOnlyList<HomeTile> Tiles);
 
-internal sealed record HomePage(IReadOnlyList<HomeTile> Hero, string HeroBadge, IReadOnlyList<HomeShelf> Shelves, IReadOnlyList<string> Notes);
+internal sealed record HomePage(IReadOnlyList<HomeTile> Hero, string HeroBadge, IReadOnlyList<HomeShelf> Shelves, IReadOnlyList<string> Notes)
+{
+    /// <summary>热门人物 and 播出平台 (stable home rows 7 and 8); empty without TMDB.</summary>
+    internal IReadOnlyList<TmdbPerson> People { get; init; } = [];
+    internal IReadOnlyList<TmdbNetwork> Networks { get; init; } = [];
+}
 
 internal sealed record TrialPlayback(
     string Title, string Url, IReadOnlyDictionary<string, string> Headers, long StartMs,
@@ -672,6 +677,8 @@ internal sealed class EngineTrialSession : IDisposable
         if (latest.Length > 0) shelves.Add(new HomeShelf("最近入库", latest.Select(i => (HomeTile)new HomeTile.Item(i)).ToList()));
         var hero = new List<HomeTile>();
         var heroBadge = "最近入库";
+        TmdbPerson[] people = [];
+        TmdbNetwork[] networks = [];
         var config = TmdbSettingsForEngine();
         if (VioraEngineMethods.TmdbEnabled(config))
         {
@@ -694,10 +701,31 @@ internal sealed class EngineTrialSession : IDisposable
                 foreach (var card in cards.Take(HomeRow)) tiles.Add(new HomeTile.Card(card, await OnServer(card)));
                 shelves.Add(new HomeShelf(title, tiles));
             }
+            try { people = (await tmdb.PopularPeople()).Take(HomeRow).ToArray(); }
+            catch (EngineException) { failed.Add("热门人物"); }
+            networks = VioraEngineMethods.TmdbNetworks();
             if (failed.Count > 0) notes.Add($"TMDB 暂时读不到：{string.Join("、", failed)}");
         }
         if (hero.Count == 0) hero.AddRange(latest.Take(8).Select(i => (HomeTile)new HomeTile.Item(i)));
-        return new HomePage(hero, heroBadge, shelves, notes);
+        return new HomePage(hero, heroBadge, shelves, notes) { People = people, Networks = networks };
+    }
+
+    /// <summary>A person's work on TMDB, each with this server's copy when it has one.</summary>
+    public async Task<List<HomeTile>> PersonCredits(long id)
+    {
+        using var tmdb = new TmdbClient(_store, _identity, TmdbSettingsForEngine());
+        var tiles = new List<HomeTile>();
+        foreach (var card in (await tmdb.Person(id)).Credits) tiles.Add(new HomeTile.Card(card, await OnServer(card)));
+        return tiles;
+    }
+
+    /// <summary>A network's shows on TMDB, each with this server's copy when it has one.</summary>
+    public async Task<List<HomeTile>> NetworkTitles(long id)
+    {
+        using var tmdb = new TmdbClient(_store, _identity, TmdbSettingsForEngine());
+        var tiles = new List<HomeTile>();
+        foreach (var card in await tmdb.Network(id)) tiles.Add(new HomeTile.Card(card, await OnServer(card)));
+        return tiles;
     }
 
     /// <summary>The same home as flat rows (header, then its titles), for the list page.</summary>

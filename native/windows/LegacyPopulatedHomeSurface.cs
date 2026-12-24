@@ -197,6 +197,9 @@ internal sealed partial class LegacyPopulatedHomeSurface : Grid
         if (_scrollScrim.Opacity != opacity) _scrollScrim.Opacity = opacity;
     }
 
+    /// <summary>A row the poster rails don't cover (the engine's 热门人物 / 播出平台), after the shelves.</summary>
+    internal void AppendRow(FrameworkElement row) => _rows.Children.Add(row);
+
     private void SetViewport()
     {
         var scale = ShellLayout.Scale(XamlRoot?.Size.Width ?? ActualWidth);

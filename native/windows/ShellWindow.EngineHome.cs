@@ -108,6 +108,7 @@ internal sealed partial class ShellWindow
             rails.Add(new LegacyHomeRail(shelf.Title, shelf.Tiles.Select(t => Make(t, shelf.Title)).ToList()));
         var first = hero.FirstOrDefault() ?? rails.SelectMany(r => r.Posters).First();
         var home = new LegacyPopulatedHomeSurface(first.Spotlight, rails);
+        AppendTmdbRows(home, page);
         _view.Children.Remove(_engineHomeStatus);
         _engineHomeStatus = null;
         MountPopulatedHome(home);
@@ -177,7 +178,8 @@ internal sealed partial class ShellWindow
 
     private void OpenEngineDetail(HomeTile tile, Brush fallback)
     {
-        FrameworkElement? home = (FrameworkElement?)_populatedHome ?? _enginePage;
+        // An engine page (a person's work) can lie over Home: the detail goes over the top one.
+        FrameworkElement? home = _enginePage ?? (FrameworkElement?)_populatedHome;
         if (home is null || _populatedDetail is not null) return;
         var item = tile switch { HomeTile.Item ti => ti.Value, HomeTile.Card tc => tc.OnServer, _ => null };
         var (title, _, _) = TileText(tile);

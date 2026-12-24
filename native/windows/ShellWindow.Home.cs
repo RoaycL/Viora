@@ -34,7 +34,8 @@ internal sealed partial class ShellWindow
     {
         FrameworkElement? current = _populatedHome;
 #if VIORA_ENGINE
-        current ??= _enginePage;
+        // A detail over an engine page (which may itself lie over Home) returns to that page.
+        if (_enginePage is not null) current = _enginePage;
 #endif
         if (current is null || _populatedDetail is not { } detail) return false;
         var poster = _returnPosterFocus;
