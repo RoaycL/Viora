@@ -171,7 +171,8 @@ jobs:
       - name: Hold DPAD keys over 600 posters and report frame times
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 34
+          # The image the native pilot's TV emulator uses (API 34 has no x86_64 android-tv image).
+          api-level: 36
           target: android-tv
           arch: x86_64
           profile: tv_1080p
