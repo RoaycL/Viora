@@ -2,6 +2,7 @@
 //! plex.tv sign-in or plex.tv/link PIN, then the server's own access token
 //! from plex.tv resources (needed for shared servers), falling back to the
 //! account token.
+use crate::segments::{ServerChapter, ServerMarkers, ServerMediaSegment};
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -469,6 +470,55 @@ impl PlexClient {
 
     pub async fn item(&self, id: &str) -> Result<MediaItem, Error> {
         parse_item(&self.metadata_of(id).await?).ok_or(Error::InvalidResponse(String::new()))
+    }
+
+    /// Plex intro/credits markers and chapters, in one metadata read.
+    pub async fn markers(&self, id: &str) -> Result<ServerMarkers, Error> {
+        let c = self
+            .container(
+                &format!("/library/metadata/{}", encode(id)),
+                &[
+                    ("includeMarkers", "1".to_owned()),
+                    ("includeChapters", "1".to_owned()),
+                ],
+            )
+            .await?;
+        let Some(item) = metadata(&c).into_iter().next() else {
+            return Err(Error::ItemUnavailable(String::new()));
+        };
+        let rows = |key: &str| {
+            item[key]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .to_vec()
+        };
+        let offset = |v: &Value| v.as_i64().unwrap_or(0);
+        Ok(ServerMarkers {
+            media_segments: rows("Marker")
+                .iter()
+                .filter_map(|m| {
+                    let kind = match m["type"].as_str()? {
+                        "intro" => "Intro",
+                        "credits" => "Outro",
+                        _ => return None,
+                    };
+                    Some(ServerMediaSegment {
+                        kind: kind.to_owned(),
+                        start_ms: offset(&m["startTimeOffset"]),
+                        end_ms: offset(&m["endTimeOffset"]),
+                    })
+                })
+                .collect(),
+            chapters: rows("Chapter")
+                .iter()
+                .map(|c| ServerChapter {
+                    name: c["tag"].as_str().unwrap_or_default().to_owned(),
+                    start_ms: offset(&c["startTimeOffset"]),
+                    marker: None,
+                })
+                .collect(),
+        })
     }
 
     pub async fn seasons(&self, series_id: &str) -> Result<Vec<MediaItem>, Error> {

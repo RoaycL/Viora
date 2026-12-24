@@ -15,6 +15,7 @@ pub mod log;
 pub mod models;
 mod net;
 pub mod plex;
+pub mod segments;
 pub mod store;
 pub mod sync_payload;
 pub mod time;

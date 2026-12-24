@@ -10,10 +10,12 @@ use crate::emby::EmbyClient;
 use crate::fnos::FnosClient;
 use crate::log::{self, Level};
 use crate::models::{
-    MediaItem, MediaLibrary, MediaSource, MediaStream, PlaybackInfo, PlaybackRequest, PublicInfo,
-    ReportKind, ServerKind, Session,
+    ItemKind, MediaItem, MediaLibrary, MediaSource, MediaStream, PlaybackInfo, PlaybackRequest,
+    PublicInfo, ReportKind, ServerKind, Session,
 };
 use crate::plex::{PlexClient, PlexPin};
+use crate::segments::{self, Lookup, SegmentConfig, SegmentResult};
+use crate::store::Store;
 use crate::{ClientIdentity, Error};
 
 enum Client {
@@ -192,6 +194,74 @@ impl ServerAccount {
     pub async fn item(&self, id: String) -> Result<MediaItem, Error> {
         id_arg("id", &id)?;
         dispatch!(&*self.client.read().await, "item", c => c.item(&id).await)
+    }
+
+    /// Intro / recap / credits / preview times for one file, from the server's
+    /// markers, the online databases and chapter names (see `segments`).
+    /// Ask after playback starts; it answers within the timeout either way.
+    /// `duration_ms` is the length of the file being played.
+    pub async fn segments(
+        &self,
+        store: Arc<Store>,
+        item: MediaItem,
+        source_id: String,
+        duration_ms: i64,
+        config: SegmentConfig,
+    ) -> Result<SegmentResult, Error> {
+        id_arg("item.id", &item.id)?;
+        if duration_ms < 0 {
+            return Err(Error::InvalidArgument(format!(
+                "duration_ms {duration_ms} < 0"
+            )));
+        }
+        if config.timeout_ms < 0 {
+            return Err(Error::InvalidArgument(format!(
+                "timeout_ms {} < 0",
+                config.timeout_ms
+            )));
+        }
+        let client = self.client.read().await;
+        // The databases know a series by the series' ids, not the episode's.
+        let online = config.providers.iter().any(|p| p.enabled);
+        let title = match (&item.kind, &item.series_id) {
+            (ItemKind::Episode, Some(series)) if online => {
+                let read = dispatch!(&*client, "item", c => c.item(series).await);
+                read.unwrap_or_else(|_| MediaItem {
+                    tmdb_id: None,
+                    imdb_id: None,
+                    ..item.clone()
+                })
+            }
+            (ItemKind::Episode, _) => MediaItem {
+                tmdb_id: None,
+                imdb_id: None,
+                ..item.clone()
+            },
+            _ => item.clone(),
+        };
+        let Some(lookup) = Lookup::new(&item, &title, duration_ms) else {
+            return Ok(SegmentResult {
+                segments: Vec::new(),
+                failures: Vec::new(),
+                from_cache: false,
+            });
+        };
+        let account = match &*client {
+            Client::Emby(c) => c.device_id().to_owned(),
+            Client::Plex(c) => c.device_id().to_owned(),
+            Client::Fnos(c) => c.device_id().to_owned(),
+        };
+        let markers = async { dispatch!(&*client, "markers", c => c.markers(&item.id).await) };
+        segments::resolve(
+            &store,
+            &config,
+            &lookup,
+            &account,
+            &source_id,
+            concat!("Viora/", env!("CARGO_PKG_VERSION")),
+            markers,
+        )
+        .await
     }
 
     pub async fn seasons(&self, series_id: String) -> Result<Vec<MediaItem>, Error> {

@@ -1,6 +1,7 @@
 //! Emby / Jellyfin client. Same requests and identity rules as the stable
 //! app (lib/data/emby/emby_client.dart, lib/data/net/request_composer.dart);
 //! paging completeness comes from `viora_core::catalog::next_page`.
+use crate::segments::{ServerChapter, ServerMarkers, ServerMediaSegment};
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -414,6 +415,59 @@ impl EmbyClient {
             Ok((items, _)) => items.into_iter().find(|i| i.id == id).ok_or(first),
             Err(_) => Err(first),
         }
+    }
+
+    /// Intro/credits markers: chapters (Emby 4.8+ marks IntroStart /
+    /// IntroEnd / CreditsStart on them) and, on Jellyfin 10.10+, media
+    /// segments (older Jellyfin answers 404/400: none).
+    pub async fn markers(&self, id: &str) -> Result<ServerMarkers, Error> {
+        let path = format!("/Users/{}/Items/{}", encode(self.user_id()?), encode(id));
+        let chapters = async {
+            let item = self
+                .get_json(&path, &[("Fields", "Chapters".to_owned())])
+                .await?;
+            Ok::<_, Error>(
+                item["Chapters"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|c| ServerChapter {
+                        name: c["Name"].as_str().unwrap_or_default().to_owned(),
+                        start_ms: ticks_to_ms(c["StartPositionTicks"].as_f64()).unwrap_or(0),
+                        marker: c["MarkerType"].as_str().map(str::to_owned),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let segments = async {
+            if self.kind != ServerKind::Jellyfin {
+                return Ok(Vec::new());
+            }
+            match self
+                .get_json(&format!("/MediaSegments/{}", encode(id)), &[])
+                .await
+            {
+                Ok(v) => Ok(v["Items"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|s| ServerMediaSegment {
+                        kind: s["Type"].as_str().unwrap_or_default().to_owned(),
+                        start_ms: ticks_to_ms(s["StartTicks"].as_f64()).unwrap_or(0),
+                        end_ms: ticks_to_ms(s["EndTicks"].as_f64()).unwrap_or(0),
+                    })
+                    .collect()),
+                Err(Error::ItemUnavailable(_) | Error::InvalidArgument(_)) => Ok(Vec::new()),
+                Err(e) => Err(e),
+            }
+        };
+        let (chapters, media_segments) = tokio::join!(chapters, segments);
+        Ok(ServerMarkers {
+            media_segments: media_segments?,
+            chapters: chapters?,
+        })
     }
 
     pub async fn seasons(&self, series_id: &str) -> Result<Vec<MediaItem>, Error> {

@@ -57,6 +57,8 @@ const SCHEMA: &[&str] = &[
     crate::index::SCHEMA,
     // 3
     "ALTER TABLE index_accounts ADD COLUMN full_ms INTEGER",
+    // 4: intro/credits lookups (hashed keys, times only)
+    "CREATE TABLE segment_cache (key TEXT PRIMARY KEY, fetched_ms INTEGER NOT NULL, candidates TEXT NOT NULL)",
 ];
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]

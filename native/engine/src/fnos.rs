@@ -510,6 +510,11 @@ impl FnosClient {
         Ok(rows)
     }
 
+    /// fnOS exposes no intro/credits markers or chapters.
+    pub async fn markers(&self, _id: &str) -> Result<crate::segments::ServerMarkers, Error> {
+        Ok(crate::segments::ServerMarkers::default())
+    }
+
     pub async fn seasons(&self, series_id: &str) -> Result<Vec<MediaItem>, Error> {
         let rows = self.season_rows(series_id).await?;
         self.parse_all(&rows).await
