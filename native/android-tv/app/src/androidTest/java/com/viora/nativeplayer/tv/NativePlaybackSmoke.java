@@ -47,6 +47,7 @@ import java.util.concurrent.atomic.AtomicReference;
 @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
 public final class NativePlaybackSmoke extends Instrumentation {
     private String handoffPort;
+    private boolean posterScroll;
     private String subtitlePhase;
     private String subtitleShortcutPhase;
     private String audioPhase;
@@ -75,6 +76,8 @@ public final class NativePlaybackSmoke extends Instrumentation {
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
+        // Engine poster wall: a frame-time report of its own (PosterScroll.kt), nothing else runs.
+        posterScroll = arguments != null && "run".equals(arguments.getString("posterScroll"));
         if (arguments != null && arguments.containsKey("readOnlyLibraryUiPhase")) {
             readOnlyLibraryUiPhase = arguments.getString("readOnlyLibraryUiPhase", "");
         }
@@ -121,6 +124,11 @@ public final class NativePlaybackSmoke extends Instrumentation {
     private String phase = "library navigation and playback settings";
 
     @Override public void onStart() {
+        if (posterScroll) {
+            var report = PosterScroll.INSTANCE.run(this);
+            finish(report.getBoolean("ok") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, report);
+            return;
+        }
         var result = new Bundle();
         try {
             if (subtitleShortcutPhase != null) {

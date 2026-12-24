@@ -219,8 +219,17 @@ impl Receiver {
             ("GET", "/viora/ping") => respond_json(&mut socket, 200, &self.ping).await,
             ("POST", "/viora/import") => {
                 let Some(length) = length.filter(|n| *n <= MAX_BODY) else {
-                    let status = if length.is_some() { 413 } else { 411 };
-                    return error(&mut socket, status, "内容太大").await;
+                    let Some(length) = length else {
+                        return error(&mut socket, 411, "缺少内容长度").await;
+                    };
+                    // Read what is on its way first (bounded): replying mid-upload makes
+                    // some systems (Windows) abort the connection before the sender sees why.
+                    drain(
+                        &mut socket,
+                        length.saturating_sub(body.len()).min(4 * MAX_BODY),
+                    )
+                    .await;
+                    return error(&mut socket, 413, "内容太大").await;
                 };
                 while body.len() < length {
                     let mut chunk = vec![0u8; (length - body.len()).min(64 * 1024)];
@@ -284,6 +293,16 @@ impl Receiver {
             }
             Ok(LanImportReply { message, .. }) => (400, json!({"error": message})),
             Err(_) => (500, json!({"error": "导入失败，请重试"})),
+        }
+    }
+}
+
+async fn drain(socket: &mut TcpStream, mut left: usize) {
+    let mut chunk = [0u8; 16 * 1024];
+    while left > 0 {
+        match tokio::time::timeout(Duration::from_secs(2), socket.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 => left = left.saturating_sub(n),
+            _ => return,
         }
     }
 }
