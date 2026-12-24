@@ -15,6 +15,7 @@
 - 转码：`transcode_request` 让服务器转成 HLS（H.264 视频、AAC 立体声），给设备解不了的文件用。Emby / Jellyfin 走 `master.m3u8`，Plex 走 universal 转码器（按版本在 Media 里的位置选版本）。飞牛暂不支持，返回 `Unsupported`：它的转码接口还没在真实服务器上核实过。
 - `webdav`：WebDAV 配置同步，云端文件和稳定版互通（同一个 JSON 格式；设了口令时 PBKDF2-SHA256 6 万次 + AES-256-GCM，和稳定版的加密一样）。`webdav_sync` 判断哪边改了：只有云端改了就下载，只有本机改了就上传，两边都改了就合并（不删任何一边的服务器）再上传。写入用强 ETag 的 If-Match，没有强 ETag 时上传前再核对一次 rev；被别的设备抢先写了会重新合并，最多三次。缺少的目录自动建。设置内容由宿主通过 `SyncHost` 回调提供和合并，同步状态按文件分别存在本机 SQLite。
 - `segments`：片头 / 前情提要 / 片尾 / 预告的联网部分（规则在 `native/core` 的 `segments`）。`ServerAccount.segments` 同时问媒体服务器（Jellyfin 媒体片段、Emby 章节标记、Plex 标记，一次请求带回章节）、TheIntroDB / IntroDB / PublicMetaDB（按设置顺序，剧集用整部剧的 TMDB / IMDb 编号）和章节名，统一 6 秒截止，优先级和稳定版相同。回复里的编号对不上就拒用；个人密钥不跟随跳转、不进缓存；数据库地址必须是 https。结果存在本机 SQLite（有结果 7 天、没结果 1 小时，最多 256 条），任何一个来源失败就不缓存。
+- `danmaku`：弹幕的联网部分，和稳定版一致。用户自己的 danmu_api（最多 3 个，地址里的 token 不进日志和错误信息）在前，内置弹弹play 在后（AppId 只在构建时从 GitHub secrets 注入，`danmaku_builtin_available` 告诉界面有没有）。`danmaku_resolve` 先用记住的手动选择，再用服务器自动匹配「标题 S01E02」（作品名或季对不上就不用），最后搜索并按季、集挑选；`danmaku_load` 取一集弹幕，在后台线程解析、繁简转换、屏蔽词、数量上限和颜色，最近 4 集的原始弹幕留在内存里。简→繁用 OpenCC 的单字表（`data/opencc`，Apache-2.0），繁→简用 fast2s。界面只负责画。
 - `sync_payload`：同步内容里的服务器部分。`sync_servers_payload` 把 Store 里的服务器写成稳定版的 JSON（密码由宿主传入），`sync_merge_servers` 按稳定版的规则合并回来：类型、用户名相同且有一个地址相同就算同一台；云端密码为空时保留本机的；密码变了会清掉用户 ID 并把新密码交给宿主保存；整体替换时删掉云端没有的服务器。
 - 令牌不进日志（`Session` 的 Debug 输出会隐藏），不跟随跳转转发到其他来源。
 
@@ -32,4 +33,4 @@ cargo run --features bindgen --bin uniffi-bindgen -- generate \
 
 ## 接下来
 
-飞牛转码；弹幕的网络部分；片头片尾的「逐步先发布已确定的类型」和经反向代理访问；把 WebDAV 同步接到 Windows 的设置页（电视试验页已接）；设置其余部分（播放、界面等）加入同步内容。两端界面逐步改为调用这里，删掉 C# / Kotlin 里各自的网络和解析代码。
+飞牛转码；电视 / Windows 上画弹幕的界面；片头片尾的「逐步先发布已确定的类型」和经反向代理访问；把 WebDAV 同步接到 Windows 的设置页（电视试验页已接）；设置其余部分（播放、界面等）加入同步内容。两端界面逐步改为调用这里，删掉 C# / Kotlin 里各自的网络和解析代码。
