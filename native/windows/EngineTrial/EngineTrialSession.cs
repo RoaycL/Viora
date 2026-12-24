@@ -1,0 +1,272 @@
+// Debug-only trial of the Rust engine on Windows; same steps as the TV trial
+// page (native/android-tv/.../EngineBrowser.kt). No WinUI here, so the JVM-like
+// loopback test (tests/EngineTrial) can run it on any OS.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using System.Threading.Tasks;
+using System.Text.Json.Nodes;
+using uniffi.viora_engine;
+
+namespace Viora.WinUI.EngineTrial;
+
+/// <summary>Passwords and session tokens; Windows Credential Manager in the app.</summary>
+internal interface ISecretVault
+{
+    string? Get(string key);
+
+    /// <summary>Null or empty removes the entry.</summary>
+    void Put(string key, string? value);
+}
+
+internal sealed class MemoryVault : ISecretVault
+{
+    private readonly Dictionary<string, string> _values = new();
+
+    public string? Get(string key)
+    {
+        lock (_values) return _values.TryGetValue(key, out var v) ? v : null;
+    }
+
+    public void Put(string key, string? value)
+    {
+        lock (_values)
+        {
+            if (string.IsNullOrEmpty(value)) _values.Remove(key);
+            else _values[key] = value;
+        }
+    }
+}
+
+internal sealed record SavedServer(ServerKind Kind, string Address, string Username);
+
+/// <summary>One stream for the system player plus what the progress reports need.</summary>
+internal sealed record TrialPlayback(
+    string Title, string Url, IReadOnlyDictionary<string, string> Headers, long StartMs,
+    MediaSource Source, string? PlaySessionId, MediaItem Item);
+
+/// <summary>
+/// The engine does network and storage; this keeps the signed-in account.
+/// Passwords and tokens go to the vault, never to the engine's SQLite store.
+/// </summary>
+internal sealed class EngineTrialSession : IDisposable
+{
+    private const string LastServerKey = "trial.last_server";
+    private const string Pw = "pw.";
+    private const string SessionKey = "session.";
+
+    private readonly Store _store;
+    private readonly ISecretVault _secrets;
+    private readonly ClientIdentity _identity;
+    private ServerAccount? _account;
+
+    public string? ServerId { get; private set; }
+
+    public EngineTrialSession(string storePath, string appVersion, string deviceName, ISecretVault secrets)
+    {
+        _store = Store.Open(storePath);
+        _secrets = secrets;
+        _identity = new ClientIdentity(
+            ClientName: "Viora Windows", DeviceName: deviceName, InstallId: _store.DeviceId(),
+            AppVersion: appVersion, UserAgent: $"Viora/{appVersion} (Windows)");
+    }
+
+    public SavedServer? LastServer()
+    {
+        var id = _store.Setting(LastServerKey);
+        var record = id is null ? null : _store.Server(id);
+        return record is null ? null : Saved(record);
+    }
+
+    private static SavedServer Saved(ServerRecord record)
+    {
+        var line = record.Lines.FirstOrDefault(l => l.Id == record.ActiveLineId) ?? record.Lines.FirstOrDefault();
+        return new SavedServer(record.Kind, line?.Url ?? "", record.Username);
+    }
+
+    private Dictionary<string, string> Passwords()
+    {
+        var map = new Dictionary<string, string>();
+        foreach (var record in _store.Servers())
+            if (_secrets.Get(Pw + record.Id) is { } pw) map[record.Id] = pw;
+        return map;
+    }
+
+    /// <summary>Signs in and lists the libraries. A failed sign-in keeps no account.</summary>
+    public async Task<MediaLibrary[]> SignIn(ServerKind kind, string address, string username, string password)
+    {
+        SignOut();
+        var url = address.Trim().TrimEnd('/');
+        var user = username.Trim();
+        var next = new ServerAccount(kind, url, user, _identity);
+        try
+        {
+            var session = await next.Login(password);
+            var libraries = await next.Libraries();
+            _account = next;
+            ServerId = Remember(kind, url, user, password);
+            if (ServerId is not null)
+                _secrets.Put(SessionKey + ServerId, JsonSerializer.Serialize(new { userId = session.UserId, token = session.Token }));
+            return libraries;
+        }
+        catch
+        {
+            next.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Signs in to the last server again without asking: its saved session first (no
+    /// password sent), else its saved password. Null when nothing is saved.
+    /// </summary>
+    public async Task<MediaLibrary[]?> Resume()
+    {
+        var id = _store.Setting(LastServerKey);
+        var record = id is null ? null : _store.Server(id);
+        if (id is null || record is null) return null;
+        var address = Saved(record).Address;
+        string? userId = null, token = null;
+        try
+        {
+            if (_secrets.Get(SessionKey + id) is { } json && JsonNode.Parse(json) is JsonObject o)
+            {
+                userId = o["userId"]?.GetValue<string>();
+                token = o["token"]?.GetValue<string>();
+            }
+        }
+        catch (JsonException) { }
+        if (!string.IsNullOrEmpty(userId) && !string.IsNullOrEmpty(token))
+        {
+            var next = new ServerAccount(record.Kind, address, record.Username, _identity);
+            try
+            {
+                await next.Restore(userId, token);
+                var libraries = await next.Libraries();
+                SignOut();
+                _account = next;
+                ServerId = id;
+                return libraries;
+            }
+            catch (EngineException.AuthRejected)
+            {
+                next.Dispose();
+                _secrets.Put(SessionKey + id, null);
+            }
+            catch
+            {
+                next.Dispose();
+                throw;
+            }
+        }
+        var password = _secrets.Get(Pw + id);
+        return password is null ? null : await SignIn(record.Kind, address, record.Username, password);
+    }
+
+    private ServerAccount Account => _account ?? throw new InvalidOperationException("Sign in first.");
+
+    public Task<MediaItem[]> Items(string libraryId) => Account.LibraryItems(libraryId);
+
+    public Task<MediaItem[]> Episodes(MediaItem series) => Account.Episodes(series.Id, null);
+
+    /// <summary>The versions the server offers; at least one, or an error naming the title.</summary>
+    public async Task<PlaybackInfo> Versions(MediaItem item)
+    {
+        var info = await Account.PlaybackInfo(item.Id, true);
+        if (info.Sources.Length == 0)
+            throw new EngineException.ItemUnavailable($"{item.Name}: the server offers no playable version");
+        return info;
+    }
+
+    /// <summary>Opens one version from the saved position.</summary>
+    public async Task<TrialPlayback> Open(MediaItem item, PlaybackInfo info, MediaSource source)
+    {
+        var request = await Account.StreamRequest(source, info.PlaySessionId);
+        var resume = item.UserData is { Played: false } data ? Math.Max(0, data.PositionMs) : 0L;
+        return new TrialPlayback(
+            Caption(item), request.Url, request.Headers.ToDictionary(h => h.Name, h => h.Value), resume,
+            source, info.PlaySessionId, item);
+    }
+
+    /// <summary>The same version transcoded to H.264/AAC (for files Windows can't decode).</summary>
+    public async Task<TrialPlayback> Transcoded(TrialPlayback playback, long atMs)
+    {
+        var request = await Account.TranscodeRequest(playback.Source, playback.PlaySessionId, null, 0);
+        return playback with
+        {
+            Url = request.Url,
+            Headers = request.Headers.ToDictionary(h => h.Name, h => h.Value),
+            StartMs = Math.Max(0, atMs),
+        };
+    }
+
+    public Task Report(ReportKind kind, TrialPlayback playback, long positionMs, bool paused) =>
+        Account.Report(kind, playback.Source, Math.Max(0, positionMs), playback.PlaySessionId, paused);
+
+    public void SignOut()
+    {
+        _account?.Dispose();
+        _account = null;
+        ServerId = null;
+    }
+
+    /// <summary>Signs out and forgets the saved password and session of the current (or last) server.</summary>
+    public void ForgetCurrent()
+    {
+        if ((ServerId ?? _store.Setting(LastServerKey)) is { } id)
+        {
+            _secrets.Put(Pw + id, null);
+            _secrets.Put(SessionKey + id, null);
+        }
+        SignOut();
+    }
+
+    public void Dispose()
+    {
+        SignOut();
+        _store.Dispose();
+    }
+
+    /// <summary>Adds or updates the server with the sync merge rules, so a synced copy is not duplicated.</summary>
+    private string? Remember(ServerKind kind, string address, string username, string password)
+    {
+        var server = new JsonArray(new JsonObject
+        {
+            ["type"] = kind.ToString().ToLowerInvariant(),
+            ["name"] = "",
+            ["lines"] = new JsonArray(new JsonObject { ["name"] = "主线路", ["url"] = address }),
+            ["username"] = username,
+            ["password"] = password,
+        });
+        VioraEngineMethods.SyncMergeServers(_store, server.ToJsonString(), Passwords(), false);
+        var id = _store.Servers().FirstOrDefault(r =>
+            r.Kind == kind && r.Username == username &&
+            r.Lines.Any(l => string.Equals(l.Url.TrimEnd('/'), address.TrimEnd('/'), StringComparison.OrdinalIgnoreCase)))?.Id;
+        if (id is null) return null;
+        // A Plex account token (PIN sign-in) is not a password to sync.
+        _secrets.Put(Pw + id, kind != ServerKind.Plex || username.Length > 0 ? password : null);
+        _store.SetSetting(LastServerKey, id);
+        return id;
+    }
+
+    public static string Caption(MediaItem item) =>
+        item.Kind == ItemKind.Episode && item.EpisodeNumber is { } e
+            ? $"S{item.SeasonNumber ?? 0}E{e} {item.Name}"
+            : item.Year is { } y ? $"{item.Name} ({y})" : item.Name;
+
+    /// <summary>A Chinese headline plus the engine's detail text.</summary>
+    public static string Describe(Exception failure) => failure switch
+    {
+        EngineException.AuthRejected => "用户名或密码不对",
+        EngineException.InvalidAddress e => $"地址不对：{e.Message}",
+        EngineException.Timeout => "连接超时，检查地址和网络",
+        EngineException.Transport e => $"连不上服务器：{e.Message}",
+        EngineException.ItemUnavailable e => $"找不到这个条目：{e.Message}",
+        EngineException.Unsupported e => $"这个服务器不支持：{e.Message}",
+        EngineException.ServerException e => $"服务器出错：{e.Message}",
+        EngineException e => $"出错了：{e.GetType().Name} {e.Message}",
+        _ => $"出错了：{failure.Message}",
+    };
+}

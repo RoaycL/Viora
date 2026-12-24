@@ -12,6 +12,9 @@ public partial class App : Application
     {
 #if DEBUG
         var arguments = System.Environment.GetCommandLineArgs();
+#if VIORA_ENGINE_TRIAL
+        if (EngineTrial.EngineTrialWindow.Requested(arguments)) { _window = new EngineTrial.EngineTrialWindow(); _window.Activate(); return; }
+#endif
         if (HttpsFixtureLaunch.Requested(arguments))
         {
             RunHttpsFixtureWindow(arguments);

@@ -3,6 +3,10 @@ name: Native engine
 on:
   pull_request:
     paths:
+      - 'native/windows/EngineTrial/**'
+      - 'native/windows/tests/EngineTrial/**'
+      - 'native/windows/Viora.Native.Windows.csproj'
+      - 'native/windows/App.xaml.cs'
       - 'native/android-tv/**'
       - 'scripts/native/build-tv-*.sh'
       - 'native/core/**'
@@ -11,6 +15,10 @@ on:
   push:
     branches: ['claude/**']
     paths:
+      - 'native/windows/EngineTrial/**'
+      - 'native/windows/tests/EngineTrial/**'
+      - 'native/windows/Viora.Native.Windows.csproj'
+      - 'native/windows/App.xaml.cs'
       - 'native/android-tv/**'
       - 'scripts/native/build-tv-*.sh'
       - 'native/core/**'
@@ -69,6 +77,9 @@ jobs:
           cargo +1.100.1 install --locked uniffi-bindgen-cs \
             --git https://github.com/NordSecurity/uniffi-bindgen-cs --tag v0.12.1+v0.32.2
           native/engine/smoke/run-csharp.sh
+      - name: Windows trial logic (loopback, no WinUI)
+        if: runner.os == 'Linux'
+        run: native/windows/tests/EngineTrial/run.sh
 
   android-tv:
     # Engine inside the TV app: cross-build, JVM test over a loopback server, Debug APK.
@@ -119,4 +130,65 @@ jobs:
         with:
           name: viora-tv-engine-debug-apk
           path: native/android-tv/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
+
+  windows-trial:
+    # The Windows engine trial window: engine DLL + C# bindings compiled into the
+    # Debug WinUI app (-p:VioraEngineTrial=true), logic test, and a launch check.
+    runs-on: windows-2025
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Select tested .NET SDK
+        run: dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+      - name: Build Rust core and engine
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          cargo +1.100.1 build --locked --release --manifest-path native/engine/Cargo.toml
+      - name: Generate C# bindings
+        shell: pwsh
+        run: |
+          cargo install --locked uniffi-bindgen-cs --git https://github.com/NordSecurity/uniffi-bindgen-cs --tag v0.12.1+v0.32.2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Push-Location native/engine
+          uniffi-bindgen-cs --library target/release/viora_engine.dll --out-dir target/bindings/cs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Pop-Location
+          if (!(Test-Path native/engine/target/bindings/cs/viora_engine.cs)) { throw 'No C# bindings generated' }
+      - name: Windows trial logic over a loopback server
+        shell: pwsh
+        run: |
+          $env:PATH = "$PWD\native\engine\target\release;$env:PATH"
+          dotnet run --project native/windows/tests/EngineTrial/EngineTrialTest.csproj -p:BindingsDir="$PWD/native/engine/target/bindings/cs"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build the Debug WinUI app with the engine trial
+        shell: pwsh
+        run: |
+          dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64 `
+            -p:VioraEngineTrial=true `
+            -p:VioraEngineBindings="$PWD/native/engine/target/bindings/cs" `
+            -p:VioraEngineDll="$PWD/native/engine/target/release/viora_engine.dll" `
+            -o "$env:RUNNER_TEMP/viora-engine-trial"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Test-Path "$env:RUNNER_TEMP/viora-engine-trial/viora_engine.dll")) { throw 'viora_engine.dll was not copied next to the app' }
+      - name: The trial window starts and stays up
+        shell: pwsh
+        run: |
+          $exe = "$env:RUNNER_TEMP/viora-engine-trial/Viora.Native.Windows.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList '--engine-trial' -PassThru
+          Start-Sleep -Seconds 20
+          if ($p.HasExited) { throw "The engine trial window exited early with code $($p.ExitCode)" }
+          $p.Refresh()
+          Write-Output "Engine trial window running: '$($p.MainWindowTitle)'"
+          Stop-Process -Id $p.Id -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viora-windows-engine-trial
+          path: ${{ runner.temp }}/viora-engine-trial
           retention-days: 14

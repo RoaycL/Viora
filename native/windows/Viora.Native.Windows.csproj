@@ -20,6 +20,19 @@
   <PropertyGroup Condition="'$(Configuration)' == 'Release' and '$(VioraCiLocalPlayerStages)' == 'true'">
     <DefineConstants>$(DefineConstants);VIORA_CI_LOCAL_PLAYER_STAGES</DefineConstants>
   </PropertyGroup>
+  <!-- Debug-only Rust engine trial window (EngineTrial/, start with --engine-trial).
+       Needs the engine DLL and its generated C# bindings; off unless asked for. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Debug' and '$(VioraEngineTrial)' == 'true'">
+    <DefineConstants>$(DefineConstants);VIORA_ENGINE_TRIAL</DefineConstants>
+    <NoWarn>$(NoWarn);CS8981;CS0618</NoWarn>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(Configuration)' == 'Debug' and '$(VioraEngineTrial)' == 'true'">
+    <Compile Include="$(VioraEngineBindings)/*.cs" />
+    <Content Include="$(VioraEngineDll)" Link="viora_engine.dll" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(Configuration)' != 'Debug' or '$(VioraEngineTrial)' != 'true'">
+    <Compile Remove="EngineTrial/**/*.cs" />
+  </ItemGroup>
   <ItemGroup>
     <Compile Remove="LocalPlayerCrashStages.cs"
              Condition="'$(Configuration)' != 'Release' or '$(VioraCiLocalPlayerStages)' != 'true'" />

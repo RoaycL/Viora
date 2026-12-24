@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The Windows engine trial's logic (EngineTrial/EngineTrialSession.cs) against a
+       loopback Emby, through the generated C# bindings. Any OS; no WinUI.
+       Run: native/windows/tests/EngineTrial/run.sh -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <NoWarn>$(NoWarn);CS8981;CS0618</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(BindingsDir)/*.cs" />
+    <Compile Include="../../EngineTrial/EngineTrialSession.cs" />
+  </ItemGroup>
+</Project>

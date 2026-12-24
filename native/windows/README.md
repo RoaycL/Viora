@@ -270,3 +270,21 @@ Schannel、实际媒体服务兼容性或日常 Release 可用性。
 .NET 10 的环境运行状态回归。这里用会延后完成的内存模拟调用验证顺序、所有权和关闭行为，
 不启动 WinUI 窗口，也不证明 Windows TLS、真实登录、物理键盘或片库画面。本窗口未接入现有
 可自带证书的解码验证，也不新增对系统证书或私钥的信任设置。
+
+## 新引擎试验窗口（仅 Debug）
+
+`EngineTrial/` 是 Rust 引擎（`native/engine`）在 Windows 上的试验窗口，和电视的「Viora 新引擎试验」一样：选 Emby、Jellyfin、飞牛影视或 Plex，填地址、用户名和密码登录，左侧列出媒体库，右侧列出全部影片或剧集分集；选影片或单集用系统 MediaPlayer 从上次位置播放，有多个版本时先选版本，Windows 解不了的文件自动改由服务器转码，引擎每 10 秒向服务器汇报进度，关闭播放时发送停止。密码和登录会话存在 Windows 凭据管理器，引擎的 SQLite 里没有；重启后先用保存的会话登录。飞牛的播放地址需要请求头，系统播放器的 URL 播放带不了，暂不支持在这里播放。
+
+默认不编译，主界面和现有测试不受影响。需要引擎 DLL 和 uniffi-bindgen-cs（v0.12.1+v0.32.2）生成的 C# 绑定：
+
+```powershell
+cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+cargo +1.100.1 build --locked --release --manifest-path native/engine/Cargo.toml
+cargo install --locked uniffi-bindgen-cs --git https://github.com/NordSecurity/uniffi-bindgen-cs --tag v0.12.1+v0.32.2
+Push-Location native/engine; uniffi-bindgen-cs --library target/release/viora_engine.dll --out-dir target/bindings/cs; Pop-Location
+dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64 -p:VioraEngineTrial=true `
+  -p:VioraEngineBindings="$PWD/native/engine/target/bindings/cs" -p:VioraEngineDll="$PWD/native/engine/target/release/viora_engine.dll" -o out
+.\out\Viora.Native.Windows.exe --engine-trial
+```
+
+不需要 WinUI 的逻辑部分（`EngineTrialSession.cs`）由 `tests/EngineTrial` 对本机假服务器测试，任何系统都能跑：`native/windows/tests/EngineTrial/run.sh`。CI 的 `windows-trial` 任务编译上面的 Debug 程序、启动试验窗口确认不崩，并上传为 `viora-windows-engine-trial`。

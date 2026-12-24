@@ -1,0 +1,409 @@
+// Debug-only window for trying the Rust engine on Windows: sign in, libraries,
+// items / episodes, versions, playback with progress reports. Built in code
+// (no XAML) and compiled only with -p:VioraEngineTrial=true, so the main shell
+// and its tests are untouched. Start: Viora.Native.Windows.exe --engine-trial
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using uniffi.viora_engine;
+using WinMediaSource = Windows.Media.Core.MediaSource;
+using Windows.Media.Playback;
+using Windows.Security.Credentials;
+
+namespace Viora.WinUI.EngineTrial;
+
+/// <summary>Windows Credential Manager (per user, encrypted by Windows).</summary>
+internal sealed class CredentialVault : ISecretVault
+{
+    private const string Resource = "Viora engine trial";
+    private readonly PasswordVault _vault = new();
+
+    public string? Get(string key)
+    {
+        try
+        {
+            var credential = _vault.Retrieve(Resource, key);
+            credential.RetrievePassword();
+            return credential.Password;
+        }
+        catch (Exception)
+        {
+            return null; // not saved (Retrieve throws for a missing entry)
+        }
+    }
+
+    public void Put(string key, string? value)
+    {
+        try
+        {
+            try { _vault.Remove(_vault.Retrieve(Resource, key)); } catch (Exception) { }
+            if (!string.IsNullOrEmpty(value)) _vault.Add(new PasswordCredential(Resource, key, value));
+        }
+        catch (Exception e)
+        {
+            // Only costs the convenience: sign in again next time. Never log the value.
+            System.Diagnostics.Debug.WriteLine($"engine trial vault: could not save {key} (0x{e.HResult:X8})");
+        }
+    }
+}
+
+internal sealed class EngineTrialWindow : Window
+{
+    public static bool Requested(string[] arguments) =>
+        arguments.Contains("--engine-trial") || Environment.GetEnvironmentVariable("VIORA_ENGINE_TRIAL") == "1";
+
+    private const long ReportEveryMs = 10_000;
+
+    private readonly EngineTrialSession _trial;
+    private readonly ComboBox _kind = new() { Header = "服务器类型", MinWidth = 240 };
+    private readonly TextBox _address = new() { Header = "地址", PlaceholderText = "http://192.168.1.10:8096" };
+    private readonly TextBox _username = new() { Header = "用户名" };
+    private readonly PasswordBox _password = new() { Header = "密码" };
+    private readonly Button _signIn = new() { Content = "登录" };
+    private readonly Button _forget = new() { Content = "忘记保存的密码" };
+    private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Foreground = new SolidColorBrush(Microsoft.UI.Colors.Salmon) };
+    private readonly ListView _libraryList = new() { SelectionMode = ListViewSelectionMode.Single };
+    private readonly TextBlock _heading = new() { FontSize = 22, TextWrapping = TextWrapping.Wrap };
+    private readonly ListView _itemList = new() { SelectionMode = ListViewSelectionMode.None, IsItemClickEnabled = true };
+    private readonly Button _back = new() { Content = "返回" };
+    private readonly Grid _playerLayer = new() { Background = new SolidColorBrush(Microsoft.UI.Colors.Black), Visibility = Visibility.Collapsed };
+    private readonly MediaPlayerElement _video = new() { AreTransportControlsEnabled = true, Stretch = Stretch.Uniform };
+    private readonly TextBlock _playerStatus = new() { Foreground = new SolidColorBrush(Microsoft.UI.Colors.White), Margin = new Thickness(16) };
+
+    private static readonly (ServerKind Kind, string Label)[] Kinds =
+        [(ServerKind.Emby, "Emby"), (ServerKind.Jellyfin, "Jellyfin"), (ServerKind.Fnos, "飞牛影视"), (ServerKind.Plex, "Plex")];
+
+    private MediaLibrary[] _libraries = [];
+    private MediaItem[] _shown = [];
+    private MediaItem[] _libraryItems = [];
+    private MediaLibrary? _library;
+    private MediaItem? _series;
+    private bool _busy;
+
+    private MediaPlayer? _player;
+    private TrialPlayback? _playing;
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _reporter;
+    private bool _triedTranscode;
+
+    public EngineTrialWindow()
+    {
+        Title = "Viora 新引擎试验（Windows）";
+        var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Viora", "engine-trial");
+        Directory.CreateDirectory(dir);
+        _trial = new EngineTrialSession(
+            Path.Combine(dir, "engine.sqlite"),
+            typeof(EngineTrialWindow).Assembly.GetName().Version?.ToString() ?? "0",
+            Environment.MachineName,
+            new CredentialVault());
+        foreach (var (_, label) in Kinds) _kind.Items.Add(label);
+        _kind.SelectedIndex = 0;
+        Content = Layout();
+        Closed += (_, _) =>
+        {
+            ClosePlayer();
+            _trial.Dispose();
+        };
+
+        if (_trial.LastServer() is { } saved)
+        {
+            _kind.SelectedIndex = Math.Max(0, Array.FindIndex(Kinds, k => k.Kind == saved.Kind));
+            _address.Text = saved.Address;
+            _username.Text = saved.Username;
+            _ = Run("正在用保存的登录信息登录…", async () =>
+            {
+                if (await _trial.Resume() is { } found) ShowLibraries(found);
+                else _status.Text = "";
+            });
+        }
+    }
+
+    private UIElement Layout()
+    {
+        _signIn.Click += (_, _) => _ = SignIn();
+        _password.KeyDown += (_, e) => { if (e.Key == Windows.System.VirtualKey.Enter) _ = SignIn(); };
+        _forget.Click += (_, _) =>
+        {
+            _trial.ForgetCurrent();
+            _password.Password = "";
+            _libraryList.ItemsSource = null;
+            _itemList.ItemsSource = null;
+            _status.Text = "已删除这台服务器保存的密码和登录状态";
+        };
+        _libraryList.SelectionChanged += (_, _) =>
+        {
+            if (_libraryList.SelectedIndex is var i and >= 0 && i < _libraries.Length) _ = OpenLibrary(_libraries[i]);
+        };
+        _itemList.ItemClick += (_, e) =>
+        {
+            var i = _itemList.Items.IndexOf(e.ClickedItem);
+            if (i >= 0 && i < _shown.Length) _ = Choose(_shown[i]);
+        };
+        _back.Click += (_, _) => Back();
+
+        var form = new StackPanel { Spacing = 12, Width = 360 };
+        foreach (var element in new UIElement[]
+                 {
+                     new TextBlock { Text = "新引擎试验：Rust 引擎负责联网和数据，这个窗口只画界面。密码存在 Windows 凭据管理器，不进引擎数据库。", TextWrapping = TextWrapping.Wrap, Opacity = 0.8 },
+                     _kind, _address, _username, _password,
+                     new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { _signIn, _forget } },
+                     _status,
+                     new TextBlock { Text = "媒体库", FontSize = 18, Margin = new Thickness(0, 12, 0, 0) },
+                 })
+            form.Children.Add(element);
+        var left = new Grid { RowDefinitions = { new RowDefinition { Height = GridLength.Auto }, new RowDefinition() } };
+        left.Children.Add(form);
+        Grid.SetRow(_libraryList, 1);
+        left.Children.Add(_libraryList);
+
+        var header = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Children = { _back, _heading } };
+        _back.Visibility = Visibility.Collapsed;
+        var right = new Grid { RowDefinitions = { new RowDefinition { Height = GridLength.Auto }, new RowDefinition() } };
+        right.Children.Add(header);
+        Grid.SetRow(_itemList, 1);
+        right.Children.Add(_itemList);
+
+        var browse = new Grid
+        {
+            Padding = new Thickness(32),
+            ColumnSpacing = 32,
+            ColumnDefinitions = { new ColumnDefinition { Width = GridLength.Auto }, new ColumnDefinition() },
+        };
+        browse.Children.Add(left);
+        Grid.SetColumn(right, 1);
+        browse.Children.Add(right);
+
+        var closePlayer = new Button { Content = "关闭播放", Margin = new Thickness(16), HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top };
+        closePlayer.Click += (_, _) => ClosePlayer();
+        _playerStatus.VerticalAlignment = VerticalAlignment.Top;
+        _playerLayer.Children.Add(_video);
+        _playerLayer.Children.Add(_playerStatus);
+        _playerLayer.Children.Add(closePlayer);
+        _playerLayer.KeyDown += (_, e) => { if (e.Key == Windows.System.VirtualKey.Escape) ClosePlayer(); };
+
+        var root = new Grid();
+        root.Children.Add(browse);
+        root.Children.Add(_playerLayer);
+        return root;
+    }
+
+    /// <summary>One step at a time; failures land in the status line in Chinese.</summary>
+    private async Task Run(string busyText, Func<Task> step, TextBlock? target = null)
+    {
+        if (_busy) return;
+        var line = target ?? _status;
+        _busy = true;
+        _signIn.IsEnabled = false;
+        line.Text = busyText;
+        try
+        {
+            await step();
+        }
+        catch (Exception e)
+        {
+            line.Text = EngineTrialSession.Describe(e);
+        }
+        finally
+        {
+            _busy = false;
+            _signIn.IsEnabled = true;
+        }
+    }
+
+    private Task SignIn() => Run("正在登录…", async () =>
+    {
+        var kind = Kinds[Math.Max(0, _kind.SelectedIndex)].Kind;
+        var found = await _trial.SignIn(kind, _address.Text, _username.Text, _password.Password);
+        _password.Password = "";
+        ShowLibraries(found);
+    });
+
+    private void ShowLibraries(MediaLibrary[] found)
+    {
+        _libraries = found;
+        _libraryList.ItemsSource = found.Select(l => l.Name).ToList();
+        _status.Text = found.Length == 0 ? "登录成功，但这个账号看不到任何媒体库" : $"已登录，{found.Length} 个媒体库";
+        _heading.Text = "选一个媒体库";
+        _itemList.ItemsSource = null;
+        if (found.Length > 0) _libraryList.Focus(FocusState.Programmatic);
+    }
+
+    private Task OpenLibrary(MediaLibrary library) => Run($"{library.Name} · 正在读取…", async () =>
+    {
+        var items = await _trial.Items(library.Id);
+        _library = library;
+        _libraryItems = items;
+        _series = null;
+        Show(items, $"{library.Name} · {items.Length} 项");
+    }, _heading);
+
+    private void Show(MediaItem[] items, string title)
+    {
+        _shown = items;
+        _itemList.ItemsSource = items.Select(Describe).ToList();
+        _heading.Text = title;
+        _back.Visibility = _series is null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private static string Describe(MediaItem item)
+    {
+        var mark = item.Kind switch { ItemKind.Series => "剧集", ItemKind.Episode => "", _ => "" };
+        var progress = item.UserData is { Played: false, PositionMs: > 0 } d ? $" · 看到 {TimeSpan.FromMilliseconds(d.PositionMs):h\\:mm\\:ss}" : "";
+        var played = item.UserData is { Played: true } ? " · 已看完" : "";
+        return $"{EngineTrialSession.Caption(item)}{(mark.Length > 0 ? " · " + mark : "")}{progress}{played}";
+    }
+
+    private void Back()
+    {
+        if (_series is not null && _library is { } library)
+        {
+            _series = null;
+            Show(_libraryItems, $"{library.Name} · {_libraryItems.Length} 项");
+        }
+    }
+
+    private Task Choose(MediaItem item) => item.Kind switch
+    {
+        ItemKind.Series => Run($"{item.Name} · 正在读取分集…", async () =>
+        {
+            var episodes = await _trial.Episodes(item);
+            _series = item;
+            Show(episodes, $"{item.Name} · {episodes.Length} 集");
+        }, _heading),
+        ItemKind.Movie or ItemKind.Episode => Play(item),
+        _ => Task.CompletedTask,
+    };
+
+    private Task Play(MediaItem item) => Run($"{item.Name} · 正在打开…", async () =>
+    {
+        var info = await _trial.Versions(item);
+        var source = info.Sources[0];
+        if (info.Sources.Length > 1)
+        {
+            var list = new ListView { ItemsSource = info.Sources.Select(VersionCaption).ToList(), SelectedIndex = 0 };
+            var dialog = new ContentDialog
+            {
+                Title = "选择版本", Content = list, PrimaryButtonText = "播放", CloseButtonText = "取消",
+                XamlRoot = Content.XamlRoot,
+            };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) { _heading.Text = item.Name; return; }
+            source = info.Sources[Math.Max(0, list.SelectedIndex)];
+        }
+        var playback = await _trial.Open(item, info, source);
+        _heading.Text = _series is { } s ? s.Name : _library?.Name ?? "";
+        StartPlayer(playback);
+    }, _heading);
+
+    private static string VersionCaption(MediaSource source)
+    {
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(source.Name)) parts.Add(source.Name!);
+        parts.Add(source.Container.ToUpperInvariant());
+        if (source.Size is { } size) parts.Add($"{size / 1_000_000_000.0:0.0} GB");
+        return string.Join(" · ", parts);
+    }
+
+    private void StartPlayer(TrialPlayback playback)
+    {
+        // A URL source can't carry request headers. Emby, Jellyfin and Plex put the
+        // token in the URL; fnOS needs an Authorization header (not in this trial yet).
+        if (_trial.LastServer()?.Kind == ServerKind.Fnos)
+        {
+            _heading.Text = $"{playback.Title}\n飞牛的播放地址要带请求头，Windows 试验页还不支持；电视试验页可以播放。";
+            return;
+        }
+        ClosePlayer(sendStop: false);
+        var player = new MediaPlayer { AutoPlay = true };
+        _player = player;
+        _playing = playback;
+        _triedTranscode = playback.Url.Contains("master.m3u8") || playback.Url.Contains("start.m3u8");
+        var queue = DispatcherQueue;
+        player.MediaOpened += (_, _) => queue.TryEnqueue(() =>
+        {
+            if (_player != player) return;
+            if (playback.StartMs > 0) player.PlaybackSession.Position = TimeSpan.FromMilliseconds(playback.StartMs);
+            _playerStatus.Text = playback.Title;
+        });
+        player.MediaFailed += (_, args) => queue.TryEnqueue(() =>
+        {
+            if (_player != player) return;
+            // Windows can't decode it (or the container): let the server transcode, once.
+            if (!_triedTranscode)
+            {
+                _triedTranscode = true;
+                var at = (long)player.PlaybackSession.Position.TotalMilliseconds;
+                _playerStatus.Text = $"{playback.Title} · Windows 解不了原文件（{args.Error}），正在让服务器转码…";
+                _ = Transcode(playback, at > 0 ? at : playback.StartMs);
+                return;
+            }
+            _playerStatus.Text = $"{playback.Title} · 播放失败：{args.Error} 0x{args.ExtendedErrorCode?.HResult ?? 0:X8}";
+        });
+        player.MediaEnded += (_, _) => queue.TryEnqueue(() => { if (_player == player) ClosePlayer(); });
+        _video.SetMediaPlayer(player);
+        _playerLayer.Visibility = Visibility.Visible;
+        _playerStatus.Text = $"{playback.Title} · 正在打开…";
+        player.Source = WinMediaSource.CreateFromUri(new Uri(playback.Url));
+        _video.Focus(FocusState.Programmatic);
+
+        _ = Report(ReportKind.Start, playback, playback.StartMs, false);
+        _reporter = queue.CreateTimer();
+        _reporter.Interval = TimeSpan.FromMilliseconds(ReportEveryMs);
+        _reporter.Tick += (_, _) =>
+        {
+            if (_player != player) return;
+            var session = player.PlaybackSession;
+            _ = Report(ReportKind.Progress, playback, (long)session.Position.TotalMilliseconds,
+                session.PlaybackState != MediaPlaybackState.Playing);
+        };
+        _reporter.Start();
+    }
+
+    private async Task Transcode(TrialPlayback playback, long atMs)
+    {
+        try
+        {
+            var next = await _trial.Transcoded(playback, atMs);
+            if (_playing != playback) return;
+            var tried = _triedTranscode;
+            StartPlayer(next);
+            _triedTranscode = tried;
+        }
+        catch (Exception e)
+        {
+            _playerStatus.Text = $"{playback.Title} · {EngineTrialSession.Describe(e)}";
+        }
+    }
+
+    private void ClosePlayer(bool sendStop = true)
+    {
+        if (_player is not { } player) return;
+        var playback = _playing;
+        var position = (long)player.PlaybackSession.Position.TotalMilliseconds;
+        _reporter?.Stop();
+        _reporter = null;
+        _player = null;
+        _playing = null;
+        _video.SetMediaPlayer(null);
+        player.Dispose();
+        _playerLayer.Visibility = Visibility.Collapsed;
+        if (sendStop && playback is not null) _ = Report(ReportKind.Stopped, playback, position, false);
+        _itemList.Focus(FocusState.Programmatic);
+    }
+
+    private async Task Report(ReportKind kind, TrialPlayback playback, long positionMs, bool paused)
+    {
+        try
+        {
+            await _trial.Report(kind, playback, positionMs, paused);
+        }
+        catch (Exception e)
+        {
+            // Progress is best effort here; the engine already logged the request.
+            System.Diagnostics.Debug.WriteLine($"engine trial report {kind} failed: {e.GetType().Name}");
+        }
+    }
+}
