@@ -18,6 +18,7 @@ pub mod plex;
 pub mod store;
 pub mod time;
 pub mod title;
+pub mod webdav;
 
 uniffi::setup_scaffolding!("viora_engine");
 

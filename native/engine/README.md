@@ -12,6 +12,8 @@
 - `ffi`：用 [UniFFI](https://mozilla.github.io/uniffi-rs/) 导出统一的 `ServerAccount`（Emby、Jellyfin、Plex、飞牛同一套方法，界面不用区分服务器类型）和 `plex_create_pin` / `plex_check_pin`，生成 Kotlin（官方）和 C#（[uniffi-bindgen-cs](https://github.com/NordSecurity/uniffi-bindgen-cs) v0.12.1，对应 UniFFI 0.32.2，所以 UniFFI 版本固定）。方法都是异步的，Kotlin 里是 `suspend fun`，C# 里是 `Task`。
 - 出错时错误里写明哪一家、哪个调用、哪个请求、HTTP 状态（`emby.item: emby GET /emby/Users/u1/Items/x -> HTTP 404`），不含查询参数和令牌；`set_logger` 接上宿主日志后，每个请求一行（方法、路径、状态、耗时），每个失败的调用一行。参数在发请求前检查，空 ID、负的播放位置、超范围的条数直接报 `InvalidArgument` 并说明原因。
 - 本机索引：Emby / Jellyfin 平时只取上次同步之后改过的条目（一个请求），30 天或 `force_full` 时整库重建（同时删掉服务器上已删除的）；Plex、飞牛没有按时间过滤的接口，每次整库。
+- 转码：`transcode_request` 让服务器转成 HLS（H.264 视频、AAC 立体声），给设备解不了的文件用。Emby / Jellyfin 走 `master.m3u8`，Plex 走 universal 转码器（按版本在 Media 里的位置选版本）。飞牛暂不支持，返回 `Unsupported`：它的转码接口还没在真实服务器上核实过。
+- `webdav`：WebDAV 配置同步，云端文件和稳定版互通（同一个 JSON 格式；设了口令时 PBKDF2-SHA256 6 万次 + AES-256-GCM，和稳定版的加密一样）。`webdav_sync` 判断哪边改了：只有云端改了就下载，只有本机改了就上传，两边都改了就合并（不删任何一边的服务器）再上传。写入用强 ETag 的 If-Match，没有强 ETag 时上传前再核对一次 rev；被别的设备抢先写了会重新合并，最多三次。缺少的目录自动建。设置内容由宿主通过 `SyncHost` 回调提供和合并，同步状态按文件分别存在本机 SQLite。
 - 令牌不进日志（`Session` 的 Debug 输出会隐藏），不跟随跳转转发到其他来源。
 
 ## 测试
@@ -28,4 +30,4 @@ cargo run --features bindgen --bin uniffi-bindgen -- generate \
 
 ## 接下来
 
-WebDAV 同步；片头片尾和弹幕的网络部分。两端界面逐步改为调用这里，删掉 C# / Kotlin 里各自的网络和解析代码。
+飞牛转码；片头片尾和弹幕的网络部分；把 WebDAV 同步接到两端的设置页。两端界面逐步改为调用这里，删掉 C# / Kotlin 里各自的网络和解析代码。

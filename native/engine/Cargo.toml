@@ -23,6 +23,11 @@ rusqlite = { version = "0.44.0", features = ["bundled"] }
 sha2 = "0.10"
 pinyin = "0.11"
 fast2s = "0.3"
+# WebDAV sync encryption, file-compatible with the stable app (PBKDF2-SHA256 + AES-256-GCM).
+aes-gcm = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+base64 = "0.22"
+getrandom = "0.2"
 
 [features]
 # Builds the `uniffi-bindgen` binary used to generate Kotlin bindings.
