@@ -62,7 +62,9 @@ internal sealed partial class ShellWindow
                             if (_playerWindow is { } player)
                             {
                                 player.AppWindow.Resize(new Windows.Graphics.SizeInt32(1920, 1080));
-                                await Shot("5b-player", 15, player.ShotRoot);
+                                await Shot("5b-player", 4, player.ShotRoot);
+                                await Task.Delay(TimeSpan.FromSeconds(8));
+                                Note($"player state: {player.ShotState}");
                                 player.Close();
                             }
                         }

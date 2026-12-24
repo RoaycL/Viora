@@ -214,6 +214,9 @@ public sealed partial class PlayerWindow
 
 #if DEBUG
     internal UIElement ShotRoot => PlayerRoot;
+    internal string ShotState => _player is { } p
+        ? $"{p.PlaybackSession.PlaybackState} at {p.PlaybackSession.Position:mm\\:ss} of {p.PlaybackSession.NaturalDuration:mm\\:ss}; status '{Status.Text}'"
+        : $"no player; status '{Status.Text}'";
 #endif
 
     /// <summary>Esc / close on a server title: report and close the window (the shell page is behind it).</summary>
