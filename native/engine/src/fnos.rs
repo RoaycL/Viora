@@ -82,7 +82,11 @@ pub struct FnosClient {
 
 impl FnosClient {
     pub fn new(address: &str, username: &str, identity: ClientIdentity) -> Result<Self, Error> {
-        let base = net::base_url(address)?;
+        let mut base = net::base_url(address)?;
+        // People paste the web client's address, which ends in /v; the API lives beside it.
+        if let Some(root) = base.path().strip_suffix("/v").map(str::to_owned) {
+            base.set_path(&root);
+        }
         let http = net::http_client(&identity, Duration::from_secs(40))?;
         Ok(Self {
             base,
@@ -989,6 +993,18 @@ fn parse_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_client_address_ending_in_v_reaches_the_api() {
+        for address in ["http://nas:5666/v", "http://nas:5666/v/", "http://nas:5666"] {
+            let c = FnosClient::new(address, "me", ClientIdentity::new("i", "TV", "1")).unwrap();
+            assert_eq!(
+                c.url("/v/api/v1/login", &[]).as_str(),
+                "http://nas:5666/v/api/v1/login",
+                "{address}"
+            );
+        }
+    }
 
     #[test]
     fn signature_matches_the_web_client_formula() {
