@@ -168,9 +168,14 @@ impl EmbyClient {
         body: Option<Value>,
         with_token: bool,
     ) -> Result<reqwest::Response, Error> {
+        // A bodiless POST still says Content-Length: 0; some servers and proxies
+        // answer 411 Length Required otherwise.
+        let empty_post = body.is_none() && method == reqwest::Method::POST;
         let mut req = self.request(method, self.url(path, query), with_token);
         if let Some(body) = body {
             req = req.json(&body);
+        } else if empty_post {
+            req = req.header(reqwest::header::CONTENT_LENGTH, "0");
         }
         net::send(self.provider(), req).await
     }

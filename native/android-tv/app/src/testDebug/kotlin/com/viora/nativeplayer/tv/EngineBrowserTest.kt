@@ -62,6 +62,7 @@ class EngineBrowserTest {
                     200 to """{"isMatched":true,"matches":[{"episodeId":77,"animeId":7,"animeTitle":"流浪地球","episodeTitle":"电影"}]}"""
                 path == "/dtok/api/v2/comment/77" -> 200 to """{"comments":[{"p":"1.5,1,16777215","m":"开场"}]}"""
                 path.startsWith("/Videos/m1/stream") -> 200 to "VIDEO-BYTES-0123456789"
+                path == "/Users/u1/FavoriteItems/m1" || path == "/Users/u1/PlayedItems/m1" -> 200 to "{}"
                 path == "/System/Info/Public" -> 200 to """{"ServerName":"loopback","Version":"10.9.0","Id":"srv"}"""
                 !auth.contains("tok-123") -> 401 to "{}"
                 path == "/Users/u1/Views" ->
@@ -260,6 +261,15 @@ class EngineBrowserTest {
             // 继续观看 first, then recently played without repeating it.
             assertEquals(listOf("m1", "m2"), browser.history().map { it.id })
             assertEquals(listOf("s1"), browser.favorites().map { it.id })
+            val movie = browser.history().first()
+            seen.clear()
+            browser.setFavorite(movie, true)
+            browser.setPlayed(movie, true)
+            browser.setFavorite(movie, false)
+            assertEquals(
+                listOf("POST /Users/u1/FavoriteItems/m1", "POST /Users/u1/PlayedItems/m1", "DELETE /Users/u1/FavoriteItems/m1"),
+                seen.filter { "Items/m1" in it },
+            )
             // The local index: pinyin initials and Chinese both find titles.
             assertEquals(listOf("m1"), browser.search("lldq").map { it.id })
             assertEquals(listOf("s1"), browser.search("三体").map { it.id })

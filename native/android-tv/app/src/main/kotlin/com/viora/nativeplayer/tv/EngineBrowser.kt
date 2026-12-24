@@ -518,6 +518,12 @@ internal class EngineBrowser(
         return info
     }
 
+    /** Adds to or removes from the server's favorites (Plex servers have none). */
+    suspend fun setFavorite(item: MediaItem, favorite: Boolean) = signedIn().setFavorite(item.id, favorite)
+
+    /** Marks watched or unwatched on the server. */
+    suspend fun setPlayed(item: MediaItem, played: Boolean) = signedIn().setPlayed(item.id, played)
+
     /** Opens one version for playback from the saved position. */
     suspend fun playback(item: MediaItem, info: PlaybackInfo, source: MediaSource): Playback {
         val account = signedIn()

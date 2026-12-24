@@ -532,6 +532,8 @@ async fn played_and_favorite_toggle_with_post_and_delete() {
         (log[0].method.as_str(), log[0].target.as_str()),
         ("POST", "/emby/Users/user1/PlayedItems/x")
     );
+    // Strict servers and proxies answer 411 to a POST without a length.
+    assert_eq!(log[0].header("Content-Length"), Some("0"));
     assert_eq!(
         (log[1].method.as_str(), log[1].target.as_str()),
         ("DELETE", "/emby/Users/user1/FavoriteItems/x")

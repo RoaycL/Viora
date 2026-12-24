@@ -91,6 +91,7 @@ _ = Task.Run(async () =>
                     new { Type = "Subtitle", Index = 3, Codec = "ass", IsExternal = true, Language = "eng", IsDefault = false },
                 } } } };
         else if (path.StartsWith("/emby/Sessions/Playing")) status = 204;
+        else if (path is "/emby/Users/u1/FavoriteItems/m1" or "/emby/Users/u1/PlayedItems/m1") reply = new { };
         else status = 404;
         ctx.Response.StatusCode = status;
         if (reply is not null)
@@ -128,6 +129,10 @@ try
         await trial.Report(ReportKind.Stopped, playback, 75_000, false);
         lock (seen) Check(seen.Contains("POST /emby/Sessions/Playing") && seen.Contains("POST /emby/Sessions/Playing/Stopped"), "start and stop reported");
         Check(vault.Get("pw." + trial.ServerId) == "secret-pw", "password in the vault");
+        await trial.SetFavorite(items[0], true);
+        await trial.SetPlayed(items[0], false);
+        lock (seen) Check(seen.Contains("POST /emby/Users/u1/FavoriteItems/m1") && seen.Contains("DELETE /emby/Users/u1/PlayedItems/m1"),
+            "favorite and watched go to the server");
 
         var probed = await trial.ProbeServerLines();
         Check(probed is { Lines: [{ LatencyMs: not null }] }, "the line is measured");

@@ -661,6 +661,12 @@ internal sealed class EngineTrialSession : IDisposable
         };
     }
 
+    /// <summary>Adds to or removes from the server's favorites (Plex servers have none).</summary>
+    public Task SetFavorite(MediaItem item, bool favorite) => Account.SetFavorite(item.Id, favorite);
+
+    /// <summary>Marks watched or unwatched on the server.</summary>
+    public Task SetPlayed(MediaItem item, bool played) => Account.SetPlayed(item.Id, played);
+
     public Task Report(ReportKind kind, TrialPlayback playback, long positionMs, bool paused) =>
         playback.Offline ? Task.CompletedTask
             : Account.Report(kind, playback.Source, Math.Max(0, positionMs), playback.PlaySessionId, paused);

@@ -1140,15 +1140,56 @@ class EngineBrowseActivity : ComponentActivity() {
         }
     }
 
-    /** Long press on a movie or episode: play it, or download it (version chooser when there are several). */
+    /** Long press: play, download (movies and episodes), favorite, watched. */
     private fun offerDownload(item: MediaItem) {
-        if (item.kind != ItemKind.MOVIE && item.kind != ItemKind.EPISODE) return
+        val playable = item.kind == ItemKind.MOVIE || item.kind == ItemKind.EPISODE
+        if (!playable && item.kind != ItemKind.SERIES) return
+        val favorite = item.userData?.favorite == true
+        val played = item.userData?.played == true
+        val actions = buildList<Pair<String, () -> Unit>> {
+            if (playable) {
+                add("播放" to { play(item) })
+                add("下载到这台电视" to { startDownload(item) })
+            }
+            val data = item.userData ?: uniffi.viora_engine.UserData(0L, false, false)
+            add((if (favorite) "取消收藏" else "加入收藏") to {
+                changeItem(item, item.copy(userData = data.copy(favorite = !favorite)), if (favorite) "已取消收藏" else "已加入收藏") {
+                    browser.setFavorite(item, !favorite)
+                }
+            })
+            add((if (played) "标记为未看" else "标记为已看") to {
+                changeItem(item, item.copy(userData = data.copy(played = !played, positionMs = 0L)), if (played) "已标记为未看" else "已标记为已看") {
+                    browser.setPlayed(item, !played)
+                }
+            })
+        }
         AlertDialog.Builder(this)
             .setTitle(EngineBrowser.caption(item))
-            .setItems(arrayOf("播放", "下载到这台电视")) { _, which ->
-                if (which == 0) play(item) else startDownload(item)
-            }
+            .setItems(actions.map { it.first }.toTypedArray()) { _, which -> actions[which].second() }
             .show()
+    }
+
+    /** One change on the server; the lists then show [updated] (an unfavorited title leaves 收藏). */
+    private fun changeItem(item: MediaItem, updated: MediaItem, done: String, change: suspend () -> Unit) {
+        scope.launch {
+            try {
+                change()
+                Toast.makeText(this@EngineBrowseActivity, "${EngineBrowser.caption(item)}：$done", Toast.LENGTH_SHORT).show()
+                val gone = mode == Mode.FAVORITES && updated.userData?.favorite == false
+                fun swap(list: List<MediaItem>) = list.mapNotNull { if (it.id != item.id) it else updated.takeUnless { gone } }
+                libraryItems = swap(libraryItems)
+                modeItems = modeItems?.let(::swap)
+                if (homeEntries == null && downloadEntries == null) {
+                    val position = itemList.selectedItemPosition
+                    show(swap(shown), heading.text.toString())
+                    if (position >= 0) itemList.setSelection(position.coerceAtMost(shown.size - 1))
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                status.text = EngineBrowser.describe(failure)
+            }
+        }
     }
 
     private fun startDownload(item: MediaItem) {

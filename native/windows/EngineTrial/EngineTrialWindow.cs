@@ -201,7 +201,7 @@ internal sealed class EngineTrialWindow : Window
             if ((e.OriginalSource as FrameworkElement)?.DataContext is not { } row) return;
             var i = _itemList.Items.IndexOf(row);
             if (_downloadEntries is { } downloads) { if (i >= 0 && i < downloads.Length) _ = RemoveDownload(downloads[i]); }
-            else if (_homeEntries is null && i >= 0 && i < _shown.Length) _ = OfferDownload(_shown[i]);
+            else if (_homeEntries is null && i >= 0 && i < _shown.Length) _ = ItemActions(_shown[i]);
         };
         _lines.Click += (_, _) => _ = OpenLines();
         _back.Click += (_, _) => Back();
@@ -983,6 +983,40 @@ internal sealed class EngineTrialWindow : Window
         _trial.Downloads(DownloadDir).Remove(entry.Id);
         RenderDownloads();
     }
+
+    /// <summary>Right click: download (movies and episodes), favorite, watched.</summary>
+    private async Task ItemActions(MediaItem item)
+    {
+        var playable = item.Kind is ItemKind.Movie or ItemKind.Episode;
+        if (!playable && item.Kind != ItemKind.Series) return;
+        var favorite = item.UserData?.Favorite == true;
+        var played = item.UserData?.Played == true;
+        var actions = new List<(string Label, Func<Task> Run)>();
+        if (playable) actions.Add(("下载", () => OfferDownload(item)));
+        var data = item.UserData ?? new UserData(0, false, false);
+        actions.Add((favorite ? "取消收藏" : "加入收藏", () => ChangeItem(item, item with { UserData = data with { Favorite = !favorite } },
+            favorite ? "已取消收藏" : "已加入收藏", () => _trial.SetFavorite(item, !favorite))));
+        actions.Add((played ? "标记为未看" : "标记为已看", () => ChangeItem(item, item with { UserData = data with { Played = !played, PositionMs = 0 } },
+            played ? "已标记为未看" : "已标记为已看", () => _trial.SetPlayed(item, !played))));
+        var list = new ListView { ItemsSource = actions.Select(a => a.Label).ToList(), SelectedIndex = 0 };
+        var dialog = new ContentDialog
+        {
+            Title = EngineTrialSession.Caption(item), Content = list, PrimaryButtonText = "确定", CloseButtonText = "取消", XamlRoot = Content.XamlRoot,
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        await actions[Math.Max(0, list.SelectedIndex)].Run();
+    }
+
+    /// <summary>One change on the server; the lists then show <paramref name="updated"/> (an unfavorited title leaves 收藏).</summary>
+    private Task ChangeItem(MediaItem item, MediaItem updated, string done, Func<Task> change) => Run($"{item.Name} · 正在更新…", async () =>
+    {
+        await change();
+        var gone = _mode == EngineMode.Favorites && updated.UserData?.Favorite == false;
+        MediaItem[] Swap(MediaItem[] list) => list.Where(x => x.Id != item.Id || !gone).Select(x => x.Id == item.Id ? updated : x).ToArray();
+        _libraryItems = Swap(_libraryItems);
+        if (_modeItems is { } mode) _modeItems = Swap(mode);
+        Show(Swap(_shown), $"{EngineTrialSession.Caption(item)}：{done}");
+    }, _heading);
 
     /// <summary>Right click on a movie or episode: pick a version and download it.</summary>
     private Task OfferDownload(MediaItem item) => item.Kind is not (ItemKind.Movie or ItemKind.Episode)
