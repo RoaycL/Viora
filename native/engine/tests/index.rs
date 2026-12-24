@@ -247,8 +247,8 @@ fn grouping_skips_duplicates_and_respects_conflicting_ids() {
 }
 
 #[tokio::test]
-async fn sync_reads_every_library_completely() {
-    let (base, _) = serve(Box::new(|seen| {
+async fn sync_is_full_first_then_incremental() {
+    let (base, log) = serve(Box::new(|seen| {
         let path = seen.target.split('?').next().unwrap();
         match path {
             "/emby/Users/u/Views" => (
@@ -260,45 +260,86 @@ async fn sync_reads_every_library_completely() {
                 .to_string(),
             ),
             "/emby/Users/u/Items" => {
-                let parent = query(&seen.target, "ParentId").unwrap();
-                let rows: Vec<Value> = if parent == "m" {
-                    vec![
+                let rows: Vec<Value> = match query(&seen.target, "ParentId").as_deref() {
+                    Some("m") => vec![
                         json!({"Id": "m1", "Name": "星际穿越", "Type": "Movie", "ProductionYear": 2014, "DateCreated": "2024-01-02T03:04:05.0000000Z", "ProviderIds": {"Tmdb": "157336", "Tvdb": ""}}),
                         json!({"Id": "shared", "Name": "Both", "Type": "Movie"}),
-                    ]
-                } else {
-                    vec![
+                    ],
+                    Some(_) => vec![
                         json!({"Id": "s1", "Name": "漫长的季节", "Type": "Series", "DateCreated": "2023-01-01T00:00:00Z", "DateLastMediaAdded": "2024-05-01T00:00:00Z", "ProviderIds": {"Tvdb": "42"}}),
                         json!({"Id": "shared", "Name": "Both", "Type": "Movie"}),
-                    ]
+                    ],
+                    // Incremental: the whole account, filtered by date.
+                    None => {
+                        assert!(query(&seen.target, "MinDateLastSaved")
+                            .unwrap()
+                            .ends_with('Z'));
+                        vec![json!({"Id": "new", "Name": "新片", "Type": "Movie"})]
+                    }
                 };
+                let total = rows.len();
                 (
                     200,
-                    json!({"Items": rows, "TotalRecordCount": 2}).to_string(),
+                    json!({"Items": rows, "TotalRecordCount": total}).to_string(),
                 )
             }
             _ => (404, "{}".into()),
         }
     }));
     let account = ServerAccount::new(ServerKind::Emby, base, "me".into(), identity()).unwrap();
-    account.restore("u".into(), "tok".into()).await;
+    account.restore("u".into(), "tok".into()).await.unwrap();
     let store = Store::in_memory().unwrap();
-    // Not bound yet: nothing is written.
-    assert_eq!(
-        sync_index(store.clone(), account.clone(), "srv".into(), "acc".into())
-            .await
-            .unwrap(),
-        None
+    let unbound = sync_index(
+        store.clone(),
+        account.clone(),
+        "srv".into(),
+        "acc".into(),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        unbound.to_string().contains("bind_index_accounts"),
+        "{unbound}"
     );
     store
         .bind_index_accounts(HashMap::from([("srv".into(), "acc".into())]))
         .unwrap();
+
+    let first = sync_index(
+        store.clone(),
+        account.clone(),
+        "srv".into(),
+        "acc".into(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!((first.full, first.titles, first.written), (true, 3, true));
+    let requests = log.lock().unwrap().len();
+    let second = sync_index(
+        store.clone(),
+        account.clone(),
+        "srv".into(),
+        "acc".into(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!((second.full, second.titles), (false, 1));
     assert_eq!(
-        sync_index(store.clone(), account, "srv".into(), "acc".into())
-            .await
-            .unwrap(),
-        Some(3)
+        log.lock().unwrap().len(),
+        requests + 1,
+        "one request for what changed"
     );
+    assert_eq!(store.index_count("srv".into()).unwrap(), 4);
+    // A forced rebuild drops what the server no longer lists.
+    let third = sync_index(store.clone(), account, "srv".into(), "acc".into(), true)
+        .await
+        .unwrap();
+    assert!(third.full);
+    assert_eq!(store.index_count("srv".into()).unwrap(), 3);
+
     let series = &store.search_index("mcdjj".into(), 5).unwrap()[0].copies[0].item;
     assert_eq!(
         (

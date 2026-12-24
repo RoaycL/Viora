@@ -9,11 +9,11 @@ use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use url::Url;
 
-use crate::error::check_status;
 use crate::models::{
     Header, ItemKind, Library, MediaItem, MediaSource, MediaStream, PlaybackInfo, PlaybackRequest,
     PublicInfo, ReportKind, ServerKind, Session, StreamKind, UserData, VideoRange,
 };
+use crate::net::{self, encode};
 use crate::{ClientIdentity, Error};
 
 const TICKS_PER_MS: i64 = 10_000;
@@ -52,32 +52,18 @@ impl EmbyClient {
         identity: ClientIdentity,
     ) -> Result<Self, Error> {
         if !matches!(kind, ServerKind::Emby | ServerKind::Jellyfin) {
-            return Err(Error::InvalidAddress);
+            return Err(Error::InvalidArgument(format!(
+                "EmbyClient can't talk to {kind:?}"
+            )));
         }
-        let mut base = Url::parse(address.trim()).map_err(|_| Error::InvalidAddress)?;
-        if !matches!(base.scheme(), "http" | "https")
-            || base.host_str().is_none_or(str::is_empty)
-            || !base.username().is_empty()
-            || base.password().is_some()
-            || base.query().is_some()
-            || base.fragment().is_some()
-        {
-            return Err(Error::InvalidAddress);
-        }
+        let mut base = net::base_url(address)?;
         let mut path = base.path().trim_end_matches('/').to_owned();
         if kind == ServerKind::Emby && !path.to_ascii_lowercase().ends_with("/emby") {
             path.push_str("/emby");
         }
         base.set_path(&path);
         let device_id = device_id(kind, &base, username, &identity.install_id);
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(20))
-            .user_agent(identity.user_agent.clone())
-            // Never forward API credentials to another origin.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| Error::Transport)?;
+        let http = net::http_client(&identity, Duration::from_secs(20))?;
         Ok(Self {
             kind,
             base,
@@ -161,13 +147,12 @@ impl EmbyClient {
         req
     }
 
-    async fn get_json(&self, path: &str, query: &[(&str, String)]) -> Result<Value, Error> {
-        let response = self
-            .request(reqwest::Method::GET, self.url(path, query), true)
-            .send()
-            .await?;
-        check_status(response.status().as_u16())?;
-        response.json().await.map_err(|_| Error::InvalidResponse)
+    fn provider(&self) -> &'static str {
+        if self.kind == ServerKind::Emby {
+            "emby"
+        } else {
+            "jellyfin"
+        }
     }
 
     async fn send(
@@ -176,39 +161,57 @@ impl EmbyClient {
         path: &str,
         query: &[(&str, String)],
         body: Option<Value>,
+        with_token: bool,
     ) -> Result<reqwest::Response, Error> {
-        let mut req = self.request(method, self.url(path, query), true);
+        let mut req = self.request(method, self.url(path, query), with_token);
         if let Some(body) = body {
             req = req.json(&body);
         }
-        let response = req.send().await?;
-        check_status(response.status().as_u16())?;
-        Ok(response)
+        net::send(self.provider(), req).await
+    }
+
+    /// JSON call decoded into `T`; a shape mismatch names the endpoint.
+    async fn call<T: serde::de::DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<Value>,
+        with_token: bool,
+    ) -> Result<T, Error> {
+        let what = format!("{} {method} {path}", self.provider());
+        let response = self.send(method, path, query, body, with_token).await?;
+        let value = net::json(&what, response).await?;
+        serde_json::from_value(value).map_err(|e| Error::InvalidResponse(format!("{what}: {e}")))
+    }
+
+    async fn get_json(&self, path: &str, query: &[(&str, String)]) -> Result<Value, Error> {
+        self.call(reqwest::Method::GET, path, query, None, true)
+            .await
     }
 
     fn user_id(&self) -> Result<&str, Error> {
         self.session
             .as_ref()
             .map(|s| s.user_id.as_str())
-            .ok_or(Error::NotSignedIn)
+            .ok_or(Error::NotSignedIn(String::new()))
     }
 
     /// Unauthenticated `/System/Info/Public`: confirms the line and server type.
     pub async fn public_info(&self) -> Result<PublicInfo, Error> {
-        let response = self
-            .request(
+        let raw: RawPublicInfo = self
+            .call(
                 reqwest::Method::GET,
-                self.url("/System/Info/Public", &[]),
+                "/System/Info/Public",
+                &[],
+                None,
                 false,
             )
-            .send()
             .await?;
-        check_status(response.status().as_u16())?;
-        let raw: RawPublicInfo = response.json().await.map_err(|_| Error::InvalidResponse)?;
         let id = raw
             .id
             .filter(|s| !s.is_empty())
-            .ok_or(Error::InvalidResponse)?;
+            .ok_or(Error::InvalidResponse(String::new()))?;
         let jellyfin = raw
             .product_name
             .as_deref()
@@ -229,7 +232,7 @@ impl EmbyClient {
     /// the password; a 401 with surrounding whitespace retries once trimmed.
     pub async fn login(&mut self, password: &str) -> Result<&Session, Error> {
         let result = match self.login_once(password).await {
-            Err(Error::AuthRejected) if password.trim() != password => {
+            Err(Error::AuthRejected(_)) if password.trim() != password => {
                 self.login_once(password.trim()).await
             }
             other => other,
@@ -239,17 +242,16 @@ impl EmbyClient {
     }
 
     async fn login_once(&self, password: &str) -> Result<Session, Error> {
-        let response = self
-            .request(
+        let body = json!({ "Username": self.username, "Pw": password });
+        let raw: RawAuth = self
+            .call(
                 reqwest::Method::POST,
-                self.url("/Users/AuthenticateByName", &[]),
+                "/Users/AuthenticateByName",
+                &[],
+                Some(body),
                 false,
             )
-            .json(&json!({ "Username": self.username, "Pw": password }))
-            .send()
             .await?;
-        check_status(response.status().as_u16())?;
-        let raw: RawAuth = response.json().await.map_err(|_| Error::InvalidResponse)?;
         match (raw.access_token, raw.user.and_then(|u| u.id)) {
             (Some(token), Some(user_id)) if !token.is_empty() && !user_id.is_empty() => {
                 Ok(Session {
@@ -258,7 +260,7 @@ impl EmbyClient {
                     device_id: self.device_id.clone(),
                 })
             }
-            _ => Err(Error::InvalidResponse),
+            _ => Err(Error::InvalidResponse(String::new())),
         }
     }
 
@@ -274,8 +276,8 @@ impl EmbyClient {
     pub async fn libraries(&self) -> Result<Vec<Library>, Error> {
         let path = format!("/Users/{}/Views", encode(self.user_id()?));
         let data: RawPage<RawView> = serde_json::from_value(self.get_json(&path, &[]).await?)
-            .map_err(|_| Error::InvalidResponse)?;
-        let items = data.items.ok_or(Error::InvalidResponse)?;
+            .map_err(|_| Error::InvalidResponse(String::new()))?;
+        let items = data.items.ok_or(Error::InvalidResponse(String::new()))?;
         Ok(items
             .into_iter()
             .filter(|v| LIBRARY_TYPES.contains(&v.collection_type.as_deref()))
@@ -290,10 +292,16 @@ impl EmbyClient {
             .collect())
     }
 
-    async fn items_page(&self, parent_id: &str, start: i32) -> Result<(Vec<RawItem>, i32), Error> {
+    /// One page of films and series, newest first; under `parent_id` or the
+    /// whole account, optionally only those saved since `since_ms`.
+    async fn items_page(
+        &self,
+        parent_id: Option<&str>,
+        since_ms: Option<i64>,
+        start: i32,
+    ) -> Result<(Vec<RawItem>, i32), Error> {
         let path = format!("/Users/{}/Items", encode(self.user_id()?));
-        let query = [
-            ("ParentId", parent_id.to_owned()),
+        let mut query = vec![
             ("Recursive", "true".to_owned()),
             ("IncludeItemTypes", "Movie,Series".to_owned()),
             ("StartIndex", start.to_string()),
@@ -304,11 +312,23 @@ impl EmbyClient {
             ("EnableImageTypes", "Primary,Backdrop,Thumb,Logo".to_owned()),
             ("ImageTypeLimit", "1".to_owned()),
         ];
-        let page: RawPage<RawItem> = serde_json::from_value(self.get_json(&path, &query).await?)
-            .map_err(|_| Error::InvalidResponse)?;
+        if let Some(p) = parent_id {
+            query.push(("ParentId", p.to_owned()));
+        }
+        if let Some(ms) = since_ms {
+            query.push(("MinDateLastSaved", crate::time::format_iso_ms(ms)));
+        }
+        let page: RawPage<RawItem> = self
+            .call(reqwest::Method::GET, &path, &query, None, true)
+            .await?;
         // A missing list or total is never an empty library.
-        let items = page.items.ok_or(Error::InvalidResponse)?;
-        let total = page.total_record_count.ok_or(Error::InvalidResponse)?;
+        let what = |field: &str| {
+            Error::InvalidResponse(format!("{} GET {path}: no {field}", self.provider()))
+        };
+        let items = page.items.ok_or_else(|| what("Items"))?;
+        let total = page
+            .total_record_count
+            .ok_or_else(|| what("TotalRecordCount"))?;
         Ok((items, total))
     }
 
@@ -325,8 +345,8 @@ impl EmbyClient {
         query: &[(&str, String)],
     ) -> Result<(Vec<MediaItem>, Option<i32>), Error> {
         let page: RawPage<RawItem> = serde_json::from_value(self.get_json(path, query).await?)
-            .map_err(|_| Error::InvalidResponse)?;
-        let items = parse_items(page.items.ok_or(Error::InvalidResponse)?)?;
+            .map_err(|_| Error::InvalidResponse(String::new()))?;
+        let items = parse_items(page.items.ok_or(Error::InvalidResponse(String::new()))?)?;
         Ok((items, page.total_record_count))
     }
 
@@ -342,7 +362,7 @@ impl EmbyClient {
         query.extend(Self::image_query());
         let (items, total) = self.item_list(&path, &query).await?;
         if items.is_empty() && total.unwrap_or(0) > 0 {
-            return Err(Error::InvalidResponse);
+            return Err(Error::InvalidResponse(String::new()));
         }
         Ok(items)
     }
@@ -363,7 +383,7 @@ impl EmbyClient {
         }
         query.extend(Self::image_query());
         let rows: Vec<RawItem> = serde_json::from_value(self.get_json(&path, &query).await?)
-            .map_err(|_| Error::InvalidResponse)?;
+            .map_err(|_| Error::InvalidResponse(String::new()))?;
         parse_items(rows)
     }
 
@@ -375,10 +395,11 @@ impl EmbyClient {
         let query = [("Fields", self.fields())];
         let first = match self.get_json(&path, &query).await {
             Ok(v) => {
-                let raw: RawItem = serde_json::from_value(v).map_err(|_| Error::InvalidResponse)?;
-                return parse_item(raw).ok_or(Error::InvalidResponse);
+                let raw: RawItem =
+                    serde_json::from_value(v).map_err(|_| Error::InvalidResponse(String::new()))?;
+                return parse_item(raw).ok_or(Error::InvalidResponse(String::new()));
             }
-            Err(e @ (Error::ServerError | Error::Timeout | Error::Transport)) => e,
+            Err(e @ (Error::ServerError(_) | Error::Timeout(_) | Error::Transport(_))) => e,
             Err(e) => return Err(e),
         };
         let path = format!("/Users/{}/Items", encode(self.user_id()?));
@@ -446,22 +467,19 @@ impl EmbyClient {
             ("IsPlayback", is_playback.to_string()),
             ("AutoOpenLiveStream", is_playback.to_string()),
         ];
-        let response = self
-            .send(
-                reqwest::Method::POST,
-                &path,
-                &query,
-                Some(json!({ "UserId": user })),
-            )
+        let body = Some(json!({ "UserId": user }));
+        let raw: RawPlaybackInfo = self
+            .call(reqwest::Method::POST, &path, &query, body, true)
             .await?;
-        let raw: RawPlaybackInfo = response.json().await.map_err(|_| Error::InvalidResponse)?;
         // A missing MediaSources array is not an item with no versions.
-        let sources = raw.media_sources.ok_or(Error::InvalidResponse)?;
+        let sources = raw
+            .media_sources
+            .ok_or(Error::InvalidResponse(String::new()))?;
         let sources = sources
             .into_iter()
             .map(|s| parse_source(item_id, s))
             .collect::<Option<Vec<_>>>()
-            .ok_or(Error::InvalidResponse)?;
+            .ok_or(Error::InvalidResponse(String::new()))?;
         Ok(PlaybackInfo {
             sources,
             play_session_id: raw.play_session_id,
@@ -488,7 +506,11 @@ impl EmbyClient {
         source: &MediaSource,
         play_session_id: Option<&str>,
     ) -> Result<PlaybackRequest, Error> {
-        let token = &self.session.as_ref().ok_or(Error::NotSignedIn)?.token;
+        let token = &self
+            .session
+            .as_ref()
+            .ok_or(Error::NotSignedIn(String::new()))?
+            .token;
         let container = source
             .container
             .split(',')
@@ -607,7 +629,7 @@ impl EmbyClient {
         let ticks = u64::try_from(position_ms)
             .ok()
             .and_then(|ms| viora_core::report_times(ms).ok())
-            .ok_or(Error::InvalidResponse)?
+            .ok_or(Error::InvalidResponse(String::new()))?
             .emby_jellyfin_ticks;
         let (path, event) = match kind {
             ReportKind::Start => ("/Sessions/Playing", None),
@@ -629,7 +651,7 @@ impl EmbyClient {
             body["EventName"] = json!(e);
         }
         self.user_id()?;
-        self.send(reqwest::Method::POST, path, &[], Some(body))
+        self.send(reqwest::Method::POST, path, &[], Some(body), true)
             .await
             .map(drop)
     }
@@ -645,7 +667,7 @@ impl EmbyClient {
         } else {
             reqwest::Method::DELETE
         };
-        self.send(method, &path, &[], None).await.map(drop)
+        self.send(method, &path, &[], None, true).await.map(drop)
     }
 
     pub async fn set_favorite(&self, item_id: &str, favorite: bool) -> Result<(), Error> {
@@ -659,25 +681,51 @@ impl EmbyClient {
         } else {
             reqwest::Method::DELETE
         };
-        self.send(method, &path, &[], None).await.map(drop)
+        self.send(method, &path, &[], None, true).await.map(drop)
     }
 
     /// The whole library, or an error. Only a complete, duplicate-free set
     /// of pages with a stable total is returned, so a caller may replace its
     /// last known-good snapshot with it.
+    /// Whole library, complete or an error.
     pub async fn library_items(&self, library_id: &str) -> Result<Vec<MediaItem>, Error> {
+        self.all_items(Some(library_id), None).await
+    }
+
+    /// Films and series saved since `since_ms`, across the account.
+    pub async fn changed_since(&self, since_ms: i64) -> Result<Vec<MediaItem>, Error> {
+        self.all_items(None, Some(since_ms)).await
+    }
+
+    async fn all_items(
+        &self,
+        parent_id: Option<&str>,
+        since_ms: Option<i64>,
+    ) -> Result<Vec<MediaItem>, Error> {
         let mut staged = Vec::new();
         let mut seen = HashSet::new();
-        let mut offset = 0;
-        let mut expected_total = -1;
+        let (mut offset, mut expected_total) = (0, -1);
+        let at = |offset: i32| format!("{} items {parent_id:?} from {offset}", self.provider());
         loop {
-            let (rows, total) = self.items_page(library_id, offset).await?;
-            let count = i32::try_from(rows.len()).map_err(|_| Error::InvalidResponse)?;
-            let next = viora_core::catalog::next_page(200, offset, expected_total, total, count)?;
+            let (rows, total) = self.items_page(parent_id, since_ms, offset).await?;
+            let count = i32::try_from(rows.len()).unwrap_or(i32::MAX);
+            let next = viora_core::catalog::next_page(200, offset, expected_total, total, count)
+                .map_err(|e| {
+                    Error::from(e).context(&format!(
+                        "{}: page of {count} with total {total} (was {expected_total})",
+                        at(offset)
+                    ))
+                })?;
             for row in rows {
-                let item = parse_item(row).ok_or(Error::InvalidResponse)?;
+                let item = parse_item(row).ok_or_else(|| {
+                    Error::InvalidResponse(format!("{}: item without Id", at(offset)))
+                })?;
                 if !seen.insert(item.id.clone()) {
-                    return Err(Error::InvalidResponse);
+                    return Err(Error::InvalidResponse(format!(
+                        "{}: {} listed twice (paging shifted)",
+                        at(offset),
+                        item.id
+                    )));
                 }
                 staged.push(item);
             }
@@ -693,12 +741,7 @@ impl EmbyClient {
 /// Install id + digest of type, host and username: re-adding the same
 /// server keeps the same device on it (some servers cap devices per user).
 fn device_id(kind: ServerKind, base: &Url, username: &str, install_id: &str) -> String {
-    let kind = match kind {
-        ServerKind::Emby => "emby",
-        ServerKind::Jellyfin => "jellyfin",
-        ServerKind::Plex => "plex",
-        ServerKind::Fnos => "fnos",
-    };
+    let kind = kind.key();
     let host = base.host_str().unwrap_or_default().to_ascii_lowercase();
     let input = format!("{kind}|{host}|{}", username.trim().to_lowercase());
     let digest = Sha1::digest(input.as_bytes());
@@ -712,16 +755,9 @@ fn ticks_to_ms(ticks: Option<f64>) -> Option<i64> {
         .map(|t| (t as i64) / TICKS_PER_MS)
 }
 
-/// One path segment. Ids come from the server and must not add path parts.
-fn encode(segment: &str) -> String {
-    url::form_urlencoded::byte_serialize(segment.as_bytes())
-        .collect::<String>()
-        .replace('+', "%20")
-}
-
 fn parse_items(rows: Vec<RawItem>) -> Result<Vec<MediaItem>, Error> {
     rows.into_iter()
-        .map(|r| parse_item(r).ok_or(Error::InvalidResponse))
+        .map(|r| parse_item(r).ok_or(Error::InvalidResponse(String::new())))
         .collect()
 }
 
@@ -811,12 +847,12 @@ fn parse_item(raw: RawItem) -> Option<MediaItem> {
         added_ms: raw
             .date_last_media_added
             .as_deref()
-            .and_then(crate::legacy::parse_iso_ms)
+            .and_then(crate::time::parse_iso_ms)
             .filter(|_| kind == ItemKind::Series)
             .or_else(|| {
                 raw.date_created
                     .as_deref()
-                    .and_then(crate::legacy::parse_iso_ms)
+                    .and_then(crate::time::parse_iso_ms)
             }),
         id,
         name: raw.name.unwrap_or_default(),

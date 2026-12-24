@@ -9,11 +9,12 @@ use serde_json::Value;
 use sha1::{Digest, Sha1};
 use url::Url;
 
-use crate::error::check_status;
+use crate::log::{self, Level};
 use crate::models::{
     Header, ItemKind, Library, MediaItem, MediaSource, MediaStream, PlaybackInfo, PlaybackRequest,
     PublicInfo, ReportKind, ServerKind, Session, StreamKind, UserData, VideoRange,
 };
+use crate::net::{self, encode, json_i32, json_str};
 use crate::{ClientIdentity, Error};
 
 const PAGE_LIMIT: i32 = 100;
@@ -36,13 +37,19 @@ pub struct PlexClient {
 }
 
 fn http(identity: &ClientIdentity) -> Result<reqwest::Client, Error> {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(20))
-        .user_agent(identity.user_agent.clone())
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| Error::Transport)
+    net::http_client(identity, Duration::from_secs(20))
+}
+
+/// One JSON request, logged and status-checked.
+async fn fetch(req: reqwest::RequestBuilder) -> Result<Value, Error> {
+    let response = net::send("plex", req).await?;
+    net::json("plex", response).await
+}
+
+fn plex_tv_url(plex_tv: Option<&str>, path: &str) -> Result<Url, Error> {
+    let base = net::base_url(plex_tv.unwrap_or("https://plex.tv"))?;
+    base.join(path)
+        .map_err(|e| Error::InvalidArgument(format!("plex.tv path {path:?}: {e}")))
 }
 
 fn identity_headers(identity: &ClientIdentity, platform: &str) -> Vec<(&'static str, String)> {
@@ -70,43 +77,21 @@ fn platform() -> &'static str {
     }
 }
 
-fn parse_base(address: &str) -> Result<Url, Error> {
-    let mut base = Url::parse(address.trim()).map_err(|_| Error::InvalidAddress)?;
-    if !matches!(base.scheme(), "http" | "https")
-        || base.host_str().is_none_or(str::is_empty)
-        || !base.username().is_empty()
-        || base.password().is_some()
-        || base.query().is_some()
-        || base.fragment().is_some()
-    {
-        return Err(Error::InvalidAddress);
-    }
-    let path = base.path().trim_end_matches('/').to_owned();
-    base.set_path(&path);
-    Ok(base)
-}
-
 /// Request a plex.tv/link PIN (4 characters, entered on another device).
 pub async fn create_pin(
     identity: &ClientIdentity,
     plex_tv: Option<&str>,
 ) -> Result<PlexPin, Error> {
-    let base =
-        Url::parse(plex_tv.unwrap_or("https://plex.tv")).map_err(|_| Error::InvalidAddress)?;
-    let mut url = base
-        .join("/api/v2/pins")
-        .map_err(|_| Error::InvalidAddress)?;
+    let mut url = plex_tv_url(plex_tv, "/api/v2/pins")?;
     url.query_pairs_mut().append_pair("strong", "false");
     let mut req = http(identity)?.post(url);
     for (k, v) in identity_headers(identity, platform()) {
         req = req.header(k, v);
     }
-    let response = req.send().await?;
-    check_status(response.status().as_u16())?;
-    let v: Value = response.json().await.map_err(|_| Error::InvalidResponse)?;
+    let v = fetch(req).await?;
     match (v["id"].as_i64(), json_str(&v["code"])) {
         (Some(id), Some(code)) => Ok(PlexPin { id, code }),
-        _ => Err(Error::InvalidResponse),
+        _ => Err(Error::InvalidResponse("plex.tv pin: no id or code".into())),
     }
 }
 
@@ -117,19 +102,12 @@ pub async fn check_pin(
     id: i64,
     plex_tv: Option<&str>,
 ) -> Result<Option<String>, Error> {
-    let base =
-        Url::parse(plex_tv.unwrap_or("https://plex.tv")).map_err(|_| Error::InvalidAddress)?;
-    let url = base
-        .join(&format!("/api/v2/pins/{id}"))
-        .map_err(|_| Error::InvalidAddress)?;
+    let url = plex_tv_url(plex_tv, &format!("/api/v2/pins/{id}"))?;
     let mut req = http(identity)?.get(url);
     for (k, v) in identity_headers(identity, platform()) {
         req = req.header(k, v);
     }
-    let response = req.send().await?;
-    check_status(response.status().as_u16())?;
-    let v: Value = response.json().await.map_err(|_| Error::InvalidResponse)?;
-    Ok(json_str(&v["authToken"]))
+    Ok(json_str(&fetch(req).await?["authToken"]))
 }
 
 impl PlexClient {
@@ -137,7 +115,7 @@ impl PlexClient {
     /// token (from plex.tv/link or pasted X-Plex-Token).
     pub fn new(address: &str, username: &str, identity: ClientIdentity) -> Result<Self, Error> {
         Ok(Self {
-            base: parse_base(address)?,
+            base: net::base_url(address)?,
             plex_tv: Url::parse("https://plex.tv").expect("valid"),
             client_id: format!("{}-plex", identity.install_id),
             http: http(&identity)?,
@@ -149,7 +127,7 @@ impl PlexClient {
 
     /// Tests point plex.tv at a loopback server.
     pub fn with_plex_tv(mut self, plex_tv: &str) -> Result<Self, Error> {
-        self.plex_tv = Url::parse(plex_tv).map_err(|_| Error::InvalidAddress)?;
+        self.plex_tv = net::base_url(plex_tv)?;
         Ok(self)
     }
 
@@ -207,33 +185,30 @@ impl PlexClient {
             Some(
                 self.session
                     .as_ref()
-                    .ok_or(Error::NotSignedIn)?
+                    .ok_or(Error::NotSignedIn(String::new()))?
                     .token
                     .as_str(),
             )
         } else {
             None
         };
-        let response = self
-            .with_identity(self.http.get(self.url(path, query)), token)
-            .send()
-            .await?;
-        check_status(response.status().as_u16())?;
-        response.json().await.map_err(|_| Error::InvalidResponse)
+        fetch(self.with_identity(self.http.get(self.url(path, query)), token)).await
     }
 
     async fn container(&self, path: &str, query: &[(&str, String)]) -> Result<Value, Error> {
         let mut v = self.get(path, query, true).await?;
         match v.get_mut("MediaContainer").map(Value::take) {
             Some(c @ Value::Object(_)) => Ok(c),
-            _ => Err(Error::InvalidResponse),
+            _ => Err(Error::InvalidResponse(format!(
+                "plex GET {path}: no MediaContainer"
+            ))),
         }
     }
 
     pub async fn public_info(&self) -> Result<PublicInfo, Error> {
         let v = self.get("/identity", &[], false).await?;
         let c = &v["MediaContainer"];
-        let id = json_str(&c["machineIdentifier"]).ok_or(Error::InvalidResponse)?;
+        let id = json_str(&c["machineIdentifier"]).ok_or(Error::InvalidResponse(String::new()))?;
         let mut info = PublicInfo {
             server_id: id,
             server_name: String::new(),
@@ -254,7 +229,10 @@ impl PlexClient {
         method: reqwest::Method,
         path: &str,
     ) -> Result<reqwest::RequestBuilder, Error> {
-        let url = self.plex_tv.join(path).map_err(|_| Error::InvalidAddress)?;
+        let url = self
+            .plex_tv
+            .join(path)
+            .map_err(|e| Error::InvalidArgument(format!("plex.tv path {path:?}: {e}")))?;
         Ok(self.with_identity(self.http.request(method, url), None))
     }
 
@@ -265,7 +243,7 @@ impl PlexClient {
         let (account_token, user_id) = if self.username.is_empty() {
             let token = password.trim();
             if token.is_empty() {
-                return Err(Error::AuthRejected);
+                return Err(Error::AuthRejected(String::new()));
             }
             // The token is the credential: its digest names the account.
             let digest: String = Sha1::digest(token.as_bytes())
@@ -274,31 +252,41 @@ impl PlexClient {
                 .collect();
             (token.to_owned(), format!("token-{}", &digest[..12]))
         } else {
-            let response = self
+            let req = self
                 .plex_tv_request(reqwest::Method::POST, "/users/sign_in.json")?
                 .form(&[
                     ("user[login]", self.username.as_str()),
                     ("user[password]", password),
-                ])
-                .send()
-                .await?;
-            let status = response.status().as_u16();
-            if status == 422 {
-                return Err(Error::AuthRejected);
-            }
-            check_status(status)?;
-            let v: Value = response.json().await.map_err(|_| Error::InvalidResponse)?;
+                ]);
+            // plex.tv answers a wrong password with 422.
+            let v = match fetch(req).await {
+                Err(e) if e.to_string().contains("-> HTTP 422") => {
+                    return Err(Error::AuthRejected(
+                        "plex.tv: wrong username or password".into(),
+                    ))
+                }
+                other => other?,
+            };
             let user = &v["user"];
-            let token = json_str(&user["authToken"]).ok_or(Error::InvalidResponse)?;
+            let token =
+                json_str(&user["authToken"]).ok_or(Error::InvalidResponse(String::new()))?;
             let id = json_str(&user["id"])
                 .or_else(|| json_str(&user["uuid"]))
                 .unwrap_or_else(|| self.username.to_lowercase());
             (token, id)
         };
-        let server_token = self
-            .server_access_token(&account_token)
-            .await
-            .unwrap_or(account_token);
+        // Owned servers accept the account token too; shared ones need their own.
+        let server_token = match self.server_access_token(&account_token).await {
+            Ok(Some(t)) => t,
+            Ok(None) => account_token,
+            Err(e) => {
+                log::emit(
+                    Level::Warn,
+                    &format!("plex: no server token from plex.tv, trying the account token ({e})"),
+                );
+                account_token
+            }
+        };
         let previous = self.session.take();
         self.set_session(&user_id, &server_token);
         if let Err(e) = self.container("/library/sections", &[]).await {
@@ -308,32 +296,33 @@ impl PlexClient {
         Ok(self.session.as_ref().expect("just set"))
     }
 
-    async fn server_access_token(&self, account_token: &str) -> Option<String> {
-        let machine = json_str(
-            &self.get("/identity", &[], false).await.ok()?["MediaContainer"]["machineIdentifier"],
-        )?;
-        let response = self
+    async fn server_access_token(&self, account_token: &str) -> Result<Option<String>, Error> {
+        let identity = self.get("/identity", &[], false).await?;
+        let machine =
+            json_str(&identity["MediaContainer"]["machineIdentifier"]).ok_or_else(|| {
+                Error::InvalidResponse("plex GET /identity: no machineIdentifier".into())
+            })?;
+        let req = self
             .plex_tv_request(
                 reqwest::Method::GET,
                 "/api/v2/resources?includeHttps=1&includeRelay=1",
-            )
-            .ok()?
-            .header("X-Plex-Token", account_token)
-            .send()
-            .await
-            .ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        let list: Vec<Value> = response.json().await.ok()?;
-        list.iter()
+            )?
+            .header("X-Plex-Token", account_token);
+        let list = fetch(req).await?;
+        let list = list
+            .as_array()
+            .ok_or_else(|| Error::InvalidResponse("plex.tv resources: not a list".into()))?;
+        Ok(list
+            .iter()
             .find(|r| json_str(&r["clientIdentifier"]).as_deref() == Some(machine.as_str()))
-            .and_then(|r| json_str(&r["accessToken"]))
+            .and_then(|r| json_str(&r["accessToken"])))
     }
 
     async fn sections(&self) -> Result<Vec<Section>, Error> {
         let c = self.container("/library/sections", &[]).await?;
-        let dirs = c["Directory"].as_array().ok_or(Error::InvalidResponse)?;
+        let dirs = c["Directory"]
+            .as_array()
+            .ok_or(Error::InvalidResponse(String::new()))?;
         Ok(dirs
             .iter()
             .filter_map(|d| {
@@ -372,7 +361,7 @@ impl PlexClient {
             .await?
             .into_iter()
             .find(|s| s.key == library_id)
-            .ok_or(Error::ItemUnavailable)?;
+            .ok_or(Error::ItemUnavailable(String::new()))?;
         let path = format!("/library/sections/{}/all", encode(&section.key));
         let kind = if section.movies { "1" } else { "2" };
         let mut staged = Vec::new();
@@ -390,14 +379,15 @@ impl PlexClient {
             let total = c["totalSize"]
                 .as_i64()
                 .and_then(|t| i32::try_from(t).ok())
-                .ok_or(Error::InvalidResponse)?;
+                .ok_or(Error::InvalidResponse(String::new()))?;
             let rows = metadata(&c);
-            let count = i32::try_from(rows.len()).map_err(|_| Error::InvalidResponse)?;
+            let count =
+                i32::try_from(rows.len()).map_err(|_| Error::InvalidResponse(String::new()))?;
             let next = viora_core::catalog::next_page(200, offset, expected_total, total, count)?;
             for row in rows {
-                let item = parse_item(row).ok_or(Error::InvalidResponse)?;
+                let item = parse_item(row).ok_or(Error::InvalidResponse(String::new()))?;
                 if !seen.insert(item.id.clone()) {
-                    return Err(Error::InvalidResponse);
+                    return Err(Error::InvalidResponse(String::new()));
                 }
                 staged.push(item);
             }
@@ -418,7 +408,7 @@ impl PlexClient {
             ("X-Plex-Container-Size", (limit * 2).to_string()),
         ];
         let c = match self.container("/hubs/continueWatching/items", &page).await {
-            Err(Error::ItemUnavailable | Error::InvalidResponse) => {
+            Err(Error::ItemUnavailable(_) | Error::InvalidResponse(_)) => {
                 self.container("/library/onDeck", &page).await?
             }
             other => other?,
@@ -474,11 +464,11 @@ impl PlexClient {
             .into_iter()
             .next()
             .cloned()
-            .ok_or(Error::ItemUnavailable)
+            .ok_or(Error::ItemUnavailable(String::new()))
     }
 
     pub async fn item(&self, id: &str) -> Result<MediaItem, Error> {
-        parse_item(&self.metadata_of(id).await?).ok_or(Error::InvalidResponse)
+        parse_item(&self.metadata_of(id).await?).ok_or(Error::InvalidResponse(String::new()))
     }
 
     pub async fn seasons(&self, series_id: &str) -> Result<Vec<MediaItem>, Error> {
@@ -541,16 +531,18 @@ impl PlexClient {
         _is_playback: bool,
     ) -> Result<PlaybackInfo, Error> {
         let j = self.metadata_of(item_id).await?;
-        let media = j["Media"].as_array().ok_or(Error::InvalidResponse)?;
+        let media = j["Media"]
+            .as_array()
+            .ok_or(Error::InvalidResponse(String::new()))?;
         let sources = media
             .iter()
             .filter(|m| m["Part"].as_array().is_some_and(|p| !p.is_empty()))
             .map(|m| parse_source(item_id, m))
             .collect::<Option<Vec<_>>>()
-            .ok_or(Error::InvalidResponse)?;
+            .ok_or(Error::InvalidResponse(String::new()))?;
         Ok(PlaybackInfo {
             sources,
-            play_session_id: Some(session_id()),
+            play_session_id: Some(net::random_hex(1)),
         })
     }
 
@@ -566,7 +558,11 @@ impl PlexClient {
         source: &MediaSource,
         _play_session_id: Option<&str>,
     ) -> Result<PlaybackRequest, Error> {
-        let token = &self.session.as_ref().ok_or(Error::NotSignedIn)?.token;
+        let token = &self
+            .session
+            .as_ref()
+            .ok_or(Error::NotSignedIn(String::new()))?
+            .token;
         let container = source
             .container
             .split(',')
@@ -617,7 +613,7 @@ impl PlexClient {
         let time = u64::try_from(position_ms)
             .ok()
             .and_then(|ms| viora_core::report_times(ms).ok())
-            .ok_or(Error::InvalidResponse)?
+            .ok_or(Error::InvalidResponse(String::new()))?
             .plex_ms;
         let state = match (kind, paused) {
             (ReportKind::Stopped, _) => "stopped",
@@ -639,7 +635,7 @@ impl PlexClient {
             .map(drop)
             .or_else(|e| match e {
                 // timeline often answers with an empty or XML body
-                Error::InvalidResponse => Ok(()),
+                Error::InvalidResponse(_) => Ok(()),
                 e => Err(e),
             })
     }
@@ -658,7 +654,7 @@ impl PlexClient {
             .await
             .map(drop)
             .or_else(|e| match e {
-                Error::InvalidResponse => Ok(()),
+                Error::InvalidResponse(_) => Ok(()),
                 e => Err(e),
             })
     }
@@ -669,37 +665,6 @@ struct Section {
     title: String,
     movies: bool,
     composite: Option<String>,
-}
-
-fn encode(segment: &str) -> String {
-    url::form_urlencoded::byte_serialize(segment.as_bytes())
-        .collect::<String>()
-        .replace('+', "%20")
-}
-
-fn session_id() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u128(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos(),
-    );
-    format!("{:016x}", h.finish())
-}
-
-/// Plex sends ids as numbers or strings.
-fn json_str(v: &Value) -> Option<String> {
-    match v {
-        Value::String(s) if !s.is_empty() => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        _ => None,
-    }
-}
-
-fn json_i32(v: &Value) -> Option<i32> {
-    v.as_i64().and_then(|n| i32::try_from(n).ok())
 }
 
 fn metadata(container: &Value) -> Vec<&Value> {

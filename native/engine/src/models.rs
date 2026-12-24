@@ -8,6 +8,26 @@ pub enum ServerKind {
     Fnos,
 }
 
+impl ServerKind {
+    /// The stable app's name for the kind (config files, account scopes).
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Emby => "emby",
+            Self::Jellyfin => "jellyfin",
+            Self::Plex => "plex",
+            Self::Fnos => "fnos",
+        }
+    }
+
+    /// Unknown names are Emby, like the stable app.
+    pub fn from_key(key: &str) -> Self {
+        [Self::Jellyfin, Self::Plex, Self::Fnos]
+            .into_iter()
+            .find(|k| k.key() == key)
+            .unwrap_or(Self::Emby)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct PublicInfo {
     pub server_id: String,

@@ -123,6 +123,13 @@ fn spelled(title: &str, initials_only: bool) -> String {
             }
             None => continue,
         }
+        if let [only] = options[..] {
+            // Most characters have one reading: extend in place.
+            for v in &mut variants {
+                v.push_str(only);
+            }
+            continue;
+        }
         variants = variants
             .iter()
             .flat_map(|v| options.iter().map(move |o| format!("{v}{o}")))

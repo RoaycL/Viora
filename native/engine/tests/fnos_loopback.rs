@@ -106,7 +106,7 @@ async fn login_signs_every_call_and_retries_a_padded_password() {
     let mut client = FnosClient::new(&base, "me", identity()).unwrap();
     assert!(matches!(
         client.login("bad").await,
-        Err(Error::AuthRejected)
+        Err(Error::AuthRejected(_))
     ));
     let session = client.login("pw ").await.unwrap();
     assert_eq!(
@@ -173,7 +173,7 @@ async fn short_or_repeated_pages_are_refused() {
         assert!(
             matches!(
                 signed_in(&base).library_items("lib").await,
-                Err(Error::InvalidResponse)
+                Err(Error::InvalidResponse(_))
             ),
             "{bad}"
         );
@@ -201,7 +201,7 @@ async fn expired_token_signs_in_again_once() {
             .with_session("u", "old")
             .libraries()
             .await,
-        Err(Error::AuthRejected)
+        Err(Error::AuthRejected(_))
     ));
     let libs = client.libraries().await.unwrap();
     assert_eq!(
@@ -415,7 +415,7 @@ async fn missing_item_is_unavailable_and_address_is_checked() {
     });
     assert!(matches!(
         signed_in(&base).item("gone").await,
-        Err(Error::ItemUnavailable)
+        Err(Error::ItemUnavailable(_))
     ));
     for bad in [
         "ftp://nas",
@@ -426,7 +426,7 @@ async fn missing_item_is_unavailable_and_address_is_checked() {
         assert!(
             matches!(
                 FnosClient::new(bad, "me", identity()),
-                Err(Error::InvalidAddress)
+                Err(Error::InvalidAddress(_))
             ),
             "{bad}"
         );

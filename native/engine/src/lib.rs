@@ -11,9 +11,12 @@ pub mod ffi;
 pub mod fnos;
 pub mod index;
 mod legacy;
+pub mod log;
 pub mod models;
+mod net;
 pub mod plex;
 pub mod store;
+pub mod time;
 pub mod title;
 
 uniffi::setup_scaffolding!("viora_engine");

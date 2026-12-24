@@ -55,6 +55,8 @@ const SCHEMA: &[&str] = &[
     );",
     // 2
     crate::index::SCHEMA,
+    // 3
+    "ALTER TABLE index_accounts ADD COLUMN full_ms INTEGER",
 ];
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -141,33 +143,15 @@ pub fn account_scope(
     username: String,
     user_id: Option<String>,
 ) -> String {
-    let value = serde_json::json!([server_id, kind_name(kind), username, user_id]);
+    let value = serde_json::json!([server_id, kind.key(), username, user_id]);
     Sha256::digest(value.to_string().as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
 }
 
-fn kind_name(kind: ServerKind) -> &'static str {
-    match kind {
-        ServerKind::Emby => "emby",
-        ServerKind::Jellyfin => "jellyfin",
-        ServerKind::Plex => "plex",
-        ServerKind::Fnos => "fnos",
-    }
-}
-
-fn parse_kind(s: &str) -> ServerKind {
-    match s {
-        "jellyfin" => ServerKind::Jellyfin,
-        "plex" => ServerKind::Plex,
-        "fnos" => ServerKind::Fnos,
-        _ => ServerKind::Emby,
-    }
-}
-
-fn storage(_: rusqlite::Error) -> Error {
-    Error::Storage
+pub(crate) fn storage(e: rusqlite::Error) -> Error {
+    Error::Storage(e.to_string())
 }
 
 fn lines_json(lines: &[ServerLine]) -> String {
@@ -180,7 +164,7 @@ fn lines_json(lines: &[ServerLine]) -> String {
     .to_string()
 }
 
-fn parse_lines(v: &Value) -> Vec<ServerLine> {
+pub(crate) fn parse_lines(v: &Value) -> Vec<ServerLine> {
     v.as_array()
         .map(|a| {
             a.iter()
@@ -196,23 +180,6 @@ fn parse_lines(v: &Value) -> Vec<ServerLine> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn random_hex() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    (0..2)
-        .map(|i| {
-            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-            h.write_u8(i);
-            h.write_u128(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos(),
-            );
-            format!("{:016x}", h.finish())
-        })
-        .collect()
 }
 
 #[derive(uniffi::Object)]
@@ -232,7 +199,7 @@ impl Store {
         let known = SCHEMA.len() as i64;
         if version > known {
             // Written by a newer Viora: don't touch it.
-            return Err(Error::Storage);
+            return Err(Error::Storage(String::new()));
         }
         for (i, step) in SCHEMA.iter().enumerate().skip(version as usize) {
             db.execute_batch(&format!(
@@ -252,7 +219,7 @@ impl Store {
         let lines: String = r.get("lines")?;
         Ok(ServerRecord {
             id: r.get("id")?,
-            kind: parse_kind(&r.get::<_, String>("kind")?),
+            kind: ServerKind::from_key(&r.get::<_, String>("kind")?),
             name: r.get("name")?,
             lines: parse_lines(&serde_json::from_str(&lines).unwrap_or(Value::Null)),
             active_line_id: r.get("active_line_id")?,
@@ -295,7 +262,7 @@ impl Store {
             &sql,
             params![
                 s.id,
-                kind_name(s.kind),
+                s.kind.key(),
                 s.name,
                 lines_json(&s.lines),
                 s.active_line_id,
@@ -467,7 +434,7 @@ impl Store {
         if let Some(id) = existing.filter(|s| !s.is_empty()) {
             return Ok(id);
         }
-        let id = random_hex();
+        let id = crate::net::random_hex(2);
         db.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES ('device_id', ?1)",
             [&id],
@@ -545,7 +512,8 @@ impl Store {
     /// Android XML) and copies what is not here yet. The old file is never
     /// written; running it again adds nothing twice.
     pub fn import_flutter_prefs(&self, contents: String) -> Result<ImportSummary, Error> {
-        let prefs = crate::legacy::read_prefs(&contents).ok_or(Error::InvalidResponse)?;
+        let prefs =
+            crate::legacy::read_prefs(&contents).ok_or(Error::InvalidResponse(String::new()))?;
         let config: Value = prefs
             .get("viora.config.v1")
             .and_then(|s| serde_json::from_str(s).ok())

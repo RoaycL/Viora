@@ -8,7 +8,7 @@ use rusqlite::{params, OptionalExtension};
 
 use crate::ffi::ServerAccount;
 use crate::models::{ItemKind, MediaItem};
-use crate::store::Store;
+use crate::store::{storage, Store};
 use crate::title::{normalize_title, title_initials, title_pinyin};
 use crate::Error;
 
@@ -57,10 +57,6 @@ pub struct AggregatedTitle {
     pub copies: Vec<ServerItem>,
 }
 
-fn storage(_: rusqlite::Error) -> Error {
-    Error::Storage
-}
-
 fn kind_key(kind: ItemKind) -> &'static str {
     match kind {
         ItemKind::Movie => "movie",
@@ -75,10 +71,24 @@ fn id(v: &Option<String>) -> Option<&str> {
     v.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
 
+/// A copy with its normalized title worked out once: normalizing
+/// (traditional → simplified and friends) dominates grouping otherwise.
+pub(crate) struct Keyed {
+    pub copy: ServerItem,
+    pub norm: String,
+}
+
+impl Keyed {
+    fn new(copy: ServerItem) -> Self {
+        let norm = normalize_title(&copy.item.name);
+        Self { copy, norm }
+    }
+}
+
 /// Same title (docs/04-aggregation.md §3): TMDB, IMDb, TVDB first; ids
 /// that both have and differ mean different titles; with no shared id,
 /// the normalized name and year (±1).
-pub fn same(a: &MediaItem, b: &MediaItem) -> bool {
+fn same(a: &MediaItem, a_norm: &str, b: &MediaItem, b_norm: &str) -> bool {
     if a.kind != b.kind {
         return false;
     }
@@ -91,31 +101,25 @@ pub fn same(a: &MediaItem, b: &MediaItem) -> bool {
             return x == y;
         }
     }
-    if normalize_title(&a.name) != normalize_title(&b.name) {
-        return false;
-    }
-    !matches!((a.year, b.year), (Some(x), Some(y)) if (x - y).abs() > 1)
+    a_norm == b_norm && !matches!((a.year, b.year), (Some(x), Some(y)) if (x - y).abs() > 1)
 }
 
 #[uniffi::export]
 pub fn same_title(a: MediaItem, b: MediaItem) -> bool {
-    same(&a, &b)
+    same(&a, &normalize_title(&a.name), &b, &normalize_title(&b.name))
 }
 
 /// Every title that could be the same as `it` shares one of these keys.
-fn match_keys(it: &MediaItem) -> Vec<String> {
-    let k = kind_key(it.kind);
+fn match_keys(k: &Keyed) -> Vec<String> {
+    let it = &k.copy.item;
+    let kind = kind_key(it.kind);
     let mut keys = Vec::with_capacity(4);
-    if let Some(v) = id(&it.tmdb_id) {
-        keys.push(format!("t{k}:{v}"));
+    for (tag, v) in [('t', &it.tmdb_id), ('i', &it.imdb_id), ('v', &it.tvdb_id)] {
+        if let Some(v) = id(v) {
+            keys.push(format!("{tag}{kind}:{v}"));
+        }
     }
-    if let Some(v) = id(&it.imdb_id) {
-        keys.push(format!("i{k}:{v}"));
-    }
-    if let Some(v) = id(&it.tvdb_id) {
-        keys.push(format!("v{k}:{v}"));
-    }
-    keys.push(format!("n{k}:{}", normalize_title(&it.name)));
+    keys.push(format!("n{kind}:{}", k.norm));
     keys
 }
 
@@ -123,28 +127,32 @@ fn match_keys(it: &MediaItem) -> Vec<String> {
 /// against groups sharing a key, so thousands of results stay fast on a TV.
 #[uniffi::export]
 pub fn group_titles(items: Vec<ServerItem>) -> Vec<AggregatedTitle> {
-    let mut groups: Vec<AggregatedTitle> = Vec::new();
+    group_keyed(items.into_iter().map(Keyed::new).collect())
+}
+
+pub(crate) fn group_keyed(items: Vec<Keyed>) -> Vec<AggregatedTitle> {
+    let mut groups: Vec<Vec<Keyed>> = Vec::new();
     let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
     for it in items {
-        if !seen.insert((it.server_id.clone(), it.item.id.clone())) {
+        if !seen.insert((it.copy.server_id.clone(), it.copy.item.id.clone())) {
             continue;
         }
-        let keys = match_keys(&it.item);
+        let keys = match_keys(&it);
         let found = keys.iter().find_map(|k| {
-            by_key
-                .get(k)?
-                .iter()
-                .copied()
-                .find(|g| groups[*g].copies.iter().any(|c| same(&c.item, &it.item)))
+            by_key.get(k)?.iter().copied().find(|g| {
+                groups[*g]
+                    .iter()
+                    .any(|c| same(&c.copy.item, &c.norm, &it.copy.item, &it.norm))
+            })
         });
         let g = match found {
             Some(g) => {
-                groups[g].copies.push(it);
+                groups[g].push(it);
                 g
             }
             None => {
-                groups.push(AggregatedTitle { copies: vec![it] });
+                groups.push(vec![it]);
                 groups.len() - 1
             }
         };
@@ -156,12 +164,20 @@ pub fn group_titles(items: Vec<ServerItem>) -> Vec<AggregatedTitle> {
         }
     }
     groups
+        .into_iter()
+        .map(|g| AggregatedTitle {
+            copies: g.into_iter().map(|k| k.copy).collect(),
+        })
+        .collect()
 }
 
 /// Newest titles across servers, each server first guaranteed
 /// `ceil(limit / servers)` places so a busy server can't push the rest out.
 pub fn balanced_latest(newest_first: Vec<ServerItem>, limit: usize) -> Vec<AggregatedTitle> {
-    let groups = group_titles(newest_first);
+    balance(group_titles(newest_first), limit)
+}
+
+fn balance(groups: Vec<AggregatedTitle>, limit: usize) -> Vec<AggregatedTitle> {
     let servers: HashSet<&str> = groups
         .iter()
         .map(|g| g.copies[0].server_id.as_str())
@@ -174,66 +190,83 @@ pub fn balanced_latest(newest_first: Vec<ServerItem>, limit: usize) -> Vec<Aggre
     let mut picked = vec![false; groups.len()];
     let mut count = 0;
     for (i, g) in groups.iter().enumerate() {
-        if count >= limit {
-            break;
-        }
         let n = used.entry(g.copies[0].server_id.as_str()).or_default();
-        if *n < quota {
+        if count < limit && *n < quota {
             *n += 1;
             picked[i] = true;
             count += 1;
         }
     }
-    for p in picked.iter_mut() {
+    for p in picked.iter_mut().filter(|p| !**p) {
         if count >= limit {
             break;
         }
-        if !*p {
-            *p = true;
-            count += 1;
-        }
+        *p = true;
+        count += 1;
     }
     groups
         .into_iter()
         .zip(picked)
-        .filter(|(_, p)| *p)
-        .map(|(g, _)| g)
+        .filter_map(|(g, p)| p.then_some(g))
         .collect()
 }
 
-fn row_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<ServerItem>> {
+/// A row that no longer parses is a bug or a damaged file, not a miss.
+fn row_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<Keyed> {
     let json: String = r.get("json")?;
-    Ok(serde_json::from_str(&json).ok().map(|item| ServerItem {
-        server_id: r.get("server_id").unwrap_or_default(),
-        item,
-    }))
+    let item = serde_json::from_str(&json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    Ok(Keyed {
+        copy: ServerItem {
+            server_id: r.get("server_id")?,
+            item,
+        },
+        norm: r.get("norm")?,
+    })
 }
 
 impl Store {
-    fn index_query(
-        &self,
-        sql: &str,
-        args: &[&dyn rusqlite::ToSql],
-    ) -> Result<Vec<ServerItem>, Error> {
+    fn index_query(&self, sql: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Vec<Keyed>, Error> {
         let db = self.conn();
         let mut stmt = db.prepare(sql).map_err(storage)?;
         let rows = stmt.query_map(args, row_item).map_err(storage)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.extend(r.map_err(storage)?);
-        }
-        Ok(out)
+        rows.collect::<Result<_, _>>().map_err(storage)
     }
 
-    /// Replaces a server's whole index in one transaction, only while the
-    /// account it was fetched with is still the bound one.
-    pub(crate) fn replace_index(
+    /// Writes fetched titles in one transaction, only while the account they
+    /// were fetched with is still the bound one. `full` replaces the server's
+    /// index (titles gone from the server go too); otherwise it adds/updates.
+    /// Keys and JSON are worked out before the database is locked, so searches
+    /// aren't held up by a sync.
+    pub(crate) fn write_index(
         &self,
         server_id: &str,
         account: &str,
         items: &[MediaItem],
         now_ms: i64,
+        full: bool,
     ) -> Result<bool, Error> {
+        let rows = items
+            .iter()
+            .filter(|i| matches!(i.kind, ItemKind::Movie | ItemKind::Series))
+            .map(|it| {
+                // The index is shared by every viewer: no per-user progress in it.
+                let stored = MediaItem {
+                    user_data: None,
+                    ..it.clone()
+                };
+                let json = serde_json::to_string(&stored)
+                    .map_err(|e| Error::Storage(format!("item {} to JSON: {e}", it.id)))?;
+                Ok((
+                    it,
+                    normalize_title(&it.name),
+                    title_initials(&it.name),
+                    title_pinyin(&it.name),
+                    json,
+                ))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
         let mut db = self.conn();
         let tx = db.transaction().map_err(storage)?;
         let bound: Option<String> = tx
@@ -247,8 +280,10 @@ impl Store {
         if bound.as_deref() != Some(account) {
             return Ok(false);
         }
-        tx.execute("DELETE FROM index_items WHERE server_id = ?1", [server_id])
-            .map_err(storage)?;
+        if full {
+            tx.execute("DELETE FROM index_items WHERE server_id = ?1", [server_id])
+                .map_err(storage)?;
+        }
         {
             let mut stmt = tx
                 .prepare(
@@ -256,40 +291,45 @@ impl Store {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 )
                 .map_err(storage)?;
-            for it in items
-                .iter()
-                .filter(|i| matches!(i.kind, ItemKind::Movie | ItemKind::Series))
-            {
-                // The index is shared by every viewer: no per-user progress in it.
-                let stored = MediaItem {
-                    user_data: None,
-                    ..it.clone()
-                };
+            for (it, norm, initials, pinyin, json) in &rows {
                 stmt.execute(params![
                     server_id,
                     it.id,
                     kind_key(it.kind),
                     it.name,
-                    normalize_title(&it.name),
-                    title_initials(&it.name),
-                    title_pinyin(&it.name),
+                    norm,
+                    initials,
+                    pinyin,
                     it.year,
                     id(&it.tmdb_id),
                     id(&it.imdb_id),
                     id(&it.tvdb_id),
                     it.added_ms,
-                    serde_json::to_string(&stored).map_err(|_| Error::Storage)?,
+                    json,
                 ])
                 .map_err(storage)?;
             }
         }
-        tx.execute(
-            "UPDATE index_accounts SET synced_ms = ?2 WHERE server_id = ?1",
-            params![server_id, now_ms],
-        )
-        .map_err(storage)?;
+        let sql = if full {
+            "UPDATE index_accounts SET synced_ms = ?2, full_ms = ?2 WHERE server_id = ?1"
+        } else {
+            "UPDATE index_accounts SET synced_ms = ?2 WHERE server_id = ?1"
+        };
+        tx.execute(sql, params![server_id, now_ms])
+            .map_err(storage)?;
         tx.commit().map_err(storage)?;
         Ok(true)
+    }
+
+    fn sync_state(&self, server_id: &str) -> Result<Option<SyncState>, Error> {
+        self.conn()
+            .query_row(
+                "SELECT synced_ms, full_ms, account FROM index_accounts WHERE server_id = ?1",
+                [server_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(storage)
     }
 
     pub(crate) fn remove_index(db: &rusqlite::Connection, server_id: &str) -> rusqlite::Result<()> {
@@ -378,21 +418,35 @@ impl Store {
             return Ok(Vec::new());
         }
         let limit = i64::from(limit.clamp(1, 1000));
-        let like = format!("%{norm}%");
-        let rows = if norm.chars().all(|c| c.is_ascii_alphanumeric()) {
-            let prefix = format!("{norm}%");
-            self.index_query(
-                "SELECT * FROM index_items WHERE initials LIKE ?1 OR initials LIKE ?5 OR pinyin LIKE ?2 OR norm LIKE ?2
-                 ORDER BY (norm = ?3) DESC, (initials = ?3) DESC, added_ms DESC LIMIT ?4",
-                &[&prefix, &like, &norm, &limit, &format!("% {norm}%")],
-            )?
+        // Rank on the narrow columns first and only then load the top rows'
+        // JSON: sorting every match with its JSON attached was most of the cost.
+        let ranked = if norm.chars().all(|c| c.is_ascii_alphanumeric()) {
+            "SELECT rowid FROM index_items
+             WHERE initials LIKE ?1 || '%' OR initials LIKE '% ' || ?1 || '%' OR pinyin LIKE '%' || ?1 || '%' OR norm LIKE '%' || ?1 || '%'
+             ORDER BY (norm = ?1) DESC, (initials = ?1) DESC, added_ms DESC LIMIT ?2"
         } else {
-            self.index_query(
-                "SELECT * FROM index_items WHERE norm LIKE ?1 ORDER BY (norm = ?2) DESC, added_ms DESC LIMIT ?3",
-                &[&like, &norm, &limit],
-            )?
+            "SELECT rowid FROM index_items WHERE norm LIKE '%' || ?1 || '%'
+             ORDER BY (norm = ?1) DESC, added_ms DESC LIMIT ?2"
         };
-        Ok(group_titles(rows))
+        let ids: Vec<i64> = {
+            let db = self.conn();
+            let mut stmt = db.prepare_cached(ranked).map_err(storage)?;
+            let rows = stmt
+                .query_map(params![norm, limit], |r| r.get(0))
+                .map_err(storage)?;
+            rows.collect::<Result<_, _>>().map_err(storage)?
+        };
+        let rows = {
+            let db = self.conn();
+            let mut stmt = db
+                .prepare_cached("SELECT * FROM index_items WHERE rowid = ?1")
+                .map_err(storage)?;
+            ids.iter()
+                .map(|id| stmt.query_row([id], row_item))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(storage)?
+        };
+        Ok(group_keyed(rows))
     }
 
     /// Every copy of this title on any server, itself included when indexed.
@@ -410,7 +464,11 @@ impl Store {
                 &norm,
             ],
         )?;
-        Ok(rows.into_iter().filter(|c| same(&item, &c.item)).collect())
+        Ok(rows
+            .into_iter()
+            .filter(|c| same(&item, &norm, &c.copy.item, &c.norm))
+            .map(|c| c.copy)
+            .collect())
     }
 
     /// Library copies of a TMDB title (recommendations link straight to them).
@@ -424,6 +482,7 @@ impl Store {
             "SELECT * FROM index_items WHERE kind = ?1 AND (tmdb = ?2 OR (imdb IS NOT NULL AND imdb = ?3))",
             &[&kind_key(kind), &tmdb_id, &id(&imdb_id)],
         )
+        .map(|rows| rows.into_iter().map(|k| k.copy).collect())
     }
 
     /// Home "recently added": every server's newest, one entry per title, balanced.
@@ -443,36 +502,99 @@ impl Store {
                 &[s, &LATEST_PER_SERVER],
             )?);
         }
-        rows.sort_by_key(|r| std::cmp::Reverse(r.item.added_ms.unwrap_or(0)));
-        Ok(balanced_latest(rows, limit.clamp(1, 200) as usize))
+        rows.sort_by_key(|r| std::cmp::Reverse(r.copy.item.added_ms.unwrap_or(0)));
+        Ok(balance(group_keyed(rows), limit.clamp(1, 200) as usize))
     }
 }
 
-/// Rebuilds one server's index from its libraries. All or nothing: a
-/// library that can't be read completely leaves the old index in place.
-/// Returns the number of titles, or None when the account changed meanwhile.
+/// (last sync, last full sync, bound account) of one server.
+type SyncState = (Option<i64>, Option<i64>, String);
+
+/// What `sync_index` did.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct IndexSync {
+    /// Every library was read and the index replaced (titles deleted on the
+    /// server are gone); otherwise only titles saved since the last sync.
+    pub full: bool,
+    pub titles: u32,
+    /// False when the account was rebound during the sync: nothing written.
+    pub written: bool,
+}
+
+/// A full rebuild at least this often: incremental syncs never see deletions.
+const FULL_EVERY_MS: i64 = 30 * 24 * 3600 * 1000;
+/// Incremental syncs overlap the last one, against clock skew and slow saves.
+const OVERLAP_MS: i64 = 5 * 60 * 1000;
+
+/// Brings one server's index up to date. First time, after 30 days, with
+/// `force_full`, or for providers that can't filter by date: every library,
+/// all or nothing (a library that can't be read completely keeps the old
+/// index). Otherwise one request for what changed since the last sync.
+/// Bind the account first (`Store.bind_index_accounts`).
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn sync_index(
     store: Arc<Store>,
     account: Arc<ServerAccount>,
     server_id: String,
     account_scope: String,
-) -> Result<Option<u32>, Error> {
-    let mut items = Vec::new();
-    let mut seen = HashSet::new();
-    for library in account.libraries().await? {
-        for it in account.library_items(library.id).await? {
-            if matches!(it.kind, ItemKind::Movie | ItemKind::Series) && seen.insert(it.id.clone()) {
-                items.push(it);
-            }
+    force_full: bool,
+) -> Result<IndexSync, Error> {
+    let started = crate::net::now_ms();
+    let (synced, full_at) = match store.sync_state(&server_id)? {
+        Some((synced, full_at, bound)) if bound == account_scope => (synced, full_at),
+        Some(_) => {
+            return Err(Error::InvalidArgument(format!(
+                "server {server_id} is bound to another account; call bind_index_accounts with this scope first"
+            )))
         }
-    }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let written = store.replace_index(&server_id, &account_scope, &items, now)?;
-    Ok(written.then_some(items.len() as u32))
+        None => {
+            return Err(Error::InvalidArgument(format!(
+                "server {server_id} has no index account; call bind_index_accounts first"
+            )))
+        }
+    };
+    let due = force_full || full_at.is_none_or(|t| started - t > FULL_EVERY_MS);
+    let changed = match synced {
+        Some(since) if !due => account.changed_since(since - OVERLAP_MS).await?,
+        _ => None,
+    };
+    let (full, items) = match changed {
+        Some(items) => (false, items),
+        None => {
+            let mut items = Vec::new();
+            let mut seen = HashSet::new();
+            for library in account.libraries().await? {
+                for it in account.library_items(library.id).await? {
+                    if matches!(it.kind, ItemKind::Movie | ItemKind::Series)
+                        && seen.insert(it.id.clone())
+                    {
+                        items.push(it);
+                    }
+                }
+            }
+            (true, items)
+        }
+    };
+    let written = store.write_index(&server_id, &account_scope, &items, started, full)?;
+    crate::log::emit(
+        crate::log::Level::Info,
+        &format!(
+            "index {server_id}: {} sync, {} titles, {} ms{}",
+            if full { "full" } else { "incremental" },
+            items.len(),
+            crate::net::now_ms() - started,
+            if written {
+                ""
+            } else {
+                ", not written (account changed)"
+            }
+        ),
+    );
+    Ok(IndexSync {
+        full,
+        titles: items.len() as u32,
+        written,
+    })
 }
 
 /// Integration tests write an index without a server.
@@ -484,6 +606,6 @@ pub fn replace_for_test(
     items: &[MediaItem],
 ) -> bool {
     store
-        .replace_index(server_id, account, items, 1)
+        .write_index(server_id, account, items, 1, true)
         .unwrap_or(false)
 }

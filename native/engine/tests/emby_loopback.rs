@@ -70,7 +70,10 @@ async fn emby_login_uses_prefix_header_and_retries_trimmed_password() {
 async fn wrong_password_is_auth_rejected_not_retried() {
     let (base, log) = serve(Box::new(|_| (401, "{}".into())));
     let mut client = EmbyClient::new(ServerKind::Jellyfin, &base, "alice", identity()).unwrap();
-    assert_eq!(client.login("pw").await.unwrap_err(), Error::AuthRejected);
+    assert!(matches!(
+        client.login("pw").await.unwrap_err(),
+        Error::AuthRejected(_)
+    ));
     assert_eq!(log.lock().unwrap().len(), 1);
     assert!(client.session().is_none());
 }
@@ -149,7 +152,7 @@ async fn incomplete_or_inconsistent_pages_never_look_like_a_library() {
                         .to_string(),
                 )
             },
-            Error::InvalidResponse,
+            Error::InvalidResponse(String::new()),
         ),
         // Duplicate id across pages.
         (
@@ -159,17 +162,17 @@ async fn incomplete_or_inconsistent_pages_never_look_like_a_library() {
                     json!({"Items": [item("same")], "TotalRecordCount": 2}).to_string(),
                 )
             },
-            Error::InvalidResponse,
+            Error::InvalidResponse(String::new()),
         ),
         // Missing total.
         (
             |_| (200, json!({"Items": []}).to_string()),
-            Error::InvalidResponse,
+            Error::InvalidResponse(String::new()),
         ),
         // Missing list.
         (
             |_| (200, json!({"TotalRecordCount": 0}).to_string()),
-            Error::InvalidResponse,
+            Error::InvalidResponse(String::new()),
         ),
         // Second page fails.
         (
@@ -183,7 +186,7 @@ async fn incomplete_or_inconsistent_pages_never_look_like_a_library() {
                     (503, "{}".into())
                 }
             },
-            Error::ServerError,
+            Error::ServerError(String::new()),
         ),
     ];
     for (case, expected) in cases {
@@ -193,7 +196,8 @@ async fn incomplete_or_inconsistent_pages_never_look_like_a_library() {
         let client = EmbyClient::new(ServerKind::Jellyfin, &base, "alice", identity())
             .unwrap()
             .with_session("user1", "tok");
-        assert_eq!(client.library_items("lib").await.unwrap_err(), expected);
+        let e = client.library_items("lib").await.unwrap_err();
+        assert!(e.same_kind(&expected), "{e}");
     }
 }
 
@@ -212,7 +216,10 @@ async fn an_explicitly_empty_library_is_empty() {
 async fn signed_out_client_does_not_send_requests() {
     let (base, log) = serve(Box::new(|_| (200, "{}".into())));
     let client = EmbyClient::new(ServerKind::Emby, &base, "alice", identity()).unwrap();
-    assert_eq!(client.libraries().await.unwrap_err(), Error::NotSignedIn);
+    assert!(matches!(
+        client.libraries().await.unwrap_err(),
+        Error::NotSignedIn(_)
+    ));
     assert!(log.lock().unwrap().is_empty());
 }
 
@@ -222,7 +229,10 @@ async fn unreachable_server_is_a_transport_error() {
     let base = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
     let client = EmbyClient::new(ServerKind::Emby, &base, "alice", identity()).unwrap();
-    assert_eq!(client.public_info().await.unwrap_err(), Error::Transport);
+    assert!(matches!(
+        client.public_info().await.unwrap_err(),
+        Error::Transport(_)
+    ));
 }
 
 fn signed_in(kind: ServerKind, base: &str) -> EmbyClient {
@@ -237,7 +247,10 @@ async fn resume_rejects_empty_list_with_positive_total() {
         (200, json!({"Items": [], "TotalRecordCount": 3}).to_string())
     }));
     let client = signed_in(ServerKind::Jellyfin, &base);
-    assert_eq!(client.resume(20).await.unwrap_err(), Error::InvalidResponse);
+    assert!(matches!(
+        client.resume(20).await.unwrap_err(),
+        Error::InvalidResponse(_)
+    ));
     let seen = log.lock().unwrap()[0].clone();
     assert!(seen.target.starts_with("/Users/user1/Items/Resume?"));
     assert_eq!(query(&seen.target, "MediaTypes").as_deref(), Some("Video"));
@@ -288,10 +301,14 @@ async fn item_falls_back_to_the_list_endpoint_on_server_error() {
 
 #[tokio::test]
 async fn item_does_not_mask_auth_or_missing_items() {
-    for (status, expected) in [(401, Error::AuthRejected), (404, Error::ItemUnavailable)] {
+    for (status, expected) in [
+        (401, Error::AuthRejected(String::new())),
+        (404, Error::ItemUnavailable(String::new())),
+    ] {
         let (base, log) = serve(Box::new(move |_| (status, "{}".into())));
         let client = signed_in(ServerKind::Jellyfin, &base);
-        assert_eq!(client.item("x").await.unwrap_err(), expected);
+        let e = client.item("x").await.unwrap_err();
+        assert!(e.same_kind(&expected), "{e}");
         assert_eq!(log.lock().unwrap().len(), 1, "no fallback for {status}");
     }
 }
@@ -414,10 +431,10 @@ async fn missing_media_sources_is_not_an_item_without_versions() {
         (200, json!({"PlaySessionId": "p"}).to_string())
     }));
     let client = signed_in(ServerKind::Jellyfin, &base);
-    assert_eq!(
+    assert!(matches!(
         client.playback_info("x", false).await.unwrap_err(),
-        Error::InvalidResponse
-    );
+        Error::InvalidResponse(_)
+    ));
 }
 
 #[tokio::test]
@@ -446,20 +463,20 @@ async fn reports_send_ticks_and_surface_unconfirmed_stops() {
         .report(ReportKind::Progress, &src, 65_432, Some("ps1"), true)
         .await
         .unwrap();
-    assert_eq!(
+    assert!(matches!(
         client
             .report(ReportKind::Stopped, &src, 6_543_219, Some("ps1"), false)
             .await
             .unwrap_err(),
-        Error::ServerError
-    );
-    assert_eq!(
+        Error::ServerError(_)
+    ));
+    assert!(matches!(
         client
             .report(ReportKind::Progress, &src, -1, None, false)
             .await
             .unwrap_err(),
-        Error::InvalidResponse
-    );
+        Error::InvalidResponse(_)
+    ));
     let log = log.lock().unwrap();
     let bodies: Vec<Value> = log
         .iter()

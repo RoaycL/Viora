@@ -79,7 +79,10 @@ async fn password_login_rejected_by_plex_tv_is_auth_rejected() {
         .unwrap()
         .with_plex_tv(&tv)
         .unwrap();
-    assert_eq!(client.login("pw").await.unwrap_err(), Error::AuthRejected);
+    assert!(matches!(
+        client.login("pw").await.unwrap_err(),
+        Error::AuthRejected(_)
+    ));
     let seen = tv_log.lock().unwrap()[0].clone();
     assert_eq!(path(&seen.target), "/users/sign_in.json");
     assert!(seen.body.contains("user%5Blogin%5D=alice"));
@@ -97,7 +100,10 @@ async fn token_without_server_access_fails_and_keeps_no_session() {
         .unwrap()
         .with_plex_tv(&tv)
         .unwrap();
-    assert_eq!(client.login("tok").await.unwrap_err(), Error::AuthRejected);
+    assert!(matches!(
+        client.login("tok").await.unwrap_err(),
+        Error::AuthRejected(_)
+    ));
     assert!(client.session().is_none());
 }
 
@@ -124,12 +130,12 @@ async fn pin_flow_returns_code_then_token() {
         plex::check_pin(&identity(), 78, Some(&tv)).await.unwrap(),
         None
     );
-    assert_eq!(
+    assert!(matches!(
         plex::check_pin(&identity(), 79, Some(&tv))
             .await
             .unwrap_err(),
-        Error::ItemUnavailable
-    );
+        Error::ItemUnavailable(_)
+    ));
 }
 
 #[tokio::test]
@@ -163,10 +169,10 @@ async fn sections_and_complete_paging() {
     assert_eq!(items[0].imdb_id.as_deref(), Some("tt0137523"));
     assert_eq!(items[0].genres, ["Drama"]);
     assert!(items[0].user_data.as_ref().unwrap().played);
-    assert_eq!(
+    assert!(matches!(
         client.library_items("9").await.unwrap_err(),
-        Error::ItemUnavailable
-    );
+        Error::ItemUnavailable(_)
+    ));
     let log = log.lock().unwrap();
     let pages: Vec<String> = log
         .iter()
@@ -185,10 +191,10 @@ async fn missing_total_is_not_an_empty_section() {
         "/library/sections" => container(json!({"Directory": [{"key": "1", "type": "movie"}]})),
         _ => container(json!({"Metadata": []})),
     }));
-    assert_eq!(
+    assert!(matches!(
         signed_in(&base).library_items("1").await.unwrap_err(),
-        Error::InvalidResponse
-    );
+        Error::InvalidResponse(_)
+    ));
 }
 
 #[tokio::test]
