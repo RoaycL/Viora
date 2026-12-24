@@ -262,6 +262,8 @@ class EngineBrowserTest {
             assertEquals(listOf("m1", "m2"), browser.history().map { it.id })
             assertEquals(listOf("s1"), browser.favorites().map { it.id })
             val movie = browser.history().first()
+            // No TMDB or rating keys in tests: the detail is the server's own facts, nothing fails.
+            assertEquals(EngineBrowser.caption(movie), browser.detail(movie).title)
             seen.clear()
             browser.setFavorite(movie, true)
             browser.setPlayed(movie, true)

@@ -129,6 +129,8 @@ try
         await trial.Report(ReportKind.Stopped, playback, 75_000, false);
         lock (seen) Check(seen.Contains("POST /emby/Sessions/Playing") && seen.Contains("POST /emby/Sessions/Playing/Stopped"), "start and stop reported");
         Check(vault.Get("pw." + trial.ServerId) == "secret-pw", "password in the vault");
+        var (detailTitle, detailLines) = await trial.Detail(items[0]);
+        Check(detailTitle == "Movie (2020)" && detailLines.Count >= 1 && detailLines[0].StartsWith("2020"), "detail shows the server's facts");
         await trial.SetFavorite(items[0], true);
         await trial.SetPlayed(items[0], false);
         lock (seen) Check(seen.Contains("POST /emby/Users/u1/FavoriteItems/m1") && seen.Contains("DELETE /emby/Users/u1/PlayedItems/m1"),

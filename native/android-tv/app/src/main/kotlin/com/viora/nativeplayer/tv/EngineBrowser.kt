@@ -518,6 +518,59 @@ internal class EngineBrowser(
         return info
     }
 
+    /** A title's details: the server's facts, TMDB (overview, cast) and external ratings when available. */
+    data class Detail(val title: String, val lines: List<String>)
+
+    suspend fun detail(item: MediaItem): Detail {
+        val lines = mutableListOf<String>()
+        val facts = listOfNotNull(
+            item.year?.toString(),
+            item.runtimeMs?.takeIf { it > 0 }?.let { "${it / 60_000} 分钟" },
+            item.officialRating,
+            item.communityRating?.takeIf { it > 0 }?.let { "服务器评分 %.1f".format(it) },
+            item.genres.takeIf { it.isNotEmpty() }?.joinToString(" / "),
+        )
+        if (facts.isNotEmpty()) lines += facts.joinToString(" · ")
+        var overview = item.overview?.trim().orEmpty()
+        val tmdbId = item.tmdbId?.toLongOrNull()
+        val config = tmdbConfig()
+        if (tmdbId != null && item.kind != ItemKind.EPISODE && uniffi.viora_engine.tmdbEnabled(config)) {
+            runCatching {
+                uniffi.viora_engine.TmdbClient(store, identity, config).use { it.title(item.kind == ItemKind.SERIES, tmdbId) }
+            }.onSuccess { d ->
+                d.tagline?.takeIf { it.isNotBlank() }?.let { lines += "「$it」" }
+                if (overview.isEmpty()) overview = d.card.overview
+                if (d.cast.isNotEmpty()) lines += "演员：" + d.cast.take(8).joinToString("、") { p ->
+                    p.name + (p.role?.takeIf { it.isNotBlank() }?.let { "（$it）" } ?: "")
+                }
+                d.seasons?.let { lines += "共 $it 季" }
+            }.onFailure { Log.i("VioraEngine", "detail tmdb: ${it.javaClass.simpleName}") }
+        }
+        val ratings = ratings(item)
+        if (ratings.isNotEmpty()) lines += "评分：" + ratings.joinToString("　")
+        if (overview.isNotEmpty()) lines += overview
+        return Detail(caption(item), lines)
+    }
+
+    /** IMDb / 烂番茄 / Metacritic / Trakt from the providers that have a key; failures stay out. */
+    private suspend fun ratings(item: MediaItem): List<String> {
+        val kind = when (item.kind) {
+            ItemKind.MOVIE -> uniffi.viora_engine.RatingKind.MOVIE
+            ItemKind.SERIES -> uniffi.viora_engine.RatingKind.SERIES
+            ItemKind.EPISODE -> uniffi.viora_engine.RatingKind.EPISODE
+            else -> return emptyList()
+        }
+        if (item.imdbId == null && item.tmdbId == null) return emptyList()
+        val query = uniffi.viora_engine.RatingQuery(kind, item.imdbId, item.tmdbId?.toLongOrNull(), null, null,
+            item.seasonNumber.takeIf { kind == uniffi.viora_engine.RatingKind.EPISODE },
+            item.episodeNumber.takeIf { kind == uniffi.viora_engine.RatingKind.EPISODE })
+        return runCatching {
+            uniffi.viora_engine.RatingsResolver(store, identity, settings.ratingsConfig()).use { resolver ->
+                resolver.active().flatMap { resolver.resolve(it, query).data.ratings }
+            }
+        }.getOrDefault(emptyList()).distinctBy { it.source }.map { "${ratingLabel(it.source)} ${it.formatted}" }
+    }
+
     /** Adds to or removes from the server's favorites (Plex servers have none). */
     suspend fun setFavorite(item: MediaItem, favorite: Boolean) = signedIn().setFavorite(item.id, favorite)
 
@@ -690,6 +743,13 @@ internal class EngineBrowser(
         private const val SEARCH_LIMIT = 100
         private const val WEBDAV_PASSWORD = "webdav.password"
         private const val WEBDAV_PASSPHRASE = "webdav.passphrase"
+
+        fun ratingLabel(source: uniffi.viora_engine.RatingSource) = when (source) {
+            uniffi.viora_engine.RatingSource.IMDB -> "IMDb"
+            uniffi.viora_engine.RatingSource.ROTTEN_TOMATOES -> "烂番茄"
+            uniffi.viora_engine.RatingSource.METACRITIC -> "Metacritic"
+            uniffi.viora_engine.RatingSource.TRAKT -> "Trakt"
+        }
 
         fun skipLabel(kind: SegmentType) = when (kind) {
             SegmentType.INTRO -> "跳过片头"

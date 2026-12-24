@@ -707,6 +707,75 @@ internal sealed class EngineTrialSession : IDisposable
         };
     }
 
+    /// <summary>A title's details: the server's facts, TMDB (overview, cast) and external ratings when available.</summary>
+    public async Task<(string Title, List<string> Lines)> Detail(MediaItem item)
+    {
+        var lines = new List<string>();
+        var facts = new List<string?>
+        {
+            item.Year?.ToString(),
+            item.RuntimeMs is > 0 and var ms ? $"{ms / 60_000} 分钟" : null,
+            item.OfficialRating,
+            item.CommunityRating is double cr && cr > 0 ? $"服务器评分 {cr:0.0}" : null,
+            item.Genres.Length > 0 ? string.Join(" / ", item.Genres) : null,
+        }.Where(f => !string.IsNullOrEmpty(f)).ToList();
+        if (facts.Count > 0) lines.Add(string.Join(" · ", facts));
+        var overview = item.Overview?.Trim() ?? "";
+        var config = TmdbSettingsForEngine();
+        if (long.TryParse(item.TmdbId, out var tmdbId) && item.Kind != ItemKind.Episode && VioraEngineMethods.TmdbEnabled(config))
+        {
+            try
+            {
+                using var tmdb = new TmdbClient(_store, _identity, config);
+                var d = await tmdb.Title(item.Kind == ItemKind.Series, tmdbId);
+                if (!string.IsNullOrWhiteSpace(d.Tagline)) lines.Add($"「{d.Tagline}」");
+                if (overview.Length == 0) overview = d.Card.Overview;
+                if (d.Cast.Length > 0)
+                    lines.Add("演员：" + string.Join("、", d.Cast.Take(8).Select(p => p.Name + (string.IsNullOrWhiteSpace(p.Role) ? "" : $"（{p.Role}）"))));
+                if (d.Seasons is { } seasons) lines.Add($"共 {seasons} 季");
+            }
+            catch (Exception e) when (e is EngineException or ObjectDisposedException)
+            {
+                System.Diagnostics.Debug.WriteLine($"detail tmdb: {e.GetType().Name}");
+            }
+        }
+        var ratings = await Ratings(item);
+        if (ratings.Count > 0) lines.Add("评分：" + string.Join("　", ratings));
+        if (overview.Length > 0) lines.Add(overview);
+        return (Caption(item), lines);
+    }
+
+    private async Task<List<string>> Ratings(MediaItem item)
+    {
+        RatingKind? kind = item.Kind switch
+        {
+            ItemKind.Movie => RatingKind.Movie,
+            ItemKind.Series => RatingKind.Series,
+            ItemKind.Episode => RatingKind.Episode,
+            _ => null,
+        };
+        if (kind is not { } k || (item.ImdbId is null && item.TmdbId is null)) return [];
+        var episode = k == RatingKind.Episode;
+        var query = new RatingQuery(k, item.ImdbId, long.TryParse(item.TmdbId, out var t) ? t : null, null, null,
+            episode ? item.SeasonNumber : null, episode ? item.EpisodeNumber : null);
+        var found = new List<ExternalRating>();
+        try
+        {
+            using var resolver = new RatingsResolver(_store, _identity, Settings.RatingsConfig());
+            foreach (var provider in resolver.Active()) found.AddRange((await resolver.Resolve(provider, query)).Data.Ratings);
+        }
+        catch (EngineException) { }
+        return found.DistinctBy(r => r.Source).Select(r => $"{RatingLabel(r.Source)} {r.Formatted}").ToList();
+    }
+
+    public static string RatingLabel(RatingSource source) => source switch
+    {
+        RatingSource.Imdb => "IMDb",
+        RatingSource.RottenTomatoes => "烂番茄",
+        RatingSource.Metacritic => "Metacritic",
+        _ => "Trakt",
+    };
+
     /// <summary>Adds to or removes from the server's favorites (Plex servers have none).</summary>
     public Task SetFavorite(MediaItem item, bool favorite) => Account.SetFavorite(item.Id, favorite);
 

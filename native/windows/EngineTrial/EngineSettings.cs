@@ -100,6 +100,19 @@ internal sealed class EngineSettings(Store store, ISecretVault secrets, string d
         }
     }
 
+    /// <summary>Each provider on when it has a key (own or built in), unless switched off in the settings.</summary>
+    public RatingsConfig RatingsConfig()
+    {
+        var saved = Read(SettingsSection.Ratings)["providers"] as JsonArray;
+        bool Off(string id) => saved?.Any(n => n is JsonObject o && Text(o, "id") == id && !Flag(o, "enabled", true)) == true;
+        return new RatingsConfig(RatingIds.Select(r =>
+        {
+            var key = secrets.Get("ratings." + r.Id) ?? "";
+            return new RatingProviderConfig(r.Provider,
+                (key.Length > 0 || VioraEngineMethods.RatingBuiltinKeyAvailable(r.Provider)) && !Off(r.Id), "", key);
+        }).ToArray(), "");
+    }
+
     public SubtitleSettings Subtitles
     {
         get => new(Text(Read(SettingsSection.Subtitles), "osUsername"), secrets.Get(OsPassword) ?? "", secrets.Get(AssrtToken) ?? "");

@@ -1147,6 +1147,7 @@ class EngineBrowseActivity : ComponentActivity() {
         val favorite = item.userData?.favorite == true
         val played = item.userData?.played == true
         val actions = buildList<Pair<String, () -> Unit>> {
+            add("详情" to { showDetail(item) })
             if (playable) {
                 add("播放" to { play(item) })
                 add("下载到这台电视" to { startDownload(item) })
@@ -1167,6 +1168,26 @@ class EngineBrowseActivity : ComponentActivity() {
             .setTitle(EngineBrowser.caption(item))
             .setItems(actions.map { it.first }.toTypedArray()) { _, which -> actions[which].second() }
             .show()
+    }
+
+    private fun showDetail(item: MediaItem) {
+        status.text = "正在读取详情…"
+        scope.launch {
+            try {
+                val detail = browser.detail(item)
+                status.text = ""
+                AlertDialog.Builder(this@EngineBrowseActivity)
+                    .setTitle(detail.title)
+                    .setMessage(detail.lines.joinToString("\n\n").ifEmpty { "没有更多信息" })
+                    .setPositiveButton(if (item.kind == ItemKind.SERIES) "看分集" else "播放") { _, _ -> choose(item) }
+                    .setNegativeButton("关闭", null)
+                    .show()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                status.text = EngineBrowser.describe(failure)
+            }
+        }
     }
 
     /** One change on the server; the lists then show [updated] (an unfavorited title leaves 收藏). */

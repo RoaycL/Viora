@@ -1009,7 +1009,7 @@ internal sealed class EngineTrialWindow : Window
         if (!playable && item.Kind != ItemKind.Series) return;
         var favorite = item.UserData?.Favorite == true;
         var played = item.UserData?.Played == true;
-        var actions = new List<(string Label, Func<Task> Run)>();
+        var actions = new List<(string Label, Func<Task> Run)> { ("详情", () => ShowDetail(item)) };
         if (playable) actions.Add(("下载", () => OfferDownload(item)));
         var data = item.UserData ?? new UserData(0, false, false);
         actions.Add((favorite ? "取消收藏" : "加入收藏", () => ChangeItem(item, item with { UserData = data with { Favorite = !favorite } },
@@ -1024,6 +1024,20 @@ internal sealed class EngineTrialWindow : Window
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
         await actions[Math.Max(0, list.SelectedIndex)].Run();
     }
+
+    private Task ShowDetail(MediaItem item) => Run($"{item.Name} · 正在读取详情…", async () =>
+    {
+        var (title, lines) = await _trial.Detail(item);
+        _heading.Text = _series?.Name ?? _library?.Name ?? _modeTitle;
+        var body = new TextBlock { Text = lines.Count == 0 ? "没有更多信息" : string.Join("\n\n", lines), TextWrapping = TextWrapping.Wrap };
+        var dialog = new ContentDialog
+        {
+            Title = title, Content = new ScrollViewer { Content = body, MaxHeight = 480 },
+            PrimaryButtonText = item.Kind == ItemKind.Series ? "看分集" : "播放", CloseButtonText = "关闭", XamlRoot = Content.XamlRoot,
+        };
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+            DispatcherQueue.TryEnqueue(() => _ = Choose(item)); // Run is still busy until this step returns
+    }, _heading);
 
     /// <summary>One change on the server; the lists then show <paramref name="updated"/> (an unfavorited title leaves 收藏).</summary>
     private Task ChangeItem(MediaItem item, MediaItem updated, string done, Func<Task> change) => Run($"{item.Name} · 正在更新…", async () =>

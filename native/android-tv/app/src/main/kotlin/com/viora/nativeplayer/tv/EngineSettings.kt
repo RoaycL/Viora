@@ -62,6 +62,23 @@ internal class EngineSettings(private val store: Store, private val secrets: Sec
     /** Provider id (`omdb` / `trakt` / `mdblist`) to the user's own key; empty = the built-in one if any. */
     fun ratingKeys(): Map<String, String> = RATING_IDS.associate { (id, _) -> id to secrets.get("ratings.$id").orEmpty() }
 
+    /** Each provider on when it has a key (own or built in), unless switched off in the settings. */
+    fun ratingsConfig(): uniffi.viora_engine.RatingsConfig {
+        val keys = ratingKeys()
+        val saved = read(SettingsSection.RATINGS).optJSONArray("providers")
+        fun switchedOff(id: String) = saved != null && (0 until saved.length()).any { i ->
+            saved.optJSONObject(i)?.let { it.optString("id") == id && !it.optBoolean("enabled", true) } == true
+        }
+        return uniffi.viora_engine.RatingsConfig(
+            RATING_IDS.map { (id, provider) ->
+                val key = keys[id].orEmpty()
+                uniffi.viora_engine.RatingProviderConfig(provider,
+                    (key.isNotEmpty() || uniffi.viora_engine.ratingBuiltinKeyAvailable(provider)) && !switchedOff(id), "", key)
+            },
+            "",
+        )
+    }
+
     fun ratingsSyncKeys(): Boolean = read(SettingsSection.RATINGS).optBoolean("syncKeys", false)
 
     /** Saves keys (normalized: a pasted URL or `apikey=` works); a provider with a key is switched on. */
