@@ -13,7 +13,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Where the trial page keeps passwords, session tokens and the WebDAV secrets.
+ * Where the app keeps passwords, session tokens and the WebDAV secrets.
  * The engine's SQLite store never holds them.
  */
 internal interface SecretVault {
@@ -21,6 +21,9 @@ internal interface SecretVault {
 
     /** A null or empty value removes the entry. */
     fun put(key: String, value: String?)
+
+    /** Names of the saved entries (never the values). */
+    fun keys(): Set<String>
 }
 
 /** For tests and as a fallback: gone when the process ends. */
@@ -30,6 +33,7 @@ internal class MemoryVault : SecretVault {
     override fun put(key: String, value: String?) {
         if (value.isNullOrEmpty()) values.remove(key) else values[key] = value
     }
+    override fun keys(): Set<String> = values.keys.toSet()
 }
 
 /**
@@ -91,6 +95,9 @@ internal class KeystoreVault(context: Context) : SecretVault {
             prefs.edit().remove(key).apply()
         }
     }
+
+    @Synchronized
+    override fun keys(): Set<String> = prefs.all.keys.toSet()
 
     private companion object {
         const val KEYSTORE = "AndroidKeyStore"

@@ -36,6 +36,8 @@ DEBUG_JNI = (b"Java_com_viora_nativeplayer_tv_VerifiedRepresentationNative_",
              b"Java_com_viora_nativeplayer_tv_FixtureProgressNative_")
 DEBUG_FILES = {"libviora_verified_fixture.so", "fixture_network.xml", "catalog_search.xml"}
 RUST_LIBRARIES = {f"lib/{abi}/libviora_core.so" for abi in TV_RUST_ABIS}
+ENGINE_LIBRARIES = {f"lib/{abi}/libviora_engine.so" for abi in TV_RUST_ABIS}
+MAX_ENGINE_BYTES = 24 * MIB
 
 # Parse just the documented SDK tool output needed to inspect the merged manifest.
 # Require exact known booleans; unresolved values must not be treated as false.
@@ -45,6 +47,7 @@ ANDROID = "http://schemas.android.com/apk/res/android:"
 APP_COMPONENTS = {
     ("activity", f"{PREVIEW_APPLICATION_ID}.MainActivity"): "true",
     ("activity", f"{PREVIEW_APPLICATION_ID}.PlaybackActivity"): "false",
+    ("activity", f"{PREVIEW_APPLICATION_ID}.EngineBrowseActivity"): "false",
 }
 
 
@@ -69,15 +72,15 @@ def check_manifest(xmltree: str) -> None:
             or len(applications) != 1):
         raise ValueError("Expected one native TV application in the merged manifest.")
     app = applications[0]
+    # Media servers need the network (the Rust engine); home servers are often plain
+    # http, which the app's own network security config allows. Debug flags stay out.
     if (app.get("debuggable", "false") != "false" or app.get("testOnly", "false") != "false"
-            or "networkSecurityConfig" in app or app.get("usesCleartextTraffic", "false") != "false"):
+            or app.get("usesCleartextTraffic", "false") != "false"):
         raise ValueError("TV Release must not declare Debug, test-only or fixture network settings.")
 
     seen = set()
     for tag, attrs in elements:
         name = attrs.get("name", "")
-        if tag.startswith("uses-permission") and name == "android.permission.INTERNET":
-            raise ValueError("Offline TV Release must not declare INTERNET.")
         if tag == "instrumentation":
             raise ValueError("TV Release must not declare instrumentation.")
         if tag not in {"activity", "activity-alias", "service", "receiver", "provider"}:
@@ -130,6 +133,9 @@ def check_zip(apk: Path) -> None:
                     raise ValueError("Invalid DEX entry in TV Release.")
                 if DEBUG_CLASS.search(data) or any(marker in data for marker in DEBUG_DEX):
                     raise ValueError("TV Release DEX contains a Debug class, route or dependency.")
+            elif name in ENGINE_LIBRARIES:
+                if entry.file_size > MAX_ENGINE_BYTES:
+                    raise ValueError("TV Release engine library budget exceeded.")
             elif name in RUST_LIBRARIES:
                 if entry.file_size > 8 * MIB:
                     raise ValueError("TV Release Rust library budget exceeded.")
@@ -137,6 +143,18 @@ def check_zip(apk: Path) -> None:
                     data = library.read(entry.file_size + 1)
                 if len(data) != entry.file_size or any(marker in data for marker in DEBUG_JNI):
                     raise ValueError("TV Release core contains the Debug fixture bridge.")
+
+
+def check_engine(apk: Path) -> None:
+    """Every Rust ABI also carries the engine (media servers), as an ELF library."""
+    with ZipFile(apk) as archive:
+        names = set(archive.namelist())
+        for name in sorted(ENGINE_LIBRARIES):
+            if name not in names:
+                raise ValueError(f"Expected the Rust engine at {name}.")
+            with archive.open(name) as library:
+                if library.read(4) != b"\x7fELF":
+                    raise ValueError(f"{name} is not an ELF library.")
 
 
 def main() -> int:
@@ -152,6 +170,7 @@ def main() -> int:
         if errors := check_artifact(apk, "android-tv", "", require_rust=True):
             raise ValueError(errors[0])
         verify_cores(apk)
+        check_engine(apk)
         check_zip(apk)
         version, debuggable = inspect_manifest(apk, tools)
         if debuggable:

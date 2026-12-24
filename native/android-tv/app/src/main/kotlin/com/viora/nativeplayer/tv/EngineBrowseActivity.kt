@@ -57,9 +57,10 @@ import uniffi.viora_engine.setLogger
 import java.io.File
 
 /**
- * Debug-only page (its own launcher tile) that runs on the Rust engine: server form, then libraries on the
- * left and the chosen library's titles on the right. A movie or episode plays in
- * Media3 from the stream address the engine returns; the engine reports progress.
+ * The media-server page, on the Rust engine: server form, then libraries on the left
+ * and the chosen library's titles on the right. The main shell opens it for 资源库,
+ * 观看记录, 收藏 and 搜索 ([MODE]). A movie or episode plays in Media3 from the stream
+ * address the engine returns; the engine reports progress.
  */
 @androidx.annotation.OptIn(UnstableApi::class)
 class EngineBrowseActivity : ComponentActivity() {
@@ -85,6 +86,10 @@ class EngineBrowseActivity : ComponentActivity() {
     private var library: MediaLibrary? = null
     private var libraryItems: List<MediaItem> = emptyList()
     private var series: MediaItem? = null
+    private var mode = Mode.LIBRARY
+    /** The history / favorites / search list, to come back to from a series. */
+    private var modeItems: List<MediaItem>? = null
+    private lateinit var searchBox: EditText
 
     private lateinit var video: PlayerView
     private var player: ExoPlayer? = null
@@ -102,8 +107,9 @@ class EngineBrowseActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         installLogger()
+        mode = Mode.entries.firstOrNull { it.name == intent.getStringExtra(MODE) } ?: Mode.LIBRARY
         browser = EngineBrowser(
-            File(filesDir, "engine-trial.sqlite").absolutePath,
+            File(filesDir, "engine.sqlite").absolutePath,
             packageManager.getPackageInfo(packageName, 0).versionName ?: "0",
             Build.MODEL ?: "Android TV",
             KeystoreVault(this),
@@ -120,7 +126,7 @@ class EngineBrowseActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(this) {
             when {
                 player != null -> closePlayer()
-                series != null -> library?.let { showItems(it, libraryItems) }
+                series != null -> modeItems?.let { showMode(it) } ?: library?.let { showItems(it, libraryItems) }
                 libraryList.visibility == View.VISIBLE -> showForm()
                 else -> finish()
             }
@@ -229,7 +235,7 @@ class EngineBrowseActivity : ComponentActivity() {
             for (view in listOf(url, path, user, pass, phrase)) addView(view)
         }
         AlertDialog.Builder(this)
-            .setTitle("WebDAV 同步服务器列表")
+            .setTitle("WebDAV 同步（服务器和设置）")
             .setView(fields)
             .setPositiveButton("同步") { _, _ ->
                 runSync(WebDavConfig(url.text.toString(), path.text.toString(), user.text.toString(),
@@ -311,6 +317,7 @@ class EngineBrowseActivity : ComponentActivity() {
 
     private fun showItems(of: MediaLibrary, items: List<MediaItem>) {
         library = of
+        modeItems = null
         libraryItems = items
         series = null
         show(items, "${of.name} · ${items.size} 部")
@@ -390,7 +397,7 @@ class EngineBrowseActivity : ComponentActivity() {
     private fun startPlayer(playback: EngineBrowser.Playback) {
         // The stream address and its headers come from the engine; Media3 only fetches bytes.
         val http = DefaultHttpDataSource.Factory()
-            .setUserAgent("Viora/TV-engine-trial")
+            .setUserAgent(browser.userAgent)
             .setDefaultRequestProperties(playback.headers)
             .setAllowCrossProtocolRedirects(true)
         val next = ExoPlayer.Builder(this).setMediaSourceFactory(DefaultMediaSourceFactory(http)).build()
@@ -651,7 +658,7 @@ class EngineBrowseActivity : ComponentActivity() {
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            // Progress is best effort on this trial page; the engine already logged the step.
+            // Progress is best effort; the engine already logged the step.
             Log.w(TAG, "report $kind failed: ${failure.message}")
         }
     }
@@ -663,6 +670,48 @@ class EngineBrowseActivity : ComponentActivity() {
         libraryList.adapter = rows(found.map { it.name })
         heading.text = if (found.isEmpty()) "这个账号没有可见的媒体库" else "选择左侧的媒体库"
         libraryList.requestFocus()
+        when (mode) {
+            Mode.LIBRARY -> Unit
+            Mode.HISTORY -> loadMode("观看记录") { browser.history() }
+            Mode.FAVORITES -> loadMode("收藏") { browser.favorites() }
+            Mode.SEARCH -> {
+                searchBox.visibility = View.VISIBLE
+                heading.text = "输入片名、拼音或首字母，按确定搜索"
+                searchBox.requestFocus()
+            }
+        }
+    }
+
+    private fun loadMode(title: String, read: suspend () -> List<MediaItem>) {
+        job?.cancel()
+        heading.text = "$title · 正在读取…"
+        itemList.adapter = null
+        job = scope.launch {
+            try {
+                val items = read()
+                modeItems = items
+                library = null
+                showMode(items, title)
+                if (items.isNotEmpty()) itemList.requestFocus()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                heading.text = "$title\n${EngineBrowser.describe(failure)}"
+            }
+        }
+    }
+
+    private fun showMode(items: List<MediaItem>, title: String = modeTitle) {
+        modeTitle = title
+        series = null
+        show(items, if (items.isEmpty()) "$title · 没有内容" else "$title · ${items.size} 部")
+    }
+    private var modeTitle = ""
+
+    private fun search() {
+        val query = searchBox.text.toString().trim()
+        if (query.isEmpty()) return
+        loadMode("搜索「$query」") { browser.search(query) }
     }
 
     private fun showForm() {
@@ -670,7 +719,9 @@ class EngineBrowseActivity : ComponentActivity() {
         closePlayer()
         series = null
         library = null
+        modeItems = null
         shown = emptyList()
+        searchBox.visibility = View.GONE
         browser.signOut()
         libraries = emptyList()
         libraryList.visibility = View.GONE
@@ -740,12 +791,17 @@ class EngineBrowseActivity : ComponentActivity() {
         status = TextView(this).apply { setTextColor(0xFFFFB4A9.toInt()); textSize = 15f }
 
         val title = TextView(this).apply {
-            text = "连接服务器（新引擎试验）"
+            text = when (mode) {
+                Mode.LIBRARY -> "媒体服务器"
+                Mode.HISTORY -> "观看记录"
+                Mode.FAVORITES -> "收藏"
+                Mode.SEARCH -> "搜索"
+            }
             textSize = 24f
             setTextColor(Color.WHITE)
         }
         val note = TextView(this).apply {
-            text = "地址示例：http://192.168.1.10:8096\n由 Rust 引擎联网。密码只用于这次登录，不会保存。Plex 可以用 plex.tv/link 登录码登录。"
+            text = "地址示例：http://192.168.1.10:8096\n密码加密保存在这台电视的系统密钥库里，下次自动登录。Plex 可以用 plex.tv/link 登录码登录。"
             textSize = 14f
             setTextColor(0xB3FFFFFF.toInt())
         }
@@ -765,9 +821,17 @@ class EngineBrowseActivity : ComponentActivity() {
             itemsCanFocus = false
             setOnItemClickListener { _, _, position, _ -> libraries.getOrNull(position)?.let(::open) }
         }
+        searchBox = field("片名、拼音或首字母", InputType.TYPE_CLASS_TEXT).apply {
+            visibility = View.GONE
+            imeOptions = EditorInfo.IME_ACTION_SEARCH or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            setOnEditorActionListener { _, action, _ ->
+                (action == EditorInfo.IME_ACTION_SEARCH || action == EditorInfo.IME_ACTION_DONE).also { if (it) search() }
+            }
+        }
         val left = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(title)
+            addView(searchBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12) })
             addView(form)
             addView(libraryList, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(12) })
         }
@@ -832,12 +896,16 @@ class EngineBrowseActivity : ComponentActivity() {
         })
     }
 
-    private companion object {
-        const val TAG = "VioraEngine"
-        const val REPORT_EVERY_MS = 10_000L
-        const val SEGMENT_CHECK_MS = 500L
-        const val PIN_POLL_MS = 2_000L
-        const val PIN_WAIT_MS = 5 * 60_000L
-        @Volatile var loggerInstalled = false
+    enum class Mode { LIBRARY, HISTORY, FAVORITES, SEARCH }
+
+    companion object {
+        /** Intent extra: a [Mode] name; 资源库 when missing. */
+        const val MODE = "com.viora.nativeplayer.tv.engine.MODE"
+        private const val TAG = "VioraEngine"
+        private const val REPORT_EVERY_MS = 10_000L
+        private const val SEGMENT_CHECK_MS = 500L
+        private const val PIN_POLL_MS = 2_000L
+        private const val PIN_WAIT_MS = 5 * 60_000L
+        @Volatile private var loggerInstalled = false
     }
 }

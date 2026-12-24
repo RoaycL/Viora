@@ -14,9 +14,14 @@ import uniffi.viora_engine.StreamKind
 import uniffi.viora_engine.ReportKind
 import uniffi.viora_engine.ServerAccount
 import uniffi.viora_engine.ServerKind
-import com.google.gson.JsonArray
-import com.google.gson.JsonObject
-import com.google.gson.JsonParser
+import org.json.JSONArray
+import org.json.JSONObject
+import uniffi.viora_engine.SettingsSection
+import uniffi.viora_engine.SyncSection
+import uniffi.viora_engine.settingsGet
+import uniffi.viora_engine.settingsSet
+import uniffi.viora_engine.syncApplyPayload
+import uniffi.viora_engine.syncBuildPayload
 import uniffi.viora_engine.ServerRecord
 import uniffi.viora_engine.Store
 import android.util.Log
@@ -30,8 +35,9 @@ import uniffi.viora_engine.SyncMode
 import uniffi.viora_engine.SyncOutcome
 import uniffi.viora_engine.WebDavConfig
 import uniffi.viora_engine.syncMergeServers
-import uniffi.viora_engine.syncServersPayload
 import uniffi.viora_engine.webdavSync
+import uniffi.viora_engine.accountScope
+import uniffi.viora_engine.syncIndex
 import uniffi.viora_engine.DanmakuColorMode
 import uniffi.viora_engine.DanmakuConfig
 import uniffi.viora_engine.DanmakuConvert
@@ -43,12 +49,12 @@ import uniffi.viora_engine.danmakuResolve
 import uniffi.viora_engine.danmakuTarget
 
 /**
- * Debug trial of the Rust engine: sign in, list libraries, list one library.
+ * The TV app's media-server side, on the Rust engine: sign in, browse, play, sync.
  *
  * The engine does the network and storage; this class only keeps the signed-in
  * account. Passwords and session tokens go to [secrets] (the Android Keystore on a
  * device), never to the engine's store, which keeps kind, address and username.
- * WebDAV sync carries the server list between devices in the stable app's format.
+ * WebDAV sync carries the servers and settings between devices in the stable app's format.
  */
 internal class EngineBrowser(
     storePath: String,
@@ -85,10 +91,14 @@ internal class EngineBrowser(
         userAgent = "Viora/$appVersion (Android TV)",
     )
     @Volatile private var account: ServerAccount? = null
+    val userAgent: String get() = identity.userAgent
 
     /** The store id of the signed-in server. */
     @Volatile var serverId: String? = null
         private set
+    @Volatile private var userId: String? = null
+    /** The index of the signed-in server was brought up to date in this session. */
+    @Volatile private var indexed: String? = null
 
     /** Server id to password, for the sync payload and merge. */
     private fun passwords(): HashMap<String, String> = HashMap<String, String>().apply {
@@ -98,6 +108,20 @@ internal class EngineBrowser(
     private fun forget(id: String) {
         secrets.put(PW + id, null)
         secrets.put(SESSION + id, null)
+    }
+
+    private fun section(section: SettingsSection): JSONObject =
+        settingsGet(store, section)?.let { runCatching { JSONObject(it) }.getOrNull() } ?: JSONObject()
+
+    /** What the sync and merge read from the vault: `server.<id>` passwords and the shared keys. */
+    private fun syncSecrets(): HashMap<String, String> = HashMap<String, String>().apply {
+        for (key in secrets.keys()) {
+            when {
+                key.startsWith(PW) -> secrets.get(key)?.let { put("server." + key.removePrefix(PW), it) }
+                key.startsWith(SESSION) -> Unit
+                else -> secrets.get(key)?.let { put(key, it) }
+            }
+        }
     }
 
     fun lastServer(): Saved? {
@@ -113,10 +137,10 @@ internal class EngineBrowser(
         return Saved(record.kind, line?.url.orEmpty(), record.username)
     }
 
-    /** The WebDAV form as last used; the password and passphrase only while the app runs. */
+    /** The WebDAV form as last used; the password and passphrase are in the vault. */
     fun webDav(): WebDavConfig {
-        val saved = store.setting(WEBDAV)?.let { runCatching { JsonParser.parseString(it).asJsonObject }.getOrNull() }
-        fun text(key: String, default: String = "") = saved?.get(key)?.takeIf { it.isJsonPrimitive }?.asString ?: default
+        val saved = section(SettingsSection.WEBDAV)
+        fun text(key: String, default: String = "") = saved.optString(key, default).ifEmpty { default }
         return WebDavConfig(
             url = text("url"), path = text("path", "Viora/viora-config.json"), username = text("username"),
             password = secrets.get(WEBDAV_PASSWORD).orEmpty(), passphrase = secrets.get(WEBDAV_PASSPHRASE).orEmpty(),
@@ -124,37 +148,40 @@ internal class EngineBrowser(
     }
 
     private fun rememberWebDav(config: WebDavConfig) {
-        store.setSetting(WEBDAV, JsonObject().apply {
-            addProperty("url", config.url.trim())
-            addProperty("path", config.path.trim())
-            addProperty("username", config.username.trim())
+        settingsSet(store, SettingsSection.WEBDAV, section(SettingsSection.WEBDAV).apply {
+            put("url", config.url.trim())
+            put("path", config.path.trim())
+            put("username", config.username.trim())
         }.toString())
         secrets.put(WEBDAV_PASSWORD, config.password)
         secrets.put(WEBDAV_PASSPHRASE, config.passphrase)
     }
 
-    /** One WebDAV sync of the server list; see the engine's `webdav_sync` for the rules. */
-    suspend fun sync(config: WebDavConfig, mode: SyncMode = SyncMode.AUTO): SyncOutcome =
-        webdavSync(store, config, host, mode).also { rememberWebDav(config) }
+    /** One WebDAV sync of servers and settings; see the engine's `webdav_sync` for the rules. */
+    suspend fun sync(config: WebDavConfig, mode: SyncMode = SyncMode.AUTO): SyncOutcome {
+        // Saved first: the WebDAV section is part of what syncs, so the next run sees no change.
+        rememberWebDav(config)
+        return webdavSync(store, config, host, mode)
+    }
 
     private val host = object : SyncHost {
-        override fun payload(): String = JsonObject().apply {
-            addProperty("viora", 1)
-            addProperty("from", "Android TV · $deviceName")
-            add("servers", JsonParser.parseString(syncServersPayload(store, passwords())))
-        }.toString()
+        override fun payload(): String =
+            syncBuildPayload(store, SyncSection.entries, syncSecrets(), "Android TV · $deviceName")
 
         override fun apply(remote: String, replaceServers: Boolean): String {
-            val servers = JsonParser.parseString(remote).asJsonObject.get("servers")
-            if (servers == null || !servers.isJsonArray) return "云端没有服务器列表"
-            val merge = syncMergeServers(store, servers.toString(), passwords(), replaceServers)
-            // A new password makes the old session useless: sign in with the new one next time.
-            for (credential in merge.credentials) {
-                secrets.put(PW + credential.serverId, credential.password)
-                secrets.put(SESSION + credential.serverId, null)
+            val applied = syncApplyPayload(store, remote, syncSecrets(), replaceServers)
+            applied.servers?.let { merge ->
+                // A new password makes the old session useless: sign in with the new one next time.
+                for (credential in merge.credentials) {
+                    secrets.put(PW + credential.serverId, credential.password)
+                    secrets.put(SESSION + credential.serverId, null)
+                }
+                for (id in merge.removedIds) forget(id)
             }
-            for (id in merge.removedIds) forget(id)
-            return merge.summary.ifEmpty { "没有变化" }
+            for ((key, value) in applied.secrets) {
+                if (key.startsWith("server.")) secrets.put(PW + key.removePrefix("server."), value) else secrets.put(key, value)
+            }
+            return applied.summary.ifEmpty { "没有变化" }
         }
     }
 
@@ -175,10 +202,11 @@ internal class EngineBrowser(
             val session = next.login(password)
             val libraries = next.libraries()
             account = next
+            userId = session.userId
             serverId = remember(kind, url, user, password)?.also { id ->
-                secrets.put(SESSION + id, JsonObject().apply {
-                    addProperty("userId", session.userId)
-                    addProperty("token", session.token)
+                secrets.put(SESSION + id, JSONObject().apply {
+                    put("userId", session.userId)
+                    put("token", session.token)
                 }.toString())
             }
             return libraries
@@ -196,9 +224,9 @@ internal class EngineBrowser(
         val id = store.setting(LAST_SERVER) ?: return null
         val record = store.server(id) ?: return null
         val address = saved(record).address
-        val session = secrets.get(SESSION + id)?.let { runCatching { JsonParser.parseString(it).asJsonObject }.getOrNull() }
-        val userId = session?.get("userId")?.asString
-        val token = session?.get("token")?.asString
+        val session = secrets.get(SESSION + id)?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val userId = session?.optString("userId")
+        val token = session?.optString("token")
         if (!userId.isNullOrEmpty() && !token.isNullOrEmpty()) {
             val next = ServerAccount(record.kind, address, record.username, identity)
             try {
@@ -207,6 +235,7 @@ internal class EngineBrowser(
                 account?.close()
                 account = next
                 serverId = id
+                this.userId = userId
                 return libraries
             } catch (expired: EngineException.AuthRejected) {
                 next.close()
@@ -222,6 +251,35 @@ internal class EngineBrowser(
 
     /** The whole library, or an error; never a partial list. */
     suspend fun items(libraryId: String): List<MediaItem> = signedIn().libraryItems(libraryId)
+
+    /** 继续观看 first, then what was played recently, without repeats. */
+    suspend fun history(): List<MediaItem> {
+        val account = signedIn()
+        val resume = account.resume(HISTORY_LIMIT)
+        val seen = resume.map { it.id }.toMutableSet()
+        return resume + account.recentlyPlayed(HISTORY_LIMIT).filter { seen.add(it.id) }
+    }
+
+    suspend fun favorites(): List<MediaItem> = signedIn().favorites()
+
+    /**
+     * Title search on the signed-in server through the engine's local index (pinyin
+     * and initials work). The first search of a session brings the index up to date.
+     */
+    suspend fun search(query: String): List<MediaItem> {
+        val account = signedIn()
+        val id = checkNotNull(serverId) { "Sign in before searching." }
+        val record = store.server(id) ?: return emptyList()
+        val scope = accountScope(id, record.kind, record.username, userId)
+        if (indexed != scope) {
+            store.bindIndexAccounts(mapOf(id to scope))
+            syncIndex(store, account, id, scope, false)
+            indexed = scope
+        }
+        return store.searchIndex(query, SEARCH_LIMIT.toUInt()).mapNotNull { title ->
+            title.copies.firstOrNull { it.serverId == id }?.item
+        }
+    }
 
     /** All episodes of a series, in order. */
     suspend fun episodes(series: MediaItem): List<MediaItem> = signedIn().episodes(series.id, null)
@@ -271,19 +329,23 @@ internal class EngineBrowser(
     data class DanmakuSettings(val enabled: Boolean, val servers: List<String>, val useBuiltin: Boolean)
 
     fun danmakuSettings(): DanmakuSettings {
-        val saved = store.setting(DANMAKU)?.let { runCatching { JsonParser.parseString(it).asJsonObject }.getOrNull() }
-        fun flag(key: String) = saved?.get(key)?.takeIf { it.isJsonPrimitive }?.asBoolean ?: true
-        val servers = secrets.get(DANMAKU_SERVERS).orEmpty().lines().map(String::trim).filter(String::isNotEmpty)
+        val saved = section(SettingsSection.DANMAKU)
+        fun flag(key: String) = saved.optBoolean(key, true)
+        // A JSON array, the format the sync uses; older trial builds saved one per line.
+        val raw = secrets.get(DANMAKU_SERVERS).orEmpty()
+        val list = runCatching { JSONArray(raw).let { a -> (0 until a.length()).map { a.optString(it) } } }
+            .getOrElse { raw.lines() }
+        val servers = list.map(String::trim).filter(String::isNotEmpty)
         return DanmakuSettings(flag("enabled"), servers, flag("useBuiltin"))
     }
 
     fun saveDanmakuSettings(settings: DanmakuSettings) {
-        store.setSetting(DANMAKU, JsonObject().apply {
-            addProperty("enabled", settings.enabled)
-            addProperty("useBuiltin", settings.useBuiltin)
+        settingsSet(store, SettingsSection.DANMAKU, section(SettingsSection.DANMAKU).apply {
+            put("enabled", settings.enabled)
+            put("useBuiltin", settings.useBuiltin)
         }.toString())
         val servers = settings.servers.map { danmakuNormalizeServer(it) }.filter(String::isNotEmpty).distinct().take(3)
-        secrets.put(DANMAKU_SERVERS, servers.joinToString("\n"))
+        secrets.put(DANMAKU_SERVERS, JSONArray(servers).toString().takeIf { servers.isNotEmpty() })
     }
 
     private fun danmakuConfig(settings: DanmakuSettings) = DanmakuConfig(
@@ -331,6 +393,8 @@ internal class EngineBrowser(
         account?.close()
         account = null
         serverId = null
+        userId = null
+        indexed = null
     }
 
     /** Signs out and forgets the saved password and session of the current (or last) server. */
@@ -346,14 +410,14 @@ internal class EngineBrowser(
 
     /** Adds or updates the server with the sync merge rules, so a synced copy is not duplicated. */
     private fun remember(kind: ServerKind, address: String, username: String, password: String): String? {
-        val server = JsonObject().apply {
-            addProperty("type", kind.name.lowercase())
-            addProperty("name", "")
-            add("lines", JsonArray().apply { add(JsonObject().apply { addProperty("name", "主线路"); addProperty("url", address) }) })
-            addProperty("username", username)
-            addProperty("password", password)
+        val server = JSONObject().apply {
+            put("type", kind.name.lowercase())
+            put("name", "")
+            put("lines", JSONArray().put(JSONObject().put("name", "主线路").put("url", address)))
+            put("username", username)
+            put("password", password)
         }
-        syncMergeServers(store, JsonArray().apply { add(server) }.toString(), passwords(), false)
+        syncMergeServers(store, JSONArray().put(server).toString(), passwords(), false)
         val id = store.servers().firstOrNull { record ->
             record.kind == kind && record.username == username &&
                 record.lines.any { it.url.trimEnd('/').equals(address.trimEnd('/'), ignoreCase = true) }
@@ -366,13 +430,12 @@ internal class EngineBrowser(
 
     companion object {
         /** The server the form shows first. */
-        const val LAST_SERVER = "trial.last_server"
-        const val WEBDAV = "trial.webdav"
-
-        const val DANMAKU = "trial.danmaku"
+        const val LAST_SERVER = "tv.last_server"
         private const val DANMAKU_SERVERS = "danmaku.servers"
         private const val PW = "pw."
         private const val SESSION = "session."
+        private const val HISTORY_LIMIT = 60
+        private const val SEARCH_LIMIT = 100
         private const val WEBDAV_PASSWORD = "webdav.password"
         private const val WEBDAV_PASSPHRASE = "webdav.passphrase"
 

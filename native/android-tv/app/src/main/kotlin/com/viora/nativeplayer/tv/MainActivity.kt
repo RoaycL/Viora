@@ -114,6 +114,8 @@ class MainActivity : ComponentActivity() {
     }, { seconds -> paintImportedSeek?.invoke(seconds) })
     private val library = LocalVideoLibrary<Uri>()
     private lateinit var providerDraftEntry: Button
+    /** Opens the media-server page (Rust engine) for the current tab. */
+    private lateinit var serverEntry: Button
     private val providerDrafts = ProviderDraftsPanel(this) {
         selection == TvShellPage.LIBRARY && !previewCatalogOpen && readOnlyOpener == null
     }
@@ -249,7 +251,9 @@ class MainActivity : ComponentActivity() {
                     (page == TvShellPage.DOWNLOADS && offlineDownloads.available) ||
                     (page == TvShellPage.SEARCH && page == selection && previewCatalogEnabled && previewLibrary != null) ||
                     ((page == TvShellPage.HISTORY || page == TvShellPage.FAVORITES) &&
-                        previewCatalogEnabled && previewLibrary != null))) {
+                        previewCatalogEnabled && previewLibrary != null) ||
+                    ((page == TvShellPage.HISTORY || page == TvShellPage.FAVORITES || page == TvShellPage.SEARCH) &&
+                        page == selection && engineMode(page) != null))) {
                 selectTabContent(page)
             }
             return true // no empty page steals focus from the tabs
@@ -379,19 +383,20 @@ class MainActivity : ComponentActivity() {
         val history = previewLibrary?.takeIf { page == TvShellPage.HISTORY && previewCatalogEnabled }
         shelf.visibility = if (page == TvShellPage.LIBRARY || history != null) View.VISIBLE else View.GONE
         syncProviderDraftEntry()
+        syncServerEntry(page)
         when (page) {
             TvShellPage.SETTINGS -> status.setText(settingsStatus)
             TvShellPage.LIBRARY -> status.setText(libraryMessage)
             TvShellPage.FAVORITES -> previewLibrary?.takeIf { previewCatalogEnabled }?.let(::openFavorites)
-                ?: status.setText(R.string.native_unavailable)
-            TvShellPage.HISTORY -> if (history != null) openHistory(history) else status.setText(R.string.native_unavailable)
+                ?: status.setText(R.string.engine_entry_hint)
+            TvShellPage.HISTORY -> if (history != null) openHistory(history) else status.setText(R.string.engine_entry_hint)
             TvShellPage.DOWNLOADS -> if (!offlineDownloads.show(tabs.getValue(page), status)) {
                 status.setText(R.string.native_unavailable)
             }
             TvShellPage.HOME -> status.setText(R.string.instructions)
             TvShellPage.SEARCH -> if (!previewCatalogEnabled || previewLibrary == null ||
                 !catalogSearch.show(tabs.getValue(page), status)) {
-                status.setText(R.string.native_unavailable)
+                status.setText(R.string.engine_entry_hint)
             }
         }
     }
@@ -412,10 +417,10 @@ class MainActivity : ComponentActivity() {
                 readOnlyOpener != null -> readOnlyFocus
                 else -> libraryFocus
             }?.requestFocus()
-            TvShellPage.HISTORY -> previewFocus?.requestFocus()
-            TvShellPage.FAVORITES -> favoriteShelf?.focusContent()
+            TvShellPage.HISTORY -> (previewFocus ?: serverEntry.takeIf { it.isShown })?.requestFocus()
+            TvShellPage.FAVORITES -> favoriteShelf?.focusContent() ?: serverEntry.takeIf { it.isShown }?.requestFocus()
             TvShellPage.DOWNLOADS -> offlineDownloads.focus()
-            TvShellPage.SEARCH -> catalogSearch.focus()
+            TvShellPage.SEARCH -> if (engineMode(page) != null) serverEntry.requestFocus() else catalogSearch.focus()
         }
     }
 
@@ -500,6 +505,45 @@ class MainActivity : ComponentActivity() {
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
         ))
         syncProviderDraftEntry()
+        serverEntry = catalogButton(R.id.engine_entry, getString(R.string.engine_entry_servers)).apply {
+            visibility = View.GONE
+            setOnClickListener { engineMode(selection)?.let(::openServers) }
+        }
+        content.addView(serverEntry, content.indexOfChild(findViewById(R.id.home_actions)) + 1, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+        ))
+    }
+
+    /** What the media-server page does for a tab; null where the tab has no server side (or a fixture owns it). */
+    private fun engineMode(page: TvShellPage): EngineBrowseActivity.Mode? {
+        if (catalogPortal != null) return null
+        val fixture = previewCatalogEnabled && previewLibrary != null
+        return when (page) {
+            TvShellPage.HOME, TvShellPage.LIBRARY -> EngineBrowseActivity.Mode.LIBRARY
+            TvShellPage.HISTORY -> EngineBrowseActivity.Mode.HISTORY.takeUnless { fixture }
+            TvShellPage.FAVORITES -> EngineBrowseActivity.Mode.FAVORITES.takeUnless { fixture }
+            TvShellPage.SEARCH -> EngineBrowseActivity.Mode.SEARCH.takeUnless { fixture }
+            TvShellPage.DOWNLOADS, TvShellPage.SETTINGS -> null
+        }
+    }
+
+    private fun syncServerEntry(page: TvShellPage) {
+        val mode = engineMode(page)
+        serverEntry.visibility = if (mode == null || (page == TvShellPage.LIBRARY && previewCatalogOpen)) View.GONE else View.VISIBLE
+        serverEntry.setText(when (mode) {
+            EngineBrowseActivity.Mode.HISTORY -> R.string.engine_entry_history
+            EngineBrowseActivity.Mode.FAVORITES -> R.string.engine_entry_favorites
+            EngineBrowseActivity.Mode.SEARCH -> R.string.engine_entry_search
+            else -> R.string.engine_entry_servers
+        })
+    }
+
+    private fun openServers(mode: EngineBrowseActivity.Mode) {
+        try {
+            startActivity(Intent(this, EngineBrowseActivity::class.java).putExtra(EngineBrowseActivity.MODE, mode.name))
+        } catch (_: RuntimeException) {
+            status.setText(R.string.native_unavailable)
+        }
     }
 
     private fun restoreCatalogOpener() {

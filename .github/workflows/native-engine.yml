@@ -114,7 +114,13 @@ jobs:
         working-directory: native/android-tv
         env:
           VIORA_MAVEN_CENTRAL_MIRROR: google-cloud
-        run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
+        run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
+      - name: Check the Release package (engine inside, network allowed, no Debug code)
+        run: |
+          python3 -B -m unittest discover -s scripts/native -p test_verify_tv_release.py
+          python3 -B scripts/native/verify_tv_release.py \
+            native/android-tv/app/build/outputs/apk/release/app-release-unsigned.apk \
+            --build-tools "$ANDROID_HOME/build-tools/36.0.0"
       - name: Confirm the engine page test ran
         run: |
           python3 - <<'PY'
@@ -130,6 +136,11 @@ jobs:
         with:
           name: viora-tv-engine-debug-apk
           path: native/android-tv/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viora-tv-release-unsigned-apk
+          path: native/android-tv/app/build/outputs/apk/release/app-release-unsigned.apk
           retention-days: 14
 
   windows-trial:

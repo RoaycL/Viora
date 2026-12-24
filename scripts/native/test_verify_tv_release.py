@@ -17,6 +17,7 @@ MANIFEST = (
     '  E: application (line=8)\n'
     '    E: activity (line=9)\n' + attr("name", '".MainActivity"') + attr("exported", "true") +
     '    E: activity (line=10)\n' + attr("name", '".PlaybackActivity"') + attr("exported", "false") +
+    '    E: activity (line=10)\n' + attr("name", '".EngineBrowseActivity"') + attr("exported", "false") +
     '    E: receiver (line=11)\n' + attr("name", '"androidx.profileinstaller.ProfileInstallReceiver"') +
     attr("permission", '"android.permission.DUMP"') + attr("exported", "true")
 )
@@ -28,11 +29,14 @@ class ManifestTests(unittest.TestCase):
 
     def test_merged_debug_network_settings_and_permissions_are_rejected(self):
         for name, value in (("debuggable", "true"), ("testOnly", "true"), ("debuggable", "@0x1234"),
-                            ("networkSecurityConfig", "@0x1234"), ("usesCleartextTraffic", "true")):
+                            ("usesCleartextTraffic", "true")):
             with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, "network settings"):
                 check_manifest(MANIFEST.replace("E: application (line=8)\n", "E: application (line=8)\n" + attr(name, value)))
-        with self.assertRaisesRegex(ValueError, "INTERNET"):
-            check_manifest(MANIFEST.replace("android.permission.WAKE_LOCK", "android.permission.INTERNET"))
+
+    def test_network_access_for_media_servers_is_allowed(self):
+        check_manifest(MANIFEST.replace("android.permission.WAKE_LOCK", "android.permission.INTERNET")
+                       .replace("E: application (line=8)\n", "E: application (line=8)\n" +
+                                attr("networkSecurityConfig", "@0x7f0f0001")))
 
     def test_extra_activity_instrumentation_and_exported_playback_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "export flag"):

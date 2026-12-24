@@ -23,11 +23,11 @@ android {
         layout.buildDirectory.dir("viora-rust/debugJniLibs").get().asFile.absolutePath
     )
 
-    // Rust engine trial page (Debug only): scripts/native/build-tv-engine.sh writes both.
-    sourceSets.getByName("debug").jniLibs.directories.add(
+    // Rust engine (network + data for media servers): scripts/native/build-tv-engine.sh writes both.
+    sourceSets.getByName("main").jniLibs.directories.add(
         layout.buildDirectory.dir("viora-rust/engineJniLibs").get().asFile.absolutePath
     )
-    sourceSets.getByName("debug").kotlin.directories.add(
+    sourceSets.getByName("main").kotlin.directories.add(
         layout.buildDirectory.dir("viora-rust/kotlin").get().asFile.absolutePath
     )
 
@@ -54,10 +54,12 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.11.1")
     implementation("androidx.media3:media3-ui:1.11.1")
     // Engine bindings (UniFFI): JNA loads libviora_engine.so; suspend calls need coroutines.
-    debugImplementation("net.java.dev.jna:jna:5.17.0@aar")
-    debugImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
-    testDebugImplementation("net.java.dev.jna:jna:5.17.0")
+    implementation("net.java.dev.jna:jna:5.17.0@aar")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    testImplementation("net.java.dev.jna:jna:5.17.0")
     testImplementation("junit:junit:4.13.2")
+    // Android's org.json is a stub in JVM unit tests; EngineBrowser parses settings with it.
+    testImplementation("org.json:json:20250517")
 }
 
 val verifyVioraRustCore by tasks.registering {
@@ -96,7 +98,7 @@ val verifyVioraEngine by tasks.registering {
         check(bindings.isFile) { "Missing engine Kotlin bindings. Run scripts/native/build-tv-engine.sh before Gradle." }
     }
 }
-tasks.matching { it.name == "preDebugBuild" }.configureEach { dependsOn(verifyVioraEngine) }
+tasks.named("preBuild") { dependsOn(verifyVioraEngine) }
 
 // Linux host unit tests use precisely the same byte-array JNI adapter and
 // Rust path planners as TV. Never put the host shim inside the APK.

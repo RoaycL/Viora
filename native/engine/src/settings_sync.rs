@@ -369,13 +369,26 @@ pub fn sync_apply_payload(
             Some(_) => Err(Error::InvalidArgument(format!("{key} 设置格式错误"))),
         }
     };
+    // What each touched section held before, to report only real changes.
+    let mut before: Vec<(SettingsSection, Option<String>)> = Vec::new();
+    for s in [
+        SettingsSection::Proxy,
+        SettingsSection::Playback,
+        SettingsSection::Tmdb,
+        SettingsSection::Webdav,
+        SettingsSection::Danmaku,
+        SettingsSection::Subtitles,
+        SettingsSection::Segments,
+        SettingsSection::Ratings,
+    ] {
+        before.push((s, store.setting(setting_key(s))?));
+    }
     let mut plain =
-        |s: SettingsSection, label: &str, incoming: &Map<String, Value>| -> Result<(), Error> {
+        |s: SettingsSection, _label: &str, incoming: &Map<String, Value>| -> Result<(), Error> {
             let mut local = load(&store, s)?;
             merge_into(&mut local, incoming);
             save(&store, s, local)?;
             out.changed.push(s);
-            summary.push(label.to_owned());
             Ok(())
         };
     if let Some(m) = section("proxy")? {
@@ -463,7 +476,6 @@ pub fn sync_apply_payload(
             }
             save(&store, SettingsSection::Segments, settings)?;
             out.changed.push(SettingsSection::Segments);
-            summary.push("片头片尾".into());
         }
     }
     if let Some(r) = section("ratings")? {
@@ -519,11 +531,60 @@ pub fn sync_apply_payload(
             }
             save(&store, SettingsSection::Ratings, settings)?;
             out.changed.push(SettingsSection::Ratings);
-            summary.push("外部评分".into());
         }
     }
+    // Keep only secrets that differ from the vault (an empty one clears an existing entry).
+    out.secrets.retain(|k, v| match secrets.get(k) {
+        Some(old) => old != v,
+        None => !v.is_empty() && v != "[]",
+    });
+    let secret_prefix = |s: SettingsSection| match s {
+        SettingsSection::Tmdb => "tmdb.",
+        SettingsSection::Webdav => "webdav.",
+        SettingsSection::Danmaku => "danmaku.",
+        SettingsSection::Subtitles => "subtitles.",
+        SettingsSection::Segments => "segments.",
+        SettingsSection::Ratings => "ratings.",
+        _ => "\0",
+    };
+    let mut changed = Vec::new();
+    for s in std::mem::take(&mut out.changed) {
+        let was = before
+            .iter()
+            .find(|(b, _)| *b == s)
+            .and_then(|(_, v)| v.clone());
+        let stored = store.setting(setting_key(s))?;
+        let same = match (&was, &stored) {
+            (Some(a), Some(b)) => object(Some(a.clone())) == object(Some(b.clone())),
+            (None, Some(b)) => object(Some(b.clone())).is_empty(),
+            (a, b) => a == b,
+        };
+        let secret_changed = out.secrets.keys().any(|k| k.starts_with(secret_prefix(s)));
+        if !same || secret_changed {
+            summary.push(label(s).to_owned());
+            changed.push(s);
+        } else if was.is_none() {
+            // Nothing new: don't leave an empty section behind where there was none.
+            store.set_setting(setting_key(s), None)?;
+        }
+    }
+    out.changed = changed;
     out.summary = summary.join("、");
     Ok(out)
+}
+
+fn label(s: SettingsSection) -> &'static str {
+    match s {
+        SettingsSection::Proxy => "反向代理",
+        SettingsSection::Playback => "播放 UA",
+        SettingsSection::Tmdb => "TMDB",
+        SettingsSection::Danmaku => "弹幕",
+        SettingsSection::Subtitles => "在线字幕",
+        SettingsSection::Webdav => "WebDAV 同步",
+        SettingsSection::Segments => "片头片尾",
+        SettingsSection::Ratings => "外部评分",
+        SettingsSection::Parental => "儿童模式",
+    }
 }
 
 #[cfg(test)]
@@ -619,5 +680,54 @@ mod tests {
             false
         )
         .is_err());
+    }
+
+    #[test]
+    fn only_real_changes_are_reported() {
+        let a = Store::in_memory().unwrap();
+        let b = Store::in_memory().unwrap();
+        // A fresh device sends empty sections; nothing changes on the other one.
+        let empty = sync_build_payload(
+            a.clone(),
+            vec![
+                SyncSection::Network,
+                SyncSection::Tmdb,
+                SyncSection::Danmaku,
+            ],
+            HashMap::new(),
+            "A".into(),
+        )
+        .unwrap();
+        let applied = sync_apply_payload(b.clone(), empty, HashMap::new(), false).unwrap();
+        assert_eq!(
+            (
+                applied.summary.as_str(),
+                applied.changed.len(),
+                applied.secrets.len()
+            ),
+            ("", 0, 0)
+        );
+        assert!(settings_get(b.clone(), SettingsSection::Proxy)
+            .unwrap()
+            .is_none());
+        // A real change is reported once, then not again.
+        settings_set(
+            a.clone(),
+            SettingsSection::Tmdb,
+            json!({"language": "zh-CN"}).to_string(),
+        )
+        .unwrap();
+        let p = sync_build_payload(
+            a.clone(),
+            vec![SyncSection::Tmdb],
+            secrets(&[("tmdb.apiKey", "k")]),
+            "A".into(),
+        )
+        .unwrap();
+        let first = sync_apply_payload(b.clone(), p.clone(), HashMap::new(), false).unwrap();
+        assert_eq!(first.summary, "TMDB");
+        let again =
+            sync_apply_payload(b.clone(), p, secrets(&[("tmdb.apiKey", "k")]), false).unwrap();
+        assert_eq!(again.summary, "");
     }
 }
