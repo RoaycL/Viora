@@ -110,7 +110,7 @@ pub struct MediaItem {
     pub child_count: Option<i32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum StreamKind {
     Video,
     Audio,
@@ -118,7 +118,7 @@ pub enum StreamKind {
     Other,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum VideoRange {
     Sdr,
     Hdr10,
@@ -127,7 +127,7 @@ pub enum VideoRange {
     DolbyVision,
 }
 
-#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, uniffi::Record)]
 pub struct MediaStream {
     pub index: i32,
     /// Provider stream id where it has one (fnOS reports progress with it).
@@ -149,7 +149,7 @@ pub struct MediaStream {
 }
 
 /// One playable version of an item.
-#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, uniffi::Record)]
 pub struct MediaSource {
     pub id: String,
     pub item_id: String,

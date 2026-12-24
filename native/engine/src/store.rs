@@ -63,6 +63,23 @@ const SCHEMA: &[&str] = &[
     "CREATE TABLE tmdb_cache (key TEXT PRIMARY KEY, fetched_ms INTEGER NOT NULL, body TEXT NOT NULL)",
     // 6: external ratings (hashed keys, parsed scores only, never a key)
     "CREATE TABLE ratings_cache (key TEXT PRIMARY KEY, fetched_ms INTEGER NOT NULL, data TEXT NOT NULL)",
+    // 7: offline downloads (no stream address: it may carry a token)
+    "CREATE TABLE downloads (
+        id TEXT PRIMARY KEY,
+        server_id TEXT NOT NULL,
+        account TEXT NOT NULL,
+        item TEXT NOT NULL,
+        source TEXT NOT NULL,
+        path TEXT NOT NULL,
+        state TEXT NOT NULL,
+        received INTEGER NOT NULL,
+        total INTEGER,
+        error TEXT,
+        position_ms INTEGER NOT NULL,
+        played INTEGER NOT NULL,
+        progress_ms INTEGER,
+        added_ms INTEGER NOT NULL
+    )",
 ];
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]

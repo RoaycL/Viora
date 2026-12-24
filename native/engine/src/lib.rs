@@ -6,6 +6,7 @@
 //! Pure decisions (paging completeness, resume, seek, segments, ...) live in
 //! `viora-core`; this crate performs the I/O around them.
 pub mod danmaku;
+pub mod downloads;
 pub mod emby;
 mod error;
 pub mod ffi;
