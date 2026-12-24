@@ -19,6 +19,7 @@ pub mod plex;
 pub mod ratings;
 pub mod segments;
 pub mod store;
+pub mod subtitles;
 pub mod sync_payload;
 pub mod time;
 pub mod title;

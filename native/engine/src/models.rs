@@ -199,3 +199,15 @@ pub enum ReportKind {
     Progress,
     Stopped,
 }
+
+/// A subtitle the media server can fetch with its own plugins.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct RemoteSubtitle {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub format: Option<String>,
+    pub language: Option<String>,
+    pub downloads: Option<i64>,
+    pub rating: Option<f64>,
+}

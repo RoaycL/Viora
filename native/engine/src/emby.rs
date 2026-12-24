@@ -14,7 +14,7 @@ use crate::models::{
     Header, ItemKind, MediaItem, MediaLibrary, MediaSource, MediaStream, PlaybackInfo,
     PlaybackRequest, PublicInfo, ReportKind, ServerKind, Session, StreamKind, UserData, VideoRange,
 };
-use crate::net::{self, encode};
+use crate::net::{self, encode, json_str};
 use crate::{ClientIdentity, Error};
 
 const TICKS_PER_MS: i64 = 10_000;
@@ -787,6 +787,55 @@ impl EmbyClient {
             reqwest::Method::DELETE
         };
         self.send(method, &path, &[], None, true).await.map(drop)
+    }
+
+    /// The server's own subtitle plugins (e.g. OpenSubtitles); `language`
+    /// is a three-letter code (chi / eng). Most downloaded first.
+    pub async fn search_subtitles(
+        &self,
+        item_id: &str,
+        language: &str,
+    ) -> Result<Vec<crate::models::RemoteSubtitle>, Error> {
+        let path = format!(
+            "/Items/{}/RemoteSearch/Subtitles/{}",
+            encode(item_id),
+            encode(language)
+        );
+        let j = self.get_json(&path, &[]).await?;
+        let mut out: Vec<crate::models::RemoteSubtitle> = j
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|r| {
+                        Some(crate::models::RemoteSubtitle {
+                            id: json_str(&r["Id"])?,
+                            name: json_str(&r["Name"]).unwrap_or_default(),
+                            provider: json_str(&r["ProviderName"]).unwrap_or_default(),
+                            format: json_str(&r["Format"]),
+                            language: json_str(&r["ThreeLetterISOLanguageName"])
+                                .or_else(|| json_str(&r["Language"])),
+                            downloads: r["DownloadCount"].as_i64(),
+                            rating: r["CommunityRating"].as_f64(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by_key(|r| std::cmp::Reverse(r.downloads.unwrap_or(0)));
+        Ok(out)
+    }
+
+    /// The server saves it next to the video; it then shows up as an
+    /// external subtitle in the next playback info.
+    pub async fn download_subtitle(&self, item_id: &str, subtitle_id: &str) -> Result<(), Error> {
+        let path = format!(
+            "/Items/{}/RemoteSearch/Subtitles/{}",
+            encode(item_id),
+            encode(subtitle_id)
+        );
+        self.send(reqwest::Method::POST, &path, &[], None, true)
+            .await
+            .map(drop)
     }
 
     /// The whole library, or an error. Only a complete, duplicate-free set

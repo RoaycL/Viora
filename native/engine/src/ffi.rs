@@ -373,6 +373,44 @@ impl ServerAccount {
         dispatch!(&*self.client.read().await, "set_played", c => c.set_played(&item_id, played).await)
     }
 
+    /// Subtitles the server's plugins can find; Plex and fnOS have none (empty).
+    pub async fn search_subtitles(
+        &self,
+        item_id: String,
+        language: String,
+    ) -> Result<Vec<crate::models::RemoteSubtitle>, Error> {
+        id_arg("item_id", &item_id)?;
+        if language.len() != 3 || !language.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return Err(Error::InvalidArgument(format!(
+                "language {language:?} is not a three-letter code"
+            )));
+        }
+        let result = match &*self.client.read().await {
+            Client::Emby(c) => c.search_subtitles(&item_id, &language).await,
+            Client::Plex(_) | Client::Fnos(_) => Ok(vec![]),
+        };
+        let name = self.client.read().await.name();
+        traced(name, "search_subtitles", result)
+    }
+
+    /// The server downloads it next to the video; reload playback info to see it.
+    pub async fn download_subtitle(
+        &self,
+        item_id: String,
+        subtitle_id: String,
+    ) -> Result<(), Error> {
+        id_arg("item_id", &item_id)?;
+        id_arg("subtitle_id", &subtitle_id)?;
+        let result = match &*self.client.read().await {
+            Client::Emby(c) => c.download_subtitle(&item_id, &subtitle_id).await,
+            Client::Plex(_) | Client::Fnos(_) => Err(Error::Unsupported(
+                "this server can't fetch subtitles itself".into(),
+            )),
+        };
+        let name = self.client.read().await.name();
+        traced(name, "download_subtitle", result)
+    }
+
     /// Plex servers have no favorites: `Unsupported`.
     pub async fn set_favorite(&self, item_id: String, favorite: bool) -> Result<(), Error> {
         id_arg("item_id", &item_id)?;
