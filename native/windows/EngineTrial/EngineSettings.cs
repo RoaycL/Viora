@@ -1,0 +1,155 @@
+// The stable app's settings sections, kept in the engine (config.<section>, the
+// stable app's JSON, so WebDAV sync carries them) with every key and password in
+// the vault under the engine's sync names (tmdb.apiKey, ratings.omdb...).
+// Same rules as the TV app's EngineSettings.kt. No WinUI here.
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text.Json.Nodes;
+using uniffi.viora_engine;
+
+namespace Viora.WinUI.EngineTrial;
+
+internal sealed record TmdbSettings(string ApiKey, bool UseProxy);
+internal sealed record SubtitleSettings(string OsUsername, string OsPassword, string AssrtToken);
+
+internal sealed class EngineSettings(Store store, ISecretVault secrets, string deviceId)
+{
+    public const string TmdbKey = "tmdb.apiKey";
+    public const string OsPassword = "subtitles.osPassword";
+    public const string AssrtToken = "subtitles.assrtToken";
+    public static readonly (string Id, RatingProviderId Provider)[] RatingIds =
+        [("omdb", RatingProviderId.Omdb), ("trakt", RatingProviderId.Trakt), ("mdblist", RatingProviderId.Mdblist)];
+
+    public JsonObject Read(SettingsSection section)
+    {
+        try
+        {
+            return VioraEngineMethods.SettingsGet(store, section) is { } json && JsonNode.Parse(json) is JsonObject o ? o : new JsonObject();
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return new JsonObject();
+        }
+    }
+
+    private void Edit(SettingsSection section, Action<JsonObject> change)
+    {
+        var o = Read(section);
+        change(o);
+        VioraEngineMethods.SettingsSet(store, section, o.ToJsonString());
+    }
+
+    private static string Text(JsonObject o, string key) =>
+        o[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : "";
+
+    private static bool Flag(JsonObject o, string key, bool fallback = false) =>
+        o[key] is JsonValue v && v.TryGetValue<bool>(out var b) ? b : fallback;
+
+    /// <summary>反向代理的完整地址；空 = 不用。</summary>
+    public string ProxyBase
+    {
+        get => Text(Read(SettingsSection.Proxy), "baseUrl").Trim();
+        set => Edit(SettingsSection.Proxy, o => o["baseUrl"] = value.Trim());
+    }
+
+    /// <summary>播放请求的 User-Agent；空 = 用 Viora 自己的。</summary>
+    public string UserAgent
+    {
+        get => Text(Read(SettingsSection.Playback), "userAgent").Trim();
+        set => Edit(SettingsSection.Playback, o => o["userAgent"] = value.Trim());
+    }
+
+    public TmdbSettings Tmdb
+    {
+        get => new(secrets.Get(TmdbKey) ?? "", Flag(Read(SettingsSection.Tmdb), "useProxy"));
+        set
+        {
+            Edit(SettingsSection.Tmdb, o => o["useProxy"] = value.UseProxy);
+            secrets.Put(TmdbKey, value.ApiKey.Trim());
+        }
+    }
+
+    public SubtitleSettings Subtitles
+    {
+        get => new(Text(Read(SettingsSection.Subtitles), "osUsername"), secrets.Get(OsPassword) ?? "", secrets.Get(AssrtToken) ?? "");
+        set
+        {
+            Edit(SettingsSection.Subtitles, o => o["osUsername"] = value.OsUsername.Trim());
+            secrets.Put(OsPassword, value.OsPassword);
+            secrets.Put(AssrtToken, value.AssrtToken.Trim());
+        }
+    }
+
+    public Dictionary<string, string> RatingKeys() =>
+        RatingIds.ToDictionary(r => r.Id, r => secrets.Get("ratings." + r.Id) ?? "");
+
+    public bool RatingsSyncKeys() => Flag(Read(SettingsSection.Ratings), "syncKeys");
+
+    /// <summary>Keys are normalized (a pasted URL or apikey= works); a provider with a key is switched on.</summary>
+    public void SaveRatings(IReadOnlyDictionary<string, string> keys, bool syncKeys)
+    {
+        var normalized = RatingIds.ToDictionary(r => r.Id, r =>
+        {
+            var raw = keys.TryGetValue(r.Id, out var k) ? k.Trim() : "";
+            return raw.Length == 0 ? "" : VioraEngineMethods.RatingNormalizeKey(r.Provider, raw);
+        });
+        Edit(SettingsSection.Ratings, o =>
+        {
+            var old = (o["providers"] as JsonArray)?.OfType<JsonObject>().ToList() ?? [];
+            var list = new JsonArray();
+            foreach (var (id, _) in RatingIds)
+            {
+                var before = old.FirstOrDefault(p => Text(p, "id") == id);
+                list.Add(new JsonObject
+                {
+                    ["id"] = id,
+                    ["enabled"] = normalized[id].Length > 0 || (before is not null && Flag(before, "enabled")),
+                    ["baseUrl"] = before is null ? "" : Text(before, "baseUrl"),
+                });
+            }
+            o["providers"] = list;
+            o["syncKeys"] = syncKeys;
+        });
+        foreach (var (id, key) in normalized) secrets.Put("ratings." + id, key);
+    }
+
+    public ParentalConfig Parental()
+    {
+        var o = Read(SettingsSection.Parental);
+        var age = o["maxAge"] is JsonValue v && v.TryGetValue<int>(out var a) && a is 7 or 12 or 16 ? a : 12;
+        return new ParentalConfig(Flag(o, "enabled"), age, Text(o, "pinHash"), Flag(o, "blockUnrated"));
+    }
+
+    /// <summary>Turns kids mode on with a new 4-digit PIN; every engine list is filtered from now on.</summary>
+    public void EnableParental(int maxAge, string pin, bool blockUnrated)
+    {
+        pin = pin.Trim();
+        if (pin.Length != 4 || !pin.All(char.IsAsciiDigit)) throw new ArgumentException("PIN 要 4 位数字");
+        Write(new ParentalConfig(true, maxAge, VioraEngineMethods.ParentalHashPin(pin, deviceId), blockUnrated));
+    }
+
+    /// <summary>Leaves kids mode; false when the PIN is wrong.</summary>
+    public bool DisableParental(string pin)
+    {
+        var current = Parental();
+        if (current.Enabled && !VioraEngineMethods.ParentalCheckPin(current, pin, deviceId)) return false;
+        Write(current with { Enabled = false });
+        return true;
+    }
+
+    private void Write(ParentalConfig config)
+    {
+        Edit(SettingsSection.Parental, o =>
+        {
+            o["enabled"] = config.Enabled;
+            o["maxAge"] = config.MaxAge;
+            o["pinHash"] = config.PinHash;
+            o["blockUnrated"] = config.BlockUnrated;
+        });
+        VioraEngineMethods.SetParental(config);
+    }
+
+    /// <summary>Applies the saved kids mode to the engine; once at start.</summary>
+    public void ApplyParental() => VioraEngineMethods.SetParental(Parental());
+}

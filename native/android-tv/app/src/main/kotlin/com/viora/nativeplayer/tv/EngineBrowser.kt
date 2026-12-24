@@ -91,7 +91,10 @@ internal class EngineBrowser(
         userAgent = "Viora/$appVersion (Android TV)",
     )
     @Volatile private var account: ServerAccount? = null
-    val userAgent: String get() = identity.userAgent
+    /** Proxy, UA, TMDB, subtitles, ratings, kids mode: the stable app's settings, kept in the engine. */
+    val settings = EngineSettings(store, secrets, store.deviceId()).also { it.applyParental() }
+    /** For the player: the user's own UA from 设置, else Viora's. */
+    val userAgent: String get() = settings.userAgent.ifEmpty { identity.userAgent }
 
     /** The store id of the signed-in server. */
     @Volatile var serverId: String? = null

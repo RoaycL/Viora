@@ -15,6 +15,7 @@ using var listener = new HttpListener();
 listener.Prefixes.Add(address + "/");
 listener.Start();
 var seen = new List<string>();
+string? cloud = null;
 _ = Task.Run(async () =>
 {
     while (listener.IsListening)
@@ -27,7 +28,19 @@ _ = Task.Run(async () =>
         var body = await reader.ReadToEndAsync();
         object? reply = null;
         var status = 200;
-        if (path == "/emby/Users/AuthenticateByName")
+        if (path == "/dav/Viora/" && ctx.Request.HttpMethod == "MKCOL") status = 201;
+        else if (path == "/dav/Viora/config.json" && ctx.Request.HttpMethod == "PUT") { cloud = body; status = 201; }
+        else if (path == "/dav/Viora/config.json" && ctx.Request.HttpMethod == "GET")
+        {
+            if (cloud is null) status = 404;
+            else
+            {
+                var bytes = System.Text.Encoding.UTF8.GetBytes(cloud);
+                ctx.Response.ContentType = "application/json";
+                await ctx.Response.OutputStream.WriteAsync(bytes);
+            }
+        }
+        else if (path == "/emby/Users/AuthenticateByName")
         {
             var pw = JsonDocument.Parse(body).RootElement.GetProperty("Pw").GetString();
             if (pw == "secret-pw") reply = new { AccessToken = "tok-1", User = new { Id = "u1" } };
@@ -105,6 +118,41 @@ try
         lock (seen) Check(seen.Contains("POST /emby/Users/AuthenticateByName"), "password sign-in after expiry");
         trial.ForgetCurrent();
         Check(await trial.Resume() is null, "forgotten: nothing to resume");
+    }
+
+    // Settings live in the engine, keys in the vault; kids mode filters lists.
+    var vaultA = new MemoryVault();
+    var dav = new WebDavConfig($"{address}/dav", "Viora/config.json", "", "", "口令");
+    using (var a = new EngineTrialSession(Path.Combine(dir.FullName, "a.sqlite"), "0.2.0", "A", vaultA))
+    {
+        a.Settings.Tmdb = new TmdbSettings(" tmdb-key ", true);
+        a.Settings.SaveRatings(new Dictionary<string, string> { ["omdb"] = "https://www.omdbapi.com/?apikey=abcd1234" }, false);
+        Check(vaultA.Get("tmdb.apiKey") == "tmdb-key" && vaultA.Get("ratings.omdb") == "abcd1234", "keys in the vault, normalized");
+        await a.SignIn(ServerKind.Emby, address, "alice", "secret-pw");
+        try
+        {
+            a.Settings.EnableParental(12, "1234", blockUnrated: true);
+            Check((await a.Items("lib")).Length == 0, "kids mode hides unrated titles");
+            Check(!a.Settings.DisableParental("0000") && a.Settings.DisableParental("1234"), "kids mode needs the PIN to leave");
+            Check((await a.Items("lib")).Length == 1, "titles back after kids mode");
+        }
+        finally { a.Settings.DisableParental("1234"); }
+        Check((await a.Sync(dav)).Action == SyncAction.Created, "first WebDAV sync uploads");
+    }
+    Check(cloud is not null && !cloud.Contains("tmdb-key") && !cloud.Contains("secret-pw"), "cloud file is encrypted");
+    var vaultB = new MemoryVault();
+    using (var b = new EngineTrialSession(Path.Combine(dir.FullName, "b.sqlite"), "0.2.0", "B", vaultB))
+    {
+        var outcome = await b.Sync(dav);
+        Check(outcome.Action == SyncAction.Merged, "second device merges");
+        Check(b.Settings.Tmdb == new TmdbSettings("tmdb-key", true), "TMDB key and switch arrive");
+        Check(b.LastServer() is null && vaultB.Keys().Any(k => k.StartsWith("pw.") && vaultB.Get(k) == "secret-pw"), "server password arrives in the vault");
+        Check((await b.Sync(dav)).Action == SyncAction.Unchanged, "nothing left to sync");
+    }
+    foreach (var file in dir.EnumerateFiles())
+    {
+        var text = System.Text.Encoding.UTF8.GetString(File.ReadAllBytes(file.FullName));
+        Check(!text.Contains("tmdb-key") && !text.Contains("abcd1234"), $"no key in {file.Name}");
     }
     Console.WriteLine("Windows engine trial test passed");
 }

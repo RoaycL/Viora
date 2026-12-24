@@ -116,6 +116,10 @@ class EngineBrowseActivity : ComponentActivity() {
         )
         setContentView(layout())
         chooseKind(kind)
+        if (mode == Mode.SETTINGS) {
+            openSettings()
+            return
+        }
         browser.lastServer()?.let { saved ->
             chooseKind(saved.kind)
             address.setText(saved.address)
@@ -671,7 +675,7 @@ class EngineBrowseActivity : ComponentActivity() {
         heading.text = if (found.isEmpty()) "这个账号没有可见的媒体库" else "选择左侧的媒体库"
         libraryList.requestFocus()
         when (mode) {
-            Mode.LIBRARY -> Unit
+            Mode.LIBRARY, Mode.SETTINGS -> Unit
             Mode.HISTORY -> loadMode("观看记录") { browser.history() }
             Mode.FAVORITES -> loadMode("收藏") { browser.favorites() }
             Mode.SEARCH -> {
@@ -796,6 +800,7 @@ class EngineBrowseActivity : ComponentActivity() {
                 Mode.HISTORY -> "观看记录"
                 Mode.FAVORITES -> "收藏"
                 Mode.SEARCH -> "搜索"
+                Mode.SETTINGS -> "设置"
             }
             textSize = 24f
             setTextColor(Color.WHITE)
@@ -896,7 +901,130 @@ class EngineBrowseActivity : ComponentActivity() {
         })
     }
 
-    enum class Mode { LIBRARY, HISTORY, FAVORITES, SEARCH }
+    enum class Mode { LIBRARY, HISTORY, FAVORITES, SEARCH, SETTINGS }
+
+    // ---- 设置（Mode.SETTINGS）: one dialog per section; leaving the list closes the page. ----
+
+    private fun dp(value: Int) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
+
+    private fun input(hint: String, value: String, secret: Boolean = false) = EditText(this).apply {
+        this.hint = hint
+        setText(value)
+        isSingleLine = true
+        inputType = if (secret) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD else InputType.TYPE_CLASS_TEXT
+        imeOptions = EditorInfo.IME_ACTION_NEXT or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+    }
+
+    private fun column(vararg views: View) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(24), dp(8), dp(24), 0)
+        for (view in views) addView(view)
+    }
+
+    private fun form(title: String, body: View, save: () -> String?) {
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(body)
+            .setPositiveButton("保存") { _, _ ->
+                val message = try {
+                    save() ?: "已保存"
+                } catch (failure: Exception) {
+                    EngineBrowser.describe(failure)
+                }
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                openSettings()
+            }
+            .setNegativeButton("取消") { _, _ -> openSettings() }
+            .setOnCancelListener { openSettings() }
+            .show()
+    }
+
+    private fun openSettings() {
+        val settings = browser.settings
+        val kids = settings.parental()
+        val sections = listOf(
+            "反向代理" to ::editProxy,
+            "播放 User-Agent" to ::editUserAgent,
+            "TMDB" to ::editTmdb,
+            "在线字幕（OpenSubtitles / 射手网）" to ::editSubtitles,
+            "外部评分（OMDb / Trakt / MDBList）" to ::editRatings,
+            (if (kids.enabled) "儿童模式（已开启，${kids.maxAge} 岁以下）" else "儿童模式") to ::editParental,
+            "弹幕" to ::openDanmaku,
+            "WebDAV 同步" to ::openWebDav,
+        )
+        AlertDialog.Builder(this)
+            .setTitle("设置（和稳定版相同的设置，WebDAV 同步会带上）")
+            .setItems(sections.map { it.first }.toTypedArray()) { _, which -> sections[which].second() }
+            .setOnCancelListener { finish() }
+            .setNegativeButton("关闭") { _, _ -> finish() }
+            .show()
+    }
+
+    private fun editProxy() {
+        val base = input("完整地址，例如 https://proxy.example.com/proxy/（留空不用）", browser.settings.proxyBase)
+        form("反向代理", column(base)) { browser.settings.proxyBase = base.text.toString(); null }
+    }
+
+    private fun editUserAgent() {
+        val ua = input("留空用 Viora 自己的", browser.settings.userAgent)
+        form("播放 User-Agent", column(ua)) { browser.settings.userAgent = ua.text.toString(); null }
+    }
+
+    private fun editTmdb() {
+        val current = browser.settings.tmdb
+        val key = input("TMDB API Key（v3 或 v4 读访问令牌；留空用内置的）", current.apiKey, secret = true)
+        val proxy = CheckBox(this).apply { text = "通过反向代理访问 TMDB"; isChecked = current.useProxy }
+        form("TMDB", column(key, proxy)) {
+            browser.settings.tmdb = EngineSettings.Tmdb(key.text.toString(), proxy.isChecked)
+            null
+        }
+    }
+
+    private fun editSubtitles() {
+        val current = browser.settings.subtitles
+        val user = input("OpenSubtitles 用户名", current.osUsername)
+        val pass = input("OpenSubtitles 密码", current.osPassword, secret = true)
+        val assrt = input("射手网 token", current.assrtToken, secret = true)
+        form("在线字幕", column(user, pass, assrt)) {
+            browser.settings.subtitles = EngineSettings.Subtitles(user.text.toString(), pass.text.toString(), assrt.text.toString())
+            null
+        }
+    }
+
+    private fun editRatings() {
+        val keys = browser.settings.ratingKeys()
+        val fields = EngineSettings.RATING_IDS.map { (id, _) ->
+            id to input("${id.uppercase()} Key（留空用内置的）", keys[id].orEmpty(), secret = true)
+        }
+        val sync = CheckBox(this).apply { text = "同步时带上这些 Key"; isChecked = browser.settings.ratingsSyncKeys() }
+        form("外部评分", column(*fields.map { it.second }.toTypedArray(), sync)) {
+            browser.settings.saveRatings(fields.associate { (id, field) -> id to field.text.toString() }, sync.isChecked)
+            null
+        }
+    }
+
+    private fun editParental() {
+        val settings = browser.settings
+        val current = settings.parental()
+        if (current.enabled) {
+            val pin = input("输入 4 位 PIN 退出儿童模式", "", secret = true)
+            form("退出儿童模式", column(pin)) {
+                if (settings.disableParental(pin.text.toString())) "已退出儿童模式" else "PIN 不对，儿童模式仍然开启"
+            }
+            return
+        }
+        val ages = listOf(7, 12, 16)
+        val age = android.widget.Spinner(this).apply {
+            adapter = ArrayAdapter(this@EngineBrowseActivity, android.R.layout.simple_spinner_dropdown_item, ages.map { "$it 岁以下" })
+            setSelection(ages.indexOf(current.maxAge).coerceAtLeast(0))
+        }
+        val unrated = CheckBox(this).apply { text = "没有分级的片子也隐藏"; isChecked = current.blockUnrated }
+        val pin = input("设一个 4 位 PIN（退出时要输入）", "", secret = true)
+        form("开启儿童模式", column(age, unrated, pin)) {
+            settings.enableParental(ages[age.selectedItemPosition], pin.text.toString(), unrated.isChecked)
+            "儿童模式已开启"
+        }
+    }
 
     companion object {
         /** Intent extra: a [Mode] name; 资源库 when missing. */

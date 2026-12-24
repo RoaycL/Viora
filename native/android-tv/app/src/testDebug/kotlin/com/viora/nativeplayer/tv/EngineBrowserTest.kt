@@ -177,6 +177,37 @@ class EngineBrowserTest {
     }
 
     @Test
+    fun settingsKeepSecretsInTheVaultAndKidsModeFiltersLists() = runBlocking {
+        val vault = MemoryVault()
+        browser(vault = vault).use { browser ->
+            val settings = browser.settings
+            settings.tmdb = EngineSettings.Tmdb(" tmdb-key ", true)
+            settings.proxyBase = "https://proxy.example/p/"
+            settings.saveRatings(mapOf("omdb" to "https://www.omdbapi.com/?i=tt1&apikey=abcd1234"), syncKeys = false)
+            assertEquals("tmdb-key", vault.get("tmdb.apiKey"))
+            assertEquals("abcd1234", vault.get("ratings.omdb"))
+            assertEquals(EngineSettings.Tmdb("tmdb-key", true), settings.tmdb)
+            assertEquals("https://proxy.example/p/", settings.proxyBase)
+
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            try {
+                settings.enableParental(12, "1234", blockUnrated = true)
+                assertEquals(emptyList<String>(), browser.items("lib1").map { it.id }) // neither title is rated
+                assertFalse(settings.disableParental("0000"))
+                assertTrue(settings.disableParental("1234"))
+                assertEquals(listOf("m1", "s1"), browser.items("lib1").map { it.id })
+            } finally {
+                settings.disableParental("1234")
+            }
+        }
+        for (file in dir.listFiles().orEmpty()) {
+            for (secret in listOf("tmdb-key", "abcd1234")) {
+                assertFalse("$secret in ${file.name}", file.readBytes().containsSlice(secret.toByteArray()))
+            }
+        }
+    }
+
+    @Test
     fun historyFavoritesAndSearchForTheShellTabs() = runBlocking {
         browser().use { browser ->
             browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")

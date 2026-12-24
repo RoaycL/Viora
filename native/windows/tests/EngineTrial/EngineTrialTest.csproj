@@ -13,5 +13,6 @@
   <ItemGroup>
     <Compile Include="$(BindingsDir)/*.cs" />
     <Compile Include="../../EngineTrial/EngineTrialSession.cs" />
+    <Compile Include="../../EngineTrial/EngineSettings.cs" />
   </ItemGroup>
 </Project>

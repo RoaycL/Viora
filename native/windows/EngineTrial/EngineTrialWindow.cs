@@ -50,10 +50,22 @@ internal sealed class CredentialVault : ISecretVault
             System.Diagnostics.Debug.WriteLine($"engine trial vault: could not save {key} (0x{e.HResult:X8})");
         }
     }
+
+    public IReadOnlyCollection<string> Keys()
+    {
+        try
+        {
+            return _vault.FindAllByResource(Resource).Select(c => c.UserName).ToArray();
+        }
+        catch (Exception)
+        {
+            return []; // FindAllByResource throws when nothing is saved
+        }
+    }
 }
 
 /// <summary>What the window shows after sign-in, besides the libraries.</summary>
-internal enum EngineMode { Library, History, Favorites, Search }
+internal enum EngineMode { Library, History, Favorites, Search, Settings }
 
 internal sealed class EngineTrialWindow : Window
 {
@@ -74,6 +86,8 @@ internal sealed class EngineTrialWindow : Window
     private readonly TextBlock _heading = new() { FontSize = 22, TextWrapping = TextWrapping.Wrap };
     private readonly ListView _itemList = new() { SelectionMode = ListViewSelectionMode.None, IsItemClickEnabled = true };
     private readonly Button _back = new() { Content = "返回" };
+    private readonly Button _sync = new() { Content = "WebDAV 同步" };
+    private readonly ListView _settingsList = new() { SelectionMode = ListViewSelectionMode.None, IsItemClickEnabled = true, Visibility = Visibility.Collapsed };
     private readonly TextBox _searchBox = new() { Header = "搜索", PlaceholderText = "片名、拼音或首字母，回车搜索", Visibility = Visibility.Collapsed };
     private readonly EngineMode _mode;
     /// <summary>The history / favorites / search list, to come back to from a series.</summary>
@@ -106,6 +120,7 @@ internal sealed class EngineTrialWindow : Window
             EngineMode.History => "Viora · 观看记录",
             EngineMode.Favorites => "Viora · 收藏",
             EngineMode.Search => "Viora · 搜索",
+            EngineMode.Settings => "Viora · 设置",
             _ => "Viora · 媒体服务器",
         };
         var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Viora", "engine-trial");
@@ -124,7 +139,8 @@ internal sealed class EngineTrialWindow : Window
             _trial.Dispose();
         };
 
-        if (_trial.LastServer() is { } saved)
+        if (mode == EngineMode.Settings) ShowSettings();
+        else if (_trial.LastServer() is { } saved)
         {
             _kind.SelectedIndex = Math.Max(0, Array.FindIndex(Kinds, k => k.Kind == saved.Kind));
             _address.Text = saved.Address;
@@ -159,6 +175,12 @@ internal sealed class EngineTrialWindow : Window
             if (i >= 0 && i < _shown.Length) _ = Choose(_shown[i]);
         };
         _back.Click += (_, _) => Back();
+        _sync.Click += (_, _) => _ = EditWebDav();
+        _settingsList.ItemClick += (_, e) =>
+        {
+            var i = _settingsList.Items.IndexOf(e.ClickedItem);
+            if (i >= 0) _ = OpenSetting(i);
+        };
         _searchBox.KeyDown += (_, e) =>
         {
             if (e.Key != Windows.System.VirtualKey.Enter) return;
@@ -172,7 +194,7 @@ internal sealed class EngineTrialWindow : Window
                      new TextBlock { Text = "Rust 引擎负责联网和数据，这个窗口只画界面。密码存在 Windows 凭据管理器，不进引擎数据库；下次打开自动登录。", TextWrapping = TextWrapping.Wrap, Opacity = 0.8 },
                      _searchBox,
                      _kind, _address, _username, _password,
-                     new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { _signIn, _forget } },
+                     new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { _signIn, _forget, _sync } },
                      _status,
                      new TextBlock { Text = "媒体库", FontSize = 18, Margin = new Thickness(0, 12, 0, 0) },
                  })
@@ -188,6 +210,8 @@ internal sealed class EngineTrialWindow : Window
         right.Children.Add(header);
         Grid.SetRow(_itemList, 1);
         right.Children.Add(_itemList);
+        Grid.SetRow(_settingsList, 1);
+        right.Children.Add(_settingsList);
 
         var browse = new Grid
         {
@@ -345,6 +369,130 @@ internal sealed class EngineTrialWindow : Window
         _heading.Text = _series is { } s ? s.Name : _library?.Name ?? "";
         StartPlayer(playback);
     }, _heading);
+
+    // ---- 设置（EngineMode.Settings）: the stable app's sections, one dialog each. ----
+
+    private static readonly string[] SettingNames =
+        ["反向代理", "播放 User-Agent", "TMDB", "在线字幕（OpenSubtitles / 射手网）", "外部评分（OMDb / Trakt / MDBList）", "儿童模式", "WebDAV 同步"];
+
+    private void ShowSettings()
+    {
+        _itemList.Visibility = Visibility.Collapsed;
+        _settingsList.Visibility = Visibility.Visible;
+        var kids = _trial.Settings.Parental();
+        _settingsList.ItemsSource = SettingNames
+            .Select(n => n == "儿童模式" && kids.Enabled ? $"儿童模式（已开启，{kids.MaxAge} 岁以下）" : n).ToList();
+        _heading.Text = "设置（和稳定版相同，WebDAV 同步会带上；密码和 Key 存在 Windows 凭据管理器）";
+    }
+
+    private static TextBox Field(string header, string value) => new() { Header = header, Text = value };
+    private static PasswordBox Secret(string header, string value) => new() { Header = header, Password = value };
+
+    private async Task<bool> Ask(string title, params UIElement[] fields)
+    {
+        var panel = new StackPanel { Spacing = 12, MinWidth = 420 };
+        foreach (var f in fields) panel.Children.Add(f);
+        var dialog = new ContentDialog
+        {
+            Title = title, Content = panel, PrimaryButtonText = "保存", CloseButtonText = "取消", XamlRoot = Content.XamlRoot,
+        };
+        return await dialog.ShowAsync() == ContentDialogResult.Primary;
+    }
+
+    private async Task OpenSetting(int index)
+    {
+        var settings = _trial.Settings;
+        try
+        {
+            switch (index)
+            {
+                case 0:
+                {
+                    var url = Field("完整地址，例如 https://proxy.example.com/proxy/（留空不用）", settings.ProxyBase);
+                    if (await Ask("反向代理", url)) settings.ProxyBase = url.Text;
+                    break;
+                }
+                case 1:
+                {
+                    var ua = Field("留空用 Viora 自己的", settings.UserAgent);
+                    if (await Ask("播放 User-Agent", ua)) settings.UserAgent = ua.Text;
+                    break;
+                }
+                case 2:
+                {
+                    var current = settings.Tmdb;
+                    var key = Secret("TMDB API Key（v3 或 v4 读访问令牌；留空用内置的）", current.ApiKey);
+                    var proxy = new CheckBox { Content = "通过反向代理访问 TMDB", IsChecked = current.UseProxy };
+                    if (await Ask("TMDB", key, proxy)) settings.Tmdb = new TmdbSettings(key.Password, proxy.IsChecked == true);
+                    break;
+                }
+                case 3:
+                {
+                    var current = settings.Subtitles;
+                    var user = Field("OpenSubtitles 用户名", current.OsUsername);
+                    var pass = Secret("OpenSubtitles 密码", current.OsPassword);
+                    var assrt = Secret("射手网 token", current.AssrtToken);
+                    if (await Ask("在线字幕", user, pass, assrt)) settings.Subtitles = new SubtitleSettings(user.Text, pass.Password, assrt.Password);
+                    break;
+                }
+                case 4:
+                {
+                    var keys = settings.RatingKeys();
+                    var boxes = EngineSettings.RatingIds.Select(r => (r.Id, Box: Secret($"{r.Id.ToUpperInvariant()} Key（留空用内置的）", keys[r.Id]))).ToList();
+                    var sync = new CheckBox { Content = "同步时带上这些 Key", IsChecked = settings.RatingsSyncKeys() };
+                    var fields = boxes.Select(b => (UIElement)b.Box).Append(sync).ToArray();
+                    if (await Ask("外部评分", fields))
+                        settings.SaveRatings(boxes.ToDictionary(b => b.Id, b => b.Box.Password), sync.IsChecked == true);
+                    break;
+                }
+                case 5:
+                {
+                    var kids = settings.Parental();
+                    if (kids.Enabled)
+                    {
+                        var pin = Secret("输入 4 位 PIN 退出儿童模式", "");
+                        if (await Ask("退出儿童模式", pin))
+                            _heading.Text = settings.DisableParental(pin.Password) ? "已退出儿童模式" : "PIN 不对，儿童模式仍然开启";
+                    }
+                    else
+                    {
+                        int[] ages = [7, 12, 16];
+                        var age = new ComboBox { Header = "允许的年龄分级", ItemsSource = ages.Select(a => $"{a} 岁以下").ToList(),
+                            SelectedIndex = Math.Max(0, Array.IndexOf(ages, kids.MaxAge)) };
+                        var unrated = new CheckBox { Content = "没有分级的片子也隐藏", IsChecked = kids.BlockUnrated };
+                        var pin = Secret("设一个 4 位 PIN（退出时要输入）", "");
+                        if (await Ask("开启儿童模式", age, unrated, pin))
+                            settings.EnableParental(ages[Math.Max(0, age.SelectedIndex)], pin.Password, unrated.IsChecked == true);
+                    }
+                    break;
+                }
+                default:
+                    await EditWebDav();
+                    break;
+            }
+        }
+        catch (Exception e)
+        {
+            _heading.Text = EngineTrialSession.Describe(e);
+        }
+        if (_mode == EngineMode.Settings) ShowSettings();
+    }
+
+    private async Task EditWebDav()
+    {
+        var current = _trial.WebDav();
+        var url = Field("WebDAV 地址，例如 https://dav.jianguoyun.com/dav/", current.Url);
+        var path = Field("文件路径", current.Path);
+        var user = Field("WebDAV 用户名", current.Username);
+        var pass = Secret("WebDAV 密码（应用密码）", current.Password);
+        var phrase = Secret("加密口令（和其他设备一致；不加密就留空）", current.Passphrase);
+        if (!await Ask("WebDAV 同步（服务器和设置）", url, path, user, pass, phrase)) return;
+        await Run("正在同步…", async () =>
+        {
+            var outcome = await _trial.Sync(new WebDavConfig(url.Text, path.Text, user.Text, pass.Password, phrase.Password));
+            _status.Text = EngineTrialSession.Describe(outcome);
+        });
+    }
 
     private static string VersionCaption(MediaSource source)
     {

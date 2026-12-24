@@ -16,6 +16,7 @@ internal sealed partial class ShellWindow
         ShellPage.History => EngineMode.History,
         ShellPage.Favorites => EngineMode.Favorites,
         ShellPage.Search => EngineMode.Search,
+        ShellPage.Settings => EngineMode.Settings,
         _ => null,
     };
 
@@ -29,6 +30,7 @@ internal sealed partial class ShellWindow
                 EngineMode.History => "服务器观看记录（继续观看和最近播放）",
                 EngineMode.Favorites => "服务器上的收藏",
                 EngineMode.Search => "搜索服务器上的片子",
+                EngineMode.Settings => "服务器相关设置（反代、TMDB、字幕、评分、儿童模式、WebDAV 同步）",
                 _ => "媒体服务器（Emby / Jellyfin / Plex / 飞牛）",
             },
             FontFamily = BodyFont,

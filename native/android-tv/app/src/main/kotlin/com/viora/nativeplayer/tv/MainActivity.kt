@@ -523,7 +523,8 @@ class MainActivity : ComponentActivity() {
             TvShellPage.HISTORY -> EngineBrowseActivity.Mode.HISTORY.takeUnless { fixture }
             TvShellPage.FAVORITES -> EngineBrowseActivity.Mode.FAVORITES.takeUnless { fixture }
             TvShellPage.SEARCH -> EngineBrowseActivity.Mode.SEARCH.takeUnless { fixture }
-            TvShellPage.DOWNLOADS, TvShellPage.SETTINGS -> null
+            TvShellPage.SETTINGS -> EngineBrowseActivity.Mode.SETTINGS
+            TvShellPage.DOWNLOADS -> null
         }
     }
 
@@ -534,6 +535,7 @@ class MainActivity : ComponentActivity() {
             EngineBrowseActivity.Mode.HISTORY -> R.string.engine_entry_history
             EngineBrowseActivity.Mode.FAVORITES -> R.string.engine_entry_favorites
             EngineBrowseActivity.Mode.SEARCH -> R.string.engine_entry_search
+            EngineBrowseActivity.Mode.SETTINGS -> R.string.engine_entry_settings
             else -> R.string.engine_entry_servers
         })
     }

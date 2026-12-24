@@ -19,6 +19,9 @@ internal interface ISecretVault
 
     /// <summary>Null or empty removes the entry.</summary>
     void Put(string key, string? value);
+
+    /// <summary>Names of the saved entries (never the values).</summary>
+    IReadOnlyCollection<string> Keys();
 }
 
 internal sealed class MemoryVault : ISecretVault
@@ -37,6 +40,11 @@ internal sealed class MemoryVault : ISecretVault
             if (string.IsNullOrEmpty(value)) _values.Remove(key);
             else _values[key] = value;
         }
+    }
+
+    public IReadOnlyCollection<string> Keys()
+    {
+        lock (_values) return _values.Keys.ToArray();
     }
 }
 
@@ -68,10 +76,17 @@ internal sealed class EngineTrialSession : IDisposable
 
     public string? ServerId { get; private set; }
 
+    /// <summary>Proxy, UA, TMDB, subtitles, ratings, kids mode: the stable app's settings, in the engine.</summary>
+    public EngineSettings Settings { get; }
+    private readonly string _deviceName;
+
     public EngineTrialSession(string storePath, string appVersion, string deviceName, ISecretVault secrets)
     {
         _store = Store.Open(storePath);
         _secrets = secrets;
+        _deviceName = deviceName;
+        Settings = new EngineSettings(_store, secrets, _store.DeviceId());
+        Settings.ApplyParental();
         _identity = new ClientIdentity(
             ClientName: "Viora Windows", DeviceName: deviceName, InstallId: _store.DeviceId(),
             AppVersion: appVersion, UserAgent: $"Viora/{appVersion} (Windows)");
@@ -174,6 +189,84 @@ internal sealed class EngineTrialSession : IDisposable
     private ServerAccount Account => _account ?? throw new InvalidOperationException("Sign in first.");
 
     public Task<MediaItem[]> Items(string libraryId) => Account.LibraryItems(libraryId);
+
+    /// <summary>The WebDAV form as last used; password and passphrase come from the vault.</summary>
+    public WebDavConfig WebDav()
+    {
+        var o = Settings.Read(SettingsSection.Webdav);
+        string Text(string key, string fallback = "") =>
+            o[key] is JsonValue v && v.TryGetValue<string>(out var t) && t.Length > 0 ? t : fallback;
+        return new WebDavConfig(Text("url"), Text("path", "Viora/viora-config.json"), Text("username"),
+            _secrets.Get("webdav.password") ?? "", _secrets.Get("webdav.passphrase") ?? "");
+    }
+
+    /// <summary>One WebDAV sync of servers and every settings section (the stable app's cloud file).</summary>
+    public async Task<SyncOutcome> Sync(WebDavConfig config, SyncMode mode = SyncMode.Auto)
+    {
+        // Saved first: the WebDAV section is part of what syncs, so the next run sees no change.
+        var o = Settings.Read(SettingsSection.Webdav);
+        o["url"] = config.Url.Trim();
+        o["path"] = config.Path.Trim();
+        o["username"] = config.Username.Trim();
+        VioraEngineMethods.SettingsSet(_store, SettingsSection.Webdav, o.ToJsonString());
+        _secrets.Put("webdav.password", config.Password);
+        _secrets.Put("webdav.passphrase", config.Passphrase);
+        return await VioraEngineMethods.WebdavSync(_store, config, new Host(this), mode);
+    }
+
+    /// <summary>The vault as the sync sees it: server.&lt;id&gt; passwords and the shared keys.</summary>
+    private Dictionary<string, string> SyncSecrets()
+    {
+        var map = new Dictionary<string, string>();
+        foreach (var key in _secrets.Keys())
+        {
+            if (key.StartsWith(SessionKey, StringComparison.Ordinal)) continue;
+            if (_secrets.Get(key) is not { } value) continue;
+            map[key.StartsWith(Pw, StringComparison.Ordinal) ? "server." + key[Pw.Length..] : key] = value;
+        }
+        return map;
+    }
+
+    private sealed class Host(EngineTrialSession session) : SyncHost
+    {
+        public string Payload() => VioraEngineMethods.SyncBuildPayload(session._store, Enum.GetValues<SyncSection>(),
+            session.SyncSecrets(), $"Windows · {session._deviceName}");
+
+        public string Apply(string remote, bool replaceServers)
+        {
+            var applied = VioraEngineMethods.SyncApplyPayload(session._store, remote, session.SyncSecrets(), replaceServers);
+            if (applied.Servers is { } merge)
+            {
+                // A new password makes the old session useless: sign in with the new one next time.
+                foreach (var credential in merge.Credentials)
+                {
+                    session._secrets.Put(Pw + credential.ServerId, credential.Password);
+                    session._secrets.Put(SessionKey + credential.ServerId, null);
+                }
+                foreach (var id in merge.RemovedIds)
+                {
+                    session._secrets.Put(Pw + id, null);
+                    session._secrets.Put(SessionKey + id, null);
+                }
+            }
+            foreach (var (key, value) in applied.Secrets)
+                session._secrets.Put(key.StartsWith("server.", StringComparison.Ordinal) ? Pw + key["server.".Length..] : key, value);
+            return applied.Summary.Length > 0 ? applied.Summary : "没有变化";
+        }
+    }
+
+    public static string Describe(SyncOutcome outcome)
+    {
+        var where = outcome.From is { } from ? $"云端（{from}）" : "云端";
+        return outcome.Action switch
+        {
+            SyncAction.Unchanged => "已是最新",
+            SyncAction.Created => "云端还没有配置，已上传本机的服务器和设置",
+            SyncAction.Uploaded => "已上传本机的修改",
+            SyncAction.Downloaded => $"已从{where}下载：{outcome.Applied}",
+            _ => $"已合并{where}的配置并上传：{outcome.Applied}",
+        };
+    }
 
     /// <summary>继续观看 first, then what was played recently, without repeats.</summary>
     public async Task<MediaItem[]> History()
