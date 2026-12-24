@@ -372,6 +372,74 @@ impl EmbyClient {
         Ok(items)
     }
 
+    /// 「最近看过」: watched films and episodes, last played first (one page).
+    pub async fn recently_played(&self, limit: i32) -> Result<Vec<MediaItem>, Error> {
+        let path = format!("/Users/{}/Items", encode(self.user_id()?));
+        let mut query = vec![
+            ("Recursive", "true".to_owned()),
+            ("IncludeItemTypes", "Movie,Episode".to_owned()),
+            ("Filters", "IsPlayed".to_owned()),
+            ("SortBy", "DatePlayed".to_owned()),
+            ("SortOrder", "Descending".to_owned()),
+            ("Limit", limit.clamp(1, 200).to_string()),
+            ("Fields", self.fields()),
+        ];
+        query.extend(Self::image_query());
+        let (items, total) = self.item_list(&path, &query).await?;
+        if items.is_empty() && total.unwrap_or(0) > 0 {
+            return Err(Error::InvalidResponse(String::new()));
+        }
+        Ok(items)
+    }
+
+    /// Every favorite film and series, complete or an error: a list cut
+    /// short (total changed, a repeated item) must not replace a good one.
+    pub async fn favorites(&self) -> Result<Vec<MediaItem>, Error> {
+        let path = format!("/Users/{}/Items", encode(self.user_id()?));
+        let mut out: Vec<MediaItem> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut expected: Option<i32> = None;
+        loop {
+            let mut query = vec![
+                ("Recursive", "true".to_owned()),
+                ("IncludeItemTypes", "Movie,Series".to_owned()),
+                ("Filters", "IsFavorite".to_owned()),
+                ("SortBy", "SortName".to_owned()),
+                ("SortOrder", "Ascending".to_owned()),
+                ("StartIndex", out.len().to_string()),
+                ("Limit", "200".to_owned()),
+                ("Fields", self.fields()),
+            ];
+            query.extend(Self::image_query());
+            let (items, total) = self.item_list(&path, &query).await?;
+            if let Some(t) = total {
+                if expected.is_some_and(|e| e != t) {
+                    return Err(Error::InvalidResponse(
+                        "favorites changed while reading".into(),
+                    ));
+                }
+                expected = Some(t);
+            }
+            if items.is_empty() {
+                return match expected {
+                    Some(t) if t as usize != out.len() => {
+                        Err(Error::InvalidResponse("favorites ended early".into()))
+                    }
+                    _ => Ok(out),
+                };
+            }
+            for it in items {
+                if !seen.insert(it.id.clone()) {
+                    return Err(Error::InvalidResponse("favorites repeated an item".into()));
+                }
+                out.push(it);
+            }
+            if expected.is_some_and(|t| out.len() >= t as usize) {
+                return Ok(out);
+            }
+        }
+    }
+
     /// Recently added, optionally within one library.
     pub async fn latest(
         &self,

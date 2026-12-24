@@ -82,6 +82,24 @@ pub struct ServerAccount {
 }
 
 impl ServerAccount {
+    /// Key for kids-mode memory of series ratings (one per account object).
+    fn scope(&self) -> String {
+        format!("{:p}", self)
+    }
+
+    fn kids(&self, items: Vec<MediaItem>) -> Vec<MediaItem> {
+        crate::parental::filter(&self.scope(), items)
+    }
+
+    /// The whole library without kids-mode filtering: the index keeps every
+    /// title and filters when it is read.
+    pub(crate) async fn library_items_unfiltered(
+        &self,
+        library_id: &str,
+    ) -> Result<Vec<MediaItem>, Error> {
+        dispatch!(&*self.client.read().await, "library_items", c => c.library_items(library_id).await)
+    }
+
     /// Index sync: items saved since `since_ms` across the account, or None
     /// when the provider can't filter by date (then sync reads every library).
     pub(crate) async fn changed_since(
@@ -172,11 +190,13 @@ impl ServerAccount {
     pub async fn library_items(&self, library_id: String) -> Result<Vec<MediaItem>, Error> {
         id_arg("library_id", &library_id)?;
         dispatch!(&*self.client.read().await, "library_items", c => c.library_items(&library_id).await)
+            .map(|v| self.kids(v))
     }
 
     pub async fn resume(&self, limit: i32) -> Result<Vec<MediaItem>, Error> {
         limit_arg(limit)?;
         dispatch!(&*self.client.read().await, "resume", c => c.resume(limit).await)
+            .map(|v| self.kids(v))
     }
 
     pub async fn latest(
@@ -189,6 +209,25 @@ impl ServerAccount {
             id_arg("library_id", id)?;
         }
         dispatch!(&*self.client.read().await, "latest", c => c.latest(library_id.as_deref(), limit).await)
+            .map(|v| self.kids(v))
+    }
+
+    /// 「最近看过」: watched films and episodes, last played first.
+    pub async fn recently_played(&self, limit: i32) -> Result<Vec<MediaItem>, Error> {
+        limit_arg(limit)?;
+        dispatch!(&*self.client.read().await, "recently_played", c => c.recently_played(limit).await)
+            .map(|v| self.kids(v))
+    }
+
+    /// Every favorite, complete or an error. Plex servers have none (empty).
+    pub async fn favorites(&self) -> Result<Vec<MediaItem>, Error> {
+        let result = match &*self.client.read().await {
+            Client::Emby(c) => c.favorites().await,
+            Client::Plex(_) => Ok(vec![]),
+            Client::Fnos(c) => c.favorites().await,
+        };
+        let name = self.client.read().await.name();
+        traced(name, "favorites", result).map(|v| self.kids(v))
     }
 
     pub async fn item(&self, id: String) -> Result<MediaItem, Error> {
@@ -267,6 +306,7 @@ impl ServerAccount {
     pub async fn seasons(&self, series_id: String) -> Result<Vec<MediaItem>, Error> {
         id_arg("series_id", &series_id)?;
         dispatch!(&*self.client.read().await, "seasons", c => c.seasons(&series_id).await)
+            .map(|v| self.kids(v))
     }
 
     pub async fn episodes(
@@ -279,11 +319,13 @@ impl ServerAccount {
             id_arg("season_id", id)?;
         }
         dispatch!(&*self.client.read().await, "episodes", c => c.episodes(&series_id, season_id.as_deref()).await)
+            .map(|v| self.kids(v))
     }
 
     pub async fn next_up(&self, series_id: String) -> Result<Option<MediaItem>, Error> {
         id_arg("series_id", &series_id)?;
         dispatch!(&*self.client.read().await, "next_up", c => c.next_up(&series_id).await)
+            .map(|n| n.filter(|i| crate::parental::keep(&self.scope(), i)))
     }
 
     pub async fn playback_info(

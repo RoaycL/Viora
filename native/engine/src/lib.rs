@@ -16,6 +16,7 @@ mod legacy;
 pub mod log;
 pub mod models;
 mod net;
+pub mod parental;
 pub mod plex;
 pub mod ratings;
 pub mod segments;
@@ -25,6 +26,7 @@ pub mod sync_payload;
 pub mod time;
 pub mod title;
 pub mod tmdb;
+pub mod update;
 pub mod webdav;
 
 uniffi::setup_scaffolding!("viora_engine");

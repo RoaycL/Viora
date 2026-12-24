@@ -422,6 +422,35 @@ impl PlexClient {
             .collect())
     }
 
+    /// 「最近看过」: watched films and episodes across sections, last viewed first.
+    pub async fn recently_played(&self, limit: i32) -> Result<Vec<MediaItem>, Error> {
+        let limit = limit.clamp(1, 200);
+        let mut found: Vec<(i64, MediaItem)> = Vec::new();
+        for section in self.sections().await? {
+            let path = format!("/library/sections/{}/all", encode(&section.key));
+            let query = [
+                ("type", if section.movies { "1" } else { "4" }.to_owned()),
+                ("viewCount>>", "0".to_owned()),
+                ("sort", "lastViewedAt:desc".to_owned()),
+                ("includeGuids", "1".to_owned()),
+                ("X-Plex-Container-Start", "0".to_owned()),
+                ("X-Plex-Container-Size", limit.to_string()),
+            ];
+            let c = self.container(&path, &query).await?;
+            for row in metadata(&c) {
+                if let Some(item) = parse_item(row) {
+                    found.push((row["lastViewedAt"].as_i64().unwrap_or(0), item));
+                }
+            }
+        }
+        found.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        Ok(found
+            .into_iter()
+            .take(limit as usize)
+            .map(|(_, i)| i)
+            .collect())
+    }
+
     /// Recently added; episodes and seasons are shown as their series.
     pub async fn latest(
         &self,

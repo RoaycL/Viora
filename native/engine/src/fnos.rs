@@ -400,15 +400,39 @@ impl FnosClient {
 
     /// Whole library, complete or an error. fnOS pages by page number.
     pub async fn library_items(&self, library_id: &str) -> Result<Vec<MediaItem>, Error> {
+        self.all_pages("/item/list", Some(library_id)).await
+    }
+
+    /// Every favorite film and series, complete or an error.
+    pub async fn favorites(&self) -> Result<Vec<MediaItem>, Error> {
+        self.all_pages("/favorite/list", None).await
+    }
+
+    /// 「最近看过」: the play history, films and episodes, newest first.
+    pub async fn recently_played(&self, limit: i32) -> Result<Vec<MediaItem>, Error> {
+        let list = self.get("/play/list", &[]).await?;
+        let rows: Vec<Value> = list
+            .as_array()
+            .ok_or(Error::InvalidResponse(String::new()))?
+            .iter()
+            .filter(|r| matches!(r["type"].as_str(), Some("Movie" | "Episode")))
+            .take(limit.clamp(1, 200) as usize)
+            .cloned()
+            .collect();
+        self.parse_all(&rows).await
+    }
+
+    async fn all_pages(
+        &self,
+        path: &str,
+        library_id: Option<&str>,
+    ) -> Result<Vec<MediaItem>, Error> {
         let mut rows = Vec::new();
         let mut seen = HashSet::new();
         let (mut offset, mut expected_total, mut page) = (0, -1, 1);
         loop {
             let d = self
-                .post(
-                    "/item/list",
-                    Self::list_query(Some(library_id), page, PAGE_SIZE),
-                )
+                .post(path, Self::list_query(library_id, page, PAGE_SIZE))
                 .await?;
             let total = d["total"]
                 .as_i64()

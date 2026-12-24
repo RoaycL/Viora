@@ -449,6 +449,10 @@ impl Store {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(storage)?
         };
+        let rows = rows
+            .into_iter()
+            .filter(|r| crate::parental::keep(&r.copy.server_id, &r.copy.item))
+            .collect();
         Ok(group_keyed(rows))
     }
 
@@ -471,6 +475,7 @@ impl Store {
             .into_iter()
             .filter(|c| same(&item, &norm, &c.copy.item, &c.norm))
             .map(|c| c.copy)
+            .filter(|c| crate::parental::keep(&c.server_id, &c.item))
             .collect())
     }
 
@@ -485,7 +490,12 @@ impl Store {
             "SELECT * FROM index_items WHERE kind = ?1 AND (tmdb = ?2 OR (imdb IS NOT NULL AND imdb = ?3))",
             &[&kind_key(kind), &tmdb_id, &id(&imdb_id)],
         )
-        .map(|rows| rows.into_iter().map(|k| k.copy).collect())
+        .map(|rows| {
+            rows.into_iter()
+                .map(|k| k.copy)
+                .filter(|c| crate::parental::keep(&c.server_id, &c.item))
+                .collect()
+        })
     }
 
     /// Home "recently added": every server's newest, one entry per title, balanced.
@@ -505,6 +515,7 @@ impl Store {
                 &[s, &LATEST_PER_SERVER],
             )?);
         }
+        rows.retain(|r| crate::parental::keep(&r.copy.server_id, &r.copy.item));
         rows.sort_by_key(|r| std::cmp::Reverse(r.copy.item.added_ms.unwrap_or(0)));
         Ok(balance(group_keyed(rows), limit.clamp(1, 200) as usize))
     }
@@ -567,7 +578,7 @@ pub async fn sync_index(
             let mut items = Vec::new();
             let mut seen = HashSet::new();
             for library in account.libraries().await? {
-                for it in account.library_items(library.id).await? {
+                for it in account.library_items_unfiltered(&library.id).await? {
                     if matches!(it.kind, ItemKind::Movie | ItemKind::Series)
                         && seen.insert(it.id.clone())
                     {

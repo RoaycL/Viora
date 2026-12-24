@@ -1,0 +1,113 @@
+//! 收藏 and 最近看过 lists: complete favorites or an error, and the
+//! recently-played queries per provider.
+mod common;
+
+use common::{identity, query, serve};
+use serde_json::json;
+use viora_engine::ffi::ServerAccount;
+use viora_engine::models::ServerKind;
+
+fn item(id: &str) -> serde_json::Value {
+    json!({"Id": id, "Name": id, "Type": "Movie"})
+}
+
+async fn emby(base: String) -> std::sync::Arc<ServerAccount> {
+    let a = ServerAccount::new(ServerKind::Emby, base, "me".into(), identity()).unwrap();
+    a.restore("u".into(), "tok".into()).await.unwrap();
+    a
+}
+
+#[tokio::test]
+async fn emby_favorites_read_every_page() {
+    let (base, seen) = serve(Box::new(|s| {
+        let start: usize = query(&s.target, "StartIndex").unwrap().parse().unwrap();
+        let rows: Vec<_> = ["a", "b", "c"]
+            .iter()
+            .skip(start)
+            .take(2)
+            .map(|i| item(i))
+            .collect();
+        (
+            200,
+            json!({"Items": rows, "TotalRecordCount": 3}).to_string(),
+        )
+    }));
+    let ids: Vec<String> = emby(base)
+        .await
+        .favorites()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
+    assert_eq!(ids, vec!["a", "b", "c"]);
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        query(&seen[0].target, "Filters").as_deref(),
+        Some("IsFavorite")
+    );
+}
+
+#[tokio::test]
+async fn emby_favorites_cut_short_are_an_error() {
+    let (base, _) = serve(Box::new(|s| {
+        let start: usize = query(&s.target, "StartIndex").unwrap().parse().unwrap();
+        // The second page repeats the first: the server ignored StartIndex.
+        let _ = start;
+        (
+            200,
+            json!({"Items": [item("a"), item("b")], "TotalRecordCount": 3}).to_string(),
+        )
+    }));
+    assert!(emby(base).await.favorites().await.is_err());
+}
+
+#[tokio::test]
+async fn emby_recently_played_asks_for_played_by_date() {
+    let (base, seen) = serve(Box::new(|_| {
+        (
+            200,
+            json!({"Items": [item("m")], "TotalRecordCount": 1}).to_string(),
+        )
+    }));
+    let list = emby(base).await.recently_played(60).await.unwrap();
+    assert_eq!(list.len(), 1);
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        query(&seen[0].target, "SortBy").as_deref(),
+        Some("DatePlayed")
+    );
+    assert_eq!(
+        query(&seen[0].target, "IncludeItemTypes").as_deref(),
+        Some("Movie,Episode")
+    );
+}
+
+#[tokio::test]
+async fn plex_recently_played_merges_sections_by_last_view() {
+    let (base, _) = serve(Box::new(|s| {
+        let path = s.target.split('?').next().unwrap();
+        let c = |v: serde_json::Value| (200, json!({ "MediaContainer": v }).to_string());
+        match path {
+            "/library/sections" => c(json!({"Directory": [
+                {"key": "1", "type": "movie", "title": "M"}, {"key": "2", "type": "show", "title": "S"}]})),
+            "/library/sections/1/all" => c(json!({"totalSize": 1, "Metadata": [
+                {"ratingKey": "10", "type": "movie", "title": "Old", "lastViewedAt": 100}]})),
+            "/library/sections/2/all" => c(json!({"totalSize": 1, "Metadata": [
+                {"ratingKey": "20", "type": "episode", "title": "New", "lastViewedAt": 200,
+                 "grandparentRatingKey": "5", "grandparentTitle": "Show", "parentIndex": 1, "index": 2}]})),
+            _ => (404, "{}".into()),
+        }
+    }));
+    let account = ServerAccount::new(ServerKind::Plex, base, "me".into(), identity()).unwrap();
+    account.restore("u".into(), "tok".into()).await.unwrap();
+    let ids: Vec<String> = account
+        .recently_played(10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
+    assert_eq!(ids, vec!["20", "10"]);
+    assert!(account.favorites().await.unwrap().is_empty());
+}
