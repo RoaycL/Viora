@@ -317,17 +317,55 @@ internal sealed partial class ShellWindow
         }
     }
 
-    private EngineTrialWindow? _enginePlayer;
-
-    /// <summary>Plays in the engine player window, on the shell's session (one sign-in, one set of reports).</summary>
-    private Task PlayOnEngine(MediaItem item)
+    /// <summary>
+    /// Plays a movie or episode in the shell's player window (the stable app's player chrome),
+    /// on the shell's session: the engine opens the stream (fnOS through its local relay),
+    /// hears progress every 10 s and on close, and transcodes once when Windows can't decode.
+    /// </summary>
+    private async Task PlayOnEngine(MediaItem item)
     {
-        _enginePlayer?.Close();
-        var window = new EngineTrialWindow(EngineMode.Player, Engine);
-        _enginePlayer = window;
-        window.Closed += (_, _) => { if (_enginePlayer == window) _enginePlayer = null; };
+        if (Engine.ServerOf(item) is { } other) await Engine.SwitchTo(other);
+        var info = await Engine.Versions(item);
+        var source = info.Sources[0];
+        if (info.Sources.Length > 1 && _root.XamlRoot is { } root)
+        {
+            var list = new ListView { ItemsSource = info.Sources.Select(SourceCaption).ToList(), SelectedIndex = 0 };
+            var dialog = new ContentDialog { Title = "选择版本", Content = list, PrimaryButtonText = "播放", CloseButtonText = "取消", XamlRoot = root };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+            source = info.Sources[Math.Max(0, list.SelectedIndex)];
+        }
+        var playback = await Engine.Open(item, info, source);
+        var url = await Engine.PlayerUrl(playback);
+        var window = _playerWindow ?? CreatePlayerWindow();
         window.Activate();
-        return window.PlayFromShell(item);
+        var current = playback;
+        async Task Report(ReportKind kind, long at, bool paused)
+        {
+            try { await Engine.Report(kind, current, at, paused); }
+            catch (Exception e) { System.Diagnostics.Debug.WriteLine($"report {kind}: {e.GetType().Name}"); }
+        }
+        _ = Report(ReportKind.Start, playback.StartMs, false);
+        window.OpenServerStream(new ServerStream(new Uri(url), playback.Title, playback.StartMs,
+            (at, paused) => Report(ReportKind.Progress, at, paused),
+            async at =>
+            {
+                Engine.ReleaseRelay();
+                await Report(ReportKind.Stopped, at, false);
+            },
+            async at =>
+            {
+                current = await Engine.Transcoded(current, at);
+                return new Uri(await Engine.PlayerUrl(current));
+            }));
+    }
+
+    private static string SourceCaption(uniffi.viora_engine.MediaSource source)
+    {
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(source.Name)) parts.Add(source.Name!);
+        parts.Add(source.Container.ToUpperInvariant());
+        if (source.Size is { } size) parts.Add($"{size / 1_000_000_000.0:0.0} GB");
+        return string.Join(" · ", parts);
     }
 }
 #endif

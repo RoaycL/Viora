@@ -138,7 +138,8 @@ internal sealed partial class ShellWindow
         var header = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 24 };
         header.Children.Add(Heading("资源库"));
         int movies = servers.Sum(s => s.MovieCount ?? 0), series = servers.Sum(s => s.SeriesCount ?? 0);
-        if (servers.Length > 0) header.Children.Add(Muted($"{servers.Length} 台服务器 · 电影 {movies:N0} · 剧集 {series:N0}"));
+        if (servers.Length > 0)
+            header.Children.Add(Muted($"{servers.Length} 台服务器" + (movies + series > 0 ? $" · 电影 {movies:N0} · 剧集 {series:N0}" : "")));
         var add = Pill("＋ 添加服务器", () => OpenEngine(EngineMode.Library));
         header.Children.Add(add);
         column.Children.Add(header);
@@ -364,7 +365,7 @@ internal sealed partial class ShellWindow
         {
             Background = new LinearGradientBrush
             {
-                StartPoint = new(0.5, 0.4), EndPoint = new(0.5, 1),
+                StartPoint = new(0.5, 0), EndPoint = new(0.5, 1),
                 GradientStops = { new GradientStop { Offset = 0, Color = Windows.UI.Color.FromArgb(0, 0, 0, 0) }, new GradientStop { Offset = 1, Color = Windows.UI.Color.FromArgb(0xB3, 0, 0, 0) } },
             },
         };
@@ -376,7 +377,8 @@ internal sealed partial class ShellWindow
         var art = new Grid { Background = Brush(palette switch { 0 => 0xFF1E2A44u, 1 => 0xFF2A1E3Fu, 2 => 0xFF1E3A36u, _ => 0xFF3A2A1Eu }) };
         art.Children.Add(image);
         art.Children.Add(shade);
-        art.Children.Add(name);
+        // As the stable card: server-made library pictures carry the name already.
+        if (string.IsNullOrEmpty(library.PrimaryImageTag)) art.Children.Add(name);
         var card = new Button
         {
             Content = art, Width = 400, Height = 225, Padding = new Thickness(0), CornerRadius = new CornerRadius(16),
@@ -395,29 +397,61 @@ internal sealed partial class ShellWindow
             var path = await EngineImages.File($"{library.Id}|library|{library.PrimaryImageTag}|800",
                 () => Engine.LibraryImageRequest(library, 800));
             if (path is not null) image.Source = Bitmap(path, 800);
+            else if (!art.Children.Contains(name)) art.Children.Add(name);
         }
     }
 
-    /// <summary>A poster row of server titles; a poster opens the detail page.</summary>
-    private LegacyMediaPosterRail ItemRail(string heading, MediaItem[] items)
+    /// <summary>
+    /// A poster row of server titles (the stable FocusRow: heading, 220-wide posters with
+    /// title and year); a poster opens the detail page. Drawn in design units, so the
+    /// page's canvas scaling applies once.
+    /// </summary>
+    private FrameworkElement ItemRail(string heading, MediaItem[] items)
     {
-        var fallback = Brush(0xFF172336);
-        var cards = items.Select(item =>
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 28 };
+        foreach (var item in items) row.Children.Add(PosterButton(item));
+        return new StackPanel
         {
-            var (title, subtitle, id) = TileText(new HomeTile.Item(item));
-            return new LegacyPoster(title, subtitle, null, fallback, null,
-                () => OpenEngineDetail(new HomeTile.Item(item), fallback),
-                CatalogNoCoverPalette: LegacyMediaPosterRail.CatalogNoCoverPalette(id));
-        }).ToArray();
-        var rail = new LegacyMediaPosterRail(heading, cards);
+            Spacing = 20,
+            Children =
+            {
+                new TextBlock { Text = heading, FontFamily = BodyFont, FontSize = 28, FontWeight = new() { Weight = 600 }, Foreground = Brush(0xEBFFFFFF) },
+                new ScrollViewer
+                {
+                    Content = row, HorizontalScrollMode = ScrollMode.Enabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
+                    VerticalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled, IsTabStop = false,
+                    Padding = new Thickness(0, 6, 0, 6),
+                },
+            },
+        };
+    }
+
+    private Button PosterButton(MediaItem item)
+    {
+        var (title, subtitle, _) = TileText(new HomeTile.Item(item));
+        var image = new Image { Stretch = Stretch.UniformToFill };
+        var art = new Border { Width = 220, Height = 330, CornerRadius = new CornerRadius(14), Background = Brush(0xFF172336), Child = image };
+        var caption = new StackPanel { Spacing = 4, Width = 220, Margin = new Thickness(0, 12, 0, 0) };
+        caption.Children.Add(new TextBlock { Text = title, FontFamily = BodyFont, FontSize = 20, Foreground = Brush(0xE0FFFFFF), TextTrimming = TextTrimming.CharacterEllipsis });
+        if (!string.IsNullOrEmpty(subtitle))
+            caption.Children.Add(new TextBlock { Text = subtitle, FontFamily = BodyFont, FontSize = 17, Foreground = Brush(0x8CFFFFFF), TextTrimming = TextTrimming.CharacterEllipsis });
+        var body = new StackPanel();
+        body.Children.Add(art);
+        body.Children.Add(caption);
+        var button = new Button
+        {
+            Content = body, Padding = new Thickness(0), Background = Brush(0x00000000), BorderThickness = new Thickness(0),
+            CornerRadius = new CornerRadius(14),
+        };
+        button.GotFocus += (_, _) => { art.BorderBrush = White; art.BorderThickness = new Thickness(3); };
+        button.LostFocus += (_, _) => art.BorderThickness = new Thickness(0);
+        button.Click += (_, _) => OpenEngineDetail(new HomeTile.Item(item), Brush(0xFF172336));
         _ = Paint();
-        return rail;
+        return button;
 
         async Task Paint()
         {
-            for (int i = 0; i < items.Length; i++)
-                if (await EngineImages.File(items[i], HomePosterWidth) is { } path)
-                    rail.SetArtwork(i, Bitmap(path, (int)HomePosterWidth));
+            if (await EngineImages.File(item, HomePosterWidth) is { } path) image.Source = Bitmap(path, (int)HomePosterWidth);
         }
     }
 

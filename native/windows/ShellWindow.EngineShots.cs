@@ -38,7 +38,7 @@ internal sealed partial class ShellWindow
                 }
                 Show(ShellPage.Home);
                 await Shot("1-home", 15);
-                Show(ShellPage.Library);
+                SelectPage(ShellPage.Library);
                 await Shot("2-library", 3);
                 var record = Engine.Servers().First();
                 var libraries = await Engine.OpenServer(record.Id) ?? [];
@@ -58,14 +58,14 @@ internal sealed partial class ShellWindow
                         ClosePopulatedDetail();
                     }
                 }
-                Show(ShellPage.History);
+                SelectPage(ShellPage.History);
                 await Shot("6-history", 6);
-                Show(ShellPage.Favorites);
+                SelectPage(ShellPage.Favorites);
                 await Shot("7-favorites", 6);
-                Show(ShellPage.Search);
+                SelectPage(ShellPage.Search);
                 await RunSearch("the");
                 await Shot("8-search", 6);
-                Show(ShellPage.Settings);
+                SelectPage(ShellPage.Settings);
                 await Shot("9-settings", 3);
                 SelectSettingsCategory(4);
                 await Shot("10-settings-network", 3);
