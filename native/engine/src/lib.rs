@@ -14,6 +14,7 @@ pub mod fnos;
 pub mod index;
 mod legacy;
 pub mod lines;
+pub mod local_stream;
 pub mod log;
 pub mod models;
 mod net;

@@ -260,6 +260,32 @@ internal sealed class EngineTrialSession : IDisposable
         await Downloads(dir).Resume(entry.Id, await account.StreamRequest(entry.Source, null));
     }
 
+    /// <summary>
+    /// The address to give the Windows player. A URL source can't send request headers, so a
+    /// stream that needs them (fnOS: Authorization) goes through the engine's loopback relay,
+    /// which lives until <see cref="ReleaseRelay"/> or the next playback.
+    /// </summary>
+    public async Task<string> PlayerUrl(TrialPlayback playback)
+    {
+        ReleaseRelay();
+        // User-Agent / Accept-Language are courtesy; only a stream that needs more (a token) is relayed.
+        if (playback.Offline || playback.Headers.Keys.All(k => k.Equals("User-Agent", StringComparison.OrdinalIgnoreCase)
+                                                             || k.Equals("Accept-Language", StringComparison.OrdinalIgnoreCase)))
+            return playback.Url;
+        _relay = await VioraEngineMethods.LocalStream(
+            new PlaybackRequest(playback.Url, playback.Headers.Select(h => new Header(h.Key, h.Value)).ToArray()), _identity);
+        return _relay.Url();
+    }
+
+    private LocalStream? _relay;
+
+    public void ReleaseRelay()
+    {
+        _relay?.Close();
+        _relay?.Dispose();
+        _relay = null;
+    }
+
     /// <summary>A finished download as a local playback (nothing reported to the server).</summary>
     public static TrialPlayback Offline(DownloadEntry entry) => new(
         Caption(entry.Item) + " · 已下载", new Uri(entry.Path).AbsoluteUri, new Dictionary<string, string>(),

@@ -154,6 +154,14 @@ try
         Check(update is { Label: var label } && label.Contains("0.3.0"), "update: newer installer found");
         var setup = await trial.DownloadUpdate(update!, Path.Combine(dir.FullName, "update"), (_, _) => { });
         Check(File.ReadAllText(setup) == "SETUP", "installer downloaded and its SHA-256 checked");
+
+        Check(await trial.PlayerUrl(playback) == playback.Url, "a URL with its token plays as is");
+        var withHeader = playback with { Url = address + "/emby/Videos/m1/stream.mp4", Headers = new Dictionary<string, string> { ["X-Emby-Token"] = "tok-1" } };
+        var relayed = await trial.PlayerUrl(withHeader);
+        Check(relayed.StartsWith("http://127.0.0.1:") && !relayed.Contains("tok-1"), "a stream with headers goes through the loopback relay");
+        using (var http = new HttpClient())
+            Check(await http.GetStringAsync(relayed) == "VIDEO-BYTES-0123456789", "the relay adds the header");
+        trial.ReleaseRelay();
     }
     var stored = File.ReadAllBytes(db);
     Check(!System.Text.Encoding.UTF8.GetString(stored).Contains("secret-pw") && !System.Text.Encoding.UTF8.GetString(stored).Contains("tok-1"),

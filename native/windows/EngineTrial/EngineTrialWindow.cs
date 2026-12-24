@@ -600,20 +600,28 @@ internal sealed class EngineTrialWindow : Window
         return string.Join(" · ", parts);
     }
 
-    private void StartPlayer(TrialPlayback playback)
+    /// <param name="triedTranscode">Carried over when the same title restarts (transcode, subtitle).</param>
+    private void StartPlayer(TrialPlayback playback, bool? triedTranscode = null) => _ = StartPlayerAsync(playback, triedTranscode);
+
+    private async Task StartPlayerAsync(TrialPlayback playback, bool? triedTranscode)
     {
-        // A URL source can't carry request headers. Emby, Jellyfin and Plex put the
-        // token in the URL; fnOS needs an Authorization header (not in this trial yet).
-        if (_trial.LastServer()?.Kind == ServerKind.Fnos)
+        ClosePlayer(sendStop: false);
+        // A URL source can't send request headers (fnOS needs Authorization): the engine
+        // relays such a stream on 127.0.0.1 and adds them.
+        string url;
+        try
         {
-            _heading.Text = $"{playback.Title}\n飞牛的播放地址要带请求头，Windows 的系统播放器暂时带不了；电视版可以播放。";
+            url = await _trial.PlayerUrl(playback);
+        }
+        catch (Exception e)
+        {
+            _heading.Text = $"{playback.Title} · {EngineTrialSession.Describe(e)}";
             return;
         }
-        ClosePlayer(sendStop: false);
         var player = new MediaPlayer { AutoPlay = true };
         _player = player;
         _playing = playback;
-        _triedTranscode = playback.Offline || playback.Url.Contains("master.m3u8") || playback.Url.Contains("start.m3u8");
+        _triedTranscode = triedTranscode ?? (playback.Offline || playback.Url.Contains("master.m3u8") || playback.Url.Contains("start.m3u8"));
         var queue = DispatcherQueue;
         player.MediaOpened += (_, _) => queue.TryEnqueue(() =>
         {
@@ -639,7 +647,7 @@ internal sealed class EngineTrialWindow : Window
         _video.SetMediaPlayer(player);
         _playerLayer.Visibility = Visibility.Visible;
         _playerStatus.Text = $"{playback.Title} · 正在打开…";
-        var media = WinMediaSource.CreateFromUri(new Uri(playback.Url));
+        var media = WinMediaSource.CreateFromUri(new Uri(url));
         if (playback.SubtitlePath is { } subtitle)
         {
             // Windows shows SRT / WebVTT / TTML itself; the track is turned on once it is read.
@@ -674,9 +682,7 @@ internal sealed class EngineTrialWindow : Window
         {
             var next = await _trial.Transcoded(playback, atMs);
             if (_playing != playback) return;
-            var tried = _triedTranscode;
-            StartPlayer(next);
-            _triedTranscode = tried;
+            StartPlayer(next, _triedTranscode);
         }
         catch (Exception e)
         {
@@ -695,6 +701,7 @@ internal sealed class EngineTrialWindow : Window
         _playing = null;
         _video.SetMediaPlayer(null);
         player.Dispose();
+        _trial.ReleaseRelay();
         _playerLayer.Visibility = Visibility.Collapsed;
         if (sendStop && playback is not null) _ = Report(ReportKind.Stopped, playback, position, false);
         _itemList.Focus(FocusState.Programmatic);
@@ -738,9 +745,7 @@ internal sealed class EngineTrialWindow : Window
                 return;
             }
             var at = (long)player.PlaybackSession.Position.TotalMilliseconds;
-            var tried = _triedTranscode;
-            StartPlayer(playback with { StartMs = at, SubtitlePath = new Uri(path).AbsoluteUri });
-            _triedTranscode = tried;
+            StartPlayer(playback with { StartMs = at, SubtitlePath = new Uri(path).AbsoluteUri }, _triedTranscode);
         }
         catch (Exception e)
         {
