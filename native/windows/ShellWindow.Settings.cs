@@ -88,7 +88,9 @@ internal sealed partial class ShellWindow
         {
             Text = "灰色分类尚未接入", FontFamily = BodyFont, Foreground = SettingsMuted,
         };
+#if !VIORA_ENGINE
         rail.Children.Add(availability);
+#endif
         var railScroll = SettingsScroll(rail);
         Grid.SetRow(railScroll, 2);
         left.Children.Add(railScroll);
@@ -162,6 +164,9 @@ internal sealed partial class ShellWindow
 
         void AddCategory(string name, Symbol symbol, bool enabled = false, SearchCategory searchKey = SearchCategory.None)
         {
+#if VIORA_ENGINE
+            enabled = true; // every section has its engine settings
+#endif
             var row = new StackPanel { Orientation = Orientation.Horizontal };
             var marker = new Border { Background = Accent, VerticalAlignment = VerticalAlignment.Center };
             int index = categories.Count;
@@ -447,7 +452,10 @@ internal sealed partial class ShellWindow
             AutomationProperties.SetItemStatus(category.Button, active ? "当前分类" : "");
         }
         if (index == 0) PopulatePlaybackSettings(settings);
-        else PopulateAppearanceSettings(settings);
+        else if (settings.Categories[index].SearchKey == SearchCategory.Appearance) PopulateAppearanceSettings(settings);
+#if VIORA_ENGINE
+        PopulateEngineSettings(settings, index);
+#endif
         Layout();
     }
 }

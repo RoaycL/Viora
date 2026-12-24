@@ -280,7 +280,11 @@ internal sealed partial class ShellWindow : Window
 
     private void ShowPlaybackPreferences()
     {
-        PopulatePlaybackSettings(MountSettings());
+        var settings = MountSettings();
+        PopulatePlaybackSettings(settings);
+#if VIORA_ENGINE
+        PopulateEngineSettings(settings, 0);
+#endif
     }
 
     private const string PlaybackPreferenceHint = "仅用于原生预览，下次打开视频时生效。";

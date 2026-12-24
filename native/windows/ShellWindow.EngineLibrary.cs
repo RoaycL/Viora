@@ -247,7 +247,7 @@ internal sealed partial class ShellWindow
             row.Children.Add(open);
         }
         column.Children.Add(row);
-        add.Click += async (_, _) => { await ChooseLocalVideo(); ShowEngineLibrary(); };
+        add.Click += async (_, _) => await ChooseLocalVideo(add);
     }
 
     // ---- a server ----

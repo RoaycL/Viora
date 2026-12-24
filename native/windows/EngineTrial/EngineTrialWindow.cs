@@ -517,7 +517,7 @@ internal sealed class EngineTrialWindow : Window
             var dialog = new ContentDialog
             {
                 Title = "选择版本", Content = list, PrimaryButtonText = "播放", CloseButtonText = "取消",
-                XamlRoot = Content.XamlRoot,
+                XamlRoot = DialogRoot,
             };
             if (await dialog.ShowAsync() != ContentDialogResult.Primary) { _heading.Text = item.Name; return; }
             source = info.Sources[Math.Max(0, list.SelectedIndex)];
@@ -543,6 +543,26 @@ internal sealed class EngineTrialWindow : Window
         _heading.Text = "设置（和稳定版相同，WebDAV 同步会带上；密码和 Key 存在 Windows 凭据管理器）";
     }
 
+    private XamlRoot? _dialogRoot;
+    private Action<string>? _say;
+    private XamlRoot DialogRoot => _dialogRoot ?? Content.XamlRoot;
+
+    /// <summary>
+    /// The shell's 设置 page opens these same dialogs over its own window; this window stays
+    /// hidden and what it would say in its status lines goes to <paramref name="say"/>.
+    /// </summary>
+    internal Task OpenSettingFor(int index, XamlRoot root, Action<string> say)
+    {
+        if (_dialogRoot is null)
+        {
+            _heading.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => { if (_heading.Text.Length > 0) _say?.Invoke(_heading.Text); });
+            _status.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => { if (_status.Text.Length > 0) _say?.Invoke(_status.Text); });
+        }
+        _dialogRoot = root;
+        _say = say;
+        return OpenSetting(index);
+    }
+
     private static TextBox Field(string header, string value) => new() { Header = header, Text = value };
     private static PasswordBox Secret(string header, string value) => new() { Header = header, Password = value };
 
@@ -550,7 +570,7 @@ internal sealed class EngineTrialWindow : Window
     private async Task OpenLanReceive()
     {
         var text = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 16, Text = "正在打开…" };
-        var dialog = new ContentDialog { Title = "接收配置", Content = text, CloseButtonText = "关闭", XamlRoot = Content.XamlRoot };
+        var dialog = new ContentDialog { Title = "接收配置", Content = text, CloseButtonText = "关闭", XamlRoot = DialogRoot };
         LanReceiver? receiver = null;
         void Render()
         {
@@ -613,7 +633,7 @@ internal sealed class EngineTrialWindow : Window
         foreach (var f in fields) panel.Children.Add(f);
         var dialog = new ContentDialog
         {
-            Title = title, Content = panel, PrimaryButtonText = "保存", CloseButtonText = "取消", XamlRoot = Content.XamlRoot,
+            Title = title, Content = panel, PrimaryButtonText = "保存", CloseButtonText = "取消", XamlRoot = DialogRoot,
         };
         return await dialog.ShowAsync() == ContentDialogResult.Primary;
     }
@@ -1070,7 +1090,7 @@ internal sealed class EngineTrialWindow : Window
             };
             var dialog = new ContentDialog
             {
-                Title = "在线字幕", Content = list, PrimaryButtonText = "使用", CloseButtonText = "取消", XamlRoot = Content.XamlRoot,
+                Title = "在线字幕", Content = list, PrimaryButtonText = "使用", CloseButtonText = "取消", XamlRoot = DialogRoot,
             };
             if (await dialog.ShowAsync() != ContentDialogResult.Primary || _playing != playback) { _playerStatus.Text = playback.Title; return; }
             var chosen = found.Subtitles[Math.Max(0, list.SelectedIndex)];
@@ -1112,7 +1132,7 @@ internal sealed class EngineTrialWindow : Window
         var dialog = new ContentDialog
         {
             Title = $"线路（{(string.IsNullOrEmpty(record.Name) ? record.Username : record.Name)}）", Content = list,
-            PrimaryButtonText = "使用", CloseButtonText = "取消", XamlRoot = Content.XamlRoot,
+            PrimaryButtonText = "使用", CloseButtonText = "取消", XamlRoot = DialogRoot,
         };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
         var pick = list.SelectedIndex;
@@ -1203,7 +1223,7 @@ internal sealed class EngineTrialWindow : Window
         var dialog = new ContentDialog
         {
             Title = "删除下载", Content = $"删除《{EngineTrialSession.Caption(entry.Item)}》和已下载的文件？",
-            PrimaryButtonText = "删除", CloseButtonText = "取消", XamlRoot = Content.XamlRoot,
+            PrimaryButtonText = "删除", CloseButtonText = "取消", XamlRoot = DialogRoot,
         };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
         _trial.Downloads(DownloadDir).Remove(entry.Id);
@@ -1227,7 +1247,7 @@ internal sealed class EngineTrialWindow : Window
         var list = new ListView { ItemsSource = actions.Select(a => a.Label).ToList(), SelectedIndex = 0 };
         var dialog = new ContentDialog
         {
-            Title = EngineTrialSession.Caption(item), Content = list, PrimaryButtonText = "确定", CloseButtonText = "取消", XamlRoot = Content.XamlRoot,
+            Title = EngineTrialSession.Caption(item), Content = list, PrimaryButtonText = "确定", CloseButtonText = "取消", XamlRoot = DialogRoot,
         };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
         await actions[Math.Max(0, list.SelectedIndex)].Run();
@@ -1241,7 +1261,7 @@ internal sealed class EngineTrialWindow : Window
         var dialog = new ContentDialog
         {
             Title = title, Content = new ScrollViewer { Content = body, MaxHeight = 480 },
-            PrimaryButtonText = item.Kind == ItemKind.Series ? "看分集" : "播放", CloseButtonText = "关闭", XamlRoot = Content.XamlRoot,
+            PrimaryButtonText = item.Kind == ItemKind.Series ? "看分集" : "播放", CloseButtonText = "关闭", XamlRoot = DialogRoot,
         };
         if (await dialog.ShowAsync() == ContentDialogResult.Primary)
             DispatcherQueue.TryEnqueue(() => _ = Choose(item)); // Run is still busy until this step returns
@@ -1268,7 +1288,7 @@ internal sealed class EngineTrialWindow : Window
             var dialog = new ContentDialog
             {
                 Title = $"下载《{EngineTrialSession.Caption(item)}》", Content = list,
-                PrimaryButtonText = "下载", CloseButtonText = "取消", XamlRoot = Content.XamlRoot,
+                PrimaryButtonText = "下载", CloseButtonText = "取消", XamlRoot = DialogRoot,
             };
             if (await dialog.ShowAsync() != ContentDialogResult.Primary) { _heading.Text = item.Name; return; }
             Directory.CreateDirectory(DownloadDir);
