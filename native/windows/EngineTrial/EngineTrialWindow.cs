@@ -96,6 +96,7 @@ internal sealed class EngineTrialWindow : Window
     private string _modeTitle = "";
     private readonly Grid _playerLayer = new() { Background = new SolidColorBrush(Microsoft.UI.Colors.Black), Visibility = Visibility.Collapsed };
     private readonly MediaPlayerElement _video = new() { AreTransportControlsEnabled = true, Stretch = Stretch.Uniform };
+    private readonly DanmakuLayer _danmaku = new();
     private readonly TextBlock _playerStatus = new() { Foreground = new SolidColorBrush(Microsoft.UI.Colors.White), Margin = new Thickness(16) };
 
     private static readonly (ServerKind Kind, string Label)[] Kinds =
@@ -256,6 +257,7 @@ internal sealed class EngineTrialWindow : Window
         closePlayer.Click += (_, _) => ClosePlayer();
         _playerStatus.VerticalAlignment = VerticalAlignment.Top;
         _playerLayer.Children.Add(_video);
+        _playerLayer.Children.Add(_danmaku);
         _playerLayer.Children.Add(_playerStatus);
         _playerLayer.Children.Add(closePlayer);
         var subtitles = new Button { Content = "在线字幕", Margin = new Thickness(16, 16, 128, 16), HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top };
@@ -438,7 +440,7 @@ internal sealed class EngineTrialWindow : Window
     // ---- 设置（EngineMode.Settings）: the stable app's sections, one dialog each. ----
 
     private static readonly string[] SettingNames =
-        ["反向代理", "播放 User-Agent", "TMDB", "在线字幕（OpenSubtitles / 射手网）", "外部评分（OMDb / Trakt / MDBList）", "儿童模式", "WebDAV 同步", "检查更新"];
+        ["反向代理", "播放 User-Agent", "TMDB", "在线字幕（OpenSubtitles / 射手网）", "外部评分（OMDb / Trakt / MDBList）", "儿童模式", "弹幕", "WebDAV 同步", "检查更新"];
 
     private void ShowSettings()
     {
@@ -531,7 +533,34 @@ internal sealed class EngineTrialWindow : Window
                     }
                     break;
                 }
-                case 7:
+                case 6:
+                {
+                    var current = settings.Danmaku;
+                    var enabled = new CheckBox { Content = "播放时显示弹幕", IsChecked = current.Enabled };
+                    var servers = new TextBox
+                    {
+                        Header = "自己的 danmu_api 地址（一行一个，最多 3 个；地址里的 token 存在凭据管理器）",
+                        Text = string.Join("\n", current.Servers), AcceptsReturn = true, MinHeight = 96,
+                    };
+                    var builtin = new CheckBox
+                    {
+                        Content = VioraEngineMethods.DanmakuBuiltinAvailable() ? "也用内置的弹弹play" : "也用内置的弹弹play（这个版本没有内置 Key）",
+                        IsChecked = current.UseBuiltin,
+                    };
+                    if (await Ask("弹幕", enabled, servers, builtin))
+                    {
+                        var list = servers.Text.Split('\n', '\r').Select(x => x.Trim()).Where(x => x.Length > 0).ToArray();
+                        settings.Danmaku = new DanmakuSettings(enabled.IsChecked == true, list, builtin.IsChecked == true);
+                        if (settings.Danmaku.Servers.FirstOrDefault() is { } first)
+                        {
+                            _heading.Text = "正在测试第一个弹幕服务器…";
+                            await VioraEngineMethods.DanmakuTest(first);
+                            _heading.Text = "弹幕服务器能用";
+                        }
+                    }
+                    break;
+                }
+                case 8:
                     await OpenUpdate();
                     break;
                 default:
@@ -662,6 +691,8 @@ internal sealed class EngineTrialWindow : Window
         }
         else player.Source = media;
         _video.Focus(FocusState.Programmatic);
+        _danmaku.Clock = () => _player == player ? (long)player.PlaybackSession.Position.TotalMilliseconds : null;
+        _ = LoadDanmaku(playback, player);
 
         _ = Report(ReportKind.Start, playback, playback.StartMs, false);
         _reporter = queue.CreateTimer();
@@ -699,12 +730,30 @@ internal sealed class EngineTrialWindow : Window
         _reporter = null;
         _player = null;
         _playing = null;
+        _danmaku.Clock = null;
+        _danmaku.Comments = [];
         _video.SetMediaPlayer(null);
         player.Dispose();
         _trial.ReleaseRelay();
         _playerLayer.Visibility = Visibility.Collapsed;
         if (sendStop && playback is not null) _ = Report(ReportKind.Stopped, playback, position, false);
         _itemList.Focus(FocusState.Programmatic);
+    }
+
+    /// <summary>Finds this episode's danmaku in the background; playback never waits for it.</summary>
+    private async Task LoadDanmaku(TrialPlayback playback, MediaPlayer player)
+    {
+        if (playback.Offline) return;
+        try
+        {
+            if (await _trial.Danmaku(playback) is not { } found || _player != player) return;
+            _danmaku.ShiftMs = found.ShiftMs;
+            _danmaku.Comments = found.Track.Comments;
+        }
+        catch (Exception e)
+        {
+            System.Diagnostics.Debug.WriteLine($"danmaku: {e.GetType().Name}");
+        }
     }
 
     // ---- 在线字幕: OpenSubtitles / 射手网 for what is playing, then the same spot with the subtitle on. ----

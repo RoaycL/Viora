@@ -12,12 +12,15 @@ namespace Viora.WinUI.EngineTrial;
 
 internal sealed record TmdbSettings(string ApiKey, bool UseProxy);
 internal sealed record SubtitleSettings(string OsUsername, string OsPassword, string AssrtToken);
+internal sealed record DanmakuSettings(bool Enabled, string[] Servers, bool UseBuiltin);
 
 internal sealed class EngineSettings(Store store, ISecretVault secrets, string deviceId)
 {
     public const string TmdbKey = "tmdb.apiKey";
     public const string OsPassword = "subtitles.osPassword";
     public const string AssrtToken = "subtitles.assrtToken";
+    /// <summary>danmu_api addresses carry a token: a JSON array in the vault, the sync's format.</summary>
+    public const string DanmakuServers = "danmaku.servers";
     public static readonly (string Id, RatingProviderId Provider)[] RatingIds =
         [("omdb", RatingProviderId.Omdb), ("trakt", RatingProviderId.Trakt), ("mdblist", RatingProviderId.Mdblist)];
 
@@ -67,6 +70,33 @@ internal sealed class EngineSettings(Store store, ISecretVault secrets, string d
         {
             Edit(SettingsSection.Tmdb, o => o["useProxy"] = value.UseProxy);
             secrets.Put(TmdbKey, value.ApiKey.Trim());
+        }
+    }
+
+    public DanmakuSettings Danmaku
+    {
+        get
+        {
+            var saved = Read(SettingsSection.Danmaku);
+            string[] servers = [];
+            try
+            {
+                if (secrets.Get(DanmakuServers) is { Length: > 0 } raw && JsonNode.Parse(raw) is JsonArray a)
+                    servers = a.Select(n => n?.GetValue<string>()?.Trim() ?? "").Where(x => x.Length > 0).ToArray();
+            }
+            catch (Exception e) when (e is System.Text.Json.JsonException or InvalidOperationException) { }
+            return new DanmakuSettings(Flag(saved, "enabled", true), servers, Flag(saved, "useBuiltin", true));
+        }
+        set
+        {
+            Edit(SettingsSection.Danmaku, o =>
+            {
+                o["enabled"] = value.Enabled;
+                o["useBuiltin"] = value.UseBuiltin;
+            });
+            var servers = value.Servers.Select(VioraEngineMethods.DanmakuNormalizeServer)
+                .Where(x => x.Length > 0).Distinct().Take(3).ToArray();
+            secrets.Put(DanmakuServers, servers.Length == 0 ? null : new JsonArray(servers.Select(x => (JsonNode?)JsonValue.Create(x)).ToArray()).ToJsonString());
         }
     }
 

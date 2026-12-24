@@ -162,6 +162,14 @@ try
         using (var http = new HttpClient())
             Check(await http.GetStringAsync(relayed) == "VIDEO-BYTES-0123456789", "the relay adds the header");
         trial.ReleaseRelay();
+
+        trial.Settings.Danmaku = new DanmakuSettings(true, ["https://danmu.example.com/secret-token/ ", "", "https://danmu.example.com/secret-token"], false);
+        Check(trial.Settings.Danmaku is { Enabled: true, UseBuiltin: false, Servers: [var only] } && only.Contains("secret-token"),
+            "danmaku servers kept once, in the vault");
+        Check(vault.Get("danmaku.servers")?.StartsWith("[") == true, "danmaku servers saved as the sync's JSON array");
+        Check(!trial.Settings.Read(SettingsSection.Danmaku).ToJsonString().Contains("secret-token"), "no danmaku token in the database");
+        trial.Settings.Danmaku = new DanmakuSettings(false, [], false);
+        Check(await trial.Danmaku(playback) is null, "danmaku off: nothing is looked up");
     }
     var stored = File.ReadAllBytes(db);
     Check(!System.Text.Encoding.UTF8.GetString(stored).Contains("secret-pw") && !System.Text.Encoding.UTF8.GetString(stored).Contains("tok-1"),

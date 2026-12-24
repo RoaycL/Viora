@@ -195,6 +195,21 @@ internal sealed class EngineTrialSession : IDisposable
     public Task<string> DownloadUpdate(UpdateInfo info, string dir, Action<long, long?> progress) =>
         VioraEngineMethods.UpdateDownload(_identity, info, Settings.ProxyBase, dir, new UpdateProgressSink(progress));
 
+    // ---- 弹幕: the engine finds and filters; the window only draws. ----
+
+    /// <summary>One playing episode's danmaku and the viewer's time shift; null when off or nothing fits.</summary>
+    public async Task<(DanmakuTrack Track, long ShiftMs)?> Danmaku(TrialPlayback playback)
+    {
+        var settings = Settings.Danmaku;
+        if (ServerId is not { } server || !settings.Enabled) return null;
+        if (settings.Servers.Length == 0 && !(settings.UseBuiltin && VioraEngineMethods.DanmakuBuiltinAvailable())) return null;
+        var target = VioraEngineMethods.DanmakuTarget(server, playback.Item);
+        var config = new DanmakuConfig(settings.Servers, settings.UseBuiltin, DanmakuConvert.None, DanmakuColorMode.None,
+            "", "解说,手语", 3000);
+        if (await VioraEngineMethods.DanmakuResolve(_store, config, target) is not { } track) return null;
+        return (track, VioraEngineMethods.DanmakuChoice(_store, target.Key)?.ShiftMs ?? 0);
+    }
+
     // ---- Online subtitles (OpenSubtitles, 射手网) for what is playing. ----
 
     private SubtitleSearch SubtitleSearch()
