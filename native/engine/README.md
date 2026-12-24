@@ -10,12 +10,15 @@
 - `store`：本机 SQLite（一台设备一个文件，带版本号迁移；遇到更新版本 Viora 写过的库不动它）：服务器列表和排序、设置、本机播放时间（最多 500 条）、没发出去的停止上报、固定设备 ID。密码和令牌不进数据库，放系统凭据库（Windows 凭据管理器 / Android Keystore）。`import_flutter_prefs` 读稳定版的 shared_preferences 文件（Windows 的 JSON、Android 的 XML 都认），把服务器、设置、播放时间、待补发上报导进来，已有的不覆盖、重复导入不会多出来，旧文件只读不写；旧密码令牌只返回凭据库里的键名（配置里有明文的连值一起返回），由界面层搬到新凭据库。`account_scope` 和稳定版的账号身份算法一致，旧的播放时间能接上。
 - `index` / `title`：本机索引，和服务器列表在同一个 SQLite 文件里。每台服务器的电影和剧集（不含单集）整库同步进来（`sync_index`：所有媒体库都完整读到才替换旧索引，同步期间换了账号就不写），搜索支持中文、全拼和拼音首字母（多音字的几种读法都收，「漫长的季节」用 mcdjj 和 mzdjj 都能搜到），繁简、全角半角、「第二季」「(2021)」这类后缀都先归一化。跨服务器聚合按 TMDB / IMDb / TVDB 判断同一部片，没有 ID 时看标题和年份（差一年以内）；首页「最近入库」按服务器平均分名额，片多的服务器不会把别的挤掉。规则和稳定版一样。条目多了 `tvdb_id` 和入库时间 `added_ms`。
 - `ffi`：用 [UniFFI](https://mozilla.github.io/uniffi-rs/) 导出统一的 `ServerAccount`（Emby、Jellyfin、Plex、飞牛同一套方法，界面不用区分服务器类型）和 `plex_create_pin` / `plex_check_pin`，生成 Kotlin（官方）和 C#（[uniffi-bindgen-cs](https://github.com/NordSecurity/uniffi-bindgen-cs) v0.12.1，对应 UniFFI 0.32.2，所以 UniFFI 版本固定）。方法都是异步的，Kotlin 里是 `suspend fun`，C# 里是 `Task`。
+- 出错时错误里写明哪一家、哪个调用、哪个请求、HTTP 状态（`emby.item: emby GET /emby/Users/u1/Items/x -> HTTP 404`），不含查询参数和令牌；`set_logger` 接上宿主日志后，每个请求一行（方法、路径、状态、耗时），每个失败的调用一行。参数在发请求前检查，空 ID、负的播放位置、超范围的条数直接报 `InvalidArgument` 并说明原因。
+- 本机索引：Emby / Jellyfin 平时只取上次同步之后改过的条目（一个请求），30 天或 `force_full` 时整库重建（同时删掉服务器上已删除的）；Plex、飞牛没有按时间过滤的接口，每次整库。
 - 令牌不进日志（`Session` 的 Debug 输出会隐藏），不跟随跳转转发到其他来源。
 
 ## 测试
 
 ```sh
-cargo test --locked                 # 单元测试 + 回环假服务器测试
+cargo test --locked                 # 单元测试 + 回环假服务器测试（含断网、并发、极端输入：tests/stress.rs，最容易悄悄算错的 5 处：tests/corners.rs）
+cargo run --release --example bench # 5 万部片的索引、搜索、分组耗时
 ./smoke/run-csharp.sh               # C# 程序经绑定调用 Rust，对假服务器跑登录到拉全库
 cargo run --features bindgen --bin uniffi-bindgen -- generate \
   --library target/release/libviora_engine.so --language kotlin --out-dir target/bindings/kotlin
@@ -25,4 +28,4 @@ cargo run --features bindgen --bin uniffi-bindgen -- generate \
 
 ## 接下来
 
-增量索引同步；WebDAV 同步；片头片尾和弹幕的网络部分。两端界面逐步改为调用这里，删掉 C# / Kotlin 里各自的网络和解析代码。
+WebDAV 同步；片头片尾和弹幕的网络部分。两端界面逐步改为调用这里，删掉 C# / Kotlin 里各自的网络和解析代码。

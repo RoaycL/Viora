@@ -101,7 +101,10 @@ fn same(a: &MediaItem, a_norm: &str, b: &MediaItem, b_norm: &str) -> bool {
             return x == y;
         }
     }
-    a_norm == b_norm && !matches!((a.year, b.year), (Some(x), Some(y)) if (x - y).abs() > 1)
+    // A title of only symbols normalizes to nothing: that matches nothing.
+    !a_norm.is_empty()
+        && a_norm == b_norm
+        && !matches!((a.year, b.year), (Some(x), Some(y)) if (x - y).abs() > 1)
 }
 
 #[uniffi::export]

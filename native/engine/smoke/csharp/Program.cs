@@ -61,6 +61,8 @@ _ = Task.Run(async () =>
 });
 
 var identity = new ClientIdentity("Viora", "Smoke PC", "install", "0.18.0", "Viora/0.18.0");
+var logLines = new System.Collections.Concurrent.ConcurrentBag<string>();
+VioraEngineMethods.SetLogger(new SmokeLogger(logLines));
 using var account = new ServerAccount(ServerKind.Emby, prefix, "alice", identity);
 var info = await account.PublicInfo();
 Check(info.ServerId == "srv" && info.Kind == ServerKind.Emby, "public info");
@@ -88,4 +90,14 @@ var servers = store.Servers();
 Check(imported.ServersAdded == 1 && servers.Length == 1 && servers[0].Kind == ServerKind.Plex && servers[0].Name == "家"
       && store.DeviceId() == "d1", "store imports old prefs");
 Check(imported.Secrets.Any(x => x.VaultKey == "viora.server.s.token" && x.Value == null), "import names vault keys");
+try { await account.Item(" "); Check(false, "blank id refused"); }
+catch (EngineException.InvalidArgument e) { Check(e.Message.Contains("id is empty"), "blank id refused before any request: " + e.Message); }
+try { await account.Item("missing"); }
+catch (EngineException.ItemUnavailable e) { Check(e.Message.Contains("emby.item") && !e.Message.Contains("tok"), "error names the call, not the token: " + e.Message); }
+Check(logLines.Any(l => l.Contains("emby GET") && !l.Contains("api_key")), "logger gets request lines without query");
 Console.WriteLine("C# binding smoke passed");
+
+class SmokeLogger(System.Collections.Concurrent.ConcurrentBag<string> lines) : EngineLogger
+{
+    public void Log(Level level, string message) => lines.Add($"{level} {message}");
+}

@@ -25,9 +25,23 @@ impl Seen {
 }
 
 pub type Handler = dyn Fn(&Seen) -> (u16, String) + Send + Sync;
+pub type RawHandler = dyn Fn(&Seen) -> Vec<u8> + Send + Sync;
 
 /// Serves each connection once and closes it. Returns base URL and the log.
 pub fn serve(handler: Box<Handler>) -> (String, Arc<Mutex<Vec<Seen>>>) {
+    serve_raw(Box::new(move |seen| {
+        let (status, payload) = handler(seen);
+        format!(
+            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        )
+        .into_bytes()
+    }))
+}
+
+/// Like `serve`, but the handler writes the raw response bytes (or none,
+/// to drop the connection), for broken-network tests.
+pub fn serve_raw(handler: Box<RawHandler>) -> (String, Arc<Mutex<Vec<Seen>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -67,13 +81,9 @@ pub fn serve(handler: Box<Handler>) -> (String, Arc<Mutex<Vec<Seen>>>) {
                 headers,
                 body: String::from_utf8_lossy(&body).into_owned(),
             };
-            let (status, payload) = handler(&seen);
+            let response = handler(&seen);
             seen_log.lock().unwrap().push(seen);
-            let response = format!(
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                payload.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(&response);
         }
     });
     (base, log)
