@@ -466,6 +466,8 @@ class EngineBrowseActivity : ComponentActivity() {
             try {
                 val info = browser.versions(item)
                 heading.text = before
+                // This lookup is done: open() starts its own job, and would refuse while this one counts as running.
+                job = null
                 if (info.sources.size == 1) open(item, info, info.sources[0]) else chooseVersion(item, info)
             } catch (cancelled: CancellationException) {
                 throw cancelled
