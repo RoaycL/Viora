@@ -336,6 +336,12 @@ internal sealed partial class ShellWindow
         }
         var playback = await Engine.Open(item, info, source);
         var url = await Engine.PlayerUrl(playback);
+        var subtitles = new List<Uri>();
+        foreach (var subtitle in playback.Subtitles ?? [])
+        {
+            try { subtitles.Add(new Uri(await Engine.PlayerSubtitleUrl(subtitle))); }
+            catch (Exception e) { System.Diagnostics.Debug.WriteLine($"subtitle: {e.GetType().Name}"); }
+        }
         var window = _playerWindow ?? CreatePlayerWindow();
         window.Activate();
         var current = playback;
@@ -356,7 +362,13 @@ internal sealed partial class ShellWindow
             {
                 current = await Engine.Transcoded(current, at);
                 return new Uri(await Engine.PlayerUrl(current));
-            }));
+            })
+        {
+            Subtitles = subtitles,
+            Segments = async duration => (await Engine.Segments(current, duration))
+                .Select(s => new ServerSkip(s.StartMs, s.EndMs, EngineTrialSession.SkipLabel(s.Kind))).ToList(),
+            Danmaku = async () => await Engine.Danmaku(current) is { } found ? (found.Track.Comments, found.ShiftMs) : null,
+        });
     }
 
     private static string SourceCaption(uniffi.viora_engine.MediaSource source)

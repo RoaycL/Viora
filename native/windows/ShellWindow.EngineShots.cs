@@ -56,6 +56,17 @@ internal sealed partial class ShellWindow
                         OpenEngineDetail(new HomeTile.Item(item), Brush(0xFF172336));
                         await Shot("5-detail", 8);
                         ClosePopulatedDetail();
+                        try
+                        {
+                            await PlayOnEngine(item);
+                            if (_playerWindow is { } player)
+                            {
+                                player.AppWindow.Resize(new Windows.Graphics.SizeInt32(1920, 1080));
+                                await Shot("5b-player", 15, player.ShotRoot);
+                                player.Close();
+                            }
+                        }
+                        catch (Exception e) { Note($"player: {e.GetType().Name}: {EngineTrialSession.Describe(e)}"); }
                     }
                 }
                 SelectPage(ShellPage.History);
@@ -81,11 +92,11 @@ internal sealed partial class ShellWindow
                 Close();
             }
 
-            async Task Shot(string name, int settleSeconds)
+            async Task Shot(string name, int settleSeconds, UIElement? what = null)
             {
                 await Task.Delay(TimeSpan.FromSeconds(settleSeconds));
                 var capture = new RenderTargetBitmap();
-                await capture.RenderAsync(_root);
+                await capture.RenderAsync(what ?? _root);
                 var pixels = (await capture.GetPixelsAsync()).ToArray();
                 using var stream = File.Create(Path.Combine(dir, name + ".png")).AsRandomAccessStream();
                 var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
