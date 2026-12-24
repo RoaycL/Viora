@@ -66,6 +66,7 @@ class EngineBrowseActivity : ComponentActivity() {
     private lateinit var username: EditText
     private lateinit var password: EditText
     private lateinit var signIn: Button
+    private lateinit var plexLink: Button
     private lateinit var status: TextView
     private lateinit var libraryList: ListView
     private lateinit var heading: TextView
@@ -92,6 +93,7 @@ class EngineBrowseActivity : ComponentActivity() {
             Build.MODEL ?: "Android TV",
         )
         setContentView(layout())
+        chooseKind(kind)
         browser.lastServer()?.let { saved ->
             chooseKind(saved.kind)
             address.setText(saved.address)
@@ -120,12 +122,13 @@ class EngineBrowseActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun submit() {
-        if (job?.isActive == true) return
+    private fun submit(token: String? = null) {
+        if (job?.isActive == true && token == null) return
         val chosen = kind
         val url = address.text.toString()
-        val user = username.text.toString()
-        val secret = password.text.toString()
+        // Plex signs in with an account token in place of a username and password.
+        val user = if (token != null) "" else username.text.toString()
+        val secret = token ?: password.text.toString()
         signIn.isEnabled = false
         status.text = "正在登录…"
         job = scope.launch {
@@ -139,6 +142,43 @@ class EngineBrowseActivity : ComponentActivity() {
                 status.text = EngineBrowser.describe(failure)
             } finally {
                 signIn.isEnabled = true
+            }
+        }
+    }
+
+    /** Shows a plex.tv/link code and signs in once the person has entered it there. */
+    private fun linkPlex() {
+        if (job?.isActive == true) return
+        if (address.text.isBlank()) {
+            status.text = "先填 Plex 服务器地址，例如 http://192.168.1.10:32400"
+            return
+        }
+        plexLink.isEnabled = false
+        status.text = "正在向 plex.tv 申请登录码…"
+        job = scope.launch {
+            try {
+                val pin = browser.plexPin()
+                status.text = "在手机或电脑上打开 plex.tv/link，输入：${pin.code}\n（5 分钟内有效，输入后这里会自动登录）"
+                val deadline = System.currentTimeMillis() + PIN_WAIT_MS
+                var token: String? = null
+                while (token == null && System.currentTimeMillis() < deadline) {
+                    delay(PIN_POLL_MS)
+                    token = browser.plexToken(pin)
+                }
+                if (token == null) {
+                    status.text = "登录码已过期，请重新获取"
+                    return@launch
+                }
+                status.text = "已关联，正在登录…"
+                plexLink.isEnabled = true
+                job = null
+                submit(token)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                status.text = EngineBrowser.describe(failure)
+            } finally {
+                plexLink.isEnabled = true
             }
         }
     }
@@ -385,6 +425,9 @@ class EngineBrowseActivity : ComponentActivity() {
     private fun chooseKind(next: ServerKind) {
         kind = next
         for ((value, button) in kinds) button.isSelected = value == next
+        // Plex: a plex.tv/link code, or a plex.tv username and password.
+        plexLink.visibility = if (next == ServerKind.PLEX) View.VISIBLE else View.GONE
+        username.hint = if (next == ServerKind.PLEX) "plex.tv 用户名（用登录码可不填）" else "用户名"
     }
 
     private fun layout(): View {
@@ -404,7 +447,7 @@ class EngineBrowseActivity : ComponentActivity() {
             setBackgroundResource(R.drawable.home_tab)
         }
 
-        kinds = listOf(ServerKind.EMBY to "Emby", ServerKind.JELLYFIN to "Jellyfin", ServerKind.FNOS to "飞牛影视")
+        kinds = listOf(ServerKind.EMBY to "Emby", ServerKind.JELLYFIN to "Jellyfin", ServerKind.FNOS to "飞牛影视", ServerKind.PLEX to "Plex")
             .map { (value, caption) -> value to button(caption).apply { setOnClickListener { chooseKind(value) } } }
         address = field("服务器地址", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         username = field("用户名", InputType.TYPE_CLASS_TEXT)
@@ -413,8 +456,8 @@ class EngineBrowseActivity : ComponentActivity() {
             setOnEditorActionListener { _, action, _ -> (action == EditorInfo.IME_ACTION_DONE).also { if (it) submit() } }
         }
         signIn = button("登录").apply { setOnClickListener { submit() } }
+        plexLink = button("用 plex.tv/link 登录码登录").apply { setOnClickListener { linkPlex() } }
         status = TextView(this).apply { setTextColor(0xFFFFB4A9.toInt()); textSize = 15f }
-        chooseKind(kind)
 
         val title = TextView(this).apply {
             text = "连接服务器（新引擎试验）"
@@ -422,17 +465,18 @@ class EngineBrowseActivity : ComponentActivity() {
             setTextColor(Color.WHITE)
         }
         val note = TextView(this).apply {
-            text = "地址示例：http://192.168.1.10:8096\n由 Rust 引擎联网。密码只用于这次登录，不会保存。暂不支持 Plex。"
+            text = "地址示例：http://192.168.1.10:8096\n由 Rust 引擎联网。密码只用于这次登录，不会保存。Plex 可以用 plex.tv/link 登录码登录。"
             textSize = 14f
             setTextColor(0xB3FFFFFF.toInt())
         }
+        plexLink.visibility = View.GONE
         val kindRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             for ((_, button) in kinds) addView(button, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
         }
         form = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            for (view in listOf(note, kindRow, address, username, password, signIn, status)) {
+            for (view in listOf(note, kindRow, address, username, password, signIn, plexLink, status)) {
                 addView(view, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) })
             }
         }
@@ -501,6 +545,8 @@ class EngineBrowseActivity : ComponentActivity() {
     private companion object {
         const val TAG = "VioraEngine"
         const val REPORT_EVERY_MS = 10_000L
+        const val PIN_POLL_MS = 2_000L
+        const val PIN_WAIT_MS = 5 * 60_000L
         @Volatile var loggerInstalled = false
     }
 }

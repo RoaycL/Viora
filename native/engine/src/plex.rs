@@ -553,6 +553,74 @@ impl PlexClient {
         }]
     }
 
+    /// Server-side transcode to HLS (MPEG-TS, H.264/AAC stereo) through the
+    /// universal transcoder, starting at `start_ms`. Plex picks the version by
+    /// its position among the item's Media, so this reads the metadata once.
+    pub async fn transcode_request(
+        &self,
+        source: &MediaSource,
+        play_session_id: Option<&str>,
+        max_bitrate: Option<i64>,
+        start_ms: i64,
+    ) -> Result<PlaybackRequest, Error> {
+        let token = self
+            .session
+            .as_ref()
+            .ok_or(Error::NotSignedIn(String::new()))?
+            .token
+            .clone();
+        let meta = self.metadata_of(&source.item_id).await?;
+        let media_index = meta["Media"]
+            .as_array()
+            .and_then(|media| {
+                media.iter().position(|m| {
+                    json_str(&m["Part"][0]["id"]).as_deref() == Some(source.id.as_str())
+                })
+            })
+            .ok_or_else(|| {
+                Error::ItemUnavailable(format!(
+                    "plex transcode: part {} is no longer on item {}",
+                    source.id, source.item_id
+                ))
+            })?;
+        let session = play_session_id.map_or_else(|| net::random_hex(1), str::to_owned);
+        let kbps = max_bitrate.unwrap_or(20_000_000) / 1000;
+        let mut query = vec![
+            ("path", format!("/library/metadata/{}", source.item_id)),
+            ("mediaIndex", media_index.to_string()),
+            ("partIndex", "0".to_owned()),
+            ("protocol", "hls".to_owned()),
+            ("fastSeek", "1".to_owned()),
+            ("directPlay", "0".to_owned()),
+            ("directStream", "1".to_owned()),
+            ("directStreamAudio", "0".to_owned()),
+            ("videoQuality", "100".to_owned()),
+            ("maxVideoBitrate", kbps.to_string()),
+            ("subtitles", "none".to_owned()),
+            ("offset", (start_ms / 1000).to_string()),
+            ("session", session.clone()),
+            ("X-Plex-Session-Identifier", session),
+            (
+                "X-Plex-Client-Profile-Extra",
+                "add-transcode-target(type=videoProfile&context=streaming&protocol=hls\
+                 &container=mpegts&videoCodec=h264&audioCodec=aac)+add-limitation(scope=videoAudioCodec\
+                 &scopeName=aac&type=upperBound&name=audio.channels&value=2)"
+                    .to_owned(),
+            ),
+        ];
+        query.extend(
+            identity_headers(&self.identity, platform())
+                .into_iter()
+                .filter(|(name, _)| name.starts_with("X-Plex-")),
+        );
+        query.push(("X-Plex-Token", token));
+        let url = self.url("/video/:/transcode/universal/start.m3u8", &query);
+        Ok(PlaybackRequest {
+            url: url.into(),
+            headers: self.stream_headers(),
+        })
+    }
+
     pub fn stream_request(
         &self,
         source: &MediaSource,

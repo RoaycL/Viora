@@ -236,7 +236,7 @@ impl ServerAccount {
 
     /// HLS transcode (H.264/AAC stereo) for a source the device cannot
     /// decode, starting at `start_ms` (the stream itself then starts at 0).
-    /// Emby and Jellyfin only for now: other servers return `Unsupported`.
+    /// Emby, Jellyfin and Plex; fnOS returns `Unsupported` for now.
     pub async fn transcode_request(
         &self,
         source: MediaSource,
@@ -255,10 +255,13 @@ impl ServerAccount {
             Client::Emby(c) => {
                 c.transcode_request(&source, play_session_id.as_deref(), max_bitrate, start_ms)
             }
-            Client::Plex(_) | Client::Fnos(_) => Err(Error::Unsupported(format!(
-                "{} transcoding is not wired yet; offer direct play only",
-                client.name()
-            ))),
+            Client::Plex(c) => {
+                c.transcode_request(&source, play_session_id.as_deref(), max_bitrate, start_ms)
+                    .await
+            }
+            Client::Fnos(_) => Err(Error::Unsupported(
+                "fnos transcoding is not wired yet; offer direct play only".into(),
+            )),
         };
         traced(client.name(), "transcode_request", result)
     }

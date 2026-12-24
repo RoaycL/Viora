@@ -7,6 +7,9 @@ import uniffi.viora_engine.MediaLibrary
 import uniffi.viora_engine.MediaItem
 import uniffi.viora_engine.MediaSource
 import uniffi.viora_engine.PlaybackInfo
+import uniffi.viora_engine.PlexPin
+import uniffi.viora_engine.plexCheckPin
+import uniffi.viora_engine.plexCreatePin
 import uniffi.viora_engine.StreamKind
 import uniffi.viora_engine.ReportKind
 import uniffi.viora_engine.ServerAccount
@@ -55,6 +58,12 @@ internal class EngineBrowser(storePath: String, appVersion: String, deviceName: 
         val line = record.lines.firstOrNull { it.id == record.activeLineId } ?: record.lines.firstOrNull()
         line?.let { Saved(record.kind, it.url, record.username) }
     }
+
+    /** A code to enter at plex.tv/link; [plexToken] tells when it is linked. */
+    suspend fun plexPin(): PlexPin = plexCreatePin(identity)
+
+    /** The Plex account token once the code is linked, else null. Pass it as the password. */
+    suspend fun plexToken(pin: PlexPin): String? = plexCheckPin(identity, pin.id)
 
     /** Signs in and lists the libraries. A failed sign-in keeps no account. */
     suspend fun signIn(kind: ServerKind, address: String, username: String, password: String): List<MediaLibrary> {

@@ -319,6 +319,51 @@ async fn playback_versions_streams_and_urls() {
 }
 
 #[tokio::test]
+async fn transcode_names_the_version_by_its_media_position() {
+    // An empty Media first: the playable part is Plex's mediaIndex 1, not 0.
+    let mut body = playable();
+    body["Metadata"][0]["Media"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    let (base, _) = serve(Box::new(move |seen| match path(&seen.target) {
+        "/library/metadata/42" => container(body.clone()),
+        _ => (404, "{}".into()),
+    }));
+    let client = signed_in(&base);
+    let info = client.playback_info("42", true).await.unwrap();
+    let request = client
+        .transcode_request(&info.sources[0], Some("sess1"), Some(8_000_000), 95_500)
+        .await
+        .unwrap();
+    let url = url::Url::parse(&request.url).unwrap();
+    assert_eq!(url.path(), "/video/:/transcode/universal/start.m3u8");
+    let q = |k: &str| {
+        url.query_pairs()
+            .find(|(a, _)| a == k)
+            .map(|(_, v)| v.into_owned())
+    };
+    assert_eq!(q("path").as_deref(), Some("/library/metadata/42"));
+    assert_eq!(q("mediaIndex").as_deref(), Some("1"));
+    assert_eq!(q("protocol").as_deref(), Some("hls"));
+    assert_eq!(q("offset").as_deref(), Some("95"));
+    assert_eq!(q("maxVideoBitrate").as_deref(), Some("8000"));
+    assert_eq!(q("session").as_deref(), Some("sess1"));
+    assert_eq!(q("X-Plex-Token").as_deref(), Some("srv-token"));
+    assert!(q("X-Plex-Client-Identifier").is_some());
+    assert!(q("X-Plex-Client-Profile-Extra")
+        .unwrap()
+        .contains("videoCodec=h264&audioCodec=aac"));
+
+    let mut gone = info.sources[0].clone();
+    gone.id = "901".into();
+    assert!(matches!(
+        client.transcode_request(&gone, None, None, 0).await,
+        Err(viora_engine::Error::ItemUnavailable(_))
+    ));
+}
+
+#[tokio::test]
 async fn timeline_reports_and_scrobble() {
     let (base, log) = serve(Box::new(|seen| match path(&seen.target) {
         "/library/metadata/42" => container(playable()),
