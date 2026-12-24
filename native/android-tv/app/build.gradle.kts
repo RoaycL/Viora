@@ -14,11 +14,21 @@ android {
         versionCode = 2
         versionName = "0.2.0"
         testInstrumentationRunner = "com.viora.nativeplayer.tv.NativePlaybackSmoke"
+        // The Rust libraries exist only for these; JNA would otherwise add x86/mips folders without them.
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
     }
 
     sourceSets.getByName("main").jniLibs.directories.add(layout.buildDirectory.dir("viora-rust/jniLibs").get().asFile.absolutePath)
     sourceSets.getByName("debug").jniLibs.directories.add(
         layout.buildDirectory.dir("viora-rust/debugJniLibs").get().asFile.absolutePath
+    )
+
+    // Rust engine trial page (Debug only): scripts/native/build-tv-engine.sh writes both.
+    sourceSets.getByName("debug").jniLibs.directories.add(
+        layout.buildDirectory.dir("viora-rust/engineJniLibs").get().asFile.absolutePath
+    )
+    sourceSets.getByName("debug").kotlin.directories.add(
+        layout.buildDirectory.dir("viora-rust/kotlin").get().asFile.absolutePath
     )
 
     sourceSets.getByName("androidTest").assets.directories.add(
@@ -43,6 +53,10 @@ dependencies {
     implementation("androidx.activity:activity:1.10.1")
     implementation("androidx.media3:media3-exoplayer:1.11.1")
     implementation("androidx.media3:media3-ui:1.11.1")
+    // Engine bindings (UniFFI): JNA loads libviora_engine.so; suspend calls need coroutines.
+    debugImplementation("net.java.dev.jna:jna:5.17.0@aar")
+    debugImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    testDebugImplementation("net.java.dev.jna:jna:5.17.0")
     testImplementation("junit:junit:4.13.2")
 }
 
@@ -70,6 +84,20 @@ val verifyVioraDebugFixtureJni by tasks.registering {
 }
 tasks.matching { it.name == "preDebugBuild" }.configureEach { dependsOn(verifyVioraDebugFixtureJni) }
 
+val verifyVioraEngine by tasks.registering {
+    doLast {
+        for (abi in listOf("arm64-v8a", "armeabi-v7a", "x86_64")) {
+            val library = layout.buildDirectory.file("viora-rust/engineJniLibs/$abi/libviora_engine.so").get().asFile
+            check(library.isFile && library.length() > 0) {
+                "Missing Viora engine for $abi. Run scripts/native/build-tv-engine.sh before Gradle."
+            }
+        }
+        val bindings = layout.buildDirectory.file("viora-rust/kotlin/uniffi/viora_engine/viora_engine.kt").get().asFile
+        check(bindings.isFile) { "Missing engine Kotlin bindings. Run scripts/native/build-tv-engine.sh before Gradle." }
+    }
+}
+tasks.matching { it.name == "preDebugBuild" }.configureEach { dependsOn(verifyVioraEngine) }
+
 // Linux host unit tests use precisely the same byte-array JNI adapter and
 // Rust path planners as TV. Never put the host shim inside the APK.
 val buildProviderTestBridge by tasks.registering(Exec::class) {
@@ -93,6 +121,9 @@ tasks.withType<Test>().matching { it.name == "testDebugUnitTest" }.configureEach
         val rangeFixture = layout.projectDirectory.file("../../fixtures/https-range-sample.mp4.gz.b64")
         inputs.file(rangeFixture)
         systemProperty("viora.range.fixture", rangeFixture.asFile.absolutePath)
+        // EngineBrowserTest loads the host build of the engine (build-tv-engine.sh makes it).
+        systemProperty("jna.library.path", layout.projectDirectory.dir("../../engine/target/release").asFile.absolutePath)
+        systemProperty("viora.engine.host", layout.projectDirectory.file("../../engine/target/release/libviora_engine.so").asFile.absolutePath)
         systemProperty("viora.paths.bridge", layout.buildDirectory.file("viora-rust/host/libviora_paths.so").get().asFile.absolutePath)
     }
 }

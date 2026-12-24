@@ -57,7 +57,7 @@ impl std::fmt::Debug for Session {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct Library {
+pub struct MediaLibrary {
     pub id: String,
     pub name: String,
     pub collection_type: Option<String>,

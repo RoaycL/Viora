@@ -10,8 +10,8 @@ use sha1::{Digest, Sha1};
 use url::Url;
 
 use crate::models::{
-    Header, ItemKind, Library, MediaItem, MediaSource, MediaStream, PlaybackInfo, PlaybackRequest,
-    PublicInfo, ReportKind, ServerKind, Session, StreamKind, UserData, VideoRange,
+    Header, ItemKind, MediaItem, MediaLibrary, MediaSource, MediaStream, PlaybackInfo,
+    PlaybackRequest, PublicInfo, ReportKind, ServerKind, Session, StreamKind, UserData, VideoRange,
 };
 use crate::net::{self, encode};
 use crate::{ClientIdentity, Error};
@@ -273,7 +273,7 @@ impl EmbyClient {
     }
 
     /// Video libraries only (music, books, live TV are left out).
-    pub async fn libraries(&self) -> Result<Vec<Library>, Error> {
+    pub async fn libraries(&self) -> Result<Vec<MediaLibrary>, Error> {
         let path = format!("/Users/{}/Views", encode(self.user_id()?));
         let data: RawPage<RawView> = serde_json::from_value(self.get_json(&path, &[]).await?)
             .map_err(|_| Error::InvalidResponse(String::new()))?;
@@ -282,7 +282,7 @@ impl EmbyClient {
             .into_iter()
             .filter(|v| LIBRARY_TYPES.contains(&v.collection_type.as_deref()))
             .filter_map(|v| {
-                Some(Library {
+                Some(MediaLibrary {
                     id: v.id.filter(|s| !s.is_empty())?,
                     name: v.name.unwrap_or_default(),
                     collection_type: v.collection_type,

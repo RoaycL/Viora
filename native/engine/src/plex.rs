@@ -11,8 +11,8 @@ use url::Url;
 
 use crate::log::{self, Level};
 use crate::models::{
-    Header, ItemKind, Library, MediaItem, MediaSource, MediaStream, PlaybackInfo, PlaybackRequest,
-    PublicInfo, ReportKind, ServerKind, Session, StreamKind, UserData, VideoRange,
+    Header, ItemKind, MediaItem, MediaLibrary, MediaSource, MediaStream, PlaybackInfo,
+    PlaybackRequest, PublicInfo, ReportKind, ServerKind, Session, StreamKind, UserData, VideoRange,
 };
 use crate::net::{self, encode, json_i32, json_str};
 use crate::{ClientIdentity, Error};
@@ -340,12 +340,12 @@ impl PlexClient {
             .collect::<Vec<_>>())
     }
 
-    pub async fn libraries(&self) -> Result<Vec<Library>, Error> {
+    pub async fn libraries(&self) -> Result<Vec<MediaLibrary>, Error> {
         Ok(self
             .sections()
             .await?
             .into_iter()
-            .map(|s| Library {
+            .map(|s| MediaLibrary {
                 id: s.key,
                 name: s.title,
                 collection_type: Some(if s.movies { "movies" } else { "tvshows" }.to_owned()),

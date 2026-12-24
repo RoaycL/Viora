@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 use url::Url;
 
 use crate::models::{
-    Header, ItemKind, Library, MediaItem, MediaSource, MediaStream, PlaybackInfo, PlaybackRequest,
-    PublicInfo, ReportKind, ServerKind, Session, StreamKind, UserData, VideoRange,
+    Header, ItemKind, MediaItem, MediaLibrary, MediaSource, MediaStream, PlaybackInfo,
+    PlaybackRequest, PublicInfo, ReportKind, ServerKind, Session, StreamKind, UserData, VideoRange,
 };
 use crate::net::{self, encode, json_flag, json_i32, json_i64, json_str, now_ms, random_u64};
 use crate::{ClientIdentity, Error};
@@ -355,7 +355,7 @@ impl FnosClient {
             .collect()
     }
 
-    pub async fn libraries(&self) -> Result<Vec<Library>, Error> {
+    pub async fn libraries(&self) -> Result<Vec<MediaLibrary>, Error> {
         let list = self.get("/mediadb/list", &[]).await?;
         Ok(list
             .as_array()
@@ -363,7 +363,7 @@ impl FnosClient {
             .iter()
             .filter(|d| matches!(d["category"].as_str(), Some("Movie" | "TV")))
             .filter_map(|d| {
-                Some(Library {
+                Some(MediaLibrary {
                     id: json_str(&d["guid"])?,
                     name: json_str(&d["title"]).unwrap_or_default(),
                     collection_type: Some(

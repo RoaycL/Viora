@@ -10,7 +10,7 @@ use crate::emby::EmbyClient;
 use crate::fnos::FnosClient;
 use crate::log::{self, Level};
 use crate::models::{
-    Library, MediaItem, MediaSource, MediaStream, PlaybackInfo, PlaybackRequest, PublicInfo,
+    MediaItem, MediaLibrary, MediaSource, MediaStream, PlaybackInfo, PlaybackRequest, PublicInfo,
     ReportKind, ServerKind, Session,
 };
 use crate::plex::{PlexClient, PlexPin};
@@ -162,7 +162,7 @@ impl ServerAccount {
         dispatch!(&mut *self.client.write().await, "login", c => c.login(&password).await.map(|s| s.clone()))
     }
 
-    pub async fn libraries(&self) -> Result<Vec<Library>, Error> {
+    pub async fn libraries(&self) -> Result<Vec<MediaLibrary>, Error> {
         dispatch!(&*self.client.read().await, "libraries", c => c.libraries().await)
     }
 

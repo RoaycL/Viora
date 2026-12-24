@@ -1,0 +1,129 @@
+package com.viora.nativeplayer.tv
+
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Assume.assumeTrue
+import org.junit.Before
+import org.junit.Test
+import uniffi.viora_engine.EngineException
+import uniffi.viora_engine.ServerKind
+import java.io.File
+import java.net.InetSocketAddress
+import java.nio.file.Files
+import java.util.Collections
+
+/**
+ * Runs the TV trial page's logic over the real engine (host build) and a synthetic
+ * Jellyfin server on 127.0.0.1. No real server or account.
+ */
+class EngineBrowserTest {
+    private val seen: MutableList<String> = Collections.synchronizedList(mutableListOf())
+    private lateinit var server: HttpServer
+    private lateinit var dir: File
+
+    @Before
+    fun start() {
+        // Gradle sets this on Linux, where CI runs; there the library must exist.
+        val host = System.getProperty("viora.engine.host")
+        assumeTrue("engine host library is only wired on Linux", host != null)
+        check(File(host!!).isFile) { "Missing $host. Run scripts/native/build-tv-engine.sh first." }
+        dir = Files.createTempDirectory("engine-trial").toFile()
+        server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            val path = exchange.requestURI.path
+            val auth = exchange.requestHeaders.getFirst("Authorization").orEmpty()
+            val body = exchange.requestBody.readBytes().toString(Charsets.UTF_8)
+            seen += "${exchange.requestMethod} $path"
+            val (status, reply) = when {
+                path == "/Users/AuthenticateByName" && body.contains("\"Pw\":\"secret-pw\"") ->
+                    200 to """{"AccessToken":"tok-123","User":{"Id":"u1"}}"""
+                path == "/Users/AuthenticateByName" -> 401 to "{}"
+                !auth.contains("tok-123") -> 401 to "{}"
+                path == "/Users/u1/Views" ->
+                    200 to """{"Items":[{"Id":"lib1","Name":"电影","CollectionType":"movies"}],"TotalRecordCount":1}"""
+                path == "/Users/u1/Items" && exchange.requestURI.query.orEmpty().contains("ParentId=lib1") ->
+                    200 to """{"Items":[
+                        {"Id":"m1","Name":"流浪地球","Type":"Movie","ProductionYear":2019},
+                        {"Id":"s1","Name":"三体","Type":"Series","ProductionYear":2023}
+                    ],"TotalRecordCount":2}"""
+                else -> 404 to "{}"
+            }
+            val bytes = reply.toByteArray()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(status, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+    }
+
+    @After
+    fun stop() {
+        if (::server.isInitialized) server.stop(0)
+        if (::dir.isInitialized) dir.deleteRecursively()
+    }
+
+    private val address get() = "http://127.0.0.1:${server.address.port}"
+    private fun browser() = EngineBrowser(File(dir, "engine.sqlite").absolutePath, "0.2.0", "JVM test")
+
+    @Test
+    fun signInListsLibrariesThenTitlesAndRemembersOnlyTheForm() = runBlocking {
+        browser().use { browser ->
+            val libraries = browser.signIn(ServerKind.JELLYFIN, " $address/ ", " alice ", "secret-pw")
+            assertEquals(listOf("lib1" to "电影"), libraries.map { it.id to it.name })
+            val items = browser.items("lib1")
+            assertEquals(listOf("流浪地球 · 2019 · 电影", "三体 · 2023 · 剧集"), items.map(EngineBrowser::caption))
+        }
+        assertEquals(listOf("POST /Users/AuthenticateByName", "GET /Users/u1/Views", "GET /Users/u1/Items"), seen)
+        browser().use { reopened ->
+            assertEquals(EngineBrowser.Saved(ServerKind.JELLYFIN, address, "alice"), reopened.lastServer())
+        }
+        // Neither the password nor the token reaches the database file.
+        for (file in dir.listFiles().orEmpty()) {
+            val bytes = file.readBytes()
+            for (secret in listOf("secret-pw", "tok-123")) {
+                assertFalse("$secret in ${file.name}", bytes.containsSlice(secret.toByteArray()))
+            }
+        }
+    }
+
+    @Test
+    fun wrongPasswordSaysSoAndKeepsNoAccount() = runBlocking {
+        browser().use { browser ->
+            try {
+                browser.signIn(ServerKind.JELLYFIN, address, "alice", "nope")
+                fail("sign-in should be refused")
+            } catch (refused: EngineException.AuthRejected) {
+                assertTrue(EngineBrowser.describe(refused).startsWith("用户名或密码错误\n"))
+            }
+            try {
+                browser.items("lib1")
+                fail("no account after a refused sign-in")
+            } catch (_: IllegalStateException) {
+            }
+            assertNull(browser.lastServer())
+        }
+    }
+
+    @Test
+    fun badAddressIsNamedBeforeAnyRequest() = runBlocking {
+        browser().use { browser ->
+            try {
+                browser.signIn(ServerKind.EMBY, "192.168.1.10:8096", "alice", "pw")
+                fail("an address without http:// should be refused")
+            } catch (refused: EngineException.InvalidAddress) {
+                assertTrue(EngineBrowser.describe(refused).startsWith("地址不对"))
+            }
+        }
+        assertArrayEquals(emptyArray<String>(), seen.toTypedArray())
+    }
+
+    private fun ByteArray.containsSlice(needle: ByteArray): Boolean =
+        (0..size - needle.size).any { start -> needle.indices.all { this[start + it] == needle[it] } }
+}
