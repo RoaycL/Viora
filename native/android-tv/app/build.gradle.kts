@@ -51,6 +51,8 @@ dependencies {
     debugImplementation("com.squareup.okhttp3:okhttp:4.12.0")
     debugImplementation("com.google.code.gson:gson:2.11.0")
     implementation("androidx.activity:activity:1.10.1")
+    // The poster wall: view recycling keeps scrolling smooth on slow TV boxes.
+    implementation("androidx.recyclerview:recyclerview:1.4.0")
     implementation("androidx.media3:media3-exoplayer:1.11.1")
     implementation("androidx.media3:media3-ui:1.11.1")
     // Engine bindings (UniFFI): JNA loads libviora_engine.so; suspend calls need coroutines.

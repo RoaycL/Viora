@@ -405,3 +405,22 @@ async fn timeline_reports_and_scrobble() {
         .unwrap();
     assert_eq!(query(&scrobble.target, "key").as_deref(), Some("42"));
 }
+
+#[test]
+fn poster_goes_through_the_photo_transcoder() {
+    let client = signed_in("http://127.0.0.1:9");
+    let req = client
+        .image_request(
+            &common::poster_item("42", Some("/library/metadata/42/thumb/1")),
+            200,
+        )
+        .unwrap();
+    assert!(
+        req.url.contains("/photo/:/transcode?width=200&height=300"),
+        "{}",
+        req.url
+    );
+    assert!(req
+        .url
+        .contains("url=%2Flibrary%2Fmetadata%2F42%2Fthumb%2F1"));
+}

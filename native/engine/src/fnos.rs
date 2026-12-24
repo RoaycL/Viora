@@ -693,6 +693,29 @@ impl FnosClient {
         })
     }
 
+    /// The poster via sys/img, scaled to `max_width`. Needs the raw token in
+    /// Authorization (no Authx), like the web client.
+    pub fn image_request(&self, item: &MediaItem, max_width: u32) -> Option<PlaybackRequest> {
+        let tag = item
+            .primary_image_tag
+            .as_deref()
+            .filter(|t| !t.is_empty())?;
+        self.token()?;
+        let path = if tag.starts_with('/') {
+            tag.to_owned()
+        } else {
+            format!("/{tag}")
+        };
+        let url = self.url(
+            &format!("{API}/sys/img{path}"),
+            &[("w", max_width.clamp(64, 1920).to_string())],
+        );
+        Some(PlaybackRequest {
+            url: url.into(),
+            headers: self.auth_headers(),
+        })
+    }
+
     /// External subtitle download; signed, so the host fetches it with these
     /// headers and hands the player a local file.
     pub fn subtitle_request(

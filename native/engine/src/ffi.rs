@@ -378,6 +378,16 @@ impl ServerAccount {
         traced(client.name(), "transcode_request", result)
     }
 
+    /// The item's poster scaled to about `max_width` pixels; None without one.
+    /// Headers (fnOS: its token) go with the request, like a stream.
+    pub async fn image_request(&self, item: MediaItem, max_width: u32) -> Option<PlaybackRequest> {
+        match &*self.client.read().await {
+            Client::Emby(c) => c.image_request(&item, max_width),
+            Client::Plex(c) => c.image_request(&item, max_width),
+            Client::Fnos(c) => c.image_request(&item, max_width),
+        }
+    }
+
     /// None when the stream is not an external subtitle this server serves.
     pub async fn subtitle_request(
         &self,

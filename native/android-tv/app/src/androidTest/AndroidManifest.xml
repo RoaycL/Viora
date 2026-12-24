@@ -1,4 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Scroll smoothness of the poster wall: am instrument -w com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.PosterScrollProbe -->
+    <instrumentation android:name="com.viora.nativeplayer.tv.PosterScrollProbe"
+        android:targetPackage="com.viora.nativeplayer.tv" />
     <application>
         <!-- Test package only. Returns one known synthetic JSON document, never app data. -->
         <provider android:name="com.viora.nativeplayer.tv.SeekPlanTestProvider"

@@ -539,3 +539,21 @@ async fn played_and_favorite_toggle_with_post_and_delete() {
         ("DELETE", "/emby/Users/user1/FavoriteItems/x")
     );
 }
+
+#[test]
+fn poster_is_the_scaled_primary_image_without_a_token() {
+    let client = signed_in(ServerKind::Emby, "http://127.0.0.1:9");
+    let req = client
+        .image_request(&common::poster_item("x", Some("t1")), 300)
+        .unwrap();
+    assert!(
+        req.url
+            .starts_with("http://127.0.0.1:9/emby/Items/x/Images/Primary?tag=t1&maxWidth=300"),
+        "{}",
+        req.url
+    );
+    assert!(!req.url.contains("api_key"));
+    assert!(client
+        .image_request(&common::poster_item("x", None), 300)
+        .is_none());
+}

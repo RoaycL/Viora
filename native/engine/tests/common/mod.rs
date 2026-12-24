@@ -99,3 +99,32 @@ pub fn query(target: &str, key: &str) -> Option<String> {
         .find(|(k, _)| k == key)
         .map(|(_, v)| v.into_owned())
 }
+
+/// A movie with only an id and a poster tag (image tests).
+pub fn poster_item(id: &str, tag: Option<&str>) -> viora_engine::models::MediaItem {
+    viora_engine::models::MediaItem {
+        id: id.into(),
+        name: "M".into(),
+        original_title: None,
+        kind: viora_engine::models::ItemKind::Movie,
+        year: None,
+        genres: vec![],
+        overview: None,
+        tmdb_id: None,
+        imdb_id: None,
+        tvdb_id: None,
+        added_ms: None,
+        runtime_ms: None,
+        community_rating: None,
+        official_rating: None,
+        primary_image_tag: tag.map(Into::into),
+        backdrop_image_tag: None,
+        user_data: None,
+        series_id: None,
+        series_name: None,
+        season_id: None,
+        season_number: None,
+        episode_number: None,
+        child_count: None,
+    }
+}

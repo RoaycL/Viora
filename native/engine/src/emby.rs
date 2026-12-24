@@ -719,6 +719,27 @@ impl EmbyClient {
         })
     }
 
+    /// The poster (Primary image) scaled by the server to `max_width`; None
+    /// without an image. Emby / Jellyfin serve images without a token.
+    pub fn image_request(&self, item: &MediaItem, max_width: u32) -> Option<PlaybackRequest> {
+        let tag = item
+            .primary_image_tag
+            .as_deref()
+            .filter(|t| !t.is_empty())?;
+        let url = self.url(
+            &format!("/Items/{}/Images/Primary", encode(&item.id)),
+            &[
+                ("tag", tag.to_owned()),
+                ("maxWidth", max_width.clamp(64, 1920).to_string()),
+                ("quality", "90".to_owned()),
+            ],
+        );
+        Some(PlaybackRequest {
+            url: url.into(),
+            headers: self.stream_headers(),
+        })
+    }
+
     /// External subtitle URL. api_key is added only for this server's own
     /// origin, never for a delivery URL on another host.
     pub fn subtitle_request(

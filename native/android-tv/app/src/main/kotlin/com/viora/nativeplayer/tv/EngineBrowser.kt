@@ -571,6 +571,10 @@ internal class EngineBrowser(
         }.getOrDefault(emptyList()).distinctBy { it.source }.map { "${ratingLabel(it.source)} ${it.formatted}" }
     }
 
+    /** The poster scaled by the server to about [width] pixels; null without one or when signed out. */
+    suspend fun posterRequest(item: MediaItem, width: Int): uniffi.viora_engine.PlaybackRequest? =
+        account?.imageRequest(item, width.toUInt())
+
     /** Adds to or removes from the server's favorites (Plex servers have none). */
     suspend fun setFavorite(item: MediaItem, favorite: Boolean) = signedIn().setFavorite(item.id, favorite)
 

@@ -81,6 +81,8 @@ class EngineBrowseActivity : ComponentActivity() {
     private lateinit var libraryList: ListView
     private lateinit var heading: TextView
     private lateinit var itemList: ListView
+    /** Titles as a poster wall; text lists (home, downloads) stay in [itemList]. */
+    private lateinit var posterGrid: PosterGrid
     private var kind = ServerKind.EMBY
     private var libraries: List<MediaLibrary> = emptyList()
     /** What the right list shows: a library's titles, or one series' episodes. */
@@ -309,11 +311,11 @@ class EngineBrowseActivity : ComponentActivity() {
     private fun open(library: MediaLibrary) {
         job?.cancel()
         heading.text = "${library.name} · 正在读取…"
-        itemList.adapter = null
+        clearItems()
         job = scope.launch {
             try {
                 showItems(library, browser.items(library.id))
-                itemList.requestFocus()
+                focusItems()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -335,7 +337,20 @@ class EngineBrowseActivity : ComponentActivity() {
     private fun show(items: List<MediaItem>, title: String) {
         shown = items
         heading.text = title
-        itemList.adapter = rows(items.map(EngineBrowser::caption))
+        itemList.visibility = View.GONE
+        posterGrid.visibility = View.VISIBLE
+        posterGrid.show(items)
+    }
+
+    /** Loading, or a text list next: the poster wall steps aside. */
+    private fun clearItems() {
+        itemList.adapter = null
+        itemList.visibility = View.VISIBLE
+        posterGrid.visibility = View.GONE
+    }
+
+    private fun focusItems() {
+        if (posterGrid.visibility == View.VISIBLE) posterGrid.focusAt(0) else itemList.requestFocus()
     }
 
     private fun choose(item: MediaItem) {
@@ -350,7 +365,7 @@ class EngineBrowseActivity : ComponentActivity() {
                 val episodes = browser.episodes(item)
                 series = item
                 show(episodes, "${item.name} · ${episodes.size} 集（返回键回到列表）")
-                itemList.requestFocus()
+                focusItems()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -382,7 +397,7 @@ class EngineBrowseActivity : ComponentActivity() {
             .setItems(info.sources.map(EngineBrowser::versionCaption).toTypedArray()) { _, which ->
                 info.sources.getOrNull(which)?.let { open(item, info, it) }
             }
-            .setOnCancelListener { itemList.requestFocus() }
+            .setOnCancelListener { focusItems() }
             .show()
     }
 
@@ -722,7 +737,7 @@ class EngineBrowseActivity : ComponentActivity() {
         video.visibility = View.GONE
         p.release()
         if (sendStop && playback != null) scope.launch { report(ReportKind.STOPPED, playback, position, false) }
-        itemList.requestFocus()
+        focusItems()
     }
 
     private suspend fun report(kind: ReportKind, playback: EngineBrowser.Playback, positionMs: Long, paused: Boolean) {
@@ -762,11 +777,11 @@ class EngineBrowseActivity : ComponentActivity() {
     private fun loadHome() {
         job?.cancel()
         heading.text = "首页 · 正在读取…"
-        itemList.adapter = null
+        clearItems()
         job = scope.launch {
             try {
                 showHome(browser.home())
-                itemList.requestFocus()
+                focusItems()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -809,7 +824,7 @@ class EngineBrowseActivity : ComponentActivity() {
     private fun loadMode(title: String, read: suspend () -> List<MediaItem>) {
         job?.cancel()
         heading.text = "$title · 正在读取…"
-        itemList.adapter = null
+        clearItems()
         job = scope.launch {
             try {
                 val items = read()
@@ -818,7 +833,7 @@ class EngineBrowseActivity : ComponentActivity() {
                 downloadEntries = null
                 library = null
                 showMode(items, title)
-                if (items.isNotEmpty()) itemList.requestFocus()
+                if (items.isNotEmpty()) focusItems()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -853,7 +868,7 @@ class EngineBrowseActivity : ComponentActivity() {
         libraries = emptyList()
         libraryList.visibility = View.GONE
         libraryList.adapter = null
-        itemList.adapter = null
+        clearItems()
         heading.text = ""
         status.text = ""
         form.visibility = View.VISIBLE
@@ -986,10 +1001,15 @@ class EngineBrowseActivity : ComponentActivity() {
                 true
             }
         }
+        posterGrid = PosterGrid(this, PosterLoader(this, scope, browser::posterRequest), EngineBrowser::caption,
+            onClick = { position -> shown.getOrNull(position)?.let(::choose) },
+            onLongClick = { position -> shown.getOrNull(position)?.let(::offerDownload) },
+        ).apply { visibility = View.GONE }
         val right = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(heading)
             addView(itemList, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(12) })
+            addView(posterGrid, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(12) })
         }
         val browse = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1022,7 +1042,13 @@ class EngineBrowseActivity : ComponentActivity() {
         }
     }
 
-    private fun rows(captions: List<String>) = object : ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, captions) {
+    private fun rows(captions: List<String>): ArrayAdapter<String> {
+        itemList.visibility = View.VISIBLE
+        posterGrid.visibility = View.GONE
+        return textRows(captions)
+    }
+
+    private fun textRows(captions: List<String>) = object : ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, captions) {
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
             (super.getView(position, convertView, parent) as TextView).apply { setTextColor(Color.WHITE) }
     }
@@ -1058,7 +1084,7 @@ class EngineBrowseActivity : ComponentActivity() {
             }
         })
         renderDownloads()
-        itemList.requestFocus()
+        focusItems()
     }
 
     private fun renderDownloads() {
@@ -1201,9 +1227,9 @@ class EngineBrowseActivity : ComponentActivity() {
                 libraryItems = swap(libraryItems)
                 modeItems = modeItems?.let(::swap)
                 if (homeEntries == null && downloadEntries == null) {
-                    val position = itemList.selectedItemPosition
+                    val focused = posterGrid.focusedChild?.let(posterGrid::getChildAdapterPosition) ?: -1
                     show(swap(shown), heading.text.toString())
-                    if (position >= 0) itemList.setSelection(position.coerceAtMost(shown.size - 1))
+                    if (focused >= 0) posterGrid.focusAt(focused.coerceAtMost(shown.size - 1))
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled

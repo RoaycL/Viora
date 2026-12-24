@@ -432,3 +432,16 @@ async fn missing_item_is_unavailable_and_address_is_checked() {
         );
     }
 }
+
+#[test]
+fn poster_goes_through_sys_img_with_the_token_header() {
+    let client = signed_in("http://127.0.0.1:9");
+    let req = client
+        .image_request(&common::poster_item("m1", Some("/39/09/p.webp")), 240)
+        .unwrap();
+    assert_eq!(
+        req.url,
+        "http://127.0.0.1:9/v/api/v1/sys/img/39/09/p.webp?w=240"
+    );
+    assert!(req.headers.iter().any(|h| h.name == "Authorization"));
+}

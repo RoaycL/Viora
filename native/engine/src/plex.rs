@@ -731,6 +731,31 @@ impl PlexClient {
         })
     }
 
+    /// The poster through Plex's photo transcoder, scaled to `max_width`.
+    pub fn image_request(&self, item: &MediaItem, max_width: u32) -> Option<PlaybackRequest> {
+        let path = item
+            .primary_image_tag
+            .as_deref()
+            .filter(|t| t.starts_with('/'))?;
+        let token = &self.session.as_ref()?.token;
+        let w = max_width.clamp(64, 1920);
+        let url = self.url(
+            "/photo/:/transcode",
+            &[
+                ("width", w.to_string()),
+                ("height", (w * 3 / 2).to_string()),
+                ("minSize", "1".to_owned()),
+                ("upscale", "0".to_owned()),
+                ("url", path.to_owned()),
+                ("X-Plex-Token", token.clone()),
+            ],
+        );
+        Some(PlaybackRequest {
+            url: url.into(),
+            headers: self.stream_headers(),
+        })
+    }
+
     pub fn subtitle_request(
         &self,
         _source: &MediaSource,

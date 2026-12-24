@@ -3,5 +3,6 @@
         <activity android:name=".HttpsDecodeFixtureActivity" android:exported="false" />
         <activity android:name=".FixtureCatalogActivity" android:exported="false" />
         <activity android:name=".FixtureResumeActivity" android:exported="false" />
+        <activity android:name=".PosterProbeActivity" android:exported="false" />
     </application>
 </manifest>

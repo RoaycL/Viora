@@ -114,7 +114,7 @@ jobs:
         working-directory: native/android-tv
         env:
           VIORA_MAVEN_CENTRAL_MIRROR: google-cloud
-        run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
+        run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest :app:assembleRelease
       - name: Check the Release package (engine inside, network allowed, no Debug code)
         run: |
           python3 -B -m unittest discover -s scripts/native -p test_verify_tv_release.py
@@ -142,6 +142,47 @@ jobs:
           name: viora-tv-release-unsigned-apk
           path: native/android-tv/app/build/outputs/apk/release/app-release-unsigned.apk
           retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viora-tv-android-test-apk
+          path: native/android-tv/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          retention-days: 3
+
+  tv-scroll:
+    # Poster wall smoothness on an x86_64 Android TV emulator. A report, not a gate:
+    # emulator frame times only compare builds, they are not a real TV box's.
+    needs: android-tv
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: viora-tv-engine-debug-apk
+          path: apk
+      - uses: actions/download-artifact@v4
+        with:
+          name: viora-tv-android-test-apk
+          path: apk
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Hold DPAD keys over 600 posters and report frame times
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: android-tv
+          arch: x86_64
+          profile: tv_1080p
+          disable-animations: false
+          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
+          script: |
+            adb install -r -g apk/app-debug.apk
+            adb install -r -g apk/app-debug-androidTest.apk
+            adb shell am instrument -w com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.PosterScrollProbe | tee scroll.txt
+            grep -q 'VIORA_POSTER_SCROLL frames=' scroll.txt
+            grep 'VIORA_POSTER_SCROLL' scroll.txt >> "$GITHUB_STEP_SUMMARY"
 
   windows-trial:
     # Media servers on the engine in the WinUI app: engine DLL + C# bindings compiled

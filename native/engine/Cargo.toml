@@ -40,3 +40,9 @@ required-features = ["bindgen"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+# Smaller and a little faster: one codegen unit with link-time optimization
+# (the TV package carries three copies). Unwinding stays: UniFFI turns panics into errors.
+[profile.release]
+lto = "fat"
+codegen-units = 1
