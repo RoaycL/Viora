@@ -220,12 +220,18 @@ internal sealed partial class ShellWindow : Window
         }
         else
         {
+#if VIORA_ENGINE
+            if (EngineModeFor(page) is null)
+#endif
             _view.Children.Add(new TextBlock
             {
                 Text = "此页尚未接入原生预览；稳定版功能没有变更。",
                 FontFamily = BodyFont, Foreground = Secondary, FontSize = 19, TextWrapping = TextWrapping.Wrap,
             });
         }
+#if VIORA_ENGINE
+        AddEngineEntry(page);
+#endif
         Layout();
     }
 

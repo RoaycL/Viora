@@ -1,7 +1,7 @@
-// Debug-only window for trying the Rust engine on Windows: sign in, libraries,
-// items / episodes, versions, playback with progress reports. Built in code
-// (no XAML) and compiled only with -p:VioraEngineTrial=true, so the main shell
-// and its tests are untouched. Start: Viora.Native.Windows.exe --engine-trial
+// The media-server window, on the Rust engine: sign in, libraries, items / episodes,
+// versions, playback with progress reports, plus 观看记录 / 收藏 / 搜索 modes that the
+// main shell opens. Built in code (no XAML); compiled when the engine DLL and its C#
+// bindings are passed (-p:VioraEngine=true). Also: Viora.Native.Windows.exe --engine-trial
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -52,6 +52,9 @@ internal sealed class CredentialVault : ISecretVault
     }
 }
 
+/// <summary>What the window shows after sign-in, besides the libraries.</summary>
+internal enum EngineMode { Library, History, Favorites, Search }
+
 internal sealed class EngineTrialWindow : Window
 {
     public static bool Requested(string[] arguments) =>
@@ -71,6 +74,11 @@ internal sealed class EngineTrialWindow : Window
     private readonly TextBlock _heading = new() { FontSize = 22, TextWrapping = TextWrapping.Wrap };
     private readonly ListView _itemList = new() { SelectionMode = ListViewSelectionMode.None, IsItemClickEnabled = true };
     private readonly Button _back = new() { Content = "返回" };
+    private readonly TextBox _searchBox = new() { Header = "搜索", PlaceholderText = "片名、拼音或首字母，回车搜索", Visibility = Visibility.Collapsed };
+    private readonly EngineMode _mode;
+    /// <summary>The history / favorites / search list, to come back to from a series.</summary>
+    private MediaItem[]? _modeItems;
+    private string _modeTitle = "";
     private readonly Grid _playerLayer = new() { Background = new SolidColorBrush(Microsoft.UI.Colors.Black), Visibility = Visibility.Collapsed };
     private readonly MediaPlayerElement _video = new() { AreTransportControlsEnabled = true, Stretch = Stretch.Uniform };
     private readonly TextBlock _playerStatus = new() { Foreground = new SolidColorBrush(Microsoft.UI.Colors.White), Margin = new Thickness(16) };
@@ -90,9 +98,16 @@ internal sealed class EngineTrialWindow : Window
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _reporter;
     private bool _triedTranscode;
 
-    public EngineTrialWindow()
+    public EngineTrialWindow(EngineMode mode = EngineMode.Library)
     {
-        Title = "Viora 新引擎试验（Windows）";
+        _mode = mode;
+        Title = mode switch
+        {
+            EngineMode.History => "Viora · 观看记录",
+            EngineMode.Favorites => "Viora · 收藏",
+            EngineMode.Search => "Viora · 搜索",
+            _ => "Viora · 媒体服务器",
+        };
         var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Viora", "engine-trial");
         Directory.CreateDirectory(dir);
         _trial = new EngineTrialSession(
@@ -144,11 +159,18 @@ internal sealed class EngineTrialWindow : Window
             if (i >= 0 && i < _shown.Length) _ = Choose(_shown[i]);
         };
         _back.Click += (_, _) => Back();
+        _searchBox.KeyDown += (_, e) =>
+        {
+            if (e.Key != Windows.System.VirtualKey.Enter) return;
+            var query = _searchBox.Text.Trim();
+            if (query.Length > 0) _ = LoadMode($"搜索「{query}」", () => _trial.Search(query));
+        };
 
         var form = new StackPanel { Spacing = 12, Width = 360 };
         foreach (var element in new UIElement[]
                  {
-                     new TextBlock { Text = "新引擎试验：Rust 引擎负责联网和数据，这个窗口只画界面。密码存在 Windows 凭据管理器，不进引擎数据库。", TextWrapping = TextWrapping.Wrap, Opacity = 0.8 },
+                     new TextBlock { Text = "Rust 引擎负责联网和数据，这个窗口只画界面。密码存在 Windows 凭据管理器，不进引擎数据库；下次打开自动登录。", TextWrapping = TextWrapping.Wrap, Opacity = 0.8 },
+                     _searchBox,
                      _kind, _address, _username, _password,
                      new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { _signIn, _forget } },
                      _status,
@@ -230,12 +252,39 @@ internal sealed class EngineTrialWindow : Window
         _heading.Text = "选一个媒体库";
         _itemList.ItemsSource = null;
         if (found.Length > 0) _libraryList.Focus(FocusState.Programmatic);
+        // Called inside Run (sign-in); start the list once that step has finished.
+        switch (_mode)
+        {
+            case EngineMode.History:
+                DispatcherQueue.TryEnqueue(() => _ = LoadMode("观看记录", _trial.History));
+                break;
+            case EngineMode.Favorites:
+                DispatcherQueue.TryEnqueue(() => _ = LoadMode("收藏", _trial.Favorites));
+                break;
+            case EngineMode.Search:
+                _searchBox.Visibility = Visibility.Visible;
+                _heading.Text = "输入片名、拼音或首字母，回车搜索";
+                _searchBox.Focus(FocusState.Programmatic);
+                break;
+        }
     }
+
+    private Task LoadMode(string title, Func<Task<MediaItem[]>> read) => Run($"{title} · 正在读取…", async () =>
+    {
+        var items = await read();
+        _modeItems = items;
+        _modeTitle = title;
+        _library = null;
+        _series = null;
+        Show(items, items.Length == 0 ? $"{title} · 没有内容" : $"{title} · {items.Length} 项");
+        if (items.Length > 0) _itemList.Focus(FocusState.Programmatic);
+    }, _heading);
 
     private Task OpenLibrary(MediaLibrary library) => Run($"{library.Name} · 正在读取…", async () =>
     {
         var items = await _trial.Items(library.Id);
         _library = library;
+        _modeItems = null;
         _libraryItems = items;
         _series = null;
         Show(items, $"{library.Name} · {items.Length} 项");
@@ -259,11 +308,10 @@ internal sealed class EngineTrialWindow : Window
 
     private void Back()
     {
-        if (_series is not null && _library is { } library)
-        {
-            _series = null;
-            Show(_libraryItems, $"{library.Name} · {_libraryItems.Length} 项");
-        }
+        if (_series is null) return;
+        _series = null;
+        if (_modeItems is { } items) Show(items, $"{_modeTitle} · {items.Length} 项");
+        else if (_library is { } library) Show(_libraryItems, $"{library.Name} · {_libraryItems.Length} 项");
     }
 
     private Task Choose(MediaItem item) => item.Kind switch
@@ -313,7 +361,7 @@ internal sealed class EngineTrialWindow : Window
         // token in the URL; fnOS needs an Authorization header (not in this trial yet).
         if (_trial.LastServer()?.Kind == ServerKind.Fnos)
         {
-            _heading.Text = $"{playback.Title}\n飞牛的播放地址要带请求头，Windows 试验页还不支持；电视试验页可以播放。";
+            _heading.Text = $"{playback.Title}\n飞牛的播放地址要带请求头，Windows 的系统播放器暂时带不了；电视版可以播放。";
             return;
         }
         ClosePlayer(sendStop: false);

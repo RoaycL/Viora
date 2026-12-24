@@ -54,6 +54,10 @@ internal sealed record TrialPlayback(
 internal sealed class EngineTrialSession : IDisposable
 {
     private const string LastServerKey = "trial.last_server";
+    private const int HistoryLimit = 60;
+    private const uint SearchLimit = 100;
+    private string? _userId;
+    private string? _indexed;
     private const string Pw = "pw.";
     private const string SessionKey = "session.";
 
@@ -106,6 +110,7 @@ internal sealed class EngineTrialSession : IDisposable
             var session = await next.Login(password);
             var libraries = await next.Libraries();
             _account = next;
+            _userId = session.UserId;
             ServerId = Remember(kind, url, user, password);
             if (ServerId is not null)
                 _secrets.Put(SessionKey + ServerId, JsonSerializer.Serialize(new { userId = session.UserId, token = session.Token }));
@@ -148,6 +153,7 @@ internal sealed class EngineTrialSession : IDisposable
                 SignOut();
                 _account = next;
                 ServerId = id;
+                _userId = userId;
                 return libraries;
             }
             catch (EngineException.AuthRejected)
@@ -168,6 +174,41 @@ internal sealed class EngineTrialSession : IDisposable
     private ServerAccount Account => _account ?? throw new InvalidOperationException("Sign in first.");
 
     public Task<MediaItem[]> Items(string libraryId) => Account.LibraryItems(libraryId);
+
+    /// <summary>继续观看 first, then what was played recently, without repeats.</summary>
+    public async Task<MediaItem[]> History()
+    {
+        var resume = await Account.Resume(HistoryLimit);
+        var seen = new HashSet<string>(resume.Select(i => i.Id));
+        var recent = await Account.RecentlyPlayed(HistoryLimit);
+        return resume.Concat(recent.Where(i => seen.Add(i.Id))).ToArray();
+    }
+
+    public Task<MediaItem[]> Favorites() => Account.Favorites();
+
+    /// <summary>
+    /// Title search on the signed-in server through the engine's local index (pinyin
+    /// and initials work). The first search of a session brings the index up to date.
+    /// </summary>
+    public async Task<MediaItem[]> Search(string query)
+    {
+        var account = Account;
+        var id = ServerId ?? throw new InvalidOperationException("Sign in first.");
+        var record = _store.Server(id);
+        if (record is null) return [];
+        var scope = VioraEngineMethods.AccountScope(id, record.Kind, record.Username, _userId);
+        if (_indexed != scope)
+        {
+            _store.BindIndexAccounts(new Dictionary<string, string> { [id] = scope });
+            await VioraEngineMethods.SyncIndex(_store, account, id, scope, false);
+            _indexed = scope;
+        }
+        return _store.SearchIndex(query, SearchLimit)
+            .Select(t => t.Copies.FirstOrDefault(c => c.ServerId == id)?.Item)
+            .Where(i => i is not null)
+            .Select(i => i!)
+            .ToArray();
+    }
 
     public Task<MediaItem[]> Episodes(MediaItem series) => Account.Episodes(series.Id, null);
 
@@ -210,6 +251,8 @@ internal sealed class EngineTrialSession : IDisposable
         _account?.Dispose();
         _account = null;
         ServerId = null;
+        _userId = null;
+        _indexed = null;
     }
 
     /// <summary>Signs out and forgets the saved password and session of the current (or last) server.</summary>

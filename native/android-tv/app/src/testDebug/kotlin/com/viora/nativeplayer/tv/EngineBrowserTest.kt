@@ -70,6 +70,14 @@ class EngineBrowserTest {
                          "UserData":{"PlaybackPositionTicks":600000000,"Played":false}},
                         {"Id":"s1","Name":"三体","Type":"Series","ProductionYear":2023}
                     ],"TotalRecordCount":2}"""
+                path == "/Users/u1/Items/Resume" ->
+                    200 to """{"Items":[{"Id":"m1","Name":"流浪地球","Type":"Movie",
+                        "UserData":{"PlaybackPositionTicks":600000000,"Played":false}}],"TotalRecordCount":1}"""
+                path == "/Users/u1/Items" && exchange.requestURI.query.orEmpty().contains("Filters=IsPlayed") ->
+                    200 to """{"Items":[{"Id":"m1","Name":"流浪地球","Type":"Movie"},
+                        {"Id":"m2","Name":"满江红","Type":"Movie","UserData":{"Played":true}}],"TotalRecordCount":2}"""
+                path == "/Users/u1/Items" && exchange.requestURI.query.orEmpty().contains("Filters=IsFavorite") ->
+                    200 to """{"Items":[{"Id":"s1","Name":"三体","Type":"Series"}],"TotalRecordCount":1}"""
                 path == "/Items/m1/PlaybackInfo" ->
                     200 to """{"MediaSources":[
                         {"Id":"src1","Container":"mp4","Protocol":"File","SupportsDirectPlay":true,"Size":4200000000,
@@ -165,6 +173,19 @@ class EngineBrowserTest {
             assertEquals("已合并云端（Android TV · JVM test）的配置并上传：新增服务器 1 台", EngineBrowser.describe(outcome))
             assertEquals(listOf(EngineBrowser.Saved(ServerKind.JELLYFIN, address, "alice") to "secret-pw"), phone.savedServers())
             assertEquals(SyncAction.UNCHANGED, phone.sync(dav).action)
+        }
+    }
+
+    @Test
+    fun historyFavoritesAndSearchForTheShellTabs() = runBlocking {
+        browser().use { browser ->
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            // 继续观看 first, then recently played without repeating it.
+            assertEquals(listOf("m1", "m2"), browser.history().map { it.id })
+            assertEquals(listOf("s1"), browser.favorites().map { it.id })
+            // The local index: pinyin initials and Chinese both find titles.
+            assertEquals(listOf("m1"), browser.search("lldq").map { it.id })
+            assertEquals(listOf("s1"), browser.search("三体").map { it.id })
         }
     }
 

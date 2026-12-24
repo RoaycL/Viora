@@ -128,7 +128,7 @@ jobs:
           import xml.etree.ElementTree as ET
           report = Path('native/android-tv/app/build/test-results/testDebugUnitTest/TEST-com.viora.nativeplayer.tv.EngineBrowserTest.xml')
           suite = ET.parse(report).getroot()
-          if suite.get('tests') != '7' or any(suite.get(k) != '0' for k in ('failures', 'errors', 'skipped')):
+          if suite.get('tests') != '8' or any(suite.get(k) != '0' for k in ('failures', 'errors', 'skipped')):
               raise SystemExit(f'EngineBrowserTest did not fully pass: {suite.attrib}')
           print('Engine page: sign-in, libraries, titles and playback start verified over the loopback server.')
           PY
@@ -144,8 +144,8 @@ jobs:
           retention-days: 14
 
   windows-trial:
-    # The Windows engine trial window: engine DLL + C# bindings compiled into the
-    # Debug WinUI app (-p:VioraEngineTrial=true), logic test, and a launch check.
+    # Media servers on the engine in the WinUI app: engine DLL + C# bindings compiled
+    # into Debug and Release (-p:VioraEngine=true), logic test, and launch checks.
     runs-on: windows-2025
     timeout-minutes: 50
     steps:
@@ -202,4 +202,30 @@ jobs:
         with:
           name: viora-windows-engine-trial
           path: ${{ runner.temp }}/viora-engine-trial
+          retention-days: 14
+      - name: Publish the Release app with the engine
+        shell: pwsh
+        run: |
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 `
+            -p:VioraEngine=true `
+            -p:VioraEngineBindings="$PWD/native/engine/target/bindings/cs" `
+            -p:VioraEngineDll="$PWD/native/engine/target/release/viora_engine.dll" `
+            -o "$env:RUNNER_TEMP/viora-windows-release"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($dll in 'viora_engine.dll', 'viora_core.dll') {
+            if (!(Test-Path "$env:RUNNER_TEMP/viora-windows-release/$dll")) { throw "$dll was not published next to the app" }
+          }
+      - name: The Release shell starts and stays up
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "$env:RUNNER_TEMP/viora-windows-release/Viora.Native.Windows.exe" -PassThru
+          Start-Sleep -Seconds 20
+          if ($p.HasExited) { throw "The Release shell exited early with code $($p.ExitCode)" }
+          $p.Refresh()
+          Write-Output "Release shell running: '$($p.MainWindowTitle)'"
+          Stop-Process -Id $p.Id -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viora-windows-release-with-engine
+          path: ${{ runner.temp }}/viora-windows-release
           retention-days: 14

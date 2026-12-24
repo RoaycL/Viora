@@ -271,7 +271,11 @@ Schannel、实际媒体服务兼容性或日常 Release 可用性。
 不启动 WinUI 窗口，也不证明 Windows TLS、真实登录、物理键盘或片库画面。本窗口未接入现有
 可自带证书的解码验证，也不新增对系统证书或私钥的信任设置。
 
-## 新引擎试验窗口（仅 Debug）
+## 媒体服务器（Rust 引擎）
+
+用 `-p:VioraEngine=true -p:VioraEngineBindings=<C# 绑定目录> -p:VioraEngineDll=<viora_engine.dll>` 构建时（Debug 和 Release 都可以；旧名 `VioraEngineTrial=true` 仍然有效），主界面的首页、资源库、观看记录、收藏、搜索页底部各有一个按钮，打开媒体服务器窗口：观看记录 = 服务器的「继续观看」加最近播放，收藏 = 服务器收藏，搜索走引擎的本地索引（拼音、首字母都能搜，每次打开后第一次搜索先增量更新索引）。CI（native-engine.yml 的 windows-trial）发布带引擎的 Release 并启动 20 秒，产物 `viora-windows-release-with-engine`。不带这些参数构建时界面和以前一样。
+
+### 服务器窗口细节
 
 `EngineTrial/` 是 Rust 引擎（`native/engine`）在 Windows 上的试验窗口，和电视的「Viora 新引擎试验」一样：选 Emby、Jellyfin、飞牛影视或 Plex，填地址、用户名和密码登录，左侧列出媒体库，右侧列出全部影片或剧集分集；选影片或单集用系统 MediaPlayer 从上次位置播放，有多个版本时先选版本，Windows 解不了的文件自动改由服务器转码，引擎每 10 秒向服务器汇报进度，关闭播放时发送停止。密码和登录会话存在 Windows 凭据管理器，引擎的 SQLite 里没有；重启后先用保存的会话登录。飞牛的播放地址需要请求头，系统播放器的 URL 播放带不了，暂不支持在这里播放。
 
