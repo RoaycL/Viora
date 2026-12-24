@@ -16,6 +16,7 @@ pub mod models;
 mod net;
 pub mod plex;
 pub mod store;
+pub mod sync_payload;
 pub mod time;
 pub mod title;
 pub mod webdav;
