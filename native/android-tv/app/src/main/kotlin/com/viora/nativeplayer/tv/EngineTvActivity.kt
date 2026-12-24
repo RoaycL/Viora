@@ -1415,7 +1415,8 @@ class EngineTvActivity : ComponentActivity() {
         val server = browser.serverOf(item) ?: browser.serverId ?: return toast("先登录服务器")
         startActivity(browseIntent(EngineBrowseActivity.Mode.PLAY)
             .putExtra(EngineBrowseActivity.ITEM_ID, item.id)
-            .putExtra(EngineBrowseActivity.SERVER_ID, server))
+            .putExtra(EngineBrowseActivity.SERVER_ID, server)
+            .putExtra(EngineBrowseActivity.SHOTS, shotsDir != null))
     }
 
     private fun download(item: MediaItem) {

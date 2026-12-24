@@ -542,6 +542,21 @@ class EngineBrowseActivity : ComponentActivity() {
         })
         val media = mediaItem(playback)
         osd.attach(next, playback.title) { segments }
+        if (intent.getBooleanExtra(SHOTS, false) && applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+            // CI: the player with its controls (adb screencap only sees black over the video surface).
+            scope.launch {
+                delay(15_000)
+                osd.handleKey(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DPAD_DOWN))
+                delay(1_500)
+                val root = window.decorView
+                val bitmap = android.graphics.Bitmap.createBitmap(root.width, root.height, android.graphics.Bitmap.Config.ARGB_8888)
+                root.draw(android.graphics.Canvas(bitmap))
+                File(File(filesDir, "shots").apply { mkdirs() }, "13-player.png").outputStream().use {
+                    bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+                }
+                Log.i(TAG, "player shot: playing=${player?.isPlaying} at ${player?.currentPosition}")
+            }
+        }
         danmaku.clock = { player?.takeIf { it === next }?.currentPosition }
         loadDanmaku(playback)
         next.setMediaItem(media, playback.startMs)
@@ -1715,6 +1730,8 @@ class EngineBrowseActivity : ComponentActivity() {
         const val DOWNLOAD_ID = "com.viora.nativeplayer.tv.engine.DOWNLOAD_ID"
         /** Mode.SETTINGS: open this one form (index in the settings list) and close after it. */
         const val SETTING = "com.viora.nativeplayer.tv.engine.SETTING"
+        /** Debug: save a picture of the player for CI. */
+        const val SHOTS = "com.viora.nativeplayer.tv.engine.SHOTS"
         private const val TAG = "VioraEngine"
         private const val REPORT_EVERY_MS = 10_000L
         private const val SEGMENT_CHECK_MS = 500L
