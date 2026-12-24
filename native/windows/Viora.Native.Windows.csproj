@@ -20,7 +20,7 @@
   <PropertyGroup Condition="'$(Configuration)' == 'Release' and '$(VioraCiLocalPlayerStages)' == 'true'">
     <DefineConstants>$(DefineConstants);VIORA_CI_LOCAL_PLAYER_STAGES</DefineConstants>
   </PropertyGroup>
-  <!-- Debug-only Rust engine trial window (EngineTrial/, start with --engine-trial).
+  <!-- Debug-only Rust engine trial window (EngineTrial/; start the exe with the engine-trial switch).
        Needs the engine DLL and its generated C# bindings; off unless asked for. -->
   <PropertyGroup Condition="'$(Configuration)' == 'Debug' and '$(VioraEngineTrial)' == 'true'">
     <DefineConstants>$(DefineConstants);VIORA_ENGINE_TRIAL</DefineConstants>
