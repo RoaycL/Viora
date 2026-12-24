@@ -184,7 +184,31 @@ pub fn settings(config: &Value, secrets: &mut Vec<LegacySecret>) -> Vec<(String,
             let value = section.remove(*json_key).unwrap_or(Value::Null);
             secrets.push(secret(None, field, (*vault_key).to_owned(), &value));
         }
-        out.push((key.to_owned(), Value::Object(section).to_string()));
+        // Kept in the old config file in plain text; the host moves them to its vault.
+        let plain: &[(&str, &str)] = match key {
+            "tmdb" => &[("apiKey", "tmdb_api_key")],
+            "subtitles" => &[("assrtToken", "assrt_token")],
+            "danmaku" => &[("servers", "danmaku_servers")],
+            _ => &[],
+        };
+        for (json_key, field) in plain {
+            let value = section.remove(*json_key).unwrap_or(Value::Null);
+            let text = match &value {
+                Value::Array(_) => Some(value.to_string()),
+                Value::String(s) if !s.is_empty() => Some(s.clone()),
+                _ => None,
+            };
+            if let Some(text) = text {
+                secrets.push(LegacySecret {
+                    server_id: None,
+                    field: (*field).to_owned(),
+                    vault_key: String::new(),
+                    value: Some(text),
+                });
+            }
+        }
+        // Same keys as `settings_sync` (config.<section>).
+        out.push((format!("config.{key}"), Value::Object(section).to_string()));
     }
     if let Some(id) = json_str(&config["deviceId"]) {
         out.push(("device_id".to_owned(), id));

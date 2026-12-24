@@ -221,7 +221,7 @@ fn imports_windows_prefs_once() {
     assert_eq!(summary.secrets[0].vault_key, "viora.server.s1.password");
     assert!(!format!("{:?}", summary.secrets).contains("dav-pw"));
     let webdav: serde_json::Value =
-        serde_json::from_str(&store.setting("webdav".into()).unwrap().unwrap()).unwrap();
+        serde_json::from_str(&store.setting("config.webdav".into()).unwrap().unwrap()).unwrap();
     assert_eq!(webdav, json!({"url": "https://dav"}));
     assert_eq!(store.device_id().unwrap(), "dev-1");
     assert_eq!(

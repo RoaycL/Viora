@@ -129,7 +129,8 @@ pub struct PendingReport {
 #[derive(Clone, PartialEq, uniffi::Record)]
 pub struct LegacySecret {
     pub server_id: Option<String>,
-    /// password | token | webdav_password | webdav_passphrase | opensubtitles_password
+    /// password | token | webdav_password | webdav_passphrase | opensubtitles_password |
+    /// tmdb_api_key | assrt_token | danmaku_servers (a JSON array; these three have no vault key)
     pub field: String,
     pub vault_key: String,
     pub value: Option<String>,
