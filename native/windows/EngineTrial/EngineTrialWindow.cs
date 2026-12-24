@@ -85,6 +85,20 @@ internal sealed class EngineTrialWindow : Window
     private readonly ListView _libraryList = new() { SelectionMode = ListViewSelectionMode.Single };
     private readonly TextBlock _heading = new() { FontSize = 22, TextWrapping = TextWrapping.Wrap };
     private readonly ListView _itemList = new() { SelectionMode = ListViewSelectionMode.None, IsItemClickEnabled = true };
+    /// <summary>Titles as a poster wall (virtualized; posters load in a second pass, see OnPosterContainer).</summary>
+    private readonly GridView _posterGrid = new()
+    {
+        SelectionMode = ListViewSelectionMode.None, IsItemClickEnabled = true, Visibility = Visibility.Collapsed,
+        ItemTemplate = (DataTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load(PosterTemplate),
+    };
+    private const string PosterTemplate =
+        "<DataTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\">" +
+        "<Grid Width=\"160\" RowSpacing=\"6\" Margin=\"4\"><Grid.RowDefinitions><RowDefinition Height=\"240\"/><RowDefinition Height=\"40\"/></Grid.RowDefinitions>" +
+        "<Border CornerRadius=\"6\" Background=\"#26FFFFFF\"><Image Stretch=\"UniformToFill\"/></Border>" +
+        "<TextBlock Grid.Row=\"1\" FontSize=\"13\" TextWrapping=\"Wrap\" MaxLines=\"2\" TextTrimming=\"CharacterEllipsis\"/>" +
+        "</Grid></DataTemplate>";
+    private const uint PosterWidth = 320; // 160 px cards at up to 200% scaling
+    private PosterCache? _posters;
     private readonly Button _back = new() { Content = "返回" };
     private readonly Button _sync = new() { Content = "WebDAV 同步" };
     private readonly Button _lines = new() { Content = "线路测速" };
@@ -196,6 +210,12 @@ internal sealed class EngineTrialWindow : Window
             }
             if (i >= 0 && i < _shown.Length) _ = Choose(_shown[i]);
         };
+        _posterGrid.ItemClick += (_, e) => { if (e.ClickedItem is MediaItem item) _ = Choose(item); };
+        _posterGrid.RightTapped += (_, e) =>
+        {
+            if ((e.OriginalSource as FrameworkElement)?.DataContext is MediaItem item) _ = ItemActions(item);
+        };
+        _posterGrid.ContainerContentChanging += OnPosterContainer;
         _itemList.RightTapped += (_, e) =>
         {
             if ((e.OriginalSource as FrameworkElement)?.DataContext is not { } row) return;
@@ -245,6 +265,8 @@ internal sealed class EngineTrialWindow : Window
         right.Children.Add(header);
         Grid.SetRow(_itemList, 1);
         right.Children.Add(_itemList);
+        Grid.SetRow(_posterGrid, 1);
+        right.Children.Add(_posterGrid);
         Grid.SetRow(_settingsList, 1);
         right.Children.Add(_settingsList);
 
@@ -316,6 +338,7 @@ internal sealed class EngineTrialWindow : Window
         _status.Text = found.Length == 0 ? "登录成功，但这个账号看不到任何媒体库" : $"已登录，{found.Length} 个媒体库";
         if (_downloadEntries is not null) return; // the downloads page stays; signing in only lets paused ones resume
         _heading.Text = "选一个媒体库";
+        TextList();
         _itemList.ItemsSource = null;
         if (found.Length > 0) _libraryList.Focus(FocusState.Programmatic);
         // Called inside Run (sign-in); start the list once that step has finished.
@@ -349,6 +372,7 @@ internal sealed class EngineTrialWindow : Window
         _library = null;
         _series = null;
         _shown = [];
+        TextList();
         _itemList.ItemsSource = entries.Select(e => e switch
         {
             HomeEntry.Header h => $"—— {h.Text} ——",
@@ -372,7 +396,7 @@ internal sealed class EngineTrialWindow : Window
         _library = null;
         _series = null;
         Show(items, items.Length == 0 ? $"{title} · 没有内容" : $"{title} · {items.Length} 项");
-        if (items.Length > 0) _itemList.Focus(FocusState.Programmatic);
+        if (items.Length > 0) _posterGrid.Focus(FocusState.Programmatic);
     }, _heading);
 
     /// <summary>A search result from another server: that server becomes the current one, then the title opens.</summary>
@@ -407,9 +431,50 @@ internal sealed class EngineTrialWindow : Window
     {
         _downloadEntries = null;
         _shown = items;
-        _itemList.ItemsSource = items.Select(i => Describe(i) + (_trial.ServerOf(i) is { } on ? $" · 在「{_trial.ServerName(on)}」" : "")).ToList();
+        _itemList.ItemsSource = null;
+        _itemList.Visibility = Visibility.Collapsed;
+        _posterGrid.Visibility = Visibility.Visible;
+        _posterGrid.ItemsSource = items;
         _heading.Text = title;
         _back.Visibility = _series is null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    /// <summary>Home, downloads and the like are text rows: the poster wall steps aside.</summary>
+    private void TextList()
+    {
+        _posterGrid.ItemsSource = null;
+        _posterGrid.Visibility = Visibility.Collapsed;
+        if (_settingsList.Visibility != Visibility.Visible) _itemList.Visibility = Visibility.Visible;
+    }
+
+    /// <summary>
+    /// Phase 0: the caption at once (fast scrolling shows names); phase 1: the poster,
+    /// from disk or the server, set only if the card still shows that title.
+    /// </summary>
+    private void OnPosterContainer(ListViewBase sender, ContainerContentChangingEventArgs args)
+    {
+        if (args.ItemContainer.ContentTemplateRoot is not Grid card || args.Item is not MediaItem item) return;
+        var image = (Image)((Border)card.Children[0]).Child;
+        if (args.InRecycleQueue) { image.Source = null; return; }
+        if (args.Phase == 0)
+        {
+            image.Source = null;
+            ((TextBlock)card.Children[1]).Text = Describe(item) + (_trial.ServerOf(item) is { } on ? $" · 在「{_trial.ServerName(on)}」" : "");
+            args.RegisterUpdateCallback(1, OnPosterContainer);
+            return;
+        }
+        _posters ??= new PosterCache(
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Viora", "EngineTrial", "posters"),
+            _trial.PosterRequest);
+        var container = args.ItemContainer;
+        _ = LoadPoster(container, image, item);
+    }
+
+    private async Task LoadPoster(SelectorItem container, Image image, MediaItem item)
+    {
+        var path = await _posters!.File(item, PosterWidth);
+        if (path is null || !ReferenceEquals(container.Content, item)) return;
+        image.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage { DecodePixelWidth = (int)PosterWidth, UriSource = new Uri(path) };
     }
 
     private static string Describe(MediaItem item)
@@ -469,6 +534,7 @@ internal sealed class EngineTrialWindow : Window
     private void ShowSettings()
     {
         _itemList.Visibility = Visibility.Collapsed;
+        _posterGrid.Visibility = Visibility.Collapsed;
         _settingsList.Visibility = Visibility.Visible;
         var kids = _trial.Settings.Parental();
         _settingsList.ItemsSource = SettingNames
@@ -898,7 +964,7 @@ internal sealed class EngineTrialWindow : Window
         _trial.ReleaseRelay();
         _playerLayer.Visibility = Visibility.Collapsed;
         if (sendStop && playback is not null) _ = Report(ReportKind.Stopped, playback, position, false);
-        _itemList.Focus(FocusState.Programmatic);
+        if (_posterGrid.Visibility == Visibility.Visible) _posterGrid.Focus(FocusState.Programmatic); else _itemList.Focus(FocusState.Programmatic);
     }
 
     // ---- 片头片尾: looked up once the length is known; a button while inside one. ----
@@ -1080,6 +1146,7 @@ internal sealed class EngineTrialWindow : Window
     {
         var entries = _trial.Downloads(DownloadDir).Entries();
         _downloadEntries = entries;
+        TextList();
         _itemList.ItemsSource = entries.Select(EngineTrialSession.DownloadCaption).ToList();
         _heading.Text = entries.Length == 0
             ? "下载 · 还没有。在片子上点右键就能下载"

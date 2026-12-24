@@ -58,6 +58,13 @@ _ = Task.Run(async () =>
             ctx.Response.ContentLength64 = bytes.Length;
             await ctx.Response.OutputStream.WriteAsync(bytes);
         }
+        else if (path == "/emby/Items/m1/Images/Primary")
+        {
+            var bytes = new byte[] { 0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3 };
+            ctx.Response.ContentType = "image/jpeg";
+            ctx.Response.ContentLength64 = bytes.Length;
+            await ctx.Response.OutputStream.WriteAsync(bytes);
+        }
         else if (path == "/emby/System/Info/Public") reply = new { ServerName = "loopback", Version = "4.8.0", Id = "srv" };
         else if (path.StartsWith("/emby/Videos/m1/stream"))
         {
@@ -78,7 +85,7 @@ _ = Task.Run(async () =>
             {
                 Items = new object[]
                 {
-                    new { Id = "m1", Name = "Movie", Type = "Movie", ProductionYear = 2020,
+                    new { Id = "m1", Name = "Movie", Type = "Movie", ProductionYear = 2020, ImageTags = new { Primary = "t1" },
                           UserData = new { PlaybackPositionTicks = 600_000_000L, Played = false } },
                 },
                 TotalRecordCount = 1,
@@ -158,6 +165,15 @@ try
         Check(libs.Length == 1 && libs[0].Name == "电影", "sign in lists libraries");
         var items = await trial.Items("lib");
         Check(items.Length == 1 && EngineTrialSession.Caption(items[0]) == "Movie (2020)", "library items");
+        var posterDir = Path.Combine(dir.FullName, "posters");
+        var posters = new PosterCache(posterDir, trial.PosterRequest);
+        var poster = await posters.File(items[0], 320);
+        Check(poster is not null && File.ReadAllBytes(poster)[0] == 0xFF && Path.GetFileName(poster) == PosterCache.Key(items[0], 320),
+            "poster downloaded to the disk cache, named without its URL");
+        lock (seen) seen.Clear();
+        Check(await posters.File(items[0], 320) == poster, "a cached poster needs no request");
+        lock (seen) Check(!seen.Any(x => x.Contains("/Images/")), "no second poster request");
+        Check(await posters.File(items[0] with { PrimaryImageTag = null }, 320) is null, "no poster tag: nothing to load");
         var info = await trial.Versions(items[0]);
         var playback = await trial.Open(items[0], info, info.Sources[0]);
         Check(playback.StartMs == 60_000 && playback.Url.Contains("/emby/Videos/m1/stream.mp4?") && playback.Url.Contains("PlaySessionId=ps"),

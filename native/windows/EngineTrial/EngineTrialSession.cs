@@ -826,6 +826,13 @@ internal sealed class EngineTrialSession : IDisposable
         return output.ToArray();
     }
 
+    /// <summary>A poster sized on the server (from the server the title came from, for a search result).</summary>
+    public async Task<PlaybackRequest?> PosterRequest(MediaItem item, uint width)
+    {
+        var account = _itemServer.TryGetValue(item.Id, out var other) && _others.TryGetValue(other, out var side) ? side.Account : _account;
+        return account is null ? null : await account.ImageRequest(item, width);
+    }
+
     /// <summary>The other server a search result lives on, or null when it's on the current one.</summary>
     public string? ServerOf(MediaItem item) => _itemServer.TryGetValue(item.Id, out var id) ? id : null;
 
