@@ -50,6 +50,14 @@ internal sealed class MemoryVault : ISecretVault
 
 internal sealed record SavedServer(ServerKind Kind, string Address, string Username);
 
+/// <summary>One line of the home page: a title, a server item, or a TMDB card with this server's copy.</summary>
+internal abstract record HomeEntry
+{
+    internal sealed record Header(string Text) : HomeEntry;
+    internal sealed record Item(MediaItem Value) : HomeEntry;
+    internal sealed record Card(TmdbCard Value, MediaItem? OnServer) : HomeEntry;
+}
+
 /// <summary>One stream for the system player plus what the progress reports need.</summary>
 internal sealed record TrialPlayback(
     string Title, string Url, IReadOnlyDictionary<string, string> Headers, long StartMs,
@@ -268,6 +276,77 @@ internal sealed class EngineTrialSession : IDisposable
         };
     }
 
+    private const int HomeRow = 20;
+    private static readonly (TmdbRow Row, string Title)[] TmdbRows =
+        [(TmdbRow.TrendingWeek, "本周热门"), (TmdbRow.NowPlaying, "正在热映"), (TmdbRow.OnTheAir, "正在播出的剧")];
+
+    private TmdbConfig TmdbSettingsForEngine()
+    {
+        var tmdb = Settings.Tmdb;
+        var kids = Settings.Parental();
+        return new TmdbConfig(tmdb.ApiKey, "", tmdb.UseProxy ? Settings.ProxyBase : "", kids.Enabled ? kids.MaxAge : null,
+            (int)TimeZoneInfo.Local.GetUtcOffset(DateTime.UtcNow).TotalMinutes);
+    }
+
+    /// <summary>
+    /// The stable app's home: 继续观看, 最新入库, then TMDB rows when a TMDB key (own or
+    /// built-in) is there. A TMDB title found on this server (local index) plays from it.
+    /// </summary>
+    public async Task<List<HomeEntry>> Home()
+    {
+        var account = Account;
+        var output = new List<HomeEntry>();
+        void Section(string title, IEnumerable<MediaItem> items)
+        {
+            var list = items.ToList();
+            if (list.Count == 0) return;
+            output.Add(new HomeEntry.Header(title));
+            output.AddRange(list.Select(i => new HomeEntry.Item(i)));
+        }
+        Section("继续观看", await account.Resume(HomeRow));
+        Section("最新入库", await account.Latest(null, HomeRow));
+        var config = TmdbSettingsForEngine();
+        if (VioraEngineMethods.TmdbEnabled(config))
+        {
+            var failed = new List<string>();
+            using var tmdb = new TmdbClient(_store, _identity, config);
+            foreach (var (row, title) in TmdbRows)
+            {
+                TmdbCard[] cards;
+                try { cards = await tmdb.Row(row); }
+                catch (EngineException) { failed.Add(title); continue; }
+                if (cards.Length == 0) continue;
+                output.Add(new HomeEntry.Header($"{title} · TMDB"));
+                foreach (var card in cards.Take(HomeRow)) output.Add(new HomeEntry.Card(card, await OnServer(card)));
+            }
+            if (failed.Count > 0) output.Add(new HomeEntry.Header($"TMDB 暂时读不到：{string.Join("、", failed)}"));
+        }
+        return output;
+    }
+
+    /// <summary>This server's copy of a TMDB title, through the local index.</summary>
+    public async Task<MediaItem?> OnServer(TmdbCard card)
+    {
+        if (ServerId is not { } id) return null;
+        await EnsureIndex();
+        var kind = card.IsTv ? ItemKind.Series : ItemKind.Movie;
+        return _store.IndexByTmdb(kind, card.Id.ToString(System.Globalization.CultureInfo.InvariantCulture), null)
+            .FirstOrDefault(c => c.ServerId == id)?.Item;
+    }
+
+    private async Task EnsureIndex()
+    {
+        var account = Account;
+        var id = ServerId ?? throw new InvalidOperationException("Sign in first.");
+        var record = _store.Server(id);
+        if (record is null) return;
+        var scope = VioraEngineMethods.AccountScope(id, record.Kind, record.Username, _userId);
+        if (_indexed == scope) return;
+        _store.BindIndexAccounts(new Dictionary<string, string> { [id] = scope });
+        await VioraEngineMethods.SyncIndex(_store, account, id, scope, false);
+        _indexed = scope;
+    }
+
     /// <summary>继续观看 first, then what was played recently, without repeats.</summary>
     public async Task<MediaItem[]> History()
     {
@@ -285,17 +364,8 @@ internal sealed class EngineTrialSession : IDisposable
     /// </summary>
     public async Task<MediaItem[]> Search(string query)
     {
-        var account = Account;
         var id = ServerId ?? throw new InvalidOperationException("Sign in first.");
-        var record = _store.Server(id);
-        if (record is null) return [];
-        var scope = VioraEngineMethods.AccountScope(id, record.Kind, record.Username, _userId);
-        if (_indexed != scope)
-        {
-            _store.BindIndexAccounts(new Dictionary<string, string> { [id] = scope });
-            await VioraEngineMethods.SyncIndex(_store, account, id, scope, false);
-            _indexed = scope;
-        }
+        await EnsureIndex();
         return _store.SearchIndex(query, SearchLimit)
             .Select(t => t.Copies.FirstOrDefault(c => c.ServerId == id)?.Item)
             .Where(i => i is not null)

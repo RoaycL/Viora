@@ -26,6 +26,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -130,7 +131,7 @@ class EngineBrowseActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(this) {
             when {
                 player != null -> closePlayer()
-                series != null -> modeItems?.let { showMode(it) } ?: library?.let { showItems(it, libraryItems) }
+                series != null -> homeEntries?.let(::showHome) ?: modeItems?.let { showMode(it) } ?: library?.let { showItems(it, libraryItems) }
                 libraryList.visibility == View.VISIBLE -> showForm()
                 else -> finish()
             }
@@ -322,6 +323,7 @@ class EngineBrowseActivity : ComponentActivity() {
     private fun showItems(of: MediaLibrary, items: List<MediaItem>) {
         library = of
         modeItems = null
+        homeEntries = null
         libraryItems = items
         series = null
         show(items, "${of.name} · ${items.size} 部")
@@ -404,7 +406,8 @@ class EngineBrowseActivity : ComponentActivity() {
             .setUserAgent(browser.userAgent)
             .setDefaultRequestProperties(playback.headers)
             .setAllowCrossProtocolRedirects(true)
-        val next = ExoPlayer.Builder(this).setMediaSourceFactory(DefaultMediaSourceFactory(http)).build()
+        // DefaultDataSource: the stream over HTTP, downloaded online subtitles from local files.
+        val next = ExoPlayer.Builder(this).setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(this, http))).build()
         player = next
         playing = playback
         video.player = next
@@ -434,19 +437,7 @@ class EngineBrowseActivity : ComponentActivity() {
                 if (state == Player.STATE_ENDED) closePlayer()
             }
         })
-        // External subtitles ride along; the controller's subtitle button lists them with embedded ones.
-        val subtitles = playback.subtitles.map {
-            androidx.media3.common.MediaItem.SubtitleConfiguration.Builder(Uri.parse(it.url))
-                .setMimeType(it.mimeType)
-                .setLanguage(it.language)
-                .setLabel(it.label)
-                .setSelectionFlags(if (it.isDefault) C.SELECTION_FLAG_DEFAULT else 0)
-                .build()
-        }
-        val media = androidx.media3.common.MediaItem.Builder()
-            .setUri(playback.url)
-            .setSubtitleConfigurations(subtitles)
-            .build()
+        val media = mediaItem(playback)
         danmaku.clock = { player?.takeIf { it === next }?.currentPosition }
         loadDanmaku(playback)
         next.setMediaItem(media, playback.startMs)
@@ -461,6 +452,81 @@ class EngineBrowseActivity : ComponentActivity() {
             }
         }
     }
+
+    /** External subtitles ride along; the controller's subtitle button lists them with embedded ones. */
+    private fun mediaItem(playback: EngineBrowser.Playback): androidx.media3.common.MediaItem {
+        val subtitles = playback.subtitles.map {
+            androidx.media3.common.MediaItem.SubtitleConfiguration.Builder(Uri.parse(it.url))
+                .setMimeType(it.mimeType)
+                .setLanguage(it.language)
+                .setLabel(it.label)
+                .setSelectionFlags(if (it.isDefault) C.SELECTION_FLAG_DEFAULT else 0)
+                .build()
+        }
+        return androidx.media3.common.MediaItem.Builder()
+            .setUri(playback.url)
+            .setSubtitleConfigurations(subtitles)
+            .build()
+    }
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        // 菜单键 / 字幕键 during playback: search online subtitles.
+        if (player != null && event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
+            (event.keyCode == android.view.KeyEvent.KEYCODE_MENU || event.keyCode == android.view.KeyEvent.KEYCODE_CAPTIONS)) {
+            openOnlineSubtitles()
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun openOnlineSubtitles() {
+        val playback = playing ?: return
+        if (onlineJob?.isActive == true) return
+        Toast.makeText(this, "正在搜索在线字幕…", Toast.LENGTH_SHORT).show()
+        onlineJob = scope.launch {
+            try {
+                val result = browser.onlineSubtitles(playback)
+                if (playing !== playback) return@launch
+                if (result.subtitles.isEmpty()) {
+                    val why = result.errors.joinToString("\n").ifEmpty { "没有找到中文字幕" }
+                    Toast.makeText(this@EngineBrowseActivity, why, Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                val labels = result.subtitles.map { sub ->
+                    listOfNotNull(sub.provider, sub.language, sub.format, sub.downloads?.let { "下载 $it" }).joinToString(" · ") + "\n" + sub.name
+                }
+                AlertDialog.Builder(this@EngineBrowseActivity)
+                    .setTitle("在线字幕（${result.subtitles.size}）")
+                    .setItems(labels.toTypedArray()) { _, which -> useOnlineSubtitle(playback, result.subtitles[which]) }
+                    .show()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Toast.makeText(this@EngineBrowseActivity, EngineBrowser.describe(failure), Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun useOnlineSubtitle(playback: EngineBrowser.Playback, online: uniffi.viora_engine.OnlineSubtitle) {
+        onlineJob = scope.launch {
+            try {
+                val subtitle = browser.downloadSubtitle(online, File(cacheDir, "subtitles"))
+                val p = player ?: return@launch
+                if (playing !== playback) return@launch
+                val next = playback.copy(subtitles = playback.subtitles.map { it.copy(isDefault = false) } + subtitle)
+                playing = next
+                p.setMediaItem(mediaItem(next), p.currentPosition)
+                p.prepare()
+                Toast.makeText(this@EngineBrowseActivity, "已加载：${subtitle.label}", Toast.LENGTH_SHORT).show()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Toast.makeText(this@EngineBrowseActivity, EngineBrowser.describe(failure), Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private var onlineJob: Job? = null
 
     /**
      * Looks the segments up once the length is known (playback never waits for it), then
@@ -676,6 +742,7 @@ class EngineBrowseActivity : ComponentActivity() {
         libraryList.requestFocus()
         when (mode) {
             Mode.LIBRARY, Mode.SETTINGS -> Unit
+            Mode.HOME -> loadHome()
             Mode.HISTORY -> loadMode("观看记录") { browser.history() }
             Mode.FAVORITES -> loadMode("收藏") { browser.favorites() }
             Mode.SEARCH -> {
@@ -683,6 +750,55 @@ class EngineBrowseActivity : ComponentActivity() {
                 heading.text = "输入片名、拼音或首字母，按确定搜索"
                 searchBox.requestFocus()
             }
+        }
+    }
+
+    /** Home lines (headers, server items, TMDB cards); null when another list is shown. */
+    private var homeEntries: List<EngineBrowser.HomeEntry>? = null
+
+    private fun loadHome() {
+        job?.cancel()
+        heading.text = "首页 · 正在读取…"
+        itemList.adapter = null
+        job = scope.launch {
+            try {
+                showHome(browser.home())
+                itemList.requestFocus()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                heading.text = "首页\n${EngineBrowser.describe(failure)}"
+            }
+        }
+    }
+
+    private fun showHome(entries: List<EngineBrowser.HomeEntry>) {
+        homeEntries = entries
+        modeItems = null
+        library = null
+        series = null
+        shown = emptyList()
+        heading.text = if (entries.isEmpty()) "首页 · 还没有内容" else "首页"
+        itemList.adapter = rows(entries.map { entry ->
+            when (entry) {
+                is EngineBrowser.HomeEntry.Header -> "—— ${entry.text} ——"
+                is EngineBrowser.HomeEntry.Item -> EngineBrowser.caption(entry.item)
+                is EngineBrowser.HomeEntry.Card -> buildString {
+                    append(entry.card.title)
+                    entry.card.year?.let { append(" · ").append(it) }
+                    entry.card.rating?.takeIf { it > 0 }?.let { append(" · ★").append("%.1f".format(it)) }
+                    append(if (entry.onServer != null) " · 服务器上有" else " · 服务器上没有")
+                }
+            }
+        })
+    }
+
+    private fun chooseHome(position: Int) {
+        when (val entry = homeEntries?.getOrNull(position)) {
+            is EngineBrowser.HomeEntry.Item -> choose(entry.item)
+            is EngineBrowser.HomeEntry.Card -> entry.onServer?.let(::choose)
+                ?: Toast.makeText(this, "这个服务器上没有《${entry.card.title}》", Toast.LENGTH_SHORT).show()
+            else -> Unit
         }
     }
 
@@ -694,6 +810,7 @@ class EngineBrowseActivity : ComponentActivity() {
             try {
                 val items = read()
                 modeItems = items
+                homeEntries = null
                 library = null
                 showMode(items, title)
                 if (items.isNotEmpty()) itemList.requestFocus()
@@ -724,6 +841,7 @@ class EngineBrowseActivity : ComponentActivity() {
         series = null
         library = null
         modeItems = null
+        homeEntries = null
         shown = emptyList()
         searchBox.visibility = View.GONE
         browser.signOut()
@@ -796,6 +914,7 @@ class EngineBrowseActivity : ComponentActivity() {
 
         val title = TextView(this).apply {
             text = when (mode) {
+                Mode.HOME -> "首页"
                 Mode.LIBRARY -> "媒体服务器"
                 Mode.HISTORY -> "观看记录"
                 Mode.FAVORITES -> "收藏"
@@ -842,7 +961,9 @@ class EngineBrowseActivity : ComponentActivity() {
         }
         heading = TextView(this).apply { textSize = 18f; setTextColor(Color.WHITE) }
         itemList = ListView(this).apply {
-            setOnItemClickListener { _, _, position, _ -> shown.getOrNull(position)?.let(::choose) }
+            setOnItemClickListener { _, _, position, _ ->
+                if (homeEntries != null && series == null) chooseHome(position) else shown.getOrNull(position)?.let(::choose)
+            }
         }
         val right = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -901,7 +1022,7 @@ class EngineBrowseActivity : ComponentActivity() {
         })
     }
 
-    enum class Mode { LIBRARY, HISTORY, FAVORITES, SEARCH, SETTINGS }
+    enum class Mode { HOME, LIBRARY, HISTORY, FAVORITES, SEARCH, SETTINGS }
 
     // ---- 设置（Mode.SETTINGS）: one dialog per section; leaving the list closes the page. ----
 

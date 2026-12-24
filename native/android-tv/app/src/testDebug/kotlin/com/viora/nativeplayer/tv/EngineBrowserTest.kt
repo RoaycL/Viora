@@ -70,6 +70,8 @@ class EngineBrowserTest {
                          "UserData":{"PlaybackPositionTicks":600000000,"Played":false}},
                         {"Id":"s1","Name":"三体","Type":"Series","ProductionYear":2023}
                     ],"TotalRecordCount":2}"""
+                path == "/Users/u1/Items/Latest" ->
+                    200 to """[{"Id":"s1","Name":"三体","Type":"Series"}]"""
                 path == "/Users/u1/Items/Resume" ->
                     200 to """{"Items":[{"Id":"m1","Name":"流浪地球","Type":"Movie",
                         "UserData":{"PlaybackPositionTicks":600000000,"Played":false}}],"TotalRecordCount":1}"""
@@ -217,6 +219,17 @@ class EngineBrowserTest {
             // The local index: pinyin initials and Chinese both find titles.
             assertEquals(listOf("m1"), browser.search("lldq").map { it.id })
             assertEquals(listOf("s1"), browser.search("三体").map { it.id })
+            // Home: 继续观看 and 最新入库 (no TMDB key in tests, so no TMDB rows).
+            assertEquals(
+                listOf("继续观看", "m1", "最新入库", "s1"),
+                browser.home().map {
+                    when (it) {
+                        is EngineBrowser.HomeEntry.Header -> it.text
+                        is EngineBrowser.HomeEntry.Item -> it.item.id
+                        is EngineBrowser.HomeEntry.Card -> it.card.title
+                    }
+                },
+            )
         }
     }
 

@@ -65,7 +65,7 @@ internal sealed class CredentialVault : ISecretVault
 }
 
 /// <summary>What the window shows after sign-in, besides the libraries.</summary>
-internal enum EngineMode { Library, History, Favorites, Search, Settings }
+internal enum EngineMode { Home, Library, History, Favorites, Search, Settings }
 
 internal sealed class EngineTrialWindow : Window
 {
@@ -121,6 +121,7 @@ internal sealed class EngineTrialWindow : Window
             EngineMode.Favorites => "Viora · 收藏",
             EngineMode.Search => "Viora · 搜索",
             EngineMode.Settings => "Viora · 设置",
+            EngineMode.Home => "Viora · 首页",
             _ => "Viora · 媒体服务器",
         };
         var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Viora", "engine-trial");
@@ -172,6 +173,17 @@ internal sealed class EngineTrialWindow : Window
         _itemList.ItemClick += (sender, e) =>
         {
             var i = _itemList.Items.IndexOf(e.ClickedItem);
+            if (_homeEntries is { } home && _series is null)
+            {
+                if (i < 0 || i >= home.Count) return;
+                switch (home[i])
+                {
+                    case HomeEntry.Item item: _ = Choose(item.Value); break;
+                    case HomeEntry.Card { OnServer: { } onServer }: _ = Choose(onServer); break;
+                    case HomeEntry.Card card: _heading.Text = $"这个服务器上没有《{card.Value.Title}》"; break;
+                }
+                return;
+            }
             if (i >= 0 && i < _shown.Length) _ = Choose(_shown[i]);
         };
         _back.Click += (_, _) => Back();
@@ -279,6 +291,9 @@ internal sealed class EngineTrialWindow : Window
         // Called inside Run (sign-in); start the list once that step has finished.
         switch (_mode)
         {
+            case EngineMode.Home:
+                DispatcherQueue.TryEnqueue(() => _ = Run("首页 · 正在读取…", async () => ShowHome(await _trial.Home()), _heading));
+                break;
             case EngineMode.History:
                 DispatcherQueue.TryEnqueue(() => _ = LoadMode("观看记录", _trial.History));
                 break;
@@ -293,10 +308,35 @@ internal sealed class EngineTrialWindow : Window
         }
     }
 
+    /// <summary>Home lines (headers, server items, TMDB cards); null when another list is shown.</summary>
+    private List<HomeEntry>? _homeEntries;
+
+    private void ShowHome(List<HomeEntry> entries)
+    {
+        _homeEntries = entries;
+        _modeItems = null;
+        _library = null;
+        _series = null;
+        _shown = [];
+        _itemList.ItemsSource = entries.Select(e => e switch
+        {
+            HomeEntry.Header h => $"—— {h.Text} ——",
+            HomeEntry.Item i => Describe(i.Value),
+            HomeEntry.Card c => $"{c.Value.Title}{(c.Value.Year is { } y ? $" · {y}" : "")}" +
+                                $"{(c.Value.Rating is double r && r > 0 ? $" · ★{r:0.0}" : "")}" +
+                                (c.OnServer is null ? " · 服务器上没有" : " · 服务器上有"),
+            _ => "",
+        }).ToList();
+        _heading.Text = entries.Count == 0 ? "首页 · 还没有内容" : "首页";
+        _back.Visibility = Visibility.Collapsed;
+        if (entries.Count > 0) _itemList.Focus(FocusState.Programmatic);
+    }
+
     private Task LoadMode(string title, Func<Task<MediaItem[]>> read) => Run($"{title} · 正在读取…", async () =>
     {
         var items = await read();
         _modeItems = items;
+        _homeEntries = null;
         _modeTitle = title;
         _library = null;
         _series = null;
@@ -309,6 +349,7 @@ internal sealed class EngineTrialWindow : Window
         var items = await _trial.Items(library.Id);
         _library = library;
         _modeItems = null;
+        _homeEntries = null;
         _libraryItems = items;
         _series = null;
         Show(items, $"{library.Name} · {items.Length} 项");
@@ -334,7 +375,8 @@ internal sealed class EngineTrialWindow : Window
     {
         if (_series is null) return;
         _series = null;
-        if (_modeItems is { } items) Show(items, $"{_modeTitle} · {items.Length} 项");
+        if (_homeEntries is { } home) ShowHome(home);
+        else if (_modeItems is { } items) Show(items, $"{_modeTitle} · {items.Length} 项");
         else if (_library is { } library) Show(_libraryItems, $"{library.Name} · {_libraryItems.Length} 项");
     }
 

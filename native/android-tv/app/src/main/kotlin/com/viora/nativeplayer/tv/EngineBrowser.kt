@@ -37,6 +37,18 @@ import uniffi.viora_engine.WebDavConfig
 import uniffi.viora_engine.syncMergeServers
 import uniffi.viora_engine.webdavSync
 import uniffi.viora_engine.accountScope
+import uniffi.viora_engine.TmdbCard
+import uniffi.viora_engine.TmdbClient
+import uniffi.viora_engine.TmdbConfig
+import uniffi.viora_engine.TmdbRow
+import uniffi.viora_engine.tmdbEnabled
+import uniffi.viora_engine.OnlineSubtitle
+import uniffi.viora_engine.SubtitleLanguage
+import uniffi.viora_engine.SubtitleQuery
+import uniffi.viora_engine.SubtitleSearch
+import uniffi.viora_engine.SubtitleSearchResult
+import uniffi.viora_engine.SubtitleSourcesConfig
+import uniffi.viora_engine.subtitleSave
 import uniffi.viora_engine.syncIndex
 import uniffi.viora_engine.DanmakuColorMode
 import uniffi.viora_engine.DanmakuConfig
@@ -255,6 +267,114 @@ internal class EngineBrowser(
     /** The whole library, or an error; never a partial list. */
     suspend fun items(libraryId: String): List<MediaItem> = signedIn().libraryItems(libraryId)
 
+    /** One line of the home page: a title, then server items or TMDB cards (with the server copy, if any). */
+    sealed class HomeEntry {
+        data class Header(val text: String) : HomeEntry()
+        data class Item(val item: MediaItem) : HomeEntry()
+        data class Card(val card: TmdbCard, val onServer: MediaItem?) : HomeEntry()
+    }
+
+    private fun tmdbConfig(): TmdbConfig {
+        val tmdb = settings.tmdb
+        val kids = settings.parental()
+        return TmdbConfig(
+            apiKey = tmdb.apiKey,
+            baseUrl = "",
+            proxyBase = if (tmdb.useProxy) settings.proxyBase else "",
+            kidsMaxAge = kids.maxAge.takeIf { kids.enabled },
+            utcOffsetMinutes = java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000,
+        )
+    }
+
+    /**
+     * The stable app's home: 继续观看, 最新入库, then TMDB rows when a TMDB key (own or
+     * built-in) is there. A TMDB title found on this server (local index) plays from it.
+     */
+    suspend fun home(): List<HomeEntry> {
+        val account = signedIn()
+        val out = mutableListOf<HomeEntry>()
+        fun section(title: String, items: List<MediaItem>) {
+            if (items.isEmpty()) return
+            out += HomeEntry.Header(title)
+            items.mapTo(out) { HomeEntry.Item(it) }
+        }
+        section("继续观看", account.resume(HOME_ROW))
+        section("最新入库", account.latest(null, HOME_ROW))
+        val config = tmdbConfig()
+        if (tmdbEnabled(config)) {
+            val failures = mutableListOf<String>()
+            TmdbClient(store, identity, config).use { tmdb ->
+                for ((row, title) in TMDB_ROWS) {
+                    val cards = try {
+                        tmdb.row(row)
+                    } catch (failure: EngineException) {
+                        failures += title
+                        Log.w("VioraEngine", "tmdb row $row: ${failure.javaClass.simpleName}")
+                        continue
+                    }
+                    if (cards.isEmpty()) continue
+                    out += HomeEntry.Header("$title · TMDB")
+                    cards.take(HOME_ROW).mapTo(out) { HomeEntry.Card(it, onServer(it)) }
+                }
+            }
+            if (failures.isNotEmpty()) out += HomeEntry.Header("TMDB 暂时读不到：${failures.joinToString("、")}")
+        }
+        return out
+    }
+
+    /** This server's copy of a TMDB title, through the local index (brought up to date once a session). */
+    suspend fun onServer(card: TmdbCard): MediaItem? {
+        val id = serverId ?: return null
+        ensureIndex()
+        val kind = if (card.isTv) ItemKind.SERIES else ItemKind.MOVIE
+        return store.indexByTmdb(kind, card.id.toString(), null).firstOrNull { it.serverId == id }?.item
+    }
+
+    private suspend fun ensureIndex() {
+        val account = signedIn()
+        val id = checkNotNull(serverId) { "Sign in first." }
+        val record = store.server(id) ?: return
+        val scope = accountScope(id, record.kind, record.username, userId)
+        if (indexed != scope) {
+            store.bindIndexAccounts(mapOf(id to scope))
+            syncIndex(store, account, id, scope, false)
+            indexed = scope
+        }
+    }
+
+    private fun subtitleSearch(): SubtitleSearch {
+        val own = settings.subtitles
+        return SubtitleSearch(SubtitleSourcesConfig(own.osUsername, own.osPassword, own.assrtToken), identity.appVersion)
+    }
+
+    /**
+     * Online subtitles (OpenSubtitles, 射手网) for what is playing: by TMDB / IMDb id when the
+     * server knows them, else by title, season and episode. Failed sources come back as lines.
+     */
+    suspend fun onlineSubtitles(playback: Playback, language: SubtitleLanguage = SubtitleLanguage.CHINESE): SubtitleSearchResult {
+        val item = checkNotNull(playback.item) { "Nothing is playing." }
+        val episode = item.kind == ItemKind.EPISODE
+        val query = SubtitleQuery(
+            title = if (episode) item.seriesName ?: item.name else item.name,
+            originalTitle = item.originalTitle,
+            year = item.year,
+            tmdbId = item.tmdbId?.toLongOrNull(),
+            imdbId = item.imdbId,
+            season = item.seasonNumber.takeIf { episode },
+            episode = item.episodeNumber.takeIf { episode },
+        )
+        return subtitleSearch().use { it.search(query, language) }
+    }
+
+    /** Downloads one online subtitle into [dir] and returns it ready for the player. */
+    suspend fun downloadSubtitle(online: OnlineSubtitle, dir: java.io.File): Subtitle {
+        val file = subtitleSearch().use { it.download(online) }
+        val path = subtitleSave(dir.absolutePath, file)
+        val mime = subtitleMime(path.substringAfterLast('.', "")) ?: "application/x-subrip"
+        return Subtitle(android.net.Uri.fromFile(java.io.File(path)).toString(), mime, online.language,
+            "${online.provider} · ${online.name}".take(60), isDefault = true)
+    }
+
     /** 继续观看 first, then what was played recently, without repeats. */
     suspend fun history(): List<MediaItem> {
         val account = signedIn()
@@ -270,15 +390,8 @@ internal class EngineBrowser(
      * and initials work). The first search of a session brings the index up to date.
      */
     suspend fun search(query: String): List<MediaItem> {
-        val account = signedIn()
         val id = checkNotNull(serverId) { "Sign in before searching." }
-        val record = store.server(id) ?: return emptyList()
-        val scope = accountScope(id, record.kind, record.username, userId)
-        if (indexed != scope) {
-            store.bindIndexAccounts(mapOf(id to scope))
-            syncIndex(store, account, id, scope, false)
-            indexed = scope
-        }
+        ensureIndex()
         return store.searchIndex(query, SEARCH_LIMIT.toUInt()).mapNotNull { title ->
             title.copies.firstOrNull { it.serverId == id }?.item
         }
@@ -438,6 +551,8 @@ internal class EngineBrowser(
         private const val PW = "pw."
         private const val SESSION = "session."
         private const val HISTORY_LIMIT = 60
+        private const val HOME_ROW = 20
+        private val TMDB_ROWS = listOf(TmdbRow.TRENDING_WEEK to "本周热门", TmdbRow.NOW_PLAYING to "正在热映", TmdbRow.ON_THE_AIR to "正在播出的剧")
         private const val SEARCH_LIMIT = 100
         private const val WEBDAV_PASSWORD = "webdav.password"
         private const val WEBDAV_PASSPHRASE = "webdav.passphrase"

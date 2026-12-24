@@ -519,7 +519,8 @@ class MainActivity : ComponentActivity() {
         if (catalogPortal != null) return null
         val fixture = previewCatalogEnabled && previewLibrary != null
         return when (page) {
-            TvShellPage.HOME, TvShellPage.LIBRARY -> EngineBrowseActivity.Mode.LIBRARY
+            TvShellPage.HOME -> EngineBrowseActivity.Mode.HOME
+            TvShellPage.LIBRARY -> EngineBrowseActivity.Mode.LIBRARY
             TvShellPage.HISTORY -> EngineBrowseActivity.Mode.HISTORY.takeUnless { fixture }
             TvShellPage.FAVORITES -> EngineBrowseActivity.Mode.FAVORITES.takeUnless { fixture }
             TvShellPage.SEARCH -> EngineBrowseActivity.Mode.SEARCH.takeUnless { fixture }
@@ -536,6 +537,7 @@ class MainActivity : ComponentActivity() {
             EngineBrowseActivity.Mode.FAVORITES -> R.string.engine_entry_favorites
             EngineBrowseActivity.Mode.SEARCH -> R.string.engine_entry_search
             EngineBrowseActivity.Mode.SETTINGS -> R.string.engine_entry_settings
+            EngineBrowseActivity.Mode.HOME -> R.string.engine_entry_home
             else -> R.string.engine_entry_servers
         })
     }
