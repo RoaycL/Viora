@@ -920,10 +920,10 @@ internal sealed class EngineTrialSession : IDisposable
     }
 
     /// <summary>The newest titles of one library, for the server page's 最新 rows.</summary>
-    public Task<MediaItem[]> Latest(string libraryId, uint count) => Account.Latest(libraryId, count);
+    public Task<MediaItem[]> Latest(string libraryId, int count) => Account.Latest(libraryId, count);
 
     /// <summary>The current server's 继续观看.</summary>
-    public Task<MediaItem[]> ResumeItems(uint count) => Account.Resume(count);
+    public Task<MediaItem[]> ResumeItems(int count) => Account.Resume(count);
 
     public async Task<MediaLibrary[]> SwitchTo(string id)
     {
