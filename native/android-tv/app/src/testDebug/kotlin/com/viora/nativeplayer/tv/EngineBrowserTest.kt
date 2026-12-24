@@ -61,6 +61,7 @@ class EngineBrowserTest {
                 path == "/dtok/api/v2/match" ->
                     200 to """{"isMatched":true,"matches":[{"episodeId":77,"animeId":7,"animeTitle":"流浪地球","episodeTitle":"电影"}]}"""
                 path == "/dtok/api/v2/comment/77" -> 200 to """{"comments":[{"p":"1.5,1,16777215","m":"开场"}]}"""
+                path.startsWith("/Videos/m1/stream") -> 200 to "VIDEO-BYTES-0123456789"
                 !auth.contains("tok-123") -> 401 to "{}"
                 path == "/Users/u1/Views" ->
                     200 to """{"Items":[{"Id":"lib1","Name":"电影","CollectionType":"movies"}],"TotalRecordCount":1}"""
@@ -206,6 +207,33 @@ class EngineBrowserTest {
             for (secret in listOf("tmdb-key", "abcd1234")) {
                 assertFalse("$secret in ${file.name}", file.readBytes().containsSlice(secret.toByteArray()))
             }
+        }
+    }
+
+    @Test
+    fun downloadFinishesAndPlaysOfflineWithoutReports() = runBlocking {
+        browser().use { browser ->
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            val movie = browser.items("lib1").first { it.id == "m1" }
+            val info = browser.versions(movie)
+            val target = File(dir, "downloads")
+            browser.download(movie, info, info.sources[0], target)
+            var entry = browser.downloads(target).entries().single()
+            val deadline = System.currentTimeMillis() + 10_000
+            while (entry.state != uniffi.viora_engine.DownloadState.DONE && System.currentTimeMillis() < deadline) {
+                kotlinx.coroutines.delay(50)
+                entry = browser.downloads(target).entries().single()
+            }
+            assertEquals(entry.error, uniffi.viora_engine.DownloadState.DONE, entry.state)
+            assertEquals("VIDEO-BYTES-0123456789", File(entry.path).readText())
+            assertTrue(browser.downloadCaption(entry).endsWith("已下载"))
+            val offline = browser.offline(entry)
+            assertTrue(offline.url.startsWith("file:"))
+            seen.clear()
+            browser.report(ReportKind.START, offline, 0L, false)
+            assertTrue("offline playback reports nothing", seen.none { it.contains("Sessions") })
+            browser.downloads(target).remove(entry.id)
+            assertFalse(File(entry.path).exists())
         }
     }
 

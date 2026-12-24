@@ -49,6 +49,10 @@ import uniffi.viora_engine.SubtitleSearch
 import uniffi.viora_engine.SubtitleSearchResult
 import uniffi.viora_engine.SubtitleSourcesConfig
 import uniffi.viora_engine.subtitleSave
+import uniffi.viora_engine.DownloadEntry
+import uniffi.viora_engine.DownloadListener
+import uniffi.viora_engine.DownloadState
+import uniffi.viora_engine.Downloads
 import uniffi.viora_engine.syncIndex
 import uniffi.viora_engine.DanmakuColorMode
 import uniffi.viora_engine.DanmakuConfig
@@ -69,7 +73,7 @@ import uniffi.viora_engine.danmakuTarget
  * WebDAV sync carries the servers and settings between devices in the stable app's format.
  */
 internal class EngineBrowser(
-    storePath: String,
+    private val storePath: String,
     appVersion: String,
     private val deviceName: String,
     /** Passwords, session tokens and WebDAV / danmaku secrets; the Keystore on a device. */
@@ -89,6 +93,8 @@ internal class EngineBrowser(
         /** True once the server transcodes because this device could not decode the file. */
         val transcoded: Boolean = false,
         val item: MediaItem? = null,
+        /** A downloaded file: nothing is reported to the server. */
+        val offline: Boolean = false,
     )
 
     /** An external subtitle file; embedded ones the player finds in the stream itself. */
@@ -371,9 +377,50 @@ internal class EngineBrowser(
         val file = subtitleSearch().use { it.download(online) }
         val path = subtitleSave(dir.absolutePath, file)
         val mime = subtitleMime(path.substringAfterLast('.', "")) ?: "application/x-subrip"
-        return Subtitle(android.net.Uri.fromFile(java.io.File(path)).toString(), mime, online.language,
+        return Subtitle(java.io.File(path).toURI().toString(), mime, online.language,
             "${online.provider} · ${online.name}".take(60), isDefault = true)
     }
+
+    /**
+     * Downloads keep going after the page closes: one engine downloader per store for
+     * the whole process (it holds its own reference to the store).
+     */
+    fun downloads(dir: java.io.File): Downloads = synchronized(DOWNLOADERS) {
+        DOWNLOADERS.getOrPut(storePath) { Downloads(store, dir.absolutePath) }
+    }
+
+    private fun scopeOf(id: String): String? {
+        val record = store.server(id) ?: return null
+        return accountScope(id, record.kind, record.username, userId)
+    }
+
+    /** Starts (or resumes) downloading one version of a movie or episode from the signed-in server. */
+    suspend fun download(item: MediaItem, info: PlaybackInfo, source: MediaSource, dir: java.io.File): DownloadEntry {
+        val account = signedIn()
+        val id = checkNotNull(serverId) { "Sign in first." }
+        val request = account.streamRequest(source, info.playSessionId)
+        return downloads(dir).add(id, checkNotNull(scopeOf(id)), item, source, request)
+    }
+
+    /** Continues a paused or failed download; it needs a fresh address from its own server. */
+    suspend fun resumeDownload(entry: DownloadEntry, dir: java.io.File) {
+        val account = signedIn()
+        check(entry.serverId == serverId) { "先登录这个下载所在的服务器" }
+        downloads(dir).resume(entry.id, account.streamRequest(entry.source, null))
+    }
+
+    /** A finished download as a local playback (no server reports). */
+    fun offline(entry: DownloadEntry): Playback = Playback(
+        title = caption(entry.item) + " · 已下载",
+        url = java.io.File(entry.path).toURI().toString(),
+        headers = emptyMap(),
+        startMs = entry.positionMs.takeUnless { entry.played } ?: 0L,
+        source = entry.source,
+        playSessionId = null,
+        subtitles = emptyList(),
+        item = entry.item,
+        offline = true,
+    )
 
     /** 继续观看 first, then what was played recently, without repeats. */
     suspend fun history(): List<MediaItem> {
@@ -499,9 +546,23 @@ internal class EngineBrowser(
         )
     }
 
-    /** Start / progress / stop for the server's "continue watching". */
-    suspend fun report(kind: ReportKind, playback: Playback, positionMs: Long, paused: Boolean) =
+    /** Start / progress / stop for the server's "continue watching"; a downloaded file reports nothing. */
+    suspend fun report(kind: ReportKind, playback: Playback, positionMs: Long, paused: Boolean) {
+        if (playback.offline) return
         signedIn().report(kind, playback.source, positionMs.coerceAtLeast(0L), playback.playSessionId, paused)
+    }
+
+    fun downloadCaption(entry: DownloadEntry): String {
+        val percent = entry.total?.takeIf { it > 0 }?.let { " ${entry.received * 100 / it}%" } ?: ""
+        val state = when (entry.state) {
+            DownloadState.QUEUED -> "排队中"
+            DownloadState.DOWNLOADING -> "下载中$percent"
+            DownloadState.PAUSED -> "已暂停$percent"
+            DownloadState.DONE -> "已下载"
+            DownloadState.FAILED -> "失败：${entry.error.orEmpty()}"
+        }
+        return "${caption(entry.item)} · $state"
+    }
 
     private fun signedIn(): ServerAccount = checkNotNull(account) { "Sign in before listing a library." }
 
@@ -550,6 +611,7 @@ internal class EngineBrowser(
         private const val DANMAKU_SERVERS = "danmaku.servers"
         private const val PW = "pw."
         private const val SESSION = "session."
+        private val DOWNLOADERS = HashMap<String, Downloads>()
         private const val HISTORY_LIMIT = 60
         private const val HOME_ROW = 20
         private val TMDB_ROWS = listOf(TmdbRow.TRENDING_WEEK to "本周热门", TmdbRow.NOW_PLAYING to "正在热映", TmdbRow.ON_THE_AIR to "正在播出的剧")

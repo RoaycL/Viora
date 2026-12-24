@@ -39,6 +39,7 @@
     <string name="engine_entry_favorites">打开服务器上的收藏</string>
     <string name="engine_entry_search">搜索服务器上的片子</string>
     <string name="engine_entry_home">服务器首页（继续观看、最新入库、TMDB 热门）</string>
+    <string name="engine_entry_downloads">打开下载（服务器片子下载到这台电视，可离线播放）</string>
     <string name="engine_entry_settings">服务器相关设置（反代、TMDB、字幕、评分、儿童模式、同步）</string>
     <string name="engine_entry_hint">登录过的服务器会自动连上；第一次请先在「媒体服务器」里登录。</string>
     <string name="native_unavailable">此页尚未接入原生预览；稳定版功能没有变更。</string>

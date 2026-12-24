@@ -248,7 +248,7 @@ class MainActivity : ComponentActivity() {
         if (page != null && event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
                 (page == TvShellPage.HOME || page == TvShellPage.SETTINGS || page == TvShellPage.LIBRARY ||
-                    (page == TvShellPage.DOWNLOADS && offlineDownloads.available) ||
+                    page == TvShellPage.DOWNLOADS ||
                     (page == TvShellPage.SEARCH && page == selection && previewCatalogEnabled && previewLibrary != null) ||
                     ((page == TvShellPage.HISTORY || page == TvShellPage.FAVORITES) &&
                         previewCatalogEnabled && previewLibrary != null) ||
@@ -391,7 +391,7 @@ class MainActivity : ComponentActivity() {
                 ?: status.setText(R.string.engine_entry_hint)
             TvShellPage.HISTORY -> if (history != null) openHistory(history) else status.setText(R.string.engine_entry_hint)
             TvShellPage.DOWNLOADS -> if (!offlineDownloads.show(tabs.getValue(page), status)) {
-                status.setText(R.string.native_unavailable)
+                status.setText(R.string.engine_entry_hint)
             }
             TvShellPage.HOME -> status.setText(R.string.instructions)
             TvShellPage.SEARCH -> if (!previewCatalogEnabled || previewLibrary == null ||
@@ -419,7 +419,7 @@ class MainActivity : ComponentActivity() {
             }?.requestFocus()
             TvShellPage.HISTORY -> (previewFocus ?: serverEntry.takeIf { it.isShown })?.requestFocus()
             TvShellPage.FAVORITES -> favoriteShelf?.focusContent() ?: serverEntry.takeIf { it.isShown }?.requestFocus()
-            TvShellPage.DOWNLOADS -> offlineDownloads.focus()
+            TvShellPage.DOWNLOADS -> if (offlineDownloads.available) offlineDownloads.focus() else serverEntry.requestFocus()
             TvShellPage.SEARCH -> if (engineMode(page) != null) serverEntry.requestFocus() else catalogSearch.focus()
         }
     }
@@ -525,7 +525,8 @@ class MainActivity : ComponentActivity() {
             TvShellPage.FAVORITES -> EngineBrowseActivity.Mode.FAVORITES.takeUnless { fixture }
             TvShellPage.SEARCH -> EngineBrowseActivity.Mode.SEARCH.takeUnless { fixture }
             TvShellPage.SETTINGS -> EngineBrowseActivity.Mode.SETTINGS
-            TvShellPage.DOWNLOADS -> null
+            // The Debug fixture owns the page when it is there.
+            TvShellPage.DOWNLOADS -> EngineBrowseActivity.Mode.DOWNLOADS.takeUnless { offlineDownloads.available }
         }
     }
 
@@ -538,6 +539,7 @@ class MainActivity : ComponentActivity() {
             EngineBrowseActivity.Mode.SEARCH -> R.string.engine_entry_search
             EngineBrowseActivity.Mode.SETTINGS -> R.string.engine_entry_settings
             EngineBrowseActivity.Mode.HOME -> R.string.engine_entry_home
+            EngineBrowseActivity.Mode.DOWNLOADS -> R.string.engine_entry_downloads
             else -> R.string.engine_entry_servers
         })
     }

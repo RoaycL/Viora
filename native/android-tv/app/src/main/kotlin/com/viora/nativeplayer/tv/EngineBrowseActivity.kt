@@ -121,6 +121,7 @@ class EngineBrowseActivity : ComponentActivity() {
             openSettings()
             return
         }
+        if (mode == Mode.DOWNLOADS) showDownloads()
         browser.lastServer()?.let { saved ->
             chooseKind(saved.kind)
             address.setText(saved.address)
@@ -324,6 +325,7 @@ class EngineBrowseActivity : ComponentActivity() {
         library = of
         modeItems = null
         homeEntries = null
+        downloadEntries = null
         libraryItems = items
         series = null
         show(items, "${of.name} · ${items.size} 部")
@@ -741,7 +743,7 @@ class EngineBrowseActivity : ComponentActivity() {
         heading.text = if (found.isEmpty()) "这个账号没有可见的媒体库" else "选择左侧的媒体库"
         libraryList.requestFocus()
         when (mode) {
-            Mode.LIBRARY, Mode.SETTINGS -> Unit
+            Mode.LIBRARY, Mode.SETTINGS, Mode.DOWNLOADS -> Unit
             Mode.HOME -> loadHome()
             Mode.HISTORY -> loadMode("观看记录") { browser.history() }
             Mode.FAVORITES -> loadMode("收藏") { browser.favorites() }
@@ -775,6 +777,7 @@ class EngineBrowseActivity : ComponentActivity() {
     private fun showHome(entries: List<EngineBrowser.HomeEntry>) {
         homeEntries = entries
         modeItems = null
+        downloadEntries = null
         library = null
         series = null
         shown = emptyList()
@@ -811,6 +814,7 @@ class EngineBrowseActivity : ComponentActivity() {
                 val items = read()
                 modeItems = items
                 homeEntries = null
+                downloadEntries = null
                 library = null
                 showMode(items, title)
                 if (items.isNotEmpty()) itemList.requestFocus()
@@ -915,6 +919,7 @@ class EngineBrowseActivity : ComponentActivity() {
         val title = TextView(this).apply {
             text = when (mode) {
                 Mode.HOME -> "首页"
+                Mode.DOWNLOADS -> "下载"
                 Mode.LIBRARY -> "媒体服务器"
                 Mode.HISTORY -> "观看记录"
                 Mode.FAVORITES -> "收藏"
@@ -962,7 +967,20 @@ class EngineBrowseActivity : ComponentActivity() {
         heading = TextView(this).apply { textSize = 18f; setTextColor(Color.WHITE) }
         itemList = ListView(this).apply {
             setOnItemClickListener { _, _, position, _ ->
-                if (homeEntries != null && series == null) chooseHome(position) else shown.getOrNull(position)?.let(::choose)
+                when {
+                    downloadEntries != null -> chooseDownload(position)
+                    homeEntries != null && series == null -> chooseHome(position)
+                    else -> shown.getOrNull(position)?.let(::choose)
+                }
+            }
+            setOnItemLongClickListener { _, _, position, _ ->
+                when {
+                    downloadEntries != null -> removeDownload(position)
+                    homeEntries != null && series == null ->
+                        (homeEntries?.getOrNull(position) as? EngineBrowser.HomeEntry.Item)?.item?.let(::offerDownload)
+                    else -> shown.getOrNull(position)?.let(::offerDownload)
+                }
+                true
             }
         }
         val right = LinearLayout(this).apply {
@@ -1022,7 +1040,104 @@ class EngineBrowseActivity : ComponentActivity() {
         })
     }
 
-    enum class Mode { HOME, LIBRARY, HISTORY, FAVORITES, SEARCH, SETTINGS }
+    enum class Mode { HOME, LIBRARY, HISTORY, FAVORITES, SEARCH, SETTINGS, DOWNLOADS }
+
+    // ---- 下载（Mode.DOWNLOADS）: the engine's downloader, which keeps going after the page closes. ----
+
+    private val downloadDir: File get() = File(getExternalFilesDir(android.os.Environment.DIRECTORY_MOVIES) ?: filesDir, "Viora")
+    private var downloadEntries: List<uniffi.viora_engine.DownloadEntry>? = null
+
+    private fun showDownloads() {
+        val downloads = browser.downloads(downloadDir)
+        downloads.setListener(object : uniffi.viora_engine.DownloadListener {
+            override fun changed() {
+                runOnUiThread { if (downloadEntries != null && !isDestroyed) renderDownloads() }
+            }
+        })
+        renderDownloads()
+        itemList.requestFocus()
+    }
+
+    private fun renderDownloads() {
+        val entries = try { browser.downloads(downloadDir).entries() } catch (failure: Exception) {
+            heading.text = "下载\n${EngineBrowser.describe(failure)}"
+            return
+        }
+        downloadEntries = entries
+        homeEntries = null
+        modeItems = null
+        series = null
+        heading.text = if (entries.isEmpty()) "下载 · 还没有。在片子上长按确定键可以下载。" else "下载 · ${entries.size} 个（确定：播放 / 暂停 / 继续；长按：删除）"
+        val selected = itemList.selectedItemPosition
+        itemList.adapter = rows(entries.map(browser::downloadCaption))
+        if (selected in entries.indices) itemList.setSelection(selected)
+    }
+
+    private fun chooseDownload(position: Int) {
+        val entry = downloadEntries?.getOrNull(position) ?: return
+        val downloads = browser.downloads(downloadDir)
+        when (entry.state) {
+            uniffi.viora_engine.DownloadState.DONE -> if (player == null) startPlayer(browser.offline(entry))
+            uniffi.viora_engine.DownloadState.QUEUED, uniffi.viora_engine.DownloadState.DOWNLOADING -> downloads.pause(entry.id)
+            else -> scope.launch {
+                try {
+                    browser.resumeDownload(entry, downloadDir)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    Toast.makeText(this@EngineBrowseActivity, EngineBrowser.describe(failure), Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        renderDownloads()
+    }
+
+    private fun removeDownload(position: Int) {
+        val entry = downloadEntries?.getOrNull(position) ?: return
+        AlertDialog.Builder(this)
+            .setTitle("删除下载？")
+            .setMessage(browser.downloadCaption(entry))
+            .setPositiveButton("删除") { _, _ ->
+                try { browser.downloads(downloadDir).remove(entry.id) } catch (_: Exception) { }
+                renderDownloads()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /** Long press on a movie or episode: play it, or download it (version chooser when there are several). */
+    private fun offerDownload(item: MediaItem) {
+        if (item.kind != ItemKind.MOVIE && item.kind != ItemKind.EPISODE) return
+        AlertDialog.Builder(this)
+            .setTitle(EngineBrowser.caption(item))
+            .setItems(arrayOf("播放", "下载到这台电视")) { _, which ->
+                if (which == 0) play(item) else startDownload(item)
+            }
+            .show()
+    }
+
+    private fun startDownload(item: MediaItem) {
+        scope.launch {
+            try {
+                val info = browser.versions(item)
+                val source = if (info.sources.size == 1) info.sources[0] else {
+                    val choice = kotlinx.coroutines.CompletableDeferred<MediaSource?>()
+                    AlertDialog.Builder(this@EngineBrowseActivity)
+                        .setTitle("下载哪个版本")
+                        .setItems(info.sources.map(EngineBrowser::versionCaption).toTypedArray()) { _, which -> choice.complete(info.sources[which]) }
+                        .setOnCancelListener { choice.complete(null) }
+                        .show()
+                    choice.await() ?: return@launch
+                }
+                val entry = browser.download(item, info, source, downloadDir)
+                Toast.makeText(this@EngineBrowseActivity, "已加入下载：${browser.downloadCaption(entry)}", Toast.LENGTH_SHORT).show()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Toast.makeText(this@EngineBrowseActivity, EngineBrowser.describe(failure), Toast.LENGTH_LONG).show()
+            }
+        }
+    }
 
     // ---- 设置（Mode.SETTINGS）: one dialog per section; leaving the list closes the page. ----
 

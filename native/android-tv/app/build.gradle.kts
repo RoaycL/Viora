@@ -123,6 +123,8 @@ tasks.withType<Test>().matching { it.name == "testDebugUnitTest" }.configureEach
         val rangeFixture = layout.projectDirectory.file("../../fixtures/https-range-sample.mp4.gz.b64")
         inputs.file(rangeFixture)
         systemProperty("viora.range.fixture", rangeFixture.asFile.absolutePath)
+        // Downloaded files keep their Chinese titles; the JVM must read UTF-8 file names as Android does.
+        environment("LC_ALL", "C.UTF-8")
         // EngineBrowserTest loads the host build of the engine (build-tv-engine.sh makes it).
         systemProperty("jna.library.path", layout.projectDirectory.dir("../../engine/target/release").asFile.absolutePath)
         systemProperty("viora.engine.host", layout.projectDirectory.file("../../engine/target/release/libviora_engine.so").asFile.absolutePath)
