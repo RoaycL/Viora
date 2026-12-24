@@ -165,7 +165,7 @@ class EngineBrowseActivity : ComponentActivity() {
 
         kinds = listOf(ServerKind.EMBY to "Emby", ServerKind.JELLYFIN to "Jellyfin", ServerKind.FNOS to "飞牛影视")
             .map { (value, caption) -> value to button(caption).apply { setOnClickListener { chooseKind(value) } } }
-        address = field("服务器地址，例如 http://192.168.1.10:8096", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        address = field("服务器地址", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         username = field("用户名", InputType.TYPE_CLASS_TEXT)
         password = field("密码", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD).apply {
             imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
@@ -181,7 +181,7 @@ class EngineBrowseActivity : ComponentActivity() {
             setTextColor(Color.WHITE)
         }
         val note = TextView(this).apply {
-            text = "由 Rust 引擎联网。密码只用于这次登录，不会保存。暂不支持播放和 Plex。"
+            text = "地址示例：http://192.168.1.10:8096\n由 Rust 引擎联网。密码只用于这次登录，不会保存。暂不支持播放和 Plex。"
             textSize = 14f
             setTextColor(0xB3FFFFFF.toInt())
         }

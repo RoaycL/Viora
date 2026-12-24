@@ -18,6 +18,18 @@ adb install -r "$apk"
 adb shell am start -n com.viora.nativeplayer.tv/.MainActivity
 ```
 
+## 新引擎试验页（仅 Debug）
+
+Debug 包在电视桌面多一个「Viora 新引擎试验」图标，由 `native/engine` 的 Rust 引擎联网：选择 Emby、Jellyfin 或飞牛影视，填地址、用户名和密码，登录后左侧列出媒体库，右侧列出所选媒体库的全部影片。密码和令牌只在内存里；本地只记住类型、地址和用户名。暂不支持播放和 Plex。Release 不含此页，仍不申请联网权限。
+
+构建前另需执行（与上面的 NDK 路径相同；需要联网下载 crates）：
+
+```sh
+scripts/native/build-tv-engine.sh "$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64"
+```
+
+它为三个 ABI 生成 `libviora_engine.so`、从库里生成 Kotlin 绑定，并构建宿主库供 `EngineBrowserTest`（环回 Jellyfin 服务器）使用。
+
 ## HTTPS 探测的合成验收（仅 Debug，无界面入口）
 
 `HttpsProviderTest` 在 Linux 上随 `:app:testDebugUnitTest` 运行，另需系统 `cc` 和完整 JDK（含 `keytool`、JNI 头文件）。其他宿主跳过这一组，CI 必须完整执行。Gradle 自动将 TV 使用的数组桥接代码与上面的宿主 Rust 库链接；宿主桥不打入 APK。测试只绑定 `127.0.0.1` 的临时端口，运行时生成一次性证书，不修改系统信任、主机名校验或应用权限。
