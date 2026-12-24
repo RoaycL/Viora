@@ -19,6 +19,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
+import android.content.Intent
 import androidx.activity.ComponentActivity
 import androidx.activity.addCallback
 import androidx.media3.common.C
@@ -1221,6 +1222,7 @@ class EngineBrowseActivity : ComponentActivity() {
             (if (kids.enabled) "儿童模式（已开启，${kids.maxAge} 岁以下）" else "儿童模式") to ::editParental,
             "弹幕" to ::openDanmaku,
             "WebDAV 同步" to ::openWebDav,
+            "检查更新" to ::openUpdate,
         )
         AlertDialog.Builder(this)
             .setTitle("设置（和稳定版相同的设置，WebDAV 同步会带上）")
@@ -1228,6 +1230,84 @@ class EngineBrowseActivity : ComponentActivity() {
             .setOnCancelListener { finish() }
             .setNegativeButton("关闭") { _, _ -> finish() }
             .show()
+    }
+
+    /** 检查更新: a latest.json address (none yet for this app), then download, check SHA-256 and install. */
+    private fun openUpdate() {
+        val version = packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+        val manifest = input("更新地址（latest.json）", browser.updateManifest)
+        val beta = CheckBox(this).apply { text = "也接收测试版"; isChecked = browser.updateBeta }
+        val note = TextView(this).apply {
+            text = "当前版本 $version。新版电视应用还没有正式的发布渠道：GitHub 上的安装包是稳定版（Flutter）应用，" +
+                "版本号和包名都不一样，不能拿来更新这个应用。有 latest.json 地址时填在这里。"
+            setPadding(0, 0, 0, dp(8))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("检查更新")
+            .setView(column(note, manifest, beta))
+            .setPositiveButton("检查") { _, _ ->
+                browser.updateManifest = manifest.text.toString()
+                browser.updateBeta = beta.isChecked
+                if (browser.updateManifest.isEmpty()) {
+                    status.text = "没有更新地址，没检查"
+                    openSettings()
+                } else checkUpdate()
+            }
+            .setNegativeButton("取消") { _, _ -> openSettings() }
+            .setOnCancelListener { openSettings() }
+            .show()
+    }
+
+    private fun checkUpdate() {
+        status.text = "正在检查更新…"
+        job = scope.launch {
+            try {
+                val info = browser.checkUpdate(android.os.Build.SUPPORTED_ABIS.firstOrNull())
+                if (info == null) {
+                    status.text = "已经是最新版"
+                    openSettings()
+                    return@launch
+                }
+                status.text = ""
+                AlertDialog.Builder(this@EngineBrowseActivity)
+                    .setTitle("新版本 ${info.label}")
+                    .setMessage(info.notes.ifBlank { "（没有更新说明）" })
+                    .setPositiveButton("下载并安装") { _, _ -> installUpdate(info) }
+                    .setNegativeButton("以后再说") { _, _ -> openSettings() }
+                    .show()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                status.text = "检查更新失败：" + EngineBrowser.describe(failure)
+                openSettings()
+            }
+        }
+    }
+
+    private fun installUpdate(info: uniffi.viora_engine.UpdateInfo) {
+        status.text = "正在下载新版本…"
+        job = scope.launch {
+            try {
+                val file = browser.downloadUpdate(info, java.io.File(cacheDir, UpdateFileProvider.DIR)) { received, total ->
+                    val text = if (total != null && total > 0) "正在下载新版本… ${received * 100 / total}%" else "正在下载新版本… ${received / 1_048_576} MB"
+                    runOnUiThread { status.text = text }
+                }
+                status.text = "下载完成，校验通过"
+                if (android.os.Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+                    status.text = "先在系统设置里允许 Viora 安装应用，再点一次检查更新"
+                    startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        android.net.Uri.parse("package:$packageName")))
+                    return@launch
+                }
+                startActivity(Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(UpdateFileProvider.uri(this@EngineBrowseActivity, file.name), UpdateFileProvider.APK_TYPE)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                status.text = "更新失败：" + EngineBrowser.describe(failure)
+            }
+        }
     }
 
     private fun editProxy() {

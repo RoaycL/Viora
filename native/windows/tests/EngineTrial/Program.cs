@@ -46,6 +46,18 @@ _ = Task.Run(async () =>
             if (pw == "secret-pw") reply = new { AccessToken = "tok-1", User = new { Id = "u1" } };
             else status = 401;
         }
+        else if (path is "/latest.json" or "/latest-new.json")
+        {
+            var sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData("SETUP"u8.ToArray())).ToLowerInvariant();
+            var version = path == "/latest.json" ? "0.2.0" : "0.3.0";
+            reply = new { version, notes = "fixes", assets = new { windows = new { url = address + "/viora-setup.exe", sha256 = sha } } };
+        }
+        else if (path == "/viora-setup.exe")
+        {
+            var bytes = "SETUP"u8.ToArray();
+            ctx.Response.ContentLength64 = bytes.Length;
+            await ctx.Response.OutputStream.WriteAsync(bytes);
+        }
         else if (path == "/emby/System/Info/Public") reply = new { ServerName = "loopback", Version = "4.8.0", Id = "srv" };
         else if (path.StartsWith("/emby/Videos/m1/stream"))
         {
@@ -132,6 +144,16 @@ try
         lock (seen) Check(seen.Count == before, "offline playback reports nothing");
         Check(EngineTrialSession.DownloadCaption(done!).EndsWith("已下载"), "download caption");
         trial.Downloads(downloads).Remove(done!.Id);
+
+        try { await trial.CheckUpdate(); Check(false, "update needs an address"); }
+        catch (InvalidOperationException) { Check(true, "no update address: nothing is checked"); }
+        trial.UpdateManifest = address + "/latest.json";
+        Check(await trial.CheckUpdate() is null, "update: same version is up to date");
+        trial.UpdateManifest = address + "/latest-new.json";
+        var update = await trial.CheckUpdate();
+        Check(update is { Label: var label } && label.Contains("0.3.0"), "update: newer installer found");
+        var setup = await trial.DownloadUpdate(update!, Path.Combine(dir.FullName, "update"), (_, _) => { });
+        Check(File.ReadAllText(setup) == "SETUP", "installer downloaded and its SHA-256 checked");
     }
     var stored = File.ReadAllBytes(db);
     Check(!System.Text.Encoding.UTF8.GetString(stored).Contains("secret-pw") && !System.Text.Encoding.UTF8.GetString(stored).Contains("tok-1"),

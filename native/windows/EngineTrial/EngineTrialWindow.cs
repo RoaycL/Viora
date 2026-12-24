@@ -130,7 +130,7 @@ internal sealed class EngineTrialWindow : Window
         Directory.CreateDirectory(dir);
         _trial = new EngineTrialSession(
             Path.Combine(dir, "engine.sqlite"),
-            typeof(EngineTrialWindow).Assembly.GetName().Version?.ToString() ?? "0",
+            typeof(EngineTrialWindow).Assembly.GetName().Version?.ToString(3) ?? "0.0.0",
             Environment.MachineName,
             new CredentialVault());
         foreach (var (_, label) in Kinds) _kind.Items.Add(label);
@@ -438,7 +438,7 @@ internal sealed class EngineTrialWindow : Window
     // ---- 设置（EngineMode.Settings）: the stable app's sections, one dialog each. ----
 
     private static readonly string[] SettingNames =
-        ["反向代理", "播放 User-Agent", "TMDB", "在线字幕（OpenSubtitles / 射手网）", "外部评分（OMDb / Trakt / MDBList）", "儿童模式", "WebDAV 同步"];
+        ["反向代理", "播放 User-Agent", "TMDB", "在线字幕（OpenSubtitles / 射手网）", "外部评分（OMDb / Trakt / MDBList）", "儿童模式", "WebDAV 同步", "检查更新"];
 
     private void ShowSettings()
     {
@@ -531,6 +531,9 @@ internal sealed class EngineTrialWindow : Window
                     }
                     break;
                 }
+                case 7:
+                    await OpenUpdate();
+                    break;
                 default:
                     await EditWebDav();
                     break;
@@ -541,6 +544,35 @@ internal sealed class EngineTrialWindow : Window
             _heading.Text = EngineTrialSession.Describe(e);
         }
         if (_mode == EngineMode.Settings) ShowSettings();
+    }
+
+    /// <summary>检查更新: a latest.json address (none yet for this app), then download, check SHA-256 and run the installer.</summary>
+    private async Task OpenUpdate()
+    {
+        var note = new TextBlock
+        {
+            Text = $"当前版本 {_trial.AppVersion}。新版 Windows 应用还没有正式的发布渠道：GitHub 上的安装包是稳定版（Flutter）应用，" +
+                   "版本号对不上，不能拿来更新这个应用。有 latest.json 地址时填在这里。",
+            TextWrapping = TextWrapping.Wrap, Opacity = 0.8,
+        };
+        var manifest = Field("更新地址（latest.json）", _trial.UpdateManifest);
+        var beta = new CheckBox { Content = "也接收测试版", IsChecked = _trial.UpdateBeta };
+        if (!await Ask("检查更新", note, manifest, beta)) return;
+        _trial.UpdateManifest = manifest.Text;
+        _trial.UpdateBeta = beta.IsChecked == true;
+        if (_trial.UpdateManifest.Length == 0) { _heading.Text = "没有更新地址，没检查"; return; }
+        _heading.Text = "正在检查更新…";
+        var info = await _trial.CheckUpdate();
+        if (info is null) { _heading.Text = "已经是最新版"; return; }
+        var notes = new TextBlock { Text = string.IsNullOrWhiteSpace(info.Notes) ? "（没有更新说明）" : info.Notes, TextWrapping = TextWrapping.Wrap };
+        if (!await Ask($"新版本 {info.Label}（下载并安装）", new ScrollViewer { Content = notes, MaxHeight = 360 })) { _heading.Text = ""; return; }
+        var queue = DispatcherQueue;
+        var path = await _trial.DownloadUpdate(info, Path.Combine(Path.GetTempPath(), "Viora", "update"), (received, total) =>
+            queue.TryEnqueue(() => _heading.Text = total is long t && t > 0
+                ? $"正在下载新版本… {received * 100 / t}%" : $"正在下载新版本… {received / 1_048_576} MB"));
+        _heading.Text = "下载完成，校验通过，正在打开安装程序…";
+        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true });
+        Close();
     }
 
     private async Task EditWebDav()

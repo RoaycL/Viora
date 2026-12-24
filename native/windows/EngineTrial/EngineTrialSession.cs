@@ -86,6 +86,9 @@ internal sealed class EngineTrialSession : IDisposable
 
     /// <summary>Proxy, UA, TMDB, subtitles, ratings, kids mode: the stable app's settings, in the engine.</summary>
     public EngineSettings Settings { get; }
+
+    /// <summary>This app's version as the engine reads it (major.minor.patch).</summary>
+    public string AppVersion => _identity.AppVersion;
     private readonly string _deviceName;
 
     private readonly string _storePath;
@@ -153,6 +156,44 @@ internal sealed class EngineTrialSession : IDisposable
         if (id is null || _store.Server(id) is not { } record) return;
         _store.SaveServer(record with { ActiveLineId = lineId });
     }
+
+    // ---- 检查更新: a latest.json address only. The GitHub releases hold the stable (Flutter)
+    // app, whose installers and version numbers are not this app's, so they are never offered.
+
+    private const string UpdateManifestKey = "update.manifest_url";
+    private const string UpdateBetaKey = "update.include_beta";
+
+    public string UpdateManifest
+    {
+        get => _store.Setting(UpdateManifestKey) ?? "";
+        set => _store.SetSetting(UpdateManifestKey, string.IsNullOrWhiteSpace(value) ? null : value.Trim());
+    }
+
+    public bool UpdateBeta
+    {
+        get => _store.Setting(UpdateBetaKey) == "1";
+        set => _store.SetSetting(UpdateBetaKey, value ? "1" : null);
+    }
+
+    /// <summary>A newer installer for Windows, or null when up to date.</summary>
+    public async Task<UpdateInfo?> CheckUpdate()
+    {
+        var manifest = UpdateManifest;
+        if (manifest.Length == 0) throw new InvalidOperationException("还没有填更新地址");
+        var current = VioraEngineMethods.AppVersionParse(_identity.AppVersion)
+                      ?? throw new InvalidOperationException($"读不出这个版本号：{_identity.AppVersion}");
+        return await VioraEngineMethods.UpdateCheck(_identity,
+            new UpdateConfig("", "", manifest, UpdateBeta, Settings.ProxyBase, false), UpdatePlatform.Windows, null, current);
+    }
+
+    private sealed class UpdateProgressSink(Action<long, long?> report) : UpdateProgress
+    {
+        public void Progress(long received, long? total) => report(received, total);
+    }
+
+    /// <summary>Downloads the installer into <paramref name="dir"/> and checks its SHA-256; returns its path.</summary>
+    public Task<string> DownloadUpdate(UpdateInfo info, string dir, Action<long, long?> progress) =>
+        VioraEngineMethods.UpdateDownload(_identity, info, Settings.ProxyBase, dir, new UpdateProgressSink(progress));
 
     // ---- Online subtitles (OpenSubtitles, 射手网) for what is playing. ----
 

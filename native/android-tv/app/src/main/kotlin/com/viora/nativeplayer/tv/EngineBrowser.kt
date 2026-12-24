@@ -54,6 +54,13 @@ import uniffi.viora_engine.DownloadListener
 import uniffi.viora_engine.DownloadState
 import uniffi.viora_engine.Downloads
 import uniffi.viora_engine.LineProbe
+import uniffi.viora_engine.UpdateConfig
+import uniffi.viora_engine.UpdateInfo
+import uniffi.viora_engine.UpdatePlatform
+import uniffi.viora_engine.UpdateProgress
+import uniffi.viora_engine.appVersionParse
+import uniffi.viora_engine.updateCheck
+import uniffi.viora_engine.updateDownload
 import uniffi.viora_engine.ServerLine
 import uniffi.viora_engine.bestLine
 import uniffi.viora_engine.lineAddress
@@ -179,6 +186,34 @@ internal class EngineBrowser(
         store.saveServer(updated)
         return updated to probed
     }
+
+    /**
+     * Where the native app's updates are described (a latest.json address). Blank by
+     * default: the GitHub releases hold the stable Flutter app, whose packages and
+     * version numbers are not this app's, so they must never be offered as an update.
+     */
+    var updateManifest: String
+        get() = store.setting(UPDATE_MANIFEST).orEmpty()
+        set(value) = store.setSetting(UPDATE_MANIFEST, value.trim().ifEmpty { null })
+
+    var updateBeta: Boolean
+        get() = store.setting(UPDATE_BETA) == "1"
+        set(value) = store.setSetting(UPDATE_BETA, if (value) "1" else null)
+
+    /** A newer package for this TV, or null when up to date. */
+    suspend fun checkUpdate(abi: String?): UpdateInfo? {
+        val manifest = updateManifest
+        require(manifest.isNotEmpty()) { "还没有填更新地址" }
+        val current = checkNotNull(appVersionParse(identity.appVersion)) { "读不出这个版本号：${identity.appVersion}" }
+        return updateCheck(identity, UpdateConfig("", "", manifest, updateBeta, settings.proxyBase, false),
+            UpdatePlatform.ANDROID, abi, current)
+    }
+
+    /** Downloads the package into [dir] and checks its SHA-256; returns the file. */
+    suspend fun downloadUpdate(info: UpdateInfo, dir: java.io.File, progress: (Long, Long?) -> Unit): java.io.File =
+        java.io.File(updateDownload(identity, info, settings.proxyBase, dir.absolutePath, object : UpdateProgress {
+            override fun progress(received: Long, total: Long?) = progress(received, total)
+        }))
 
     /** Picks a line (null = automatic, the fastest); the next sign-in uses it. */
     fun chooseLine(lineId: String?) {
@@ -637,6 +672,8 @@ internal class EngineBrowser(
     companion object {
         /** The server the form shows first. */
         const val LAST_SERVER = "tv.last_server"
+        const val UPDATE_MANIFEST = "update.manifest_url"
+        const val UPDATE_BETA = "update.include_beta"
         private const val DANMAKU_SERVERS = "danmaku.servers"
         private const val PW = "pw."
         private const val SESSION = "session."

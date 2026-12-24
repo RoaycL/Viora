@@ -18,6 +18,7 @@ MANIFEST = (
     '    E: activity (line=9)\n' + attr("name", '".MainActivity"') + attr("exported", "true") +
     '    E: activity (line=10)\n' + attr("name", '".PlaybackActivity"') + attr("exported", "false") +
     '    E: activity (line=10)\n' + attr("name", '".EngineBrowseActivity"') + attr("exported", "false") +
+    '    E: provider (line=11)\n' + attr("name", '".UpdateFileProvider"') + attr("exported", "false") +
     '    E: receiver (line=11)\n' + attr("name", '"androidx.profileinstaller.ProfileInstallReceiver"') +
     attr("permission", '"android.permission.DUMP"') + attr("exported", "true")
 )
