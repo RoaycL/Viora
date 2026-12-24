@@ -356,10 +356,10 @@ internal sealed class EngineTrialSession : IDisposable
 
     public void ReleaseRelay()
     {
-        _relay?.Close();
+        _relay?.Stop();
         _relay?.Dispose();
         _relay = null;
-        foreach (var r in _subtitleRelays) { r.Close(); r.Dispose(); }
+        foreach (var r in _subtitleRelays) { r.Stop(); r.Dispose(); }
         _subtitleRelays.Clear();
     }
 

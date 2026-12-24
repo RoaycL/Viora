@@ -72,7 +72,7 @@ async fn relay_adds_headers_and_passes_ranges() {
     assert!(refused.starts_with("HTTP/1.1 404"), "{refused}");
     assert_eq!(log.lock().unwrap().len(), before);
 
-    stream.close();
+    stream.stop();
 }
 
 #[tokio::test]

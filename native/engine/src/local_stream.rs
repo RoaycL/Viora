@@ -42,8 +42,9 @@ impl LocalStream {
         self.url.clone()
     }
 
-    /// Stops listening (also happens when the object is dropped).
-    pub fn close(&self) {
+    /// Stops listening (also happens when the object is dropped). Not `close`:
+    /// Kotlin objects already have `close()` from AutoCloseable.
+    pub fn stop(&self) {
         if let Some(task) = &self.task {
             task.abort();
         }
@@ -52,7 +53,7 @@ impl LocalStream {
 
 impl Drop for LocalStream {
     fn drop(&mut self) {
-        self.close();
+        self.stop();
     }
 }
 
