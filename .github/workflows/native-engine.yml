@@ -182,7 +182,7 @@ jobs:
             adb install -r -g apk/app-debug.apk
             adb install -r -g apk/app-debug-androidTest.apk
             adb shell am instrument -w -e posterScroll run com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke | tee scroll.txt
-            grep -q 'VIORA_POSTER_SCROLL frames=' scroll.txt
+            grep -q 'VIORA_POSTER_SCROLL posters frames=' scroll.txt
             grep 'VIORA_POSTER_SCROLL' scroll.txt >> "$GITHUB_STEP_SUMMARY"
 
   windows-trial:

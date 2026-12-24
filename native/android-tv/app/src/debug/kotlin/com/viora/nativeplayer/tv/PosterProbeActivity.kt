@@ -33,7 +33,10 @@ class PosterProbeActivity : Activity() {
         super.onCreate(savedInstanceState)
         File(cacheDir, "posters").deleteRecursively()
         val jpeg = poster()
+        // Without images: the same grid and focus moves, to tell the posters' cost from the device's.
+        val images = intent.getBooleanExtra(EXTRA_IMAGES, true)
         val loader = PosterLoader(this, scope, { item, _ -> PlaybackRequest("probe://${item.id}", emptyList()) }) { _, file ->
+            if (!images) return@PosterLoader false
             Thread.sleep(30) // a fast LAN server
             file.writeBytes(jpeg)
             true
@@ -56,6 +59,10 @@ class PosterProbeActivity : Activity() {
     override fun onDestroy() {
         scope.cancel()
         super.onDestroy()
+    }
+
+    companion object {
+        const val EXTRA_IMAGES = "images"
     }
 
     private fun poster(): ByteArray {
