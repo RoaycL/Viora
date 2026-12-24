@@ -59,6 +59,8 @@ const SCHEMA: &[&str] = &[
     "ALTER TABLE index_accounts ADD COLUMN full_ms INTEGER",
     // 4: intro/credits lookups (hashed keys, times only)
     "CREATE TABLE segment_cache (key TEXT PRIMARY KEY, fetched_ms INTEGER NOT NULL, candidates TEXT NOT NULL)",
+    // 5: TMDB replies (public metadata, no key in the cache key)
+    "CREATE TABLE tmdb_cache (key TEXT PRIMARY KEY, fetched_ms INTEGER NOT NULL, body TEXT NOT NULL)",
 ];
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]

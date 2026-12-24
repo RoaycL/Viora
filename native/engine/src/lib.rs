@@ -21,6 +21,7 @@ pub mod store;
 pub mod sync_payload;
 pub mod time;
 pub mod title;
+pub mod tmdb;
 pub mod webdav;
 
 uniffi::setup_scaffolding!("viora_engine");
