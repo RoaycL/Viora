@@ -84,7 +84,12 @@ _ = Task.Run(async () =>
                 TotalRecordCount = 1,
             };
         else if (path == "/emby/Items/m1/PlaybackInfo")
-            reply = new { PlaySessionId = "ps", MediaSources = new[] { new { Id = "src", Container = "mp4", Protocol = "File", SupportsDirectPlay = true } } };
+            reply = new { PlaySessionId = "ps", MediaSources = new[] { new { Id = "src", Container = "mp4", Protocol = "File", SupportsDirectPlay = true,
+                MediaStreams = new object[]
+                {
+                    new { Type = "Subtitle", Index = 2, Codec = "srt", IsExternal = true, Language = "chi", IsDefault = true },
+                    new { Type = "Subtitle", Index = 3, Codec = "ass", IsExternal = true, Language = "eng", IsDefault = false },
+                } } } };
         else if (path.StartsWith("/emby/Sessions/Playing")) status = 204;
         else status = 404;
         ctx.Response.StatusCode = status;
@@ -116,6 +121,9 @@ try
         var playback = await trial.Open(items[0], info, info.Sources[0]);
         Check(playback.StartMs == 60_000 && playback.Url.Contains("/emby/Videos/m1/stream.mp4?") && playback.Url.Contains("PlaySessionId=ps"),
             "stream opens at the saved position");
+        Check(playback.Subtitles is [{ IsDefault: true, Language: "chi" } sub] && sub.Url.Contains("/Subtitles/2/"),
+            "the server's SRT subtitle comes along, ASS is left to the online search");
+        Check(await trial.PlayerSubtitleUrl(playback.Subtitles![0]) == playback.Subtitles[0].Url, "a subtitle with its token in the URL is not relayed");
         await trial.Report(ReportKind.Start, playback, playback.StartMs, false);
         await trial.Report(ReportKind.Stopped, playback, 75_000, false);
         lock (seen) Check(seen.Contains("POST /emby/Sessions/Playing") && seen.Contains("POST /emby/Sessions/Playing/Stopped"), "start and stop reported");

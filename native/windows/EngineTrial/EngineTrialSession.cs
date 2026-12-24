@@ -61,7 +61,11 @@ internal abstract record HomeEntry
 /// <summary>One stream for the system player plus what the progress reports need.</summary>
 internal sealed record TrialPlayback(
     string Title, string Url, IReadOnlyDictionary<string, string> Headers, long StartMs,
-    MediaSource Source, string? PlaySessionId, MediaItem Item, bool Offline = false, string? SubtitlePath = null);
+    MediaSource Source, string? PlaySessionId, MediaItem Item, bool Offline = false, string? SubtitlePath = null,
+    IReadOnlyList<ServerSubtitle>? Subtitles = null);
+
+/// <summary>An external subtitle file on the server that the Windows player can show (SRT / WebVTT / TTML).</summary>
+internal sealed record ServerSubtitle(string Url, IReadOnlyDictionary<string, string> Headers, string? Language, string Label, bool IsDefault);
 
 /// <summary>
 /// The engine does network and storage; this keeps the signed-in account.
@@ -293,13 +297,48 @@ internal sealed class EngineTrialSession : IDisposable
     }
 
     private LocalStream? _relay;
+    private readonly List<LocalStream> _subtitleRelays = [];
 
     public void ReleaseRelay()
     {
         _relay?.Close();
         _relay?.Dispose();
         _relay = null;
+        foreach (var r in _subtitleRelays) { r.Close(); r.Dispose(); }
+        _subtitleRelays.Clear();
     }
+
+    /// <summary>SRT / WebVTT / TTML: what the Windows player draws itself.</summary>
+    public static bool WindowsShowsSubtitle(string? codec) =>
+        codec?.ToLowerInvariant() is "srt" or "subrip" or "vtt" or "webvtt" or "ttml";
+
+    /// <summary>A server subtitle's address for the player (relayed when it needs a token header, like fnOS).</summary>
+    public async Task<string> PlayerSubtitleUrl(ServerSubtitle subtitle)
+    {
+        if (subtitle.Headers.Keys.All(k => k.Equals("User-Agent", StringComparison.OrdinalIgnoreCase)
+                                           || k.Equals("Accept-Language", StringComparison.OrdinalIgnoreCase)))
+            return subtitle.Url;
+        var relay = await VioraEngineMethods.LocalStream(
+            new PlaybackRequest(subtitle.Url, subtitle.Headers.Select(h => new Header(h.Key, h.Value)).ToArray()), _identity);
+        _subtitleRelays.Add(relay);
+        return relay.Url();
+    }
+
+    /// <summary>Intro / recap / credits / preview for what is playing (server markers, intro databases, chapter names).</summary>
+    public async Task<SkipSegment[]> Segments(TrialPlayback playback, long durationMs)
+    {
+        if (playback.Offline) return [];
+        var result = await Account.Segments(_store, playback.Item, playback.Source.Id, durationMs, VioraEngineMethods.SegmentConfigDefaults());
+        return result.Segments;
+    }
+
+    public static string SkipLabel(SegmentType kind) => kind switch
+    {
+        SegmentType.Intro => "跳过片头",
+        SegmentType.Recap => "跳过前情提要",
+        SegmentType.Credits => "跳过片尾",
+        _ => "跳过预告",
+    };
 
     /// <summary>A finished download as a local playback (nothing reported to the server).</summary>
     public static TrialPlayback Offline(DownloadEntry entry) => new(
@@ -594,11 +633,20 @@ internal sealed class EngineTrialSession : IDisposable
     /// <summary>Opens one version from the saved position.</summary>
     public async Task<TrialPlayback> Open(MediaItem item, PlaybackInfo info, MediaSource source)
     {
-        var request = await Account.StreamRequest(source, info.PlaySessionId);
+        var account = Account;
+        var request = await account.StreamRequest(source, info.PlaySessionId);
         var resume = item.UserData is { Played: false } data ? Math.Max(0, data.PositionMs) : 0L;
+        var subtitles = new List<ServerSubtitle>();
+        foreach (var stream in source.Streams)
+        {
+            if (stream.Kind != StreamKind.Subtitle || !stream.IsExternal || !WindowsShowsSubtitle(stream.Codec)) continue;
+            if (await account.SubtitleRequest(source, stream) is not { } sub) continue;
+            subtitles.Add(new ServerSubtitle(sub.Url, sub.Headers.ToDictionary(h => h.Name, h => h.Value), stream.Language,
+                stream.Title ?? stream.Language ?? $"外挂字幕 {stream.Index}", stream.IsDefault));
+        }
         return new TrialPlayback(
             Caption(item), request.Url, request.Headers.ToDictionary(h => h.Name, h => h.Value), resume,
-            source, info.PlaySessionId, item);
+            source, info.PlaySessionId, item, Subtitles: subtitles);
     }
 
     /// <summary>The same version transcoded to H.264/AAC (for files Windows can't decode).</summary>

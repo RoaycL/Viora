@@ -263,6 +263,8 @@ internal sealed class EngineTrialWindow : Window
         var subtitles = new Button { Content = "在线字幕", Margin = new Thickness(16, 16, 128, 16), HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top };
         subtitles.Click += (_, _) => _ = OpenOnlineSubtitles();
         _playerLayer.Children.Add(subtitles);
+        _skip.Click += (_, _) => SkipCurrent();
+        _playerLayer.Children.Add(_skip);
         _playerLayer.KeyDown += (sender, e) => { if (e.Key == Windows.System.VirtualKey.Escape) ClosePlayer(); };
 
         var root = new Grid();
@@ -657,6 +659,7 @@ internal sealed class EngineTrialWindow : Window
             if (_player != player) return;
             if (playback.StartMs > 0) player.PlaybackSession.Position = TimeSpan.FromMilliseconds(playback.StartMs);
             _playerStatus.Text = playback.Title;
+            _ = WatchSegments(playback, player);
         });
         player.MediaFailed += (sender, args) => queue.TryEnqueue(() =>
         {
@@ -677,17 +680,36 @@ internal sealed class EngineTrialWindow : Window
         _playerLayer.Visibility = Visibility.Visible;
         _playerStatus.Text = $"{playback.Title} · 正在打开…";
         var media = WinMediaSource.CreateFromUri(new Uri(url));
-        if (playback.SubtitlePath is { } subtitle)
+        // Windows shows SRT / WebVTT / TTML itself. One track is turned on: a downloaded online
+        // subtitle, else the server's default one; the others are in the player's CC menu.
+        var tracks = new List<string>();
+        if (playback.SubtitlePath is { } downloaded) tracks.Add(downloaded);
+        var shown = playback.SubtitlePath is null ? -1 : 0;
+        foreach (var sub in playback.Subtitles ?? [])
         {
-            // Windows shows SRT / WebVTT / TTML itself; the track is turned on once it is read.
-            media.ExternalTimedTextSources.Add(Windows.Media.Core.TimedTextSource.CreateFromUri(new Uri(subtitle)));
-            var withSubtitle = new MediaPlaybackItem(media);
-            withSubtitle.TimedMetadataTracksChanged += (item, change) =>
+            try
             {
-                for (uint t = 0; t < item.TimedMetadataTracks.Count; t++)
-                    item.TimedMetadataTracks.SetPresentationMode(t, TimedMetadataTrackPresentationMode.PlatformPresented);
+                if (shown < 0 && sub.IsDefault) shown = tracks.Count;
+                tracks.Add(await _trial.PlayerSubtitleUrl(sub));
+            }
+            catch (Exception e)
+            {
+                System.Diagnostics.Debug.WriteLine($"subtitle relay: {e.GetType().Name}");
+            }
+        }
+        if (_player != player) return;
+        if (tracks.Count > 0)
+        {
+            foreach (var t in tracks) media.ExternalTimedTextSources.Add(Windows.Media.Core.TimedTextSource.CreateFromUri(new Uri(t)));
+            var withSubtitles = new MediaPlaybackItem(media);
+            var on = (uint)Math.Max(0, shown);
+            var choose = shown >= 0;
+            withSubtitles.TimedMetadataTracksChanged += (item, change) =>
+            {
+                if (choose && on < item.TimedMetadataTracks.Count)
+                    item.TimedMetadataTracks.SetPresentationMode(on, TimedMetadataTrackPresentationMode.PlatformPresented);
             };
-            player.Source = withSubtitle;
+            player.Source = withSubtitles;
         }
         else player.Source = media;
         _video.Focus(FocusState.Programmatic);
@@ -732,12 +754,70 @@ internal sealed class EngineTrialWindow : Window
         _playing = null;
         _danmaku.Clock = null;
         _danmaku.Comments = [];
+        ShowSkip(null);
+        _dismissed.Clear();
         _video.SetMediaPlayer(null);
         player.Dispose();
         _trial.ReleaseRelay();
         _playerLayer.Visibility = Visibility.Collapsed;
         if (sendStop && playback is not null) _ = Report(ReportKind.Stopped, playback, position, false);
         _itemList.Focus(FocusState.Programmatic);
+    }
+
+    // ---- 片头片尾: looked up once the length is known; a button while inside one. ----
+
+    private readonly Button _skip = new()
+    {
+        Margin = new Thickness(32, 32, 32, 96), HorizontalAlignment = HorizontalAlignment.Right,
+        VerticalAlignment = VerticalAlignment.Bottom, Visibility = Visibility.Collapsed, FontSize = 18,
+    };
+    private SkipSegment? _currentSegment;
+    private readonly HashSet<SkipSegment> _dismissed = [];
+
+    private async Task WatchSegments(TrialPlayback playback, MediaPlayer player)
+    {
+        var duration = (long)player.PlaybackSession.NaturalDuration.TotalMilliseconds;
+        if (duration <= 0) return;
+        SkipSegment[] segments;
+        try
+        {
+            segments = await _trial.Segments(playback, duration);
+        }
+        catch (Exception e)
+        {
+            System.Diagnostics.Debug.WriteLine($"segments: {e.GetType().Name}");
+            return;
+        }
+        if (segments.Length == 0 || _player != player) return;
+        var timer = DispatcherQueue.CreateTimer();
+        timer.Interval = TimeSpan.FromMilliseconds(500);
+        timer.Tick += (_, _) =>
+        {
+            if (_player != player) { timer.Stop(); ShowSkip(null); return; }
+            var at = (long)player.PlaybackSession.Position.TotalMilliseconds;
+            var inside = segments.FirstOrDefault(s => at >= s.StartMs && at < s.EndMs && !_dismissed.Contains(s));
+            if (inside == _currentSegment) return;
+            if (_currentSegment is { } left) _dismissed.Add(left);
+            ShowSkip(inside);
+        };
+        timer.Start();
+    }
+
+    private void ShowSkip(SkipSegment? segment)
+    {
+        _currentSegment = segment;
+        _skip.Visibility = segment is null ? Visibility.Collapsed : Visibility.Visible;
+        if (segment is not null) _skip.Content = EngineTrialSession.SkipLabel(segment.Kind);
+    }
+
+    private void SkipCurrent()
+    {
+        if (_currentSegment is not { } segment || _player is not { } player) return;
+        _dismissed.Add(segment);
+        var end = Math.Min(segment.EndMs, (long)player.PlaybackSession.NaturalDuration.TotalMilliseconds);
+        player.PlaybackSession.Position = TimeSpan.FromMilliseconds(end);
+        ShowSkip(null);
+        _video.Focus(FocusState.Programmatic);
     }
 
     /// <summary>Finds this episode's danmaku in the background; playback never waits for it.</summary>
