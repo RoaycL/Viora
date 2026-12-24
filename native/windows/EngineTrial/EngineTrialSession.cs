@@ -302,6 +302,15 @@ internal sealed class EngineTrialSession : IDisposable
         }
     }
 
+    /// <summary>Stops this store's downloader and lets go of the database (tests; the app keeps it for the process).</summary>
+    public void CloseDownloads()
+    {
+        lock (Downloaders)
+        {
+            if (Downloaders.Remove(_storePath, out var d)) d.Dispose();
+        }
+    }
+
     private string Scope(string id)
     {
         var record = _store.Server(id) ?? throw new InvalidOperationException("server gone");

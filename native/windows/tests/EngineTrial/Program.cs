@@ -159,6 +159,7 @@ try
         lock (seen) Check(seen.Count == before, "offline playback reports nothing");
         Check(EngineTrialSession.DownloadCaption(done!).EndsWith("已下载"), "download caption");
         trial.Downloads(downloads).Remove(done!.Id);
+        trial.CloseDownloads(); // the process-wide downloader holds the database open (Windows locks it)
 
         try { await trial.CheckUpdate(); Check(false, "update needs an address"); }
         catch (InvalidOperationException) { Check(true, "no update address: nothing is checked"); }
