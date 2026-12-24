@@ -7,12 +7,14 @@
 //! `viora-core`; this crate performs the I/O around them.
 pub mod emby;
 mod error;
-mod ffi;
+pub mod ffi;
 pub mod fnos;
+pub mod index;
 mod legacy;
 pub mod models;
 pub mod plex;
 pub mod store;
+pub mod title;
 
 uniffi::setup_scaffolding!("viora_engine");
 

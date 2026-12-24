@@ -943,6 +943,14 @@ fn parse_item(
         overview: json_str(&j["overview"]),
         tmdb_id: None,
         imdb_id: json_str(&j["imdb_id"]),
+        tvdb_id: None,
+        added_ms: match &j["create_time"] {
+            Value::Number(n) => n
+                .as_i64()
+                .map(|t| if t > 100_000_000_000 { t } else { t * 1000 }),
+            Value::String(s) => crate::legacy::parse_iso_ms(s),
+            _ => None,
+        },
         runtime_ms,
         community_rating: rating.filter(|r| *r > 0.0),
         official_rating: None,

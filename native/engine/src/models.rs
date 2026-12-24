@@ -44,7 +44,7 @@ pub struct Library {
     pub primary_image_tag: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, uniffi::Enum)]
 pub enum ItemKind {
     Movie,
     Series,
@@ -53,14 +53,16 @@ pub enum ItemKind {
     Other,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, uniffi::Record)]
+#[derive(
+    Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize, uniffi::Record,
+)]
 pub struct UserData {
     pub position_ms: i64,
     pub played: bool,
     pub favorite: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, uniffi::Record)]
 pub struct MediaItem {
     pub id: String,
     pub name: String,
@@ -71,6 +73,9 @@ pub struct MediaItem {
     pub overview: Option<String>,
     pub tmdb_id: Option<String>,
     pub imdb_id: Option<String>,
+    pub tvdb_id: Option<String>,
+    /// When it reached the library; for a series, when its newest episode did.
+    pub added_ms: Option<i64>,
     pub runtime_ms: Option<i64>,
     pub community_rating: Option<f64>,
     pub official_rating: Option<String>,

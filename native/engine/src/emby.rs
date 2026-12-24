@@ -20,7 +20,7 @@ const TICKS_PER_MS: i64 = 10_000;
 const PAGE_LIMIT: i32 = 100;
 const BASE_FIELDS: &str =
     "ProductionYear,PremiereDate,ProviderIds,Overview,Genres,CommunityRating,\
-OfficialRating,DateCreated,ChildCount,UserData,OriginalTitle,CriticRating";
+OfficialRating,DateCreated,DateLastMediaAdded,ChildCount,UserData,OriginalTitle,CriticRating";
 const LIBRARY_TYPES: [Option<&str>; 6] = [
     None,
     Some("movies"),
@@ -807,6 +807,17 @@ fn parse_item(raw: RawItem) -> Option<MediaItem> {
     Some(MediaItem {
         tmdb_id: provider("Tmdb"),
         imdb_id: provider("Imdb"),
+        tvdb_id: provider("Tvdb"),
+        added_ms: raw
+            .date_last_media_added
+            .as_deref()
+            .and_then(crate::legacy::parse_iso_ms)
+            .filter(|_| kind == ItemKind::Series)
+            .or_else(|| {
+                raw.date_created
+                    .as_deref()
+                    .and_then(crate::legacy::parse_iso_ms)
+            }),
         id,
         name: raw.name.unwrap_or_default(),
         kind,
@@ -917,6 +928,8 @@ struct RawItem {
     index_number: Option<i32>,
     parent_index_number: Option<i32>,
     child_count: Option<i32>,
+    date_created: Option<String>,
+    date_last_media_added: Option<String>,
 }
 
 #[derive(Deserialize)]

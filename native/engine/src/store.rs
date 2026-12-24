@@ -53,6 +53,8 @@ const SCHEMA: &[&str] = &[
         play_session_id TEXT,
         PRIMARY KEY (account, item_id)
     );",
+    // 2
+    crate::index::SCHEMA,
 ];
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -242,7 +244,7 @@ impl Store {
         Ok(Arc::new(Self { db: Mutex::new(db) }))
     }
 
-    fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.db.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -399,6 +401,7 @@ impl Store {
             .map_err(storage)?;
         tx.execute("DELETE FROM pending_reports WHERE server_id = ?1", [&id])
             .map_err(storage)?;
+        Self::remove_index(&tx, &id).map_err(storage)?;
         tx.commit().map_err(storage)
     }
 

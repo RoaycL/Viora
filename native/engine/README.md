@@ -8,6 +8,7 @@
 - `plex`：plex.tv 账号密码登录（两步验证码接在密码后面）或 plex.tv/link 授权码、令牌登录；登录后到 plex.tv 换取这台服务器自己的访问令牌（别人共享的服务器需要）。媒体库、整库分页、继续观看（只留看了一半的，老服务器退回 On Deck）、最近添加（集换成所属剧集）、详情、季集、下一集、版本和音视频字幕轨、播放和字幕地址、timeline 进度上报、标记已看。
 - `fnos`：飞牛影视（没有官方接口，按网页端协议自己实现）：每个请求带 Authx 签名（签名错误自动重试两次），令牌过期时用内存里的密码重新登录一次；媒体库、整库分页（按页码，页不满或重复都算不完整）、继续观看、最近添加、详情、季集（集通过季查到所属剧集）、下一集、版本和音视频字幕轨（上次播放的版本排第一）、NAS 文件播放地址、外挂字幕下载请求、play/record 进度上报、标记已看和收藏。飞牛的文件地址只认请求头里的令牌，所以这一家的播放请求头带 Authorization。
 - `store`：本机 SQLite（一台设备一个文件，带版本号迁移；遇到更新版本 Viora 写过的库不动它）：服务器列表和排序、设置、本机播放时间（最多 500 条）、没发出去的停止上报、固定设备 ID。密码和令牌不进数据库，放系统凭据库（Windows 凭据管理器 / Android Keystore）。`import_flutter_prefs` 读稳定版的 shared_preferences 文件（Windows 的 JSON、Android 的 XML 都认），把服务器、设置、播放时间、待补发上报导进来，已有的不覆盖、重复导入不会多出来，旧文件只读不写；旧密码令牌只返回凭据库里的键名（配置里有明文的连值一起返回），由界面层搬到新凭据库。`account_scope` 和稳定版的账号身份算法一致，旧的播放时间能接上。
+- `index` / `title`：本机索引，和服务器列表在同一个 SQLite 文件里。每台服务器的电影和剧集（不含单集）整库同步进来（`sync_index`：所有媒体库都完整读到才替换旧索引，同步期间换了账号就不写），搜索支持中文、全拼和拼音首字母（多音字的几种读法都收，「漫长的季节」用 mcdjj 和 mzdjj 都能搜到），繁简、全角半角、「第二季」「(2021)」这类后缀都先归一化。跨服务器聚合按 TMDB / IMDb / TVDB 判断同一部片，没有 ID 时看标题和年份（差一年以内）；首页「最近入库」按服务器平均分名额，片多的服务器不会把别的挤掉。规则和稳定版一样。条目多了 `tvdb_id` 和入库时间 `added_ms`。
 - `ffi`：用 [UniFFI](https://mozilla.github.io/uniffi-rs/) 导出统一的 `ServerAccount`（Emby、Jellyfin、Plex、飞牛同一套方法，界面不用区分服务器类型）和 `plex_create_pin` / `plex_check_pin`，生成 Kotlin（官方）和 C#（[uniffi-bindgen-cs](https://github.com/NordSecurity/uniffi-bindgen-cs) v0.12.1，对应 UniFFI 0.32.2，所以 UniFFI 版本固定）。方法都是异步的，Kotlin 里是 `suspend fun`，C# 里是 `Task`。
 - 令牌不进日志（`Session` 的 Debug 输出会隐藏），不跟随跳转转发到其他来源。
 
@@ -24,4 +25,4 @@ cargo run --features bindgen --bin uniffi-bindgen -- generate \
 
 ## 接下来
 
-聚合与搜索（本机索引）；WebDAV 同步；片头片尾和弹幕的网络部分。两端界面逐步改为调用这里，删掉 C# / Kotlin 里各自的网络和解析代码。
+增量索引同步；WebDAV 同步；片头片尾和弹幕的网络部分。两端界面逐步改为调用这里，删掉 C# / Kotlin 里各自的网络和解析代码。

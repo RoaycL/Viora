@@ -765,6 +765,8 @@ fn parse_item(j: &Value) -> Option<MediaItem> {
         overview: json_str(&j["summary"]),
         tmdb_id: guid("tmdb"),
         imdb_id: guid("imdb"),
+        tvdb_id: guid("tvdb"),
+        added_ms: j["addedAt"].as_i64().map(|s| s * 1000),
         runtime_ms: j["duration"].as_i64(),
         community_rating: j["audienceRating"]
             .as_f64()
