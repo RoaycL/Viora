@@ -262,6 +262,24 @@ jobs:
           $p.Refresh()
           Write-Output "Engine trial window running: '$($p.MainWindowTitle)'"
           Stop-Process -Id $p.Id -Force
+      - name: Screenshots of the server pages (public Jellyfin demo)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $shots = "$env:RUNNER_TEMP/viora-shots"
+          New-Item -ItemType Directory -Force $shots | Out-Null
+          $env:VIORA_SHOTS_DIR = $shots
+          $env:VIORA_SHOTS_JELLYFIN = 'https://demo.jellyfin.org/stable'
+          $p = Start-Process -FilePath "$env:RUNNER_TEMP/viora-engine-trial/Viora.Native.Windows.exe" -PassThru
+          if (!$p.WaitForExit(240000)) { Stop-Process -Id $p.Id -Force }
+          Get-Content "$shots/shots.log" -ErrorAction SilentlyContinue
+          Get-ChildItem $shots
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viora-windows-shots
+          path: ${{ runner.temp }}/viora-shots
+          retention-days: 14
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
           name: viora-windows-engine-trial

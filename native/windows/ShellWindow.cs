@@ -105,6 +105,9 @@ internal sealed partial class ShellWindow : Window
             _playerWindow?.Close();
         };
         Show(ShellPage.Home);
+#if VIORA_ENGINE && DEBUG
+        StartEngineShots();
+#endif
 #if VIORA_CI_LOCAL_PLAYER_STAGES
         LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.ShellReady);
 #endif
@@ -171,6 +174,9 @@ internal sealed partial class ShellWindow : Window
         CancelPreview();
 #endif
         ClearPopulatedHome();
+#if VIORA_ENGINE
+        ClearEnginePage();
+#endif
         _selected = page;
         _view.Children.Clear();
         _welcome = null;
@@ -197,8 +203,26 @@ internal sealed partial class ShellWindow : Window
         }
         else if (page == ShellPage.Library)
         {
+#if VIORA_ENGINE
+            ShowEngineLibrary();
+#else
             ShowLocalLibrary(openHomeDraft);
+#endif
         }
+#if VIORA_ENGINE
+        else if (page == ShellPage.Search)
+        {
+            ShowEngineSearch();
+        }
+        else if (page == ShellPage.History)
+        {
+            ShowEngineHistory();
+        }
+        else if (page == ShellPage.Favorites)
+        {
+            ShowEngineFavorites();
+        }
+#endif
 #if DEBUG
         else if (page == ShellPage.Search)
         {
@@ -394,42 +418,44 @@ internal sealed partial class ShellWindow : Window
             _view.Children.Add(list);
         }
 
-        add.Click += async (_, _) =>
-        {
+        add.Click += async (_, _) => await ChooseLocalVideo(add);
+    }
+
+    private async System.Threading.Tasks.Task ChooseLocalVideo(Button add)
+    {
 #if DEBUG
-            if (_syntheticLaunch is not null) return; // No local file chooser in the hosted HTTPS proof.
+        if (_syntheticLaunch is not null) return; // No local file chooser in the hosted HTTPS proof.
 #endif
-            if (_choosingLibraryFile) return;
-            _choosingLibraryFile = true;
-            add.IsEnabled = false;
-            try
-            {
-                var picker = new FileOpenPicker(AppWindow.Id);
-                foreach (string suffix in LocalVideoLibrary.Extensions) picker.FileTypeFilter.Add(suffix);
-                var result = await picker.PickSingleFileAsync();
-                if (result is not null)
-                    _libraryFeedback = _library.Add(result.Path) switch
-                    {
-                        AddVideo.Invalid => "无法添加此文件，请选择支持的视频。",
-                        AddVideo.Full => "本次会话最多添加 32 个视频。",
-                        AddVideo.Duplicate => "此视频已经在列表中。",
-                        _ => null
-                    };
-            }
-            catch (Exception failure) when (failure is not OutOfMemoryException)
-            {
-                _libraryFeedback = $"无法添加本地视频。 (0x{failure.HResult:X8})";
-            }
-            finally
-            {
-                _choosingLibraryFile = false;
-                if (!_exiting && _selected == ShellPage.Library)
+        if (_choosingLibraryFile) return;
+        _choosingLibraryFile = true;
+        add.IsEnabled = false;
+        try
+        {
+            var picker = new FileOpenPicker(AppWindow.Id);
+            foreach (string suffix in LocalVideoLibrary.Extensions) picker.FileTypeFilter.Add(suffix);
+            var result = await picker.PickSingleFileAsync();
+            if (result is not null)
+                _libraryFeedback = _library.Add(result.Path) switch
                 {
-                    Show(ShellPage.Library);
-                    _localLibraryAdd?.Focus(FocusState.Programmatic);
-                }
+                    AddVideo.Invalid => "无法添加此文件，请选择支持的视频。",
+                    AddVideo.Full => "本次会话最多添加 32 个视频。",
+                    AddVideo.Duplicate => "此视频已经在列表中。",
+                    _ => null
+                };
+        }
+        catch (Exception failure) when (failure is not OutOfMemoryException)
+        {
+            _libraryFeedback = $"无法添加本地视频。 (0x{failure.HResult:X8})";
+        }
+        finally
+        {
+            _choosingLibraryFile = false;
+            if (!_exiting && _selected == ShellPage.Library)
+            {
+                Show(ShellPage.Library);
+                _localLibraryAdd?.Focus(FocusState.Programmatic);
             }
-        };
+        }
     }
 
 #if DEBUG
@@ -784,6 +810,15 @@ internal sealed partial class ShellWindow : Window
             Layout();
             return;
         }
+#if VIORA_ENGINE
+        if ((alt ? key == VirtualKey.Left : key is VirtualKey.Escape or VirtualKey.GoBack) &&
+            !args.KeyStatus.WasKeyDown && _populatedDetail is null && EngineBack())
+        {
+            args.Handled = true;
+            _keyboard = true;
+            return;
+        }
+#endif
         if (alt ? key == VirtualKey.Left : key is VirtualKey.Escape or VirtualKey.GoBack)
         {
             args.Handled = true;

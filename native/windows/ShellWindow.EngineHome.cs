@@ -177,8 +177,9 @@ internal sealed partial class ShellWindow
 
     private void OpenEngineDetail(HomeTile tile, Brush fallback)
     {
-        if (_populatedHome is not { } home || _populatedDetail is not null) return;
-        var item = tile switch { HomeTile.Item i => i.Value, HomeTile.Card c => c.OnServer, _ => null };
+        FrameworkElement? home = (FrameworkElement?)_populatedHome ?? _enginePage;
+        if (home is null || _populatedDetail is not null) return;
+        var item = tile switch { HomeTile.Item ti => ti.Value, HomeTile.Card tc => tc.OnServer, _ => null };
         var (title, _, _) = TileText(tile);
         var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16 };
         var below = new StackPanel { Spacing = 18, Margin = new Thickness(0, 0, 96, 0) };
@@ -217,7 +218,7 @@ internal sealed partial class ShellWindow
             first = item.Kind == ItemKind.Series
                 ? Action("选集", true, () => { ShowEpisodes(item, below); return Task.CompletedTask; })
                 : Action(resume > 0 ? $"继续播放 {TimeSpan.FromMilliseconds(resume):h\\:mm\\:ss}" : "播放", true, () => PlayOnEngine(item));
-            bool favorite = item.UserData?.IsFavorite == true;
+            bool favorite = item.UserData?.Favorite == true;
             Button? fav = null;
             fav = Action(favorite ? "已收藏" : "收藏", false, async () =>
             {

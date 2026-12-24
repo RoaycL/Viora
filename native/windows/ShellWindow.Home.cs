@@ -32,7 +32,11 @@ internal sealed partial class ShellWindow
 
     private bool ClosePopulatedDetail()
     {
-        if (_populatedHome is not { } current || _populatedDetail is not { } detail) return false;
+        FrameworkElement? current = _populatedHome;
+#if VIORA_ENGINE
+        current ??= _enginePage;
+#endif
+        if (current is null || _populatedDetail is not { } detail) return false;
         var poster = _returnPosterFocus;
         _populatedDetail = null;
         _returnPosterFocus = null;
@@ -43,7 +47,8 @@ internal sealed partial class ShellWindow
         current.Visibility = Visibility.Visible;
         current.UpdateLayout();
         // A detail opened by mouse may have had no focused poster to return to.
-        if (poster is null) return current.FocusFirstPoster(FocusState.Keyboard);
+        if (poster is null)
+            return current is LegacyPopulatedHomeSurface home ? home.FocusFirstPoster(FocusState.Keyboard) : current.Focus(FocusState.Keyboard);
         poster.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
         return poster.Focus(FocusState.Keyboard);
     }

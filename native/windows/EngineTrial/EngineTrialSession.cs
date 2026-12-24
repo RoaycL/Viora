@@ -893,6 +893,38 @@ internal sealed class EngineTrialSession : IDisposable
     /// Makes a server signed in for search the current one (the old current one stays
     /// signed in on the side) and lists its libraries.
     /// </summary>
+    /// <summary>Every saved server, for 资源库's server cards (name, kind, title counts).</summary>
+    public ServerRecord[] Servers() => _store.Servers();
+
+    /// <summary>
+    /// 资源库 → a server: the current one as is, a side account (search) by switching, any other
+    /// by its saved session or password. Null when nothing saved can sign in.
+    /// </summary>
+    public async Task<MediaLibrary[]?> OpenServer(string id)
+    {
+        if (id == ServerId) return await Account.Libraries();
+        if (_others.ContainsKey(id)) return await SwitchTo(id);
+        var previous = _store.Setting(LastServerKey);
+        _store.SetSetting(LastServerKey, id);
+        try
+        {
+            if (await Resume() is { } libraries) return libraries;
+        }
+        catch
+        {
+            if (previous is not null) _store.SetSetting(LastServerKey, previous);
+            throw;
+        }
+        if (previous is not null) _store.SetSetting(LastServerKey, previous);
+        return null;
+    }
+
+    /// <summary>The newest titles of one library, for the server page's 最新 rows.</summary>
+    public Task<MediaItem[]> Latest(string libraryId, uint count) => Account.Latest(libraryId, count);
+
+    /// <summary>The current server's 继续观看.</summary>
+    public Task<MediaItem[]> ResumeItems(uint count) => Account.Resume(count);
+
     public async Task<MediaLibrary[]> SwitchTo(string id)
     {
         if (!_others.Remove(id, out var next)) throw new InvalidOperationException("That server is not signed in.");

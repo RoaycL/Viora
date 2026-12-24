@@ -1,0 +1,96 @@
+#if VIORA_ENGINE && DEBUG
+using System;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices.WindowsRuntime;
+using System.Threading.Tasks;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media.Imaging;
+using uniffi.viora_engine;
+using Viora.WinUI.EngineTrial;
+using Windows.Graphics.Imaging;
+
+namespace Viora.WinUI;
+
+// CI only (Debug builds): VIORA_SHOTS_DIR=<dir> walks the server pages and saves a PNG of
+// each, to set beside the stable app's. VIORA_SHOTS_JELLYFIN=<address> signs in to a public
+// demo server (user "demo", no password) when nothing is saved. Then the window closes.
+internal sealed partial class ShellWindow
+{
+    private void StartEngineShots()
+    {
+        if (Environment.GetEnvironmentVariable("VIORA_SHOTS_DIR") is not { Length: > 0 } dir) return;
+        AppWindow.Resize(new Windows.Graphics.SizeInt32(1920, 1080));
+        _ = Run();
+
+        async Task Run()
+        {
+            var log = Path.Combine(dir, "shots.log");
+            Directory.CreateDirectory(dir);
+            void Note(string line) => File.AppendAllText(log, $"{DateTime.Now:HH:mm:ss} {line}{Environment.NewLine}");
+            try
+            {
+                if (Engine.LastServer() is null && Environment.GetEnvironmentVariable("VIORA_SHOTS_JELLYFIN") is { Length: > 0 } demo)
+                {
+                    await Engine.SignIn(ServerKind.Jellyfin, demo, "demo", "");
+                    Note("signed in to the demo server");
+                }
+                Show(ShellPage.Home);
+                await Shot("1-home", 15);
+                Show(ShellPage.Library);
+                await Shot("2-library", 3);
+                var record = Engine.Servers().First();
+                var libraries = await Engine.OpenServer(record.Id) ?? [];
+                GoDeeper(ShowEngineLibrary);
+                ShowEngineServer(record, libraries);
+                await Shot("3-server", 10);
+                var library = libraries.FirstOrDefault(l => l.Name.Length > 0);
+                if (library is not null)
+                {
+                    await OpenEngineLibrary(library);
+                    await Shot("4-library-grid", 8);
+                    var items = await Engine.Items(library.Id);
+                    if (items.FirstOrDefault() is { } item)
+                    {
+                        OpenEngineDetail(new HomeTile.Item(item), Brush(0xFF172336));
+                        await Shot("5-detail", 8);
+                        ClosePopulatedDetail();
+                    }
+                }
+                Show(ShellPage.History);
+                await Shot("6-history", 6);
+                Show(ShellPage.Favorites);
+                await Shot("7-favorites", 6);
+                Show(ShellPage.Search);
+                await RunSearch("the");
+                await Shot("8-search", 6);
+                Note("done");
+            }
+            catch (Exception e)
+            {
+                Note($"failed: {e.GetType().Name}: {EngineTrialSession.Describe(e)}");
+                await Shot("failed", 1);
+            }
+            finally
+            {
+                Close();
+            }
+
+            async Task Shot(string name, int settleSeconds)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(settleSeconds));
+                var capture = new RenderTargetBitmap();
+                await capture.RenderAsync(_root);
+                var pixels = (await capture.GetPixelsAsync()).ToArray();
+                using var stream = File.Create(Path.Combine(dir, name + ".png")).AsRandomAccessStream();
+                var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
+                encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied,
+                    (uint)capture.PixelWidth, (uint)capture.PixelHeight, 96, 96, pixels);
+                await encoder.FlushAsync();
+                Note($"{name}: {capture.PixelWidth}x{capture.PixelHeight}");
+            }
+        }
+    }
+}
+#endif

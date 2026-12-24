@@ -1135,7 +1135,7 @@ internal sealed class EngineTrialWindow : Window
     }
 
     /// <summary>Plays a title the shell's pages chose (a movie, an episode), in this window.</summary>
-    internal Task PlayFromShell(MediaItem item) => Play(item);
+    internal Task PlayFromShell(MediaItem item) => Choose(item);
 
     internal static string DataDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Viora", "engine-trial");
     private static string DownloadDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "Viora");
