@@ -55,24 +55,33 @@ internal class PosterLoader(
     /** False while the grid flings: network loads wait, cached ones still show. */
     val idle = MutableStateFlow(true)
 
-    private fun key(item: MediaItem, width: Int): String {
-        // Item, poster version and size; no URL, so no token ends up in a file name.
-        val raw = "${item.id}|${item.primaryImageTag}|$width"
+    private fun key(identity: String, width: Int): String {
+        // What the image is and its size; no URL, so no token ends up in a file name.
+        val raw = "$identity|$width"
         return MessageDigest.getInstance("SHA-1").digest(raw.toByteArray()).joinToString("") { "%02x".format(it) }
     }
 
-    fun cached(item: MediaItem, width: Int): Bitmap? = memory.get(key(item, width))
+    private fun identity(item: MediaItem) = "${item.id}|${item.primaryImageTag}"
+
+    fun cached(item: MediaItem, width: Int): Bitmap? = memory.get(key(identity(item), width))
+
+    fun cached(identity: String, width: Int): Bitmap? = memory.get(key(identity, width))
 
     fun load(item: MediaItem, width: Int, height: Int, into: (Bitmap?) -> Unit): Job? {
         if (item.primaryImageTag.isNullOrEmpty()) return null
-        val key = key(item, width)
+        return load(identity(item), width, height, { request(item, width) }, into)
+    }
+
+    /** Any picture: [identity] names it (never its URL), [source] says where to fetch it. */
+    fun load(identity: String, width: Int, height: Int, source: suspend () -> PlaybackRequest?, into: (Bitmap?) -> Unit): Job? {
+        val key = key(identity, width)
         memory.get(key)?.let { into(it); return null }
         return scope.launch {
             val bitmap = withContext(io) {
                 val file = File(disk, key)
                 if (!file.isFile) {
                     idle.first { it }
-                    val req = runCatching { request(item, width) }.getOrNull() ?: return@withContext null
+                    val req = runCatching { source() }.getOrNull() ?: return@withContext null
                     if (!fetch(req, file)) return@withContext null
                 }
                 decode(file, width, height)

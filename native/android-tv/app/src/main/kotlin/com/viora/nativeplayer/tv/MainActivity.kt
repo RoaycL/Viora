@@ -546,7 +546,8 @@ class MainActivity : ComponentActivity() {
 
     private fun openServers(mode: EngineBrowseActivity.Mode) {
         try {
-            startActivity(Intent(this, EngineBrowseActivity::class.java).putExtra(EngineBrowseActivity.MODE, mode.name))
+            // The media-server pages in the stable TV look; sign-in, forms and playback open from there.
+            startActivity(Intent(this, EngineTvActivity::class.java).putExtra(EngineTvActivity.PAGE, mode.name))
         } catch (_: RuntimeException) {
             status.setText(R.string.native_unavailable)
         }

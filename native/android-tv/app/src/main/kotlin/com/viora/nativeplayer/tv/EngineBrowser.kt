@@ -433,6 +433,100 @@ internal class EngineBrowser(
         return out
     }
 
+    /** The stable home page: a hero carousel, then rows of server titles and TMDB cards. */
+    data class HomePage(
+        val hero: List<HomeEntry>,
+        val heroBadge: String,
+        val shelves: List<Pair<String, List<HomeEntry>>>,
+        val notes: List<String>,
+    )
+
+    /**
+     * Like the stable app's home: the hero is TMDB 今日趋势 (titles with a backdrop) or, without
+     * TMDB, the latest titles; then 继续观看, 最近入库 and the TMDB rows.
+     */
+    suspend fun homePage(): HomePage = coroutineScope {
+        val account = signedIn()
+        val resume = async { runCatching { account.resume(HOME_ROW) }.getOrDefault(emptyList()) }
+        val latest = async { runCatching { account.latest(null, HOME_ROW) }.getOrDefault(emptyList()) }
+        val shelves = mutableListOf<Pair<String, List<HomeEntry>>>()
+        val notes = mutableListOf<String>()
+        resume.await().takeIf { it.isNotEmpty() }?.let { shelves += "继续观看" to it.map { item -> HomeEntry.Item(item) } }
+        latest.await().takeIf { it.isNotEmpty() }?.let { shelves += "最近入库" to it.map { item -> HomeEntry.Item(item) } }
+        var hero: List<HomeEntry> = emptyList()
+        var badge = "最近入库"
+        val config = tmdbConfig()
+        if (tmdbEnabled(config)) {
+            val failures = mutableListOf<String>()
+            TmdbClient(store, identity, config).use { tmdb ->
+                val rows = HOME_TMDB_ROWS.map { (row, title) -> title to async { runCatching { tmdb.row(row) } } }
+                val trending = async { runCatching { tmdb.row(TmdbRow.TRENDING_DAY) } }
+                trending.await().getOrNull()?.filter { !it.backdropPath.isNullOrEmpty() }?.take(HERO_COUNT)
+                    ?.takeIf { it.isNotEmpty() }?.let { cards ->
+                        hero = cards.map { HomeEntry.Card(it, onServer(it)) }
+                        badge = "今日趋势"
+                    }
+                for ((title, row) in rows) {
+                    val cards = row.await().getOrElse {
+                        failures += title
+                        Log.w("VioraEngine", "tmdb row $title: ${it.javaClass.simpleName}")
+                        null
+                    } ?: continue
+                    if (cards.isEmpty()) continue
+                    shelves += title to cards.take(HOME_ROW).map { HomeEntry.Card(it, onServer(it)) }
+                }
+            }
+            if (failures.isNotEmpty()) notes += "TMDB 暂时读不到：${failures.joinToString("、")}"
+        }
+        if (hero.isEmpty()) {
+            hero = latest.await().filter { !it.backdropImageTag.isNullOrEmpty() }.take(HERO_COUNT).map { HomeEntry.Item(it) }
+        }
+        HomePage(hero, badge, shelves, notes)
+    }
+
+    /** One title by id on the current server (a hand-over from another page). */
+    suspend fun item(id: String): MediaItem = signedIn().item(id)
+
+    /** The newest titles of one library (or all of them). */
+    suspend fun latest(libraryId: String?, count: Int): List<MediaItem> = signedIn().latest(libraryId, count)
+
+    /** The first backdrop scaled by the server to about [width] pixels. */
+    suspend fun backdropRequest(item: MediaItem, width: Int): uniffi.viora_engine.PlaybackRequest? =
+        (itemServer[item.id]?.let { others[it]?.first } ?: account)?.backdropRequest(item, width.toUInt())
+
+    /** A library's own picture, asked for like a poster. */
+    suspend fun libraryImageRequest(library: MediaLibrary, width: Int): uniffi.viora_engine.PlaybackRequest? {
+        if (library.primaryImageTag.isNullOrEmpty()) return null
+        val item = MediaItem(library.id, library.name, null, ItemKind.OTHER, null, emptyList(), null, null, null, null, null, null,
+            null, null, library.primaryImageTag, null, null, null, null, null, null, null, null)
+        return account?.imageRequest(item, width.toUInt())
+    }
+
+    /** A TMDB image address (no headers needed). */
+    fun tmdbImage(path: String, size: String): String = uniffi.viora_engine.tmdbImageUrl(tmdbConfig(), path, size)
+
+    /** Every saved server, newest access first. */
+    fun servers(): List<ServerRecord> = store.servers().sortedByDescending { it.lastAccessMs ?: 0L }
+
+    /**
+     * Makes a saved server the current one: a server signed in on the side switches over;
+     * any other is signed in with what the Keystore kept. Null when nothing is saved for it.
+     */
+    suspend fun openServer(id: String): List<MediaLibrary>? {
+        if (id == serverId) return signedIn().libraries()
+        if (others.containsKey(id)) return switchTo(id)
+        val previous = store.setting(LAST_SERVER)
+        store.setSetting(LAST_SERVER, id)
+        val found = try {
+            resume()
+        } catch (failure: Throwable) {
+            previous?.let { store.setSetting(LAST_SERVER, it) }
+            throw failure
+        }
+        if (found == null) previous?.let { store.setSetting(LAST_SERVER, it) } else indexed = null
+        return found
+    }
+
     /** This server's copy of a TMDB title, through the local index (brought up to date once a session). */
     suspend fun onServer(card: TmdbCard): MediaItem? {
         val id = serverId ?: return null
@@ -916,6 +1010,14 @@ internal class EngineBrowser(
         private const val HOME_ROW = 20
         private val TMDB_ROWS = listOf(TmdbRow.TRENDING_WEEK to "本周热门", TmdbRow.NOW_PLAYING to "正在热映", TmdbRow.ON_THE_AIR to "正在播出的剧")
         private const val SEARCH_LIMIT = 100
+        private const val HERO_COUNT = 8
+        private val HOME_TMDB_ROWS = listOf(
+            TmdbRow.NOW_PLAYING to "正在热映",
+            TmdbRow.ON_THE_AIR to "正在播出",
+            TmdbRow.TRENDING_WEEK to "本周趋势",
+            TmdbRow.ANIME_TODAY to "今日动漫",
+            TmdbRow.TOP_RATED_TV to "高分剧集",
+        )
         private const val WEBDAV_PASSWORD = "webdav.password"
         private const val WEBDAV_PASSPHRASE = "webdav.passphrase"
 

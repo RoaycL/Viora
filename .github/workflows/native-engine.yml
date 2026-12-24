@@ -206,6 +206,18 @@ jobs:
             adb shell am instrument -w -e posterScroll run com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke | tee scroll.txt
             grep -q 'VIORA_POSTER_SCROLL posters frames=' scroll.txt
             grep 'VIORA_POSTER_SCROLL' scroll.txt >> "$GITHUB_STEP_SUMMARY"
+            # Screenshots of the server pages against the public Jellyfin demo (debug build only).
+            adb shell am start -n com.viora.nativeplayer.tv/.EngineTvActivity --es shots 1 --es demo https://demo.jellyfin.org/stable || true
+            for i in $(seq 1 60); do sleep 5; adb shell run-as com.viora.nativeplayer.tv cat files/shots/shots.log 2>/dev/null | grep -q -E ' done$' && break; done; true
+            mkdir -p tv-shots && (adb exec-out run-as com.viora.nativeplayer.tv tar -cf - files/shots | tar -xf - -C tv-shots) || true
+            cat tv-shots/files/shots/shots.log || true
+      - name: Upload TV screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: viora-tv-shots
+          path: tv-shots/files/shots
+          if-no-files-found: ignore
 
   windows-trial:
     # Media servers on the engine in the WinUI app: engine DLL + C# bindings compiled

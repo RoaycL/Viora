@@ -120,7 +120,25 @@ class EngineBrowseActivity : ComponentActivity() {
         )
         setContentView(layout())
         chooseKind(kind)
+        onBackPressedDispatcher.addCallback(this) {
+            when {
+                player != null -> closePlayer()
+                handoff -> finish()
+                series != null -> homeEntries?.let(::showHome) ?: modeItems?.let { showMode(it) } ?: library?.let { showItems(it, libraryItems) }
+                libraryList.visibility == View.VISIBLE -> showForm()
+                else -> finish()
+            }
+        }
+        if (mode == Mode.PLAY) {
+            handOff()
+            return
+        }
         if (mode == Mode.SETTINGS) {
+            directSetting = intent.getIntExtra(SETTING, -1)
+            if (directSetting >= 0) {
+                handoff = true
+                browse.visibility = View.INVISIBLE
+            }
             openSettings()
             return
         }
@@ -132,13 +150,49 @@ class EngineBrowseActivity : ComponentActivity() {
             password.requestFocus()
             resume()
         } ?: address.requestFocus()
-        onBackPressedDispatcher.addCallback(this) {
-            when {
-                player != null -> closePlayer()
-                series != null -> homeEntries?.let(::showHome) ?: modeItems?.let { showMode(it) } ?: library?.let { showItems(it, libraryItems) }
-                libraryList.visibility == View.VISIBLE -> showForm()
-                else -> finish()
+    }
+
+    /** Opened by the TV pages for one job (play a title or a download, one settings form): no list behind it. */
+    private var handoff = false
+    private var directSetting = -1
+    private lateinit var browse: View
+
+    private fun handOff() {
+        handoff = true
+        browse.visibility = View.INVISIBLE
+        val downloadId = intent.getStringExtra(DOWNLOAD_ID)
+        job = scope.launch {
+            try {
+                if (downloadId != null) {
+                    val entry = browser.downloads(downloadDir).entries().firstOrNull { it.id == downloadId }
+                        ?: throw IllegalStateException("这个下载已经不在了")
+                    job = null
+                    startPlayer(browser.offline(entry))
+                    return@launch
+                }
+                val id = checkNotNull(intent.getStringExtra(ITEM_ID)) { "没有要播放的片子" }
+                browser.resume() ?: throw IllegalStateException("先登录媒体服务器")
+                intent.getStringExtra(SERVER_ID)?.takeIf { it != browser.serverId }?.let { server ->
+                    browser.openServer(server) ?: throw IllegalStateException("这个服务器需要重新登录")
+                }
+                val item = browser.item(id)
+                job = null
+                play(item)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                fail(null, failure)
             }
+        }
+    }
+
+    /** Says what failed; a hand-over has no page to show it on, so it says it in a toast and closes. */
+    private fun fail(item: MediaItem?, failure: Throwable) {
+        val message = EngineBrowser.describe(failure)
+        heading.text = item?.let { "${it.name}\n$message" } ?: message
+        if (handoff) {
+            Toast.makeText(this, item?.let { "${it.name}：$message" } ?: message, Toast.LENGTH_LONG).show()
+            finish()
         }
     }
 
@@ -374,7 +428,7 @@ class EngineBrowseActivity : ComponentActivity() {
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                heading.text = "${item.name}\n${EngineBrowser.describe(failure)}"
+                fail(item, failure)
                 return@launch
             }
             job = null
@@ -394,7 +448,7 @@ class EngineBrowseActivity : ComponentActivity() {
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                heading.text = "${item.name}\n${EngineBrowser.describe(failure)}"
+                fail(item, failure)
             }
         }
     }
@@ -411,7 +465,7 @@ class EngineBrowseActivity : ComponentActivity() {
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                heading.text = "${item.name}\n${EngineBrowser.describe(failure)}"
+                fail(item, failure)
             }
         }
     }
@@ -422,7 +476,7 @@ class EngineBrowseActivity : ComponentActivity() {
             .setItems(info.sources.map(EngineBrowser::versionCaption).toTypedArray()) { _, which ->
                 info.sources.getOrNull(which)?.let { open(item, info, it) }
             }
-            .setOnCancelListener { focusItems() }
+            .setOnCancelListener { if (handoff) finish() else focusItems() }
             .show()
     }
 
@@ -438,7 +492,7 @@ class EngineBrowseActivity : ComponentActivity() {
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                heading.text = "${item.name}\n${EngineBrowser.describe(failure)}"
+                fail(item, failure)
             }
         }
     }
@@ -463,6 +517,7 @@ class EngineBrowseActivity : ComponentActivity() {
                     video.post { transcode(playback) }
                     return
                 }
+                if (handoff) Toast.makeText(this@EngineBrowseActivity, "${playback.title}：播放失败（${error.errorCodeName}）", Toast.LENGTH_LONG).show()
                 closePlayer()
                 heading.text = "${playback.title}\n播放失败：${error.errorCodeName}"
             }
@@ -735,6 +790,7 @@ class EngineBrowseActivity : ComponentActivity() {
             } catch (failure: Exception) {
                 report(ReportKind.STOPPED, playback, at, false)
                 heading.text = "${playback.title}\n${EngineBrowser.describe(failure)}"
+                if (handoff) fail(playback.item, failure)
             }
         }
     }
@@ -762,7 +818,7 @@ class EngineBrowseActivity : ComponentActivity() {
         video.visibility = View.GONE
         p.release()
         if (sendStop && playback != null) scope.launch { report(ReportKind.STOPPED, playback, position, false) }
-        focusItems()
+        if (handoff && sendStop) finish() else focusItems()
     }
 
     private suspend fun report(kind: ReportKind, playback: EngineBrowser.Playback, positionMs: Long, paused: Boolean) {
@@ -784,7 +840,7 @@ class EngineBrowseActivity : ComponentActivity() {
         heading.text = if (found.isEmpty()) "这个账号没有可见的媒体库" else "选择左侧的媒体库"
         libraryList.requestFocus()
         when (mode) {
-            Mode.LIBRARY, Mode.SETTINGS, Mode.DOWNLOADS -> Unit
+            Mode.LIBRARY, Mode.SETTINGS, Mode.DOWNLOADS, Mode.PLAY -> Unit
             Mode.HOME -> loadHome()
             Mode.HISTORY -> loadMode("观看记录") { browser.history() }
             Mode.FAVORITES -> loadMode("收藏") { browser.favorites() }
@@ -975,6 +1031,7 @@ class EngineBrowseActivity : ComponentActivity() {
                 Mode.FAVORITES -> "收藏"
                 Mode.SEARCH -> "搜索"
                 Mode.SETTINGS -> "设置"
+                Mode.PLAY -> "播放"
             }
             textSize = 24f
             setTextColor(Color.WHITE)
@@ -1043,7 +1100,7 @@ class EngineBrowseActivity : ComponentActivity() {
             addView(itemList, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(12) })
             addView(posterGrid, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(12) })
         }
-        val browse = LinearLayout(this).apply {
+        browse = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(0xFF10131C.toInt())
             setPadding(dp(48), dp(32), dp(48), dp(32))
@@ -1101,7 +1158,7 @@ class EngineBrowseActivity : ComponentActivity() {
         })
     }
 
-    enum class Mode { HOME, LIBRARY, HISTORY, FAVORITES, SEARCH, SETTINGS, DOWNLOADS }
+    enum class Mode { HOME, LIBRARY, HISTORY, FAVORITES, SEARCH, SETTINGS, DOWNLOADS, PLAY }
 
     // ---- 下载（Mode.DOWNLOADS）: the engine's downloader, which keeps going after the page closes. ----
 
@@ -1331,6 +1388,8 @@ class EngineBrowseActivity : ComponentActivity() {
     }
 
     private fun openSettings() {
+        // One form from the TV settings page: run it, and close when it is done.
+        if (handoff && directSetting < 0) return finish()
         val settings = browser.settings
         val kids = settings.parental()
         val sections = listOf(
@@ -1347,6 +1406,12 @@ class EngineBrowseActivity : ComponentActivity() {
             "发送配置到局域网里的设备" to ::openLanSend,
             "检查更新" to ::openUpdate,
         )
+        if (handoff) {
+            val index = directSetting
+            directSetting = -1
+            sections.getOrNull(index)?.second?.invoke() ?: finish()
+            return
+        }
         AlertDialog.Builder(this)
             .setTitle("设置（和稳定版相同的设置，WebDAV 同步会带上）")
             .setItems(sections.map { it.first }.toTypedArray()) { _, which -> sections[which].second() }
@@ -1625,6 +1690,13 @@ class EngineBrowseActivity : ComponentActivity() {
     companion object {
         /** Intent extra: a [Mode] name; 资源库 when missing. */
         const val MODE = "com.viora.nativeplayer.tv.engine.MODE"
+        /** Mode.PLAY: the title to play, and the saved server it is on. */
+        const val ITEM_ID = "com.viora.nativeplayer.tv.engine.ITEM_ID"
+        const val SERVER_ID = "com.viora.nativeplayer.tv.engine.SERVER_ID"
+        /** Mode.PLAY: a finished download to play instead. */
+        const val DOWNLOAD_ID = "com.viora.nativeplayer.tv.engine.DOWNLOAD_ID"
+        /** Mode.SETTINGS: open this one form (index in the settings list) and close after it. */
+        const val SETTING = "com.viora.nativeplayer.tv.engine.SETTING"
         private const val TAG = "VioraEngine"
         private const val REPORT_EVERY_MS = 10_000L
         private const val SEGMENT_CHECK_MS = 500L
