@@ -96,6 +96,8 @@ class EngineBrowseActivity : ComponentActivity() {
     private lateinit var searchBox: EditText
 
     private lateinit var video: PlayerView
+    /** The stable player controls over the picture (Media3's own controller stays off). */
+    private lateinit var osd: TvPlayerOsd
     private var player: ExoPlayer? = null
     private var playing: EngineBrowser.Playback? = null
     private var reporter: Job? = null
@@ -122,7 +124,7 @@ class EngineBrowseActivity : ComponentActivity() {
         chooseKind(kind)
         onBackPressedDispatcher.addCallback(this) {
             when {
-                player != null -> closePlayer()
+                player != null -> if (!osd.hideIfShown()) closePlayer()
                 handoff -> finish()
                 series != null -> homeEntries?.let(::showHome) ?: modeItems?.let { showMode(it) } ?: library?.let { showItems(it, libraryItems) }
                 libraryList.visibility == View.VISIBLE -> showForm()
@@ -536,6 +538,7 @@ class EngineBrowseActivity : ComponentActivity() {
             }
         })
         val media = mediaItem(playback)
+        osd.attach(next, playback.title) { segments }
         danmaku.clock = { player?.takeIf { it === next }?.currentPosition }
         loadDanmaku(playback)
         next.setMediaItem(media, playback.startMs)
@@ -568,6 +571,8 @@ class EngineBrowseActivity : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        // While a title plays the stable controls take the remote (skip button aside).
+        if (player != null && !skip.hasFocus() && osd.handleKey(event)) return true
         // 菜单键 / 字幕键 during playback: search online subtitles.
         if (player != null && event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
             (event.keyCode == android.view.KeyEvent.KEYCODE_MENU || event.keyCode == android.view.KeyEvent.KEYCODE_CAPTIONS)) {
@@ -816,6 +821,7 @@ class EngineBrowseActivity : ComponentActivity() {
         playing = null
         video.player = null
         video.visibility = View.GONE
+        osd.detach()
         p.release()
         if (sendStop && playback != null) scope.launch { report(ReportKind.STOPPED, playback, position, false) }
         if (handoff && sendStop) finish() else focusItems()
@@ -1112,8 +1118,11 @@ class EngineBrowseActivity : ComponentActivity() {
             visibility = View.GONE
             setBackgroundColor(Color.BLACK)
             isFocusable = true
+            useController = false
             setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS)
-            setShowSubtitleButton(true)
+        }
+        osd = TvPlayerOsd(this, onClose = { closePlayer() }, onOnlineSubtitles = { openOnlineSubtitles() }) { on ->
+            danmaku.visibility = if (on) View.VISIBLE else View.INVISIBLE
         }
         // Under the controller, over the picture.
         danmaku = DanmakuView(this)
@@ -1121,10 +1130,16 @@ class EngineBrowseActivity : ComponentActivity() {
         skip = button("跳过片头").apply {
             visibility = View.GONE
             setOnClickListener { skipCurrent() }
+            // The stable skip button: a white pill at the bottom right.
+            setTextColor(Color.BLACK)
+            textSize = 18f
+            setPadding(dp(28), 0, dp(28), 0)
+            background = android.graphics.drawable.GradientDrawable().apply { setColor(Color.WHITE); cornerRadius = dp(28).toFloat() }
         }
         return FrameLayout(this).apply {
             addView(browse, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
             addView(video, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            addView(osd, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
             addView(skip, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
                 setMargins(0, 0, dp(48), dp(120))
             })

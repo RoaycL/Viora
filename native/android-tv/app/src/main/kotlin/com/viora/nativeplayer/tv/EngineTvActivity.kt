@@ -75,6 +75,8 @@ class EngineTvActivity : ComponentActivity() {
     private lateinit var topBar: FrameLayout
     private lateinit var clock: TextView
     private lateinit var searchButton: View
+    /** Holds focus while a page is rebuilt, so it never lands on a tab (which would switch pages). */
+    private lateinit var sink: View
     private val tabs = LinkedHashMap<Page, TextView>()
     private var page = Page.HOME
     private var pageJob: Job? = null
@@ -171,6 +173,8 @@ class EngineTvActivity : ComponentActivity() {
         }
         pageHost = FrameLayout(this).apply { clipChildren = false }
         canvas.addView(pageHost, FrameLayout.LayoutParams(W, H))
+        sink = View(this).apply { isFocusable = true }
+        canvas.addView(sink, FrameLayout.LayoutParams(1, 1).apply { leftMargin = SAFE_H; topMargin = PAGE_TOP })
         topBar = FrameLayout(this).apply {
             background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0xCC07080B.toInt(), 0x0007080B))
             setPadding(SAFE_H, 36, SAFE_H, 0)
@@ -290,8 +294,11 @@ class EngineTvActivity : ComponentActivity() {
     }
 
     private fun mount(content: View) {
+        val inPage = pageHost.hasFocus() || sink.isFocused
+        if (pageHost.hasFocus()) sink.requestFocus()
         pageHost.removeAllViews()
         pageHost.addView(content, FrameLayout.LayoutParams(W, H))
+        if (inPage && detail == null) focusContent()
     }
 
     private fun goDeeper(rebuild: () -> Unit, next: () -> Unit) {
@@ -322,7 +329,12 @@ class EngineTvActivity : ComponentActivity() {
     private fun focusContent() {
         pageHost.post {
             val first = firstFocusable(pageHost)
-            if (first != null) first.requestFocus() else (tabs[page] ?: searchButton).requestFocus()
+            when {
+                first != null -> first.requestFocus()
+                // Still loading: stay out of the tab bar until the page has something to focus.
+                sink.isFocused -> Unit
+                else -> (tabs[page] ?: searchButton).requestFocus()
+            }
         }
     }
 
@@ -540,6 +552,8 @@ class EngineTvActivity : ComponentActivity() {
         val identity: String?,
         val source: (suspend () -> PlaybackRequest?)?,
         val progress: Float? = null,
+        /** False where the picture already names it (a library's own image). */
+        val label: Boolean = true,
         val onLongClick: (() -> Unit)? = null,
         val onClick: () -> Unit,
     )
@@ -603,6 +617,7 @@ class EngineTvActivity : ComponentActivity() {
         fun bind(t: Tile) {
             tile = t
             title.text = t.title
+            title.visibility = if (t.label) View.VISIBLE else View.INVISIBLE
             subtitle.text = t.subtitle.orEmpty()
             subtitle.visibility = if (t.subtitle.isNullOrEmpty()) View.GONE else View.VISIBLE
             placeholder.text = t.title
@@ -902,6 +917,7 @@ class EngineTvActivity : ComponentActivity() {
         library.name, null, true,
         library.primaryImageTag?.let { "library|${library.id}|$it" },
         { browser.libraryImageRequest(library, 400) },
+        label = library.primaryImageTag.isNullOrEmpty(),
     ) { goDeeper({ openServer(record) }) { openLibrary(library) } }
 
     private fun openLibrary(library: MediaLibrary, sort: Int = 0) {
@@ -1453,6 +1469,7 @@ class EngineTvActivity : ComponentActivity() {
     private fun pill(caption: String, primary: Boolean = false, height: Int = 72, size: Int = 26, onClick: () -> Unit) = text(size, bold = true).apply {
         text = caption
         gravity = Gravity.CENTER
+        minHeight = height
         setPadding(height * 5 / 9, 0, height * 5 / 9, 0)
         isFocusable = true
         isClickable = true
@@ -1579,7 +1596,7 @@ class EngineTvActivity : ComponentActivity() {
                     }
                 }
             }
-            val series = runCatching { browser.search("a") }.getOrDefault(emptyList()).firstOrNull { it.kind == ItemKind.SERIES }
+            val series = runCatching { browser.search("pioneer") }.getOrDefault(emptyList()).firstOrNull { it.kind == ItemKind.SERIES }
             if (series != null) {
                 openDetail(series)
                 shot("5b-series", 10_000)
@@ -1605,7 +1622,10 @@ class EngineTvActivity : ComponentActivity() {
         } catch (failure: Exception) {
             note("failed: ${failure.javaClass.simpleName} ${EngineBrowser.describe(failure)}")
         }
+        // CI takes the player's picture itself (adb screencap) once this says done.
+        val movie = runCatching { browser.history() }.getOrDefault(emptyList()).firstOrNull { it.kind == ItemKind.MOVIE }
         note("done")
+        movie?.let(::play)
     }
 
     private fun firstCard(view: View): View? {
