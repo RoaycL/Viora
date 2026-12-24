@@ -32,8 +32,8 @@ internal sealed partial class ShellWindow
 
     private bool ClosePopulatedDetail()
     {
-        if (_populatedHome is not { } current || _populatedDetail is not { } detail ||
-            _returnPosterFocus is not { } poster) return false;
+        if (_populatedHome is not { } current || _populatedDetail is not { } detail) return false;
+        var poster = _returnPosterFocus;
         _populatedDetail = null;
         _returnPosterFocus = null;
 #if DEBUG
@@ -42,6 +42,8 @@ internal sealed partial class ShellWindow
         _root.Children.Remove(detail);
         current.Visibility = Visibility.Visible;
         current.UpdateLayout();
+        // A detail opened by mouse may have had no focused poster to return to.
+        if (poster is null) return current.FocusFirstPoster(FocusState.Keyboard);
         poster.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
         return poster.Focus(FocusState.Keyboard);
     }

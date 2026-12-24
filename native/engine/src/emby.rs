@@ -722,12 +722,34 @@ impl EmbyClient {
     /// The poster (Primary image) scaled by the server to `max_width`; None
     /// without an image. Emby / Jellyfin serve images without a token.
     pub fn image_request(&self, item: &MediaItem, max_width: u32) -> Option<PlaybackRequest> {
-        let tag = item
-            .primary_image_tag
-            .as_deref()
-            .filter(|t| !t.is_empty())?;
+        self.image(
+            item,
+            item.primary_image_tag.as_deref(),
+            "Primary",
+            max_width,
+        )
+    }
+
+    /// The first backdrop (wide fan art), scaled to `max_width`; None without one.
+    pub fn backdrop_request(&self, item: &MediaItem, max_width: u32) -> Option<PlaybackRequest> {
+        self.image(
+            item,
+            item.backdrop_image_tag.as_deref(),
+            "Backdrop/0",
+            max_width,
+        )
+    }
+
+    fn image(
+        &self,
+        item: &MediaItem,
+        tag: Option<&str>,
+        role: &str,
+        max_width: u32,
+    ) -> Option<PlaybackRequest> {
+        let tag = tag.filter(|t| !t.is_empty())?;
         let url = self.url(
-            &format!("/Items/{}/Images/Primary", encode(&item.id)),
+            &format!("/Items/{}/Images/{role}", encode(&item.id)),
             &[
                 ("tag", tag.to_owned()),
                 ("maxWidth", max_width.clamp(64, 1920).to_string()),

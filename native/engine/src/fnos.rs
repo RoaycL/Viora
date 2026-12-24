@@ -696,10 +696,16 @@ impl FnosClient {
     /// The poster via sys/img, scaled to `max_width`. Needs the raw token in
     /// Authorization (no Authx), like the web client.
     pub fn image_request(&self, item: &MediaItem, max_width: u32) -> Option<PlaybackRequest> {
-        let tag = item
-            .primary_image_tag
-            .as_deref()
-            .filter(|t| !t.is_empty())?;
+        self.image(item.primary_image_tag.as_deref(), max_width)
+    }
+
+    /// The backdrop via sys/img; None without one.
+    pub fn backdrop_request(&self, item: &MediaItem, max_width: u32) -> Option<PlaybackRequest> {
+        self.image(item.backdrop_image_tag.as_deref(), max_width)
+    }
+
+    fn image(&self, tag: Option<&str>, max_width: u32) -> Option<PlaybackRequest> {
+        let tag = tag.filter(|t| !t.is_empty())?;
         self.token()?;
         let path = if tag.starts_with('/') {
             tag.to_owned()

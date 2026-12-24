@@ -388,6 +388,19 @@ impl ServerAccount {
         }
     }
 
+    /// The item's wide backdrop (fan art) scaled to about `max_width`; None without one.
+    pub async fn backdrop_request(
+        &self,
+        item: MediaItem,
+        max_width: u32,
+    ) -> Option<PlaybackRequest> {
+        match &*self.client.read().await {
+            Client::Emby(c) => c.backdrop_request(&item, max_width),
+            Client::Plex(c) => c.backdrop_request(&item, max_width),
+            Client::Fnos(c) => c.backdrop_request(&item, max_width),
+        }
+    }
+
     /// None when the stream is not an external subtitle this server serves.
     pub async fn subtitle_request(
         &self,

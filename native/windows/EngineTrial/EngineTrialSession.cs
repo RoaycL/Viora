@@ -59,6 +59,17 @@ internal abstract record HomeEntry
 }
 
 /// <summary>One stream for the system player plus what the progress reports need.</summary>
+/// <summary>One card on home: a title on the server, or a TMDB title (with this server's copy when there is one).</summary>
+internal abstract record HomeTile
+{
+    internal sealed record Item(MediaItem Value) : HomeTile;
+    internal sealed record Card(TmdbCard Value, MediaItem? OnServer) : HomeTile;
+}
+
+internal sealed record HomeShelf(string Title, IReadOnlyList<HomeTile> Tiles);
+
+internal sealed record HomePage(IReadOnlyList<HomeTile> Hero, string HeroBadge, IReadOnlyList<HomeShelf> Shelves, IReadOnlyList<string> Notes);
+
 internal sealed record TrialPlayback(
     string Title, string Url, IReadOnlyDictionary<string, string> Headers, long StartMs,
     MediaSource Source, string? PlaySessionId, MediaItem Item, bool Offline = false, string? SubtitlePath = null,
@@ -632,8 +643,10 @@ internal sealed class EngineTrialSession : IDisposable
     }
 
     private const int HomeRow = 20;
+    /// <summary>The stable app's TMDB shelves on home, in its order (row numbers 3–6, 9).</summary>
     private static readonly (TmdbRow Row, string Title)[] TmdbRows =
-        [(TmdbRow.TrendingWeek, "本周热门"), (TmdbRow.NowPlaying, "正在热映"), (TmdbRow.OnTheAir, "正在播出的剧")];
+        [(TmdbRow.NowPlaying, "正在热映"), (TmdbRow.OnTheAir, "正在播出"), (TmdbRow.TrendingWeek, "本周趋势"),
+         (TmdbRow.AnimeToday, "今日动漫"), (TmdbRow.TopRatedTv, "高分剧集")];
 
     private TmdbConfig TmdbSettingsForEngine()
     {
@@ -644,39 +657,77 @@ internal sealed class EngineTrialSession : IDisposable
     }
 
     /// <summary>
-    /// The stable app's home: 继续观看, 最新入库, then TMDB rows when a TMDB key (own or
+    /// The stable app's home. Hero: TMDB 今日趋势 (titles with a backdrop), else the newest
+    /// arrivals. Shelves: 继续观看, 最近入库, then the TMDB rows when a TMDB key (own or
     /// built-in) is there. A TMDB title found on this server (local index) plays from it.
     /// </summary>
-    public async Task<List<HomeEntry>> Home()
+    public async Task<HomePage> HomePage()
     {
         var account = Account;
-        var output = new List<HomeEntry>();
-        void Section(string title, IEnumerable<MediaItem> items)
-        {
-            var list = items.ToList();
-            if (list.Count == 0) return;
-            output.Add(new HomeEntry.Header(title));
-            output.AddRange(list.Select(i => new HomeEntry.Item(i)));
-        }
-        Section("继续观看", await account.Resume(HomeRow));
-        Section("最新入库", await account.Latest(null, HomeRow));
+        var shelves = new List<HomeShelf>();
+        var notes = new List<string>();
+        var resume = await account.Resume(HomeRow);
+        var latest = await account.Latest(null, HomeRow);
+        if (resume.Length > 0) shelves.Add(new HomeShelf("继续观看", resume.Select(i => (HomeTile)new HomeTile.Item(i)).ToList()));
+        if (latest.Length > 0) shelves.Add(new HomeShelf("最近入库", latest.Select(i => (HomeTile)new HomeTile.Item(i)).ToList()));
+        var hero = new List<HomeTile>();
+        var heroBadge = "最近入库";
         var config = TmdbSettingsForEngine();
         if (VioraEngineMethods.TmdbEnabled(config))
         {
             var failed = new List<string>();
             using var tmdb = new TmdbClient(_store, _identity, config);
+            try
+            {
+                foreach (var card in (await tmdb.Row(TmdbRow.TrendingDay)).Where(c => !string.IsNullOrEmpty(c.BackdropPath)).Take(8))
+                    hero.Add(new HomeTile.Card(card, await OnServer(card)));
+                heroBadge = "今日趋势";
+            }
+            catch (EngineException) { failed.Add("今日推荐"); }
             foreach (var (row, title) in TmdbRows)
             {
                 TmdbCard[] cards;
                 try { cards = await tmdb.Row(row); }
                 catch (EngineException) { failed.Add(title); continue; }
                 if (cards.Length == 0) continue;
-                output.Add(new HomeEntry.Header($"{title} · TMDB"));
-                foreach (var card in cards.Take(HomeRow)) output.Add(new HomeEntry.Card(card, await OnServer(card)));
+                var tiles = new List<HomeTile>();
+                foreach (var card in cards.Take(HomeRow)) tiles.Add(new HomeTile.Card(card, await OnServer(card)));
+                shelves.Add(new HomeShelf(title, tiles));
             }
-            if (failed.Count > 0) output.Add(new HomeEntry.Header($"TMDB 暂时读不到：{string.Join("、", failed)}"));
+            if (failed.Count > 0) notes.Add($"TMDB 暂时读不到：{string.Join("、", failed)}");
         }
+        if (hero.Count == 0) hero.AddRange(latest.Take(8).Select(i => (HomeTile)new HomeTile.Item(i)));
+        return new HomePage(hero, heroBadge, shelves, notes);
+    }
+
+    /// <summary>The same home as flat rows (header, then its titles), for the list page.</summary>
+    public async Task<List<HomeEntry>> Home()
+    {
+        var page = await HomePage();
+        var output = new List<HomeEntry>();
+        foreach (var shelf in page.Shelves)
+        {
+            output.Add(new HomeEntry.Header(shelf.Title));
+            foreach (var tile in shelf.Tiles)
+                output.Add(tile switch
+                {
+                    HomeTile.Item i => new HomeEntry.Item(i.Value),
+                    HomeTile.Card c => new HomeEntry.Card(c.Value, c.OnServer),
+                    _ => throw new InvalidOperationException(),
+                });
+        }
+        output.AddRange(page.Notes.Select(n => new HomeEntry.Header(n)));
         return output;
+    }
+
+    /// <summary>A TMDB image (poster "w342", backdrop "w1280"), through the proxy when that is on.</summary>
+    public string TmdbImage(string path, string size) => VioraEngineMethods.TmdbImageUrl(TmdbSettingsForEngine(), path, size);
+
+    /// <summary>The wide backdrop of a server title, sized on the server.</summary>
+    public async Task<PlaybackRequest?> BackdropRequest(MediaItem item, uint width)
+    {
+        var account = _itemServer.TryGetValue(item.Id, out var other) && _others.TryGetValue(other, out var side) ? side.Account : _account;
+        return account is null ? null : await account.BackdropRequest(item, width);
     }
 
     /// <summary>This server's copy of a TMDB title, through the local index.</summary>

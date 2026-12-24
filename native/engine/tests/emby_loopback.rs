@@ -557,3 +557,18 @@ fn poster_is_the_scaled_primary_image_without_a_token() {
         .image_request(&common::poster_item("x", None), 300)
         .is_none());
 }
+
+#[test]
+fn backdrop_is_the_first_scaled_backdrop() {
+    let client = signed_in(ServerKind::Emby, "http://127.0.0.1:9");
+    let mut item = common::poster_item("x", Some("t1"));
+    assert!(client.backdrop_request(&item, 1280).is_none());
+    item.backdrop_image_tag = Some("b1".into());
+    let req = client.backdrop_request(&item, 1280).unwrap();
+    assert!(
+        req.url
+            .starts_with("http://127.0.0.1:9/emby/Items/x/Images/Backdrop/0?tag=b1&maxWidth=1280"),
+        "{}",
+        req.url
+    );
+}

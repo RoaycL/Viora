@@ -58,7 +58,7 @@ _ = Task.Run(async () =>
             ctx.Response.ContentLength64 = bytes.Length;
             await ctx.Response.OutputStream.WriteAsync(bytes);
         }
-        else if (path == "/emby/Items/m1/Images/Primary")
+        else if (path is "/emby/Items/m1/Images/Primary" or "/emby/Items/m1/Images/Backdrop/0")
         {
             var bytes = new byte[] { 0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3 };
             ctx.Response.ContentType = "image/jpeg";
@@ -80,6 +80,12 @@ _ = Task.Run(async () =>
         else if (token != "tok-1") status = 401;
         else if (path == "/emby/Users/u1/Views")
             reply = new { Items = new[] { new { Id = "lib", Name = "电影", CollectionType = "movies" } }, TotalRecordCount = 1 };
+        else if (path == "/emby/Users/u1/Items/Latest")
+            reply = new[] { new { Id = "m1", Name = "Movie", Type = "Movie", ProductionYear = 2020, ImageTags = new { Primary = "t1" },
+                BackdropImageTags = new[] { "b1" }, Overview = "A film." } };
+        else if (path == "/emby/Users/u1/Items/Resume")
+            reply = new { Items = new[] { new { Id = "m1", Name = "Movie", Type = "Movie", ProductionYear = 2020, ImageTags = new { Primary = "t1" },
+                BackdropImageTags = new[] { "b1" }, UserData = new { PlaybackPositionTicks = 600_000_000L, Played = false } } }, TotalRecordCount = 1 };
         else if (path == "/emby/Users/u1/Items")
             reply = new
             {
@@ -174,6 +180,15 @@ try
         Check(await posters.File(items[0], 320) == poster, "a cached poster needs no request");
         lock (seen) Check(!seen.Any(x => x.Contains("/Images/")), "no second poster request");
         Check(await posters.File(items[0] with { PrimaryImageTag = null }, 320) is null, "no poster tag: nothing to load");
+        var home = await trial.HomePage();
+        Check(string.Join("|", home.Shelves.Select(s => s.Title)) == "继续观看|最近入库" && home.HeroBadge == "最近入库" &&
+              home.Hero.Count == 1 && home.Hero[0] is HomeTile.Item { Value.Id: "m1", Value.BackdropImageTag: "b1" },
+            "home: the stable app's shelves, newest arrivals up top without TMDB");
+        var heroItem = ((HomeTile.Item)home.Hero[0]).Value;
+        var backdrop = await posters.File($"m1|backdrop|b1|1920", () => trial.BackdropRequest(heroItem, 1920));
+        lock (seen) Check(backdrop is not null && seen.Any(x => x.EndsWith("/Items/m1/Images/Backdrop/0")),
+            "backdrop fetched from the server, cached by identity");
+        Check(Path.GetFileName(backdrop!) != Path.GetFileName(poster) && !backdrop!.Contains("tag="), "backdrop file is its own, no URL in the name");
         var info = await trial.Versions(items[0]);
         var playback = await trial.Open(items[0], info, info.Sources[0]);
         Check(playback.StartMs == 60_000 && playback.Url.Contains("/emby/Videos/m1/stream.mp4?") && playback.Url.Contains("PlaySessionId=ps"),

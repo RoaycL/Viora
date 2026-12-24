@@ -733,17 +733,29 @@ impl PlexClient {
 
     /// The poster through Plex's photo transcoder, scaled to `max_width`.
     pub fn image_request(&self, item: &MediaItem, max_width: u32) -> Option<PlaybackRequest> {
-        let path = item
-            .primary_image_tag
-            .as_deref()
-            .filter(|t| t.starts_with('/'))?;
+        self.photo(item.primary_image_tag.as_deref(), max_width, 3, 2)
+    }
+
+    /// The fan art (`art`) through the photo transcoder, 16:9.
+    pub fn backdrop_request(&self, item: &MediaItem, max_width: u32) -> Option<PlaybackRequest> {
+        self.photo(item.backdrop_image_tag.as_deref(), max_width, 9, 16)
+    }
+
+    fn photo(
+        &self,
+        path: Option<&str>,
+        max_width: u32,
+        num: u32,
+        den: u32,
+    ) -> Option<PlaybackRequest> {
+        let path = path.filter(|t| t.starts_with('/'))?;
         let token = &self.session.as_ref()?.token;
         let w = max_width.clamp(64, 1920);
         let url = self.url(
             "/photo/:/transcode",
             &[
                 ("width", w.to_string()),
-                ("height", (w * 3 / 2).to_string()),
+                ("height", (w * num / den).to_string()),
                 ("minSize", "1".to_owned()),
                 ("upscale", "0".to_owned()),
                 ("url", path.to_owned()),

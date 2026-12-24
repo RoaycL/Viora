@@ -191,6 +191,9 @@ internal sealed partial class ShellWindow : Window
         if (page == ShellPage.Home)
         {
             ShowWelcome();
+#if VIORA_ENGINE
+            LoadEngineHome();
+#endif
         }
         else if (page == ShellPage.Library)
         {

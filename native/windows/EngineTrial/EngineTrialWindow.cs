@@ -65,7 +65,7 @@ internal sealed class CredentialVault : ISecretVault
 }
 
 /// <summary>What the window shows after sign-in, besides the libraries.</summary>
-internal enum EngineMode { Home, Library, History, Favorites, Search, Settings, Downloads }
+internal enum EngineMode { Home, Library, History, Favorites, Search, Settings, Downloads, Player }
 
 internal sealed class EngineTrialWindow : Window
 {
@@ -128,7 +128,12 @@ internal sealed class EngineTrialWindow : Window
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _reporter;
     private bool _triedTranscode;
 
-    public EngineTrialWindow(EngineMode mode = EngineMode.Library)
+    /// <summary>The shell's session: used as is, not closed with this window.</summary>
+    private readonly bool _shared;
+
+    public EngineTrialWindow(EngineMode mode = EngineMode.Library) : this(mode, null) { }
+
+    internal EngineTrialWindow(EngineMode mode, EngineTrialSession? shared)
     {
         _mode = mode;
         Title = mode switch
@@ -141,13 +146,8 @@ internal sealed class EngineTrialWindow : Window
             EngineMode.Downloads => "Viora · 下载",
             _ => "Viora · 媒体服务器",
         };
-        var dir = DataDir;
-        Directory.CreateDirectory(dir);
-        _trial = new EngineTrialSession(
-            Path.Combine(dir, "engine.sqlite"),
-            typeof(EngineTrialWindow).Assembly.GetName().Version?.ToString(3) ?? "0.0.0",
-            Environment.MachineName,
-            new CredentialVault());
+        _shared = shared is not null;
+        _trial = shared ?? NewSession();
         foreach (var (_, label) in Kinds) _kind.Items.Add(label);
         _kind.SelectedIndex = 0;
         Content = Layout();
@@ -155,11 +155,12 @@ internal sealed class EngineTrialWindow : Window
         {
             ClosePlayer();
             _trial.Downloads(DownloadDir).SetListener(null);
-            _trial.Dispose();
+            if (!_shared) _trial.Dispose();
         };
 
         if (mode == EngineMode.Downloads) ShowDownloads();
         if (mode == EngineMode.Settings) ShowSettings();
+        else if (mode == EngineMode.Player) { }
         else if (_trial.LastServer() is { } saved)
         {
             _kind.SelectedIndex = Math.Max(0, Array.FindIndex(Kinds, k => k.Kind == saved.Kind));
@@ -281,7 +282,7 @@ internal sealed class EngineTrialWindow : Window
         browse.Children.Add(right);
 
         var closePlayer = new Button { Content = "关闭播放", Margin = new Thickness(16), HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top };
-        closePlayer.Click += (_, _) => ClosePlayer();
+        closePlayer.Click += (_, _) => LeavePlayer();
         _playerStatus.VerticalAlignment = VerticalAlignment.Top;
         _playerLayer.Children.Add(_video);
         _playerLayer.Children.Add(_danmaku);
@@ -292,7 +293,7 @@ internal sealed class EngineTrialWindow : Window
         _playerLayer.Children.Add(subtitles);
         _skip.Click += (_, _) => SkipCurrent();
         _playerLayer.Children.Add(_skip);
-        _playerLayer.KeyDown += (sender, e) => { if (e.Key == Windows.System.VirtualKey.Escape) ClosePlayer(); };
+        _playerLayer.KeyDown += (sender, e) => { if (e.Key == Windows.System.VirtualKey.Escape) LeavePlayer(); };
 
         var root = new Grid();
         root.Children.Add(browse);
@@ -878,7 +879,7 @@ internal sealed class EngineTrialWindow : Window
             }
             _playerStatus.Text = $"{playback.Title} · 播放失败：{args.Error} 0x{args.ExtendedErrorCode?.HResult ?? 0:X8}";
         });
-        player.MediaEnded += (_, _) => queue.TryEnqueue(() => { if (_player == player) ClosePlayer(); });
+        player.MediaEnded += (_, _) => queue.TryEnqueue(() => { if (_player == player) LeavePlayer(); });
         _video.SetMediaPlayer(player);
         _playerLayer.Visibility = Visibility.Visible;
         _playerStatus.Text = $"{playback.Title} · 正在打开…";
@@ -944,6 +945,13 @@ internal sealed class EngineTrialWindow : Window
         {
             _playerStatus.Text = $"{playback.Title} · {EngineTrialSession.Describe(e)}";
         }
+    }
+
+    /// <summary>The viewer is done: back to the list, or, opened from the shell just to play, the window closes.</summary>
+    private void LeavePlayer()
+    {
+        ClosePlayer();
+        if (_mode == EngineMode.Player) Close();
     }
 
     private void ClosePlayer(bool sendStop = true)
@@ -1115,7 +1123,21 @@ internal sealed class EngineTrialWindow : Window
 
     // ---- 下载（EngineMode.Downloads）: the engine downloads in the background, the list follows it. ----
 
-    private static string DataDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Viora", "engine-trial");
+    /// <summary>The engine session on this PC's store and credential vault.</summary>
+    internal static EngineTrialSession NewSession()
+    {
+        Directory.CreateDirectory(DataDir);
+        return new EngineTrialSession(
+            Path.Combine(DataDir, "engine.sqlite"),
+            typeof(EngineTrialWindow).Assembly.GetName().Version?.ToString(3) ?? "0.0.0",
+            Environment.MachineName,
+            new CredentialVault());
+    }
+
+    /// <summary>Plays a title the shell's pages chose (a movie, an episode), in this window.</summary>
+    internal Task PlayFromShell(MediaItem item) => Play(item);
+
+    internal static string DataDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Viora", "engine-trial");
     private static string DownloadDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "Viora");
 
     /// <summary>The downloads list while it is shown; null on any other list.</summary>
