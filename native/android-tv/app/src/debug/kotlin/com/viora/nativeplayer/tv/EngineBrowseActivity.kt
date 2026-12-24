@@ -1,6 +1,8 @@
 package com.viora.nativeplayer.tv
 
+import android.app.AlertDialog
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
@@ -39,6 +41,8 @@ import uniffi.viora_engine.ItemKind
 import uniffi.viora_engine.Level
 import uniffi.viora_engine.MediaLibrary
 import uniffi.viora_engine.MediaItem
+import uniffi.viora_engine.MediaSource
+import uniffi.viora_engine.PlaybackInfo
 import uniffi.viora_engine.ReportKind
 import uniffi.viora_engine.ServerKind
 import uniffi.viora_engine.setLogger
@@ -194,7 +198,34 @@ class EngineBrowseActivity : ComponentActivity() {
         heading.text = "${item.name} · 正在打开…"
         job = scope.launch {
             try {
-                val playback = browser.playback(item)
+                val info = browser.versions(item)
+                heading.text = before
+                if (info.sources.size == 1) open(item, info, info.sources[0]) else chooseVersion(item, info)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                heading.text = "${item.name}\n${EngineBrowser.describe(failure)}"
+            }
+        }
+    }
+
+    private fun chooseVersion(item: MediaItem, info: PlaybackInfo) {
+        AlertDialog.Builder(this)
+            .setTitle("${item.name} · 选择版本")
+            .setItems(info.sources.map(EngineBrowser::versionCaption).toTypedArray()) { _, which ->
+                info.sources.getOrNull(which)?.let { open(item, info, it) }
+            }
+            .setOnCancelListener { itemList.requestFocus() }
+            .show()
+    }
+
+    private fun open(item: MediaItem, info: PlaybackInfo, source: MediaSource) {
+        if (job?.isActive == true || player != null) return
+        val before = heading.text
+        heading.text = "${item.name} · 正在打开…"
+        job = scope.launch {
+            try {
+                val playback = browser.playback(item, info, source)
                 heading.text = before
                 startPlayer(playback)
             } catch (cancelled: CancellationException) {
@@ -228,7 +259,20 @@ class EngineBrowseActivity : ComponentActivity() {
                 if (state == Player.STATE_ENDED) closePlayer()
             }
         })
-        next.setMediaItem(androidx.media3.common.MediaItem.fromUri(playback.url), playback.startMs)
+        // External subtitles ride along; the controller's subtitle button lists them with embedded ones.
+        val subtitles = playback.subtitles.map {
+            androidx.media3.common.MediaItem.SubtitleConfiguration.Builder(Uri.parse(it.url))
+                .setMimeType(it.mimeType)
+                .setLanguage(it.language)
+                .setLabel(it.label)
+                .setSelectionFlags(if (it.isDefault) C.SELECTION_FLAG_DEFAULT else 0)
+                .build()
+        }
+        val media = androidx.media3.common.MediaItem.Builder()
+            .setUri(playback.url)
+            .setSubtitleConfigurations(subtitles)
+            .build()
+        next.setMediaItem(media, playback.startMs)
         next.playWhenReady = true
         next.prepare()
         reporter = scope.launch {
@@ -380,6 +424,7 @@ class EngineBrowseActivity : ComponentActivity() {
             setBackgroundColor(Color.BLACK)
             isFocusable = true
             setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS)
+            setShowSubtitleButton(true)
         }
         return FrameLayout(this).apply {
             addView(browse, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))

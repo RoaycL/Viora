@@ -56,8 +56,14 @@ class EngineBrowserTest {
                         {"Id":"s1","Name":"三体","Type":"Series","ProductionYear":2023}
                     ],"TotalRecordCount":2}"""
                 path == "/Items/m1/PlaybackInfo" ->
-                    200 to """{"MediaSources":[{"Id":"src1","Container":"mp4","Protocol":"File",
-                        "SupportsDirectPlay":true,"MediaStreams":[]}],"PlaySessionId":"ps1"}"""
+                    200 to """{"MediaSources":[
+                        {"Id":"src1","Container":"mp4","Protocol":"File","SupportsDirectPlay":true,"Size":4200000000,
+                         "MediaStreams":[{"Type":"Video","Index":0,"Codec":"h264","Height":1080},
+                                         {"Type":"Subtitle","Index":2,"Codec":"srt","Language":"chi","DisplayTitle":"中文","IsExternal":true,"IsDefault":true},
+                                         {"Type":"Subtitle","Index":3,"Codec":"PGSSUB","Language":"eng","IsExternal":false}]},
+                        {"Id":"src2","Container":"mkv","Protocol":"File","SupportsDirectPlay":true,
+                         "MediaStreams":[{"Type":"Video","Index":0,"Codec":"hevc","Height":2160}]}
+                    ],"PlaySessionId":"ps1"}"""
                 path.startsWith("/Sessions/Playing") -> 204 to ""
                 else -> 404 to "{}"
             }
@@ -104,7 +110,13 @@ class EngineBrowserTest {
         browser().use { browser ->
             browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
             val movie = browser.items("lib1").first { it.id == "m1" }
-            val playback = browser.playback(movie)
+            val info = browser.versions(movie)
+            assertEquals(listOf("1080p · H264 · 4.2 GB", "4K · HEVC"), info.sources.map(EngineBrowser::versionCaption))
+            val playback = browser.playback(movie, info, info.sources[0])
+            // Only the external text subtitle is side-loaded; the embedded one stays in the stream.
+            assertEquals(listOf("中文" to "application/x-subrip"), playback.subtitles.map { it.label to it.mimeType })
+            assertTrue(playback.subtitles[0].url, playback.subtitles[0].url.startsWith("$address/Videos/m1/src1/Subtitles/2/"))
+            assertTrue(playback.subtitles[0].isDefault)
             assertTrue(playback.url, playback.url.startsWith("$address/Videos/m1/stream.mp4?"))
             assertTrue(playback.url, playback.url.contains("MediaSourceId=src1") && playback.url.contains("PlaySessionId=ps1"))
             assertEquals(60_000L, playback.startMs)

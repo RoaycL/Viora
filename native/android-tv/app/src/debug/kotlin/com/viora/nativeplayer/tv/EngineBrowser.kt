@@ -6,6 +6,8 @@ import uniffi.viora_engine.ItemKind
 import uniffi.viora_engine.MediaLibrary
 import uniffi.viora_engine.MediaItem
 import uniffi.viora_engine.MediaSource
+import uniffi.viora_engine.PlaybackInfo
+import uniffi.viora_engine.StreamKind
 import uniffi.viora_engine.ReportKind
 import uniffi.viora_engine.ServerAccount
 import uniffi.viora_engine.ServerKind
@@ -31,7 +33,11 @@ internal class EngineBrowser(storePath: String, appVersion: String, deviceName: 
         val startMs: Long,
         val source: MediaSource,
         val playSessionId: String?,
+        val subtitles: List<Subtitle>,
     )
+
+    /** An external subtitle file; embedded ones the player finds in the stream itself. */
+    data class Subtitle(val url: String, val mimeType: String, val language: String?, val label: String, val isDefault: Boolean)
 
     private val store = Store.open(storePath)
     private val identity = ClientIdentity(
@@ -73,13 +79,23 @@ internal class EngineBrowser(storePath: String, appVersion: String, deviceName: 
     /** All episodes of a series, in order. */
     suspend fun episodes(series: MediaItem): List<MediaItem> = signedIn().episodes(series.id, null)
 
-    /** The first source the server offers, opened for playback from the saved position. */
-    suspend fun playback(item: MediaItem): Playback {
+    /** The versions the server offers; at least one, or an error naming the title. */
+    suspend fun versions(item: MediaItem): PlaybackInfo {
+        val info = signedIn().playbackInfo(item.id, true)
+        if (info.sources.isEmpty()) throw EngineException.ItemUnavailable("${item.name}: the server offers no playable version")
+        return info
+    }
+
+    /** Opens one version for playback from the saved position. */
+    suspend fun playback(item: MediaItem, info: PlaybackInfo, source: MediaSource): Playback {
         val account = signedIn()
-        val info = account.playbackInfo(item.id, true)
-        val source = info.sources.firstOrNull()
-            ?: throw EngineException.ItemUnavailable("${item.name}: the server offers no playable version")
         val request = account.streamRequest(source, info.playSessionId)
+        val subtitles = source.streams.filter { it.kind == StreamKind.SUBTITLE && it.isExternal }.mapNotNull { stream ->
+            val mime = subtitleMime(stream.codec) ?: return@mapNotNull null
+            account.subtitleRequest(source, stream)?.let {
+                Subtitle(it.url, mime, stream.language, stream.title ?: stream.language ?: "外挂字幕 ${stream.index}", stream.isDefault)
+            }
+        }
         val resume = item.userData?.takeUnless { it.played }?.positionMs ?: 0L
         return Playback(
             title = caption(item),
@@ -88,6 +104,7 @@ internal class EngineBrowser(storePath: String, appVersion: String, deviceName: 
             startMs = resume.coerceAtLeast(0L),
             source = source,
             playSessionId = info.playSessionId,
+            subtitles = subtitles,
         )
     }
 
@@ -139,6 +156,27 @@ internal class EngineBrowser(storePath: String, appVersion: String, deviceName: 
             }
             val detail = failure.message?.takeIf { it.isNotBlank() } ?: failure.javaClass.simpleName
             return "$headline\n$detail"
+        }
+
+        /** Media3 MIME types for the subtitle formats servers hand out as files. */
+        fun subtitleMime(codec: String?): String? = when (codec?.lowercase()) {
+            "srt", "subrip" -> "application/x-subrip"
+            "ass", "ssa" -> "text/x-ssa"
+            "vtt", "webvtt" -> "text/vtt"
+            "ttml" -> "application/ttml+xml"
+            else -> null
+        }
+
+        /** "4K HDR · HEVC · 58.2 GB" style line for choosing between versions. */
+        fun versionCaption(source: MediaSource): String {
+            val video = source.streams.firstOrNull { it.kind == StreamKind.VIDEO }
+            val parts = mutableListOf<String>()
+            source.name?.takeIf { it.isNotBlank() }?.let(parts::add)
+            video?.height?.let { h -> parts += when { h >= 2000 -> "4K"; h >= 1000 -> "1080p"; h >= 700 -> "720p"; else -> "${h}p" } }
+            video?.codec?.let { parts += it.uppercase() }
+            source.size?.takeIf { it > 0 }?.let { parts += "%.1f GB".format(it / 1e9) }
+            if (parts.isEmpty()) parts += source.container
+            return parts.joinToString(" · ")
         }
 
         fun caption(item: MediaItem): String = buildString {
