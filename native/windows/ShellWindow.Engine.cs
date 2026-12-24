@@ -24,8 +24,8 @@ internal sealed partial class ShellWindow
 
     private void AddEngineEntry(ShellPage page)
     {
-        // 首页 without a server, and 下载: a way into the engine window. Other pages are native now.
-        if (EngineModeFor(page) is not { } mode || mode is not (EngineMode.Home or EngineMode.Downloads)) return;
+        // 首页 without a server: a way into the engine window to sign in. Other pages are native now.
+        if (EngineModeFor(page) is not { } mode || mode is not EngineMode.Home) return;
         if (mode == EngineMode.Home && Engine.LastServer() is not null) return;
         var button = new Button
         {

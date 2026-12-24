@@ -1158,7 +1158,7 @@ internal sealed class EngineTrialWindow : Window
     internal Task PlayFromShell(MediaItem item) => Choose(item);
 
     internal static string DataDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Viora", "engine-trial");
-    private static string DownloadDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "Viora");
+    internal static string DownloadDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "Viora");
 
     /// <summary>The downloads list while it is shown; null on any other list.</summary>
     private DownloadEntry[]? _downloadEntries;

@@ -222,6 +222,10 @@ internal sealed partial class ShellWindow : Window
         {
             ShowEngineFavorites();
         }
+        else if (page == ShellPage.Downloads)
+        {
+            ShowEngineDownloads();
+        }
 #endif
 #if DEBUG
         else if (page == ShellPage.Search)

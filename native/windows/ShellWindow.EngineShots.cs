@@ -76,6 +76,8 @@ internal sealed partial class ShellWindow
                 SelectPage(ShellPage.Search);
                 await RunSearch("the");
                 await Shot("8-search", 6);
+                SelectPage(ShellPage.Downloads);
+                await Shot("8b-downloads", 3);
                 SelectPage(ShellPage.Settings);
                 await Shot("9-settings", 3);
                 SelectSettingsCategory(4);

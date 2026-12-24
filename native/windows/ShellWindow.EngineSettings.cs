@@ -60,33 +60,37 @@ internal sealed partial class ShellWindow
         };
         if (rows.Length == 0) return;
         foreach (var (title, now, change) in rows) settings.Section.Children.Add(SettingRow(title, now, change, settings, category));
-        _engineSettingsNote = new TextBlock { FontFamily = BodyFont, Foreground = SettingsMuted, TextWrapping = TextWrapping.Wrap, FontSize = 17 };
+        double k = ShellLayout.Scale(_root.ActualWidth > 0 ? _root.ActualWidth : 1920);
+        _engineSettingsNote = new TextBlock { FontFamily = BodyFont, Foreground = SettingsMuted, TextWrapping = TextWrapping.Wrap, FontSize = 17 * k };
         settings.Section.Children.Add(_engineSettingsNote);
         settings.Section.Children.Add(new TextBlock
         {
             Text = "密码和 Key 存在 Windows 凭据管理器，不进数据库；WebDAV 同步会带上这些设置。",
-            FontFamily = BodyFont, Foreground = SettingsMuted, TextWrapping = TextWrapping.Wrap, FontSize = 15, Margin = new Thickness(0, 12, 0, 0),
+            FontFamily = BodyFont, Foreground = SettingsMuted, TextWrapping = TextWrapping.Wrap, FontSize = 15 * k, Margin = new Thickness(0, 12 * k, 0, 0),
         });
         if (_pageFocus is null && settings.Section.Children.OfType<Button>().FirstOrDefault() is { } first) _pageFocus = first;
     }
 
     private Button SettingRow(string title, string now, Func<Task> change, SettingsView settings, int category)
     {
-        var body = new Grid { ColumnSpacing = 16, IsHitTestVisible = false };
+        // Sized like the shell's own settings rows (LayoutSettings scales by the window width).
+        double k = ShellLayout.Scale(_root.ActualWidth > 0 ? _root.ActualWidth : 1920);
+        var body = new Grid { ColumnSpacing = 16 * k, IsHitTestVisible = false };
         body.ColumnDefinitions.Add(new ColumnDefinition());
         body.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        var text = new StackPanel { Spacing = 4 };
-        text.Children.Add(new TextBlock { Text = title, FontFamily = BodyFont, Foreground = White, FontSize = 19, TextWrapping = TextWrapping.Wrap });
-        text.Children.Add(new TextBlock { Text = now, FontFamily = BodyFont, Foreground = SettingsMuted, FontSize = 16, TextTrimming = TextTrimming.CharacterEllipsis });
+        var text = new StackPanel { Spacing = 4 * k };
+        text.Children.Add(new TextBlock { Text = title, FontFamily = BodyFont, Foreground = White, FontSize = 19 * k, TextWrapping = TextWrapping.Wrap });
+        text.Children.Add(new TextBlock { Text = now, FontFamily = BodyFont, Foreground = SettingsMuted, FontSize = 16 * k, TextTrimming = TextTrimming.CharacterEllipsis });
         body.Children.Add(text);
-        var chevron = new FontIcon { Glyph = "\uE76C", FontSize = 16, Foreground = SettingsMuted, VerticalAlignment = VerticalAlignment.Center };
+        var chevron = new FontIcon { Glyph = "\uE76C", FontSize = 16 * k, Foreground = SettingsMuted, VerticalAlignment = VerticalAlignment.Center };
         Grid.SetColumn(chevron, 1);
         body.Children.Add(chevron);
         var button = new Button
         {
             Content = body, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
             VerticalContentAlignment = VerticalAlignment.Center, Background = SettingsChoiceFill, BorderThickness = new Thickness(0),
-            MinHeight = 72, CornerRadius = new CornerRadius(14), Padding = new Thickness(20, 10, 20, 10), Margin = new Thickness(0, 0, 0, 12),
+            MinHeight = 56 * k, CornerRadius = new CornerRadius(14 * k), Padding = new Thickness(20 * k, 8 * k, 20 * k, 8 * k),
+            Margin = new Thickness(0, 0, 0, ShellSettingsLayout.GroupGap * k),
         };
         button.Click += async (_, _) =>
         {

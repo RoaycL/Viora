@@ -234,6 +234,8 @@ internal sealed partial class ShellWindow
                 played = !played;
                 mark!.Content = played ? "标为未看" : "标为已看";
             });
+            if (item.Kind is ItemKind.Movie or ItemKind.Episode)
+                Action("下载", false, async () => facts.Text = await DownloadOnEngine(item));
             _ = FillDetail(item, facts, below);
             if (item.Kind == ItemKind.Series) ShowEpisodes(item, below);
         }
