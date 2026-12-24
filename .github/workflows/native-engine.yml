@@ -210,8 +210,9 @@ jobs:
             adb shell am start -n com.viora.nativeplayer.tv/.EngineTvActivity --es shots 1 --es demo https://demo.jellyfin.org/stable || true
             for i in $(seq 1 60); do sleep 5; adb shell run-as com.viora.nativeplayer.tv cat files/shots/shots.log 2>/dev/null | grep -q -E ' done$' && break; done; true
             mkdir -p tv-shots && (adb exec-out run-as com.viora.nativeplayer.tv tar -cf - files/shots | tar -xf - -C tv-shots) || true
-            sleep 25; adb shell input keyevent 20; sleep 2; adb exec-out screencap -p > tv-shots/files/shots/13-player.png || true
-            adb shell input keyevent 22; sleep 2; adb exec-out screencap -p > tv-shots/files/shots/13b-player-seek.png || true
+            sleep 40; adb shell input keyevent 20; sleep 2; adb exec-out screencap -p > tv-shots/files/shots/13-player.png || true
+            adb shell input keyevent 22; sleep 2; adb exec-out screencap -p > tv-shots/files/shots/13b-player-controls.png || true
+            adb logcat -d -s VioraEngine:I AndroidRuntime:E ActivityTaskManager:I | tail -40 || true
             cat tv-shots/files/shots/shots.log || true
       - name: Upload TV screenshots
         if: always()

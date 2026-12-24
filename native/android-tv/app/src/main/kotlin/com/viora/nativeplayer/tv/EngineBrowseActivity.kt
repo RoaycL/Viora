@@ -162,6 +162,8 @@ class EngineBrowseActivity : ComponentActivity() {
     private fun handOff() {
         handoff = true
         browse.visibility = View.INVISIBLE
+        window.decorView.setBackgroundColor(Color.BLACK)
+        Log.i(TAG, "hand-over: play")
         val downloadId = intent.getStringExtra(DOWNLOAD_ID)
         job = scope.launch {
             try {
@@ -178,6 +180,7 @@ class EngineBrowseActivity : ComponentActivity() {
                     browser.openServer(server) ?: throw IllegalStateException("这个服务器需要重新登录")
                 }
                 val item = browser.item(id)
+                Log.i(TAG, "hand-over: opening ${item.kind}")
                 job = null
                 play(item)
             } catch (cancelled: CancellationException) {

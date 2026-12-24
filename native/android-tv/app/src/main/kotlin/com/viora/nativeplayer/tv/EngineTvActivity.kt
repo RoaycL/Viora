@@ -832,7 +832,7 @@ class EngineTvActivity : ComponentActivity() {
         val cards = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             clipChildren = false
-            setPadding(0, BLEED, SAFE_H, BLEED)
+            setPadding(BLEED, BLEED, SAFE_H, BLEED)
         }
         for (record in servers) cards.addView(serverCard(record), LinearLayout.LayoutParams(384, 220).apply { marginEnd = 24 })
         cards.addView(addCard(), LinearLayout.LayoutParams(384, 220))
@@ -841,7 +841,7 @@ class EngineTvActivity : ComponentActivity() {
             clipChildren = false
             clipToPadding = false
             addView(cards)
-        }, margins(top = 24))
+        }, margins(top = 24).apply { marginStart = -BLEED })
         column.addView(text(20, TEXT3).apply { text = "确定：打开服务器　·　长按：线路、编辑、删除" }, margins(top = 24))
         mount(column)
     }
