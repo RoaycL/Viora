@@ -723,6 +723,12 @@ internal sealed class EngineTrialSession : IDisposable
     /// <summary>A TMDB image (poster "w342", backdrop "w1280"), through the proxy when that is on.</summary>
     public string TmdbImage(string path, string size) => VioraEngineMethods.TmdbImageUrl(TmdbSettingsForEngine(), path, size);
 
+    /// <summary>A library's own picture (the server page's wide cards); the server sizes it like a poster.</summary>
+    public async Task<PlaybackRequest?> LibraryImageRequest(MediaLibrary library, uint width) =>
+        _account is null || string.IsNullOrEmpty(library.PrimaryImageTag) ? null
+            : await _account.ImageRequest(new MediaItem(library.Id, library.Name, null, ItemKind.Other, null, [], null, null, null, null,
+                null, null, null, null, library.PrimaryImageTag, null, null, null, null, null, null, null, null), width);
+
     /// <summary>The wide backdrop of a server title, sized on the server.</summary>
     public async Task<PlaybackRequest?> BackdropRequest(MediaItem item, uint width)
     {

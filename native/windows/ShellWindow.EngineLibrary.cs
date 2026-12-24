@@ -22,29 +22,39 @@ internal sealed partial class ShellWindow
     private readonly Stack<Action> _engineBack = new();
     private int _enginePageGeneration;
 
-    /// <summary>Puts an engine page over the shell content (the rail stays on top). <paramref name="scrolls"/>: wrap in a page scroller.</summary>
+    /// <summary>
+    /// Puts an engine page over the shell content (the rail stays on top). Pages are laid
+    /// out on the stable app's 1920-wide design canvas and scaled to the window like the
+    /// rest of the shell. <paramref name="scrolls"/>: wrap in a page scroller.
+    /// </summary>
     private Grid MountEnginePage(FrameworkElement content, bool scrolls = true)
     {
         ClearEnginePage(keepBack: true);
-        var s = ShellLayout.Scale(_root.ActualWidth > 0 ? _root.ActualWidth : 1920);
         var page = new Grid { Background = Brush(ShellLayout.Background) };
         page.Children.Add(CreateLibraryAmbient());
-        var padding = new Thickness(ShellLayout.ContentLeft * s, ShellLayout.PageTop * s, ShellLayout.SafeRight * s, scrolls ? 160 * s : 24 * s);
+        var canvas = new Grid();
+        page.Children.Add(new Viewbox { Stretch = Stretch.Fill, Child = canvas });
+        void Fit(double width, double height)
+        {
+            if (width <= 0 || height <= 0) return;
+            var s = ShellLayout.Scale(width);
+            canvas.Width = width / s;
+            canvas.Height = height / s;
+        }
+        Fit(_root.ActualWidth, _root.ActualHeight);
+        page.SizeChanged += (_, e) => Fit(e.NewSize.Width, e.NewSize.Height);
+        var padding = new Thickness(ShellLayout.ContentLeft, ShellLayout.PageTop, ShellLayout.SafeRight, scrolls ? 160 : 24);
+        content.Margin = padding;
         if (scrolls)
         {
-            content.Margin = padding;
-            page.Children.Add(new ScrollViewer
+            canvas.Children.Add(new ScrollViewer
             {
                 Content = content, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
                 HorizontalScrollMode = ScrollMode.Disabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
                 IsTabStop = false,
             });
         }
-        else
-        {
-            content.Margin = padding;
-            page.Children.Add(content);
-        }
+        else canvas.Children.Add(content);
         _view.Visibility = Visibility.Collapsed;
         _welcomeBackdrop.Visibility = Visibility.Collapsed;
         int railIndex = _root.Children.IndexOf(_railShade);
@@ -77,6 +87,19 @@ internal sealed partial class ShellWindow
     }
 
     private void GoDeeper(Action back) => _engineBack.Push(back);
+
+    /// <summary>Focus moves into the page once it is in the tree (before that, Focus does nothing and the rail keeps it).</summary>
+    private void FocusOnLoad(Control target)
+    {
+        var state = _keyboard ? FocusState.Keyboard : FocusState.Programmatic;
+        if (target.IsLoaded) { target.Focus(state); return; }
+        target.Loaded += Once;
+        void Once(object sender, RoutedEventArgs e)
+        {
+            target.Loaded -= Once;
+            target.Focus(state);
+        }
+    }
 
     private static TextBlock Heading(string text, double size = 56) => new()
     {
@@ -154,7 +177,7 @@ internal sealed partial class ShellWindow
         }
         AddLocalVideos(column);
         MountEnginePage(column);
-        (firstCard ?? add).Focus(_keyboard ? FocusState.Keyboard : FocusState.Programmatic);
+        FocusOnLoad(firstCard ?? add);
         _pageFocus = firstCard ?? add;
     }
 
@@ -276,17 +299,39 @@ internal sealed partial class ShellWindow
         column.Children.Add(Heading(record.Name.Length > 0 ? record.Name : record.Username));
         var resumeSlot = new StackPanel();
         column.Children.Add(resumeSlot);
-        var fallback = Brush(0xFF172336);
-        var cards = libraries.Select(library => new LegacyPoster(library.Name, null, null, fallback, null,
-            () => { GoDeeper(() => ShowEngineServer(record, libraries)); _ = OpenEngineLibrary(library); },
-            CatalogNoCoverPalette: LegacyMediaPosterRail.CatalogNoCoverPalette(library.Id))).ToArray();
-        LegacyMediaPosterRail? libraryRail = cards.Length > 0 ? new LegacyMediaPosterRail("媒体库", cards) : null;
-        if (libraryRail is not null) column.Children.Add(libraryRail);
-        if (libraries.Length == 0) column.Children.Add(Muted("这个账号没有可见的媒体库"));
+        Button? firstLibrary = null;
+        if (libraries.Length > 0)
+        {
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 28 };
+            foreach (var library in libraries)
+            {
+                var card = LibraryCard(library, () => { GoDeeper(() => ShowEngineServer(record, libraries)); _ = OpenEngineLibrary(library); });
+                firstLibrary ??= card;
+                row.Children.Add(card);
+            }
+            column.Children.Add(new StackPanel
+            {
+                Spacing = 20,
+                Children =
+                {
+                    new TextBlock { Text = "媒体库", FontFamily = BodyFont, FontSize = 28, FontWeight = new() { Weight = 600 }, Foreground = Brush(0xEBFFFFFF) },
+                    new ScrollViewer
+                    {
+                        Content = row, HorizontalScrollMode = ScrollMode.Enabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
+                        VerticalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled, IsTabStop = false,
+                        Padding = new Thickness(0, 8, 0, 8),
+                    },
+                },
+            });
+        }
+        else column.Children.Add(Muted("这个账号没有可见的媒体库"));
         var latestSlots = libraries.Take(8).Select(_ => new StackPanel()).ToArray();
         foreach (var slot in latestSlots) column.Children.Add(slot);
+        // The stable server page: 继续观看, then 媒体库, then the 最新 rows.
+        column.Children.Remove(resumeSlot);
+        column.Children.Insert(1, resumeSlot);
         MountEnginePage(column);
-        if (libraryRail is not null) libraryRail.FocusFirst(_keyboard ? FocusState.Keyboard : FocusState.Programmatic);
+        if (firstLibrary is not null) FocusOnLoad(firstLibrary);
         _ = Fill();
 
         async Task Fill()
@@ -307,6 +352,49 @@ internal sealed partial class ShellWindow
             {
                 if (generation == _enginePageGeneration) resumeSlot.Children.Add(Muted(EngineTrialSession.Describe(e)));
             }
+        }
+    }
+
+    /// <summary>The stable server page's wide library card: the library's picture (when the server has one) and its name.</summary>
+    private Button LibraryCard(MediaLibrary library, Action open)
+    {
+        var palette = LegacyMediaPosterRail.CatalogNoCoverPalette(library.Id);
+        var image = new Image { Stretch = Stretch.UniformToFill };
+        var shade = new Border
+        {
+            Background = new LinearGradientBrush
+            {
+                StartPoint = new(0.5, 0.4), EndPoint = new(0.5, 1),
+                GradientStops = { new GradientStop { Offset = 0, Color = Windows.UI.Color.FromArgb(0, 0, 0, 0) }, new GradientStop { Offset = 1, Color = Windows.UI.Color.FromArgb(0xB3, 0, 0, 0) } },
+            },
+        };
+        var name = new TextBlock
+        {
+            Text = library.Name, FontFamily = ChromeBold, FontSize = 28, Foreground = White, Margin = new Thickness(24, 0, 24, 20),
+            VerticalAlignment = VerticalAlignment.Bottom, TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+        var art = new Grid { Background = Brush(palette switch { 0 => 0xFF1E2A44u, 1 => 0xFF2A1E3Fu, 2 => 0xFF1E3A36u, _ => 0xFF3A2A1Eu }) };
+        art.Children.Add(image);
+        art.Children.Add(shade);
+        art.Children.Add(name);
+        var card = new Button
+        {
+            Content = art, Width = 400, Height = 225, Padding = new Thickness(0), CornerRadius = new CornerRadius(16),
+            HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch,
+            BorderThickness = new Thickness(2), BorderBrush = Brush(0x00FFFFFF),
+        };
+        card.GotFocus += (_, _) => card.BorderBrush = White;
+        card.LostFocus += (_, _) => card.BorderBrush = Brush(0x00FFFFFF);
+        card.Click += (_, _) => open();
+        _ = Paint();
+        return card;
+
+        async Task Paint()
+        {
+            if (string.IsNullOrEmpty(library.PrimaryImageTag)) return;
+            var path = await EngineImages.File($"{library.Id}|library|{library.PrimaryImageTag}|800",
+                () => Engine.LibraryImageRequest(library, 800));
+            if (path is not null) image.Source = Bitmap(path, 800);
         }
     }
 
@@ -366,12 +454,12 @@ internal sealed partial class ShellWindow
         var header = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 24 };
         header.Children.Add(Heading(title));
         header.Children.Add(Muted(subtitle ?? (items.Count == 0 ? "没有内容" : $"{items.Count} 部")));
-        if (extra is not null) layout.Children.Add(extra);
         layout.Children.Add(header);
         if (extra is not null)
         {
+            layout.Children.Add(extra);
             layout.RowDefinitions.Insert(0, new RowDefinition { Height = GridLength.Auto });
-            Grid.SetRow(header, 1);
+            Grid.SetRow(extra, 1);
         }
         if (items.Count == 0 && empty is not null)
         {
@@ -403,6 +491,7 @@ internal sealed partial class ShellWindow
             grid.Loaded += (_, _) =>
             {
                 if (grid.ContainerFromIndex(0) is Control first) first.Focus(_keyboard ? FocusState.Keyboard : FocusState.Programmatic);
+                else grid.Focus(FocusState.Programmatic);
             };
     }
 
@@ -463,7 +552,7 @@ internal sealed partial class ShellWindow
         ShowEngineGrid("搜索", items, sortable: false,
             found is null ? "输入后按回车" : items.Count == 0 ? $"没有找到「{query}」" : $"「{query}」· {items.Count} 部" + (note is null ? "" : $" · {note}"),
             extra: box);
-        box.Loaded += (_, _) => box.Focus(FocusState.Programmatic);
+        FocusOnLoad(box);
         _pageFocus = box;
     }
 

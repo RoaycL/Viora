@@ -65,6 +65,10 @@ internal sealed partial class ShellWindow
                 Show(ShellPage.Search);
                 await RunSearch("the");
                 await Shot("8-search", 6);
+                Show(ShellPage.Settings);
+                await Shot("9-settings", 3);
+                SelectSettingsCategory(4);
+                await Shot("10-settings-network", 3);
                 Note("done");
             }
             catch (Exception e)
