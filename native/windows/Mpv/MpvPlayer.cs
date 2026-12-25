@@ -1,0 +1,243 @@
+#if VIORA_ENGINE || VIORA_MPV_TEST
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace Viora.WinUI.Mpv;
+
+/// <summary>One track as mpv lists it (track-list/N/...).</summary>
+internal sealed record MpvTrack(long Id, string Type, string? Title, string? Language, string? Codec, bool Selected, bool External, int? Channels)
+{
+    public string Label
+    {
+        get
+        {
+            var parts = new List<string>();
+            if (!string.IsNullOrWhiteSpace(Title)) parts.Add(Title!.Trim());
+            if (!string.IsNullOrWhiteSpace(Language) && Language != "und") parts.Add(Language!);
+            if (!string.IsNullOrWhiteSpace(Codec)) parts.Add(Codec!.ToUpperInvariant());
+            if (Channels is > 0 and var ch) parts.Add(ch switch { 1 => "单声道", 2 => "立体声", 6 => "5.1", 8 => "7.1", _ => $"{ch} 声道" });
+            if (External) parts.Add("外挂");
+            return parts.Count == 0 ? $"轨道 {Id}" : string.Join(" · ", parts);
+        }
+    }
+}
+
+/// <summary>
+/// A libmpv player: loads a stream (with request headers), and reports position,
+/// length, pause, buffering and the end of the file on its event thread. Callers
+/// marshal to their UI thread. The picture comes from <see cref="MpvRenderer"/>.
+/// </summary>
+internal sealed unsafe class MpvPlayer : IDisposable
+{
+    private const ulong ObsPosition = 1, ObsDuration = 2, ObsPause = 3, ObsCache = 4, ObsBuffering = 5, ObsSpeed = 6,
+        ObsVolume = 7, ObsMute = 8, ObsTracks = 9;
+
+    private IntPtr _ctx;
+    private readonly Thread _events;
+    private volatile bool _closing;
+    private double? _pendingStart;
+    private string[] _pendingSubtitles = [];
+
+    public IntPtr Handle => _ctx;
+
+    public event Action<double>? PositionChanged;
+    public event Action<double>? DurationChanged;
+    public event Action<bool>? PausedChanged;
+    /// <summary>How far ahead is buffered (seconds of the file, demuxer-cache-time).</summary>
+    public event Action<double>? CacheChanged;
+    public event Action<bool>? BufferingChanged;
+    public event Action<double>? SpeedChanged;
+    public event Action<double>? VolumeChanged;
+    public event Action<bool>? MuteChanged;
+    public event Action? TracksChanged;
+    public event Action? FileLoaded;
+    /// <summary>reason (MpvNative.EndFile*) and mpv's error code.</summary>
+    public event Action<int, int>? EndFile;
+    public event Action<string>? Log;
+
+    public MpvPlayer(string userAgent)
+    {
+        _ctx = MpvNative.Create();
+        if (_ctx == IntPtr.Zero) throw new InvalidOperationException("mpv_create failed");
+        foreach (var (name, value) in new[]
+        {
+            ("vo", "libmpv"), ("hwdec", "auto-safe"), ("keep-open", "yes"), ("idle", "yes"), ("osc", "no"),
+            ("input-default-bindings", "no"), ("input-vo-keyboard", "no"), ("terminal", "no"), ("ytdl", "no"),
+            ("cache", "yes"), ("demuxer-max-bytes", "150MiB"), ("demuxer-max-back-bytes", "50MiB"),
+            ("audio-client-name", "Viora"), ("user-agent", userAgent), ("sub-auto", "no"),
+            ("subs-fallback", "yes"), ("sub-codepage", "auto"), ("slang", "chi,zho,zh,chs,sc,zh-Hans,zh-CN"),
+            ("alang", "chi,zho,zh,jpn,ja,eng,en"), ("network-timeout", "30"),
+        })
+        {
+            MpvNative.SetOptionString(_ctx, name, value);
+        }
+        var error = MpvNative.Initialize(_ctx);
+        if (error < 0) throw new InvalidOperationException("mpv_initialize: " + MpvNative.Error(error));
+        MpvNative.RequestLogMessages(_ctx, "warn");
+        MpvNative.ObserveProperty(_ctx, ObsPosition, "time-pos", MpvNative.FormatDouble);
+        MpvNative.ObserveProperty(_ctx, ObsDuration, "duration", MpvNative.FormatDouble);
+        MpvNative.ObserveProperty(_ctx, ObsPause, "pause", MpvNative.FormatFlag);
+        MpvNative.ObserveProperty(_ctx, ObsCache, "demuxer-cache-time", MpvNative.FormatDouble);
+        MpvNative.ObserveProperty(_ctx, ObsBuffering, "paused-for-cache", MpvNative.FormatFlag);
+        MpvNative.ObserveProperty(_ctx, ObsSpeed, "speed", MpvNative.FormatDouble);
+        MpvNative.ObserveProperty(_ctx, ObsVolume, "volume", MpvNative.FormatDouble);
+        MpvNative.ObserveProperty(_ctx, ObsMute, "mute", MpvNative.FormatFlag);
+        MpvNative.ObserveProperty(_ctx, ObsTracks, "track-list/count", MpvNative.FormatInt64);
+        _events = new Thread(Pump) { IsBackground = true, Name = "mpv events" };
+        _events.Start();
+    }
+
+    /// <summary>Opens <paramref name="url"/> with these request headers, from <paramref name="startMs"/>; subtitles are added once it is loaded.</summary>
+    public void Load(string url, IReadOnlyDictionary<string, string>? headers, long startMs, IEnumerable<string>? subtitles = null)
+    {
+        // Header values go in one comma-separated list; a value with a comma would split, so it is left out.
+        var fields = (headers ?? new Dictionary<string, string>())
+            .Where(h => !h.Key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase) && !h.Value.Contains(','))
+            .Select(h => $"{h.Key}: {h.Value}");
+        MpvNative.SetPropertyString(_ctx, "http-header-fields", string.Join(",", fields));
+        if (headers is not null && headers.TryGetValue("User-Agent", out var ua)) MpvNative.SetPropertyString(_ctx, "user-agent", ua);
+        _pendingStart = startMs > 0 ? startMs / 1000.0 : null;
+        MpvNative.SetPropertyString(_ctx, "start", _pendingStart is { } s ? s.ToString("0.###", CultureInfo.InvariantCulture) : "none");
+        _pendingSubtitles = subtitles?.ToArray() ?? [];
+        MpvNative.SetPropertyString(_ctx, "pause", "no");
+        Command("loadfile", url, "replace");
+    }
+
+    public void Command(params string[] args)
+    {
+        if (_ctx == IntPtr.Zero) return;
+        var array = MpvNative.Args(args);
+        try { MpvNative.CommandAsync(_ctx, 0, array); }
+        finally { MpvNative.FreeArgs(array); }
+    }
+
+    public void Set(string name, string value)
+    {
+        if (_ctx != IntPtr.Zero) MpvNative.SetPropertyString(_ctx, name, value);
+    }
+
+    public string? Get(string name)
+    {
+        if (_ctx == IntPtr.Zero) return null;
+        var p = MpvNative.GetPropertyString(_ctx, name);
+        if (p == IntPtr.Zero) return null;
+        try { return MpvNative.Utf8(p); }
+        finally { MpvNative.Free(p); }
+    }
+
+    public double? GetDouble(string name)
+    {
+        if (_ctx == IntPtr.Zero) return null;
+        double value;
+        return MpvNative.GetProperty(_ctx, name, MpvNative.FormatDouble, &value) >= 0 ? value : null;
+    }
+
+    public bool Paused
+    {
+        get => Get("pause") == "yes";
+        set => Set("pause", value ? "yes" : "no");
+    }
+
+    public void Seek(double seconds) =>
+        Command("seek", Math.Max(0, seconds).ToString("0.###", CultureInfo.InvariantCulture), "absolute");
+
+    public void SetSpeed(double speed) => Set("speed", speed.ToString("0.##", CultureInfo.InvariantCulture));
+    public void SetVolume(double volume) => Set("volume", Math.Clamp(volume, 0, 100).ToString("0", CultureInfo.InvariantCulture));
+    public void SetMute(bool mute) => Set("mute", mute ? "yes" : "no");
+
+    /// <summary>Audio, video and subtitle tracks of the loaded file.</summary>
+    public List<MpvTrack> Tracks()
+    {
+        var list = new List<MpvTrack>();
+        if (!int.TryParse(Get("track-list/count"), out var count)) return list;
+        for (int i = 0; i < count; i++)
+        {
+            string? P(string key) => Get($"track-list/{i}/{key}");
+            if (!long.TryParse(P("id"), out var id)) continue;
+            list.Add(new MpvTrack(id, P("type") ?? "", P("title"), P("lang"), P("codec"), P("selected") == "yes",
+                P("external") == "yes", int.TryParse(P("demux-channel-count"), out var ch) ? ch : null));
+        }
+        return list;
+    }
+
+    public void SelectAudio(long id) => Set("aid", id.ToString(CultureInfo.InvariantCulture));
+    public void SelectSubtitle(long? id) => Set("sid", id is { } v ? v.ToString(CultureInfo.InvariantCulture) : "no");
+
+    /// <summary>A subtitle file or address (SRT, ASS, VTT...), shown right away when <paramref name="select"/>.</summary>
+    public void AddSubtitle(string pathOrUrl, bool select) => Command("sub-add", pathOrUrl, select ? "select" : "auto");
+
+    private void Pump()
+    {
+        while (!_closing)
+        {
+            var e = MpvNative.WaitEvent(_ctx, 1.0);
+            if (e == null) continue;
+            switch (e->EventId)
+            {
+                case MpvNative.EventNone:
+                    continue;
+                case MpvNative.EventShutdown:
+                    return;
+                case MpvNative.EventPropertyChange:
+                    OnProperty(e->ReplyUserdata, (MpvNative.EventProperty*)e->Data);
+                    break;
+                case MpvNative.EventFileLoaded:
+                    if (_pendingStart is not null) { MpvNative.SetPropertyString(_ctx, "start", "none"); _pendingStart = null; }
+                    foreach (var sub in _pendingSubtitles) AddSubtitle(sub, false);
+                    _pendingSubtitles = [];
+                    FileLoaded?.Invoke();
+                    break;
+                case MpvNative.EventEndFile:
+                    var end = (MpvNative.EndFileData*)e->Data;
+                    EndFile?.Invoke(end->Reason, end->Error);
+                    break;
+                case MpvNative.EventLogMessage:
+                    var log = (MpvNative.LogMessageData*)e->Data;
+                    // Messages can quote addresses: hosts and query strings stay out of our log.
+                    var text = $"{MpvNative.Utf8(log->Prefix)}: {MpvNative.Utf8(log->Text)?.TrimEnd()}";
+                    Log?.Invoke(System.Text.RegularExpressions.Regex.Replace(text, @"https?://\S+", "<url>"));
+                    break;
+            }
+        }
+    }
+
+    private void OnProperty(ulong id, MpvNative.EventProperty* p)
+    {
+        if (p->Format == MpvNative.FormatNone || p->Data == IntPtr.Zero)
+        {
+            if (id == ObsTracks) TracksChanged?.Invoke();
+            return;
+        }
+        double D() => *(double*)p->Data;
+        bool F() => *(int*)p->Data != 0;
+        switch (id)
+        {
+            case ObsPosition: PositionChanged?.Invoke(D()); break;
+            case ObsDuration: DurationChanged?.Invoke(D()); break;
+            case ObsPause: PausedChanged?.Invoke(F()); break;
+            case ObsCache: CacheChanged?.Invoke(D()); break;
+            case ObsBuffering: BufferingChanged?.Invoke(F()); break;
+            case ObsSpeed: SpeedChanged?.Invoke(D()); break;
+            case ObsVolume: VolumeChanged?.Invoke(D()); break;
+            case ObsMute: MuteChanged?.Invoke(F()); break;
+            case ObsTracks: TracksChanged?.Invoke(); break;
+        }
+    }
+
+    /// <summary>Stops playback and frees mpv. Dispose the renderer first.</summary>
+    public void Dispose()
+    {
+        if (_ctx == IntPtr.Zero) return;
+        _closing = true;
+        MpvNative.Wakeup(_ctx);
+        if (Thread.CurrentThread != _events) _events.Join(2000);
+        var ctx = _ctx;
+        _ctx = IntPtr.Zero;
+        MpvNative.TerminateDestroy(ctx);
+    }
+}
+#endif

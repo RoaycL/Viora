@@ -123,9 +123,7 @@ internal sealed partial class ShellWindow
     private void PlayOffline(DownloadEntry entry)
     {
         var playback = EngineTrialSession.Offline(entry);
-        var window = _playerWindow ?? CreatePlayerWindow();
-        window.Activate();
-        window.OpenServerStream(new ServerStream(new Uri(playback.Url), playback.Title, playback.StartMs,
+        OpenServerPlayer(new ServerStream(new Uri(playback.Url), playback.Title, playback.StartMs,
             (_, _) => Task.CompletedTask, _ => Task.CompletedTask, null));
     }
 

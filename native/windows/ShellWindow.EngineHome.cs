@@ -346,8 +346,6 @@ internal sealed partial class ShellWindow
             try { subtitles.Add(new Uri(await Engine.PlayerSubtitleUrl(subtitle))); }
             catch (Exception e) { System.Diagnostics.Debug.WriteLine($"subtitle: {e.GetType().Name}"); }
         }
-        var window = _playerWindow ?? CreatePlayerWindow();
-        window.Activate();
         var current = playback;
         async Task Report(ReportKind kind, long at, bool paused)
         {
@@ -355,7 +353,7 @@ internal sealed partial class ShellWindow
             catch (Exception e) { System.Diagnostics.Debug.WriteLine($"report {kind}: {e.GetType().Name}"); }
         }
         _ = Report(ReportKind.Start, playback.StartMs, false);
-        window.OpenServerStream(new ServerStream(new Uri(url), playback.Title, playback.StartMs,
+        OpenServerPlayer(new ServerStream(new Uri(url), playback.Title, playback.StartMs,
             (at, paused) => Report(ReportKind.Progress, at, paused),
             async at =>
             {

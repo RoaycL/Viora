@@ -37,6 +37,17 @@
   </ItemGroup>
   <ItemGroup Condition="'$(VioraEngine)' != 'true'">
     <Compile Remove="EngineTrial/**/*.cs" />
+    <Compile Remove="Mpv/**/*.cs" />
+  </ItemGroup>
+  <!-- libmpv (the stable app's player engine, media_kit's build) draws through ANGLE into a
+       Direct3D 11 swap chain. -p:VioraMpvDir=<dir> with libmpv-2.dll, libEGL.dll, libGLESv2.dll,
+       d3dcompiler_47.dll and libc++.dll ships them next to the app; without them server titles
+       fall back to the Windows system player. -->
+  <ItemGroup Condition="'$(VioraEngine)' == 'true'">
+    <PackageReference Include="Vortice.Direct3D11" Version="3.9.0" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(VioraEngine)' == 'true' and '$(VioraMpvDir)' != ''">
+    <Content Include="$(VioraMpvDir)/*.dll" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
     <Compile Remove="LocalPlayerCrashStages.cs"
