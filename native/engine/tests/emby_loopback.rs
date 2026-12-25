@@ -396,6 +396,7 @@ async fn playback_info_parses_versions_and_builds_token_safe_urls() {
     assert_eq!(q("MediaSourceId").as_deref(), Some("src1"));
     assert_eq!(q("PlaySessionId").as_deref(), Some("ps1"));
     assert_eq!(q("api_key").as_deref(), Some("tok"));
+    assert_eq!(q("ApiKey"), None, "Emby keeps only api_key");
     assert!(
         stream.headers.iter().all(|h| !h.value.contains("tok")),
         "no credentials in headers"
@@ -447,6 +448,8 @@ async fn transcode_asks_for_hls_h264_aac_from_the_resume_point() {
     assert_eq!(q("MaxStreamingBitrate").as_deref(), Some("20000000"));
     assert_eq!(q("PlaySessionId").as_deref(), Some("ps1"));
     assert_eq!(q("api_key").as_deref(), Some("tok"));
+    // Jellyfin 10.11+ refuses the legacy name by default; it gets ApiKey too.
+    assert_eq!(q("ApiKey").as_deref(), Some("tok"));
     assert!(request.headers.iter().all(|h| !h.value.contains("tok")));
     let from_start = client
         .transcode_request(&info.sources[0], None, Some(4_000_000), 0)

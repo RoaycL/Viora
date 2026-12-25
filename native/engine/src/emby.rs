@@ -630,6 +630,16 @@ impl EmbyClient {
         ]
     }
 
+    /// The token for URLs a player fetches. Jellyfin 10.11+ turns the legacy
+    /// `api_key` off by default and answers 401; `ApiKey` is the current name,
+    /// and older servers only know `api_key`, so Jellyfin gets both.
+    fn push_token(&self, query: &mut Vec<(&'static str, String)>, token: &str) {
+        query.push(("api_key", token.to_owned()));
+        if self.kind == ServerKind::Jellyfin {
+            query.push(("ApiKey", token.to_owned()));
+        }
+    }
+
     /// Server-side transcode to HLS H.264/AAC stereo, for files the device
     /// cannot decode. `max_bitrate` caps the video; the server picks below it.
     /// Ending playback with a Stopped report lets the server stop the encode.
@@ -666,7 +676,7 @@ impl EmbyClient {
         if let Some(id) = play_session_id {
             query.push(("PlaySessionId", id.to_owned()));
         }
-        query.push(("api_key", token.clone()));
+        self.push_token(&mut query, token);
         let url = self.url(
             &format!("/Videos/{}/master.m3u8", encode(&source.item_id)),
             &query,
@@ -708,7 +718,7 @@ impl EmbyClient {
         if let Some(id) = play_session_id {
             query.push(("PlaySessionId", id.to_owned()));
         }
-        query.push(("api_key", token.clone()));
+        self.push_token(&mut query, token);
         let url = self.url(
             &format!("/Videos/{}/{file}", encode(&source.item_id)),
             &query,
@@ -806,6 +816,9 @@ impl EmbyClient {
                 .any(|(k, _)| k.eq_ignore_ascii_case("api_key"))
             {
                 url.query_pairs_mut().append_pair("api_key", &session.token);
+                if self.kind == ServerKind::Jellyfin {
+                    url.query_pairs_mut().append_pair("ApiKey", &session.token);
+                }
             }
         }
         Some(PlaybackRequest {
