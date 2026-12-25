@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.util.Log
 import android.view.KeyEvent
+import android.view.View
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -83,8 +84,11 @@ internal class ShotsWalk(private val app: EngineTvActivity, private val dir: Fil
         }
 
         private fun press(app: Activity, code: Int) {
-            app.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+            val used = app.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
             app.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+            // The window moves the focus for real keys only.
+            val way = if (code == KeyEvent.KEYCODE_DPAD_DOWN) View.FOCUS_DOWN else return
+            if (!used) app.currentFocus?.focusSearch(way)?.requestFocus()
         }
 
         private fun save(app: Activity, dir: File, name: String) {

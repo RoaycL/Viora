@@ -116,6 +116,7 @@ class EngineTvActivity : ComponentActivity() {
         // Installed over the stable app (same package): its settings file is in our data folder.
         val imported = runCatching { browser.importStableOnce(File(dataDir, "shared_prefs/FlutterSharedPreferences.xml")) }
             .onFailure { Log.w("VioraEngine", "stable import: ${it.javaClass.simpleName}") }.getOrNull()
+        Log.i("VioraEngine", "stable import: ${if (imported != null) "done" else "nothing to do"}")
         images = PosterLoader(this, scope, { _, _ -> null })
         pool = CardPool(images)
         cards = CardMaker(this)
@@ -193,6 +194,8 @@ class EngineTvActivity : ComponentActivity() {
     internal fun select(next: Tab) {
         switching?.cancel()
         while (stack.isNotEmpty()) drop()
+        // What had the focus is about to hide: the system must not hand it to the first tab.
+        bar.closed(!bar.hasFocus())
         roots[tab]?.view?.visibility = View.GONE
         tab = next
         val page = roots[next]
@@ -200,6 +203,7 @@ class EngineTvActivity : ComponentActivity() {
             page.view.visibility = View.VISIBLE
             page.returned()
         } else make(next).also { roots[next] = it; show(it) }
+        bar.closed(false)
         bar.show(next)
         bar.visible(true)
         top?.let { scrolled(it, (it.view.scrollY)) }
@@ -232,6 +236,7 @@ class EngineTvActivity : ComponentActivity() {
     internal fun push(page: TvPage) {
         val under = top
         stack += Opened(page, currentFocus)
+        bar.closed(true)
         show(page)
         under?.view?.visibility = View.GONE
         bar.visible(false)
@@ -244,6 +249,7 @@ class EngineTvActivity : ComponentActivity() {
         top?.view?.visibility = View.VISIBLE
         val back = gone.back
         stage.pages.removeView(gone.page.view)
+        bar.closed(stack.isNotEmpty())
         if (back == null || !back.isAttachedToWindow || !back.requestFocus()) focusContent()
         bar.visible(stack.isEmpty())
     }
@@ -361,7 +367,7 @@ private class TabBar(private val app: EngineTvActivity) : FrameLayout(app) {
         addView(app.column {
             gravity = Gravity.CENTER
             setPadding(26, 0, 26, 0)
-            addView(words)
+            addView(words, linear())
             addView(line, linear(22, 3, top = 4))
         }, frame(h = 52))
         glows = false
@@ -402,6 +408,9 @@ private class TabBar(private val app: EngineTvActivity) : FrameLayout(app) {
     }
 
     fun target(): View = tabs.getValue(active)
+
+    /** Out of the way of the focus: under an opened page, or while one page takes another's place. */
+    fun closed(on: Boolean) { descendantFocusability = if (on) FOCUS_BLOCK_DESCENDANTS else FOCUS_AFTER_DESCENDANTS }
 
     fun visible(on: Boolean) {
         if (on == shown) return

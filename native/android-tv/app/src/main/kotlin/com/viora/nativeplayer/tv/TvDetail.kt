@@ -116,7 +116,13 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
         scope.launch { load() }
     }
 
-    override fun focusFirst() = lines.focusFirst()
+    /** Where the page itself put the focus: 播放 takes it over once there is something to play, unless the viewer has moved on. */
+    private var placed: View? = null
+    private var playable = false
+
+    override fun focusFirst() = lines.focusFirst().also { if (it && !playable) placed = app.currentFocus }
+
+    private fun untouched() = placed != null && app.currentFocus === placed
 
     /** Back goes to the top first, where the buttons are. */
     override fun back(): Boolean {
@@ -439,6 +445,7 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
         saidButtons = said
         val focused = (0 until buttons.childCount).firstOrNull { buttons.getChildAt(it).hasFocus() }?.let { buttons.getChildAt(it).tag }
         val had = buttons.hasFocus()
+        val untouched = untouched()
         buttons.removeAllViews()
         buttons.forget()
         fun put(name: String, v: View, gap: Int = 16) { v.tag = name; buttons.addView(v, if (v is CircleButton) linear(68, 68, end = gap) else linear(end = gap)) }
@@ -470,7 +477,11 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
             val copy = copies.firstOrNull { it.serverId == o?.serverId } ?: copies[0]
             put("library", CircleButton(app, Icon.VIDEO_LIBRARY_OUTLINED, "媒体库详情") { app.cards.open(copy) })
         }
-        if (had) ((0 until buttons.childCount).map(buttons::getChildAt).firstOrNull { it.tag == focused } ?: buttons.focusTarget())?.requestFocus()
+        val views = (0 until buttons.childCount).map(buttons::getChildAt)
+        if (o != null && untouched) views[0].requestFocus()
+        else if (had) (views.firstOrNull { it.tag == focused } ?: buttons.focusTarget())?.requestFocus()
+        playable = playable || o != null
+        placed = app.currentFocus.takeIf { untouched && !playable }
     }
 
     private fun mark(change: (UserData) -> UserData, done: String, send: suspend () -> Unit) {
@@ -578,6 +589,7 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
             "正在获取其他服务器的资源…".takeIf { list.isNotEmpty() && loading }).joinToString(" · ")
         val was = listOf(groups, sources, moreLine).firstOrNull { it.hasFocus() }
         val at = was?.findFocus()?.tag
+        val untouched = untouched()
         groups.visibility = View.VISIBLE
         groups.removeAllViews()
         groups.forget()
@@ -599,9 +611,11 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
             if (open) mediaFacts(o)
         }
         if (was != null) (view.findViewWithTag<View>(at ?: "").takeIf { at != null } ?: groups.focusTarget())?.requestFocus()
+        if (untouched) placed = app.currentFocus
     }
 
     private fun sourceCard(o: PlayerSource, on: Boolean) = FocusBox(app, 16f).apply {
+        glows = false
         val s = o.source
         contentDescription = "${PlayerRules.resolution(s)} ${PlayerRules.range(s)} ${o.serverName}${if (on) "，已选择" else ""}"
         addView(app.column {

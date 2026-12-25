@@ -493,7 +493,7 @@ internal sealed partial class ShellWindow
         {
             var record = shell.Engine.Record(id);
             if (record is null) return;
-            Column.Children.Add(Header(EngineTrialSession.NameOf(record), KindNames[record.Kind], 20, 0).View);
+            Column.Children.Add(Header(EngineTrialSession.NameOf(record), KindNames[record.Kind], 20, 24).View);
             _resume = Section("resume");
             _libraries = Section("libraries");
             for (var i = 0; i < 24; i++) _latest.Add(Section($"latest{i}"));

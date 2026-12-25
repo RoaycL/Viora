@@ -296,7 +296,7 @@ internal class RowView(context: Context, title: String, private val shape: Shape
         showInstead(context.row {
             gravity = Gravity.TOP
             for (i in 0..Tv.W / (shape.w + shape.gap)) {
-                val card = if (i == 0) FocusBox(context, shape.radius) else FrameLayout(context)
+                val card = if (i == 0) FocusBox(context, shape.radius).apply { glows = false } else FrameLayout(context)
                 card.background = Tv.round(0x14FFFFFF, shape.radius)
                 addView(card, linear(shape.w, shape.h, start = if (i == 0) leading else shape.gap))
             }

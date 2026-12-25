@@ -420,6 +420,7 @@ internal open class SettingLine(context: Context, title: String, note: String? =
     private val noteView = context.text(18, Tv.TEXT3, lines = 3)
 
     init {
+        glows = false
         line.minimumHeight = 72
         line.setPadding(24, 12, 24, 12)
         line.addView(context.column {

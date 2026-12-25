@@ -62,6 +62,7 @@ internal class SettingsPage(app: EngineTvActivity) : TvPage(app) {
     }
 
     init {
+        view.clipChildren = false
         list.addView(app.text(48, face = Tv.BLACK, value = "设置").apply { letterSpacing = 2f / 48 }, linear(bottom = 40))
         for (s in Section.entries) list.addView(item(s).also { items[s] = it }, linear(FILL, 68, bottom = 10))
         view.addView(list, frame(340, left = Tv.SAFE, top = Tv.PAGE_TOP))

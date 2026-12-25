@@ -160,6 +160,7 @@ internal class SourcesPanel(
     }
 
     private fun card(o: PlayerSource) = FocusBox(context, 14f, zoom = 1.03f).apply {
+        glows = false
         val s = o.source
         val on = isCurrent(o)
         contentDescription = "${PlayerRules.resolution(s)} ${PlayerRules.range(s)} ${o.serverName}${if (on) "，正在播放" else ""}"

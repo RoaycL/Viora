@@ -231,10 +231,10 @@ internal class ServerPage(app: EngineTvActivity, private val id: String) : TvPag
 
     override fun start() {
         val s = browser.record(id) ?: return
-        view.add(app.pageTitle(nameOf(s), kindName(s.kind)))
-        view.add(resume, top = 48, inset = false)
+        view.add(app.pageTitle(nameOf(s), kindName(s.kind)).apply { setPadding(0, 0, 0, 24) })
+        view.add(resume, inset = false)
         resume.visibility = View.GONE
-        view.add(libraries, top = 24, inset = false)
+        view.add(libraries, inset = false)
         load()
     }
 

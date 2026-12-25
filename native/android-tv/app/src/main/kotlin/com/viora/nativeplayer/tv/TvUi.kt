@@ -167,7 +167,7 @@ internal open class FocusBox(
             field = value
             value?.invoke(isFocused)
         }
-    /** A button turns white itself: only the glow is drawn for it. */
+    /** The glow under it; off for see-through boxes, where it would shine through. */
     var glows = true
 
     init {
