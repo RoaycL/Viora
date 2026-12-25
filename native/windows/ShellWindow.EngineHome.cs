@@ -332,7 +332,8 @@ internal sealed partial class ShellWindow
         if (Engine.ServerOf(item) is { } other) await Engine.SwitchTo(other);
         var info = await Engine.Versions(item);
         var source = info.Sources[0];
-        if (info.Sources.Length > 1 && _root.XamlRoot is { } root)
+        Viora.WinUI.Mpv.MpvTrace.Write($"play: {info.Sources.Length} versions");
+        if (info.Sources.Length > 1 && _root.XamlRoot is { } root && Environment.GetEnvironmentVariable("VIORA_SHOTS_DIR") is not { Length: > 0 })
         {
             var list = new ListView { ItemsSource = info.Sources.Select(SourceCaption).ToList(), SelectedIndex = 0 };
             var dialog = new ContentDialog { Title = "选择版本", Content = list, PrimaryButtonText = "播放", CloseButtonText = "取消", XamlRoot = root };
@@ -340,7 +341,9 @@ internal sealed partial class ShellWindow
             source = info.Sources[Math.Max(0, list.SelectedIndex)];
         }
         var playback = await Engine.Open(item, info, source);
+        Viora.WinUI.Mpv.MpvTrace.Write("play: opened");
         var url = await Engine.PlayerUrl(playback);
+        Viora.WinUI.Mpv.MpvTrace.Write("play: address ready");
         var subtitles = new List<Uri>();
         foreach (var subtitle in playback.Subtitles ?? [])
         {
