@@ -30,6 +30,9 @@ internal sealed partial class ShellWindow
             if (_engine is null)
             {
                 _engine = EnginePlaces.NewSession();
+                // The stable app on this PC: its servers, passwords and settings come over at the first start.
+                if (_engine.ImportStableOnce(EngineTrialSession.StablePrefsPath) is { } imported)
+                    DispatcherQueue.TryEnqueue(() => { RefreshPins(); SayOnHome(imported); });
                 Closed += (_, _) => { _engine?.Dispose(); _engine = null; };
             }
             return _engine;

@@ -236,17 +236,29 @@ internal class EngineBrowser(
     /**
      * 从稳定版导入: the takeover package (same application ID as the stable app) inherits the
      * stable app's data folder, so its shared_preferences file sits next to ours. Servers,
-     * settings and play times come over once; existing ones stay. Passwords the stable app kept in
-     * its own encrypted store can't be read: those servers ask for the password at sign-in.
+     * settings and play times come over once; existing ones stay. Passwords, sign-ins and keys come
+     * from [vault], the stable app's credential store; a server without any asks at sign-in.
      * Returns null when there is nothing to import or it was done before.
      */
-    fun importStableOnce(prefs: java.io.File): String? {
+    fun importStableOnce(prefs: java.io.File, vault: () -> Map<String, String> = { emptyMap() }): String? {
         if (store.setting(STABLE_IMPORTED) != null || !prefs.isFile) return null
-        val summary = store.importFlutterPrefs(prefs.readText())
+        val summary = store.importFlutterPrefs(prefs.readText(), vault())
         store.setSetting(STABLE_IMPORTED, "1")
         var moved = 0
-        var missing = 0
+        val signedIn = HashSet<String>()
+        val wanting = HashSet<String>()
         for (secret in summary.secrets) {
+            val value = secret.value
+            val server = secret.serverId
+            if (secret.field == "token") {
+                // Still signed in where the stable app was; a refused token falls back to the password.
+                val user = server?.let(store::server)?.userId
+                if (!value.isNullOrEmpty() && !user.isNullOrEmpty() && savedSession(server) == null) {
+                    keepSession(server, user, value)
+                    signedIn += server
+                }
+                continue
+            }
             val key = when (secret.field) {
                 "password" -> secret.serverId?.let { PW + it }
                 "webdav_password" -> WEBDAV_PASSWORD
@@ -255,14 +267,13 @@ internal class EngineBrowser(
                 "tmdb_api_key" -> EngineSettings.TMDB_KEY
                 "assrt_token" -> EngineSettings.ASSRT_TOKEN
                 "danmaku_servers" -> EngineSettings.DANMAKU_SERVERS
-                else -> null // tokens: a fresh sign-in makes a new one
+                else -> secret.field.takeIf { it.startsWith("segments.") || it.startsWith("ratings.") }
             } ?: continue
-            val value = secret.value
             if (!value.isNullOrEmpty()) {
                 if (secrets.get(key).isNullOrEmpty()) secrets.put(key, value)
                 moved++
-            } else if (secret.field == "password") {
-                missing++
+            } else if (secret.field == "password" && server != null) {
+                wanting += server
             }
         }
         // The sign-in form opens on an imported server, so only its password may be missing.
@@ -272,7 +283,9 @@ internal class EngineBrowser(
         if (summary.playTimes > 0u) parts += "播放时间 ${summary.playTimes} 条"
         if (moved > 0) parts += "$moved 个密码或 Key"
         var text = "已从旧版导入：" + parts.joinToString("，")
-        if (missing > 0) text += "。$missing 台服务器的密码旧版加密存着，登录时再输一次"
+        // Some have no password at all (Plex, or an account without one): being signed in is enough.
+        val missing = (wanting - signedIn).size
+        if (missing > 0) text += "。$missing 台服务器的密码没能读出来，登录时再输一次"
         return text
     }
 

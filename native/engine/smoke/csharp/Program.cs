@@ -85,11 +85,11 @@ try { await account.Item("missing"); Check(false, "missing item"); }
 catch (EngineException.ItemUnavailable) { Check(true, "missing item is ItemUnavailable"); }
 var store = Store.InMemory();
 var prefs = "{\"flutter.viora.config.v1\":\"{\\\"deviceId\\\":\\\"d1\\\",\\\"servers\\\":[{\\\"id\\\":\\\"s\\\",\\\"type\\\":\\\"plex\\\",\\\"name\\\":\\\"家\\\",\\\"lines\\\":[]}]}\"}";
-var imported = store.ImportFlutterPrefs(prefs);
+var imported = store.ImportFlutterPrefs(prefs, new Dictionary<string, string> { ["viora.server.s.token"] = "old-tok" });
 var servers = store.Servers();
 Check(imported.ServersAdded == 1 && servers.Length == 1 && servers[0].Kind == ServerKind.Plex && servers[0].Name == "家"
       && store.DeviceId() == "d1", "store imports old prefs");
-Check(imported.Secrets.Any(x => x.VaultKey == "viora.server.s.token" && x.Value == null), "import names vault keys");
+Check(imported.Secrets.Any(x => x.VaultKey == "viora.server.s.token" && x.Value == "old-tok"), "import takes the old vault's entries");
 try { await account.Item(" "); Check(false, "blank id refused"); }
 catch (EngineException.InvalidArgument e) { Check(e.Message.Contains("id is empty"), "blank id refused before any request: " + e.Message); }
 try { await account.Item("missing"); }

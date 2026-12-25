@@ -306,6 +306,7 @@ try
             "stable app's servers and plain-text secrets come over: " + imported);
         Check(!imported.Contains("old-pw"), "the summary names no secret");
         Check(trial.PinnedServers().Select(s => s.Id).SequenceEqual(["old1"]), "the stable app's rail servers come along, those it no longer has don't");
+        Check(trial.ImportStableOnce(stable) is null, "nothing comes over a second time by itself");
         var first = trial.ServerId!;
         trial.Pin(first, true);
         Check(trial.PinnedServers().Select(s => s.Id).SequenceEqual(["old1", first]), "rail servers keep the order they were put there");
@@ -339,6 +340,44 @@ try
     }
 
     // Search covers every saved server; a title on another one switches over to open it.
+    // The first start beside the stable app, whose passwords are in its sealed credential store.
+    var besides = Path.Combine(dir.FullName, "besides.json");
+    File.WriteAllText(besides, JsonSerializer.Serialize(new Dictionary<string, object>
+    {
+        ["flutter.viora.config.v1"] = JsonSerializer.Serialize(new
+        {
+            servers = new object[]
+            {
+                new { id = "a", type = "emby", name = "A", username = "u", userId = "ua", password = "", lines = new[] { new { id = "l", name = "", url = address } } },
+                new { id = "b", type = "plex", name = "B", username = "", userId = "ub", password = "", lines = Array.Empty<object>() },
+                new { id = "c", type = "emby", name = "C", username = "u", password = "", lines = Array.Empty<object>() },
+            },
+        }),
+        ["flutter.segments.settings.v1"] = "{\"providers\":[{\"id\":\"introdb\",\"base_url\":\"\",\"enabled\":true}],\"defaults_version\":2}",
+    }));
+    var held = new Dictionary<string, string>
+    {
+        ["viora.server.a.password"] = "sealed-pw", ["viora.server.a.token"] = "sealed-tok", ["viora.server.b.token"] = "plex-tok", ["segments.key.introdb"] = "intro-key",
+    };
+    var newVault = new MemoryVault();
+    using (var fresh = new EngineTrialSession(Path.Combine(dir.FullName, "besides.sqlite"), "0.2.0", "CI", newVault))
+    {
+        var said = fresh.ImportStableOnce(besides, held);
+        Check(newVault.Get("pw.a") == "sealed-pw" && newVault.Get("segments.introdb") == "intro-key", "passwords and keys come out of the stable app's vault");
+        Check(newVault.Get("session.a")?.Contains("sealed-tok") == true && newVault.Get("session.b")?.Contains("plex-tok") == true, "sign-ins come along");
+        Check(said?.Contains("服务器 3 台") == true && said.Contains("1 台服务器的密码没能读出来") && !said.Contains("sealed"), "only a server with neither asks again: " + said);
+        Check(fresh.LastServer()?.Address == address, "the app opens on an imported server");
+        Check(fresh.ImportStableOnce(besides, held) is null, "it happens once");
+    }
+    if (OperatingSystem.IsWindows())
+    {
+        var sealedFile = Path.Combine(dir.FullName, StableVault.FileName);
+        File.WriteAllBytes(sealedFile, StableVault.Seal(JsonSerializer.SerializeToUtf8Bytes(held))!);
+        Check(!System.Text.Encoding.UTF8.GetString(File.ReadAllBytes(sealedFile)).Contains("sealed-pw"), "DPAPI sealed the file");
+        Check(StableVault.Read(sealedFile).OrderBy(e => e.Key).SequenceEqual(held.OrderBy(e => e.Key)), "the stable app's sealed file opens for the same user");
+        File.WriteAllBytes(sealedFile, [1, 2, 3]);
+        Check(StableVault.Read(sealedFile).Count == 0, "a file that can't be opened is no error");
+    }
     using (var trial = new EngineTrialSession(Path.Combine(dir.FullName, "multi.sqlite"), "0.2.0", "CI", new MemoryVault()))
     {
         await trial.SignIn(ServerKind.Emby, address2, "bob", "other-pw");

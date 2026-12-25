@@ -214,6 +214,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: viora-tv-engine-debug-apk
@@ -257,16 +260,7 @@ jobs:
             cat tv-shots/files/shots/shots.log || true
             # Upgrade from the latest stable release: install it, open it once (it writes its settings),
             # then install the takeover package over it. Failing here means users could not upgrade.
-            adb install -r -g takeover/stable.apk
-            adb shell monkey -p com.viora.viora -c android.intent.category.LEANBACK_LAUNCHER 1 || adb shell monkey -p com.viora.viora 1 || true
-            sleep 20; adb shell am force-stop com.viora.viora
-            adb logcat -c
-            adb install -r -g takeover/viora-tv-takeover.apk
-            adb shell dumpsys package com.viora.viora | grep -m1 versionCode
-            adb shell monkey -p com.viora.viora -c android.intent.category.LEANBACK_LAUNCHER 1 || adb shell monkey -p com.viora.viora 1
-            sleep 15
-            adb logcat -d -s VioraEngine:I AndroidRuntime:E ActivityTaskManager:I | grep -E 'stable import|EngineTvActivity|FATAL' | tee upgrade.txt || true
-            grep -q 'stable import' upgrade.txt
+            scripts/native/tv-upgrade-check.sh takeover/stable.apk takeover/viora-tv-takeover.apk
             ! grep -q 'FATAL' upgrade.txt
             echo "Upgrade over the stable release: installed and opened on the engine home." >> "$GITHUB_STEP_SUMMARY"
       - name: Upload TV screenshots
@@ -405,12 +399,21 @@ jobs:
       - name: The Release shell starts and stays up
         shell: pwsh
         run: |
+          # As on a PC that has the stable app: its settings file. The new app takes the server over by itself.
+          $data = "$env:LOCALAPPDATA/Viora/engine-trial"
+          Remove-Item -Recurse -Force $data -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force "$env:APPDATA/Viora/Viora" | Out-Null
+          $config = '{"servers":[{"id":"ci1","type":"jellyfin","name":"ci-from-stable","username":"ci","lines":[{"id":"l1","name":"","url":"http://127.0.0.1:9"}]}]}'
+          @{ 'flutter.viora.config.v1' = $config } | ConvertTo-Json | Set-Content -Encoding utf8 "$env:APPDATA/Viora/Viora/shared_preferences.json"
           $p = Start-Process -FilePath "$env:RUNNER_TEMP/viora-windows-release/Viora.Native.Windows.exe" -PassThru
           Start-Sleep -Seconds 20
           if ($p.HasExited) { throw "The Release shell exited early with code $($p.ExitCode)" }
           $p.Refresh()
           Write-Output "Release shell running: '$($p.MainWindowTitle)'"
           Stop-Process -Id $p.Id -Force
+          $p.WaitForExit()
+          $found = Get-ChildItem "$data/engine.sqlite*" | Where-Object { [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($_.FullName)).Contains('ci-from-stable') }
+          if (!$found) { throw "The stable app's server was not imported at the first start" }
       - uses: actions/upload-artifact@v4
         with:
           name: viora-windows-release-with-engine

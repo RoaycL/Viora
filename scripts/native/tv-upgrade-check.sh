@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Installs the takeover package over the stable app on a running emulator and checks that a server
+# comes along with its password, which the stable app keeps sealed in its credential store.
+# Usage: tv-upgrade-check.sh <stable.apk> <takeover.apk>
+set -euo pipefail
+app=com.viora.viora
+prefs=/data/data/$app/shared_prefs
+open() { adb shell monkey -p $app -c android.intent.category.LEANBACK_LAUNCHER 1 || adb shell monkey -p $app 1; }
+
+adb root
+adb wait-for-device
+adb install -r -g "$1"
+open || true
+sleep 15
+adb shell am force-stop $app
+
+# A config as older stable versions wrote it, password in plain text and no device id yet: the stable
+# app seals the password when it starts, so what the takeover package finds is the stable app's own work.
+python3 - <<'PY'
+import html, json
+config = {"servers": [{"id": "ci1", "type": "jellyfin", "name": "CI", "username": "ci", "userId": "u1",
+                       "password": "ci-secret-pw", "token": "ci-secret-token",
+                       "lines": [{"id": "l1", "name": "", "url": "http://127.0.0.1:9"}]}]}
+with open("prefs.xml", "w") as f:
+    f.write("<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n"
+            f'    <string name="flutter.viora.config.v1">{html.escape(json.dumps(config))}</string>\n</map>\n')
+PY
+owner=$(adb shell stat -c %u /data/data/$app | tr -d '\r')
+adb shell mkdir -p $prefs
+adb push prefs.xml $prefs/FlutterSharedPreferences.xml
+adb shell chown -R "$owner:$owner" $prefs
+adb shell restorecon -R /data/data/$app
+open
+sleep 25
+adb shell am force-stop $app
+adb shell ls -l $prefs
+if adb shell cat $prefs/FlutterSharedPreferences.xml | grep -q ci-secret; then
+  echo "The stable app did not move the password to its credential store"; exit 1
+fi
+adb shell grep -c VGhpcyBpcyB0aGUgcHJlZml4 $prefs/FlutterSecureStorage.xml
+
+adb logcat -c
+adb install -r -g "$2"
+adb shell dumpsys package $app | grep -m1 versionCode
+open
+sleep 15
+adb logcat -d -s VioraEngine:V AndroidRuntime:E ActivityTaskManager:I | grep -E 'stable|EngineTvActivity|FATAL' | tee upgrade.txt || true
+# One server, one password (the count of what was sealed), and none that has to be typed again.
+grep -q 'stable import: .*服务器 1 台.* 1 个密码' upgrade.txt
+if grep -qE '没能读出来|stable vault:|FATAL' upgrade.txt; then exit 1; fi
+echo "The server and its password came along."

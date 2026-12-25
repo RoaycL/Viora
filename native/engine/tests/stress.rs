@@ -333,7 +333,7 @@ fn legacy_import_rejects_garbage_without_partial_writes() {
         "[1,2,3]",
         "\u{feff}",
     ] {
-        let r = store.import_flutter_prefs(junk.into());
+        let r = store.import_flutter_prefs(junk.into(), Default::default());
         assert!(r.is_err() || r.unwrap().servers_added == 0, "{junk:?}");
     }
     assert!(store.servers().unwrap().is_empty());

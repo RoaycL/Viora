@@ -1,4 +1,6 @@
 //! Local SQLite store and the one-time import of the stable app's data.
+use std::collections::HashMap;
+
 use serde_json::json;
 use viora_engine::models::ServerKind;
 use viora_engine::store::{account_scope, PendingReport, ServerLine, ServerRecord, Store};
@@ -176,7 +178,9 @@ fn imports_windows_prefs_once() {
     .to_string();
     let store = Store::in_memory().unwrap();
     store.save_server(server("s2")).unwrap();
-    let summary = store.import_flutter_prefs(prefs.clone()).unwrap();
+    let summary = store
+        .import_flutter_prefs(prefs.clone(), HashMap::new())
+        .unwrap();
     assert_eq!((summary.servers_added, summary.servers_skipped), (1, 1));
     assert_eq!((summary.play_times, summary.pending_reports), (2, 1));
     assert_eq!(summary.settings, 4); // playback, webdav, subtitles, device_id
@@ -238,7 +242,7 @@ fn imports_windows_prefs_once() {
         (5000, 1000, Some("p"))
     );
 
-    let again = store.import_flutter_prefs(prefs).unwrap();
+    let again = store.import_flutter_prefs(prefs, HashMap::new()).unwrap();
     assert_eq!(
         (again.servers_added, again.settings, again.pending_reports),
         (0, 0, 0)
@@ -255,10 +259,77 @@ fn imports_android_xml() {
         .replace('<', "&lt;");
     let xml = format!("<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n    <string name=\"flutter.viora.config.v1\">{escaped}</string>\n</map>\n");
     let store = Store::in_memory().unwrap();
-    let summary = store.import_flutter_prefs(xml).unwrap();
+    let summary = store.import_flutter_prefs(xml, HashMap::new()).unwrap();
     assert_eq!(summary.servers_added, 2);
     assert_eq!(store.servers().unwrap()[0].name, "飞牛");
-    assert!(store.import_flutter_prefs("not prefs".into()).is_err());
+    assert!(store
+        .import_flutter_prefs("not prefs".into(), HashMap::new())
+        .is_err());
+}
+
+#[test]
+fn imports_what_the_old_vault_held() {
+    let segments = json!({
+        "providers": [{"id": "theintrodb", "base_url": "", "enabled": true}, {"id": "introdb", "base_url": "", "enabled": false}],
+        "intro": "button", "recap": "button", "credits": "off"
+    });
+    let prefs = json!({
+        "flutter.viora.config.v1": legacy_config(),
+        "flutter.segments.settings.v1": segments.to_string(),
+        "flutter.segments.keys.fallback.v1": json!({"introdb": "fallback-key"}).to_string()
+    });
+    let ratings = json!({
+        "settings": {"providers": [{"id": "omdb", "enabled": true, "baseUrl": ""}], "useProxy": false, "syncKeys": true},
+        "keys": {"omdb": "omdb-key", "trakt": ""}
+    });
+    let vault: HashMap<String, String> = [
+        ("viora.server.s1.password", "s1-pw"),
+        ("viora.server.s1.token", "s1-tok"),
+        ("viora.server.s2.password", "not this one"),
+        ("viora.webdav.password", "nor this"),
+        ("viora.webdav.passphrase", "phrase"),
+        ("viora.opensubtitles.password", ""),
+        ("segments.key.theintrodb", "intro-key"),
+        ("viora.ratings.settings.v1", &ratings.to_string()),
+    ]
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .into();
+    let store = Store::in_memory().unwrap();
+    let summary = store
+        .import_flutter_prefs(prefs.to_string(), vault)
+        .unwrap();
+    let found: Vec<(Option<&str>, &str, Option<&str>)> = summary
+        .secrets
+        .iter()
+        .map(|s| (s.server_id.as_deref(), s.field.as_str(), s.value.as_deref()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (Some("s1"), "password", Some("s1-pw")),
+            (Some("s1"), "token", Some("s1-tok")),
+            // As in the stable app, what is in the config file comes first.
+            (Some("s2"), "password", Some("old-plain")),
+            (Some("s2"), "token", Some("tok")),
+            (None, "webdav_password", Some("dav-pw")),
+            (None, "webdav_passphrase", Some("phrase")),
+            (None, "opensubtitles_password", None),
+            (None, "segments.theintrodb", Some("intro-key")),
+            (None, "segments.introdb", Some("fallback-key")),
+            (None, "ratings.omdb", Some("omdb-key")),
+        ]
+    );
+    let section = |key: &str| -> serde_json::Value {
+        serde_json::from_str(&store.setting(key.into()).unwrap().unwrap()).unwrap()
+    };
+    let saved = section("config.segments");
+    assert_eq!(
+        (&saved["intro"], &saved["recap"], &saved["credits"]),
+        (&json!("auto"), &json!("button"), &json!("off"))
+    );
+    let saved = section("config.ratings");
+    assert_eq!(saved["providers"][0]["enabled"], true);
+    assert!(!saved.to_string().contains("omdb-key"));
 }
 
 #[test]

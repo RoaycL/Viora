@@ -34,7 +34,7 @@ internal sealed partial class ShellWindow
                 more: EngineForm.Small(PlayerIcons.FileUploadOutlined, "导入", "导入配置备份", () => Do(Import)));
             BuildWebDav();
             if (File.Exists(EngineTrialSession.StablePrefsPath))
-                Entry("从稳定版导入", "这台电脑上装过稳定版 Viora：把它的服务器和设置合并过来，密码需要重新输入", null, () => Do(() =>
+                Entry("从稳定版导入", "这台电脑上装过稳定版 Viora：把它的服务器、密码和设置合并过来，已有的不动", null, () => Do(() =>
                 {
                     Say(Engine.ImportStable(EngineTrialSession.StablePrefsPath));
                     shell.RefreshPins();

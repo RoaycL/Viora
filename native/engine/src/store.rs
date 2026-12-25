@@ -2,6 +2,7 @@
 //! play times and unsent stop reports. Passwords and tokens never land here;
 //! they stay in the platform credential store (Windows Credential Manager,
 //! Android Keystore) and are handed to `ServerAccount::restore`.
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
@@ -123,14 +124,15 @@ pub struct PendingReport {
     pub play_session_id: Option<String>,
 }
 
-/// A secret the old app kept. `value` is set only when it sat in the old
-/// config file in plain text (old versions, or a broken keystore); otherwise
-/// the host reads `vault_key` from the old app's credential store itself.
+/// A secret the old app kept. `value` comes from the old config file (old
+/// versions, or a broken keystore) or from the entries of the old app's
+/// credential store the host read; None when neither had it.
 #[derive(Clone, PartialEq, uniffi::Record)]
 pub struct LegacySecret {
     pub server_id: Option<String>,
     /// password | token | webdav_password | webdav_passphrase | opensubtitles_password |
-    /// tmdb_api_key | assrt_token | danmaku_servers (a JSON array; these three have no vault key)
+    /// tmdb_api_key | assrt_token | danmaku_servers (a JSON array; these three have no vault key) |
+    /// segments.<provider> | ratings.<provider> (the name is the key in our vault too)
     pub field: String,
     pub vault_key: String,
     pub value: Option<String>,
@@ -534,8 +536,13 @@ impl Store {
 
     /// Reads the stable app's shared_preferences file (Windows JSON or
     /// Android XML) and copies what is not here yet. The old file is never
-    /// written; running it again adds nothing twice.
-    pub fn import_flutter_prefs(&self, contents: String) -> Result<ImportSummary, Error> {
+    /// written; running it again adds nothing twice. `vault` is what the host
+    /// could read of the old app's credential store (flutter_secure_storage).
+    pub fn import_flutter_prefs(
+        &self,
+        contents: String,
+        vault: HashMap<String, String>,
+    ) -> Result<ImportSummary, Error> {
         let prefs =
             crate::legacy::read_prefs(&contents).ok_or(Error::InvalidResponse(String::new()))?;
         let config: Value = prefs
@@ -560,7 +567,14 @@ impl Store {
                 summary.servers_skipped += 1;
             }
         }
-        for (key, value) in crate::legacy::settings(&config, &mut summary.secrets) {
+        let mut sections = crate::legacy::settings(&config, &mut summary.secrets);
+        sections.extend(crate::legacy::segments(
+            &prefs,
+            &vault,
+            &mut summary.secrets,
+        ));
+        sections.extend(crate::legacy::ratings(&vault, &mut summary.secrets));
+        for (key, value) in sections {
             summary.settings += tx
                 .execute(
                     "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
@@ -594,6 +608,12 @@ impl Store {
             }
         }
         tx.commit().map_err(storage)?;
+        for secret in summary.secrets.iter_mut().filter(|s| s.value.is_none()) {
+            secret.value = vault
+                .get(&secret.vault_key)
+                .filter(|v| !v.is_empty())
+                .cloned();
+        }
         Ok(summary)
     }
 }

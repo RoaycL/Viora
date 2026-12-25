@@ -216,6 +216,77 @@ pub fn settings(config: &Value, secrets: &mut Vec<LegacySecret>) -> Vec<(String,
     out
 }
 
+/// 片头片尾: the settings are a preference, each key an entry of the vault (or,
+/// where the vault did not work, one more preference).
+pub fn segments(
+    prefs: &HashMap<String, String>,
+    vault: &HashMap<String, String>,
+    secrets: &mut Vec<LegacySecret>,
+) -> Option<(String, String)> {
+    let mut settings: Value = serde_json::from_str(prefs.get("segments.settings.v1")?).ok()?;
+    let fields = settings.as_object_mut()?;
+    // Version 1 saved its default, a button; the stable app turns that into skipping too.
+    if fields
+        .get("defaults_version")
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        < 2
+    {
+        for part in ["intro", "credits"] {
+            if fields.get(part).and_then(Value::as_str) == Some("button") {
+                fields.insert(part.to_owned(), "auto".into());
+            }
+        }
+        fields.insert("defaults_version".to_owned(), 2.into());
+    }
+    let fallback: Value = prefs
+        .get("segments.keys.fallback.v1")
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(Value::Null);
+    for id in provider_ids(&settings) {
+        let vault_key = format!("segments.key.{id}");
+        let value = vault.get(&vault_key).cloned().filter(|v| !v.is_empty());
+        if let Some(value) = value.or_else(|| json_str(&fallback[&id])) {
+            secrets.push(LegacySecret {
+                server_id: None,
+                field: format!("segments.{id}"),
+                vault_key,
+                value: Some(value),
+            });
+        }
+    }
+    Some(("config.segments".to_owned(), settings.to_string()))
+}
+
+/// 外部评分: settings and keys are one entry of the vault.
+pub fn ratings(
+    vault: &HashMap<String, String>,
+    secrets: &mut Vec<LegacySecret>,
+) -> Option<(String, String)> {
+    const KEY: &str = "viora.ratings.settings.v1";
+    let saved: Value = serde_json::from_str(vault.get(KEY)?).ok()?;
+    let settings = saved.get("settings").filter(|s| s.is_object())?;
+    for id in provider_ids(settings) {
+        if let Some(value) = json_str(&saved["keys"][&id]) {
+            secrets.push(LegacySecret {
+                server_id: None,
+                field: format!("ratings.{id}"),
+                vault_key: KEY.to_owned(),
+                value: Some(value),
+            });
+        }
+    }
+    Some(("config.ratings".to_owned(), settings.to_string()))
+}
+
+fn provider_ids(settings: &Value) -> Vec<String> {
+    let list = settings["providers"].as_array();
+    list.into_iter()
+        .flatten()
+        .filter_map(|p| json_str(&p["id"]))
+        .collect()
+}
+
 pub fn pending_report(j: &Value) -> Option<PendingReport> {
     Some(PendingReport {
         server_id: j["serverId"].as_str().unwrap_or_default().to_owned(),

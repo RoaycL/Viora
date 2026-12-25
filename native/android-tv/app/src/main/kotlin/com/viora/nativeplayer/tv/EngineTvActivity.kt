@@ -114,9 +114,9 @@ class EngineTvActivity : ComponentActivity() {
         browser = TvEngine.of(this)
         Backdrop.fades = !browser.local(SettingsPage.LITE, true)
         // Installed over the stable app (same package): its settings file is in our data folder.
-        val imported = runCatching { browser.importStableOnce(File(dataDir, "shared_prefs/FlutterSharedPreferences.xml")) }
+        val imported = runCatching { browser.importStableOnce(File(dataDir, "shared_prefs/FlutterSharedPreferences.xml")) { StableVault.read(this) } }
             .onFailure { Log.w("VioraEngine", "stable import: ${it.javaClass.simpleName}") }.getOrNull()
-        Log.i("VioraEngine", "stable import: ${if (imported != null) "done" else "nothing to do"}")
+        Log.i("VioraEngine", "stable import: ${imported ?: "nothing to do"}")
         images = PosterLoader(this, scope, { _, _ -> null })
         pool = CardPool(images)
         cards = CardMaker(this)

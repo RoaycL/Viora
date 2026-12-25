@@ -173,19 +173,47 @@ internal sealed partial class EngineTrialSession : IDisposable
     public static string StablePrefsPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Viora", "Viora", "shared_preferences.json");
 
+    private const string StableImportedKey = "stable.imported";
+
+    /// <summary>The first start on a PC with the stable app: everything comes over by itself, once. Null when there is nothing to say.</summary>
+    public string? ImportStableOnce(string path, IReadOnlyDictionary<string, string>? vault = null)
+    {
+        if (_store.Setting(StableImportedKey) is not null || !File.Exists(path)) return null;
+        // Done or not, it is not tried at every start: 设置 has it too.
+        _store.SetSetting(StableImportedKey, "1");
+        try { return Import(path, vault, out var some) is { } text && some ? text : null; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or EngineException) { return null; }
+    }
+
     /// <summary>
-    /// Imports servers, settings, play times and unsent reports (existing ones stay), and moves
-    /// the secrets that sat in the file in plain text into the vault. Secrets the stable app kept
-    /// in its own encrypted store can't be read here: those servers ask for the password again.
+    /// Imports servers, settings, play times and unsent reports (existing ones stay), and moves the
+    /// passwords, sign-ins and keys into the vault: from the file, or from the stable app's
+    /// credential store beside it. A server without any asks for the password.
     /// </summary>
-    public string ImportStable(string path)
+    public string ImportStable(string path, IReadOnlyDictionary<string, string>? vault = null) => Import(path, vault, out _);
+
+    private string Import(string path, IReadOnlyDictionary<string, string>? vault, out bool some)
     {
         var prefs = File.ReadAllText(path);
-        var summary = _store.ImportFlutterPrefs(prefs);
+        vault ??= StableVault.Read(Path.Combine(Path.GetDirectoryName(path)!, StableVault.FileName));
+        var summary = _store.ImportFlutterPrefs(prefs, new Dictionary<string, string>(vault));
+        _store.SetSetting(StableImportedKey, "1");
         ImportPins(prefs);
-        int moved = 0, missing = 0;
+        var moved = 0;
+        HashSet<string> signedIn = [], wanting = [];
         foreach (var secret in summary.Secrets)
         {
+            if (secret.Field == "token")
+            {
+                // Still signed in where the stable app was; a refused token falls back to the password.
+                if (secret is { ServerId: { } server, Value: { Length: > 0 } token } && _store.Server(server)?.UserId is { Length: > 0 } user
+                    && SavedSession(server) is null)
+                {
+                    _secrets.Put(SessionKey + server, JsonSerializer.Serialize(new { userId = user, token }));
+                    signedIn.Add(server);
+                }
+                continue;
+            }
             var key = secret.Field switch
             {
                 "password" when secret.ServerId is { } id => Pw + id,
@@ -195,7 +223,8 @@ internal sealed partial class EngineTrialSession : IDisposable
                 "tmdb_api_key" => EngineSettings.TmdbKey,
                 "assrt_token" => EngineSettings.AssrtToken,
                 "danmaku_servers" => EngineSettings.DanmakuServers,
-                _ => null, // tokens: a fresh sign-in makes a new one
+                { } own when own.StartsWith("segments.", StringComparison.Ordinal) || own.StartsWith("ratings.", StringComparison.Ordinal) => own,
+                _ => null,
             };
             if (key is null) continue;
             if (secret.Value is { Length: > 0 } value)
@@ -203,15 +232,20 @@ internal sealed partial class EngineTrialSession : IDisposable
                 if (string.IsNullOrEmpty(_secrets.Get(key))) _secrets.Put(key, value);
                 moved++;
             }
-            else if (secret.Field == "password") missing++;
+            else if (secret is { Field: "password", ServerId: { } id }) wanting.Add(id);
         }
+        // The app opens on an imported server.
+        if (_store.Setting(LastServerKey) is null && _store.Servers().FirstOrDefault() is { } first) _store.SetSetting(LastServerKey, first.Id);
+        some = summary.ServersAdded + summary.Settings + summary.PlayTimes > 0;
         var parts = new List<string> { $"服务器 {summary.ServersAdded} 台" };
         if (summary.ServersSkipped > 0) parts.Add($"已有的 {summary.ServersSkipped} 台没动");
         parts.Add($"设置 {summary.Settings} 项");
         if (summary.PlayTimes > 0) parts.Add($"播放时间 {summary.PlayTimes} 条");
         if (moved > 0) parts.Add($"{moved} 个密码或 Key 已存进凭据管理器");
-        var text = "已导入：" + string.Join("，", parts);
-        if (missing > 0) text += $"。稳定版把 {missing} 台服务器的密码加密存着，这里读不到，登录时再输一次";
+        var text = "已从稳定版导入：" + string.Join("，", parts);
+        // Some have no password at all (Plex, or an account without one): being signed in is enough.
+        wanting.ExceptWith(signedIn);
+        if (wanting.Count > 0) text += $"。{wanting.Count} 台服务器的密码没能读出来，登录时再输一次";
         return text;
     }
 
