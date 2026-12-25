@@ -214,9 +214,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: viora-tv-engine-debug-apk
@@ -225,10 +222,6 @@ jobs:
         with:
           name: viora-tv-android-test-apk
           path: apk
-      - uses: actions/download-artifact@v4
-        with:
-          name: viora-tv-takeover-apk
-          path: takeover
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -258,11 +251,6 @@ jobs:
             for i in $(seq 1 36); do sleep 5; adb shell run-as com.viora.nativeplayer.tv cat files/shots/shots.log 2>/dev/null | grep -q -E ' player done$' && break; done; (adb exec-out run-as com.viora.nativeplayer.tv tar -cf - files/shots | tar -xf - -C tv-shots) || true
             adb logcat -d -s VioraEngine:I AndroidRuntime:E ActivityTaskManager:I | tail -80 || true
             cat tv-shots/files/shots/shots.log || true
-            # Upgrade from the latest stable release: install it, open it once (it writes its settings),
-            # then install the takeover package over it. Failing here means users could not upgrade.
-            scripts/native/tv-upgrade-check.sh takeover/stable.apk takeover/viora-tv-takeover.apk
-            ! grep -q 'FATAL' upgrade.txt
-            echo "Upgrade over the stable release: installed and opened on the engine home." >> "$GITHUB_STEP_SUMMARY"
       - name: Upload TV screenshots
         if: always()
         uses: actions/upload-artifact@v4
@@ -270,6 +258,35 @@ jobs:
           name: viora-tv-shots
           path: tv-shots/files/shots
           if-no-files-found: ignore
+
+  tv-upgrade:
+    # Upgrade from the latest stable release, with a server and its password in it, to the takeover
+    # package. Failing here means users could not upgrade, or would have to type passwords again.
+    # Not the Android TV image: that one has no root, which putting a server in place needs.
+    needs: android-tv
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: viora-tv-takeover-apk
+          path: takeover
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install stable, let it seal a password, install the takeover package over it
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
+          script: scripts/native/tv-upgrade-check.sh takeover/stable.apk takeover/viora-tv-takeover.apk
 
   windows-trial:
     # Media servers on the engine in the WinUI app: engine DLL + C# bindings compiled

@@ -9,6 +9,8 @@ open() { adb shell monkey -p $app -c android.intent.category.LEANBACK_LAUNCHER 1
 
 adb root
 adb wait-for-device
+sleep 2
+test "$(adb shell id -u | tr -d '\r')" = 0 || { echo "This emulator image has no root"; exit 1; }
 adb install -r -g "$1"
 open || true
 sleep 15
@@ -48,4 +50,4 @@ adb logcat -d -s VioraEngine:V AndroidRuntime:E ActivityTaskManager:I | grep -E 
 # One server, one password (the count of what was sealed), and none that has to be typed again.
 grep -q 'stable import: .*服务器 1 台.* 1 个密码' upgrade.txt
 if grep -qE '没能读出来|stable vault:|FATAL' upgrade.txt; then exit 1; fi
-echo "The server and its password came along."
+echo "Upgrade over the stable release: the server and its password came along." | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
