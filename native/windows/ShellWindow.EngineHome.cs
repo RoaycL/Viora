@@ -283,12 +283,32 @@ internal sealed partial class ShellWindow
             var (_, lines) = await Engine.Detail(item);
             facts.Text = lines.FirstOrDefault() ?? "";
             int at = below.Children.IndexOf(facts);
-            foreach (var line in lines.Skip(1)) below.Children.Insert(++at, Paragraph(line));
+            // The cast gets its own row of photos below (演职员), as on the stable detail page.
+            foreach (var line in lines.Skip(1).Where(l => !l.StartsWith("演员："))) below.Children.Insert(++at, Paragraph(line));
         }
         catch (Exception e)
         {
             facts.Text = EngineTrialSession.Describe(e);
         }
+        try
+        {
+            var (cast, similar) = await Engine.DetailRows(item);
+            if (!below.IsLoaded && below.Parent is null) return;
+            if (cast.Length > 0)
+            {
+                var buttons = cast.Select(PersonButton).ToList();
+                foreach (var b in buttons) b.Click += (_, _) => ClosePopulatedDetail();
+                below.Children.Add(TmdbRow("演职员", buttons));
+            }
+            if (similar.Count > 0)
+            {
+                var buttons = similar.Select(t => (Tile: t, Button: TileButton(t))).ToList();
+                foreach (var (tile, b) in buttons)
+                    b.Click += (_, _) => { ClosePopulatedDetail(); OpenEngineDetail(tile, Brush(0xFF172336)); };
+                below.Children.Add(TmdbRow("相似推荐", buttons.Select(x => x.Button)));
+            }
+        }
+        catch (Exception e) { System.Diagnostics.Debug.WriteLine($"detail rows: {e.GetType().Name}"); }
     }
 
     private TextBlock Paragraph(string text) => new()

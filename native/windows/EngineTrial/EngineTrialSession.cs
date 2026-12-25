@@ -1056,6 +1056,19 @@ internal sealed class EngineTrialSession : IDisposable
         return (Caption(item), lines);
     }
 
+    /// <summary>TMDB cast (with photos) and 相似推荐 for the detail page's rows; empty without TMDB.</summary>
+    public async Task<(TmdbPerson[] Cast, List<HomeTile> Similar)> DetailRows(MediaItem item)
+    {
+        var config = TmdbSettingsForEngine();
+        if (!long.TryParse(item.TmdbId, out var tmdbId) || item.Kind == ItemKind.Episode || !VioraEngineMethods.TmdbEnabled(config))
+            return ([], []);
+        using var tmdb = new TmdbClient(_store, _identity, config);
+        var d = await tmdb.Title(item.Kind == ItemKind.Series, tmdbId);
+        var similar = new List<HomeTile>();
+        foreach (var card in d.Recommendations) similar.Add(new HomeTile.Card(card, await OnServer(card)));
+        return (d.Cast, similar);
+    }
+
     private async Task<List<string>> Ratings(MediaItem item)
     {
         RatingKind? kind = item.Kind switch
