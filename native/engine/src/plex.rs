@@ -931,6 +931,7 @@ fn parse_item(j: &Value) -> Option<MediaItem> {
             position_ms: offset,
             played,
             favorite: false,
+            last_played_ms: j["lastViewedAt"].as_i64().map(|s| s * 1000),
         }),
         series_id: json_str(if kind == ItemKind::Season {
             &j["parentRatingKey"]

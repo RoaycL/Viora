@@ -313,6 +313,60 @@ try
         Check((await trial.Search("movie")) is [{ Id: "m1" } back] && trial.ServerOf(back) == first, "the first server's index is kept");
     }
 
+    // 资源库 and the pages over every server.
+    var twoVault = new MemoryVault();
+    using (var trial = new EngineTrialSession(Path.Combine(dir.FullName, "servers.sqlite"), "0.2.0", "CI", twoVault))
+    {
+        async Task Refused(ServerDraft draft, string why)
+        {
+            try { await trial.SaveServer(draft); Check(false, why); }
+            catch (FormException e) { Check(EngineTrialSession.Describe(e) == e.Message && trial.Servers().Length == 0, why + ": " + e.Message); }
+        }
+        var blank = trial.Draft(null);
+        await Refused(blank, "a form without an address is not saved");
+        await Refused(blank with { Lines = [("", "127.0.0.1:1")], Username = "alice" }, "an address nobody answers is not saved");
+        await Refused(blank with { Lines = [("", "emby.example.com")], Username = "alice", Proxied = true }, "a proxied line needs the proxy's address");
+        try { await trial.SaveServer(blank with { Lines = [("", $"127.0.0.1:{port}")], Username = "alice", Password = "nope" }); Check(false, "wrong password in the form"); }
+        catch (EngineException.AuthRejected) { Check(trial.Servers().Length == 0, "a wrong password saves nothing"); }
+
+        Check(ServerDraft.Split([("家", "内网 | 10.0.0.2:8096\nhttps://a.example.com; b.example.com"), ("备用", " c.example.com ")])
+            .SequenceEqual([("内网", "10.0.0.2:8096"), ("", "https://a.example.com"), ("", "b.example.com"), ("备用", "c.example.com")]), "pasted lines come apart");
+        Check(ServerDraft.SchemeIn("https://a.example.com") == true && ServerDraft.SchemeIn("内网 | http://nas") == false && ServerDraft.SchemeIn("a.example.com") is null, "a pasted protocol sets the switch");
+        var a = await trial.SaveServer(blank with { Lines = [("内网", $"127.0.0.1:{port}"), ("", "127.0.0.1:1")], Username = "alice", Password = "secret-pw" });
+        Check(a is { Name: "loopback", Lines: [{ Name: "内网", LatencyMs: not null }, { Name: "线路 2", LatencyMs: null }] } && trial.ServerId == a.Id, "the form saves, names the server and signs in");
+        var b = await trial.SaveServer(blank with { Name = "第二台", Lines = [("", $"http://127.0.0.1:{port2}/")], Username = "bob", Password = "other-pw", Adult = true });
+        Check(trial.ServerId == a.Id && (await trial.LibrariesOf(b.Id)) is [{ Name: "纪录片" }], "a second server opens beside the current one");
+        lock (seen) seen.Clear();
+        var edited = await trial.SaveServer(trial.Draft(a.Id) with { Name = "客厅" });
+        lock (seen) Check(edited.Name == "客厅" && edited.Id == a.Id && edited.Lines[0].Id == a.Lines[0].Id && !seen.Contains("POST /emby/Users/AuthenticateByName"), "an edit keeps the server, its lines and the sign-in");
+
+        trial.Move(a.Id, 1);
+        Check(trial.Servers().Select(s => s.Id).SequenceEqual([b.Id, a.Id]), "a card moves back");
+        trial.MoveTo(a.Id, b.Id);
+        Check(trial.Servers().Select(s => s.Id).SequenceEqual([a.Id, b.Id]), "a card dropped on another takes its place");
+        await trial.SyncAgain(a.Id);
+        Check(await trial.Probe(a.Id) is { MovieCount: 1, SeriesCount: 0 } && !trial.Offline(a.Id), "speed test and counts");
+        await trial.UseLine(a.Id, a.Lines[0].Id);
+        Check(trial.Record(a.Id)?.ActiveLineId == a.Lines[0].Id && (await trial.LibrariesOf(a.Id)).Length == 1, "a picked line is used at once");
+        await trial.SignInAgain(b.Id);
+
+        var parts = 0;
+        var (resume, played, missed) = await trial.HistoryEverywhere((_, _) => parts++);
+        Check(resume is [{ Item.Id: "m1" }] && played.Count == 0 && missed is ["第二台"] && parts == 1, "history: one server failing hides nothing and is named");
+        trial.RememberSearch("one"); trial.RememberSearch("two"); trial.RememberSearch("ONE");
+        Check(trial.RecentSearches().SequenceEqual(["ONE", "two"]), "recent searches, each once");
+        var found = await trial.SearchEverywhere("planet");
+        Check(found is [{ Copies: [var copy] }] && copy.ServerId == b.Id, "search names the server of each copy");
+        trial.Settings.EnableParental(12, "1234", false);
+        Check(trial.VisibleServers().Select(s => s.Id).SequenceEqual([a.Id]) && (await trial.SearchEverywhere("planet")).Count == 0, "kids mode hides an R18 server and its titles");
+        trial.Settings.DisableParental("1234");
+
+        trial.RemoveServer(a.Id);
+        Check(trial.Servers() is [var left] && left.Id == b.Id && twoVault.Get("pw." + a.Id) is null && twoVault.Get("session." + a.Id) is null && trial.LastServer()?.Username == "bob",
+            "a removed server leaves nothing behind");
+        Check((await trial.SearchEverywhere("planet")).Count == 1, "the server that is left signs in by itself");
+    }
+
     // 局域网: one device sends its servers to another that has 接收配置 open.
     using (var sender = new EngineTrialSession(Path.Combine(dir.FullName, "lan-a.sqlite"), "0.2.0", "A", new MemoryVault()))
     using (var box = new EngineTrialSession(Path.Combine(dir.FullName, "lan-b.sqlite"), "0.2.0", "B", new MemoryVault()))

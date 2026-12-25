@@ -202,7 +202,7 @@ internal sealed class EngineDetailSurface : EngineRowsPage
 
     public void Actions(IEnumerable<DetailButton> buttons)
     {
-        Put(Buttons("buttons", buttons.Select(b => (b.Key, b.Round && b.Run is { } run ? Round(b.Name, b.Icon!, run) : Pill(b.Name, b.Icon, b.Run, b.Large))), toTop: true), _buttons);
+        Put(Buttons("buttons", buttons.Select(b => (b.Key, (Control)(b.Round && b.Run is { } run ? Round(b.Name, b.Icon!, run) : Pill(b.Name, b.Icon, b.Run, b.Large)))), toTop: true), _buttons);
         Order("buttons", "seasons", "episodes", "groups", "sources", "more", "cast", "similar");
     }
 
@@ -213,7 +213,7 @@ internal sealed class EngineDetailSurface : EngineRowsPage
         if (seasons.Count < 2) { Set("seasons", null); return; }
         if (seasons.Count <= 6)
         {
-            Set("seasons", Buttons("seasons", seasons.Select(s => ($"{s.Number}", Chip(s.Name, s.Number == chosen, () => pick(s.Number)))), gap: 12));
+            Set("seasons", Buttons("seasons", seasons.Select(s => ($"{s.Number}", (Control)Chip(s.Name, s.Number == chosen, () => pick(s.Number)))), gap: 12));
             return;
         }
         // Many seasons: one button that opens the list.
@@ -289,7 +289,7 @@ internal sealed class EngineDetailSurface : EngineRowsPage
         chosen ??= options[0];
         var group = _group is { } g0 && groups.Contains(g0) ? g0 : PlayerRules.ResolutionGroup(chosen.Source);
         void Again() => Sources(options, chosen, loading, caption, empty, choose, play);
-        Set("groups", Buttons("groups", groups.Select(g => (g, Chip($"{g} · {options.Count(o => PlayerRules.ResolutionGroup(o.Source) == g)}", g == group,
+        Set("groups", Buttons("groups", groups.Select(g => (g, (Control)Chip($"{g} · {options.Count(o => PlayerRules.ResolutionGroup(o.Source) == g)}", g == group,
             () => { _group = g; Again(); }))), gap: 12));
         Set("sources", Cards("sources", new MediaRow("", MediaCardShape.Source, options.Where(o => PlayerRules.ResolutionGroup(o.Source) == group).Select(o =>
         {

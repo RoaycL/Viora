@@ -80,6 +80,10 @@ pub struct UserData {
     pub position_ms: i64,
     pub played: bool,
     pub favorite: bool,
+    /// When it was last watched on that server (ms since epoch), if the server says.
+    #[serde(default)]
+    #[uniffi(default = None)]
+    pub last_played_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, uniffi::Record)]

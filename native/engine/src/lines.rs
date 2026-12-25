@@ -16,11 +16,33 @@ use crate::store::{ServerLine, ServerRecord};
 use crate::tmdb::proxify;
 use crate::{ClientIdentity, Error};
 
-/// The address to give `ServerAccount::new` for this line.
+/// A host on the local network: private IPv4, localhost, `.local` / `.lan` / `.home`,
+/// or a bare name such as `nas`. The outside reverse proxy can't reach these.
+#[uniffi::export]
+pub fn is_lan_host(host: String) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    if h == "localhost" || [".local", ".lan", ".home"].iter().any(|s| h.ends_with(s)) {
+        return true;
+    }
+    let bare = h.trim_start_matches('[').trim_end_matches(']');
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        Ok(std::net::IpAddr::V6(ip)) => {
+            ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+        }
+        Err(_) => !h.contains('.'),
+    }
+}
+
+/// The address to give `ServerAccount::new` for this line. A line marked for the
+/// reverse proxy goes direct when its host is on the local network.
 #[uniffi::export]
 pub fn line_address(line: ServerLine, proxy_base: String) -> Result<String, Error> {
     let url = crate::net::base_url(&line.url)?;
-    if !line.proxied {
+    if !line.proxied || is_lan_host(url.host_str().unwrap_or_default().to_owned()) {
         return Ok(url.to_string().trim_end_matches('/').to_owned());
     }
     if proxy_base.trim().is_empty() {
@@ -188,6 +210,28 @@ mod tests {
             .unwrap(),
             "http://192.168.1.2:8096"
         );
-        assert!(line_address(line("a", "https://e", true, None), String::new()).is_err());
+        assert!(line_address(line("a", "https://e.example", true, None), String::new()).is_err());
+    }
+
+    #[test]
+    fn local_addresses_skip_the_proxy() {
+        for host in [
+            "192.168.1.2",
+            "10.0.0.9",
+            "172.20.0.1",
+            "nas",
+            "nas.local",
+            "[fd00::1]",
+        ] {
+            assert!(is_lan_host(host.into()), "{host}");
+            let url = format!("http://{host}:8096");
+            assert_eq!(
+                line_address(line("a", &url, true, None), "https://p.example".into()).unwrap(),
+                url
+            );
+        }
+        for host in ["172.32.0.1", "8.8.8.8", "emby.example.com", ""] {
+            assert!(!is_lan_host(host.into()), "{host}");
+        }
     }
 }

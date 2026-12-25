@@ -176,7 +176,7 @@ internal sealed partial class EngineTrialSession : IDisposable
         }
         catch (JsonException) { }
         var probed = await VioraEngineMethods.ProbeLines(
-            new LineProbe(record.Kind, record.Username, record.Lines, Settings.ProxyBase, userId, token, 4000), _identity);
+            new LineProbe(record.Kind, record.Username, record.Lines, Settings.ProxyBase, userId, token, 4000), IdentityFor(record));
         var updated = record with { Lines = probed };
         _store.SaveServer(updated);
         return (updated, probed);
@@ -494,7 +494,7 @@ internal sealed partial class EngineTrialSession : IDisposable
         catch (JsonException) { }
         if (!string.IsNullOrEmpty(userId) && !string.IsNullOrEmpty(token))
         {
-            var next = new ServerAccount(record.Kind, address, record.Username, _identity);
+            var next = new ServerAccount(record.Kind, address, record.Username, IdentityFor(record));
             try
             {
                 await next.Restore(userId, token);
@@ -750,8 +750,10 @@ internal sealed partial class EngineTrialSession : IDisposable
     /// <summary>A library's own picture (the server page's wide cards); the server sizes it like a poster.</summary>
     public async Task<PlaybackRequest?> LibraryImageRequest(MediaLibrary library, uint width) =>
         _account is null || string.IsNullOrEmpty(library.PrimaryImageTag) ? null
-            : await _account.ImageRequest(new MediaItem(library.Id, library.Name, null, ItemKind.Other, null, [], null, null, null, null,
-                null, null, null, null, library.PrimaryImageTag, null, null, null, null, null, null, null, null), width);
+            : await _account.ImageRequest(LibraryAsItem(library), width);
+
+    private static MediaItem LibraryAsItem(MediaLibrary library) => new(library.Id, library.Name, null, ItemKind.Other, null, [], null, null, null, null,
+        null, null, null, null, library.PrimaryImageTag, null, null, null, null, null, null, null, null);
 
     /// <summary>The wide backdrop of a server title, sized on the server.</summary>
     public async Task<PlaybackRequest?> BackdropRequest(MediaItem item, uint width)
@@ -816,7 +818,7 @@ internal sealed partial class EngineTrialSession : IDisposable
         if (address.Length == 0) return null;
         if (SavedSession(record.Id) is { } saved)
         {
-            var next = new ServerAccount(record.Kind, address, record.Username, _identity);
+            var next = new ServerAccount(record.Kind, address, record.Username, IdentityFor(record));
             try
             {
                 await next.Restore(saved.UserId, saved.Token);
@@ -826,7 +828,7 @@ internal sealed partial class EngineTrialSession : IDisposable
             catch (Exception) { next.Dispose(); }
         }
         if (_secrets.Get(Pw + record.Id) is not { } password) return null;
-        var fresh = new ServerAccount(record.Kind, address, record.Username, _identity);
+        var fresh = new ServerAccount(record.Kind, address, record.Username, IdentityFor(record));
         try
         {
             var session = await fresh.Login(password);
@@ -850,15 +852,8 @@ internal sealed partial class EngineTrialSession : IDisposable
     /// </summary>
     private async Task PrepareOtherServers()
     {
-        var missed = new List<string>();
         var records = _store.Servers().Where(r => r.IndexEnabled && r.Aggregate && r.Id != ServerId).ToArray();
-        var opening = records.Where(r => !_others.ContainsKey(r.Id))
-            .Select(async r => (Record: r, Side: await WithTimeout(OpenSide(r), SideTimeout))).ToArray();
-        foreach (var (record, side) in await Task.WhenAll(opening))
-        {
-            if (side is { } opened) _others[record.Id] = opened;
-            else missed.Add(record.Name.Length > 0 ? record.Name : record.Username);
-        }
+        var missed = await SignInOthers(records);
         var scopes = IndexScopes();
         _store.BindIndexAccounts(scopes);
         var syncing = records.Where(r => _others.ContainsKey(r.Id) && scopes.ContainsKey(r.Id)).Select(async record =>
@@ -1100,7 +1095,15 @@ internal sealed partial class EngineTrialSession : IDisposable
 
     public Task Report(ReportKind kind, TrialPlayback playback, long positionMs, bool paused) =>
         playback.Offline ? Task.CompletedTask
-            : Account.Report(kind, playback.Source, Math.Max(0, positionMs), playback.PlaySessionId, paused);
+            : Reported(kind, playback, positionMs, paused);
+
+    private Task Reported(ReportKind kind, TrialPlayback playback, long positionMs, bool paused)
+    {
+        // The server may not say when a title was watched (fnOS): this device's own time fills in.
+        if (kind != ReportKind.Progress && ServerId is { } here)
+            _store.RecordPlayed(Scope(here), playback.Item.Id, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        return Account.Report(kind, playback.Source, Math.Max(0, positionMs), playback.PlaySessionId, paused);
+    }
 
     public void SignOut()
     {
@@ -1108,6 +1111,7 @@ internal sealed partial class EngineTrialSession : IDisposable
         _account = null;
         foreach (var side in _others.Values) side.Account.Dispose();
         _others.Clear();
+        _opening.Clear();
         _itemServer.Clear();
         ServerId = null;
         _userId = null;
@@ -1169,6 +1173,7 @@ internal sealed partial class EngineTrialSession : IDisposable
         EngineException.Unsupported e => $"这个服务器不支持：{e.Message}",
         EngineException.ServerException e => $"服务器出错：{e.Message}",
         EngineException e => $"出错了：{e.GetType().Name} {e.Message}",
+        FormException => failure.Message,
         _ => $"出错了：{failure.Message}",
     };
 }

@@ -1158,6 +1158,10 @@ fn parse_item(raw: RawItem) -> Option<MediaItem> {
             position_ms: ticks_to_ms(u.playback_position_ticks).unwrap_or(0),
             played: u.played.unwrap_or(false),
             favorite: u.is_favorite.unwrap_or(false),
+            last_played_ms: u
+                .last_played_date
+                .as_deref()
+                .and_then(crate::time::parse_iso_ms),
         }),
         original_title: raw.original_title.filter(|s| !s.is_empty()),
         genres: raw.genres.unwrap_or_default(),
@@ -1228,6 +1232,7 @@ struct RawUserData {
     playback_position_ticks: Option<f64>,
     played: Option<bool>,
     is_favorite: Option<bool>,
+    last_played_date: Option<String>,
 }
 
 #[derive(Deserialize)]

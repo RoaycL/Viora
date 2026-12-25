@@ -119,17 +119,22 @@ internal static class PlayerRules
     }.Where(s => s.Length > 0));
 
     /// <summary>One card a series in 继续观看: its newest.</summary>
-    public static IReadOnlyList<MediaItem> OncePerTitle(IEnumerable<MediaItem> items)
+    public static IReadOnlyList<MediaItem> OncePerTitle(IEnumerable<MediaItem> items) => Once(items, i => i);
+
+    public static IReadOnlyList<ServerItem> OncePerTitle(IEnumerable<ServerItem> items) => Once(items, i => i.Item);
+
+    private static List<T> Once<T>(IEnumerable<T> items, Func<T, MediaItem> of)
     {
         var seen = new HashSet<string>();
-        return items.Where(i => seen.Add(i.Kind == ItemKind.Episode ? "ep:" + (i.SeriesName ?? i.SeriesId) : i.TmdbId is { } t ? $"{i.Kind}:{t}" : $"{i.Kind}:{i.Name}:{i.Year}")).ToList();
+        return items.Where(x => of(x) is var i && seen.Add(i.Kind == ItemKind.Episode ? "ep:" + (i.SeriesName ?? i.SeriesId) : i.TmdbId is { } t ? $"{i.Kind}:{t}" : $"{i.Kind}:{i.Name}:{i.Year}")).ToList();
     }
 
     /// <summary>Where a series goes on: the last episode begun, or the one after the last one finished. Null when nothing was watched.</summary>
     public static MediaItem? StartEpisode(IReadOnlyList<MediaItem> episodes)
     {
         var last = episodes.Where(e => e is { SeasonNumber: > 0, EpisodeNumber: not null } && e.UserData is { } d && (d.Played || d.PositionMs > 0))
-            .MaxBy(e => e.SeasonNumber!.Value * 10000 + e.EpisodeNumber!.Value);
+            // By when it was watched where the server says so, else by how far along the series it is.
+            .OrderByDescending(e => e.UserData!.LastPlayedMs ?? 0).ThenByDescending(e => e.SeasonNumber!.Value * 10000 + e.EpisodeNumber!.Value).FirstOrDefault();
         if (last is null || last.UserData!.Played == false) return last;
         return Neighbour(episodes, last.Id, 1) ?? last;
     }
@@ -176,6 +181,16 @@ internal static class PlayerRules
         item is { Kind: ItemKind.Episode, EpisodeNumber: { } number } ? $"S{item.SeasonNumber ?? 1}E{number}" : null;
 
     public static bool Chinese(string? text) => text?.Any(c => c is >= '\u4e00' and <= '\u9fff') == true;
+
+    /// <summary>「5 小时前」 on a card.</summary>
+    public static string Ago(long? ms, DateTimeOffset now)
+    {
+        if (ms is not > 0) return "";
+        var at = DateTimeOffset.FromUnixTimeMilliseconds(ms.Value).ToOffset(now.Offset);
+        var span = now - at;
+        return span.TotalMinutes < 1 ? "刚刚" : span.TotalHours < 1 ? $"{(int)span.TotalMinutes} 分钟前" : span.TotalDays < 1 ? $"{(int)span.TotalHours} 小时前"
+            : span.TotalDays < 30 ? $"{(int)span.TotalDays} 天前" : at.Year == now.Year ? $"{at.Month} 月 {at.Day} 日" : $"{at.Year} 年 {at.Month} 月";
+    }
 
     public static string Size(long bytes) => bytes >= 1L << 30
         ? (bytes / (double)(1L << 30)).ToString("0.00", CultureInfo.InvariantCulture) + " GB" : $"{Math.Round(bytes / (double)(1 << 20))} MB";

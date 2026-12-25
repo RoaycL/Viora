@@ -1,6 +1,7 @@
 #if VIORA_ENGINE
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
@@ -24,6 +25,8 @@ internal sealed record MediaCard(string Key, string Title, Action Open)
     /// <summary>In a wide card's corner: 「已入库」; with a tick when chosen.</summary>
     public string? Tag { get; init; }
     public bool Chosen { get; init; }
+    /// <summary>「3 个资源」 in a poster's corner.</summary>
+    public int? Resources { get; init; }
     /// <summary>A card without a picture draws itself (a version in 播放资源); the action paints it in focus or not.</summary>
     public Func<(FrameworkElement View, Action<bool> Paint)>? Drawn { get; init; }
     /// <summary>On a wide card's picture: 「看到 26:16」.</summary>
@@ -59,35 +62,164 @@ internal abstract class EngineRowsPage : Grid
     private readonly Border _shade = new() { Background = PlayerUi.Brush(ShellLayout.Background), Opacity = 0, IsHitTestVisible = false };
     private readonly List<Line> _lines = [];
     private int _front;
-    private Button? _last;
+    private Control? _last;
     private Point? _pointer;
 
     /// <summary>One line of things to reach with the keys: buttons, chips or cards.</summary>
-    protected sealed class Line(string id, FrameworkElement view)
+    protected class Line(string id, FrameworkElement view)
     {
         public string Id => id;
         public FrameworkElement View => view;
         public ScrollViewer? Scroll { get; init; }
-        public List<(string Key, Button Target)> Stops { get; } = [];
+        public List<(string Key, Control Target)> Stops { get; } = [];
         public List<Action> Loads { get; } = [];
         /// <summary>A card's place along the line; 0 for buttons of their own widths.</summary>
         public double Pitch { get; init; }
         /// <summary>The first line shows the whole top of the page with it.</summary>
         public bool ToTop { get; init; }
         public string? Remembered { get; set; }
+
+        public virtual int Find(object at) => Stops.FindIndex(s => ReferenceEquals(s.Target, at));
+        public virtual string? KeyAt(int stop) => stop >= 0 && stop < Stops.Count ? Stops[stop].Key : null;
+        /// <summary>What an arrow key reaches from a stop without leaving the line; null leaves it.</summary>
+        public virtual Control? Next(int stop, VirtualKey key)
+        {
+            if (key is not (VirtualKey.Left or VirtualKey.Right)) return null;
+            var way = key == VirtualKey.Left ? -1 : 1;
+            for (var i = stop + way; i >= 0 && i < Stops.Count; i += way)
+                if (Usable(Stops[i].Target)) return Stops[i].Target;
+            return null;
+        }
+        /// <summary>Where the keys come in: the place last used, else the first.</summary>
+        public virtual Control? Entry() => Stops.Where(s => s.Key == Remembered).Concat(Stops).Select(s => s.Target).FirstOrDefault(Usable);
+        /// <summary>What came to the page's own edges: a card in a wall is looked at by itself.</summary>
+        public virtual FrameworkElement Shown(Control target) => View;
     }
 
-    protected EngineRowsPage(double leading, double shadeDepth, string? seed = null)
+    /// <summary>Cards that fill the width in rows, built only near the screen (lib/ui/widgets/fill_grid.dart).</summary>
+    protected sealed class Wall : Line
+    {
+        private readonly EngineRowsPage _page;
+        private readonly MediaCardShape _shape;
+        private readonly ItemsRepeater _items;
+        private readonly UniformGridLayout _layout = new() { MinRowSpacing = 32, MinColumnSpacing = 24 };
+        private readonly ObservableCollection<MediaCard> _cards = [];
+        private readonly Dictionary<object, int> _placed = [];
+        private double _cell;
+        private int _columns = 1;
+
+        /// <summary>The last rows are near: a page can ask for more.</summary>
+        public Action? NearEnd { get; init; }
+        public int Count => _cards.Count;
+
+        public Wall(EngineRowsPage page, string id, MediaCardShape shape) : base(id, new ItemsRepeater())
+        {
+            (_page, _shape, _items) = (page, shape, (ItemsRepeater)View);
+            _items.Layout = _layout;
+            _items.Margin = new Thickness(page.Leading, 0, Right, 0);
+            _items.ItemTemplate = new Factory(this);
+            _items.ItemsSource = _cards;
+        }
+
+        /// <summary>Shows these cards; the ones that only go on after those there are added.</summary>
+        public void Show(IReadOnlyList<MediaCard> cards)
+        {
+            var same = cards.Count >= _cards.Count && !_cards.Where((c, i) => c.Key != cards[i].Key || c.Subtitle != cards[i].Subtitle || c.Title != cards[i].Title).Any();
+            if (same)
+            {
+                foreach (var card in cards.Skip(_cards.Count)) _cards.Add(card);
+                return;
+            }
+            _cards.Clear();
+            foreach (var card in cards) _cards.Add(card);
+        }
+
+        public void Fit(double width)
+        {
+            var (card, extent) = (EngineRowsPage.Size(_shape).Width, EngineRowsPage.Size(_shape).Extent);
+            var room = Math.Max(card, width - _page.Leading - Right);
+            var columns = Math.Max(1, (int)((room + 24) / (card + 24)));
+            while ((room - 24 * (columns - 1)) / columns > card * 1.3) columns++;
+            var cell = Math.Floor((room - 24 * (columns - 1)) / columns * 10) / 10 - .1;
+            if (columns == _columns && Math.Abs(cell - _cell) < .2) return;
+            (_columns, _cell) = (columns, cell);
+            _layout.MaximumRowsOrColumns = columns;
+            (_layout.MinItemWidth, _layout.MinItemHeight) = (cell, extent * cell / card);
+            _items.ItemsSource = null;
+            _items.ItemsSource = _cards;
+        }
+
+        public override int Find(object at) => _placed.TryGetValue(at, out var i) ? i : -1;
+        public override string? KeyAt(int stop) => stop >= 0 && stop < _cards.Count ? _cards[stop].Key : null;
+
+        public override Control? Next(int stop, VirtualKey key)
+        {
+            var to = key switch
+            {
+                VirtualKey.Left => stop % _columns == 0 ? -1 : stop - 1,
+                VirtualKey.Right => stop % _columns == _columns - 1 ? -1 : stop + 1,
+                VirtualKey.Up => stop - _columns,
+                // The last row may be short.
+                _ => stop / _columns == (_cards.Count - 1) / _columns ? -1 : Math.Min(stop + _columns, _cards.Count - 1),
+            };
+            return At(to);
+        }
+
+        public override Control? Entry()
+        {
+            var at = Remembered is { } key ? _cards.ToList().FindIndex(c => c.Key == key) : -1;
+            return At(Math.Max(0, at));
+        }
+
+        public override FrameworkElement Shown(Control target) => target;
+
+        private Button? At(int index)
+        {
+            if (index < 0 || index >= _cards.Count || _cell <= 0) return null;
+            var slot = (FrameworkElement)_items.GetOrCreateElement(index);
+            slot.UpdateLayout();
+            return slot.Tag as Button;
+        }
+
+        private sealed class Factory(Wall wall) : IElementFactory
+        {
+            public UIElement GetElement(ElementFactoryGetArgs args)
+            {
+                var card = (MediaCard)args.Data;
+                var (slot, target, load) = wall._page.Card(card, wall._shape);
+                slot.Height = EngineRowsPage.Size(wall._shape).Extent;
+                var view = new Viewbox { Width = wall._cell, Child = slot, Tag = target, VerticalAlignment = VerticalAlignment.Top };
+                var index = wall._cards.IndexOf(card);
+                wall._placed[target] = index;
+                wall._page.Follow(wall, card.Key, target);
+                load();
+                if (index >= wall._cards.Count - wall._columns * 2) wall._page.DispatcherQueue.TryEnqueue(() => wall.NearEnd?.Invoke());
+                return view;
+            }
+
+            public void RecycleElement(ElementFactoryRecycleArgs args)
+            {
+                if (args.Element is FrameworkElement { Tag: { } target }) wall._placed.Remove(target);
+            }
+        }
+    }
+
+    /// <param name="plain">A page without a picture: only the background, or a glow over it.</param>
+    protected EngineRowsPage(double leading, double shadeDepth, string? seed = null, bool plain = false, UIElement? glow = null)
     {
         (Leading, _shadeDepth) = (leading, shadeDepth);
         Background = PlayerUi.Brush(ShellLayout.Background);
         _design.RenderTransform = _scale;
         Children.Add(_design);
         if (seed is not null) _design.Children.Add(new Border { Background = LegacyMediaPosterRail.NoCover(seed), IsHitTestVisible = false });
-        foreach (var picture in _pictures) _design.Children.Add(picture);
-        _design.Children.Add(Shade(new(0, 0), new(1, 0), (0, 0x9907080B), (.32, 0x8007080B), (.65, 0x1F07080B), (1, 0x0007080B)));
-        _design.Children.Add(Shade(new(0, 0), new(0, 1), (.4, 0x0007080B), (.66, 0xD907080B), (.82, 0xFF07080B)));
-        _design.Children.Add(_shade);
+        if (glow is not null) Children.Insert(0, glow);
+        if (!plain)
+        {
+            foreach (var picture in _pictures) _design.Children.Add(picture);
+            _design.Children.Add(Shade(new(0, 0), new(1, 0), (0, 0x9907080B), (.32, 0x8007080B), (.65, 0x1F07080B), (1, 0x0007080B)));
+            _design.Children.Add(Shade(new(0, 0), new(0, 1), (.4, 0x0007080B), (.66, 0xD907080B), (.82, 0xFF07080B)));
+            _design.Children.Add(_shade);
+        }
         Scroll = new ScrollViewer
         {
             Content = Column, IsTabStop = false, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, BringIntoViewOnFocusChange = false,
@@ -132,13 +264,16 @@ internal abstract class EngineRowsPage : Grid
 
     // ---- focus ----
 
-    private static bool Usable(Button b) => b.Visibility == Visibility.Visible && b.IsEnabled;
+    private static bool Usable(Control b) => b.Visibility == Visibility.Visible && b.IsEnabled;
 
     /// <summary>Back on the card a page was opened from.</summary>
     public bool FocusLast(FocusState state) => _last is { } last && last.XamlRoot is not null && last.Focus(state) || FocusFirst(state);
 
     public bool FocusFirst(FocusState state) =>
-        _lines.FirstOrDefault()?.Stops.Select(s => s.Target).FirstOrDefault(Usable)?.Focus(state) == true;
+        _lines.OrderByDescending(l => l.Id == Start).Select(l => l.Entry()).FirstOrDefault(e => e is not null)?.Focus(state) == true;
+
+    /// <summary>The line that takes the focus when the page opens; the top one without.</summary>
+    protected string? Start { get; set; }
 
     /// <summary>Back from further down: to the top and its button. False when already there.</summary>
     public bool BackToTop(FocusState state)
@@ -150,32 +285,55 @@ internal abstract class EngineRowsPage : Grid
 
     private (int Line, int Stop) At()
     {
-        if (XamlRoot is not { } root || FocusManager.GetFocusedElement(root) is not Button at) return (-1, -1);
+        if (XamlRoot is not { } root || FocusManager.GetFocusedElement(root) is not { } at) return (-1, -1);
         for (var i = 0; i < _lines.Count; i++)
-            if (_lines[i].Stops.FindIndex(s => ReferenceEquals(s.Target, at)) is var j and >= 0) return (i, j);
+            if (_lines[i].Find(at) is var j and >= 0) return (i, j);
         return (-1, -1);
     }
 
     /// <summary>Arrow keys: along a line, and between lines to the place last used there. False leaves the page (to the rail).</summary>
     public virtual bool Navigate(VirtualKey key)
     {
+        if (_menu is { IsOpen: true } menu) return menu.Key(key);
         var (line, stop) = At();
         if (line < 0) return false;
-        if (key is VirtualKey.Left or VirtualKey.Right)
+        if (key is not (VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down)) return false;
+        if (_lines[line].Next(stop, key) is { } next) return next.Focus(FocusState.Keyboard);
+        if (key is VirtualKey.Left or VirtualKey.Right) return key == VirtualKey.Right;
+        var way = key == VirtualKey.Up ? -1 : 1;
+        for (var i = line + way; i >= 0 && i < _lines.Count; i += way)
+            if (_lines[i].Entry() is { } entry) return entry.Focus(FocusState.Keyboard);
+        return true;
+    }
+
+    // ---- a menu over the page ----
+
+    private PlayerMenu? _menu;
+
+    /// <summary>The stable context menu, at a button or (without one) where the pointer is.</summary>
+    protected void OpenMenu(string title, Func<IReadOnlyList<PlayerMenuItem>> items, FrameworkElement by, Point? at = null)
+    {
+        if (_menu is null)
         {
-            var way = key == VirtualKey.Left ? -1 : 1;
-            var stops = _lines[line].Stops;
-            for (var i = stop + way; i >= 0 && i < stops.Count; i += way)
-                if (Usable(stops[i].Target)) { stops[i].Target.Focus(FocusState.Keyboard); return true; }
-            return key == VirtualKey.Right;
+            _menu = new PlayerMenu();
+            _design.Children.Add(_menu);
+            // Enter chooses in the menu, not on the button that opened it.
+            PreviewKeyDown += (_, e) =>
+            {
+                if (_menu.IsOpen) e.Handled = _menu.Key(e.Key);
+            };
         }
-        if (key is not (VirtualKey.Up or VirtualKey.Down)) return false;
-        for (var i = line + (key == VirtualKey.Up ? -1 : 1); i >= 0 && i < _lines.Count; i += key == VirtualKey.Up ? -1 : 1)
-        {
-            var stops = _lines[i].Stops;
-            var entry = stops.Where(s => s.Key == _lines[i].Remembered).Concat(stops).Select(s => s.Target).FirstOrDefault(Usable);
-            if (entry is not null) return entry.Focus(FocusState.Keyboard);
-        }
+        var box = by.TransformToVisual(_design).TransformBounds(new Rect(0, 0, by.ActualWidth, by.ActualHeight));
+        _menu.Open(title, items, at is { } p ? new Rect(p.X, p.Y, 0, 0) : box, keyboard: by is Control { FocusState: FocusState.Keyboard });
+    }
+
+    protected Point PointOf(RightTappedRoutedEventArgs e) => e.GetPosition(_design);
+
+    /// <summary>Back closes a menu or a panel first; false when there was none.</summary>
+    public virtual bool Dismiss()
+    {
+        if (_menu is not { IsOpen: true } menu) return false;
+        menu.Pop();
         return true;
     }
 
@@ -186,8 +344,8 @@ internal abstract class EngineRowsPage : Grid
     {
         var old = _lines.FindIndex(l => l.Id == line.Id);
         var (at, stop) = At();
-        var focused = old >= 0 && at == old ? _lines[old].Stops[stop].Key : null;
-        var state = focused is null ? FocusState.Unfocused : _lines[old].Stops[stop].Target.FocusState;
+        var focused = old >= 0 && at == old ? _lines[old].KeyAt(stop) : null;
+        var state = focused is null || old >= 0 && _lines[old] is Wall ? FocusState.Programmatic : _lines[old].Stops[stop].Target.FocusState;
         if (old >= 0)
         {
             line.Remembered = _lines[old].Remembered;
@@ -201,13 +359,7 @@ internal abstract class EngineRowsPage : Grid
         else _lines.Add(line);
         into.Children.Clear();
         into.Children.Add(line.View);
-        foreach (var (key, target) in line.Stops)
-            target.GotFocus += (_, _) =>
-            {
-                _last = target;
-                line.Remembered = key;
-                if (target.FocusState == FocusState.Keyboard) Reveal(line, target);
-            };
+        foreach (var (key, target) in line.Stops) Follow(line, key, target);
         if (focused is not null)
         {
             var next = line.Stops.FirstOrDefault(s => s.Key == focused).Target ?? line.Stops.Select(s => s.Target).FirstOrDefault(Usable);
@@ -222,6 +374,13 @@ internal abstract class EngineRowsPage : Grid
         LoadVisible();
     }
 
+    private void Follow(Line line, string key, Control target) => target.GotFocus += (_, _) =>
+    {
+        _last = target;
+        line.Remembered = key;
+        if (target.FocusState == FocusState.Keyboard) Reveal(line, target);
+    };
+
     /// <summary>Takes a line away (nothing to show); focus inside goes to the first line.</summary>
     protected void Drop(string id, Panel from)
     {
@@ -235,7 +394,7 @@ internal abstract class EngineRowsPage : Grid
     /// <summary>Lines are walked in the order they stand on the page.</summary>
     protected void Order(params string[] ids) => _lines.Sort((a, b) => Array.IndexOf(ids, a.Id).CompareTo(Array.IndexOf(ids, b.Id)));
 
-    private void Reveal(Line line, Button target)
+    private void Reveal(Line line, Control target)
     {
         if (line.Scroll is { } scroll)
         {
@@ -245,8 +404,9 @@ internal abstract class EngineRowsPage : Grid
             else if (right > scroll.HorizontalOffset + scroll.ViewportWidth) scroll.ChangeView(right - scroll.ViewportWidth, null, null, !Motion);
         }
         // A line chosen with the keys comes to about a third of the way down.
-        var top = line.View.TransformToVisual(Column).TransformPoint(new Point(0, 0)).Y;
-        var to = line.ToTop ? 0 : Math.Clamp(top - (Scroll.ViewportHeight - line.View.ActualHeight) * 0.32, 0, Math.Max(0, Scroll.ScrollableHeight));
+        var view = line.Shown(target);
+        var top = view.TransformToVisual(Column).TransformPoint(new Point(0, 0)).Y;
+        var to = line.ToTop ? 0 : Math.Clamp(top - (Scroll.ViewportHeight - view.ActualHeight) * 0.32, 0, Math.Max(0, Scroll.ScrollableHeight));
         if (Math.Abs(to - Scroll.VerticalOffset) >= 1) Scroll.ChangeView(null, to, null, !Motion);
     }
 
@@ -385,7 +545,7 @@ internal abstract class EngineRowsPage : Grid
     }
 
     /// <summary>Buttons next to each other; they scroll sideways when the window is narrow.</summary>
-    protected Line Buttons(string id, IEnumerable<(string Key, Button Target)> buttons, double gap = 18, bool toTop = false)
+    protected Line Buttons(string id, IEnumerable<(string Key, Control Target)> buttons, double gap = 18, bool toTop = false)
     {
         var items = new StackPanel { Orientation = Orientation.Horizontal, Spacing = gap, Margin = new Thickness(Leading, 0, Right, 0) };
         var scroll = Sideways(items);
@@ -405,7 +565,7 @@ internal abstract class EngineRowsPage : Grid
         VerticalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled, BringIntoViewOnFocusChange = false,
     };
 
-    private static (double Width, double Height, double Radius, double Gap, double Extent) Size(MediaCardShape shape) => shape switch
+    protected static (double Width, double Height, double Radius, double Gap, double Extent) Size(MediaCardShape shape) => shape switch
     {
         MediaCardShape.Landscape => (400, 225, 16, 24, 301),
         MediaCardShape.Person => (160, 160, 80, 40, 228),

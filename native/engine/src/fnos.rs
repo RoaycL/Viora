@@ -1136,6 +1136,7 @@ fn parse_item(
             position_ms,
             played,
             favorite: json_flag(&j["is_favorite"]),
+            last_played_ms: None,
         }),
         series_id: match kind {
             ItemKind::Season => parent.clone(),

@@ -51,6 +51,13 @@ pub struct ServerItem {
     pub item: MediaItem,
 }
 
+/// How many titles a server's index holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct IndexCounts {
+    pub movies: u32,
+    pub series: u32,
+}
+
 /// One title and its copies on every server, best copy first.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct AggregatedTitle {
@@ -409,6 +416,27 @@ impl Store {
                 "SELECT COUNT(*) FROM index_items WHERE server_id = ?1",
                 [server_id],
                 |r| r.get(0),
+            )
+            .map_err(storage)
+    }
+
+    /// Movies and series of one server, for its card.
+    pub fn index_counts(&self, server_id: String) -> Result<IndexCounts, Error> {
+        self.conn()
+            .query_row(
+                "SELECT COALESCE(SUM(kind = ?2), 0), COALESCE(SUM(kind = ?3), 0)
+                 FROM index_items WHERE server_id = ?1",
+                [
+                    server_id.as_str(),
+                    kind_key(ItemKind::Movie),
+                    kind_key(ItemKind::Series),
+                ],
+                |r| {
+                    Ok(IndexCounts {
+                        movies: r.get(0)?,
+                        series: r.get(1)?,
+                    })
+                },
             )
             .map_err(storage)
     }

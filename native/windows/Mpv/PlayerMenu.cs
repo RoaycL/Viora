@@ -57,6 +57,7 @@ internal sealed class PlayerMenu : Grid
     {
         CloseAll(notify: false);
         Visibility = Visibility.Visible;
+        UpdateLayout(); // it was collapsed: its size places the menu
         Push(title, items, size =>
         {
             const double gap = 10;

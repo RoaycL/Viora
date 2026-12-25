@@ -31,10 +31,15 @@ internal static class PlayerRulesTest
         check(PlayerRules.PosterLine(Item("m", ItemKind.Movie, "片", year: 2020) with { CommunityRating = 7.84 }) == "2020 · ★ 7.8", "a poster's line");
         check(PlayerRules.OncePerTitle([all[1], all[2], Item("m", ItemKind.Movie, "片")]).Select(i => i.Id).SequenceEqual(["b1", "m"]), "one card a series in 继续观看");
 
-        MediaItem Seen(MediaItem e, bool played, long at = 0) => e with { UserData = new UserData(at, played, false) };
+        MediaItem Seen(MediaItem e, bool played, long at = 0, long? when = null) => e with { UserData = new UserData(at, played, false, when) };
         check(PlayerRules.StartEpisode(all) is null, "an unwatched series has no place to go on");
         check(PlayerRules.StartEpisode([Seen(all[3], true), all[2], all[1]])?.Id == "a2", "a series goes on after the last finished episode");
         check(PlayerRules.StartEpisode([Seen(all[3], true), Seen(all[2], false, 5000), all[1]])?.Id == "a2", "a series goes on in the episode begun");
+        check(PlayerRules.StartEpisode([Seen(all[3], false, 5000, when: 900), Seen(all[2], true, when: 100), all[1]])?.Id == "a1", "the episode watched last wins over a later one");
+        var now = new DateTimeOffset(2026, 3, 10, 12, 0, 0, TimeSpan.Zero);
+        string Ago(TimeSpan before) => PlayerRules.Ago((now - before).ToUnixTimeMilliseconds(), now);
+        check(Ago(TimeSpan.FromSeconds(20)) == "刚刚" && Ago(TimeSpan.FromHours(5)) == "5 小时前" && Ago(TimeSpan.FromDays(29)) == "29 天前" &&
+              Ago(TimeSpan.FromDays(45)) == "1 月 24 日" && Ago(TimeSpan.FromDays(400)) == "2025 年 2 月" && PlayerRules.Ago(null, now) == "", "time ago");
         var listed = PlayerRules.SeasonEpisodes([new TmdbEpisode(1, 1, "一", "", null, null, 40)], all, 1);
         check(listed.Count == 2 && listed[0].Name == "一" && listed[1].Number == 2, "the server's extra episodes join TMDB's");
         check(PlayerRules.SeasonList([new TmdbSeason(0, "特别篇", 1, null, null), new TmdbSeason(1, "第 1 季", 2, null, null)], all).Select(s => s.Number).SequenceEqual([1, 2, 0]), "seasons from both, specials last");

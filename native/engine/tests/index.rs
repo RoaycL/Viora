@@ -40,6 +40,7 @@ fn item(
             position_ms: 5,
             played: true,
             favorite: false,
+            last_played_ms: None,
         }),
         series_id: None,
         series_name: None,
@@ -108,6 +109,15 @@ impl TestReplace for Store {
     fn replace_index_for_test(&self, server: &str, account: &str, items: &[MediaItem]) -> bool {
         viora_engine::index::replace_for_test(self, server, account, items)
     }
+}
+
+#[test]
+fn counts_movies_and_series_apart() {
+    let store = seeded();
+    let a = store.index_counts("a".into()).unwrap();
+    assert_eq!((a.movies, a.series), (2, 1), "episodes don't count");
+    let none = store.index_counts("nobody".into()).unwrap();
+    assert_eq!((none.movies, none.series), (0, 0));
 }
 
 #[test]
