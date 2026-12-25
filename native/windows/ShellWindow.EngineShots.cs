@@ -59,8 +59,8 @@ internal sealed partial class ShellWindow
                         await Shot("5-detail", 8);
                         try
                         {
-                            var (cast, similar) = await Engine.DetailRows(item);
-                            Note($"detail rows: tmdb {item.TmdbId ?? "-"}, cast {cast.Length}, similar {similar.Count}");
+                            var (cast, similar, logo) = await Engine.DetailRows(item);
+                            Note($"detail rows: tmdb {item.TmdbId ?? "-"}, cast {cast.Length}, similar {similar.Count}, logo {logo is not null}");
                         }
                         catch (Exception e) { Note($"detail rows: {e.GetType().Name}: {EngineTrialSession.Describe(e)}"); }
                         ClosePopulatedDetail();

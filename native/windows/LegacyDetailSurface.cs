@@ -28,6 +28,20 @@ internal sealed class LegacyDetailSurface : Grid
         ApplyTitleScale(ShellLayout.MinimumScale);
     }
 
+    /// <summary>Title art (a TMDB logo) in place of the title text.</summary>
+    internal void ShowTitleArt(FrameworkElement art)
+    {
+        int at = _summary.Children.IndexOf(_info);
+        if (at < 0) at = 0;
+        foreach (var old in _summary.Children)
+            if (old is Image) { _summary.Children.Remove(old); break; }
+        if (_summary.Children.IndexOf(_info) is var i and >= 0) _summary.Children[i] = art;
+        else _summary.Children.Insert(at, art);
+    }
+
+    /// <summary>Whether <paramref name="below"/> is this page's lower part.</summary>
+    internal bool Contains(UIElement below) => ReferenceEquals(_below.Child, below);
+
     internal LegacyDetailSurface(
         ImageSource? backdrop, Brush fallback, FrameworkElement info,
         UIElement actions, UIElement below)

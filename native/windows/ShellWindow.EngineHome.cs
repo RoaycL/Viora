@@ -242,6 +242,7 @@ internal sealed partial class ShellWindow
             if (item.Kind == ItemKind.Series) ShowEpisodes(item, below);
         }
 
+        _detailLogo = null;
         _returnPosterFocus = _root.XamlRoot is { } root && FocusManager.GetFocusedElement(root) is Control c && IsDescendant(c, home) ? c : null;
         _populatedDetail = detail;
         _root.Children.Add(detail);
@@ -258,6 +259,7 @@ internal sealed partial class ShellWindow
         if (path is null || !ReferenceEquals(_populatedDetail, detail)) return;
         var focused = _root.XamlRoot is { } root ? FocusManager.GetFocusedElement(root) as Control : null;
         var painted = new LegacyDetailSurface(Bitmap(path, (int)HomeBackdropWidth), fallback, title, Detach(actions), Detach(below));
+        if (_detailLogo is { } logo) painted.ShowTitleArt(Detach(logo));
         int index = _root.Children.IndexOf(detail);
         _root.Children[index] = painted;
         _populatedDetail = painted;
@@ -292,8 +294,19 @@ internal sealed partial class ShellWindow
         }
         try
         {
-            var (cast, similar) = await Engine.DetailRows(item);
+            var (cast, similar, logo) = await Engine.DetailRows(item);
             if (!below.IsLoaded && below.Parent is null) return;
+            if (logo is not null && _populatedDetail is LegacyDetailSurface surface)
+            {
+                // TMDB's title art in place of the title text (stable detail page); kept across the backdrop repaint.
+                var art = new Image { Height = 200, MaxWidth = 620, Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Left };
+                await TmdbPicture(art, logo, "w500", 500);
+                if (art.Source is not null && _populatedDetail is LegacyDetailSurface current && current.Contains(below))
+                {
+                    _detailLogo = art;
+                    current.ShowTitleArt(art);
+                }
+            }
             if (cast.Length > 0)
             {
                 var buttons = cast.Select(PersonButton).ToList();
@@ -310,6 +323,8 @@ internal sealed partial class ShellWindow
         }
         catch (Exception e) { System.Diagnostics.Debug.WriteLine($"detail rows: {e.GetType().Name}"); }
     }
+
+    private Image? _detailLogo;
 
     private TextBlock Paragraph(string text) => new()
     {
