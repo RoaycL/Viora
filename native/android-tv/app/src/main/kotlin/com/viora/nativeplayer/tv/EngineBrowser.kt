@@ -802,6 +802,8 @@ internal class EngineBrowser(
         /** TMDB cast (with photos) and 相似推荐, each recommendation with this server's copy when it has one. */
         val cast: List<uniffi.viora_engine.TmdbPerson> = emptyList(),
         val similar: List<HomeEntry> = emptyList(),
+        /** TMDB's title artwork (logo), shown in place of the title text like the stable detail page. */
+        val logoPath: String? = null,
     )
 
     suspend fun detail(item: MediaItem): Detail {
@@ -819,6 +821,7 @@ internal class EngineBrowser(
         val config = tmdbConfig()
         var cast = emptyList<uniffi.viora_engine.TmdbPerson>()
         var similar = emptyList<HomeEntry>()
+        var logo: String? = null
         if (tmdbId != null && item.kind != ItemKind.EPISODE && uniffi.viora_engine.tmdbEnabled(config)) {
             runCatching {
                 uniffi.viora_engine.TmdbClient(store, identity, config).use { it.title(item.kind == ItemKind.SERIES, tmdbId) }
@@ -827,13 +830,14 @@ internal class EngineBrowser(
                 if (overview.isEmpty()) overview = d.card.overview
                 d.seasons?.let { lines += "共 $it 季" }
                 cast = d.cast
+                logo = d.logoPath?.takeIf { it.isNotBlank() }
                 similar = d.recommendations.map { HomeEntry.Card(it, runCatching { onServer(it) }.getOrNull()) }
             }.onFailure { Log.i("VioraEngine", "detail tmdb: ${it.javaClass.simpleName}") }
         }
         val ratings = ratings(item)
         if (ratings.isNotEmpty()) lines += "评分：" + ratings.joinToString("　")
         if (overview.isNotEmpty()) lines += overview
-        return Detail(caption(item), lines, cast, similar)
+        return Detail(caption(item), lines, cast, similar, logo)
     }
 
     /** IMDb / 烂番茄 / Metacritic / Trakt from the providers that have a key; failures stay out. */

@@ -1262,11 +1262,19 @@ class EngineTvActivity : ComponentActivity() {
             images.cached(identity, W)?.let(art::setImageBitmap) ?: images.load(identity, W, H, { browser.backdropRequest(item, W) }) { art.setImageBitmap(it) }
         }
         val title = if (item.kind == ItemKind.EPISODE) item.seriesName ?: item.name else item.name
-        column.addView(text(if (title.length > 8) 72 else 96, bold = true, lines = 2).apply {
+        val titleText = text(if (title.length > 8) 72 else 96, bold = true, lines = 2).apply {
             text = title
             setShadowLayer(40f, 0f, 6f, 0x73000000)
             setPadding(SAFE_H, 0, SAFE_H, 0)
-        })
+        }
+        column.addView(titleText)
+        // TMDB's logo art replaces the title text once it arrives (stable detail page).
+        val logoView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_START
+            adjustViewBounds = true
+            visibility = View.GONE
+        }
+        column.addView(logoView, LinearLayout.LayoutParams(SAFE_H + 640, 220).apply { leftMargin = SAFE_H })
         if (item.kind == ItemKind.EPISODE) column.addView(text(28, TEXT2).apply {
             text = listOfNotNull(
                 if (item.seasonNumber != null && item.episodeNumber != null) "第 ${item.seasonNumber} 季 第 ${item.episodeNumber} 集" else null,
@@ -1322,6 +1330,16 @@ class EngineTvActivity : ComponentActivity() {
         showDetailView(view, buttons.getChildAt(0))
         scope.launch {
             val detail = runCatching { browser.detail(item) }.getOrNull()
+            detail?.logoPath?.let { logo ->
+                val identity = "tmdb|$logo|w500"
+                val show = { bitmap: android.graphics.Bitmap ->
+                    logoView.setImageBitmap(bitmap)
+                    logoView.visibility = View.VISIBLE
+                    titleText.visibility = View.GONE
+                }
+                images.cached(identity, 500)?.let(show)
+                    ?: images.load(identity, 500, 220, { PlaybackRequest(browser.tmdbImage(logo, "w500"), emptyList()) }) { it?.let(show) }
+            }
             if (detail != null) {
                 // The engine's lines: facts, tagline, cast, ratings, then the overview.
                 val lines = detail.lines.toMutableList()

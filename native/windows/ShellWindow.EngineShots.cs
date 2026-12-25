@@ -39,6 +39,7 @@ internal sealed partial class ShellWindow
                 }
                 Show(ShellPage.Home);
                 await Shot("1-home", 15);
+                Note($"tmdb built in: {uniffi.viora_engine.VioraEngineMethods.TmdbBuiltinAvailable()}");
                 SelectPage(ShellPage.Library);
                 await Shot("2-library", 3);
                 var record = Engine.Servers().First();
@@ -56,6 +57,12 @@ internal sealed partial class ShellWindow
                     {
                         OpenEngineDetail(new HomeTile.Item(item), Brush(0xFF172336));
                         await Shot("5-detail", 8);
+                        try
+                        {
+                            var (cast, similar) = await Engine.DetailRows(item);
+                            Note($"detail rows: tmdb {item.TmdbId ?? "-"}, cast {cast.Length}, similar {similar.Count}");
+                        }
+                        catch (Exception e) { Note($"detail rows: {e.GetType().Name}: {EngineTrialSession.Describe(e)}"); }
                         ClosePopulatedDetail();
                         try
                         {
@@ -69,6 +76,12 @@ internal sealed partial class ShellWindow
                                 Note($"player state: {mpv.ShotState}");
                                 var probe = await mpv.ShotProbe(Path.Combine(dir, "5c-mpv-frame.bmp"));
                                 Note($"mpv picture: {(probe is { } p ? $"top 0x{p.Top:X8} bottom 0x{p.Bottom:X8}" : "none")}");
+                                Note($"online subtitles: {await mpv.ShotOnlineSubtitles()}");
+                                Note($"transcode fallback started: {mpv.ShotTranscode()}");
+                                await Task.Delay(TimeSpan.FromSeconds(20));
+                                Note($"after transcode: transcoded {mpv.ShotTranscoded}; {mpv.ShotState}");
+                                var again = await mpv.ShotProbe(Path.Combine(dir, "5d-mpv-transcoded.bmp"));
+                                Note($"transcoded picture: {(again is { } t ? $"top 0x{t.Top:X8} bottom 0x{t.Bottom:X8}" : "none")}");
                                 mpv.Close();
                             }
                             else if (_playerWindow is { } player)

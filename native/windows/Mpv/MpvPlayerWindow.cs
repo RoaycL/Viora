@@ -369,7 +369,9 @@ internal sealed class MpvPlayerWindow : Window
     {
         try
         {
-            if (await load() is not { } found || !ReferenceEquals(_stream, stream)) return;
+            var result = await load();
+            MpvTrace.Write($"danmaku: {(result is { } r ? $"{r.Comments.Length} comments" : "none matched")}");
+            if (result is not { } found || !ReferenceEquals(_stream, stream)) return;
             _danmaku.ShiftMs = found.ShiftMs;
             _danmaku.Comments = found.Comments;
         }
@@ -455,6 +457,7 @@ internal sealed class MpvPlayerWindow : Window
                 try
                 {
                     var found = await ask((long)(_durationS * 1000));
+                    MpvTrace.Write($"segments: {found.Count}");
                     if (!ReferenceEquals(_stream, stream)) return;
                     _segments = found;
                     DrawSegmentMarks();
@@ -758,6 +761,23 @@ internal sealed class MpvPlayerWindow : Window
 #if DEBUG
     internal UIElement ShotRoot => _root;
     internal void ShotShowChrome() => ShowChrome();
+
+    /// <summary>What the online subtitle search finds for this title (count and failed sources).</summary>
+    internal async Task<string> ShotOnlineSubtitles()
+    {
+        if (_stream?.OnlineSubtitles is not { } search) return "no search";
+        try
+        {
+            var found = await search();
+            return $"{found.Labels.Count} found" + (found.Errors.Count > 0 ? "; " + string.Join("; ", found.Errors) : "");
+        }
+        catch (Exception e) { return $"{e.GetType().Name}: {EngineTrialSession.Describe(e)}"; }
+    }
+
+    /// <summary>Runs the transcode fallback as if the original could not be played.</summary>
+    internal bool ShotTranscode() => TryTranscode();
+
+    internal bool ShotTranscoded => _transcoded;
     internal string ShotState => $"mpv {(_loaded ? (_paused ? "Paused" : "Playing") : "loading")} at {Clock(_positionS)} of {Clock(_durationS)}; status '{_status.Text}'";
 
     /// <summary>The colours near the top and bottom of the picture, read back from the GPU (proves mpv draws).</summary>

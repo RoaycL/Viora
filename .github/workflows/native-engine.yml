@@ -84,6 +84,13 @@ jobs:
   android-tv:
     # Engine inside the TV app: cross-build, JVM test over a loopback server, Debug APK.
     runs-on: ubuntu-24.04
+    # Built-in keys, as the stable release builds inject them, so CI screenshots show the
+    # TMDB rows, danmaku and online subtitles. They exist only in GitHub secrets.
+    env:
+      VIORA_TMDB_TOKEN: ${{ secrets.TMDB_TOKEN }}
+      VIORA_OPENSUBTITLES_KEY: ${{ secrets.OPENSUBTITLES_API_KEY }}
+      VIORA_DANDANPLAY_APP_ID: ${{ secrets.DANDANPLAY_APP_ID }}
+      VIORA_DANDANPLAY_APP_SECRET: ${{ secrets.DANDANPLAY_APP_SECRET }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
@@ -225,6 +232,13 @@ jobs:
     # Media servers on the engine in the WinUI app: engine DLL + C# bindings compiled
     # into Debug and Release (-p:VioraEngine=true), logic test, and launch checks.
     runs-on: windows-2025
+    # Built-in keys, as the stable release builds inject them, so CI screenshots show the
+    # TMDB rows, danmaku and online subtitles. They exist only in GitHub secrets.
+    env:
+      VIORA_TMDB_TOKEN: ${{ secrets.TMDB_TOKEN }}
+      VIORA_OPENSUBTITLES_KEY: ${{ secrets.OPENSUBTITLES_API_KEY }}
+      VIORA_DANDANPLAY_APP_ID: ${{ secrets.DANDANPLAY_APP_ID }}
+      VIORA_DANDANPLAY_APP_SECRET: ${{ secrets.DANDANPLAY_APP_SECRET }}
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v5
