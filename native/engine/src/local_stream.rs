@@ -28,6 +28,45 @@ const PASSED: [&str; 6] = [
     "etag",
 ];
 const MAX_REQUEST_HEAD: usize = 16 * 1024;
+/// Marks a playlist entry that was an absolute path on the server.
+const ROOT: &str = "_root/";
+
+/// HLS playlists (fnOS transcodes) may name segments by absolute path, which
+/// would skip the relay: those become `<prefix>_root/...`. Relative entries
+/// already come back under the prefix; full URLs to other places stay as they are.
+fn rewrite_playlist(text: &str, prefix: &str) -> String {
+    let fix = |uri: &str| -> String {
+        match uri.strip_prefix('/') {
+            Some(rest) if !rest.starts_with('/') => format!("{prefix}{ROOT}{rest}"),
+            _ => uri.to_owned(),
+        }
+    };
+    let mut out = String::with_capacity(text.len() + 256);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            // EXT-X-KEY / EXT-X-MAP / EXT-X-MEDIA carry URI="..."
+            if let Some(start) = line.find("URI=\"") {
+                let value_at = start + 5;
+                if let Some(len) = line[value_at..].find('"') {
+                    let uri = &line[value_at..value_at + len];
+                    out.push_str(&line[..value_at]);
+                    out.push_str(&fix(uri));
+                    out.push_str(&line[value_at + len..]);
+                    out.push('\n');
+                    continue;
+                }
+            }
+            out.push_str(line);
+        } else if trimmed.is_empty() {
+            out.push_str(line);
+        } else {
+            out.push_str(&fix(trimmed));
+        }
+        out.push('\n');
+    }
+    out
+}
 
 #[derive(uniffi::Object)]
 pub struct LocalStream {
@@ -99,6 +138,7 @@ pub async fn local_stream(
         http,
         upstream,
         headers: request.headers,
+        prefix: format!("/{token}/"),
         path,
     });
     let task = tokio::spawn(async move {
@@ -124,19 +164,55 @@ struct Relay {
     http: reqwest::Client,
     upstream: url::Url,
     headers: Vec<crate::models::Header>,
+    /// `/<token>/`: an HLS playlist's relative entries (segments, variant
+    /// lists) come back under it and go to the same place beside `upstream`.
+    prefix: String,
     path: String,
 }
 
 impl Relay {
+    /// The stream itself, or a path beside it on the same server (HLS
+    /// segments); anything else, or anything leaving that directory, is refused.
+    fn target(&self, target: &str) -> Option<url::Url> {
+        if target == self.path {
+            return Some(self.upstream.clone());
+        }
+        let rest = target.strip_prefix(&self.prefix)?;
+        let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+        // A playlist entry that was an absolute path on the server (see `rewrite_playlist`).
+        let (path, absolute) = match path.strip_prefix(ROOT) {
+            Some(p) => (p, true),
+            None => (path, false),
+        };
+        if path.is_empty()
+            || path
+                .split('/')
+                .any(|p| p == ".." || p == "." || p.is_empty())
+            || path.contains('\\')
+        {
+            return None;
+        }
+        let mut url = if absolute {
+            self.upstream.join(&format!("/{path}")).ok()?
+        } else {
+            self.upstream.join(path).ok()?
+        };
+        if url.origin() != self.upstream.origin() {
+            return None;
+        }
+        url.set_query((!query.is_empty()).then_some(query));
+        Some(url)
+    }
+
     async fn serve(&self, mut socket: TcpStream) -> std::io::Result<()> {
         let head = read_head(&mut socket).await?;
         let mut lines = head.split("\r\n");
         let mut first = lines.next().unwrap_or_default().split(' ');
         let method = first.next().unwrap_or_default();
         let target = first.next().unwrap_or_default();
-        if target != self.path {
+        let Some(upstream) = self.target(target) else {
             return reply(&mut socket, "404 Not Found").await;
-        }
+        };
         let head_only = match method {
             "GET" => false,
             "HEAD" => true,
@@ -148,9 +224,9 @@ impl Relay {
             .map(|(_, v)| v.trim().to_owned());
 
         let mut req = if head_only {
-            self.http.head(self.upstream.clone())
+            self.http.head(upstream)
         } else {
-            self.http.get(self.upstream.clone())
+            self.http.get(upstream)
         };
         for h in &self.headers {
             req = req.header(h.name.as_str(), h.value.as_str());
@@ -180,6 +256,25 @@ impl Relay {
             }
         };
         let status = response.status();
+        let playlist = !head_only
+            && status.is_success()
+            && (response.url().path().ends_with(".m3u8")
+                || response
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|t| t.to_ascii_lowercase().contains("mpegurl")));
+        if playlist {
+            let text = response.text().await.unwrap_or_default();
+            let body = rewrite_playlist(&text, &self.prefix);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/vnd.apple.mpegurl\r\ncontent-length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await?;
+            socket.write_all(body.as_bytes()).await?;
+            return socket.shutdown().await;
+        }
         let mut out = format!(
             "HTTP/1.1 {} {}\r\n",
             status.as_u16(),

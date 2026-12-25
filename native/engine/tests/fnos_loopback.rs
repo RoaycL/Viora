@@ -445,3 +445,96 @@ fn poster_goes_through_sys_img_with_the_token_header() {
     );
     assert!(req.headers.iter().any(|h| h.name == "Authorization"));
 }
+
+#[tokio::test]
+async fn transcode_asks_play_play_and_quits_on_stop() {
+    let (base, log) = server(|seen| match path(&seen.target) {
+        "/v/api/v1/stream/list/m1" => Some(ok(json!({
+            "files": [{"guid": "f2", "file_name": "b.mkv", "size": 200}],
+            "video_streams": [
+                {"guid": "v2", "media_guid": "f2", "index": 0, "codec_name": "hevc", "width": 3840, "height": 1608, "duration": 5400, "bps": 20000000}
+            ],
+            "audio_streams": [
+                {"guid": "a2", "media_guid": "f2", "index": 1, "codec_name": "truehd", "channels": 8},
+                {"guid": "a3", "media_guid": "f2", "index": 2, "codec_name": "aac", "is_default": 1}
+            ]
+        }))),
+        "/v/api/v1/play/info" => Some(ok(json!({"media_guid": "f2"}))),
+        "/v/api/v1/stream" => Some(ok(json!({"qualities": []}))),
+        "/v/api/v1/play/play" => Some(ok(
+            json!({"play_link": "/v/api/v1/play/preset/abc/index.m3u8"}),
+        )),
+        "/v/api/v1/play/record" | "/v/api/v1/media/p" => Some(ok(Value::Null)),
+        _ => None,
+    });
+    let client = signed_in(&base);
+    let info = client.playback_info("m1", true).await.unwrap();
+    let src = &info.sources[0];
+    let hls = client.transcode_request(src, None, 754_900).await.unwrap();
+    assert_eq!(
+        hls.url,
+        format!("{base}/v/api/v1/play/preset/abc/index.m3u8")
+    );
+    assert!(hls
+        .headers
+        .iter()
+        .any(|h| h.name == "Authorization" && h.value == "tok"));
+    assert!(hls
+        .headers
+        .iter()
+        .any(|h| h.name == "Cookie" && h.value == "mode=relay; Trim-MC-token=tok"));
+
+    client
+        .report(ReportKind::Stopped, src, 760_000, None, false)
+        .await
+        .unwrap();
+    let seen = log.lock().unwrap().clone();
+    let play = seen
+        .iter()
+        .find(|s| path(&s.target) == "/v/api/v1/play/play")
+        .unwrap();
+    let b = body(play);
+    assert_eq!(
+        (
+            b["media_guid"].clone(),
+            b["video_guid"].clone(),
+            b["audio_guid"].clone(),
+            b["video_encoder"].clone(),
+            b["audio_encoder"].clone(),
+            b["resolution"].clone(),
+            b["startTimestamp"].clone(),
+            b["channels"].clone(),
+        ),
+        (
+            json!("f2"),
+            json!("v2"),
+            json!("a3"),
+            json!("h264"),
+            json!("aac"),
+            json!("1920x804"),
+            json!(754),
+            json!(2),
+        )
+    );
+    assert!(b["bitrate"].as_i64().unwrap() <= 8_000_000);
+    let record = seen
+        .iter()
+        .find(|s| path(&s.target).ends_with("play/record"))
+        .unwrap();
+    assert_eq!(
+        body(record)["play_link"],
+        json!("/v/api/v1/play/preset/abc/index.m3u8")
+    );
+    let quit = seen
+        .iter()
+        .find(|s| path(&s.target) == "/v/api/v1/media/p")
+        .unwrap();
+    let q = body(quit);
+    assert_eq!(
+        (q["req"].clone(), q["playLink"].clone()),
+        (
+            json!("media.quit"),
+            json!("/v/api/v1/play/preset/abc/index.m3u8")
+        )
+    );
+}

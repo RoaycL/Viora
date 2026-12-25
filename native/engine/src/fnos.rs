@@ -26,6 +26,7 @@ const CODE_AUTH_FAILED: i64 = -2;
 const CODE_PASSWORD_INCORRECT: i64 = -15;
 const CODE_INVALID_SIGN: i64 = 5000;
 const PAGE_SIZE: i32 = 100;
+const FNOS_TRANSCODE_BITRATE: i64 = 8_000_000;
 
 fn md5_hex(s: &str) -> String {
     Md5::digest(s.as_bytes())
@@ -78,6 +79,8 @@ pub struct FnosClient {
     /// One sign-in at a time: concurrent calls that all find the token
     /// expired must not each log in (and void each other's token).
     relogin: tokio::sync::Mutex<()>,
+    /// The running server transcode (play/play's play_link), told to stop on the stop report.
+    transcode_link: Mutex<Option<String>>,
 }
 
 impl FnosClient {
@@ -98,6 +101,7 @@ impl FnosClient {
             season_series: Mutex::new(HashMap::new()),
             genres: Mutex::new(None),
             relogin: tokio::sync::Mutex::new(()),
+            transcode_link: Mutex::new(None),
         })
     }
 
@@ -693,6 +697,110 @@ impl FnosClient {
         })
     }
 
+    /// Server transcode to HLS (H.264/AAC stereo) through play/play, the web
+    /// client's call: the video and default audio stream of `source`, at most
+    /// 1080p and `max_bitrate`, starting at `start_ms`. The m3u8 lives on this
+    /// server and needs the token (header and Trim-MC-token cookie).
+    pub async fn transcode_request(
+        &self,
+        source: &MediaSource,
+        max_bitrate: Option<i64>,
+        start_ms: i64,
+    ) -> Result<PlaybackRequest, Error> {
+        let token = self.token().ok_or(Error::NotSignedIn(String::new()))?;
+        let video = source.streams.iter().find(|s| s.kind == StreamKind::Video);
+        let audio = source
+            .streams
+            .iter()
+            .find(|s| s.kind == StreamKind::Audio && s.is_default)
+            .or_else(|| source.streams.iter().find(|s| s.kind == StreamKind::Audio));
+        let video_guid = video.and_then(|v| v.guid.clone()).ok_or_else(|| {
+            Error::InvalidArgument(format!(
+                "fnos transcode: source {} has no video stream",
+                source.id
+            ))
+        })?;
+        let (width, height) = match video.and_then(|v| Some((v.width?, v.height?))) {
+            Some((w, h)) if w > 0 && h > 0 && h <= 1080 && w <= 1920 => (w, h),
+            Some((w, h)) if w > 0 && h > 0 => {
+                // Scale into 1920x1080, keeping the shape (even sizes for the encoder).
+                let scale = (1920.0 / f64::from(w)).min(1080.0 / f64::from(h));
+                let even = |x: f64| ((x / 2.0).round() as i32 * 2).max(2);
+                (even(f64::from(w) * scale), even(f64::from(h) * scale))
+            }
+            _ => (1920, 1080),
+        };
+        let bitrate = max_bitrate
+            .unwrap_or(FNOS_TRANSCODE_BITRATE)
+            .min(source.bitrate.filter(|b| *b > 0).unwrap_or(i64::MAX))
+            .max(1_000_000);
+        // The web client asks stream first (it prepares the file); a failure there is not fatal.
+        let _ = self
+            .post(
+                "/stream",
+                json!({
+                    "media_guid": source.id,
+                    "ip": md5_hex(&self.username),
+                    "header": {"User-Agent": [self.identity.user_agent]},
+                    "level": 1,
+                }),
+            )
+            .await;
+        let data = self
+            .post(
+                "/play/play",
+                json!({
+                    "media_guid": source.id,
+                    "video_guid": video_guid,
+                    "video_encoder": "h264",
+                    "resolution": format!("{width}x{height}"),
+                    "bitrate": bitrate,
+                    "startTimestamp": start_ms / 1000,
+                    "audio_encoder": "aac",
+                    "audio_guid": audio.and_then(|a| a.guid.clone()).unwrap_or_default(),
+                    "subtitle_guid": "",
+                    "channels": 2,
+                    "forced_sdr": 1,
+                }),
+            )
+            .await?;
+        let link = json_str(&data["play_link"])
+            .filter(|l| !l.is_empty())
+            .ok_or_else(|| Error::InvalidResponse("fnos play/play: no play_link".into()))?;
+        let url = if link.starts_with("http://") || link.starts_with("https://") {
+            Url::parse(&link)
+                .map_err(|_| Error::InvalidResponse("fnos play/play: bad play_link".into()))?
+        } else {
+            let (path, query) = link.split_once('?').unwrap_or((link.as_str(), ""));
+            let mut url = self.url(
+                path.strip_prefix(self.base.path().trim_end_matches('/'))
+                    .unwrap_or(path),
+                &[],
+            );
+            if !query.is_empty() {
+                url.set_query(Some(query));
+            }
+            url
+        };
+        // Only this server's own address gets the token.
+        if url.origin() != self.base.origin() {
+            return Err(Error::InvalidResponse(
+                "fnos play/play: play_link on another host".into(),
+            ));
+        }
+        *self.transcode_link.lock().expect("lock") = Some(link);
+        let mut headers = self.auth_headers();
+        for h in &mut headers {
+            if h.name == "Cookie" {
+                h.value = format!("mode=relay; Trim-MC-token={token}");
+            }
+        }
+        Ok(PlaybackRequest {
+            url: url.into(),
+            headers,
+        })
+    }
+
     /// The poster via sys/img, scaled to `max_width`. Needs the raw token in
     /// Authorization (no Authx), like the web client.
     pub fn image_request(&self, item: &MediaItem, max_width: u32) -> Option<PlaybackRequest> {
@@ -748,7 +856,7 @@ impl FnosClient {
     /// fnOS has one play/record call for start, progress and stop (seconds).
     pub async fn report(
         &self,
-        _kind: ReportKind,
+        kind: ReportKind,
         source: &MediaSource,
         position_ms: i64,
         _play_session_id: Option<&str>,
@@ -772,21 +880,36 @@ impl FnosClient {
             };
             chosen.and_then(|s| s.guid.clone()).unwrap_or_default()
         };
-        self.post(
-            "/play/record",
-            json!({
-                "item_guid": source.item_id,
-                "media_guid": source.id,
-                "video_guid": guid(StreamKind::Video, false),
-                "audio_guid": guid(StreamKind::Audio, true),
-                "subtitle_guid": "",
-                "play_link": "",
-                "ts": seconds,
-                "duration": source.runtime_ms.unwrap_or(0) / 1000,
-            }),
-        )
-        .await
-        .map(drop)
+        let link = self.transcode_link.lock().expect("lock").clone();
+        let recorded = self
+            .post(
+                "/play/record",
+                json!({
+                    "item_guid": source.item_id,
+                    "media_guid": source.id,
+                    "video_guid": guid(StreamKind::Video, false),
+                    "audio_guid": guid(StreamKind::Audio, true),
+                    "subtitle_guid": "",
+                    "play_link": link.clone().unwrap_or_default(),
+                    "ts": seconds,
+                    "duration": source.runtime_ms.unwrap_or(0) / 1000,
+                }),
+            )
+            .await
+            .map(drop);
+        if kind == ReportKind::Stopped {
+            let running = self.transcode_link.lock().expect("lock").take();
+            if let Some(link) = running {
+                // Frees the server's encoder; the web client does this on leaving the player.
+                let _ = self
+                    .post(
+                        "/media/p",
+                        json!({"req": "media.quit", "reqid": net::random_hex(8), "playLink": link}),
+                    )
+                    .await;
+            }
+        }
+        recorded
     }
 
     pub async fn set_played(&self, item_id: &str, played: bool) -> Result<(), Error> {
