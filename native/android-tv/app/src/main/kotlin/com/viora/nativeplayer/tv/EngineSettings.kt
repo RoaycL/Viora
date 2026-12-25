@@ -8,7 +8,6 @@ import uniffi.viora_engine.SettingsSection
 import uniffi.viora_engine.Store
 import uniffi.viora_engine.parentalCheckPin
 import uniffi.viora_engine.parentalHashPin
-import uniffi.viora_engine.ratingNormalizeKey
 import uniffi.viora_engine.setParental
 import uniffi.viora_engine.settingsGet
 import uniffi.viora_engine.settingsSet
@@ -23,9 +22,14 @@ internal class EngineSettings(private val store: Store, private val secrets: Sec
     fun read(section: SettingsSection): JSONObject =
         settingsGet(store, section)?.let { runCatching { JSONObject(it) }.getOrNull() } ?: JSONObject()
 
-    private fun edit(section: SettingsSection, change: JSONObject.() -> Unit) {
+    fun edit(section: SettingsSection, change: JSONObject.() -> Unit) {
         settingsSet(store, section, read(section).apply(change).toString())
+        touch()
     }
+
+    /** Called when something that syncs was changed here (自动同步). */
+    @Volatile var changed: (() -> Unit)? = null
+    fun touch() { changed?.invoke() }
 
     /** 反向代理的完整地址；空 = 不用。 */
     var proxyBase: String
@@ -73,12 +77,12 @@ internal class EngineSettings(private val store: Store, private val secrets: Sec
     fun segmentConfig(): uniffi.viora_engine.SegmentConfig =
         segmentConfigFromSettings(settingsGet(store, SettingsSection.SEGMENTS), segmentKeys(), proxyBase)
 
-    data class Tmdb(val apiKey: String, val useProxy: Boolean)
+    data class Tmdb(val apiKey: String, val useProxy: Boolean, val baseUrl: String = "")
 
     var tmdb: Tmdb
-        get() = Tmdb(secrets.get(TMDB_KEY).orEmpty(), read(SettingsSection.TMDB).optBoolean("useProxy", false))
+        get() = read(SettingsSection.TMDB).let { Tmdb(secrets.get(TMDB_KEY).orEmpty(), it.optBoolean("useProxy", false), it.optString("baseUrl").trim()) }
         set(value) {
-            edit(SettingsSection.TMDB) { put("useProxy", value.useProxy) }
+            edit(SettingsSection.TMDB) { put("useProxy", value.useProxy).put("baseUrl", value.baseUrl.trim()) }
             secrets.put(TMDB_KEY, value.apiKey.trim())
         }
 
@@ -96,49 +100,61 @@ internal class EngineSettings(private val store: Store, private val secrets: Sec
             secrets.put(ASSRT_TOKEN, value.assrtToken.trim())
         }
 
-    /** Provider id (`omdb` / `trakt` / `mdblist`) to the user's own key; empty = the built-in one if any. */
-    fun ratingKeys(): Map<String, String> = RATING_IDS.associate { (id, _) -> id to secrets.get("ratings.$id").orEmpty() }
-
-    /** Each provider on when it has a key (own or built in), unless switched off in the settings. */
-    fun ratingsConfig(): uniffi.viora_engine.RatingsConfig {
-        val keys = ratingKeys()
-        val saved = read(SettingsSection.RATINGS).optJSONArray("providers")
-        fun switchedOff(id: String) = saved != null && (0 until saved.length()).any { i ->
-            saved.optJSONObject(i)?.let { it.optString("id") == id && !it.optBoolean("enabled", true) } == true
-        }
-        return uniffi.viora_engine.RatingsConfig(
-            RATING_IDS.map { (id, provider) ->
-                val key = keys[id].orEmpty()
-                uniffi.viora_engine.RatingProviderConfig(provider,
-                    (key.isNotEmpty() || uniffi.viora_engine.ratingBuiltinKeyAvailable(provider)) && !switchedOff(id), "", key)
-            },
-            "",
-        )
+    /** One 评分 service: its place in the order, switch, address and key. */
+    data class RatingService(val id: String, val provider: RatingProviderId, val enabled: Boolean, val baseUrl: String, val apiKey: String) {
+        val builtIn get() = uniffi.viora_engine.ratingBuiltinKeyAvailable(provider)
+        val configured get() = apiKey.isNotEmpty() || builtIn
     }
+
+    /** The services in the saved order; one never saved is on when it has a key, own or built in. */
+    fun ratings(): List<RatingService> {
+        val saved = read(SettingsSection.RATINGS).optJSONArray("providers")?.let { a -> (0 until a.length()).mapNotNull(a::optJSONObject) }.orEmpty()
+        fun at(id: String) = saved.indexOfFirst { it.optString("id") == id }
+        return RATING_IDS.sortedBy { (id, _) -> at(id).takeIf { it >= 0 } ?: saved.size }.map { (id, provider) ->
+            val before = saved.getOrNull(at(id))
+            RatingService(id, provider, before?.optBoolean("enabled", true) ?: true, before?.optString("baseUrl").orEmpty().trim(), secrets.get("ratings.$id").orEmpty())
+        }
+    }
+
+    fun saveRatings(services: List<RatingService>) {
+        edit(SettingsSection.RATINGS) {
+            put("providers", JSONArray().apply {
+                for (r in services) put(JSONObject().put("id", r.id).put("enabled", r.enabled).put("baseUrl", r.baseUrl.trim()))
+            })
+        }
+        for (r in services) secrets.put("ratings.${r.id}", r.apiKey)
+    }
+
+    var ratingsProxied: Boolean
+        get() = read(SettingsSection.RATINGS).optBoolean("useProxy", false)
+        set(value) = edit(SettingsSection.RATINGS) { put("useProxy", value) }
+
+    /** The saved order, switches and addresses; a service without any key stays off. */
+    fun ratingsConfig() = uniffi.viora_engine.RatingsConfig(
+        ratings().map { uniffi.viora_engine.RatingProviderConfig(it.provider, it.enabled && it.configured, it.baseUrl, it.apiKey) },
+        if (ratingsProxied) proxyBase else "",
+    )
 
     fun ratingsSyncKeys(): Boolean = read(SettingsSection.RATINGS).optBoolean("syncKeys", false)
 
-    /** Saves keys (normalized: a pasted URL or `apikey=` works); a provider with a key is switched on. */
-    fun saveRatings(keys: Map<String, String>, syncKeys: Boolean) {
-        val normalized = RATING_IDS.associate { (id, provider) ->
-            val raw = keys[id].orEmpty().trim()
-            id to if (raw.isEmpty()) "" else ratingNormalizeKey(provider, raw)
+    fun setRatingsSyncKeys(on: Boolean) = edit(SettingsSection.RATINGS) { put("syncKeys", on) }
+
+    /** Danmaku switches; danmu_api addresses carry a token, so they live in [secrets] (a JSON array, as the sync has it). */
+    data class Danmaku(val enabled: Boolean, val servers: List<String>, val useBuiltin: Boolean)
+
+    var danmaku: Danmaku
+        get() {
+            val saved = read(SettingsSection.DANMAKU)
+            // Older trial builds saved one address per line.
+            val raw = secrets.get(DANMAKU_SERVERS).orEmpty()
+            val list = runCatching { JSONArray(raw).let { a -> (0 until a.length()).map(a::optString) } }.getOrElse { raw.lines() }
+            return Danmaku(saved.optBoolean("enabled", true), list.map(String::trim).filter(String::isNotEmpty), saved.optBoolean("useBuiltin", true))
         }
-        val old = read(SettingsSection.RATINGS).optJSONArray("providers")
-        edit(SettingsSection.RATINGS) {
-            put("providers", JSONArray().apply {
-                for ((id, _) in RATING_IDS) {
-                    val before = (0 until (old?.length() ?: 0)).map { old!!.optJSONObject(it) }
-                        .firstOrNull { it?.optString("id") == id }
-                    put(JSONObject().put("id", id)
-                        .put("enabled", normalized.getValue(id).isNotEmpty() || before?.optBoolean("enabled") == true)
-                        .put("baseUrl", before?.optString("baseUrl").orEmpty()))
-                }
-            })
-            put("syncKeys", syncKeys)
+        set(value) {
+            val servers = value.servers.map { uniffi.viora_engine.danmakuNormalizeServer(it) }.filter(String::isNotEmpty).distinct().take(3)
+            secrets.put(DANMAKU_SERVERS, JSONArray(servers).toString().takeIf { servers.isNotEmpty() })
+            edit(SettingsSection.DANMAKU) { put("enabled", value.enabled).put("useBuiltin", value.useBuiltin) }
         }
-        for ((id, key) in normalized) secrets.put("ratings.$id", key)
-    }
 
     fun parental(): ParentalConfig {
         val json = read(SettingsSection.PARENTAL)
@@ -155,6 +171,9 @@ internal class EngineSettings(private val store: Store, private val secrets: Sec
         require(pin.trim().length == 4 && pin.trim().all(Char::isDigit)) { "PIN 要 4 位数字" }
         writeParental(ParentalConfig(true, maxAge, parentalHashPin(pin, deviceId), blockUnrated))
     }
+
+    /** The age and the unrated switch, chosen before kids mode is on. */
+    fun saveParentalChoices(maxAge: Int, blockUnrated: Boolean) = writeParental(parental().copy(maxAge = maxAge, blockUnrated = blockUnrated))
 
     /** Leaves kids mode; false when the PIN is wrong. */
     fun disableParental(pin: String): Boolean {
@@ -179,6 +198,7 @@ internal class EngineSettings(private val store: Store, private val secrets: Sec
 
     companion object {
         val SEGMENT_LABELS = linkedMapOf("theintrodb" to "TheIntroDB", "introdb" to "IntroDB", "publicmetadb" to "PublicMetaDB（需要个人 Key）")
+        const val DANMAKU_SERVERS = "danmaku.servers"
         const val TMDB_KEY = "tmdb.apiKey"
         const val OS_PASSWORD = "subtitles.osPassword"
         const val ASSRT_TOKEN = "subtitles.assrtToken"

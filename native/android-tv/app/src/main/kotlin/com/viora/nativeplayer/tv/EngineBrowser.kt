@@ -6,7 +6,9 @@ import uniffi.viora_engine.ItemKind
 import uniffi.viora_engine.MediaLibrary
 import uniffi.viora_engine.MediaItem
 import uniffi.viora_engine.MediaSource
+import uniffi.viora_engine.Header
 import uniffi.viora_engine.PlaybackInfo
+import uniffi.viora_engine.PlaybackRequest
 import uniffi.viora_engine.PlexPin
 import uniffi.viora_engine.plexCheckPin
 import uniffi.viora_engine.plexCreatePin
@@ -14,8 +16,16 @@ import uniffi.viora_engine.StreamKind
 import uniffi.viora_engine.ReportKind
 import uniffi.viora_engine.ServerAccount
 import uniffi.viora_engine.ServerKind
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
@@ -28,7 +38,6 @@ import org.json.JSONObject
 import uniffi.viora_engine.SettingsSection
 import uniffi.viora_engine.SyncSection
 import uniffi.viora_engine.settingsGet
-import uniffi.viora_engine.settingsSet
 import uniffi.viora_engine.syncApplyPayload
 import uniffi.viora_engine.syncBuildPayload
 import uniffi.viora_engine.ServerRecord
@@ -40,11 +49,9 @@ import uniffi.viora_engine.SkipSegment
 import uniffi.viora_engine.segmentConfigDefaults
 import uniffi.viora_engine.SyncAction
 import uniffi.viora_engine.SyncHost
-import uniffi.viora_engine.SyncMode
 import uniffi.viora_engine.SyncOutcome
 import uniffi.viora_engine.WebDavConfig
 import uniffi.viora_engine.syncMergeServers
-import uniffi.viora_engine.webdavSync
 import uniffi.viora_engine.accountScope
 import uniffi.viora_engine.TmdbCard
 import uniffi.viora_engine.TmdbClient
@@ -96,9 +103,9 @@ import uniffi.viora_engine.danmakuTarget
 internal class EngineBrowser(
     private val storePath: String,
     appVersion: String,
-    private val deviceName: String,
+    val deviceName: String,
     /** Passwords, session tokens and WebDAV / danmaku secrets; the Keystore on a device. */
-    private val secrets: SecretVault = MemoryVault(),
+    internal val secrets: SecretVault = MemoryVault(),
 ) : AutoCloseable {
     data class Saved(val kind: ServerKind, val address: String, val username: String)
 
@@ -111,6 +118,8 @@ internal class EngineBrowser(
         val source: MediaSource,
         val playSessionId: String?,
         val subtitles: List<Subtitle>,
+        /** The server it plays from; empty for a downloaded file. */
+        val serverId: String = "",
         /** True once the server transcodes because this device could not decode the file. */
         val transcoded: Boolean = false,
         val item: MediaItem? = null,
@@ -121,33 +130,34 @@ internal class EngineBrowser(
     /** An external subtitle file; embedded ones the player finds in the stream itself. */
     data class Subtitle(val url: String, val mimeType: String, val language: String?, val label: String, val isDefault: Boolean)
 
-    private val store = Store.open(storePath)
-    private val identity = ClientIdentity(
+    internal val store = Store.open(storePath)
+    internal val identity = ClientIdentity(
         clientName = "Viora TV",
         deviceName = deviceName,
         installId = store.deviceId(),
         appVersion = appVersion,
         userAgent = "Viora/$appVersion (Android TV)",
     )
-    @Volatile private var account: ServerAccount? = null
     /** Proxy, UA, TMDB, subtitles, ratings, kids mode: the stable app's settings, kept in the engine. */
     val settings = EngineSettings(store, secrets, store.deviceId()).also { it.applyParental() }
-    /** For the player: the user's own UA from 设置, else Viora's. */
-    val userAgent: String get() = settings.userAgent.ifEmpty { identity.userAgent }
+    val options = PlaybackOptions(settings)
 
-    /** The store id of the signed-in server. */
+    internal class Opened(val account: ServerAccount, val userId: String?)
+
+    /** Every server signed in now, by id. All are equal; [serverId] is only the one opened last. */
+    private val opened = ConcurrentHashMap<String, Opened>()
+    /** Sign-ins under way: whoever asks for a server meanwhile waits for the same one. */
+    private val opening = HashMap<String, Deferred<Opened?>>()
+    /** Sign-ins and index reads go on when the page that asked for them is gone. */
+    internal val work = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** The server opened last: the home page starts with it and its versions come first. */
     @Volatile var serverId: String? = null
         private set
-    @Volatile private var userId: String? = null
-    /** The index of the signed-in server was brought up to date in this session. */
-    @Volatile private var indexed: String? = null
-    /** Other saved servers signed in for a search across servers: id to (account, user id). */
-    private val others = java.util.concurrent.ConcurrentHashMap<String, Pair<ServerAccount, String?>>()
-    /** Search results that live on another server than the current one: item id to server id. */
-    private val itemServer = java.util.concurrent.ConcurrentHashMap<String, String>()
-    /** Servers the last search couldn't reach, by name. */
-    @Volatile var searchMissed: List<String> = emptyList()
-        private set
+    /** Servers whose index was brought up to date in this session. */
+    internal val indexed: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    /** Tested since the start, and no line answered. */
+    internal val offline: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     /** Server id to password, for the sync payload and merge. */
     private fun passwords(): HashMap<String, String> = HashMap<String, String>().apply {
@@ -178,29 +188,11 @@ internal class EngineBrowser(
         return store.server(id)?.let(::saved)
     }
 
-    /** Every server in the store, e.g. after a sync, with the password if one is known. */
-    fun savedServers(): List<Pair<Saved, String?>> = store.servers().map { saved(it) to secrets.get(PW + it.id) }
-
     /** The line to use: the user's pick, else the fastest measured, else the first (through the proxy when marked). */
-    private fun saved(record: ServerRecord): Saved {
+    internal fun saved(record: ServerRecord): Saved {
         val line = bestLine(record)
         val address = line?.let { runCatching { lineAddress(it, settings.proxyBase) }.getOrNull() ?: it.url }.orEmpty()
         return Saved(record.kind, address, record.username)
-    }
-
-    /** The current (or last) server's lines with a fresh latency each (null = can't be reached). */
-    suspend fun probeServerLines(): Pair<ServerRecord, List<ServerLine>>? {
-        val id = serverId ?: store.setting(LAST_SERVER) ?: return null
-        val record = store.server(id) ?: return null
-        val session = secrets.get(SESSION + id)?.let { runCatching { JSONObject(it) }.getOrNull() }
-        val probed = probeLines(LineProbe(
-            kind = record.kind, username = record.username, lines = record.lines, proxyBase = settings.proxyBase,
-            userId = session?.optString("userId")?.ifEmpty { null }, token = session?.optString("token")?.ifEmpty { null },
-            timeoutMs = 4_000u,
-        ), identity)
-        val updated = record.copy(lines = probed)
-        store.saveServer(updated)
-        return updated to probed
     }
 
     /**
@@ -221,7 +213,7 @@ internal class EngineBrowser(
         val manifest = updateManifest
         require(manifest.isNotEmpty()) { "还没有填更新地址" }
         val current = checkNotNull(appVersionParse(identity.appVersion)) { "读不出这个版本号：${identity.appVersion}" }
-        return updateCheck(identity, UpdateConfig("", "", manifest, updateBeta, settings.proxyBase, false),
+        return updateCheck(identity, UpdateConfig("", "", manifest, updateBeta, settings.proxyBase, local("update_proxy")),
             UpdatePlatform.ANDROID, abi, current)
     }
 
@@ -231,13 +223,6 @@ internal class EngineBrowser(
             override fun progress(received: Long, total: Long?) = progress(received, total)
         }))
 
-    /** Picks a line (null = automatic, the fastest); the next sign-in uses it. */
-    fun chooseLine(lineId: String?) {
-        val id = serverId ?: store.setting(LAST_SERVER) ?: return
-        val record = store.server(id) ?: return
-        store.saveServer(record.copy(activeLineId = lineId))
-    }
-
     /** The WebDAV form as last used; the password and passphrase are in the vault. */
     fun webDav(): WebDavConfig {
         val saved = section(SettingsSection.WEBDAV)
@@ -246,16 +231,6 @@ internal class EngineBrowser(
             url = text("url"), path = text("path", "Viora/viora-config.json"), username = text("username"),
             password = secrets.get(WEBDAV_PASSWORD).orEmpty(), passphrase = secrets.get(WEBDAV_PASSPHRASE).orEmpty(),
         )
-    }
-
-    private fun rememberWebDav(config: WebDavConfig) {
-        settingsSet(store, SettingsSection.WEBDAV, section(SettingsSection.WEBDAV).apply {
-            put("url", config.url.trim())
-            put("path", config.path.trim())
-            put("username", config.username.trim())
-        }.toString())
-        secrets.put(WEBDAV_PASSWORD, config.password)
-        secrets.put(WEBDAV_PASSPHRASE, config.passphrase)
     }
 
     /**
@@ -279,7 +254,7 @@ internal class EngineBrowser(
                 "opensubtitles_password" -> EngineSettings.OS_PASSWORD
                 "tmdb_api_key" -> EngineSettings.TMDB_KEY
                 "assrt_token" -> EngineSettings.ASSRT_TOKEN
-                "danmaku_servers" -> DANMAKU_SERVERS
+                "danmaku_servers" -> EngineSettings.DANMAKU_SERVERS
                 else -> null // tokens: a fresh sign-in makes a new one
             } ?: continue
             val value = secret.value
@@ -301,16 +276,15 @@ internal class EngineBrowser(
         return text
     }
 
-    /** One WebDAV sync of servers and settings; see the engine's `webdav_sync` for the rules. */
-    suspend fun sync(config: WebDavConfig, mode: SyncMode = SyncMode.AUTO): SyncOutcome {
-        // Saved first: the WebDAV section is part of what syncs, so the next run sees no change.
-        rememberWebDav(config)
-        return webdavSync(store, config, host, mode)
-    }
+    /** WebDAV sync by hand and by itself. */
+    val webDavSync = WebDavRunner(this)
 
-    private val host = object : SyncHost {
-        override fun payload(): String =
-            syncBuildPayload(store, SyncSection.entries, syncSecrets(), "Android TV · $deviceName")
+    /** What this device would send: [sections] with their keys and passwords. */
+    internal fun payload(sections: List<SyncSection> = SyncSection.entries): String =
+        syncBuildPayload(store, sections, syncSecrets(), "Android TV · ${options.deviceName.ifEmpty { deviceName }}")
+
+    internal val host = object : SyncHost {
+        override fun payload(): String = this@EngineBrowser.payload()
 
         override fun apply(remote: String, replaceServers: Boolean): String {
             val applied = syncApplyPayload(store, remote, syncSecrets(), replaceServers)
@@ -325,6 +299,9 @@ internal class EngineBrowser(
             for ((key, value) in applied.secrets) {
                 if (key.startsWith("server.")) secrets.put(PW + key.removePrefix("server."), value) else secrets.put(key, value)
             }
+            // New addresses, names and keys count from the next request on.
+            reconnect()
+            settings.applyParental()
             return applied.summary.ifEmpty { "没有变化" }
         }
     }
@@ -336,7 +313,7 @@ internal class EngineBrowser(
      * [imported] with the summary after each import.
      */
     suspend fun lanReceive(changed: () -> Unit, imported: (String) -> Unit): LanReceiver =
-        uniffi.viora_engine.lanReceive("Viora · $deviceName", identity.appVersion, object : LanImportHandler {
+        uniffi.viora_engine.lanReceive("Viora · ${options.deviceName.ifEmpty { deviceName }}", identity.appVersion, object : LanImportHandler {
             override fun import(payload: String, from: String): LanImportReply = try {
                 val summary = host.apply(payload, false)
                 imported(if (from.isEmpty()) summary else "来自$from：$summary")
@@ -360,24 +337,19 @@ internal class EngineBrowser(
     /** The Plex account token once the code is linked, else null. Pass it as the password. */
     suspend fun plexToken(pin: PlexPin): String? = plexCheckPin(identity, pin.id)
 
-    /** Signs in and lists the libraries. A failed sign-in keeps no account. */
+    // ---- 登录 ----
+
+    /** Signs in, saves the server and lists its libraries. A failed sign-in keeps no account. */
     suspend fun signIn(kind: ServerKind, address: String, username: String, password: String): List<MediaLibrary> {
-        account?.close()
-        account = null
         val url = address.trim().trimEnd('/')
         val user = username.trim()
-        val next = ServerAccount(kind, url, user, identity)
+        val next = ServerAccount(kind, url, user, named())
         try {
             val session = next.login(password)
             val libraries = next.libraries()
-            account = next
-            userId = session.userId
-            serverId = remember(kind, url, user, password)?.also { id ->
-                secrets.put(SESSION + id, JSONObject().apply {
-                    put("userId", session.userId)
-                    put("token", session.token)
-                }.toString())
-            }
+            val id = checkNotNull(remember(kind, url, user, password)) { "The server was not saved." }
+            keepSession(id, session.userId, session.token)
+            take(id, next, session.userId)
             return libraries
         } catch (failure: Throwable) {
             next.close()
@@ -385,311 +357,214 @@ internal class EngineBrowser(
         }
     }
 
-    /**
-     * Signs in to the last server again without asking: its saved session first (no
-     * password sent), else its saved password. Null when nothing is saved.
-     */
-    suspend fun resume(): List<MediaLibrary>? {
-        val id = store.setting(LAST_SERVER) ?: return null
-        val record = store.server(id) ?: return null
-        val address = saved(record).address
-        val session = secrets.get(SESSION + id)?.let { runCatching { JSONObject(it) }.getOrNull() }
-        val userId = session?.optString("userId")
-        val token = session?.optString("token")
-        if (!userId.isNullOrEmpty() && !token.isNullOrEmpty()) {
-            val next = ServerAccount(record.kind, address, record.username, identity)
-            try {
-                next.restore(userId, token)
-                val libraries = next.libraries()
-                account?.close()
-                account = next
-                serverId = id
-                this.userId = userId
-                return libraries
-            } catch (expired: EngineException.AuthRejected) {
-                next.close()
-                secrets.put(SESSION + id, null)
-            } catch (failure: Throwable) {
-                next.close()
-                throw failure
-            }
-        }
-        val password = secrets.get(PW + id) ?: return null
-        return signIn(record.kind, address, record.username, password)
-    }
+    private fun keepSession(id: String, userId: String, token: String) =
+        secrets.put(SESSION + id, JSONObject().put("userId", userId).put("token", token).toString())
 
-    /** The whole library, or an error; never a partial list. */
-    suspend fun items(libraryId: String): List<MediaItem> = signedIn().libraryItems(libraryId)
-
-    /** One line of the home page: a title, then server items or TMDB cards (with the server copy, if any). */
-    sealed class HomeEntry {
-        data class Header(val text: String) : HomeEntry()
-        data class Item(val item: MediaItem) : HomeEntry()
-        data class Card(val card: TmdbCard, val onServer: MediaItem?) : HomeEntry()
-    }
-
-    private fun tmdbConfig(): TmdbConfig {
-        val tmdb = settings.tmdb
-        val kids = settings.parental()
-        return TmdbConfig(
-            apiKey = tmdb.apiKey,
-            baseUrl = "",
-            proxyBase = if (tmdb.useProxy) settings.proxyBase else "",
-            kidsMaxAge = kids.maxAge.takeIf { kids.enabled },
-            utcOffsetMinutes = java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000,
-        )
-    }
-
-    /**
-     * The stable app's home: 继续观看, 最新入库, then TMDB rows when a TMDB key (own or
-     * built-in) is there. A TMDB title found on this server (local index) plays from it.
-     */
-    suspend fun home(): List<HomeEntry> {
-        val account = signedIn()
-        val out = mutableListOf<HomeEntry>()
-        fun section(title: String, items: List<MediaItem>) {
-            if (items.isEmpty()) return
-            out += HomeEntry.Header(title)
-            items.mapTo(out) { HomeEntry.Item(it) }
-        }
-        section("继续观看", account.resume(HOME_ROW))
-        section("最新入库", account.latest(null, HOME_ROW))
-        val config = tmdbConfig()
-        if (tmdbEnabled(config)) {
-            val failures = mutableListOf<String>()
-            TmdbClient(store, identity, config).use { tmdb ->
-                for ((row, title) in TMDB_ROWS) {
-                    val cards = try {
-                        tmdb.row(row)
-                    } catch (failure: EngineException) {
-                        failures += title
-                        Log.w("VioraEngine", "tmdb row $row: ${failure.javaClass.simpleName}")
-                        continue
-                    }
-                    if (cards.isEmpty()) continue
-                    out += HomeEntry.Header("$title · TMDB")
-                    cards.take(HOME_ROW).mapTo(out) { HomeEntry.Card(it, onServer(it)) }
-                }
-            }
-            if (failures.isNotEmpty()) out += HomeEntry.Header("TMDB 暂时读不到：${failures.joinToString("、")}")
-        }
-        return out
-    }
-
-    /** The stable home page: a hero carousel, then rows of server titles and TMDB cards. */
-    data class HomePage(
-        val hero: List<HomeEntry>,
-        val heroBadge: String,
-        val shelves: List<Pair<String, List<HomeEntry>>>,
-        val notes: List<String>,
-        val people: List<uniffi.viora_engine.TmdbPerson> = emptyList(),
-        val networks: List<uniffi.viora_engine.TmdbNetwork> = emptyList(),
-    )
-
-    /**
-     * Like the stable app's home: the hero is TMDB 今日趋势 (titles with a backdrop) or, without
-     * TMDB, the latest titles; then 继续观看, 最近入库 and the TMDB rows.
-     */
-    suspend fun homePage(): HomePage = coroutineScope {
-        val account = signedIn()
-        val resume = async { runCatching { account.resume(HOME_ROW) }.getOrDefault(emptyList()) }
-        val latest = async { runCatching { account.latest(null, HOME_ROW) }.getOrDefault(emptyList()) }
-        val shelves = mutableListOf<Pair<String, List<HomeEntry>>>()
-        val notes = mutableListOf<String>()
-        resume.await().takeIf { it.isNotEmpty() }?.let { shelves += "继续观看" to it.map { item -> HomeEntry.Item(item) } }
-        latest.await().takeIf { it.isNotEmpty() }?.let { shelves += "最近入库" to it.map { item -> HomeEntry.Item(item) } }
-        var hero: List<HomeEntry> = emptyList()
-        var badge = "最近入库"
-        var people: List<uniffi.viora_engine.TmdbPerson> = emptyList()
-        var networks: List<uniffi.viora_engine.TmdbNetwork> = emptyList()
-        val config = tmdbConfig()
-        if (tmdbEnabled(config)) {
-            val failures = mutableListOf<String>()
-            TmdbClient(store, identity, config).use { tmdb ->
-                val rows = HOME_TMDB_ROWS.map { (row, title) -> title to async { runCatching { tmdb.row(row) } } }
-                val trending = async { runCatching { tmdb.row(TmdbRow.TRENDING_DAY) } }
-                val popular = async { runCatching { tmdb.popularPeople() } }
-                trending.await().getOrNull()?.filter { !it.backdropPath.isNullOrEmpty() }?.take(HERO_COUNT)
-                    ?.takeIf { it.isNotEmpty() }?.let { cards ->
-                        hero = cards.map { HomeEntry.Card(it, onServer(it)) }
-                        badge = "今日趋势"
-                    }
-                for ((title, row) in rows) {
-                    val cards = row.await().getOrElse {
-                        failures += title
-                        Log.w("VioraEngine", "tmdb row $title: ${it.javaClass.simpleName}")
-                        null
-                    } ?: continue
-                    if (cards.isEmpty()) continue
-                    shelves += title to cards.take(HOME_ROW).map { HomeEntry.Card(it, onServer(it)) }
-                }
-                people = popular.await().getOrDefault(emptyList()).take(HOME_ROW)
-            }
-            networks = uniffi.viora_engine.tmdbNetworks()
-            if (failures.isNotEmpty()) notes += "TMDB 暂时读不到：${failures.joinToString("、")}"
-        }
-        if (hero.isEmpty()) {
-            hero = latest.await().filter { !it.backdropImageTag.isNullOrEmpty() }.take(HERO_COUNT).map { HomeEntry.Item(it) }
-        }
-        HomePage(hero, badge, shelves, notes, people, networks)
-    }
-
-    /** A person's work from TMDB, each with this server's copy when it has one. */
-    suspend fun personCredits(id: Long): List<HomeEntry> =
-        TmdbClient(store, identity, tmdbConfig()).use { it.person(id) }.credits.map { HomeEntry.Card(it, onServer(it)) }
-
-    /** A network's shows from TMDB, each with this server's copy when it has one. */
-    suspend fun networkTitles(id: Long): List<HomeEntry> =
-        TmdbClient(store, identity, tmdbConfig()).use { it.network(id) }.map { HomeEntry.Card(it, onServer(it)) }
-
-    /** One title by id on the current server (a hand-over from another page). */
-    suspend fun item(id: String): MediaItem = signedIn().item(id)
-
-    /** The newest titles of one library (or all of them). */
-    suspend fun latest(libraryId: String?, count: Int): List<MediaItem> = signedIn().latest(libraryId, count)
-
-    /** The first backdrop scaled by the server to about [width] pixels. */
-    suspend fun backdropRequest(item: MediaItem, width: Int): uniffi.viora_engine.PlaybackRequest? =
-        (itemServer[item.id]?.let { others[it]?.first } ?: account)?.backdropRequest(item, width.toUInt())
-
-    /** A library's own picture, asked for like a poster. */
-    suspend fun libraryImageRequest(library: MediaLibrary, width: Int): uniffi.viora_engine.PlaybackRequest? {
-        if (library.primaryImageTag.isNullOrEmpty()) return null
-        val item = MediaItem(library.id, library.name, null, ItemKind.OTHER, null, emptyList(), null, null, null, null, null, null,
-            null, null, library.primaryImageTag, null, null, null, null, null, null, null, null)
-        return account?.imageRequest(item, width.toUInt())
-    }
-
-    /** A TMDB image address (no headers needed). */
-    fun tmdbImage(path: String, size: String): String = uniffi.viora_engine.tmdbImageUrl(tmdbConfig(), path, size)
-
-    /** Every saved server, newest access first. */
-    fun servers(): List<ServerRecord> = store.servers().sortedByDescending { it.lastAccessMs ?: 0L }
-
-    /**
-     * Makes a saved server the current one: a server signed in on the side switches over;
-     * any other is signed in with what the Keystore kept. Null when nothing is saved for it.
-     */
-    suspend fun openServer(id: String): List<MediaLibrary>? {
-        if (id == serverId) return signedIn().libraries()
-        if (others.containsKey(id)) return switchTo(id)
-        val previous = store.setting(LAST_SERVER)
-        store.setSetting(LAST_SERVER, id)
-        val found = try {
-            resume()
-        } catch (failure: Throwable) {
-            previous?.let { store.setSetting(LAST_SERVER, it) }
-            throw failure
-        }
-        if (found == null) previous?.let { store.setSetting(LAST_SERVER, it) } else indexed = null
-        return found
-    }
-
-    /** This server's copy of a TMDB title, through the local index (brought up to date once a session). */
-    suspend fun onServer(card: TmdbCard): MediaItem? {
-        val id = serverId ?: return null
-        ensureIndex()
-        val kind = if (card.isTv) ItemKind.SERIES else ItemKind.MOVIE
-        return store.indexByTmdb(kind, card.id.toString(), null).firstOrNull { it.serverId == id }?.item
-    }
-
-    private suspend fun ensureIndex() {
-        val account = signedIn()
-        val id = checkNotNull(serverId) { "Sign in first." }
-        val scopes = indexScopes()
-        val scope = scopes[id] ?: return
-        if (indexed != scope) {
-            // Every known server stays bound, so the current one's sync keeps the others' indexes.
-            store.bindIndexAccounts(scopes)
-            syncIndex(store, account, id, scope, false)
-            indexed = scope
-        }
-    }
-
-    /** Index identity of every saved server whose user is known (signed in now, or a saved session). */
-    private fun indexScopes(): Map<String, String> = store.servers().filter { it.indexEnabled }.mapNotNull { record ->
-        val user = when (record.id) {
-            serverId -> userId
-            else -> if (others.containsKey(record.id)) others[record.id]?.second
-                else savedSession(record.id)?.first ?: record.userId
-        }
-        if (record.id != serverId && user.isNullOrEmpty()) null
-        else record.id to accountScope(record.id, record.kind, record.username, user)
-    }.toMap()
-
-    private fun savedSession(id: String): Pair<String, String>? {
+    internal fun savedSession(id: String): Pair<String, String>? {
         val session = secrets.get(SESSION + id)?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return null
         val user = session.optString("userId")
         val token = session.optString("token")
         return if (user.isNotEmpty() && token.isNotEmpty()) user to token else null
     }
 
-    /** Another saved server signed in without asking: saved session, else saved password. Null if neither works. */
-    private suspend fun openSide(record: ServerRecord): Pair<ServerAccount, String?>? {
+    /** The account of a server signed in now, else null. */
+    internal fun accountOf(id: String): ServerAccount? = opened[id]?.account
+
+    /** Puts [account] in place as this server's connection and makes it the server opened last. */
+    internal fun take(id: String, account: ServerAccount, userId: String?) {
+        synchronized(opening) { opening.remove(id) }
+        opened.put(id, Opened(account, userId))?.account?.close()
+        use(id)
+    }
+
+    /** Makes a saved server the one opened last. */
+    fun use(id: String) {
+        serverId = id
+        store.setSetting(LAST_SERVER, id)
+    }
+
+    /** The names, the UA or the proxy changed: every server is opened anew with them when it is next needed. */
+    internal fun reconnect() { for (id in opened.keys.toList()) drop(id) }
+
+    /** Forgets the open connection, not the sign-in: the next use opens it again as the server is saved now. */
+    internal fun drop(id: String) {
+        synchronized(opening) { opening.remove(id) }
+        opened.remove(id)?.account?.close()
+        indexed.remove(id)
+    }
+
+    /** Signs the server in without asking (saved session, else saved password) unless it is; null if neither works. */
+    internal suspend fun open(id: String): ServerAccount? {
+        accountOf(id)?.let { return it }
+        val record = store.server(id) ?: return null
+        val asked = synchronized(opening) {
+            opening[id] ?: work.async { openSaved(record) }.also { opening[id] = it }
+        }
+        val found = asked.await()
+        synchronized(opening) {
+            val wanted = opening[id] === asked
+            if (wanted) opening.remove(id)
+            // Edited, removed or opened by another way meanwhile: this account is no longer wanted.
+            if (found != null && wanted) opened.put(id, found)?.account?.close()
+            else if (found != null && opened[id] !== found) runCatching { found.account.close() }
+        }
+        return accountOf(id)
+    }
+
+    /** The server's account, or an error that says what to do. */
+    internal suspend fun on(id: String): ServerAccount = open(id) ?: throw FormException(
+        when {
+            store.server(id) == null -> "服务器不存在"
+            hasPassword(id) || savedSession(id) != null -> "连不上「${serverName(id)}」，或者登录已经失效"
+            else -> "「${serverName(id)}」没有保存的密码，请在资源库长按它，选「编辑」填上"
+        },
+    )
+
+    private suspend fun openSaved(record: ServerRecord): Opened? {
         val address = saved(record).address
         if (address.isEmpty()) return null
         savedSession(record.id)?.let { (user, token) ->
-            val next = ServerAccount(record.kind, address, record.username, identity)
+            val next = ServerAccount(record.kind, address, record.username, identityFor(record))
             try {
                 next.restore(user, token)
                 next.libraries()
-                return next to user
-            } catch (cancelled: CancellationException) {
+                return Opened(next, user)
+            } catch (expired: EngineException.AuthRejected) {
                 next.close()
-                throw cancelled
-            } catch (_: Exception) {
+                secrets.put(SESSION + record.id, null)
+            } catch (failure: Exception) {
                 next.close()
+                if (failure is CancellationException) throw failure
+                Log.i("VioraEngine", "restore: ${failure.javaClass.simpleName}")
             }
         }
         val password = secrets.get(PW + record.id) ?: return null
-        val next = ServerAccount(record.kind, address, record.username, identity)
+        val next = ServerAccount(record.kind, address, record.username, identityFor(record))
         return try {
             val session = next.login(password)
-            secrets.put(SESSION + record.id, JSONObject().apply {
-                put("userId", session.userId)
-                put("token", session.token)
-            }.toString())
-            next to session.userId
-        } catch (cancelled: CancellationException) {
+            keepSession(record.id, session.userId, session.token)
+            Opened(next, session.userId)
+        } catch (failure: Exception) {
             next.close()
-            throw cancelled
-        } catch (_: Exception) {
-            next.close()
+            if (failure is CancellationException) throw failure
+            Log.i("VioraEngine", "sign-in: ${failure.javaClass.simpleName}")
             null
         }
     }
 
-    /**
-     * Signs the other saved servers in (at most once per session) and brings their
-     * indexes up to date when older than [SIDE_INDEX_MAX_AGE_MS]. A server that can't be
-     * reached in time is left out and named in [searchMissed]; the search still runs.
-     */
-    private suspend fun prepareOtherServers() = coroutineScope {
-        val missed = java.util.Collections.synchronizedList(ArrayList<String>())
-        val records = store.servers().filter { it.indexEnabled && it.aggregate && it.id != serverId }
-        records.filter { !others.containsKey(it.id) }.map { record ->
-            async {
-                val side = withTimeoutOrNull(SIDE_TIMEOUT_MS) { openSide(record) }
-                if (side != null) others[record.id] = side else missed += record.name.ifEmpty { record.username }
-            }
-        }.awaitAll()
-        val scopes = indexScopes()
-        store.bindIndexAccounts(scopes)
-        records.mapNotNull { record -> others[record.id]?.let { record to it.first } }.map { (record, side) ->
-            async {
-                val scope = scopes[record.id] ?: return@async
-                val at = store.indexSyncedAt(record.id)
-                if (at != null && System.currentTimeMillis() - at < SIDE_INDEX_MAX_AGE_MS) return@async
-                val done = withTimeoutOrNull(SIDE_TIMEOUT_MS * 4) {
-                    runCatching { syncIndex(store, side, record.id, scope, false) }.isSuccess
-                }
-                if (done != true && at == null) missed += record.name.ifEmpty { record.username }
-            }
-        }.awaitAll()
-        searchMissed = missed.toList()
+    /** The last server signed in, when none is yet. False when nothing saved works. */
+    suspend fun ready(): Boolean {
+        serverId?.let { if (accountOf(it) != null) return true }
+        val order = listOfNotNull(store.setting(LAST_SERVER)) + visibleServers().map { it.id }
+        for (id in order.distinct()) if (open(id) != null) {
+            use(id)
+            return true
+        }
+        return false
     }
 
-    private fun subtitleSearch(): SubtitleSearch {
+    fun hasPassword(id: String) = !secrets.get(PW + id).isNullOrEmpty()
+    fun passwordOf(id: String) = secrets.get(PW + id).orEmpty()
+    internal fun keepPassword(id: String, password: String?) = secrets.put(PW + id, password)
+    internal fun forgetSession(id: String) = secrets.put(SESSION + id, null)
+
+    // ---- what the servers are told ----
+
+    /** 「Viora TV」 and the TV's name, unless 设置 has others. */
+    internal fun named() = identity.copy(
+        clientName = options.clientName.ifEmpty { identity.clientName }, deviceName = options.deviceName.ifEmpty { deviceName },
+    )
+
+    private fun playbackAgent(record: ServerRecord?) = record?.userAgent?.ifEmpty { null } ?: settings.userAgent.ifEmpty { identity.userAgent }
+
+    /**
+     * API and picture requests keep Viora's own UA unless 设置 says otherwise; 飞牛 signs its cloud
+     * links for the UA that asked, so there both are always the same.
+     */
+    internal fun identityFor(record: ServerRecord) =
+        if (record.kind == ServerKind.FNOS || options.uaForApi) named().copy(userAgent = playbackAgent(record)) else named()
+
+    /** A stream's request with the 播放 UA of its server. */
+    internal fun forPlayback(id: String, request: PlaybackRequest) = request.copy(
+        headers = request.headers.filterNot { it.name.equals("User-Agent", true) } + Header("User-Agent", playbackAgent(store.server(id))),
+    )
+
+    // ---- 本机索引 ----
+
+    /** Index identity of every saved server whose user is known (signed in now, or a saved session). */
+    internal fun indexScopes(): Map<String, String> = store.servers().filter { it.indexEnabled }.mapNotNull { record ->
+        val user = opened[record.id]?.userId ?: savedSession(record.id)?.first ?: record.userId
+        if (accountOf(record.id) == null && user.isNullOrEmpty()) null else record.id to accountScope(record.id, record.kind, record.username, user)
+    }.toMap()
+
+    internal fun scopeOf(id: String): String {
+        val record = store.server(id) ?: return ""
+        return accountScope(id, record.kind, record.username, opened[id]?.userId ?: savedSession(id)?.first ?: record.userId)
+    }
+
+    /** Brings one signed-in server's index up to date; at most once a session unless [force]. */
+    internal suspend fun ensureIndex(id: String, force: Boolean = false) {
+        val account = accountOf(id) ?: return
+        val scopes = indexScopes()
+        val scope = scopes[id] ?: return
+        if (!force && id in indexed) return
+        // Every known server stays bound, so one server's sync keeps the others' indexes.
+        store.bindIndexAccounts(scopes)
+        syncIndex(store, account, id, scope, force)
+        indexed += id
+        count(id)
+    }
+
+    /**
+     * Signs the shown servers in and brings their indexes up to date when older than
+     * [SIDE_INDEX_MAX_AGE_MS]. Returns the names of those that can't be reached in time.
+     */
+    internal suspend fun prepareServers(all: Boolean = false): List<String> = coroutineScope {
+        val records = visibleServers().filter { it.indexEnabled && (all || it.aggregate) }
+        val missed = signInAll(records).toMutableList()
+        store.bindIndexAccounts(indexScopes())
+        missed + records.filter { accountOf(it.id) != null }.map { record ->
+            async {
+                val at = store.indexSyncedAt(record.id)
+                if (record.id in indexed || at != null && System.currentTimeMillis() - at < SIDE_INDEX_MAX_AGE_MS) return@async null
+                val done = withTimeoutOrNull(SIDE_TIMEOUT_MS * 4) { quietly { ensureIndex(record.id) } != null }
+                nameOf(record).takeIf { done != true && at == null }
+            }
+        }.awaitAll().filterNotNull()
+    }
+
+    /** Signs these servers in side by side; the names of those that don't answer in time. A late one still counts for the next time. */
+    internal suspend fun signInAll(records: List<ServerRecord>): List<String> = coroutineScope {
+        records.filter { accountOf(it.id) == null }.map { record ->
+            async { nameOf(record).takeIf { withTimeoutOrNull(SIDE_TIMEOUT_MS) { open(record.id) } == null } }
+        }.awaitAll().filterNotNull()
+    }
+
+    // ---- 本机开关（不同步） ----
+
+    fun local(key: String, fallback: Boolean = false) = store.setting("local.$key")?.let { it == "1" } ?: fallback
+    fun setLocal(key: String, value: Boolean) = store.setSetting("local.$key", if (value) "1" else "0")
+    fun localText(key: String) = store.setting("local.$key").orEmpty()
+    fun setLocalText(key: String, value: String) = store.setSetting("local.$key", value)
+
+    // ---- TMDB ----
+
+    internal fun tmdbConfig(): TmdbConfig {
+        val tmdb = settings.tmdb
+        val kids = settings.parental()
+        return TmdbConfig(
+            apiKey = tmdb.apiKey,
+            baseUrl = tmdb.baseUrl,
+            proxyBase = if (tmdb.useProxy) settings.proxyBase else "",
+            kidsMaxAge = kids.maxAge.takeIf { kids.enabled },
+            utcOffsetMinutes = java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000,
+        )
+    }
+
+    /** A TMDB image address (no headers needed). */
+    fun tmdbImage(path: String, size: String): String = uniffi.viora_engine.tmdbImageUrl(tmdbConfig(), path, size)
+
+    internal fun subtitleSearch(): SubtitleSearch {
         val own = settings.subtitles
         return SubtitleSearch(SubtitleSourcesConfig(own.osUsername, own.osPassword, own.assrtToken), identity.appVersion)
     }
@@ -727,27 +602,26 @@ internal class EngineBrowser(
      * the whole process (it holds its own reference to the store).
      */
     fun downloads(dir: java.io.File): Downloads = synchronized(DOWNLOADERS) {
-        DOWNLOADERS.getOrPut(storePath) { Downloads(store, dir.absolutePath) }
+        DOWNLOADERS.getOrPut(storePath) {
+            Downloads(store, dir.absolutePath).also { queue ->
+                store.setting(SPEED_LIMIT)?.toUIntOrNull()?.let(queue::setSpeedLimit)
+                if (!pauseWhilePlaying) work.launch { quietly { queue.setPauseWhilePlaying(false) } }
+            }
+        }
     }
 
-    private fun scopeOf(id: String): String? {
-        val record = store.server(id) ?: return null
-        return accountScope(id, record.kind, record.username, userId)
+    /** Playing goes first: downloads wait while a film from a server is on. */
+    val pauseWhilePlaying get() = store.setting(PAUSE_WHILE_PLAYING) != "0"
+
+    suspend fun setPauseWhilePlaying(on: Boolean, dir: java.io.File) {
+        store.setSetting(PAUSE_WHILE_PLAYING, if (on) "1" else "0")
+        downloads(dir).setPauseWhilePlaying(on)
     }
 
-    /** Starts (or resumes) downloading one version of a movie or episode from the signed-in server. */
-    suspend fun download(item: MediaItem, info: PlaybackInfo, source: MediaSource, dir: java.io.File): DownloadEntry {
-        val account = signedIn()
-        val id = checkNotNull(serverId) { "Sign in first." }
-        val request = account.streamRequest(source, info.playSessionId)
-        return downloads(dir).add(id, checkNotNull(scopeOf(id)), item, source, request)
-    }
-
-    /** Continues a paused or failed download; it needs a fresh address from its own server. */
-    suspend fun resumeDownload(entry: DownloadEntry, dir: java.io.File) {
-        val account = signedIn()
-        check(entry.serverId == serverId) { "先登录这个下载所在的服务器" }
-        downloads(dir).resume(entry.id, account.streamRequest(entry.source, null))
+    /** MB a second; 0 = as fast as it goes. */
+    fun setSpeedLimit(limit: UInt, dir: java.io.File) {
+        store.setSetting(SPEED_LIMIT, limit.toString())
+        downloads(dir).setSpeedLimit(limit)
     }
 
     /** A finished download as a local playback (no server reports). */
@@ -763,175 +637,29 @@ internal class EngineBrowser(
         offline = true,
     )
 
-    /** 继续观看 first, then what was played recently, without repeats. */
-    suspend fun history(): List<MediaItem> {
-        val account = signedIn()
-        val resume = account.resume(HISTORY_LIMIT)
-        val seen = resume.map { it.id }.toMutableSet()
-        return resume + account.recentlyPlayed(HISTORY_LIMIT).filter { seen.add(it.id) }
-    }
-
-    suspend fun favorites(): List<MediaItem> = signedIn().favorites()
-
-    /**
-     * Title search on the signed-in server through the engine's local index (pinyin
-     * and initials work). The first search of a session brings the index up to date.
-     */
-    suspend fun search(query: String): List<MediaItem> {
-        val id = checkNotNull(serverId) { "Sign in before searching." }
-        ensureIndex()
-        prepareOtherServers()
-        itemServer.clear()
-        return store.searchIndex(query, SEARCH_LIMIT.toUInt()).mapNotNull { title ->
-            // The current server's copy when it has one, else a copy on a server signed in now.
-            val copy = title.copies.firstOrNull { it.serverId == id }
-                ?: title.copies.firstOrNull { others.containsKey(it.serverId) }
-                ?: return@mapNotNull null
-            if (copy.serverId != id) itemServer[copy.item.id] = copy.serverId
-            copy.item
-        }
-    }
-
-    /** The other server a search result lives on, or null when it's on the current one. */
-    fun serverOf(item: MediaItem): String? = itemServer[item.id]
-
-    /** Display name of a saved server. */
-    fun serverName(id: String): String = store.server(id)?.let { it.name.ifEmpty { it.username } }.orEmpty()
-
-    /** The caption, plus the server's name for a search result from another server. */
-    fun captionOf(item: MediaItem): String =
-        caption(item) + (serverOf(item)?.let { " · 在「${serverName(it)}」" } ?: "")
-
-    /**
-     * Makes a server signed in for search the current one (the old current one stays
-     * signed in on the side) and lists its libraries.
-     */
-    suspend fun switchTo(id: String): List<MediaLibrary> {
-        val (next, user) = others.remove(id) ?: throw IllegalStateException("That server is not signed in.")
-        val libraries = try {
-            next.libraries()
-        } catch (failure: Throwable) {
-            next.close()
-            throw failure
-        }
-        val previous = account
-        val previousId = serverId
-        if (previous != null && previousId != null) others[previousId] = previous to userId else previous?.close()
-        account = next
-        serverId = id
-        userId = user
-        indexed = null
-        store.setSetting(LAST_SERVER, id)
-        // Results from the new current server no longer need the hop; the old one's do.
-        val moved = itemServer.filterValues { it == id }.keys
-        moved.forEach { itemServer.remove(it) }
-        return libraries
-    }
-
-    /** All episodes of a series, in order. */
-    suspend fun episodes(series: MediaItem): List<MediaItem> = signedIn().episodes(series.id, null)
-
-    /** The versions the server offers; at least one, or an error naming the title. */
-    suspend fun versions(item: MediaItem): PlaybackInfo {
-        val info = signedIn().playbackInfo(item.id, true)
-        if (info.sources.isEmpty()) throw EngineException.ItemUnavailable("${item.name}: the server offers no playable version")
-        return info
-    }
-
-    /** A title's details: the server's facts, TMDB (overview, cast) and external ratings when available. */
-    data class Detail(
-        val title: String,
-        val lines: List<String>,
-        /** TMDB cast (with photos) and 相似推荐, each recommendation with this server's copy when it has one. */
-        val cast: List<uniffi.viora_engine.TmdbPerson> = emptyList(),
-        val similar: List<HomeEntry> = emptyList(),
-        /** TMDB's title artwork (logo), shown in place of the title text like the stable detail page. */
-        val logoPath: String? = null,
-    )
-
-    suspend fun detail(item: MediaItem): Detail {
-        val lines = mutableListOf<String>()
-        val facts = listOfNotNull(
-            item.year?.toString(),
-            item.runtimeMs?.takeIf { it > 0 }?.let { "${it / 60_000} 分钟" },
-            item.officialRating,
-            item.communityRating?.takeIf { it > 0 }?.let { "服务器评分 %.1f".format(it) },
-            item.genres.takeIf { it.isNotEmpty() }?.joinToString(" / "),
-        )
-        if (facts.isNotEmpty()) lines += facts.joinToString(" · ")
-        var overview = item.overview?.trim().orEmpty()
-        val tmdbId = item.tmdbId?.toLongOrNull()
-        val config = tmdbConfig()
-        var cast = emptyList<uniffi.viora_engine.TmdbPerson>()
-        var similar = emptyList<HomeEntry>()
-        var logo: String? = null
-        if (tmdbId != null && item.kind != ItemKind.EPISODE && uniffi.viora_engine.tmdbEnabled(config)) {
-            runCatching {
-                uniffi.viora_engine.TmdbClient(store, identity, config).use { it.title(item.kind == ItemKind.SERIES, tmdbId) }
-            }.onSuccess { d ->
-                d.tagline?.takeIf { it.isNotBlank() }?.let { lines += "「$it」" }
-                if (overview.isEmpty()) overview = d.card.overview
-                d.seasons?.let { lines += "共 $it 季" }
-                cast = d.cast
-                logo = d.logoPath?.takeIf { it.isNotBlank() }
-                similar = d.recommendations.map { HomeEntry.Card(it, runCatching { onServer(it) }.getOrNull()) }
-            }.onFailure { Log.i("VioraEngine", "detail tmdb: ${it.javaClass.simpleName}") }
-        }
-        val ratings = ratings(item)
-        if (ratings.isNotEmpty()) lines += "评分：" + ratings.joinToString("　")
-        if (overview.isNotEmpty()) lines += overview
-        return Detail(caption(item), lines, cast, similar, logo)
-    }
-
-    /** IMDb / 烂番茄 / Metacritic / Trakt from the providers that have a key; failures stay out. */
-    private suspend fun ratings(item: MediaItem): List<String> {
-        val kind = when (item.kind) {
-            ItemKind.MOVIE -> uniffi.viora_engine.RatingKind.MOVIE
-            ItemKind.SERIES -> uniffi.viora_engine.RatingKind.SERIES
-            ItemKind.EPISODE -> uniffi.viora_engine.RatingKind.EPISODE
-            else -> return emptyList()
-        }
-        if (item.imdbId == null && item.tmdbId == null) return emptyList()
-        val query = uniffi.viora_engine.RatingQuery(kind, item.imdbId, item.tmdbId?.toLongOrNull(), null, null,
-            item.seasonNumber.takeIf { kind == uniffi.viora_engine.RatingKind.EPISODE },
-            item.episodeNumber.takeIf { kind == uniffi.viora_engine.RatingKind.EPISODE })
-        return runCatching {
-            uniffi.viora_engine.RatingsResolver(store, identity, settings.ratingsConfig()).use { resolver ->
-                resolver.active().flatMap { resolver.resolve(it, query).data.ratings }
-            }
-        }.getOrDefault(emptyList()).distinctBy { it.source }.map { "${ratingLabel(it.source)} ${it.formatted}" }
-    }
-
-    /** The poster scaled by the server to about [width] pixels; null without one or when signed out. */
-    suspend fun posterRequest(item: MediaItem, width: Int): uniffi.viora_engine.PlaybackRequest? =
-        (itemServer[item.id]?.let { others[it]?.first } ?: account)?.imageRequest(item, width.toUInt())
-
-    /** Adds to or removes from the server's favorites (Plex servers have none). */
-    suspend fun setFavorite(item: MediaItem, favorite: Boolean) = signedIn().setFavorite(item.id, favorite)
-
-    /** Marks watched or unwatched on the server. */
-    suspend fun setPlayed(item: MediaItem, played: Boolean) = signedIn().setPlayed(item.id, played)
-
-    /** Opens one version for playback from the saved position. */
-    suspend fun playback(item: MediaItem, info: PlaybackInfo, source: MediaSource): Playback {
-        val account = signedIn()
-        val request = account.streamRequest(source, info.playSessionId)
+    /** Opens one version for playback. Every server's file starts where [startMs] says, else at its own place. */
+    suspend fun playback(chosen: PlayerSource, startMs: Long? = null): Playback {
+        val account = on(chosen.serverId)
+        // Asked again: the server ties its reports to this play session.
+        val info = account.playbackInfo(chosen.item.id, true)
+        val source = info.sources.firstOrNull { it.id == chosen.source.id } ?: chosen.source
+        val request = forPlayback(chosen.serverId, account.streamRequest(source, info.playSessionId))
         val subtitles = source.streams.filter { it.kind == StreamKind.SUBTITLE && it.isExternal }.mapNotNull { stream ->
             val mime = subtitleMime(stream.codec) ?: return@mapNotNull null
             account.subtitleRequest(source, stream)?.let {
                 Subtitle(it.url, mime, stream.language, stream.title ?: stream.language ?: "外挂字幕 ${stream.index}", stream.isDefault)
             }
         }
-        val resume = item.userData?.takeUnless { it.played }?.positionMs ?: 0L
         return Playback(
-            title = caption(item),
+            title = PlayerRules.title(chosen.item),
             url = request.url,
             headers = request.headers.associate { it.name to it.value },
-            startMs = resume.coerceAtLeast(0L),
+            startMs = startMs ?: chosen.item.userData?.takeUnless { it.played }?.positionMs?.coerceAtLeast(0L) ?: 0L,
             source = source,
             playSessionId = info.playSessionId,
             subtitles = subtitles,
-            item = item,
+            serverId = chosen.serverId,
+            item = chosen.item,
         )
     }
 
@@ -941,52 +669,27 @@ internal class EngineBrowser(
      */
     suspend fun segments(playback: Playback, durationMs: Long, config: SegmentConfig = settings.segmentConfig()): List<SkipSegment> {
         val item = playback.item ?: return emptyList()
-        val result = signedIn().segments(store, item, playback.source.id, durationMs, config)
+        if (playback.offline) return emptyList()
+        val result = on(playback.serverId).segments(store, item, playback.source.id, durationMs, config)
         for (failure in result.failures) Log.i("VioraEngine", "segments: ${failure.provider} ${failure.kind}")
         return result.segments
     }
 
-    /** Danmaku settings; server addresses carry a token, so they live in [secrets]. */
-    data class DanmakuSettings(val enabled: Boolean, val servers: List<String>, val useBuiltin: Boolean)
-
-    fun danmakuSettings(): DanmakuSettings {
-        val saved = section(SettingsSection.DANMAKU)
-        fun flag(key: String) = saved.optBoolean(key, true)
-        // A JSON array, the format the sync uses; older trial builds saved one per line.
-        val raw = secrets.get(DANMAKU_SERVERS).orEmpty()
-        val list = runCatching { JSONArray(raw).let { a -> (0 until a.length()).map { a.optString(it) } } }
-            .getOrElse { raw.lines() }
-        val servers = list.map(String::trim).filter(String::isNotEmpty)
-        return DanmakuSettings(flag("enabled"), servers, flag("useBuiltin"))
+    /** The danmaku servers in use, or null when none is set. */
+    internal fun danmakuConfig(): DanmakuConfig? {
+        val s = settings.danmaku
+        if (s.servers.isEmpty() && !(s.useBuiltin && danmakuBuiltinAvailable())) return null
+        val o = options
+        return DanmakuConfig(s.servers, s.useBuiltin, o.convert, o.colors, o.blockWords, o.searchBlockWords, o.danmakuCount)
     }
-
-    fun saveDanmakuSettings(settings: DanmakuSettings) {
-        settingsSet(store, SettingsSection.DANMAKU, section(SettingsSection.DANMAKU).apply {
-            put("enabled", settings.enabled)
-            put("useBuiltin", settings.useBuiltin)
-        }.toString())
-        val servers = settings.servers.map { danmakuNormalizeServer(it) }.filter(String::isNotEmpty).distinct().take(3)
-        secrets.put(DANMAKU_SERVERS, JSONArray(servers).toString().takeIf { servers.isNotEmpty() })
-    }
-
-    private fun danmakuConfig(settings: DanmakuSettings) = DanmakuConfig(
-        servers = settings.servers,
-        useBuiltin = settings.useBuiltin,
-        convert = DanmakuConvert.NONE,
-        colorMode = DanmakuColorMode.NONE,
-        blockWords = "",
-        searchBlockWords = "解说,手语",
-        maxCount = 3000,
-    )
 
     /** One playing episode's danmaku and the viewer's time shift; null when off or nothing fits. */
     suspend fun danmaku(playback: Playback): Pair<DanmakuTrack, Long>? {
-        val settings = danmakuSettings()
         val item = playback.item ?: return null
-        val server = serverId ?: return null
-        if (!settings.enabled || (settings.servers.isEmpty() && !(settings.useBuiltin && danmakuBuiltinAvailable()))) return null
-        val target = danmakuTarget(server, item)
-        val track = danmakuResolve(store, danmakuConfig(settings), target) ?: return null
+        val config = danmakuConfig() ?: return null
+        if (!settings.danmaku.enabled) return null
+        val target = danmakuTarget(playback.serverId, item)
+        val track = danmakuResolve(store, config, target) ?: return null
         return track to (danmakuChoice(store, target.key)?.shiftMs ?: 0L)
     }
 
@@ -995,7 +698,7 @@ internal class EngineBrowser(
      * the beginning so side-loaded subtitles stay aligned; the player seeks to [atMs].
      */
     suspend fun transcoded(playback: Playback, atMs: Long): Playback {
-        val request = signedIn().transcodeRequest(playback.source, playback.playSessionId, null, 0L)
+        val request = forPlayback(playback.serverId, on(playback.serverId).transcodeRequest(playback.source, playback.playSessionId, null, 0L))
         return playback.copy(
             url = request.url,
             headers = request.headers.associate { it.name to it.value },
@@ -1007,41 +710,20 @@ internal class EngineBrowser(
     /** Start / progress / stop for the server's "continue watching"; a downloaded file reports nothing. */
     suspend fun report(kind: ReportKind, playback: Playback, positionMs: Long, paused: Boolean) {
         if (playback.offline) return
-        signedIn().report(kind, playback.source, positionMs.coerceAtLeast(0L), playback.playSessionId, paused)
+        // The server may not say when a title was watched (fnOS): this device's own time fills in.
+        if (kind != ReportKind.PROGRESS) playback.item?.let { store.recordPlayed(scopeOf(playback.serverId), it.id, System.currentTimeMillis()) }
+        on(playback.serverId).report(kind, playback.source, positionMs.coerceAtLeast(0L), playback.playSessionId, paused)
     }
 
-    fun downloadCaption(entry: DownloadEntry): String {
-        val percent = entry.total?.takeIf { it > 0 }?.let { " ${entry.received * 100 / it}%" } ?: ""
-        val state = when (entry.state) {
-            DownloadState.QUEUED -> "排队中"
-            DownloadState.DOWNLOADING -> "下载中$percent"
-            DownloadState.PAUSED -> "已暂停$percent"
-            DownloadState.DONE -> "已下载"
-            DownloadState.FAILED -> "失败：${entry.error.orEmpty()}"
-        }
-        return "${caption(entry.item)} · $state"
-    }
-
-    private fun signedIn(): ServerAccount = checkNotNull(account) { "Sign in before listing a library." }
-
+    /** Closes every connection; saved sign-ins stay, and the next use opens them with the settings of then. */
     fun signOut() {
-        account?.close()
-        account = null
-        others.values.forEach { it.first.close() }
-        others.clear()
-        itemServer.clear()
-        serverId = null
-        userId = null
-        indexed = null
-    }
-
-    /** Signs out and forgets the saved password and session of the current (or last) server. */
-    fun forgetCurrent() {
-        (serverId ?: store.setting(LAST_SERVER))?.let(::forget)
-        signOut()
+        synchronized(opening) { opening.clear() }
+        for (id in opened.keys.toList()) opened.remove(id)?.account?.close()
+        indexed.clear()
     }
 
     override fun close() {
+        work.cancel()
         signOut()
         store.close()
     }
@@ -1071,32 +753,14 @@ internal class EngineBrowser(
         const val LAST_SERVER = "tv.last_server"
         const val UPDATE_MANIFEST = "update.manifest_url"
         const val UPDATE_BETA = "update.include_beta"
-        private const val DANMAKU_SERVERS = "danmaku.servers"
         private const val STABLE_IMPORTED = "tv.stable_imported"
         private const val PW = "pw."
-        private const val SESSION = "session."
+        internal const val SESSION = "session."
         private val DOWNLOADERS = HashMap<String, Downloads>()
-        private const val HISTORY_LIMIT = 60
-        private const val HOME_ROW = 20
-        private val TMDB_ROWS = listOf(TmdbRow.TRENDING_WEEK to "本周热门", TmdbRow.NOW_PLAYING to "正在热映", TmdbRow.ON_THE_AIR to "正在播出的剧")
-        private const val SEARCH_LIMIT = 100
-        private const val HERO_COUNT = 8
-        private val HOME_TMDB_ROWS = listOf(
-            TmdbRow.NOW_PLAYING to "正在热映",
-            TmdbRow.ON_THE_AIR to "正在播出",
-            TmdbRow.TRENDING_WEEK to "本周趋势",
-            TmdbRow.ANIME_TODAY to "今日动漫",
-            TmdbRow.TOP_RATED_TV to "高分剧集",
-        )
-        private const val WEBDAV_PASSWORD = "webdav.password"
-        private const val WEBDAV_PASSPHRASE = "webdav.passphrase"
-
-        fun ratingLabel(source: uniffi.viora_engine.RatingSource) = when (source) {
-            uniffi.viora_engine.RatingSource.IMDB -> "IMDb"
-            uniffi.viora_engine.RatingSource.ROTTEN_TOMATOES -> "烂番茄"
-            uniffi.viora_engine.RatingSource.METACRITIC -> "Metacritic"
-            uniffi.viora_engine.RatingSource.TRAKT -> "Trakt"
-        }
+        private const val SPEED_LIMIT = "downloads.speed_limit"
+        private const val PAUSE_WHILE_PLAYING = "downloads.pause_while_playing"
+        internal const val WEBDAV_PASSWORD = "webdav.password"
+        internal const val WEBDAV_PASSPHRASE = "webdav.passphrase"
 
         fun skipLabel(kind: SegmentType) = when (kind) {
             SegmentType.INTRO -> "跳过片头"
@@ -1122,6 +786,7 @@ internal class EngineBrowser(
             (failure.message ?: "").substringAfter(": ", failure.message ?: "").ifEmpty { describe(failure) }
 
         fun describe(failure: Throwable): String {
+            if (failure is FormException) return failure.message.orEmpty()
             val headline = when (failure) {
                 is EngineException.InvalidAddress -> "地址不对，示例：http://192.168.1.10:8096"
                 is EngineException.AuthRejected -> "用户名或密码错误"
@@ -1160,10 +825,6 @@ internal class EngineBrowser(
             return parts.joinToString(" · ")
         }
 
-        /** A side server answers sign-in within this, or the search goes on without it. */
-        private const val SIDE_TIMEOUT_MS = 8_000L
-        /** Another server's index is refreshed before a search when older than this. */
-        private const val SIDE_INDEX_MAX_AGE_MS = 6 * 60 * 60 * 1000L
 
         fun caption(item: MediaItem): String = buildString {
             if (item.kind == ItemKind.EPISODE) {

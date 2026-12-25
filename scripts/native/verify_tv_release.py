@@ -47,7 +47,7 @@ ANDROID = "http://schemas.android.com/apk/res/android:"
 APP_COMPONENTS = {
     ("activity", f"{PREVIEW_APPLICATION_ID}.MainActivity"): "true",
     ("activity", f"{PREVIEW_APPLICATION_ID}.PlaybackActivity"): "false",
-    ("activity", f"{PREVIEW_APPLICATION_ID}.EngineBrowseActivity"): "false",
+    ("activity", f"{PREVIEW_APPLICATION_ID}.EnginePlayerActivity"): "false",
     ("activity", f"{PREVIEW_APPLICATION_ID}.EngineTvActivity"): "false",
     # Hands only the verified update package to the system installer.
     ("provider", f"{PREVIEW_APPLICATION_ID}.UpdateFileProvider"): "false",

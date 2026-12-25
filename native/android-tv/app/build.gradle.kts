@@ -68,6 +68,15 @@ android {
         layout.buildDirectory.dir("viora-rust/kotlin").get().asFile.absolutePath
     )
 
+    // FFmpeg sound decoding (DTS, TrueHD ...): the stable app's own LGPL build and its Media3 glue
+    // (android/ffmpeg/build.sh, android/app/src/main/java/androidx/media3/decoder/ffmpeg).
+    sourceSets.getByName("main").jniLibs.directories.add(
+        layout.projectDirectory.dir("../../../android/app/src/main/jniLibs").asFile.absolutePath
+    )
+    sourceSets.getByName("main").java.directories.add(
+        layout.projectDirectory.dir("../../../android/app/src/main/java").asFile.absolutePath
+    )
+
     sourceSets.getByName("androidTest").assets.directories.add(
         layout.projectDirectory.dir("../../fixtures/media").asFile.absolutePath
     )

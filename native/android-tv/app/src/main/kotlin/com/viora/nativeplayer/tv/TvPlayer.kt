@@ -1,0 +1,418 @@
+package com.viora.nativeplayer.tv
+
+import android.app.Activity
+import android.app.ActivityManager
+import android.content.Context
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
+import android.net.Uri
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.text.Cue
+import androidx.media3.common.text.CueGroup
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.TransferListener
+import androidx.media3.exoplayer.DecoderReuseEvaluation
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.CaptionStyleCompat
+import androidx.media3.ui.PlayerView
+import androidx.media3.ui.SubtitleView
+import io.github.peerless2012.ass.media.AssHandler
+import io.github.peerless2012.ass.media.AssHandlerConfig
+import io.github.peerless2012.ass.media.kt.withAssMkvSupport
+import io.github.peerless2012.ass.media.kt.withAssSupport
+import io.github.peerless2012.ass.media.parser.AssSubtitleParserFactory
+import io.github.peerless2012.ass.media.type.AssRenderType
+import io.github.peerless2012.ass.media.widget.AssSubtitleView
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+/** One sound or subtitle track of what plays. */
+internal class PlayerTrack(val group: Tracks.Group, val index: Int, val label: String, val external: Boolean) {
+    val format: Format get() = group.getTrackFormat(index)
+    val selected get() = group.isTrackSelected(index)
+    val supported get() = group.isTrackSupported(index)
+}
+
+/**
+ * One title on Media3, the way the stable app drives it (android/.../exo/ExoController.kt), with
+ * libass for ASS / SSA subtitles. A new instance plays the next title. It knows no servers.
+ */
+@OptIn(UnstableApi::class)
+internal class TvPlayer(private val activity: Activity, private val options: PlaybackOptions, private val key: String?, private val events: Events) {
+    interface Events {
+        fun ready()
+        fun changed()
+        fun tracks()
+        fun ended()
+        fun frameRate(fps: Float)
+        /** [decoding]: the file arrives, but this TV can't play it. */
+        fun failed(message: String, decoding: Boolean)
+    }
+
+    /** The picture with its subtitles; fills its parent. */
+    val view = PlayerView(activity).apply {
+        useController = false
+        isFocusable = false
+        descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        setShutterBackgroundColor(Color.BLACK)
+        setKeepContentOnPlayerReset(true)
+    }
+    /** Holds the subtitles and has the picture's own size. */
+    private val picture = view.subtitleView!!.parent as ViewGroup
+    private var words: SubtitleView? = null
+    private var cues: List<Cue> = emptyList()
+    private val ass = AssHandler(AssRenderType.OVERLAY_OPEN_GL, AssHandlerConfig())
+    private val renderers = TvRenderers(activity) { view.post { baseLayer = true } }
+    private val selector = DefaultTrackSelector(activity)
+    private val received = AtomicLong()
+    private var speedAt = System.nanoTime()
+    private var speedFrom = 0L
+    private var item: MediaItem? = null
+    private var wanted: String? = null
+    private var reported = false
+    private var over = false
+    private var isReady = false
+    private lateinit var source: DataSource.Factory
+    val exo: ExoPlayer
+
+    var speed = 0L
+        private set
+    var dropped = 0
+        private set
+    var decoder: String? = null
+        private set
+    private var audioDecoder: String? = null
+    var audioOutput: String? = null
+        private set
+    private var baseLayer = false
+
+    val positionMs get() = exo.currentPosition.coerceAtLeast(0)
+    val durationMs get() = exo.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0L
+    val bufferedMs get() = exo.bufferedPosition
+    val buffering get() = exo.playbackState == Player.STATE_BUFFERING || exo.playbackState == Player.STATE_IDLE && !reported
+    val paused get() = !exo.playWhenReady
+    val rate get() = exo.playbackParameters.speed
+
+    init {
+        view.subtitleView?.visibility = View.GONE
+        picture.addView(AssSubtitleView(activity, ass), FILL, FILL)
+        selector.parameters = selector.buildUponParameters()
+            .setPreferredAudioLanguages("zh", "chi", "zho", "cmn", "yue")
+            .setPreferredTextLanguages("zh", "chi", "zho", "chs", "cht")
+            .setSelectUndeterminedTextLanguage(true)
+            .setTunnelingEnabled(options.tunneling)
+            .build()
+        val parser = AssSubtitleParserFactory(ass)
+        val sources = DefaultMediaSourceFactory(DataSource.Factory { source.createDataSource() }, DefaultExtractorsFactory().withAssMkvSupport(parser, ass))
+            .setSubtitleParserFactory(parser)
+        exo = ExoPlayer.Builder(activity)
+            .setMediaSourceFactory(sources)
+            .setRenderersFactory(renderers.withAssSupport(ass))
+            .setTrackSelector(selector)
+            .setLoadControl(buffer())
+            .build()
+        ass.init(exo)
+        // 自动帧率 switches the display itself; Media3's own request would fight it.
+        exo.videoChangeFrameRateStrategy = if (options.autoFrameRate) C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF else C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
+        exo.addListener(Listener())
+        exo.addAnalyticsListener(Watch())
+        view.player = exo
+        renderers.audioDelayUs = options.audioDelayMs * 1000L
+    }
+
+    /** What may be read ahead lives in the Java heap: at most a quarter of it, and less on a small box. */
+    private fun buffer(): DefaultLoadControl {
+        val manager = activity.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val memory = ActivityManager.MemoryInfo().also(manager::getMemoryInfo)
+        val small = manager.isLowRamDevice || memory.totalMem in 1..(2560L shl 20)
+        val bytes = (options.bufferMb.toLong() shl 20).coerceAtMost(Runtime.getRuntime().maxMemory() / 4)
+            .let { if (small) it.coerceAtMost(96L shl 20) else it }.coerceIn(32L shl 20, Int.MAX_VALUE.toLong())
+        return DefaultLoadControl.Builder().setBufferDurationsMs(15_000, 600_000, 1_000, 2_500)
+            .setTargetBufferBytes(bytes.toInt()).setPrioritizeTimeOverSizeThresholds(false).build()
+    }
+
+    fun open(playback: EngineBrowser.Playback, startMs: Long, paused: Boolean = false) {
+        val http = PlayCache.http(playback.headers).setTransferListener(object : TransferListener {
+            override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+            override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+            override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+            override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
+                received.addAndGet(bytesTransferred.toLong())
+            }
+        })
+        // DefaultDataSource: the stream over HTTP, downloads and online subtitles from local files.
+        val direct = DefaultDataSource.Factory(activity, http)
+        source = if (key != null && !playback.transcoded && !playback.offline) PlayCache.reading(activity, playback.url, key, direct) else direct
+        item = MediaItem.Builder().setUri(playback.url).setSubtitleConfigurations(playback.subtitles.mapIndexed(::side)).build()
+        exo.setMediaItem(item!!, startMs.coerceAtLeast(0))
+        exo.playWhenReady = !paused
+        exo.prepare()
+    }
+
+    // libass knows side-loaded tracks by id; keep them clear of the file's own track ids.
+    private fun side(index: Int, s: EngineBrowser.Subtitle) = MediaItem.SubtitleConfiguration.Builder(Uri.parse(s.url)).setId("${SIDE + index}")
+        .setMimeType(s.mimeType).setLanguage(s.language).setLabel(s.label).setSelectionFlags(if (s.isDefault) C.SELECTION_FLAG_DEFAULT else 0).build()
+
+    /** Adds one more subtitle and shows it; the picture goes on from where it is. */
+    fun add(subtitle: EngineBrowser.Subtitle) {
+        val now = item ?: return
+        val before = now.localConfiguration?.subtitleConfigurations.orEmpty()
+        val next = side(before.size, subtitle)
+        wanted = next.id
+        item = now.buildUpon().setSubtitleConfigurations(before + next).build().also { exo.setMediaItem(it, positionMs) }
+        exo.prepare()
+    }
+
+    fun seek(ms: Long) {
+        over = false
+        exo.seekTo(ms.coerceAtLeast(0))
+    }
+
+    fun play() { exo.play() }
+    fun pause() { exo.pause() }
+    fun rate(value: Float) { exo.playbackParameters = PlaybackParameters(value) }
+    fun audioDelay(ms: Int) { renderers.audioDelayUs = ms * 1000L }
+
+    fun release() {
+        over = true
+        view.player = null
+        exo.release()
+    }
+
+    /** Bytes a second, measured over the last second or more. */
+    fun measure() {
+        val now = System.nanoTime()
+        val passed = now - speedAt
+        if (passed < 900_000_000) return
+        val all = received.get()
+        speed = (all - speedFrom) * 1_000_000_000 / passed
+        speedFrom = all
+        speedAt = now
+    }
+
+    // ---- tracks ----
+
+    val audio get() = tracks(C.TRACK_TYPE_AUDIO)
+    val subtitles get() = tracks(C.TRACK_TYPE_TEXT)
+
+    private fun tracks(type: Int): List<PlayerTrack> = exo.currentTracks.groups.filter { it.type == type }.flatMap { group ->
+        (0 until group.length).map { i ->
+            val f = group.getTrackFormat(i)
+            val external = sideId(f) != null
+            PlayerTrack(group, i, describe(f, external), external)
+        }
+    }
+
+    private fun sideId(f: Format) = f.id?.substringAfterLast(':')?.toIntOrNull()?.takeIf { it >= SIDE }
+
+    private fun describe(f: Format, external: Boolean): String {
+        val language = PlayerRules.language(f.language)
+        val codec = CODECS[f.sampleMimeType] ?: CODECS[f.codecs] ?: f.sampleMimeType?.substringAfter('/')?.uppercase()
+        val channels = f.channelCount.takeIf { it > 0 }?.let(PlayerRules::channels)
+        return listOfNotNull(if (external) "外挂" else null, language.ifEmpty { null }, f.label?.takeIf { it.isNotBlank() && it != language },
+            listOfNotNull(codec, channels).joinToString(" ").ifEmpty { null }).joinToString(" · ").ifEmpty { "未命名" }
+    }
+
+    /** null turns the kind off. */
+    fun select(type: Int, track: PlayerTrack?) {
+        val next = selector.buildUponParameters().setTrackTypeDisabled(type, track == null)
+        if (track != null) next.setOverrideForType(TrackSelectionOverride(track.group.mediaTrackGroup, track.index))
+        selector.parameters = next.build()
+    }
+
+    // ---- subtitles: Media3 draws plain ones, libass the styled ones ----
+
+    var subtitleDelayMs = 0L
+        set(value) {
+            field = value
+            renderers.subtitleDelayUs = value * 1000
+            delayAss()
+        }
+    private var assTime: ((Long) -> Unit)? = null
+
+    /** libass is told the time of each frame: a later subtitle gets an earlier time. */
+    private fun delayAss() {
+        val own = assTime ?: ass.videoTimeCallback?.also { assTime = it } ?: return
+        val late = subtitleDelayMs * 1000
+        ass.videoTimeCallback = if (late == 0L) own else { time -> own((time - late).coerceAtLeast(0)) }
+    }
+
+    val hdr: String?
+        get() {
+            val f = exo.videoFormat ?: return null
+            return when {
+                f.sampleMimeType == MimeTypes.VIDEO_DOLBY_VISION -> if (baseLayer) "HDR10（杜比视界 P7 基础层）" else "Dolby Vision"
+                f.colorInfo?.colorTransfer == C.COLOR_TRANSFER_ST2084 -> "HDR10"
+                f.colorInfo?.colorTransfer == C.COLOR_TRANSFER_HLG -> "HLG"
+                else -> null
+            }
+        }
+
+    /** Size, colours, place and brightness of the subtitles. [covered] is the part of the picture's height the controls take at the bottom. */
+    fun style(covered: Float) {
+        val look = options.subtitleLook
+        val edged = look.edge == "outline" || look.edge == "shadow" || look.edge == "auto"
+        // Media3 draws an outline of a fixed number of dp: another density makes it thicker or thinner.
+        val density = if (edged && abs(look.outline - 1) > 0.01) (activity.resources.displayMetrics.densityDpi * look.outline).roundToInt() else activity.resources.displayMetrics.densityDpi
+        val now = words?.takeIf { it.tag == density } ?: SubtitleView(activity.createConfigurationContext(Configuration(activity.resources.configuration).apply { densityDpi = density })).also { v ->
+            words?.let(picture::removeView)
+            v.tag = density
+            words = v
+            picture.addView(v, FILL, FILL)
+            v.setCues(cues)
+        }
+        now.setApplyEmbeddedStyles(true)
+        now.setFractionalTextSize(SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * options.subtitleScale.toFloat())
+        val lift = (100 - options.subtitlePosition).coerceIn(0, 60) / 100f
+        now.setBottomPaddingFraction(SubtitleView.DEFAULT_BOTTOM_PADDING_FRACTION + lift)
+        val black = 0xE6000000.toInt()
+        when {
+            look == SubtitleLook(-1, "auto", 1.0) -> now.setUserDefaultStyle()
+            look.edge == "box" -> now.setStyle(CaptionStyleCompat(look.color, 0x99000000.toInt(), 0, CaptionStyleCompat.EDGE_TYPE_NONE, black, null))
+            else -> now.setStyle(CaptionStyleCompat(look.color, 0, 0,
+                if (look.edge == "shadow") CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW else CaptionStyleCompat.EDGE_TYPE_OUTLINE, black, null))
+        }
+        val light = if (hdr != null) options.hdrSubtitles.toFloat() else 1f
+        for (i in 0 until picture.childCount) picture.getChildAt(i).takeIf { it === now || it is AssSubtitleView }?.let { v ->
+            if (light > 0.99f) v.setLayerType(View.LAYER_TYPE_NONE, null)
+            else v.setLayerType(View.LAYER_TYPE_HARDWARE, Paint().apply { colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setScale(light, light, light, 1f) }) })
+        }
+        this.covered = covered
+        dodge()
+    }
+
+    private var covered = 0f
+
+    /** Lines at the bottom move above the controls while those are shown; signs placed elsewhere stay. */
+    private fun dodge() {
+        val v = words ?: return
+        val high = view.height.toFloat()
+        if (high <= 0 || v.height <= 0) return
+        val below = cues.isNotEmpty() && cues.all { it.line == Cue.DIMEN_UNSET || it.lineType == Cue.LINE_TYPE_FRACTION && it.line > 0.6f || it.lineType == Cue.LINE_TYPE_NUMBER && it.line < 0 }
+        val lift = (100 - options.subtitlePosition).coerceIn(0, 60) / 100f
+        val bottom = picture.top + v.height * (1 - SubtitleView.DEFAULT_BOTTOM_PADDING_FRACTION - lift)
+        val to = if (covered > 0 && below) minOf(0f, high * (1 - covered) - bottom) else 0f
+        if (v.translationY != to) v.animate().translationY(to).setDuration(if (cues.isEmpty()) 0 else Tv.SCROLL_MS).start()
+    }
+
+    fun fit(mode: Int) {
+        view.resizeMode = when (mode) { 1 -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM; 2 -> AspectRatioFrameLayout.RESIZE_MODE_FILL; else -> AspectRatioFrameLayout.RESIZE_MODE_FIT }
+    }
+
+    // ---- what Media3 says ----
+
+    private inner class Listener : Player.Listener {
+        override fun onPlaybackStateChanged(state: Int) {
+            if (state == Player.STATE_READY && !isReady) {
+                isReady = true
+                events.ready()
+            }
+            if (state == Player.STATE_ENDED && !over) {
+                over = true
+                events.ended()
+            }
+            events.changed()
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) = events.changed()
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) = events.changed()
+        override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) = events.changed()
+
+        override fun onCues(cueGroup: CueGroup) {
+            cues = cueGroup.cues
+            words?.setCues(cues)
+            if (covered > 0) dodge()
+        }
+
+        override fun onTracksChanged(tracks: Tracks) {
+            if (tracks.isEmpty) return
+            wanted?.let { id ->
+                subtitles.firstOrNull { sideId(it.format)?.toString() == id }?.let { wanted = null; select(C.TRACK_TYPE_TEXT, it) }
+            }
+            events.tracks()
+            fun missing(type: Int) = tracks.groups.filter { it.type == type }.let { all -> all.isNotEmpty() && all.none { it.isSupported } }
+            val picture = missing(C.TRACK_TYPE_VIDEO)
+            // Media3 would go on without a picture or without sound.
+            if (!reported && (picture || missing(C.TRACK_TYPE_AUDIO))) {
+                reported = true
+                events.failed(if (picture) "这台电视不支持该视频编码" else "这台电视不支持该音频格式", true)
+            }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            val http = generateSequence(error as Throwable?) { it.cause }.filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()
+            android.util.Log.w("VioraEngine", "playback: ${error.errorCodeName}${http?.let { " HTTP ${it.responseCode}" }.orEmpty()}")
+            if (reported) return
+            reported = true
+            val decoding = error.errorCode in 3000..3999 || error.errorCode in 4000..4999 || error.errorCode in 5000..5999
+            events.failed(when {
+                http != null -> "服务器返回 HTTP ${http.responseCode}"
+                error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "连接服务器超时"
+                error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED -> "连不上服务器"
+                error.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND -> "找不到文件"
+                decoding -> "这台电视放不了这个文件（${error.errorCodeName}）"
+                else -> error.errorCodeName
+            }, decoding)
+        }
+    }
+
+    private inner class Watch : AnalyticsListener {
+        override fun onDroppedVideoFrames(eventTime: AnalyticsListener.EventTime, droppedFrames: Int, elapsedMs: Long) { dropped += droppedFrames }
+        override fun onVideoDecoderInitialized(eventTime: AnalyticsListener.EventTime, decoderName: String, initializedTimestampMs: Long, initializationDurationMs: Long) { decoder = decoderName }
+        override fun onAudioDecoderInitialized(eventTime: AnalyticsListener.EventTime, decoderName: String, initializedTimestampMs: Long, initializationDurationMs: Long) { audioDecoder = decoderName }
+
+        override fun onAudioTrackInitialized(eventTime: AnalyticsListener.EventTime, audioTrackConfig: AudioSink.AudioTrackConfig) {
+            val through = PASSED[audioTrackConfig.encoding]
+            val channels = Integer.bitCount(audioTrackConfig.channelConfig).takeIf { it > 0 }?.let { " · ${PlayerRules.channels(it)} 声道" }.orEmpty()
+            val by = audioDecoder
+            audioOutput = when {
+                through != null -> "直通 · $through"
+                by == null -> "PCM$channels"
+                by.startsWith("ffmpeg", true) -> "FFmpeg 软解 → PCM$channels"
+                else -> "系统解码（$by）→ PCM$channels"
+            }
+        }
+
+        override fun onVideoInputFormatChanged(eventTime: AnalyticsListener.EventTime, format: Format, decoderReuseEvaluation: DecoderReuseEvaluation?) {
+            if (format.frameRate > 0) events.frameRate(format.frameRate)
+            events.changed()
+        }
+    }
+
+    private companion object {
+        const val SIDE = 128
+        val PASSED = mapOf(C.ENCODING_AC3 to "Dolby Digital", C.ENCODING_E_AC3 to "Dolby Digital Plus", C.ENCODING_E_AC3_JOC to "Dolby Digital Plus（Atmos）",
+            C.ENCODING_AC4 to "Dolby AC-4", C.ENCODING_DOLBY_TRUEHD to "Dolby TrueHD", C.ENCODING_DTS to "DTS", C.ENCODING_DTS_HD to "DTS-HD", C.ENCODING_DTS_UHD_P2 to "DTS:X")
+        val CODECS = mapOf(MimeTypes.AUDIO_AC3 to "AC3", MimeTypes.AUDIO_E_AC3 to "E-AC3", MimeTypes.AUDIO_E_AC3_JOC to "E-AC3 Atmos", MimeTypes.AUDIO_TRUEHD to "TrueHD",
+            MimeTypes.AUDIO_DTS to "DTS", MimeTypes.AUDIO_DTS_HD to "DTS-HD", MimeTypes.AUDIO_AAC to "AAC", MimeTypes.AUDIO_MPEG to "MP3", MimeTypes.AUDIO_FLAC to "FLAC",
+            MimeTypes.AUDIO_OPUS to "Opus", MimeTypes.APPLICATION_SUBRIP to "SRT", MimeTypes.TEXT_SSA to "ASS", MimeTypes.TEXT_VTT to "VTT",
+            MimeTypes.APPLICATION_PGS to "PGS", MimeTypes.APPLICATION_VOBSUB to "VobSub")
+    }
+}

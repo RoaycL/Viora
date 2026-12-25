@@ -73,7 +73,11 @@ internal class PosterLoader(
     }
 
     /** Any picture: [identity] names it (never its URL), [source] says where to fetch it. */
-    fun load(identity: String, width: Int, height: Int, source: suspend () -> PlaybackRequest?, into: (Bitmap?) -> Unit): Job? {
+    fun load(identity: String, width: Int, height: Int, source: suspend () -> PlaybackRequest?, into: (Bitmap?) -> Unit): Job? =
+        load(identity, width, height, false, source, into)
+
+    /** [full] keeps every colour, for a picture that fills the screen (RGB_565 shows bands there). */
+    fun load(identity: String, width: Int, height: Int, full: Boolean, source: suspend () -> PlaybackRequest?, into: (Bitmap?) -> Unit): Job? {
         val key = key(identity, width)
         memory.get(key)?.let { into(it); return null }
         return scope.launch {
@@ -84,14 +88,14 @@ internal class PosterLoader(
                     val req = runCatching { source() }.getOrNull() ?: return@withContext null
                     if (!fetch(req, file)) return@withContext null
                 }
-                decode(file, width, height)
+                decode(file, width, height, full)
             }
             if (bitmap != null) memory.put(key, bitmap)
             into(bitmap)
         }
     }
 
-    private fun decode(file: File, width: Int, height: Int): Bitmap? {
+    private fun decode(file: File, width: Int, height: Int, full: Boolean): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.path, bounds)
         if (bounds.outWidth <= 0) {
@@ -102,7 +106,7 @@ internal class PosterLoader(
         while (bounds.outWidth / (sample * 2) >= width && bounds.outHeight / (sample * 2) >= height) sample *= 2
         return BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply {
             inSampleSize = sample
-            inPreferredConfig = Bitmap.Config.RGB_565
+            inPreferredConfig = if (full) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
         })
     }
 }

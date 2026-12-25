@@ -18,6 +18,9 @@ internal class DanmakuView(context: Context) : View(context) {
     /** Player position in ms; null while nothing plays. */
     var clock: (() -> Long?)? = null
 
+    /** Every other frame is enough: 精简模式, for boxes that can't draw over a 4K film sixty times a second. */
+    var half = false
+
     /** Later by this much (negative = earlier), from the viewer's per-season choice. */
     var shiftMs = 0L
 
@@ -84,7 +87,8 @@ internal class DanmakuView(context: Context) : View(context) {
         super.onDraw(canvas)
         val raw = clock?.invoke()
         if (raw == null || comments.isEmpty() || width == 0) {
-            if (running) postInvalidateOnAnimation()
+            // Nothing to draw: look again now and then.
+            if (running) postInvalidateDelayed(250)
             return
         }
         val now = raw - shiftMs
@@ -120,7 +124,13 @@ internal class DanmakuView(context: Context) : View(context) {
         for (live in scrolling) draw(canvas, live, x(live, now), live.lane * lineHeight + ascent)
         for (live in top) draw(canvas, live, (width - live.width) / 2, live.lane * lineHeight + ascent)
         for (live in bottom) draw(canvas, live, (width - live.width) / 2, height - (live.lane + 1) * lineHeight + ascent)
-        if (running) postInvalidateOnAnimation()
+        if (running) again()
+    }
+
+    private fun again() {
+        if (scrolling.isEmpty() && top.isEmpty() && bottom.isEmpty()) postInvalidateDelayed(100)
+        else if (half) postInvalidateDelayed(HALF_MS)
+        else postInvalidateOnAnimation()
     }
 
     /** Right edge at shownAt, fully gone after [crossingMs]. */
@@ -148,6 +158,9 @@ internal class DanmakuView(context: Context) : View(context) {
 
     private companion object {
         const val FIXED_MS = 4_000L
+
+        /** With the wait for the next frame this gives about thirty a second. */
+        const val HALF_MS = 20L
 
         /** A comment more than this late (after a seek) is skipped, not shown. */
         const val SHOW_LATE_MS = 1_000L

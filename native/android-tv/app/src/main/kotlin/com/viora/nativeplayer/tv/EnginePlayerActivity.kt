@@ -1,0 +1,1102 @@
+package com.viora.nativeplayer.tv
+
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
+import android.os.SystemClock
+import android.util.Log
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.FrameLayout
+import androidx.activity.ComponentActivity
+import androidx.activity.addCallback
+import androidx.media3.common.C
+import java.io.File
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import uniffi.viora_engine.DanmakuTrack
+import uniffi.viora_engine.DownloadEntry
+import uniffi.viora_engine.ItemKind
+import uniffi.viora_engine.MediaItem
+import uniffi.viora_engine.ReportKind
+import uniffi.viora_engine.ServerItem
+import uniffi.viora_engine.SkipSegment
+
+/** 睡眠定时; it goes on from one title to the next. */
+internal object SleepTimer {
+    val PRESETS = listOf(15, 30, 45, 60, 90, 120)
+    private var deadline: Long? = null
+    var afterItem = false
+        private set
+    val active get() = deadline != null || afterItem
+    val timed get() = deadline != null
+    val due get() = deadline?.let { SystemClock.elapsedRealtime() >= it } == true
+    val label get() = if (afterItem) "本集播完" else deadline?.let { "剩 ${((it - SystemClock.elapsedRealtime()).coerceAtLeast(0) + 59_999) / 60_000} 分钟" } ?: "关"
+
+    fun clear() { deadline = null; afterItem = false }
+    fun after(minutes: Int) { deadline = SystemClock.elapsedRealtime() + minutes * 60_000L; afterItem = false }
+    fun afterThis() { deadline = null; afterItem = true }
+}
+
+/**
+ * The player page (lib/features/player/player_page.dart): what plays and what comes after it, the
+ * remote's keys, 片头片尾, reports to the server, and other versions when one can't be played.
+ * The picture is [TvPlayer], the controls [PlayerOsd], the menus [PlayerMenus].
+ */
+internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, PlayerOsd.Actions {
+    lateinit var browser: EngineBrowser
+        private set
+    lateinit var stage: Stage
+        private set
+    lateinit var osd: PlayerOsd
+        private set
+    lateinit var danmaku: DanmakuView
+        private set
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    val options get() = browser.options
+    private lateinit var images: PosterLoader
+    private lateinit var menus: PlayerMenus
+    private lateinit var screen: FrameLayout
+    /** Has the focus while no control has it. */
+    private lateinit var picture: View
+    private lateinit var skipHost: FrameLayout
+    private lateinit var glass: View
+    private lateinit var glassText: android.widget.TextView
+    private lateinit var ring: View
+    private lateinit var info: InfoPanel
+
+    // What plays.
+    var source: PlayerSource? = null
+        private set
+    var playback: EngineBrowser.Playback? = null
+        private set
+    var player: TvPlayer? = null
+        private set
+    private var entry: DownloadEntry? = null
+    private var opening: Job? = null
+    private var ready = false
+    private var started = false
+    private var startAt = 0L
+    private var broken = false
+    private val tried = HashSet<String>()
+    var rate = 1f
+        private set
+    var fit = 0
+        private set
+
+    // Around it.
+    private var series: String? = null
+    private var episodes: Deferred<List<MediaItem>>? = null
+    private var next: MediaItem? = null
+    private var previous: MediaItem? = null
+    private var everywhere: Deferred<List<PlayerSource>>? = null
+    private var preloaded: String? = null
+    private var prepared: Prepared? = null
+    private var found: List<SkipSegment> = emptyList()
+    var segments: List<SkipSegment> = emptyList()
+        private set
+    var mark = ManualMark()
+        private set
+    private var segmentsAsked = false
+    private val handled = HashSet<Triple<Any, Long, Long>>()
+    private var skip: SkipAction? = null
+    private var skipSince = 0L
+    private var pill: View? = null
+    private var countdown: Job? = null
+    private var subtitleChosen = false
+    private var defaultSubtitle: String? = null
+    private var streak = 0
+    private var goingOn = false
+
+    var danmakuTrack: DanmakuTrack? = null
+        private set
+    var danmakuLoading = false
+        private set
+    private var danmakuError: String? = null
+    private var danmakuWanted = true
+    private var danmakuJob: Job? = null
+
+    // Keys and time.
+    private var osdUntil = 0L
+    private var pending: Long? = null
+    private var commit: Job? = null
+    private var heldSince = 0L
+    private var lastKey = 0L
+    private var reportedAt = 0L
+    private var slowAt = 0L
+    private var startMode = 0
+
+    private class Prepared(val source: PlayerSource, val playback: EngineBrowser.Playback, val at: Long)
+
+    val item: MediaItem? get() = source?.item ?: entry?.item
+    val isEpisode get() = source?.item?.kind == ItemKind.EPISODE
+    val positionMs get() = pending ?: player?.positionMs?.takeIf { ready } ?: startAt
+    val durationMs get() = player?.durationMs?.takeIf { it > 0 } ?: item?.runtimeMs ?: 0L
+    private val now get() = SystemClock.elapsedRealtime()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        browser = TvEngine.of(this)
+        images = PosterLoader(this, scope, { _, _ -> null })
+        stage = Stage(this).apply { root.setBackgroundColor(0) }
+        menus = PlayerMenus(this)
+        screen = FrameLayout(this)
+        danmaku = DanmakuView(this).apply { half = browser.local(SettingsPage.LITE, true) }
+        picture = View(this).apply {
+            isFocusable = true
+            isFocusableInTouchMode = true
+            contentDescription = "播放画面"
+            if (android.os.Build.VERSION.SDK_INT >= 26) defaultFocusHighlightEnabled = false
+        }
+        osd = PlayerOsd(this, this)
+        ring = spinner(72)
+        skipHost = FrameLayout(this).apply { clipChildren = false }
+        glassText = text(44, face = Tv.BOLD).apply { fontFeatureSettings = "tnum" }
+        glass = FrameLayout(this).apply {
+            setPadding(36, 20, 36, 20)
+            background = Tv.round(0xCC14161E.toInt(), 24f, 1, Tv.LINE)
+            addView(glassText)
+            visibility = View.GONE
+        }
+        info = InfoPanel(this).apply { visibility = View.GONE }
+        stage.pages.apply {
+            addView(picture, FILL, FILL)
+            addView(osd, FILL, FILL)
+            addView(skipHost, frame(gravity = Gravity.BOTTOM or Gravity.END, right = Tv.SAFE, bottom = 250))
+            addView(ring, frame(72, 72, Gravity.CENTER))
+            addView(glass, frame(gravity = Gravity.CENTER))
+            addView(info, frame(620, WRAP, Gravity.TOP or Gravity.END, top = 150, right = Tv.SAFE))
+        }
+        stage.onFocusLost = { picture.requestFocus() }
+        setContentView(FrameLayout(this).apply {
+            setBackgroundColor(android.graphics.Color.BLACK)
+            addView(screen, FILL, FILL)
+            addView(danmaku, FILL, FILL)
+            addView(stage.root, FILL, FILL)
+        })
+        startMode = window.attributes.preferredDisplayModeId
+        applyDanmakuStyle()
+        picture.requestFocus()
+        showOsd()
+        onBackPressedDispatcher.addCallback(this) { goBack() }
+        scope.launch { while (true) { tick(); delay(250) } }
+        begin()
+        intent.getStringExtra(SHOT)?.takeIf { applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0 }?.let { name ->
+            scope.launch { ShotsWalk.player(this@EnginePlayerActivity, File(filesDir, "shots"), name) }
+        }
+    }
+
+    /** From the page that opened this one; by its ids when the system started the app anew in between. */
+    private fun begin() {
+        val from = if (intent.hasExtra(START)) intent.getLongExtra(START, 0L) else null
+        intent.getStringExtra(DOWNLOAD)?.let { id ->
+            val one = browser.downloads(TvEngine.downloadDir(this)).entries().firstOrNull { it.id == id } ?: return finish()
+            entry = one
+            startOffline(one)
+            return
+        }
+        val server = intent.getStringExtra(SERVER) ?: return finish()
+        val id = intent.getStringExtra(ITEM) ?: return finish()
+        val version = intent.getStringExtra(SOURCE)
+        handover?.takeIf { it.serverId == server && it.item.id == id && it.source.id == version }?.let { return open(it, from) }
+        opening = scope.launch {
+            try {
+                val all = browser.sourcesOf(server, browser.item(server, id))
+                open(all.firstOrNull { it.source.id == version } ?: all.first(), from)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                fail(EngineBrowser.describe(failure))
+            }
+        }
+    }
+
+    // ---- opening ----
+
+    /** Plays [o]: a new title, or another version of the same one ([same]). */
+    fun open(o: PlayerSource, atMs: Long?, same: Boolean = false) {
+        stopPlayer(ended = false)
+        broken = false
+        source = o
+        startAt = atMs ?: o.item.userData?.takeUnless { it.played }?.positionMs ?: 0L
+        if (!same) reset(o)
+        everywhereFor(null)
+        osd.title(PlayerRules.title(o.item))
+        showButtons()
+        showOsd()
+        opening?.cancel()
+        opening = scope.launch {
+            try {
+                val waiting = prepared?.takeIf { it.source.serverId == o.serverId && it.source.item.id == o.item.id && it.source.source.id == o.source.id && now - it.at < PREPARED_MS }
+                prepared = null
+                val next = waiting?.playback?.let { if (atMs == null) it else it.copy(startMs = atMs) } ?: browser.playback(o, atMs)
+                run(next)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Log.i(TAG, "open: ${failure.javaClass.simpleName}")
+                another(o, startAt, EngineBrowser.describe(failure))
+            }
+        }
+    }
+
+    private fun startOffline(one: DownloadEntry) {
+        val next = browser.offline(one)
+        startAt = next.startMs
+        osd.title(PlayerRules.title(one.item))
+        showButtons()
+        run(next)
+    }
+
+    /** What belongs to one title is gone with it. */
+    private fun reset(o: PlayerSource) {
+        streak = if (goingOn) streak + 1 else 0
+        goingOn = false
+        subtitleChosen = false
+        tried.clear()
+        found = emptyList()
+        segments = emptyList()
+        segmentsAsked = false
+        handled.clear()
+        osd.marks(emptyList())
+        mark = browser.mark(ServerItem(o.serverId, o.item))
+        showSkip(null)
+        stopCountdown()
+        everywhere?.cancel()
+        everywhere = null
+        next = null
+        previous = null
+        danmakuTrack = null
+        danmakuError = null
+        danmaku.comments = emptyList()
+        danmaku.shiftMs = 0
+        osd.panel(null)
+        stage.closeAll()
+        info.visibility = View.GONE
+        if (o.item.kind == ItemKind.EPISODE) findNeighbours(o)
+    }
+
+    private fun run(what: EngineBrowser.Playback) {
+        playback = what
+        startAt = what.startMs
+        ready = false
+        defaultSubtitle = null
+        val key = source?.let { PlayCache.key(it.serverId, it.source) }
+        val one = TvPlayer(this, options, key, this)
+        player = one
+        screen.removeAllViews()
+        screen.addView(one.view, FILL, FILL)
+        one.fit(fit)
+        one.rate(rate)
+        styleSubtitles()
+        danmaku.clock = { player?.takeIf { ready }?.positionMs }
+        one.open(what, what.startMs)
+        if (danmakuTrack == null && !danmakuLoading) loadDanmaku(announce = false) { browser.danmaku(what) }
+        if (browser.pauseWhilePlaying && !what.offline) holdDownloads(true)
+    }
+
+    /** Ends what plays; the server hears where. */
+    private fun stopPlayer(ended: Boolean) {
+        opening?.cancel()
+        commit?.cancel()
+        val old = player ?: return
+        val what = playback
+        val at = if (ended) durationMs else positionMs
+        val told = started
+        player = null
+        pending = null
+        ready = false
+        started = false
+        danmaku.running = false
+        danmaku.clock = null
+        screen.removeAllViews()
+        old.release()
+        if (what != null && told) tell(ReportKind.STOPPED, what, at, false, ended)
+    }
+
+    private fun tell(kind: ReportKind, what: EngineBrowser.Playback, at: Long, paused: Boolean, ended: Boolean = false) {
+        reportedAt = now
+        val offline = entry
+        // Must arrive although this page is closing.
+        browser.work.launch {
+            try {
+                if (offline != null) {
+                    if (kind != ReportKind.START) browser.downloads(TvEngine.downloadDir(applicationContext))
+                        .recordProgress(offline.serverId, offline.item.id, offline.account, if (ended) 0L else at, ended)
+                } else browser.report(kind, what, at, paused)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Log.i(TAG, "report: ${failure.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private fun holdDownloads(on: Boolean) {
+        val dir = TvEngine.downloadDir(this)
+        browser.work.launch { quietly { browser.downloads(dir).setPlaying(on) } }
+    }
+
+    // ---- when a version can't be played ----
+
+    override fun failed(message: String, decoding: Boolean) {
+        val what = playback ?: return
+        val o = source
+        val at = if (ready) positionMs else startAt
+        val early = !ready
+        if (o == null) return fail(message)
+        if (decoding && !what.transcoded) {
+            stopForAnother()
+            stage.toast("这个片源放不了，正在改用服务器转码…")
+            opening = scope.launch {
+                try {
+                    run(browser.transcoded(what, at))
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    Log.i(TAG, "transcode: ${failure.javaClass.simpleName}")
+                    another(o, at, "$message，服务器也没法转码")
+                }
+            }
+        } else if (early) {
+            stopForAnother()
+            another(o, at, message)
+        } else {
+            startAt = at
+            fail(message)
+        }
+    }
+
+    /** The failed player goes while the title stays. */
+    private fun stopForAnother() {
+        val at = positionMs
+        stopPlayer(ended = false)
+        startAt = at
+    }
+
+    /** The best version not tried yet, on whichever server. */
+    private fun another(o: PlayerSource, at: Long, message: String) {
+        tried += key(o)
+        stage.toast("当前版本无法播放，正在尝试其他版本…")
+        opening = scope.launch {
+            val all = withTimeoutOrNull(OTHERS_MS) { quietly { browser.sourcesEverywhere(ServerItem(o.serverId, o.item)) } }.orEmpty()
+            val other = browser.ranked(all, o.serverId).firstOrNull { key(it) !in tried }
+            if (other == null) return@launch fail(message)
+            stage.toast("已切换到 ${PlayerRules.resolution(other.source)} · ${other.serverName}")
+            open(other, at, same = true)
+        }
+    }
+
+    private fun key(o: PlayerSource) = "${o.serverId}/${o.item.id}/${o.source.id}"
+
+    private fun fail(message: String) {
+        val at = positionMs
+        stopPlayer(ended = false)
+        startAt = at
+        broken = true
+        AppLog.write("player: $message")
+        hideOsd()
+        stage.closeAll()
+        val sheet = column {
+            setPadding(44, 44, 44, 44)
+            background = Tv.round(0xF014161E.toInt(), 24f, 1, Tv.LINE)
+        }
+        val again = PillButton(this, "重试", Icon.REFRESH) {
+            stage.close(sheet)
+            tried.clear()
+            entry?.let { startOffline(it) } ?: source?.let { open(it, at, same = true) } ?: begin()
+        }
+        sheet.addView(text(36, face = Tv.BOLD, value = "无法播放"))
+        sheet.addView(text(22, Tv.TEXT2, lines = 5, value = message, height = 1.5f), linear(FILL, top = 16))
+        sheet.addView(text(20, Tv.TEXT3, lines = 3, value = if (entry == null) "可以重试，或回到详情页换一个版本或服务器。" else "文件可能已经损坏，可以删除后重新下载。", height = 1.5f), linear(FILL, top = 10))
+        sheet.addView(row {
+            addView(again)
+            addView(PillButton(context, "返回") { finish() }, linear(start = 16))
+        }, linear(top = 32))
+        stage.open(sheet, frame(900, WRAP, Gravity.CENTER), 0, onBack = { finish(); true }) { again }
+    }
+
+    // ---- what the player says ----
+
+    override fun ready() {
+        ready = true
+        val what = playback ?: return
+        if (!started) {
+            started = true
+            tell(ReportKind.START, what, startAt, false)
+            source?.let { browser.rememberServer(it.item, it.serverId) }
+        }
+        styleSubtitles()
+        askStillWatching()
+        changed()
+    }
+
+    override fun changed() {
+        val one = player ?: return
+        osd.playing(!one.paused)
+        osd.rate(one.rate)
+        val runs = one.exo.isPlaying
+        danmaku.running = runs && danmakuOn
+        if (runs) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (one.paused && ready) showOsd()
+    }
+
+    override fun tracks() {
+        pickSubtitle()
+        styleSubtitles()
+    }
+
+    override fun ended() {
+        val o = source
+        stopCountdown()
+        stopPlayer(ended = true)
+        startAt = 0
+        if (SleepTimer.afterItem) {
+            SleepTimer.clear()
+            // The next one stays where it is until somebody asks for it.
+            finish()
+            return
+        }
+        if (o == null || !isEpisode) return finish()
+        opening = scope.launch {
+            // The list may still be on its way when a short one ends.
+            quietly { withTimeoutOrNull(OTHERS_MS) { neighbours(o) } }
+            if (next == null) finish() else {
+                goingOn = true
+                goTo(1)
+            }
+        }
+    }
+
+    /** 自动帧率: the screen runs at the film's own rate, or a multiple of it, in the same resolution. */
+    @Suppress("DEPRECATION")
+    override fun frameRate(fps: Float) {
+        if (!options.autoFrameRate) return
+        val display = windowManager.defaultDisplay
+        val mode = display.mode
+        val same = display.supportedModes.filter { it.physicalWidth == mode.physicalWidth && it.physicalHeight == mode.physicalHeight }
+        val best = same.firstOrNull { abs(it.refreshRate - fps) < 0.05f }
+            ?: same.filter { m -> (m.refreshRate / fps).let { it > 1.5f && abs(it - it.roundToInt()) < 0.005f } }.minByOrNull { it.refreshRate } ?: return
+        if (window.attributes.preferredDisplayModeId != best.modeId) window.attributes = window.attributes.apply { preferredDisplayModeId = best.modeId }
+    }
+
+    /** 设置 → 默认字幕, until the viewer picks one. */
+    private fun pickSubtitle() {
+        val one = player ?: return
+        if (subtitleChosen) return
+        when (val wanted = options.subtitle) {
+            SubtitleDefault.AUTO -> return
+            SubtitleDefault.OFF -> if (defaultSubtitle != "off") {
+                defaultSubtitle = "off"
+                one.select(C.TRACK_TYPE_TEXT, null)
+            }
+            else -> {
+                val all = one.subtitles
+                val at = SubtitlePick.pick(all.mapIndexed { i, t -> SubtitlePick.Track(i, t.format.label, t.format.language, t.external) }, wanted) ?: return
+                val id = "${all.size}/$at"
+                if (defaultSubtitle == id) return
+                defaultSubtitle = id
+                one.select(C.TRACK_TYPE_TEXT, all[at])
+            }
+        }
+    }
+
+    fun chooseSubtitle(track: PlayerTrack?) {
+        subtitleChosen = true
+        player?.select(C.TRACK_TYPE_TEXT, track)
+    }
+
+    fun addSubtitle(subtitle: EngineBrowser.Subtitle) {
+        subtitleChosen = true
+        player?.select(C.TRACK_TYPE_TEXT, player?.subtitles?.firstOrNull())
+        player?.add(subtitle)
+    }
+
+    fun styleSubtitles() { player?.style(osd.covered) }
+
+    fun rate(value: Float) {
+        rate = value
+        player?.rate(value)
+    }
+
+    fun fit(mode: Int) {
+        fit = mode
+        player?.fit(mode)
+        stage.toast("画面比例：" + FITS[mode])
+    }
+
+    // ---- four times a second ----
+
+    private fun tick() {
+        val at = now
+        val one = player
+        ring.visibility = if (!broken && !stage.covered && (one == null || !ready || one.buffering)) View.VISIBLE else View.GONE
+        if (osd.shown) osd.times(positionMs, durationMs, one?.bufferedMs ?: 0)
+        if (at - slowAt >= 1_000) {
+            slowAt = at
+            if (one != null) {
+                one.measure()
+                if (osd.shown) osd.status(if (playback?.offline == true) "已下载" else PlayerRules.downloadStatus(one.speed.toDouble(), one.bufferedMs - one.positionMs))
+            }
+            osd.tick()
+            if (info.visibility == View.VISIBLE) info.show(menus.facts())
+            aheadOfNext()
+        }
+        if (SleepTimer.due) {
+            SleepTimer.clear()
+            stopCountdown()
+            one?.pause()
+            showOsd()
+            stage.toast("睡眠定时：时间到，已暂停播放")
+        }
+        val what = playback
+        if (one != null && what != null && started && at - reportedAt >= REPORT_MS) tell(ReportKind.PROGRESS, what, positionMs, one.paused)
+        if (osd.shown && at >= osdUntil && ready && one?.paused == false && osd.panel == null && !stage.covered && !osd.hasFocus()) hideOsd()
+        watchSegments()
+    }
+
+    fun showOsd() {
+        osdUntil = now + OSD_MS
+        if (osd.shown) return
+        osd.show(true)
+        osd.times(positionMs, durationMs, player?.bufferedMs ?: 0)
+        afterOsd()
+    }
+
+    private fun hideOsd() {
+        if (!osd.shown) return
+        if (osd.hasFocus()) picture.requestFocus()
+        osd.show(false)
+        afterOsd()
+    }
+
+    private fun afterOsd() {
+        styleSubtitles()
+        placeSkip()
+    }
+
+    // ---- 片头 / 片尾 ----
+
+    private fun key(s: SkipSegment) = Triple<Any, Long, Long>(s.kind, s.startMs, s.endMs)
+
+    private fun watchSegments() {
+        val o = source
+        val what = playback
+        val length = player?.durationMs ?: 0
+        if (o == null || what == null || !ready || length <= 0) return showSkip(null)
+        if (!segmentsAsked) {
+            segmentsAsked = true
+            mergeSegments()
+            scope.launch {
+                val list = quietly { browser.segments(what, length) } ?: return@launch
+                if (source !== o) return@launch
+                found = list
+                mergeSegments()
+            }
+        }
+        var action = if (countdown != null) null else PlayerRules.skip(segments, positionMs, length, o.item, next != null, options.skips) { key(it) in handled }
+        if (action != null && action.automatic && pending == null) {
+            if (action.nextEpisode) {
+                handled += key(action.segment)
+                if (!SleepTimer.afterItem) startCountdown()
+            } else {
+                doSkip(action)
+                stage.toast("已为您跳过${PlayerRules.segmentName(action.segment.kind)}，如需调整请到「设置 → 片头片尾」")
+            }
+            action = null
+        }
+        showSkip(action)
+    }
+
+    private fun mergeSegments() {
+        val length = player?.durationMs?.takeIf { it > 0 } ?: return
+        segments = mark.over(found, length)
+        osd.marks(segments.flatMap { listOf(it.startMs, it.endMs) }.filter { it in 1 until length }.map { it.toFloat() / length })
+    }
+
+    /** What was just marked is not skipped in this viewing: the position is right on its edge. */
+    fun saveMark(value: ManualMark, at: Long) {
+        val o = source ?: return
+        mark = value
+        browser.saveMark(ServerItem(o.serverId, o.item), value)
+        mergeSegments()
+        segments.filter { it.provider == "manual" && at >= it.startMs - 1_000 && at < it.endMs }.forEach { handled += key(it) }
+    }
+
+    private fun doSkip(action: SkipAction) {
+        handled += key(action.segment)
+        showSkip(null)
+        if (action.nextEpisode) goTo(1) else seekTo(action.segment.endMs)
+    }
+
+    private fun showSkip(action: SkipAction?) {
+        if (countdown != null) return
+        if (action?.segment != skip?.segment || action?.nextEpisode != skip?.nextEpisode) {
+            skipSince = now
+            pill = action?.let {
+                if (it.nextEpisode) SkipPill(this, "下一集", Icon.SKIP_NEXT) else SkipPill(this, "跳过" + PlayerRules.segmentName(it.segment.kind), Icon.FAST_FORWARD)
+            }
+            skipHost.removeAllViews()
+            pill?.let { skipHost.addView(it) }
+        }
+        skip = action
+        placeSkip()
+    }
+
+    /** The pill leaves the picture after three seconds and comes back with the controls. */
+    private val skipShown get() = pill != null && (countdown != null || osd.shown || now - skipSince < SKIP_MS)
+
+    private fun placeSkip() {
+        skipHost.visibility = if (skipShown) View.VISIBLE else View.GONE
+        val bottom = if (!osd.shown) 110 else if (osd.panel == null) 250 else 420
+        val at = skipHost.layoutParams as FrameLayout.LayoutParams
+        if (at.bottomMargin != bottom) skipHost.layoutParams = at.apply { bottomMargin = bottom }
+    }
+
+    /** 「下一集」 by itself after three seconds; OK goes at once, 返回 stays. */
+    private fun startCountdown() {
+        if (next == null || countdown != null) return
+        skip = null
+        val one = SkipPill(this, "下一集", Icon.SKIP_NEXT, COUNTDOWN)
+        pill = one
+        skipHost.removeAllViews()
+        skipHost.addView(one)
+        countdown = scope.launch {
+            for (left in COUNTDOWN downTo 1) {
+                one.count(left)
+                delay(1_000)
+            }
+            stopCountdown()
+            goingOn = true
+            goTo(1)
+        }
+        placeSkip()
+    }
+
+    private fun stopCountdown() {
+        val running = countdown ?: return
+        countdown = null
+        running.cancel()
+        pill = null
+        skipHost.removeAllViews()
+        placeSkip()
+    }
+
+    fun sleepAfterItem() {
+        SleepTimer.afterThis()
+        stopCountdown()
+    }
+
+    // ---- the series ----
+
+    fun episodeList(o: PlayerSource): Deferred<List<MediaItem>> {
+        val id = "${o.serverId}/${o.item.seriesId}"
+        episodes?.takeIf { id == series && !(it.isCompleted && it.getCompletionExceptionOrNull() != null) }?.let { return it }
+        series = id
+        return scope.async { browser.on(o.serverId).episodes(o.item.seriesId ?: throw FormException("服务器没有说这一集属于哪部剧"), null) }.also { episodes = it }
+    }
+
+    private suspend fun neighbours(o: PlayerSource) {
+        val all = episodeList(o).await()
+        if (source?.item?.id != o.item.id) return
+        next = PlayerRules.neighbour(all, o.item.id, 1)
+        previous = PlayerRules.neighbour(all, o.item.id, -1)
+        showButtons()
+    }
+
+    private fun findNeighbours(o: PlayerSource) { scope.launch { quietly { neighbours(o) } } }
+
+    private fun showButtons() = osd.title(source?.let { PlayerRules.resolution(it.source).takeIf { r -> r != "未知" } ?: "资源" }, isEpisode, next != null)
+
+    /** The episode's versions on the server that plays now, the present resolution first. */
+    private suspend fun versionOf(o: PlayerSource, episode: MediaItem): PlayerSource {
+        val all = browser.ranked(browser.sourcesOf(o.serverId, episode), o.serverId)
+        val group = PlayerRules.resolutionGroup(o.source)
+        return all.firstOrNull { PlayerRules.resolutionGroup(it.source) == group } ?: all.firstOrNull() ?: throw FormException("服务器上没有这一集的文件")
+    }
+
+    fun goTo(step: Int) {
+        val episode = if (step > 0) next else previous
+        if (episode != null) play(episode) else if (isEpisode) stage.toast(if (step > 0) "已经是最后一集" else "已经是第一集")
+    }
+
+    private fun play(episode: MediaItem) {
+        val o = source ?: return
+        stopCountdown()
+        prepared?.takeIf { it.source.item.id == episode.id && it.source.serverId == o.serverId && now - it.at < PREPARED_MS }?.let { return open(it.source, null) }
+        val on = goingOn
+        stopPlayer(ended = false)
+        osd.title(PlayerRules.title(episode))
+        osd.panel(null)
+        opening = scope.launch {
+            try {
+                val version = versionOf(o, episode)
+                goingOn = on
+                open(version, null)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                osd.title(PlayerRules.title(o.item))
+                fail(EngineBrowser.describe(failure))
+            }
+        }
+    }
+
+    /** The next episode's beginning is read at 85 %, and its address asked for shortly before this one ends. */
+    private fun aheadOfNext() {
+        val o = source ?: return
+        val episode = next ?: return
+        val length = player?.durationMs?.takeIf { it > 0 } ?: return
+        val credits = segments.firstOrNull { it.kind == uniffi.viora_engine.SegmentType.CREDITS }?.startMs ?: length
+        val at = positionMs
+        if (preloaded != episode.id && options.preload && (at >= length * 0.85 || at >= credits - 60_000)) {
+            preloaded = episode.id
+            scope.launch { quietly { versionOf(o, episode).let { browser.preload(applicationContext, it, it.item.userData?.takeUnless { d -> d.played }?.positionMs ?: 0L) } } }
+        }
+        if (at >= credits - 30_000 && (prepared?.source?.item?.id != episode.id || now - prepared!!.at > PREPARED_MS) && preparing?.isActive != true) {
+            preparing = scope.launch {
+                quietly {
+                    val version = versionOf(o, episode)
+                    prepared = Prepared(version, browser.playback(version, null), now)
+                }
+                // Not again at once when the server refuses.
+                delay(20_000)
+            }
+        }
+    }
+
+    private var preparing: Job? = null
+
+    /** Three episodes went by themselves: stop, and ask. */
+    private fun askStillWatching() {
+        if (streak < STREAK || !options.askStillWatching) return
+        val many = streak
+        streak = 0
+        player?.pause()
+        stage.dialog("还在观看吗？", "已经连续自动播放了 $many 集", 640) { close ->
+            val yes = PillButton(context, "继续观看", Icon.PLAY_ARROW) { close(); player?.play() }
+            with(stage) { this@dialog.addView(this@dialog.buttons(PillButton(context, "退出播放") { finish() }, yes)) }
+            yes
+        }
+    }
+
+    // ---- 播放资源 / 选集 ----
+
+    private fun everywhereFor(o: PlayerSource?): Deferred<List<PlayerSource>>? {
+        if (o == null) return null
+        everywhere?.takeIf { !(it.isCompleted && it.getCompletionExceptionOrNull() != null) }?.let { return it }
+        // Asked once per title: other servers may need signing in first.
+        return scope.async { browser.sourcesEverywhere(ServerItem(o.serverId, o.item)) }.also { everywhere = it }
+    }
+
+    private fun panel(view: PlayPanel, height: Int) {
+        stage.closeAll()
+        showOsd()
+        picture.requestFocus()
+        view.wantsFocus = { picture.isFocused && osd.panel === view }
+        osd.panel(view, height)
+        afterOsd()
+    }
+
+    private fun closePanel() {
+        if (osd.panel == null) return
+        picture.requestFocus()
+        osd.panel(null)
+        showOsd()
+        afterOsd()
+    }
+
+    override fun sources() {
+        val o = source ?: return
+        panel(SourcesPanel(this, o, emptyList(), scope, everywhereFor(o)!!, { browser.ranked(it, o.serverId) }) { other ->
+            closePanel()
+            if (key(other) == key(o)) return@SourcesPanel
+            stage.toast("切换到 ${PlayerRules.resolution(other.source)} ${PlayerRules.range(other.source)} · ${other.serverName}")
+            tried.clear()
+            open(other, positionMs, same = true)
+        }, 270)
+    }
+
+    override fun episodes() {
+        val o = source ?: return
+        panel(EpisodesPanel(this, o.item.id, o.item.seasonNumber, scope, episodeList(o), images, { e -> still(o.serverId, e) }) { episode ->
+            closePanel()
+            if (episode.id != o.item.id) play(episode)
+        }, 310)
+    }
+
+    private fun still(server: String, e: MediaItem) = Pic("$server|${e.id}|${e.primaryImageTag}|still") { browser.picture(ServerItem(server, e), 320) }
+
+    // ---- 弹幕 ----
+
+    val danmakuOn get() = danmakuWanted && danmakuTrack != null
+    val danmakuStatus: String
+        get() = when {
+            danmakuLoading -> "加载中…"
+            danmakuTrack != null -> "${if (danmakuOn) "开" else "关"} · ${danmakuTrack!!.comments.size} 条"
+            browser.danmakuConfig() == null -> "未配置服务器"
+            danmakuError == null -> "未加载"
+            else -> "未匹配"
+        }
+
+    fun loadDanmaku(announce: Boolean, load: suspend () -> Pair<DanmakuTrack, Long>?) {
+        val o = source ?: return
+        if (browser.danmakuConfig() == null) return showDanmaku()
+        danmakuJob?.cancel()
+        danmakuLoading = true
+        danmakuJob = scope.launch {
+            try {
+                val result = load()
+                if (source?.item?.id != o.item.id) return@launch
+                danmakuError = if (result == null) "未匹配" else null
+                danmakuTrack = result?.first
+                danmaku.shiftMs = result?.second ?: 0
+                danmaku.comments = result?.first?.comments.orEmpty()
+                if (announce) stage.toast(result?.let { "已加载弹幕：${it.first.comments.size} 条" } ?: "没有匹配到弹幕")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                danmakuError = EngineBrowser.describe(failure)
+                if (announce) stage.toast("加载弹幕失败：$danmakuError")
+            } finally {
+                danmakuLoading = false
+                showDanmaku()
+            }
+        }
+    }
+
+    fun showDanmaku(on: Boolean = danmakuWanted) {
+        danmakuWanted = on
+        danmaku.visibility = if (on) View.VISIBLE else View.GONE
+        danmaku.running = danmakuOn && player?.exo?.isPlaying == true
+        osd.danmaku.danmaku(danmakuOn)
+    }
+
+    fun applyDanmakuStyle() {
+        val o = options
+        danmaku.area = o.danmakuArea.toFloat()
+        danmaku.fontSize = o.danmakuFont.toFloat()
+        danmaku.alpha = o.danmakuOpacity.toFloat()
+        danmaku.crossingMs = (o.danmakuSpeed * 1000).toLong()
+        danmaku.showFixed = o.danmakuFixed
+        danmaku.invalidate()
+    }
+
+    override fun danmakuToggle() {
+        if (danmakuTrack == null) return danmakuMenu(osd.danmaku)
+        showDanmaku(!danmakuWanted)
+        stage.toast(if (danmakuOn) "弹幕：开" else "弹幕：关")
+    }
+
+    override fun danmakuMenu(from: View) = menus.danmaku(from)
+    override fun audioMenu(from: View) = menus.audio(from)
+    override fun subtitleMenu(from: View) = menus.subtitle(from)
+    override fun moreMenu(from: View?) = menus.more(from)
+    override fun rateMenu(from: View) = menus.rate(from)
+    override fun next() = goTo(1)
+
+    fun toggleInfo() {
+        val on = info.visibility != View.VISIBLE
+        if (on) info.show(menus.facts())
+        info.visibility = if (on) View.VISIBLE else View.GONE
+    }
+
+    // ---- keys ----
+
+    override fun playPause() {
+        val one = player ?: return
+        if (one.paused) {
+            one.play()
+            showOsd()
+        } else one.pause()
+    }
+
+    fun seekTo(ms: Long) {
+        commit?.cancel()
+        pending = null
+        glass.visibility = View.GONE
+        player?.seek(ms.coerceIn(0, durationMs.coerceAtLeast(0)))
+        danmaku.invalidate()
+    }
+
+    /** Moves the time shown at once; the player follows when the keys rest. */
+    private fun seekBy(ms: Long) {
+        if (!ready || durationMs <= 0) return
+        val to = (positionMs + ms).coerceIn(0, (durationMs - 1_000).coerceAtLeast(0))
+        pending = to
+        glassText.text = "${PlayerRules.clock(to)} / ${PlayerRules.clock(durationMs)}"
+        glass.visibility = View.VISIBLE
+        showOsd()
+        osd.times(to, durationMs, player?.bufferedMs ?: 0)
+        commit?.cancel()
+        commit = scope.launch {
+            delay(COMMIT_MS)
+            seekTo(to)
+        }
+    }
+
+    private fun seekKey(event: KeyEvent, way: Int) {
+        val at = event.eventTime
+        if (event.repeatCount == 0) {
+            heldSince = at
+            seekBy(way * options.seekSeconds * 1_000L)
+        } else seekBy(way * PlayerRules.holdMs(at - heldSince, at - lastKey))
+        lastKey = at
+    }
+
+    private fun goBack() {
+        when {
+            stage.back() -> Unit
+            countdown != null -> stopCountdown()
+            pending != null -> { commit?.cancel(); pending = null; glass.visibility = View.GONE }
+            osd.shown && (ready || osd.panel != null) -> {
+                picture.requestFocus()
+                osd.panel(null)
+                hideOsd()
+            }
+            info.visibility == View.VISIBLE -> info.visibility = View.GONE
+            else -> finish()
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        streak = 0
+        val down = event.action == KeyEvent.ACTION_DOWN
+        val code = event.keyCode
+        // A menu, a dialog or a form has the keys; only the player's own buttons go past it.
+        if (stage.covered) return (code in MEDIA && currentFocus !is android.widget.EditText && media(event, down)) || super.dispatchKeyEvent(event)
+        if (media(event, down)) return true
+        if (osd.hasFocus()) {
+            if (down) osdUntil = now + OSD_MS
+            if (code == KeyEvent.KEYCODE_MENU) {
+                if (!down) moreMenu(currentFocus)
+                return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
+        if (picture(event, down)) return true
+        return super.dispatchKeyEvent(event)
+    }
+
+    /** Buttons that mean the same wherever the focus is. */
+    private fun media(event: KeyEvent, down: Boolean): Boolean {
+        val first = down && event.repeatCount == 0
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_SPACE -> if (first) playPause()
+            KeyEvent.KEYCODE_MEDIA_PLAY -> if (first) player?.play()
+            KeyEvent.KEYCODE_MEDIA_PAUSE -> if (first) player?.pause()
+            KeyEvent.KEYCODE_MEDIA_STOP -> if (first) finish()
+            KeyEvent.KEYCODE_MEDIA_REWIND, KeyEvent.KEYCODE_J -> if (down) seekKey(event, -1)
+            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, KeyEvent.KEYCODE_L -> if (down) seekKey(event, 1)
+            KeyEvent.KEYCODE_MEDIA_NEXT, KeyEvent.KEYCODE_CHANNEL_UP, KeyEvent.KEYCODE_N -> if (first) goTo(1)
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS, KeyEvent.KEYCODE_CHANNEL_DOWN -> if (first) goTo(-1)
+            KeyEvent.KEYCODE_INFO, KeyEvent.KEYCODE_I -> if (first) toggleInfo()
+            KeyEvent.KEYCODE_MEDIA_AUDIO_TRACK, KeyEvent.KEYCODE_A -> if (first) menus.cycleAudio()
+            KeyEvent.KEYCODE_CAPTIONS, KeyEvent.KEYCODE_C -> if (first) menus.cycleSubtitle()
+            else -> return false
+        }
+        return true
+    }
+
+    /** The remote while the picture has the focus. */
+    private fun picture(event: KeyEvent, down: Boolean): Boolean {
+        val first = down && event.repeatCount == 0
+        val panel = osd.panel as? PlayPanel
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_DPAD_UP -> if (down) {
+                showOsd()
+                osd.danmaku.requestFocus()
+            }
+            KeyEvent.KEYCODE_DPAD_DOWN -> if (down) {
+                showOsd()
+                if (panel == null || !panel.focusCards()) osd.play.requestFocus()
+            }
+            KeyEvent.KEYCODE_DPAD_LEFT -> if (down && panel == null) seekKey(event, -1)
+            KeyEvent.KEYCODE_DPAD_RIGHT -> if (down && panel == null) seekKey(event, 1)
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> if (first) {
+                val offered = skip
+                when {
+                    countdown != null -> { stopCountdown(); goTo(1) }
+                    offered != null && skipShown -> doSkip(offered)
+                    panel != null -> panel.focusCards()
+                    else -> playPause()
+                }
+            }
+            KeyEvent.KEYCODE_MENU -> if (!down) moreMenu(null)
+            in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> if (first) seekBy(durationMs * (event.keyCode - KeyEvent.KEYCODE_0) / 10 - positionMs)
+            in KeyEvent.KEYCODE_NUMPAD_0..KeyEvent.KEYCODE_NUMPAD_9 -> if (first) seekBy(durationMs * (event.keyCode - KeyEvent.KEYCODE_NUMPAD_0) / 10 - positionMs)
+            else -> return false
+        }
+        return true
+    }
+
+    // ---- coming and going ----
+
+    override fun onStop() {
+        super.onStop()
+        val what = playback
+        if (isFinishing) return
+        stopCountdown()
+        player?.pause()
+        if (what != null && started) tell(ReportKind.PROGRESS, what, positionMs, true)
+    }
+
+    override fun finish() {
+        // The page that opened this one reads the new position when it shows again.
+        stopPlayer(ended = false)
+        super.finish()
+    }
+
+    override fun onDestroy() {
+        stopPlayer(ended = false)
+        window.attributes = window.attributes.apply { preferredDisplayModeId = startMode }
+        scope.cancel()
+        holdDownloads(false)
+        if (isFinishing && options.clearCacheOnExit) applicationContext.let { app -> browser.work.launch { PlayCache.clear(app) } }
+        super.onDestroy()
+    }
+
+    companion object {
+        val FITS = listOf("适应", "填满", "拉伸")
+        private const val TAG = "VioraEngine"
+        private const val SERVER = "server"
+        private const val ITEM = "item"
+        private const val SOURCE = "source"
+        private const val START = "start"
+        private const val DOWNLOAD = "download"
+        /** Debug only: saves a picture of the controls under this name. */
+        const val SHOT = "shot"
+        private const val OSD_MS = 5_000L
+        private const val SKIP_MS = 3_000L
+        private const val COMMIT_MS = 800L
+        private const val REPORT_MS = 10_000L
+        private const val OTHERS_MS = 15_000L
+        private const val PREPARED_MS = 180_000L
+        private const val COUNTDOWN = 3
+        private const val STREAK = 3
+        private val MEDIA = setOf(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE, KeyEvent.KEYCODE_MEDIA_STOP)
+
+        /** The version as the detail page knows it; too big for an intent. */
+        private var handover: PlayerSource? = null
+
+        /** [startMs]: null goes on where the server says. */
+        fun intent(context: Context, o: PlayerSource, startMs: Long?) = Intent(context, EnginePlayerActivity::class.java)
+            .putExtra(SERVER, o.serverId).putExtra(ITEM, o.item.id).putExtra(SOURCE, o.source.id)
+            .apply { if (startMs != null) putExtra(START, startMs) }.also { handover = o }
+
+        fun offline(context: Context, entry: DownloadEntry) = Intent(context, EnginePlayerActivity::class.java).putExtra(DOWNLOAD, entry.id)
+    }
+}

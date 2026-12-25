@@ -522,18 +522,18 @@ class MainActivity : ComponentActivity() {
     }
 
     /** What the media-server page does for a tab; null where the tab has no server side (or a fixture owns it). */
-    private fun engineMode(page: TvShellPage): EngineBrowseActivity.Mode? {
+    private fun engineMode(page: TvShellPage): EngineTvActivity.Tab? {
         if (catalogPortal != null) return null
         val fixture = previewCatalogEnabled && previewLibrary != null
         return when (page) {
-            TvShellPage.HOME -> EngineBrowseActivity.Mode.HOME
-            TvShellPage.LIBRARY -> EngineBrowseActivity.Mode.LIBRARY
-            TvShellPage.HISTORY -> EngineBrowseActivity.Mode.HISTORY.takeUnless { fixture }
-            TvShellPage.FAVORITES -> EngineBrowseActivity.Mode.FAVORITES.takeUnless { fixture }
-            TvShellPage.SEARCH -> EngineBrowseActivity.Mode.SEARCH.takeUnless { fixture }
-            TvShellPage.SETTINGS -> EngineBrowseActivity.Mode.SETTINGS
+            TvShellPage.HOME -> EngineTvActivity.Tab.HOME
+            TvShellPage.LIBRARY -> EngineTvActivity.Tab.LIBRARY
+            TvShellPage.HISTORY -> EngineTvActivity.Tab.HISTORY.takeUnless { fixture }
+            TvShellPage.FAVORITES -> EngineTvActivity.Tab.FAVORITES.takeUnless { fixture }
+            TvShellPage.SEARCH -> EngineTvActivity.Tab.SEARCH.takeUnless { fixture }
+            TvShellPage.SETTINGS -> EngineTvActivity.Tab.SETTINGS
             // The Debug fixture owns the page when it is there.
-            TvShellPage.DOWNLOADS -> EngineBrowseActivity.Mode.DOWNLOADS.takeUnless { offlineDownloads.available }
+            TvShellPage.DOWNLOADS -> EngineTvActivity.Tab.DOWNLOADS.takeUnless { offlineDownloads.available }
         }
     }
 
@@ -541,17 +541,17 @@ class MainActivity : ComponentActivity() {
         val mode = engineMode(page)
         serverEntry.visibility = if (mode == null || (page == TvShellPage.LIBRARY && previewCatalogOpen)) View.GONE else View.VISIBLE
         serverEntry.setText(when (mode) {
-            EngineBrowseActivity.Mode.HISTORY -> R.string.engine_entry_history
-            EngineBrowseActivity.Mode.FAVORITES -> R.string.engine_entry_favorites
-            EngineBrowseActivity.Mode.SEARCH -> R.string.engine_entry_search
-            EngineBrowseActivity.Mode.SETTINGS -> R.string.engine_entry_settings
-            EngineBrowseActivity.Mode.HOME -> R.string.engine_entry_home
-            EngineBrowseActivity.Mode.DOWNLOADS -> R.string.engine_entry_downloads
+            EngineTvActivity.Tab.HISTORY -> R.string.engine_entry_history
+            EngineTvActivity.Tab.FAVORITES -> R.string.engine_entry_favorites
+            EngineTvActivity.Tab.SEARCH -> R.string.engine_entry_search
+            EngineTvActivity.Tab.SETTINGS -> R.string.engine_entry_settings
+            EngineTvActivity.Tab.HOME -> R.string.engine_entry_home
+            EngineTvActivity.Tab.DOWNLOADS -> R.string.engine_entry_downloads
             else -> R.string.engine_entry_servers
         })
     }
 
-    private fun openServers(mode: EngineBrowseActivity.Mode) {
+    private fun openServers(mode: EngineTvActivity.Tab) {
         try {
             // The media-server pages in the stable TV look; sign-in, forms and playback open from there.
             startActivity(Intent(this, EngineTvActivity::class.java).putExtra(EngineTvActivity.PAGE, mode.name))

@@ -251,8 +251,9 @@ jobs:
             adb shell am start -n com.viora.nativeplayer.tv/.EngineTvActivity --es shots 1 --es demo https://demo.jellyfin.org/stable || true
             for i in $(seq 1 60); do sleep 5; adb shell run-as com.viora.nativeplayer.tv cat files/shots/shots.log 2>/dev/null | grep -q -E ' done$' && break; done; true
             mkdir -p tv-shots && (adb exec-out run-as com.viora.nativeplayer.tv tar -cf - files/shots | tar -xf - -C tv-shots) || true
-            sleep 40; (adb exec-out run-as com.viora.nativeplayer.tv cat files/shots/13-player.png > tv-shots/files/shots/13-player.png) || true
-            adb logcat -d -s VioraEngine:I AndroidRuntime:E ActivityTaskManager:I | tail -40 || true
+            # The player walks through its own controls, menu and panels after that.
+            sleep 60; (adb exec-out run-as com.viora.nativeplayer.tv tar -cf - files/shots | tar -xf - -C tv-shots) || true
+            adb logcat -d -s VioraEngine:I AndroidRuntime:E ActivityTaskManager:I | tail -80 || true
             cat tv-shots/files/shots/shots.log || true
             # Upgrade from the latest stable release: install it, open it once (it writes its settings),
             # then install the takeover package over it. Failing here means users could not upgrade.

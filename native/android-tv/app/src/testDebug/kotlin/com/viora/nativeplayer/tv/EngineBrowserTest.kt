@@ -15,7 +15,9 @@ import org.junit.Test
 import uniffi.viora_engine.EngineException
 import uniffi.viora_engine.ReportKind
 import uniffi.viora_engine.SegmentType
-import uniffi.viora_engine.SyncAction
+import uniffi.viora_engine.AggregatedTitle
+import uniffi.viora_engine.ServerItem
+import uniffi.viora_engine.danmakuTarget
 import uniffi.viora_engine.segmentConfigDefaults
 import uniffi.viora_engine.WebDavConfig
 import uniffi.viora_engine.ServerKind
@@ -25,7 +27,7 @@ import java.nio.file.Files
 import java.util.Collections
 
 /**
- * Runs the TV trial page's logic over the real engine (host build) and a synthetic
+ * Runs the TV pages' logic over the real engine (host build) and a synthetic
  * Jellyfin server on 127.0.0.1. No real server or account.
  */
 class EngineBrowserTest {
@@ -56,6 +58,7 @@ class EngineBrowserTest {
                     cloud = body
                     201 to ""
                 }
+                path.startsWith("/dav") && exchange.requestMethod == "PROPFIND" -> 207 to ""
                 path == "/dav/Viora/config.json" && exchange.requestMethod == "GET" ->
                     cloud?.let { 200 to it } ?: (404 to "")
                 path == "/dtok/api/v2/match" ->
@@ -69,7 +72,7 @@ class EngineBrowserTest {
                     200 to """{"Items":[{"Id":"lib1","Name":"电影","CollectionType":"movies"}],"TotalRecordCount":1}"""
                 path == "/Users/u1/Items" && exchange.requestURI.query.orEmpty().contains("ParentId=lib1") ->
                     200 to """{"Items":[
-                        {"Id":"m1","Name":"流浪地球","Type":"Movie","ProductionYear":2019,
+                        {"Id":"m1","Name":"流浪地球","Type":"Movie","ProductionYear":2019,"ProviderIds":{"Tmdb":"900001"},
                          "UserData":{"PlaybackPositionTicks":600000000,"Played":false}},
                         {"Id":"s1","Name":"三体","Type":"Series","ProductionYear":2023}
                     ],"TotalRecordCount":2}"""
@@ -86,11 +89,11 @@ class EngineBrowserTest {
                 path == "/Items/m1/PlaybackInfo" ->
                     200 to """{"MediaSources":[
                         {"Id":"src1","Container":"mp4","Protocol":"File","SupportsDirectPlay":true,"Size":4200000000,
-                         "MediaStreams":[{"Type":"Video","Index":0,"Codec":"h264","Height":1080},
+                         "MediaStreams":[{"Type":"Video","Index":0,"Codec":"h264","Width":1920,"Height":1080},
                                          {"Type":"Subtitle","Index":2,"Codec":"srt","Language":"chi","DisplayTitle":"中文","IsExternal":true,"IsDefault":true},
                                          {"Type":"Subtitle","Index":3,"Codec":"PGSSUB","Language":"eng","IsExternal":false}]},
                         {"Id":"src2","Container":"mkv","Protocol":"File","SupportsDirectPlay":true,
-                         "MediaStreams":[{"Type":"Video","Index":0,"Codec":"hevc","Height":2160}]}
+                         "MediaStreams":[{"Type":"Video","Index":0,"Codec":"hevc","Width":3840,"Height":2160}]}
                     ],"PlaySessionId":"ps1"}"""
                 path.startsWith("/Sessions/Playing") -> 204 to ""
                 path == "/MediaSegments/m1" ->
@@ -116,6 +119,10 @@ class EngineBrowserTest {
     private fun browser(name: String = "engine", vault: SecretVault = MemoryVault()) =
         EngineBrowser(File(dir, "$name.sqlite").absolutePath, "0.2.0", "JVM test", vault)
 
+    private suspend fun EngineBrowser.items() = itemsOf(serverId!!, "lib1")
+    private suspend fun EngineBrowser.movie() = sourcesOf(serverId!!, items().first { it.id == "m1" })
+    private fun EngineBrowser.saved() = visibleServers().map { saved(it) to passwordOf(it.id) }
+
     @Test
     fun restartSignsInWithTheSavedSessionThenThePassword() = runBlocking {
         val vault = MemoryVault()
@@ -127,20 +134,20 @@ class EngineBrowserTest {
         seen.clear()
         // Restart: the saved session is restored, no password is sent.
         browser(vault = vault).use { browser ->
-            assertEquals(listOf("lib1"), browser.resume()!!.map { it.id })
-            assertTrue(browser.serverId != null)
+            assertTrue(browser.ready())
+            assertEquals(listOf("lib1"), browser.librariesOf(id).map { it.id })
         }
-        assertEquals(listOf("GET /Users/u1/Views"), seen.toList())
+        assertEquals(setOf("GET /Users/u1/Views"), seen.toSet())
         // The token expired on the server: fall back to the saved password once.
         vault.put("session.$id", """{"userId":"u1","token":"expired"}""")
         seen.clear()
-        browser(vault = vault).use { assertEquals(1, it.resume()!!.size) }
+        browser(vault = vault).use { assertTrue(it.ready()) }
         assertEquals("POST /Users/AuthenticateByName", seen.first { it.startsWith("POST") })
         assertTrue(vault.get("session.$id")!!.contains("tok-123"))
         // Forgetting leaves nothing to resume with.
         browser(vault = vault).use { browser ->
-            browser.forgetCurrent()
-            assertEquals(null, browser.resume())
+            browser.removeServer(id)
+            assertFalse(browser.ready())
             assertEquals(null, vault.get("pw.$id"))
         }
     }
@@ -149,15 +156,17 @@ class EngineBrowserTest {
     fun danmakuForThePlayingMovieFromTheUsersServer() = runBlocking {
         browser().use { browser ->
             browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
-            browser.saveDanmakuSettings(EngineBrowser.DanmakuSettings(true, listOf("$address/dtok/"), false))
-            assertEquals(listOf("$address/dtok"), browser.danmakuSettings().servers)
-            val movie = browser.items("lib1").first { it.id == "m1" }
-            val info = browser.versions(movie)
-            val (track, shift) = browser.danmaku(browser.playback(movie, info, info.sources[0]))!!
+            browser.settings.danmaku = EngineSettings.Danmaku(true, listOf("$address/dtok/"), false)
+            assertEquals(listOf("$address/dtok"), browser.settings.danmaku.servers)
+            val version = browser.movie()[0]
+            val (track, shift) = browser.danmaku(browser.playback(version))!!
             assertEquals(listOf(1_500L to "开场"), track.comments.map { it.timeMs to it.text })
             assertEquals(0L, shift)
-            browser.saveDanmakuSettings(EngineBrowser.DanmakuSettings(false, listOf("$address/dtok"), false))
-            assertEquals(null, browser.danmaku(browser.playback(movie, info, info.sources[0])))
+            // 时间偏移 is remembered for the title.
+            browser.setDanmakuShift(danmakuTarget(version.serverId, version.item), 1_500)
+            assertEquals(1_500L, browser.danmaku(browser.playback(version))!!.second)
+            browser.settings.danmaku = EngineSettings.Danmaku(false, listOf("$address/dtok"), false)
+            assertEquals(null, browser.danmaku(browser.playback(version)))
         }
     }
 
@@ -166,18 +175,20 @@ class EngineBrowserTest {
         val dav = WebDavConfig("$address/dav", "Viora/config.json", "", "", "口令")
         browser("tv").use { tv ->
             tv.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
-            assertEquals(SyncAction.CREATED, tv.sync(dav).action)
+            tv.webDavSync.save(dav, auto = false)
+            tv.webDavSync.sync()
         }
         val sealed = cloud!!
         assertTrue(sealed.contains("AES-256-GCM"))
         assertFalse("password is encrypted", sealed.contains("secret-pw") || sealed.contains("alice"))
         browser("phone").use { phone ->
-            val outcome = phone.sync(dav)
+            phone.webDavSync.save(dav, auto = false)
             // A device that never synced merges (nothing is lost), like the stable app.
-            assertEquals(SyncAction.MERGED, outcome.action)
-            assertEquals("已合并云端（Android TV · JVM test）的配置并上传：新增服务器 1 台", EngineBrowser.describe(outcome))
-            assertEquals(listOf(EngineBrowser.Saved(ServerKind.JELLYFIN, address, "alice") to "secret-pw"), phone.savedServers())
-            assertEquals(SyncAction.UNCHANGED, phone.sync(dav).action)
+            assertEquals("已合并云端（Android TV · JVM test）的配置并上传：新增服务器 1 台", phone.webDavSync.sync())
+            assertEquals(listOf(EngineBrowser.Saved(ServerKind.JELLYFIN, address, "alice") to "secret-pw"), phone.saved())
+            val merged = cloud
+            phone.webDavSync.sync()
+            assertEquals("nothing new, nothing sent", merged, cloud)
         }
         // 局域网: the TV sends to a third device that has 接收配置 open, with its code.
         browser("tv").use { tv ->
@@ -192,7 +203,7 @@ class EngineBrowserTest {
                     assertEquals("配对码不对，请看电视屏幕上的 4 位数字", EngineBrowser.lanMessage(refused))
                     assertEquals("新增服务器 1 台、WebDAV 同步", tv.lanSend(where, receiver.code()))
                     assertEquals(listOf("来自Android TV · JVM test：新增服务器 1 台、WebDAV 同步"), imported.toList())
-                    assertEquals(listOf(EngineBrowser.Saved(ServerKind.JELLYFIN, address, "alice") to "secret-pw"), box.savedServers())
+                    assertEquals(listOf(EngineBrowser.Saved(ServerKind.JELLYFIN, address, "alice") to "secret-pw"), box.saved())
                 } finally {
                     receiver.stop()
                 }
@@ -207,7 +218,7 @@ class EngineBrowserTest {
             val settings = browser.settings
             settings.tmdb = EngineSettings.Tmdb(" tmdb-key ", true)
             settings.proxyBase = "https://proxy.example/p/"
-            settings.saveRatings(mapOf("omdb" to "https://www.omdbapi.com/?i=tt1&apikey=abcd1234"), syncKeys = false)
+            settings.saveRatings(settings.ratings().map { if (it.id == "omdb") it.copy(apiKey = "abcd1234") else it })
             assertEquals("tmdb-key", vault.get("tmdb.apiKey"))
             assertEquals("abcd1234", vault.get("ratings.omdb"))
             assertEquals(EngineSettings.Tmdb("tmdb-key", true), settings.tmdb)
@@ -235,10 +246,10 @@ class EngineBrowserTest {
             browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
             try {
                 settings.enableParental(12, "1234", blockUnrated = true)
-                assertEquals(emptyList<String>(), browser.items("lib1").map { it.id }) // neither title is rated
+                assertEquals(emptyList<String>(), browser.items().map { it.id }) // neither title is rated
                 assertFalse(settings.disableParental("0000"))
                 assertTrue(settings.disableParental("1234"))
-                assertEquals(listOf("m1", "s1"), browser.items("lib1").map { it.id })
+                assertEquals(listOf("m1", "s1"), browser.items().map { it.id })
             } finally {
                 settings.disableParental("1234")
             }
@@ -254,10 +265,9 @@ class EngineBrowserTest {
     fun downloadFinishesAndPlaysOfflineWithoutReports() = runBlocking {
         browser().use { browser ->
             browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
-            val movie = browser.items("lib1").first { it.id == "m1" }
-            val info = browser.versions(movie)
+            val version = browser.movie()[0]
             val target = File(dir, "downloads")
-            browser.download(movie, info, info.sources[0], target)
+            browser.toggleDownload(version, target)
             var entry = browser.downloads(target).entries().single()
             val deadline = System.currentTimeMillis() + 10_000
             while (entry.state != uniffi.viora_engine.DownloadState.DONE && System.currentTimeMillis() < deadline) {
@@ -266,7 +276,7 @@ class EngineBrowserTest {
             }
             assertEquals(entry.error, uniffi.viora_engine.DownloadState.DONE, entry.state)
             assertEquals("VIDEO-BYTES-0123456789", File(entry.path).readText())
-            assertTrue(browser.downloadCaption(entry).endsWith("已下载"))
+            assertEquals(entry.id, browser.downloadOf(version, target)?.id)
             val offline = browser.offline(entry)
             assertTrue(offline.url.startsWith("file:"))
             seen.clear()
@@ -281,14 +291,14 @@ class EngineBrowserTest {
     fun linesAreMeasuredAndAPickIsUsedNextTime() = runBlocking {
         browser().use { browser ->
             browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
-            val (record, lines) = browser.probeServerLines()!!
-            assertEquals(1, lines.size)
-            assertTrue("loopback line is reachable", lines[0].latencyMs != null)
-            browser.chooseLine(lines[0].id)
-            assertEquals(lines[0].id, browser.probeServerLines()!!.first.activeLineId)
+            val id = browser.serverId!!
+            val line = browser.probe(id)!!.lines.single()
+            assertTrue("loopback line is reachable", line.latencyMs != null)
+            browser.useLine(id, line.id)
+            assertEquals(line.id, browser.record(id)!!.activeLineId)
             assertEquals(address, browser.lastServer()!!.address)
-            browser.chooseLine(null)
-            assertEquals(record.id, browser.serverId)
+            browser.useLine(id, null)
+            assertEquals(listOf("lib1"), browser.librariesOf(id).map { it.id })
         }
     }
 
@@ -308,7 +318,10 @@ class EngineBrowserTest {
                 // The library read and the incremental index read get the same two titles.
                 path == "/Users/u2/Items" ->
                     200 to """{"Items":[{"Id":"b1","Name":"地球脉动","Type":"Movie","ProductionYear":2006,"ImageTags":{"Primary":"tb"}},
-                        {"Id":"b2","Name":"流浪地球","Type":"Movie","ProductionYear":2019}],"TotalRecordCount":2}"""
+                        {"Id":"b2","Name":"流浪地球","Type":"Movie","ProductionYear":2019,"ProviderIds":{"Tmdb":"900001"}}],"TotalRecordCount":2}"""
+                path == "/Items/b2/PlaybackInfo" ->
+                    200 to """{"MediaSources":[{"Id":"other","Container":"mkv","Protocol":"File","SupportsDirectPlay":true,
+                        "MediaStreams":[{"Type":"Video","Index":0,"Codec":"h264","Width":1280,"Height":720}]}],"PlaySessionId":"ps2"}"""
                 else -> 404 to "{}"
             }
             val bytes = reply.toByteArray()
@@ -329,24 +342,27 @@ class EngineBrowserTest {
                 val second = checkNotNull(browser.serverId)
                 browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
                 val first = checkNotNull(browser.serverId)
-                // Found only on the other server: shown with its name, its poster from that server.
+                fun ids(found: Pair<List<AggregatedTitle>, List<String>>) = found.first.map { t -> t.copies.map { it.serverId to it.item.id }.toSet() }
+                // Found only on the other server: its poster comes from there.
                 val found = browser.search("dqmd")
-                assertEquals(listOf("b1"), found.map { it.id })
-                assertEquals(second, browser.serverOf(found.single()))
-                assertTrue(browser.captionOf(found.single()).contains("在「"))
-                assertTrue(browser.posterRequest(found.single(), 300)!!.url.startsWith(otherAddress))
-                // On both: the current server's copy wins, no hop needed.
-                val both = browser.search("流浪地球")
-                assertEquals(listOf("m1"), both.map { it.id })
-                assertNull(browser.serverOf(both.single()))
-                assertTrue(browser.searchMissed.isEmpty())
-                // Opening the other server's title makes it current; the first server's index stays.
-                browser.search("dqmd")
-                assertEquals(listOf("纪录片"), browser.switchTo(second).map { it.name })
-                assertEquals(second, browser.serverId)
-                assertNull(browser.serverOf(found.single()))
-                assertEquals(listOf("b2"), browser.search("lldq").map { it.id })
-                assertEquals(first, browser.serverOf(browser.search("三体").single()))
+                assertEquals(listOf(setOf(second to "b1")), ids(found))
+                assertTrue(found.second.isEmpty())
+                assertTrue(browser.picture(found.first.single().copies.single(), 300)!!.url.startsWith(otherAddress))
+                // On both: one title with two copies.
+                assertEquals(listOf(setOf(first to "m1", second to "b2")), ids(browser.search("流浪地球")))
+                // Every version on every server; the one watched last comes first.
+                val movie = browser.items().first { it.id == "m1" }
+                val everywhere = browser.sourcesEverywhere(ServerItem(first, movie))
+                assertEquals(setOf("src1", "src2", "other"), everywhere.map { it.source.id }.toSet())
+                assertEquals("src2", browser.ranked(everywhere, first).first().source.id)
+                browser.rememberServer(movie, second)
+                assertEquals("other", browser.ranked(everywhere, first).first().source.id)
+                // A server that is gone is named, the others still show.
+                other.stop(0)
+                browser.drop(second)
+                val history = browser.history()
+                assertEquals(listOf("m1"), history.resume.map { it.item.id })
+                assertEquals(1, history.missed.size)
             }
         } finally {
             other.stop(0)
@@ -384,12 +400,11 @@ class EngineBrowserTest {
     fun historyFavoritesAndSearchForTheShellTabs() = runBlocking {
         browser().use { browser ->
             browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
-            // 继续观看 first, then recently played without repeating it.
-            assertEquals(listOf("m1", "m2"), browser.history().map { it.id })
-            assertEquals(listOf("s1"), browser.favorites().map { it.id })
-            val movie = browser.history().first()
-            // Without keys the detail is the server's own facts; with the built-in TMDB key nothing fails either.
-            assertEquals(EngineBrowser.caption(movie), browser.detail(movie).title)
+            // What is still being watched, then what was finished.
+            val history = browser.history()
+            assertEquals(listOf("m1") to listOf("m2"), history.resume.map { it.item.id } to history.played.map { it.item.id })
+            assertEquals(listOf("s1"), browser.favorites().first.map { it.copies.single().item.id })
+            val movie = history.resume.single()
             seen.clear()
             browser.setFavorite(movie, true)
             browser.setPlayed(movie, true)
@@ -399,23 +414,11 @@ class EngineBrowserTest {
                 seen.filter { "Items/m1" in it },
             )
             // The local index: pinyin initials and Chinese both find titles.
-            assertEquals(listOf("m1"), browser.search("lldq").map { it.id })
-            assertEquals(listOf("s1"), browser.search("三体").map { it.id })
-            // Home: 继续观看 and 最新入库. CI builds carry the built-in TMDB key, whose rows join
-            // from the network; only the server's own rows are checked here.
-            var section = ""
-            assertEquals(
-                listOf("继续观看", "m1", "最新入库", "s1"),
-                browser.home().mapNotNull {
-                    if (it is EngineBrowser.HomeEntry.Header) section = it.text
-                    if (section !in setOf("继续观看", "最新入库")) return@mapNotNull null
-                    when (it) {
-                        is EngineBrowser.HomeEntry.Header -> it.text
-                        is EngineBrowser.HomeEntry.Item -> it.item.id
-                        is EngineBrowser.HomeEntry.Card -> it.card.title
-                    }
-                },
-            )
+            assertEquals(listOf("m1"), browser.search("lldq").first.map { it.copies.single().item.id })
+            assertEquals(listOf("s1"), browser.search("三体").first.map { it.copies.single().item.id })
+            // Home: 继续观看 has both, 最近入库 comes from the index.
+            assertEquals(setOf("m1", "m2"), browser.continueWatching().map { it.item.id }.toSet())
+            assertEquals(setOf("m1", "s1"), browser.recentlyAdded {}.map { it.item.id }.toSet())
         }
     }
 
@@ -424,7 +427,7 @@ class EngineBrowserTest {
         browser().use { browser ->
             val libraries = browser.signIn(ServerKind.JELLYFIN, " $address/ ", " alice ", "secret-pw")
             assertEquals(listOf("lib1" to "电影"), libraries.map { it.id to it.name })
-            val items = browser.items("lib1")
+            val items = browser.items()
             assertEquals(listOf("流浪地球 · 2019 · 电影", "三体 · 2023 · 剧集"), items.map(EngineBrowser::caption))
         }
         assertEquals(listOf("POST /Users/AuthenticateByName", "GET /Users/u1/Views", "GET /Users/u1/Items"), seen.toList())
@@ -444,10 +447,9 @@ class EngineBrowserTest {
     fun movieOpensAtSavedPositionAndReportsToTheServer() = runBlocking {
         browser().use { browser ->
             browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
-            val movie = browser.items("lib1").first { it.id == "m1" }
-            val info = browser.versions(movie)
-            assertEquals(listOf("1080p · H264 · 4.2 GB", "4K · HEVC"), info.sources.map(EngineBrowser::versionCaption))
-            val playback = browser.playback(movie, info, info.sources[0])
+            val versions = browser.movie()
+            assertEquals(listOf("1080p · H264 · 4.2 GB", "4K · HEVC"), versions.map { EngineBrowser.versionCaption(it.source) })
+            val playback = browser.playback(versions[0])
             // Only the external text subtitle is side-loaded; the embedded one stays in the stream.
             assertEquals(listOf("中文" to "application/x-subrip"), playback.subtitles.map { it.label to it.mimeType })
             assertTrue(playback.subtitles[0].url, playback.subtitles[0].url.startsWith("$address/Videos/m1/src1/Subtitles/2/"))
@@ -472,7 +474,7 @@ class EngineBrowserTest {
             assertTrue("second lookup is cached", browser.segments(playback, 7_200_000L, offline).isNotEmpty())
         }
         assertEquals(
-            listOf("POST /Items/m1/PlaybackInfo", "POST /Sessions/Playing", "POST /Sessions/Playing/Stopped"),
+            listOf("POST /Items/m1/PlaybackInfo", "POST /Items/m1/PlaybackInfo", "POST /Sessions/Playing", "POST /Sessions/Playing/Stopped"),
             seen.drop(3).filter { it.startsWith("POST") },
         )
         assertEquals("one lookup reaches the server", 1, seen.count { it == "GET /MediaSegments/m1" })
@@ -488,10 +490,11 @@ class EngineBrowserTest {
                 assertTrue(EngineBrowser.describe(refused).startsWith("用户名或密码错误\n"))
             }
             try {
-                browser.items("lib1")
+                browser.on("none")
                 fail("no account after a refused sign-in")
-            } catch (_: IllegalStateException) {
+            } catch (_: FormException) {
             }
+            assertFalse(browser.ready())
             assertNull(browser.lastServer())
         }
     }
