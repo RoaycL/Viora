@@ -274,6 +274,9 @@ internal sealed partial class ShellWindow : Window
                 FontFamily = BodyFont, Foreground = Secondary, FontSize = 19, TextWrapping = TextWrapping.Wrap,
             });
         }
+#if VIORA_ENGINE
+        RefreshPins();
+#endif
         Layout();
     }
 
@@ -898,11 +901,16 @@ internal sealed partial class ShellWindow : Window
             if (key == VirtualKey.Right) FocusContent(FocusState.Keyboard);
             else if (key is VirtualKey.Up or VirtualKey.Down)
             {
-                int i = _nav.FindIndex(x => ReferenceEquals(x.Button, focused));
+#if VIORA_ENGINE
+                var rail = RailButtons();
+#else
+                var rail = _nav.ConvertAll(x => x.Button);
+#endif
+                int i = rail.FindIndex(x => ReferenceEquals(x, focused));
                 if (i >= 0)
                 {
-                    int j = Math.Clamp(i + (key == VirtualKey.Up ? -1 : 1), 0, _nav.Count - 1);
-                    _nav[j].Button.Focus(FocusState.Keyboard);
+                    int j = Math.Clamp(i + (key == VirtualKey.Up ? -1 : 1), 0, rail.Count - 1);
+                    rail[j].Focus(FocusState.Keyboard);
                 }
             }
         }

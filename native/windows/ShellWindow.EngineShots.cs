@@ -66,6 +66,17 @@ internal sealed partial class ShellWindow
                     cards.ShotAsk();
                     await Shot("2c-library-remove", 2);
                     cards.Dismiss();
+                    PinServer(record.Id, "demo");
+                    OpenPinned(record.Id);
+                    await Shot("2f-rail-server", 6);
+                    EditPins(true);
+                    _hover = true;
+                    Layout();
+                    await Shot("2g-rail-editing", 1);
+                    EditPins(false);
+                    _hover = false;
+                    Layout();
+                    SelectPage(ShellPage.Library);
                 }
                 EditServer(null);
                 await Shot("2d-server-add", 3);

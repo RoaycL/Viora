@@ -398,6 +398,15 @@ impl ServerAccount {
         }
     }
 
+    /// The signed-in user's picture on this server (it may answer 404 when
+    /// there is none); None on Plex and fnOS.
+    pub async fn avatar_request(&self, max_width: u32) -> Option<PlaybackRequest> {
+        match &*self.client.read().await {
+            Client::Emby(c) => c.avatar_request(max_width),
+            Client::Plex(_) | Client::Fnos(_) => None,
+        }
+    }
+
     /// The item's wide backdrop (fan art) scaled to about `max_width`; None without one.
     pub async fn backdrop_request(
         &self,

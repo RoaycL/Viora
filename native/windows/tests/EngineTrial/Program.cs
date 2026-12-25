@@ -278,11 +278,21 @@ try
             servers = new[] { new { id = "old1", type = "jellyfin", name = "家里", lines = new[] { new { id = "l1", name = "内网", url = "http://10.0.0.9:8096" } }, username = "bob", password = "old-pw" } },
             tmdb = new { apiKey = "old-tmdb" },
         });
-        File.WriteAllText(stable, JsonSerializer.Serialize(new Dictionary<string, string> { ["flutter.viora.config.v1"] = oldConfig }));
+        File.WriteAllText(stable, JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            ["flutter.viora.config.v1"] = oldConfig, ["flutter.viora.window.pinnedServers"] = new[] { "gone", "old1" },
+        }));
         var imported = trial.ImportStable(stable);
         Check(imported.Contains("服务器 1 台") && vault.Get("pw.old1") == "old-pw" && vault.Get("tmdb.apiKey") == "old-tmdb",
             "stable app's servers and plain-text secrets come over: " + imported);
         Check(!imported.Contains("old-pw"), "the summary names no secret");
+        Check(trial.PinnedServers().Select(s => s.Id).SequenceEqual(["old1"]), "the stable app's rail servers come along, those it no longer has don't");
+        var first = trial.ServerId!;
+        trial.Pin(first, true);
+        Check(trial.PinnedServers().Select(s => s.Id).SequenceEqual(["old1", first]), "rail servers keep the order they were put there");
+        trial.Pin("old1", false);
+        Check(trial.PinnedServers() is [var pinned] && pinned.Id == first, "a server comes off the rail");
+        trial.Pin(first, false);
         trial.Settings.Danmaku = new DanmakuSettings(false, [], false);
         Check(await trial.Danmaku(playback) is null, "danmaku off: nothing is looked up");
     }
@@ -381,7 +391,10 @@ try
         Check(trial.VisibleServers().Select(s => s.Id).SequenceEqual([a.Id]) && (await trial.SearchEverywhere("planet")).Count == 0, "kids mode hides an R18 server and its titles");
         trial.Settings.DisableParental("1234");
 
+        Check((await trial.Avatar(a.Id, 160))?.Url.Contains("/Images/Primary?maxWidth=160") == true, "the account's picture has an address");
+        trial.Pin(a.Id, true);
         trial.RemoveServer(a.Id);
+        Check(trial.PinnedServers().Length == 0, "a removed server leaves the rail");
         Check(trial.Servers() is [var left] && left.Id == b.Id && twoVault.Get("pw." + a.Id) is null && twoVault.Get("session." + a.Id) is null && trial.LastServer()?.Username == "bob",
             "a removed server leaves nothing behind");
         Check((await trial.SearchEverywhere("planet")).Count == 1, "the server that is left signs in by itself");

@@ -764,6 +764,22 @@ impl EmbyClient {
         )
     }
 
+    /// The signed-in user's picture; the server answers 404 when there is none.
+    pub fn avatar_request(&self, max_width: u32) -> Option<PlaybackRequest> {
+        let user = self.user_id().ok()?;
+        let url = self.url(
+            &format!("/Users/{}/Images/Primary", encode(user)),
+            &[
+                ("maxWidth", max_width.clamp(64, 1920).to_string()),
+                ("quality", "90".to_owned()),
+            ],
+        );
+        Some(PlaybackRequest {
+            url: url.into(),
+            headers: self.stream_headers(),
+        })
+    }
+
     fn image(
         &self,
         item: &MediaItem,

@@ -115,6 +115,8 @@ internal sealed partial class ShellWindow
         };
     }
 
+    private readonly Dictionary<string, Task<string?>> _portraits = [];
+
     private sealed class LibraryPage(ShellWindow shell) : EngineListPage(CreateLibraryAmbient(), bottom: 160)
     {
         private const int PerRow = 4;
@@ -256,11 +258,13 @@ internal sealed partial class ShellWindow
             var top = new Grid { Height = 52 };
             for (var i = 0; i < 5; i++) top.ColumnDefinitions.Add(new ColumnDefinition { Width = i == 2 ? new GridLength(1, GridUnitType.Star) : GridLength.Auto });
             void At(int column, FrameworkElement view) { SetColumn(view, column); top.Children.Add(view); }
-            At(0, new Border
+            var face0 = new Border
             {
                 Width = 52, Height = 52, CornerRadius = new CornerRadius(14), Background = Brush(0xFF1C1F27),
                 Child = new Border { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Child = KindLogo(s.Kind, 34) },
-            });
+            };
+            At(0, face0);
+            _ = Portrait(s, face0);
             var tag = Words(KindNames[s.Kind].ToUpperInvariant(), 14, 0xB3FFFFFF);
             tag.CharacterSpacing = 70;
             At(1, new Border { Child = tag, Background = Brush(0x1AFFFFFF), CornerRadius = new CornerRadius(6), Padding = new Thickness(8, 3, 8, 3), Margin = new Thickness(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center });
@@ -323,6 +327,20 @@ internal sealed partial class ShellWindow
             // The menu key and Shift+F10.
             button.ContextRequested += (_, e) => { if (e.TryGetPosition(button, out var at)) return; e.Handled = true; OpenMenu(name, () => Menu(s.Id), button); };
             return (slot, button);
+        }
+
+        /// <summary>The account's own picture over the server's logo, when it has one.</summary>
+        private async Task Portrait(ServerRecord s, Border over)
+        {
+            if (s.Kind is not (ServerKind.Emby or ServerKind.Jellyfin)) return;
+            // Its address doesn't change with the picture: asked for once a run, fetched anew every week.
+            var week = DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 604800;
+            var known = $"{s.Id}|{s.Username}|avatar|{week}";
+            if (!shell._portraits.TryGetValue(known, out var asked))
+                shell._portraits[known] = asked = shell.EngineImages.File(known, () => Engine.Avatar(s.Id, 160));
+            if (await asked is not { } path || shell._exiting) return;
+            over.Child = null;
+            over.Background = new ImageBrush { ImageSource = Bitmap(path, 160), Stretch = Stretch.UniformToFill };
         }
 
         private void Enter(ServerRecord s)
@@ -420,6 +438,9 @@ internal sealed partial class ShellWindow
                     return lines;
                 }));
             items.Add(new("编辑", PlayerIcons.Edit, () => shell.EditServer(id)) { ClosesAll = true });
+            items.Add(Engine.PinnedServers().Any(p => p.Id == id)
+                ? new("从侧边栏移除", PlayerIcons.PushPinOutlined, () => shell.Unpin(id)) { ClosesAll = true }
+                : new("添加到侧边栏", PlayerIcons.PushPin, () => shell.PinServer(id, name)) { ClosesAll = true });
             items.Add(new("重新同步索引", PlayerIcons.Sync, () => { shell.SayOnHome($"正在重建「{name}」的索引…"); _ = shell.Reindex(id, full: true); }) { ClosesAll = true });
             items.Add(new("重新登录", PlayerIcons.Login, () => _ = SignIn(id)) { ClosesAll = true });
             if (place > 0) items.Add(new("向前移动", PlayerIcons.ArrowBack, () => { Engine.Move(id, -1); Draw(); }) { ClosesAll = true });
@@ -477,6 +498,7 @@ internal sealed partial class ShellWindow
         {
             if (!await Ask($"删除「{name}」？", "会删除这台服务器的登录信息和聚合索引，服务器上的内容和观看记录不受影响。", "删除", PlayerIcons.DeleteForever, dangerous: true)) return;
             Engine.RemoveServer(id);
+            shell.RefreshPins();
             Draw();
             shell.SayOnHome($"已删除「{name}」");
         }
@@ -486,6 +508,7 @@ internal sealed partial class ShellWindow
 
     private sealed class ServerPage(ShellWindow shell, string id) : EngineListPage(bottom: 400)
     {
+        public string Server => id;
         private StackPanel? _resume, _libraries;
         private readonly List<StackPanel> _latest = [];
 
@@ -559,6 +582,7 @@ internal sealed partial class ShellWindow
 
     private sealed class WallPage(ShellWindow shell, string server, MediaLibrary library) : EngineListPage
     {
+        public string Server => server;
         private static readonly string[] Sorts = ["最近添加", "名称", "上映时间", "评分"];
         private StackPanel? _head, _body;
         private Wall? _wall;

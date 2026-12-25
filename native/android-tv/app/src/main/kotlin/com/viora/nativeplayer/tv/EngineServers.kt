@@ -260,6 +260,9 @@ internal suspend fun EngineBrowser.resumeOf(id: String, count: Int): List<MediaI
 
 internal suspend fun EngineBrowser.latestOf(id: String, library: String?, count: Int): List<MediaItem> = on(id).latest(library, count)
 
+/** The signed-in user's picture on a server (Emby and Jellyfin); null when it can't be reached. */
+internal suspend fun EngineBrowser.avatar(id: String, width: Int): PlaybackRequest? = open(id)?.avatarRequest(width.toUInt())
+
 /** A library's own picture, asked for like a poster. */
 internal suspend fun EngineBrowser.libraryPicture(id: String, library: MediaLibrary, width: Int): PlaybackRequest? {
     if (library.primaryImageTag.isNullOrEmpty()) return null

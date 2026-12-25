@@ -180,7 +180,9 @@ internal sealed partial class EngineTrialSession : IDisposable
     /// </summary>
     public string ImportStable(string path)
     {
-        var summary = _store.ImportFlutterPrefs(File.ReadAllText(path));
+        var prefs = File.ReadAllText(path);
+        var summary = _store.ImportFlutterPrefs(prefs);
+        ImportPins(prefs);
         int moved = 0, missing = 0;
         foreach (var secret in summary.Secrets)
         {

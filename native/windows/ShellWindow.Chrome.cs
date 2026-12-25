@@ -124,6 +124,9 @@ internal sealed partial class ShellWindow
         AddPage(_pages, ShellPage.Favorites, style);
         AddPage(_pages, ShellPage.History, style);
         AddPage(_pages, ShellPage.Downloads, style);
+#if VIORA_ENGINE
+        _pages.Children.Add(_pinColumn);
+#endif
         navGrid.Children.Add(new ScrollViewer
         {
             Content = _pages, HorizontalContentAlignment = HorizontalAlignment.Stretch,
@@ -262,6 +265,9 @@ internal sealed partial class ShellWindow
             nav.Label.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
             PaintRow(nav);
         }
+#if VIORA_ENGINE
+        LayoutPins(s, expanded);
+#endif
 
         _top.Margin = new Thickness(0, ShellLayout.SafeTop * s, ShellLayout.SafeRight * s, 0);
         _top.Spacing = ShellLayout.StatusGap * s;

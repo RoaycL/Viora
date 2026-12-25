@@ -74,6 +74,8 @@ internal class LibraryPage(app: EngineTvActivity) : TvPage(app) {
     private val grid = LineBox(app, block = true)
     private var probing: Job? = null
     private var probed = false
+    /** Servers whose account has no picture (or that didn't answer): not asked again while this page lives. */
+    private val faceless = HashSet<String>()
 
     override fun start() {
         head.gravity = Gravity.CENTER_VERTICAL
@@ -137,6 +139,7 @@ internal class LibraryPage(app: EngineTvActivity) : TvPage(app) {
                 addView(FrameLayout(app).apply {
                     background = Tv.round(0xFF1C1F27.toInt(), 14f)
                     addView(kindLogo(app, s.kind, 34), frame(34, 34, Gravity.CENTER))
+                    portrait(s, this)
                 }, linear(52, 52))
                 addView(app.tag(kindName(s.kind).uppercase(), 0xB3FFFFFF.toInt(), 0x1AFFFFFF, padH = 8), linear(start = 12))
                 addView(View(app), linear(0, 1, weight = 1f))
@@ -159,6 +162,22 @@ internal class LibraryPage(app: EngineTvActivity) : TvPage(app) {
             app.push(ServerPage(app, s.id))
         }
         onMenu = { menu(s.id) }
+    }
+
+    /** The account's own picture over the server's logo, when it has one. */
+    private fun portrait(s: ServerRecord, over: FrameLayout) {
+        if ((s.kind != ServerKind.EMBY && s.kind != ServerKind.JELLYFIN) || s.id in faceless) return
+        // Its address doesn't change with the picture, so it is fetched anew every week.
+        val week = System.currentTimeMillis() / 604_800_000
+        app.images.load("${s.id}|${s.username}|avatar|$week", 104, 104, { browser.avatar(s.id, 160) }) { picture ->
+            if (picture == null) { faceless += s.id; return@load }
+            over.removeAllViews()
+            over.addView(ImageView(app).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setImageBitmap(picture)
+                clipRound(14f)
+            }, FILL, FILL)
+        }
     }
 
     private fun menu(id: String) {

@@ -37,6 +37,7 @@ internal sealed partial class ShellWindow
                 Entry("从稳定版导入", "这台电脑上装过稳定版 Viora：把它的服务器和设置合并过来，密码需要重新输入", null, () => Do(() =>
                 {
                     Say(Engine.ImportStable(EngineTrialSession.StablePrefsPath));
+                    shell.RefreshPins();
                     return Task.CompletedTask;
                 }), action: "导入", icon: PlayerIcons.FileUploadOutlined);
             Text("small", "「发送 / 接收」只在局域网内直接传输，不经过任何外部服务器；接收页面关闭或 5 分钟没有操作后自动停止，需要输入电视上的 4 位配对码。传输没有加密，请不要在公共 Wi-Fi 下使用。", 20);

@@ -423,6 +423,48 @@ internal sealed partial class EngineTrialSession
         Settings.Touch();
         _offline.Remove(id);
         if (_store.Setting(LastServerKey) == id) _store.SetSetting(LastServerKey, _store.Servers().FirstOrDefault()?.Id);
+        if (PinnedIds().Contains(id)) Pin(id, false);
+    }
+
+    // ---- servers kept on the navigation rail ----
+
+    private const string PinnedKey = "local.pinned_servers";
+
+    private string[] PinnedIds()
+    {
+        try { return JsonSerializer.Deserialize<string[]>(_store.Setting(PinnedKey) ?? "[]") ?? []; }
+        catch (JsonException) { return []; }
+    }
+
+    /// <summary>The servers on the rail, in the order they were put there; those kids mode hides are left out.</summary>
+    public ServerRecord[] PinnedServers()
+    {
+        var servers = VisibleServers();
+        return PinnedIds().Select(id => servers.FirstOrDefault(s => s.Id == id)).OfType<ServerRecord>().ToArray();
+    }
+
+    public void Pin(string id, bool on) =>
+        _store.SetSetting(PinnedKey, JsonSerializer.Serialize(on ? [.. PinnedIds().Where(p => p != id), id] : PinnedIds().Where(p => p != id).ToArray()));
+
+    /// <summary>The stable app's rail servers come along with its servers; pins already here stay first.</summary>
+    private void ImportPins(string prefs)
+    {
+        try
+        {
+            using var file = JsonDocument.Parse(prefs);
+            if (!file.RootElement.TryGetProperty("flutter.viora.window.pinnedServers", out var list) || list.ValueKind != JsonValueKind.Array) return;
+            var known = _store.Servers().Select(s => s.Id).ToHashSet();
+            foreach (var id in list.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString()!))
+                if (known.Contains(id) && !PinnedIds().Contains(id)) Pin(id, true);
+        }
+        catch (JsonException) { } // the engine already said what it could read
+    }
+
+    /// <summary>The signed-in user's picture on a server; null when it can't be reached or has none to give.</summary>
+    public async Task<PlaybackRequest?> Avatar(string id, uint width)
+    {
+        if (AccountOf(id) is null && Record(id) is { } record) await SignInOthers([record]);
+        return AccountOf(id) is { } account ? await account.AvatarRequest(width) : null;
     }
 
     // ---- 添加 / 编辑 ----

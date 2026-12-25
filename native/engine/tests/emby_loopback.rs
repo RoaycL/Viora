@@ -562,6 +562,19 @@ fn poster_is_the_scaled_primary_image_without_a_token() {
 }
 
 #[test]
+fn avatar_is_the_signed_in_users_picture_without_a_token_in_the_url() {
+    let client = signed_in(ServerKind::Jellyfin, "http://127.0.0.1:9");
+    let req = client.avatar_request(160).unwrap();
+    assert!(
+        req.url
+            .starts_with("http://127.0.0.1:9/Users/user1/Images/Primary?maxWidth=160"),
+        "{}",
+        req.url
+    );
+    assert!(!req.url.to_lowercase().contains("api_key"));
+}
+
+#[test]
 fn backdrop_is_the_first_scaled_backdrop() {
     let client = signed_in(ServerKind::Emby, "http://127.0.0.1:9");
     let mut item = common::poster_item("x", Some("t1"));
