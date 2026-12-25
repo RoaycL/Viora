@@ -361,7 +361,7 @@ class EngineBrowserTest {
             assertEquals(listOf("m1", "m2"), browser.history().map { it.id })
             assertEquals(listOf("s1"), browser.favorites().map { it.id })
             val movie = browser.history().first()
-            // No TMDB or rating keys in tests: the detail is the server's own facts, nothing fails.
+            // Without keys the detail is the server's own facts; with the built-in TMDB key nothing fails either.
             assertEquals(EngineBrowser.caption(movie), browser.detail(movie).title)
             seen.clear()
             browser.setFavorite(movie, true)
@@ -374,10 +374,14 @@ class EngineBrowserTest {
             // The local index: pinyin initials and Chinese both find titles.
             assertEquals(listOf("m1"), browser.search("lldq").map { it.id })
             assertEquals(listOf("s1"), browser.search("三体").map { it.id })
-            // Home: 继续观看 and 最新入库 (no TMDB key in tests, so no TMDB rows).
+            // Home: 继续观看 and 最新入库. CI builds carry the built-in TMDB key, whose rows join
+            // from the network; only the server's own rows are checked here.
+            var section = ""
             assertEquals(
                 listOf("继续观看", "m1", "最新入库", "s1"),
-                browser.home().map {
+                browser.home().mapNotNull {
+                    if (it is EngineBrowser.HomeEntry.Header) section = it.text
+                    if (section !in setOf("继续观看", "最新入库")) return@mapNotNull null
                     when (it) {
                         is EngineBrowser.HomeEntry.Header -> it.text
                         is EngineBrowser.HomeEntry.Item -> it.item.id

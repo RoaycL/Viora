@@ -52,6 +52,8 @@ android {
     )
 
     // JVM tests call the same JNI bridge using the host (not Android) shared library.
+    // android.util.Log in JVM tests: CI builds carry the built-in TMDB key, whose failures are logged.
+    testOptions.unitTests.isReturnDefaultValues = true
     testOptions.unitTests.all {
         it.systemProperty("java.library.path", layout.projectDirectory.dir("../../core/target/release").asFile.absolutePath)
     }
