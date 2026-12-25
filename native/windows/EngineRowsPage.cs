@@ -38,6 +38,8 @@ internal sealed record MediaCard(string Key, string Title, Action Open)
     public Func<Task<ImageSource?>>? Picture { get; init; }
     /// <summary>Shown at the top while the card is in focus.</summary>
     public HomeFeature? Feature { get; init; }
+    /// <summary>Runs when 首页's card has been in focus, or under the pointer, for 0.8 s.</summary>
+    public Action? Rest { get; init; }
 }
 
 internal sealed record MediaRow(string Title, MediaCardShape Shape, IReadOnlyList<MediaCard> Cards);

@@ -811,6 +811,11 @@ impl EmbyClient {
         )
     }
 
+    /// The title as a transparent picture; None without one.
+    pub fn logo_request(&self, item: &MediaItem, max_width: u32) -> Option<PlaybackRequest> {
+        self.image(item, item.logo_image_tag.as_deref(), "Logo", max_width)
+    }
+
     /// The signed-in user's picture; the server answers 404 when there is none.
     pub fn avatar_request(&self, max_width: u32) -> Option<PlaybackRequest> {
         let user = self.user_id().ok()?;
@@ -1224,7 +1229,11 @@ fn parse_item(raw: RawItem) -> Option<MediaItem> {
         id,
         name: raw.name.unwrap_or_default(),
         kind,
-        year: raw.production_year,
+        year: raw.production_year.or_else(|| {
+            raw.premiere_date
+                .as_deref()
+                .and_then(|d| d.get(..4)?.parse().ok())
+        }),
         overview: raw.overview.filter(|s| !s.is_empty()),
         runtime_ms: ticks_to_ms(raw.run_time_ticks),
         community_rating: raw.community_rating,
@@ -1256,6 +1265,11 @@ fn parse_item(raw: RawItem) -> Option<MediaItem> {
             None
         },
         child_count: raw.child_count,
+        premiere_ms: raw
+            .premiere_date
+            .as_deref()
+            .and_then(crate::time::parse_day_ms),
+        logo_image_tag: raw.image_tags.and_then(|t| t.logo),
     })
 }
 
@@ -1292,6 +1306,7 @@ struct RawPage<T> {
 #[serde(rename_all = "PascalCase")]
 struct RawImageTags {
     primary: Option<String>,
+    logo: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1320,6 +1335,7 @@ struct RawItem {
     #[serde(rename = "Type")]
     kind: Option<String>,
     production_year: Option<i32>,
+    premiere_date: Option<String>,
     overview: Option<String>,
     provider_ids: Option<serde_json::Map<String, Value>>,
     run_time_ticks: Option<f64>,

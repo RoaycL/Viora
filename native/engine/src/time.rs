@@ -80,6 +80,11 @@ pub fn parse_iso_ms(s: &str) -> Option<i64> {
     Some(((days_from_civil(y, mo, d) * 24 + h) * 60 + mi - offset_min) * 60_000 + sec * 1000 + ms)
 }
 
+/// The day of `2024-01-02` or of a full timestamp, as midnight UTC.
+pub fn parse_day_ms(s: &str) -> Option<i64> {
+    parse_iso_ms(&format!("{}T00:00:00Z", s.trim().get(..10)?))
+}
+
 /// `2024-01-02T03:04:05.000Z` (what Emby's MinDateLastSaved expects).
 pub fn format_iso_ms(ms: i64) -> String {
     let (days, rem) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
@@ -96,6 +101,20 @@ pub fn format_iso_ms(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_days() {
+        for day in [
+            "2024-02-29",
+            "2024-02-29 08:00:00",
+            "2024-02-29T00:00:00.0000000Z",
+        ] {
+            assert_eq!(parse_day_ms(day), Some(1_709_164_800_000));
+        }
+        assert_eq!(parse_day_ms("1969-12-31"), Some(-86_400_000));
+        assert_eq!(parse_day_ms("2024"), None);
+        assert_eq!(parse_day_ms(""), None);
+    }
 
     #[test]
     fn parses_what_servers_send() {

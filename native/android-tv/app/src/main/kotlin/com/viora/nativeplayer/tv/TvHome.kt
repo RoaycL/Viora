@@ -362,6 +362,22 @@ internal class HomePage(app: EngineTvActivity) : TvPage(app) {
         }
     }
 
+    private var warming: Job? = null
+
+    /** 播放预加载: a title somebody stays on for a moment is likely the next one to play. */
+    private fun warm(o: ServerItem) {
+        warming?.cancel()
+        if (o.item.userData?.played == true) return // opens its series
+        warming = scope.launch {
+            delay(800)
+            if (!browser.options.preload) return@launch
+            quietly {
+                val best = browser.ranked(browser.sourcesOf(o.serverId, o.item), o.serverId).firstOrNull() ?: return@quietly
+                browser.preload(app.applicationContext, best, o.item.userData?.positionMs ?: 0L)
+            }
+        }
+    }
+
     private fun preview(f: Feature) = {
         previewing = true
         want(f)
@@ -380,7 +396,7 @@ internal class HomePage(app: EngineTvActivity) : TvPage(app) {
             listOfNotNull(kind, browser.serverName(o.serverId).takeIf { named && it.isNotEmpty() }).joinToString(" · "),
             if (episode) listOfNotNull(PlayerRules.episodeCode(item), item.name).joinToString("  ") else item.originalTitle,
             listOfNotNull(item.year?.toString(), item.genres.take(3).joinToString(" / ").ifEmpty { null }).joinToString("  •  "), item.communityRating, item.overview.orEmpty(),
-            app.cards.wide(o, 1280), tmdb?.let { id -> { logo(item.kind == ItemKind.SERIES, id) } },
+            app.cards.wide(o, 1280), app.cards.logoPic(o)?.let { own -> { own } } ?: tmdb?.let { id -> { logo(item.kind == ItemKind.SERIES, id) } },
             if (item.kind == ItemKind.SERIES) null else ({ app.cards.play(o) })) { app.cards.open(o) }
     }
 
@@ -393,7 +409,10 @@ internal class HomePage(app: EngineTvActivity) : TvPage(app) {
             resume = items
             val r = rows.getValue(RESUME)
             r.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
-            r.cards(items.map { o -> app.cards.watched(o, { scope.launch { fillResume() } }, preview(feature(o, "继续观看"))) })
+            r.cards(items.map { o -> 
+                val show = preview(feature(o, "继续观看"))
+                app.cards.watched(o, { scope.launch { fillResume() } }, onFocus = { show(); warm(o) })
+            })
             r.title("继续观看", if (syncing) "同步中" else "")
             fit()
         }

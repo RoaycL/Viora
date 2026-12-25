@@ -126,5 +126,7 @@ pub fn poster_item(id: &str, tag: Option<&str>) -> viora_engine::models::MediaIt
         season_number: None,
         episode_number: None,
         child_count: None,
+        premiere_ms: None,
+        logo_image_tag: None,
     }
 }

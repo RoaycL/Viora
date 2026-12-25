@@ -181,13 +181,7 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
         var badges = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10.5, VerticalAlignment = VerticalAlignment.Center };
         if (PlayerRules.Resolution(s) is var r and not "未知") badges.Children.Add(PlayerUi.Badge(r, 0xFFFFFFFF));
         var range = PlayerRules.Range(s);
-        if (range is "SDR")
-        {
-            var sdr = PlayerUi.Text(16.5, bold: true, color: 0x99FFFFFF);
-            sdr.Text = range;
-            badges.Children.Add(sdr);
-        }
-        else badges.Children.Add(PlayerUi.Badge(range, range == "杜比视界" ? 0xFFFFFFFF : 0xFFFFD27A));
+        badges.Children.Add(PlayerUi.RangeBadge(range));
         var top = new Grid { Height = 30 };
         top.Children.Add(badges);
         var check = PlayerIcons.Create(current ? PlayerIcons.CheckCircle : PlayerIcons.RadioButtonUnchecked, 26, PlayerUi.Brush(current ? 0xFF7BE07B : 0x66FFFFFF));

@@ -34,6 +34,8 @@ fn title(id: &str, name: &str, kind: ItemKind, year: Option<i32>, tmdb: Option<&
         season_number: None,
         episode_number: None,
         child_count: None,
+        premiere_ms: None,
+        logo_image_tag: None,
     }
 }
 

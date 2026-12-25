@@ -211,8 +211,19 @@ internal sealed partial class ShellWindow
     private MediaCard ResumeCard(ServerItem o) => WatchedCard(o) with
     {
         Open = () => { if (o.Item.UserData?.Played == true) OpenWatched(o.Item, o.ServerId); else PlayOn(o); },
-        Feature = ServerFeature(o, "继续观看"),
+        Feature = ServerFeature(o, "继续观看"), Rest = o.Item.UserData?.Played == true ? null : () => WarmUp(o),
     };
+
+    /// <summary>播放预加载: a title somebody stays on is likely the next one to play.</summary>
+    private async void WarmUp(ServerItem o)
+    {
+        try
+        {
+            if (Engine.Options.Preload && (await Engine.SourcesOf(o.ServerId, o.Item)).FirstOrDefault() is { } first)
+                await Engine.Preload(first, o.Item.UserData?.PositionMs ?? 0);
+        }
+        catch (Exception e) when (e is EngineException or InvalidOperationException) { Viora.WinUI.Mpv.MpvTrace.Write($"preload: {e.GetType().Name}"); }
+    }
 
     private MediaCard PersonCard(TmdbPerson p) => new($"person-{p.Id}", p.Name, () => ShowEngineCards(p.Name, "参与的作品", () => Engine.PersonCredits(p.Id)))
     {
@@ -246,7 +257,7 @@ internal sealed partial class ShellWindow
             Year = item.Year, Genres = item.Genres, Rating = item.CommunityRating is > 0 ? item.CommunityRating : null, Overview = item.Overview ?? "",
             Play = item.Kind == ItemKind.Series ? () => OpenOn(o) : () => PlayOn(o),
             Backdrop = () => ServerArt(o.ServerId, item, (int)HomeBackdropWidth, backdrop: true),
-            Logo = !episode && Engine.TmdbOn && long.TryParse(item.TmdbId, out var tmdb) ? () => TitleArt(item.Kind == ItemKind.Series, tmdb) : null,
+            Logo = episode ? null : async () => await ServerLogo(o) ?? (Engine.TmdbOn && long.TryParse(item.TmdbId, out var tmdb) ? await TitleArt(item.Kind == ItemKind.Series, tmdb) : null),
         };
     }
 

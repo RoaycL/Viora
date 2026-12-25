@@ -787,6 +787,11 @@ impl PlexClient {
         self.photo(item.backdrop_image_tag.as_deref(), max_width, 9, 16)
     }
 
+    /// The title as a transparent picture (`clearLogo`), at most twice as wide as high.
+    pub fn logo_request(&self, item: &MediaItem, max_width: u32) -> Option<PlaybackRequest> {
+        self.photo(item.logo_image_tag.as_deref(), max_width, 1, 2)
+    }
+
     fn photo(
         &self,
         path: Option<&str>,
@@ -946,13 +951,19 @@ fn parse_item(j: &Value) -> Option<MediaItem> {
     } else {
         j["viewCount"].as_i64().unwrap_or(0) > 0
     };
+    let released = json_str(&j["originallyAvailableAt"]).unwrap_or_default();
     let first = |keys: &[&str]| keys.iter().find_map(|k| json_str(&j[*k]));
     Some(MediaItem {
         id,
         name: json_str(&j["title"]).unwrap_or_default(),
         original_title: json_str(&j["originalTitle"]),
         kind,
-        year: json_i32(&j["year"]),
+        year: json_i32(&j["year"]).or_else(|| released.get(..4)?.parse().ok()),
+        premiere_ms: crate::time::parse_day_ms(&released),
+        logo_image_tag: j["Image"].as_array().and_then(|all| {
+            let logo = all.iter().find(|i| i["type"] == "clearLogo")?;
+            json_str(&logo["url"])
+        }),
         genres: j["Genre"]
             .as_array()
             .map(|g| g.iter().filter_map(|t| json_str(&t["tag"])).collect())

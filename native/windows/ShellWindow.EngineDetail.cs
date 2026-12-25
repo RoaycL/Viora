@@ -88,6 +88,13 @@ internal sealed partial class ShellWindow
         return path is null ? null : Bitmap(path, width);
     }
 
+    /// <summary>The title as its server has it as a picture.</summary>
+    private async Task<ImageSource?> ServerLogo(ServerItem o)
+    {
+        if (o.Item.LogoImageTag is not { Length: > 0 } tag || o.Item.Kind == ItemKind.Episode) return null;
+        return await EngineImages.File($"{o.ServerId}|{o.Item.Id}|logo|{tag}", () => Engine.Logo(o.ServerId, o.Item, 640)) is { } path ? Bitmap(path, 640) : null;
+    }
+
     /// <summary>
     /// One open 详情: it shows what the card already knew, and each answer (the server, TMDB, the other
     /// servers, the ratings) fills in its own part when it comes. Everything runs on the UI thread.
@@ -101,6 +108,8 @@ internal sealed partial class ShellWindow
         private MediaItem? _parent, _nextUp;
         private TmdbDetail? _tmdb;
         private ImageSource? _logo;
+        /// <summary>The browsed server's own; only for the name it has there (it is usually in English).</summary>
+        private ImageSource? _ownLogo;
         private IReadOnlyList<ExternalRating> _ratings = [];
         private bool _tmdbKnown, _nextKnown, _copiesKnown, _open = true, _busy;
         private List<ServerItem> _copies = [];
@@ -123,13 +132,13 @@ internal sealed partial class ShellWindow
         {
             (_shell, _home, _season, _episode) = (shell, home, season, episode);
             _series = home.Item.Kind == ItemKind.Series;
-            View = new EngineDetailSurface(home.Item.Id);
+            View = new EngineDetailSurface(home.Item.Id) { Latency = shell.Engine.Latency };
         }
 
         public EngineDetail(ShellWindow shell, TmdbCard card)
         {
             (_shell, _card, _series, _nextKnown) = (shell, card, card.IsTv, true);
-            View = new EngineDetailSurface($"tmdb-{card.Id}");
+            View = new EngineDetailSurface($"tmdb-{card.Id}") { Latency = shell.Engine.Latency };
         }
 
         public void Close() => _open = false;
@@ -198,6 +207,11 @@ internal sealed partial class ShellWindow
             if (!_open) return;
             _home = new ServerItem(home.ServerId, fresh);
             ShowTop();
+            if (_ownLogo is null) _ = Run(async () =>
+            {
+                _ownLogo = await _shell.ServerLogo(_home);
+                if (_ownLogo is not null) ShowTop();
+            });
             if (fresh is { Kind: ItemKind.Episode, SeriesId: { } series } && _parent is null) _parent = await Engine.Item(home.ServerId, series);
         }
 
@@ -429,7 +443,7 @@ internal sealed partial class ShellWindow
             (_title, _overview) = (title, overview.Trim());
             View.Say(new DetailWords(title)
             {
-                Logo = IsEpisode ? null : _logo,
+                Logo = IsEpisode ? null : title == item?.Name ? _ownLogo ?? _logo : _logo,
                 Under = IsEpisode ? item!.SeriesName is { } series ? $"{series}  {PlayerRules.EpisodeCode(item)}" : null
                     : item is null && card!.OriginalTitle is { } original && original != title ? original : null,
                 Facts = string.Join("  •  ", new[]

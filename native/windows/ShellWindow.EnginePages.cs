@@ -98,7 +98,7 @@ internal sealed partial class ShellWindow
     };
 
     /// <summary>The server type's own mark; Plex's is drawn (an amber chevron).</summary>
-    private static FrameworkElement KindLogo(ServerKind kind, double size)
+    internal static FrameworkElement KindLogo(ServerKind kind, double size)
     {
         if (kind == ServerKind.Plex)
         {
@@ -650,7 +650,7 @@ internal sealed partial class ShellWindow
             IEnumerable<MediaItem> sorted = _sort switch
             {
                 1 => items.OrderBy(i => i.Name, StringComparer.CurrentCulture),
-                2 => items.OrderByDescending(i => i.Year ?? 0).ThenBy(i => i.Name, StringComparer.CurrentCulture),
+                2 => items.OrderByDescending(PlayerRules.Released).ThenBy(i => i.Name, StringComparer.CurrentCulture),
                 3 => items.OrderByDescending(i => i.CommunityRating ?? 0).ThenBy(i => i.Name, StringComparer.CurrentCulture),
                 _ => items.OrderByDescending(i => i.AddedMs ?? 0).ThenBy(i => i.Name, StringComparer.CurrentCulture),
             };

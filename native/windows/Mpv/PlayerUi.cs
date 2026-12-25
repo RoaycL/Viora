@@ -22,6 +22,8 @@ internal static class PlayerUi
     public const uint Ink = 0xFF0B0C10;
     public const uint TextSecondary = 0xC7FFFFFF;
     public const uint TextTertiary = 0x8CFFFFFF;
+    public const uint Ok = 0xFF5BE38A;
+    public const uint Warn = 0xFFFFC56B;
     public const double SafeH = 96, SafeV = 54;
 
     public static readonly FontFamily Regular = new("ms-appx:///Assets/Fonts/MiSans-400.ttf#MiSans");
@@ -79,6 +81,27 @@ internal static class PlayerUi
         {
             Height = height, Padding = new Thickness(height * 0.28, 0, height * 0.28, 0), CornerRadius = new CornerRadius(height * 0.18),
             BorderBrush = Brush(color), BorderThickness = new Thickness(height / 14), Child = words,
+        };
+    }
+
+    /// <summary>The picture's range: 「杜比视界」 as Dolby writes it, the other kinds in a frame, SDR small and grey.</summary>
+    public static FrameworkElement RangeBadge(string range)
+    {
+        TextBlock Word(string text, double size, Windows.UI.Text.FontWeight weight, uint color = 0xFFFFFFFF)
+        {
+            var words = Text(size, color: color);
+            (words.Text, words.FontWeight, words.VerticalAlignment) = (text, weight, VerticalAlignment.Center);
+            return words;
+        }
+        if (range == "SDR") return Word(range, 16.5, Microsoft.UI.Text.FontWeights.SemiBold, 0x99FFFFFF);
+        if (range != "杜比视界") return Badge(range, 0xFFFFD27A);
+        return new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Height = 30, Spacing = 6,
+            Children =
+            {
+                PlayerIcons.Create(PlayerIcons.Dolby, 24, Brush(0xFFFFFFFF)), Word("DOLBY", 16.8, Microsoft.UI.Text.FontWeights.ExtraBold), Word("VISION", 16.8, Microsoft.UI.Text.FontWeights.Light),
+            },
         };
     }
 

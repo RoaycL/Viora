@@ -119,6 +119,12 @@ pub struct MediaItem {
     pub season_number: Option<i32>,
     pub episode_number: Option<i32>,
     pub child_count: Option<i32>,
+    /// When it came out (midnight UTC of that day).
+    #[uniffi(default = None)]
+    pub premiere_ms: Option<i64>,
+    /// The title as a picture (Emby, Jellyfin: its tag; Plex: its path).
+    #[uniffi(default = None)]
+    pub logo_image_tag: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]

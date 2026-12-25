@@ -62,6 +62,8 @@ fn episode(series: &str, season: i32, number: i32) -> MediaItem {
         season_number: Some(season),
         episode_number: Some(number),
         child_count: None,
+        premiere_ms: None,
+        logo_image_tag: None,
     }
 }
 

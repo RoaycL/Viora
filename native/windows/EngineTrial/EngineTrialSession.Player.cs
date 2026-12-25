@@ -241,6 +241,9 @@ internal sealed partial class EngineTrialSession
     public async Task<PlaybackRequest?> Picture(string server, MediaItem item, uint width, bool backdrop = false) => AccountOf(server) is not { } account ? null
         : backdrop ? await account.BackdropRequest(item, width) : await account.ImageRequest(item, width);
 
+    /// <summary>The title as a picture, from its server.</summary>
+    public async Task<PlaybackRequest?> Logo(string server, MediaItem item, uint width) => AccountOf(server) is { } account ? await account.LogoRequest(item, width) : null;
+
     /// <summary>This version's download on its own server's account, if there is one.</summary>
     public DownloadEntry? DownloadOf(PlayerSource o, string dir) => Downloads(dir).Find(o.ServerId, o.Item.Id, Scope(o.ServerId), o.Source.Id);
 

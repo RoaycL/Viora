@@ -60,7 +60,8 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom,
         Margin = new Thickness(0, 0, Right, ButtonsBottom + 30),
     };
-    private readonly DispatcherQueueTimer _rotate, _settle;
+    private readonly DispatcherQueueTimer _rotate, _settle, _rest;
+    private Action? _resting;
     private HomeFeature? _shown, _wanted;
     private int _index, _generation;
     private bool _preview, _hovered, _compact;
@@ -109,10 +110,14 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         _settle = queue.CreateTimer();
         _settle.Interval = TimeSpan.FromMilliseconds(220);
         _settle.IsRepeating = false;
+        _rest = queue.CreateTimer();
+        _rest.Interval = TimeSpan.FromMilliseconds(800);
+        _rest.IsRepeating = false;
+        _rest.Tick += (_, _) => _resting?.Invoke();
         _settle.Tick += (_, _) => _ = Present(_wanted!);
 
         Loaded += (_, _) => Arm();
-        Unloaded += (_, _) => { _rotate.Stop(); _settle.Stop(); _generation++; };
+        Unloaded += (_, _) => { _rotate.Stop(); _settle.Stop(); _rest.Stop(); _generation++; };
         RegisterPropertyChangedCallback(VisibilityProperty, (_, _) => Arm());
     }
 
@@ -389,6 +394,9 @@ internal sealed class EngineHomeSurface : EngineRowsPage
 
     protected override void Used(MediaCard card)
     {
+        _rest.Stop();
+        _resting = card.Rest;
+        if (_resting is not null) _rest.Start();
         if (card.Feature is not { } feature) return;
         _preview = true;
         ShowDots();

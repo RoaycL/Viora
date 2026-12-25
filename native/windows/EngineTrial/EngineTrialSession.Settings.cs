@@ -159,14 +159,16 @@ internal sealed partial class EngineTrialSession
         _store.SetSetting(WatchedOnKey, all.ToJsonString());
     }
 
+    /// <summary>How far away the server was when its lines were last measured: the line in use, else the nearest.</summary>
+    public int? Latency(string server) => _store.Server(server) is { } r
+        ? r.Lines.FirstOrDefault(l => l.Id == r.ActiveLineId)?.LatencyMs ?? r.Lines.Min(l => l.LatencyMs) : null;
+
     /// <summary>A title's versions in the order 设置 → 播放 asks for; <paramref name="home"/> is the server being browsed.</summary>
     public IReadOnlyList<PlayerSource> Ranked(IReadOnlyCollection<PlayerSource> options, string? home)
     {
         var o = Options;
         var remembered = options.FirstOrDefault() is { } any && LastServers()[TitleKey(any.Item)] is JsonValue v && v.TryGetValue<string>(out var id)
             && options.Any(x => x.ServerId == id) ? id : null;
-        int? Latency(string server) => _store.Server(server) is { } r
-            ? r.Lines.FirstOrDefault(l => l.Id == r.ActiveLineId)?.LatencyMs ?? r.Lines.Min(l => l.LatencyMs) : null;
         var known = options.Select(x => x.ServerId).Distinct().ToDictionary(s => s, Latency);
         return PlayerRules.Rank(options, home, o.Order, o.PinnedServer, remembered, s => known[s]);
     }

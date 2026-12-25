@@ -17,7 +17,8 @@ fn container(v: Value) -> (u16, String) {
 
 fn movie(id: i64) -> Value {
     json!({
-        "ratingKey": id.to_string(), "type": "movie", "title": format!("M{id}"), "year": 2023,
+        "ratingKey": id.to_string(), "type": "movie", "title": format!("M{id}"), "originallyAvailableAt": "2023-01-02",
+        "Image": [{"type": "coverPoster", "url": "/p"}, {"type": "clearLogo", "url": "/l"}],
         "duration": 5_400_000, "viewOffset": 0, "viewCount": 1, "thumb": format!("/library/metadata/{id}/thumb/1"),
         "Guid": [{"id": "tmdb://550"}, {"id": "imdb://tt0137523"}], "Genre": [{"tag": "Drama"}]
     })

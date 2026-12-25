@@ -191,13 +191,21 @@ internal class SourcesPanel(
 
 internal fun formatBadge(context: Context, value: String, color: Int) = context.text(17, color, Tv.BLACK, value = value).apply {
     gravity = Gravity.CENTER
-    setPadding(10, 0, 10, 0)
-    background = Tv.round(0x14FFFFFF, 6f, 1, 0x40FFFFFF)
+    setPadding(8, 0, 8, 0)
+    background = Tv.round(0, 5.4f, 2, color)
 }
 
-internal fun rangeBadge(context: Context, range: String): View =
-    if (range == "SDR") context.text(17, 0x99FFFFFF.toInt(), Tv.BOLD, value = range).apply { gravity = Gravity.CENTER }
-    else formatBadge(context, range, if (range == "杜比视界") Tv.WHITE else Tv.RATING)
+/** 「杜比视界」 as Dolby writes it, the other kinds in a frame, SDR small and grey. */
+internal fun rangeBadge(context: Context, range: String): View = when (range) {
+    "SDR" -> context.text(17, 0x99FFFFFF.toInt(), Tv.BOLD, value = range).apply { gravity = Gravity.CENTER }
+    "杜比视界" -> context.row {
+        contentDescription = range
+        addView(context.icon(Icon.DOLBY, 24), linear(24, 24, end = 8))
+        addView(context.text(17, face = Tv.BLACK, value = "DOLBY"), linear(end = 6))
+        addView(context.text(17, face = Tv.LIGHT, value = "VISION"))
+    }
+    else -> formatBadge(context, range, Tv.RATING)
+}
 
 /** 「选集」: the season that plays, the other ones as tabs. */
 @SuppressLint("ViewConstructor")

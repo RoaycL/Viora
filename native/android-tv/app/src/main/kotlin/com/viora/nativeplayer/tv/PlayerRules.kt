@@ -40,6 +40,9 @@ internal data class SkipAction(val segment: SkipSegment, val nextEpisode: Boolea
  * in EngineTrial/PlayerRules.cs.
  */
 internal object PlayerRules {
+    /** The day a title came out, else its year's first; what says neither goes last. */
+    fun released(item: MediaItem): Long = item.premiereMs ?: item.year?.let { java.time.LocalDate.of(it, 1, 1).toEpochDay() * 86_400_000 } ?: Long.MIN_VALUE
+
     val RATES = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f, 3f)
     private val PLAIN_EPISODE = Regex("^第\\s*\\d+\\s*[集话話]$")
 

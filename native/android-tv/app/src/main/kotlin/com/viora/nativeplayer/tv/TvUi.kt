@@ -64,6 +64,7 @@ internal object Tv {
     val REGULAR: Typeface = Typeface.DEFAULT
     val MEDIUM: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     val BOLD: Typeface = Typeface.DEFAULT_BOLD
+    val LIGHT: Typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
     val BLACK: Typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
 
     private val PLACEHOLDERS = listOf(

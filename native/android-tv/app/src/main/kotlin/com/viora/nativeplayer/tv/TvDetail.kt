@@ -39,6 +39,8 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
     private var nextUp: MediaItem? = null
     private var tmdb: TmdbDetail? = null
     private var logo: Bitmap? = null
+    /** The browsed server's own; only for the name it has there (it is usually in English). */
+    private var ownLogo: Bitmap? = null
     private var ratings: List<ExternalRating> = emptyList()
     private var tmdbKnown = false
     private var nextKnown = card != null
@@ -75,7 +77,7 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
     private val cast = RowView(app, "演职员", Shape.PERSON, app.pool)
     private val similar = RowView(app, "相似推荐", Shape.POSTER, app.pool)
 
-    val describe get() = "${if (home == null) "tmdb" else "library"} title, tmdb ${tmdb != null}, logo ${logo != null}, copies ${copies.size}, versions ${options.size}, loading $loading, ratings ${ratings.size}" +
+    val describe get() = "${if (home == null) "tmdb" else "library"} title, tmdb ${tmdb != null}, logo ${logo != null}, its own ${ownLogo != null}, copies ${copies.size}, versions ${options.size}, loading $loading, ratings ${ratings.size}" +
         if (series) ", at $target, episodes ${place().third.size}" else ""
 
     override fun start() {
@@ -171,6 +173,12 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
         val fresh = browser.item(h.serverId, h.item.id)
         home = ServerItem(h.serverId, fresh)
         showTop()
+        if (ownLogo == null) app.cards.logoPic(ServerItem(h.serverId, fresh))?.let { pic ->
+            scope.launch {
+                ownLogo = quietly { app.images.get(pic, 640, 160, full = true) } ?: return@launch
+                showTop()
+            }
+        }
         val above = fresh.seriesId
         if (fresh.kind == ItemKind.EPISODE && above != null && parent == null) parent = browser.item(h.serverId, above)
     }
@@ -359,7 +367,7 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
         val length = if (i != null) i.runtimeMs else tmdb?.runtimeMinutes?.times(60_000L)
         words = title to overview.trim()
         upper.removeAllViews()
-        val art = logo.takeIf { !isEpisode }
+        val art = (ownLogo.takeIf { title == i?.name } ?: logo).takeIf { !isEpisode }
         if (art != null) {
             val k = minOf(640f / art.width, 160f / art.height)
             upper.addView(ImageView(app).apply { setImageBitmap(art); scaleType = ImageView.ScaleType.FIT_XY; contentDescription = title }, linear((art.width * k).toInt(), (art.height * k).toInt()))
@@ -619,8 +627,9 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
             addView(View(app).apply { setBackgroundColor(0x1AFFFFFF) }, linear(FILL, 1))
             addView(app.row {
                 addView(kindLogo(app, o.kind, 24), linear(24, 24, end = 10))
-                addView(app.text(18, face = Tv.MEDIUM, value = o.serverName))
-            }, linear(top = 12))
+                addView(app.text(18, face = Tv.MEDIUM, value = o.serverName), linear(0, WRAP, weight = 1f))
+                browser.latencyOf(o.serverId)?.let { ms -> addView(app.text(18, if (ms < 150) Tv.OK else Tv.WARN, value = "$ms ms"), linear(start = 10)) }
+            }, linear(FILL, top = 12))
         }, FILL, FILL)
         paint = { focused -> background = Tv.round(if (focused) 0x40FFFFFF else 0x12FFFFFF, 16f, if (on) 2 else 1, if (on) 0xB3FFFFFF.toInt() else 0x1FFFFFFF) }
         onOpen = { if (on) play(o) else { chosen = key(o); showSources(); showButtons() } }

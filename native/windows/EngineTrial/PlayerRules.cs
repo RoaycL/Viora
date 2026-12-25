@@ -20,6 +20,10 @@ internal sealed record SkipAction(SkipSegment Segment, bool NextEpisode, bool Au
 
 internal static class PlayerRules
 {
+    /// <summary>The day a title came out, else its year's first; what says neither goes last.</summary>
+    public static long Released(MediaItem item) => item.PremiereMs
+        ?? (item.Year is > 0 and < 10_000 and { } year ? new DateTimeOffset(year, 1, 1, 0, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds() : long.MinValue);
+
     public static readonly double[] Rates = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
     public const double MaxVolume = 2;
 

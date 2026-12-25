@@ -420,6 +420,15 @@ impl ServerAccount {
         }
     }
 
+    /// The title as a transparent picture; None where the server has none.
+    pub async fn logo_request(&self, item: MediaItem, max_width: u32) -> Option<PlaybackRequest> {
+        match &*self.client.read().await {
+            Client::Emby(c) => c.logo_request(&item, max_width),
+            Client::Plex(c) => c.logo_request(&item, max_width),
+            Client::Fnos(_) => None,
+        }
+    }
+
     /// The signed-in user's picture on this server (it may answer 404 when
     /// there is none); None on Plex and fnOS.
     pub async fn avatar_request(&self, max_width: u32) -> Option<PlaybackRequest> {

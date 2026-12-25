@@ -365,7 +365,7 @@ internal class WallPage(app: EngineTvActivity, private val server: String, priva
         val name = Comparator<MediaItem> { a, b -> byName.compare(a.name, b.name) }
         val sorted = when (sort) {
             1 -> items.sortedWith(name)
-            2 -> items.sortedWith(compareByDescending<MediaItem> { it.year ?: 0 }.then(name))
+            2 -> items.sortedWith(compareByDescending<MediaItem>(PlayerRules::released).then(name))
             3 -> items.sortedWith(compareByDescending<MediaItem> { it.communityRating ?: 0.0 }.then(name))
             else -> items.sortedWith(compareByDescending<MediaItem> { it.addedMs ?: 0L }.then(name))
         }

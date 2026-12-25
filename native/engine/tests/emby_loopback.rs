@@ -13,9 +13,9 @@ use viora_engine::Error;
 
 fn item(id: &str) -> Value {
     json!({
-        "Id": id, "Name": format!("Title {id}"), "Type": "Movie", "ProductionYear": 2024,
+        "Id": id, "Name": format!("Title {id}"), "Type": "Movie", "PremiereDate": "2024-02-29T00:00:00.0000000Z",
         "ProviderIds": {"Tmdb": "42", "imdb": "tt1"}, "RunTimeTicks": 72_000_000_000_i64,
-        "ImageTags": {"Primary": "p"}, "BackdropImageTags": ["b"],
+        "ImageTags": {"Primary": "p", "Logo": "l"}, "BackdropImageTags": ["b"],
         "UserData": {"PlaybackPositionTicks": 12_340_000, "Played": false, "IsFavorite": true}
     })
 }
@@ -572,6 +572,21 @@ fn avatar_is_the_signed_in_users_picture_without_a_token_in_the_url() {
         req.url
     );
     assert!(!req.url.to_lowercase().contains("api_key"));
+}
+
+#[test]
+fn logo_is_the_titles_picture() {
+    let client = signed_in(ServerKind::Emby, "http://127.0.0.1:9");
+    let mut item = common::poster_item("x", Some("t1"));
+    assert!(client.logo_request(&item, 640).is_none());
+    item.logo_image_tag = Some("l1".into());
+    let req = client.logo_request(&item, 640).unwrap();
+    assert!(
+        req.url
+            .starts_with("http://127.0.0.1:9/emby/Items/x/Images/Logo?tag=l1&maxWidth=640"),
+        "{}",
+        req.url
+    );
 }
 
 #[test]

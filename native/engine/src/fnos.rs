@@ -1139,6 +1139,8 @@ fn parse_item(
         original_title: json_str(&j["original_title"]),
         kind,
         year,
+        premiere_ms: premiere.as_deref().and_then(crate::time::parse_day_ms),
+        logo_image_tag: None,
         genres: j["genres"]
             .as_array()
             .map(|g| {

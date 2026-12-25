@@ -19,6 +19,12 @@ internal class CardMaker(private val app: EngineTvActivity) {
         return Pic("${key(o)}|${if (backdrop) "backdrop" else "primary"}|$tag") { browser.picture(o, width, backdrop) }
     }
 
+    /** The title as its server has it as a picture; an episode's is its series' business. */
+    fun logoPic(o: ServerItem): Pic? {
+        val tag = o.item.logoImageTag?.ifEmpty { null }?.takeIf { o.item.kind != ItemKind.EPISODE } ?: return null
+        return Pic("${key(o)}|logo|$tag") { browser.logo(o, 640) }
+    }
+
     fun tmdbPic(path: String?, size: String): Pic? =
         if (path.isNullOrEmpty()) null else Pic("tmdb|$path|$size") { PlaybackRequest(browser.tmdbImage(path, size), emptyList()) }
 

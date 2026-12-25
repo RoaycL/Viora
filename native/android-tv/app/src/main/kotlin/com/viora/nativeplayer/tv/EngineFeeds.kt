@@ -265,15 +265,20 @@ internal fun EngineBrowser.rememberServer(item: MediaItem, server: String) {
 /** A title's versions in the order 设置 → 播放 asks for; [home] is the server being browsed. */
 internal fun EngineBrowser.ranked(found: List<PlayerSource>, home: String?): List<PlayerSource> {
     val remembered = found.firstOrNull()?.let { json(WATCHED_ON).optString(titleKey(it.item)) }?.takeIf { id -> found.any { it.serverId == id } }
-    val known = found.map { it.serverId }.distinct().associateWith { id ->
-        store.server(id)?.let { r -> r.lines.firstOrNull { it.id == r.activeLineId }?.latencyMs ?: r.lines.mapNotNull { it.latencyMs }.minOrNull() }
-    }
+    val known = found.map { it.serverId }.distinct().associateWith(::latencyOf)
     return PlayerRules.rank(found, home, options.order, options.pinnedServer, remembered) { known[it] }
 }
+
+/** How far away the server was when its lines were last measured: the line in use, else the nearest. */
+internal fun EngineBrowser.latencyOf(server: String) =
+    store.server(server)?.let { r -> r.lines.firstOrNull { it.id == r.activeLineId }?.latencyMs ?: r.lines.mapNotNull { it.latencyMs }.minOrNull() }
 
 internal suspend fun EngineBrowser.setFavorite(o: ServerItem, favorite: Boolean) = on(o.serverId).setFavorite(o.item.id, favorite)
 
 internal suspend fun EngineBrowser.setPlayed(o: ServerItem, played: Boolean) = on(o.serverId).setPlayed(o.item.id, played)
+
+/** The title as a picture, from its server. */
+internal suspend fun EngineBrowser.logo(o: ServerItem, width: Int): PlaybackRequest? = open(o.serverId)?.logoRequest(o.item, width.toUInt())
 
 /** The poster (or first backdrop) scaled by the server to about [width] pixels. */
 internal suspend fun EngineBrowser.picture(o: ServerItem, width: Int, backdrop: Boolean = false): PlaybackRequest? {

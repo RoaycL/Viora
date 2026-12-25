@@ -145,6 +145,7 @@ async fn library_pages_are_complete_and_episodes_learn_their_series() {
         (Some(2021), Some(5_400_000), Some(7.5))
     );
     assert_eq!(first.genres, vec!["剧情"]);
+    assert_eq!(first.premiere_ms, Some(1_619_827_200_000));
     assert_eq!(first.primary_image_tag.as_deref(), Some("/p.webp"));
     let pages: Vec<i64> = log
         .lock()

@@ -315,13 +315,15 @@ internal sealed class EngineDetailSurface : EngineRowsPage
         _info.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = Motion });
     }
 
-    private static (FrameworkElement, Action<bool>) SourceCard(PlayerSource o, bool chosen)
+    /// <summary>How far away a server is, in ms, if it was measured.</summary>
+    public Func<string, int?>? Latency { get; init; }
+
+    private (FrameworkElement, Action<bool>) SourceCard(PlayerSource o, bool chosen)
     {
         var s = o.Source;
         var badges = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10.5, HorizontalAlignment = HorizontalAlignment.Left };
         if (PlayerRules.Resolution(s) is var r and not "未知") badges.Children.Add(PlayerUi.Badge(r, 0xFFFFFFFF));
-        var range = PlayerRules.Range(s);
-        badges.Children.Add(range == "SDR" ? Words(range, 16.5, 0x99FFFFFF, bold: true) : PlayerUi.Badge(range, range == "杜比视界" ? 0xFFFFFFFF : 0xFFFFD27A));
+        badges.Children.Add(PlayerUi.RangeBadge(PlayerRules.Range(s)));
         FrameworkElement corner = chosen ? PlayerIcons.Create(PlayerIcons.CheckCircle, 30, PlayerUi.Brush(0xFFFFFFFF))
             : Words(s.Container.Split(',')[0].ToUpperInvariant(), 18, PlayerUi.TextTertiary);
         corner.HorizontalAlignment = HorizontalAlignment.Right;
@@ -330,7 +332,19 @@ internal sealed class EngineDetailSurface : EngineRowsPage
         var specs = Words(PlayerRules.Specs(s), 18, PlayerUi.TextTertiary);
         specs.Margin = new Thickness(0, 6, 0, 0);
         var server = Words(o.ServerName, 18, 0xFFFFFFFF, bold: true);
-        server.Margin = new Thickness(0, 12, 0, 0);
+        var at = new Grid { ColumnSpacing = 10, Margin = new Thickness(0, 12, 0, 0) };
+        at.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        at.ColumnDefinitions.Add(new ColumnDefinition());
+        at.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        at.Children.Add(new Grid { Width = 24, Height = 24, Children = { ShellWindow.KindLogo(o.Kind, 24) } });
+        Grid.SetColumn(server, 1);
+        at.Children.Add(server);
+        if (Latency?.Invoke(o.ServerId) is { } ms)
+        {
+            var far = Words($"{ms} ms", 18, ms < 150 ? PlayerUi.Ok : PlayerUi.Warn);
+            Grid.SetColumn(far, 2);
+            at.Children.Add(far);
+        }
         var card = new Border
         {
             CornerRadius = new CornerRadius(16), Padding = new Thickness(24, 20, 20, 18), BorderBrush = PlayerUi.Brush(chosen ? 0xB3FFFFFFu : 0x1FFFFFFFu),
@@ -343,7 +357,7 @@ internal sealed class EngineDetailSurface : EngineRowsPage
                     new StackPanel
                     {
                         VerticalAlignment = VerticalAlignment.Bottom,
-                        Children = { new Border { Height = 1, Background = PlayerUi.Brush(0x1AFFFFFF) }, server },
+                        Children = { new Border { Height = 1, Background = PlayerUi.Brush(0x1AFFFFFF) }, at },
                     },
                 },
             },

@@ -209,6 +209,9 @@ try
         Check(trial.HomeScope == trial.HomeScope, "home: what was kept fits while nothing changes");
         var heroItem = arrivals[0].Item;
         Check(heroItem is { Id: "m1", BackdropImageTag: "b1" }, "newest arrival carries its backdrop");
+        var titled = heroItem! with { LogoImageTag = "l1", PremiereMs = 86_400_000, Year = 2020 };
+        Check(await trial.Logo(trial.ServerId!, heroItem, 640) is null && (await trial.Logo(trial.ServerId!, titled, 640))?.Url.Contains("/Images/Logo?tag=l1") == true, "a title's own picture");
+        Check(PlayerRules.Released(titled) == 86_400_000 && PlayerRules.Released(titled with { PremiereMs = null }) == 1_577_836_800_000 && PlayerRules.Released(titled with { PremiereMs = null, Year = null }) == long.MinValue, "the day it came out, else the year's first");
         var backdrop = await posters.File($"m1|backdrop|b1|1920", () => trial.BackdropRequest(heroItem, 1920));
         lock (seen) Check(backdrop is not null && seen.Any(x => x.EndsWith("/Items/m1/Images/Backdrop/0")),
             "backdrop fetched from the server, cached by identity");
