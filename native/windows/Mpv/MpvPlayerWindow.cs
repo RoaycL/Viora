@@ -279,10 +279,12 @@ internal sealed class MpvPlayerWindow : Window
         }
         catch (Exception e)
         {
+            MpvTrace.Write($"start failed: {e.GetType().Name} {e.Message}");
             _status.Text = "mpv 播放器没能启动：" + e.Message;
             return;
         }
         if (!ReferenceEquals(_stream, stream) || _mpv is null) return;
+        MpvTrace.Write("loading");
         _mpv.Load(stream.Url.AbsoluteUri, null, stream.StartMs, stream.Subtitles.Select(u => u.IsFile ? u.LocalPath : u.AbsoluteUri));
         _danmaku.Clock = () => _mpv is null ? null : (long)(_positionS * 1000);
         _tick.Start();
@@ -298,6 +300,7 @@ internal sealed class MpvPlayerWindow : Window
         _mpv = mpv;
         _renderer = renderer;
         SetSwapChain(_video, renderer.SwapChain.NativePointer);
+        MpvTrace.Write("swap chain on the panel");
         ResizeVideo();
         Hook(mpv);
         await renderer.Ready;
@@ -316,7 +319,9 @@ internal sealed class MpvPlayerWindow : Window
         mpv.MuteChanged += m => Ui(() => _muteIcon.Glyph = m ? "\uE74F" : "\uE767");
         mpv.FileLoaded += () => Ui(() => { _loaded = true; _status.Text = ""; });
         mpv.EndFile += (reason, error) => Ui(() => OnEnd(reason, error));
-        mpv.Log += line => System.Diagnostics.Debug.WriteLine("mpv " + line);
+        mpv.Log += MpvTrace.Write;
+        mpv.FileLoaded += () => MpvTrace.Write("file loaded");
+        mpv.EndFile += (reason, error) => MpvTrace.Write($"end file {reason} {error}");
     }
 
     private void OnEnd(int reason, int error)

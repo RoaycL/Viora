@@ -75,7 +75,9 @@ internal sealed unsafe class MpvPlayer : IDisposable
         {
             MpvNative.SetOptionString(_ctx, name, value);
         }
+        MpvTrace.Write("created");
         var error = MpvNative.Initialize(_ctx);
+        MpvTrace.Write($"initialized {error}");
         if (error < 0) throw new InvalidOperationException("mpv_initialize: " + MpvNative.Error(error));
         MpvNative.RequestLogMessages(_ctx, "warn");
         MpvNative.ObserveProperty(_ctx, ObsPosition, "time-pos", MpvNative.FormatDouble);

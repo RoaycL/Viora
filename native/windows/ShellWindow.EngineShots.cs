@@ -29,6 +29,7 @@ internal sealed partial class ShellWindow
             var log = Path.Combine(dir, "shots.log");
             Directory.CreateDirectory(dir);
             void Note(string line) => File.AppendAllText(log, $"{DateTime.Now:HH:mm:ss} {line}{Environment.NewLine}");
+            Viora.WinUI.Mpv.MpvTrace.Sink = Note;
             try
             {
                 if (Engine.LastServer() is null && Environment.GetEnvironmentVariable("VIORA_SHOTS_JELLYFIN") is { Length: > 0 } demo)

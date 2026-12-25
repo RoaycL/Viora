@@ -55,6 +55,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
             D3D11.D3D11CreateDevice(null, DriverType.Warp, flags, levels, out device, out _, out context).CheckError();
         }
         _device = device!;
+        MpvTrace.Write($"d3d11 device {_device.FeatureLevel}");
         _context = context!;
         using (var multithread = _device.QueryInterfaceOrNull<ID3D11Multithread>()) multithread?.SetMultithreadProtected(true);
         using var dxgiDevice = _device.QueryInterface<IDXGIDevice>();
@@ -72,6 +73,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
             SwapEffect = SwapEffect.FlipSequential,
             AlphaMode = AlphaMode.Ignore,
         });
+        MpvTrace.Write("swap chain ready");
         _self = GCHandle.Alloc(this);
         _thread = new Thread(Run) { IsBackground = true, Name = "mpv render" };
         _thread.Start();
@@ -107,10 +109,12 @@ internal sealed unsafe class MpvRenderer : IDisposable
         try
         {
             StartGl();
+            MpvTrace.Write("renderer ready");
             _ready.TrySetResult();
         }
         catch (Exception e)
         {
+            MpvTrace.Write($"renderer failed: {e.Message}");
             _ready.TrySetException(e);
             return;
         }
@@ -132,7 +136,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
             }
             catch (Exception e)
             {
-                System.Diagnostics.Debug.WriteLine($"mpv render: {e.GetType().Name} 0x{e.HResult:X8}");
+                MpvTrace.Write($"render: {e.GetType().Name} 0x{e.HResult:X8} {e.Message}");
                 Interlocked.Exchange(ref _probe, null)?.TrySetResult(null);
             }
         }
@@ -142,6 +146,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
     private void StartGl()
     {
         _eglDevice = AngleNative.CreateDeviceANGLE(AngleNative.D3D11DeviceAngle, _device.NativePointer, null);
+        MpvTrace.Write("egl device");
         if (_eglDevice == IntPtr.Zero) throw new InvalidOperationException($"eglCreateDeviceANGLE 0x{AngleNative.GetError():X}");
         _display = AngleNative.GetPlatformDisplay(AngleNative.PlatformDeviceExt, _eglDevice, null);
         if (_display == IntPtr.Zero || !AngleNative.Initialize(_display, out _, out _))
@@ -153,6 +158,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
             AngleNative.SurfaceType, AngleNative.PbufferBit, AngleNative.RenderableType, AngleNative.OpenGlEs2Bit,
             AngleNative.None,
         };
+        MpvTrace.Write("egl display");
         IntPtr config;
         if (!AngleNative.ChooseConfig(_display, configAttribs, &config, 1, out var count) || count < 1)
             throw new InvalidOperationException($"eglChooseConfig 0x{AngleNative.GetError():X}");
@@ -165,7 +171,9 @@ internal sealed unsafe class MpvRenderer : IDisposable
             _glContext = AngleNative.CreateContext(_display, _config, IntPtr.Zero, contextAttribs);
         }
         if (_glContext == IntPtr.Zero) throw new InvalidOperationException($"eglCreateContext 0x{AngleNative.GetError():X}");
+        MpvTrace.Write("egl context");
         EnsureSize();
+        MpvTrace.Write($"pbuffer {_width}x{_height}");
         _glFinish = (delegate* unmanaged[Stdcall]<void>)AngleNative.GetProcAddress("glFinish");
 
         var init = new MpvNative.OpenGlInitParams
@@ -184,6 +192,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
                 new() { Type = MpvNative.RenderParamInvalid },
             };
             var error = MpvNative.RenderContextCreate(out _render, _mpv, parameters);
+            MpvTrace.Write($"render context {error}");
             if (error < 0) throw new InvalidOperationException("mpv_render_context_create: " + MpvNative.Error(error));
         }
         finally
