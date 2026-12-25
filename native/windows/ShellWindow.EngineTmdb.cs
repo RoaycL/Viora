@@ -16,9 +16,9 @@ namespace Viora.WinUI;
 internal sealed partial class ShellWindow
 {
     /// <summary>TMDB titles as a poster wall over the current page; Esc comes back.</summary>
-    private void ShowEngineCards(string title, string subtitle, Func<Task<List<HomeTile>>> read) => Over(new TitlesPage(this, title, subtitle, read));
+    private void ShowEngineCards(string title, string subtitle, Func<Task<TmdbCard[]>> read) => Over(new TitlesPage(this, title, subtitle, read));
 
-    private sealed class TitlesPage(ShellWindow shell, string title, string subtitle, Func<Task<List<HomeTile>>> read) : EngineListPage
+    private sealed class TitlesPage(ShellWindow shell, string title, string subtitle, Func<Task<TmdbCard[]>> read) : EngineListPage
     {
         private StackPanel? _body;
         private TextBlock? _note;
@@ -37,16 +37,16 @@ internal sealed partial class ShellWindow
             _body.Children.Add(Waiting(MediaCardShape.Poster, 3));
             try
             {
-                var tiles = await read();
+                var titles = await read();
                 if (!shell.Showing(this)) return;
-                _note!.Text = $"{subtitle} · {tiles.Count} 部";
-                if (tiles.Count == 0)
+                _note!.Text = $"{subtitle} · {titles.Length} 部";
+                if (titles.Length == 0)
                 {
                     _body.Children.Clear();
                     _body.Children.Add(Hint(PlayerIcons.SearchOff, "没有找到", "TMDB 上没有相关的作品", 80));
                     return;
                 }
-                NewWall(_body, "titles", MediaCardShape.Poster).Show(tiles.Select(shell.TitleCard).ToList());
+                NewWall(_body, "titles", MediaCardShape.Poster).Show(titles.Select(shell.TitleCard).ToList());
             }
             catch (Exception e) when (e is EngineException or InvalidOperationException)
             {
@@ -54,17 +54,6 @@ internal sealed partial class ShellWindow
             }
             FocusFirst(shell._keyboard ? FocusState.Keyboard : FocusState.Programmatic);
         }
-    }
-
-    /// <summary>A TMDB title: green when a server has it.</summary>
-    private MediaCard TitleCard(HomeTile tile)
-    {
-        var (title, _, key) = TileText(tile);
-        return new MediaCard(key, title, () => OpenEngineDetail(tile))
-        {
-            Subtitle = tile is HomeTile.Card { Value: var card } ? PlayerRules.PosterLine(card) : null,
-            Resources = tile is HomeTile.Card { OnServer: not null } ? 1 : null, Picture = () => PosterArt(tile),
-        };
     }
 }
 #endif

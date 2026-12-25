@@ -103,7 +103,7 @@ _ = Task.Run(async () =>
                 Items = new object[]
                 {
                     new { Id = "m1", Name = "Movie", Type = "Movie", ProductionYear = 2020, ImageTags = new { Primary = "t1" },
-                          UserData = new { PlaybackPositionTicks = 600_000_000L, Played = false } },
+                          BackdropImageTags = new[] { "b1" }, UserData = new { PlaybackPositionTicks = 600_000_000L, Played = false } },
                 },
                 TotalRecordCount = 1,
             };
@@ -189,15 +189,13 @@ try
         Check(await posters.File(items[0], 320) == poster, "a cached poster needs no request");
         lock (seen) Check(!seen.Any(x => x.Contains("/Images/")), "no second poster request");
         Check(await posters.File(items[0] with { PrimaryImageTag = null }, 320) is null, "no poster tag: nothing to load");
-        var home = await trial.HomePage();
-        if (!VioraEngineMethods.TmdbBuiltinAvailable())
-            Check(string.Join("|", home.Shelves.Select(s => s.Title)) == "继续观看|最近入库" && home.HeroBadge == "最近入库" &&
-                  home.Hero.Count == 1 && home.Hero[0] is HomeTile.Item { Value.Id: "m1", Value.BackdropImageTag: "b1" },
-                "home: the stable app's shelves, newest arrivals up top without TMDB");
-        else // CI builds carry the built-in TMDB key: its rows join from the network, the server's shelves stay.
-            Check(string.Join("|", home.Shelves.Select(s => s.Title).Where(t => t is "继续观看" or "最近入库")) == "继续观看|最近入库",
-                "home: the stable app's shelves next to the built-in TMDB rows");
-        var heroItem = home.Shelves.First(s => s.Title == "最近入库").Tiles.OfType<HomeTile.Item>().First().Value;
+        var early = 0;
+        var watching = await trial.ContinueWatching(p => early = p.Count);
+        Check(watching.Count == 1 && early == 0 && watching.All(o => o.ServerId == trial.ServerId), "home: 继续观看 knows its server; one server has no partial answer");
+        var arrivals = await trial.RecentlyAdded();
+        Check(arrivals.Count == 1 && arrivals[0].ServerId == trial.ServerId, "home: 最近入库 from the local index");
+        Check(trial.HomeScope == trial.HomeScope, "home: what was kept fits while nothing changes");
+        var heroItem = arrivals[0].Item;
         Check(heroItem is { Id: "m1", BackdropImageTag: "b1" }, "newest arrival carries its backdrop");
         var backdrop = await posters.File($"m1|backdrop|b1|1920", () => trial.BackdropRequest(heroItem, 1920));
         lock (seen) Check(backdrop is not null && seen.Any(x => x.EndsWith("/Items/m1/Images/Backdrop/0")),
@@ -366,7 +364,12 @@ try
         Check(trial.RecentSearches().SequenceEqual(["ONE", "two"]), "recent searches, each once");
         var found = await trial.SearchEverywhere("planet");
         Check(found is [{ Copies: [var copy] }] && copy.ServerId == b.Id, "search names the server of each copy");
+        var arrivals = await trial.RecentlyAdded();
+        Check(arrivals.Select(o => o.ServerId).ToHashSet().SetEquals([a.Id, b.Id]), "最近入库 comes from every server");
+        Check(await trial.ContinueWatching() is [{ Item.Id: "m1" } going] && going.ServerId == a.Id, "继续观看 goes on without the server that failed");
+        var scope = trial.HomeScope;
         trial.Settings.EnableParental(12, "1234", false);
+        Check(trial.HomeScope != scope && (await trial.RecentlyAdded()).All(o => o.ServerId == a.Id), "kids mode: nothing kept from before, nothing from the R18 server");
         Check(trial.VisibleServers().Select(s => s.Id).SequenceEqual([a.Id]) && (await trial.SearchEverywhere("planet")).Count == 0, "kids mode hides an R18 server and its titles");
         trial.Settings.DisableParental("1234");
 

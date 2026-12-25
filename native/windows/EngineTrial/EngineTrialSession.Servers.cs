@@ -195,23 +195,26 @@ internal sealed partial class EngineTrialSession
         return (Group(feed), feed.Missed);
     }
 
+    private static async Task<MediaItem[]> ReadHistory(ServerAccount account)
+    {
+        var asked = await Task.WhenAll(account.Resume(HistoryLimit), account.RecentlyPlayed(HistoryLimit));
+        return asked[0].Concat(asked[1]).ToArray();
+    }
+
+    private List<ServerItem> Newest(ServerFeed feed) =>
+        feed.Items.DistinctBy(i => (i.ServerId, i.Item.Id)).OrderByDescending(LastPlayedOf).ToList();
+
     /// <summary>没看完的 and 看完的, newest first on each side, one entry per series.</summary>
     public async Task<(IReadOnlyList<ServerItem> Resume, IReadOnlyList<ServerItem> Played, IReadOnlyList<string> Missed)> HistoryEverywhere(
         Action<IReadOnlyList<ServerItem>, IReadOnlyList<ServerItem>>? partial = null)
     {
-        async Task<MediaItem[]> Read(ServerAccount account)
-        {
-            var asked = await Task.WhenAll(account.Resume(HistoryLimit), account.RecentlyPlayed(HistoryLimit));
-            return asked[0].Concat(asked[1]).ToArray();
-        }
         (IReadOnlyList<ServerItem>, IReadOnlyList<ServerItem>) Sort(ServerFeed f)
         {
-            var newest = f.Items.DistinctBy(i => (i.ServerId, i.Item.Id)).Select(i => (Entry: i, At: LastPlayedOf(i)))
-                .OrderByDescending(x => x.At).Select(x => x.Entry).ToList();
+            var newest = Newest(f);
             static bool Going(ServerItem i) => i.Item.UserData is { Played: false, PositionMs: > 0 };
             return (PlayerRules.OncePerTitle(newest.Where(Going)), PlayerRules.OncePerTitle(newest.Where(i => !Going(i))));
         }
-        var feed = await Everywhere(Read, partial is null ? null : f => { var (r, p) = Sort(f); partial(r, p); });
+        var feed = await Everywhere(ReadHistory, partial is null ? null : f => { var (r, p) = Sort(f); partial(r, p); });
         var (resume, played) = Sort(feed);
         return (resume, played, feed.Missed);
     }

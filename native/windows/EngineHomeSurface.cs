@@ -34,15 +34,23 @@ internal sealed record HomeFeature(string Key, string Title, string Badge, strin
 /// 首页 as the stable app draws it on Windows (lib/features/home/home_page.dart, home_hero.dart,
 /// lib/ui/rows/cards.dart): the picture behind everything, up to eight titles taking turns at the
 /// top with dots in the corner, and rows of cards below. A card in focus or under the pointer
-/// puts its title and picture at the top. All sizes are on the 2240-wide design canvas.
+/// puts its title and picture at the top. Every row has its place from the start and fills by
+/// itself. All sizes are on the 2240-wide design canvas.
 /// </summary>
 internal sealed class EngineHomeSurface : EngineRowsPage
 {
     private const double ButtonsBottom = 56;
     private static readonly TimeSpan RotateEvery = TimeSpan.FromSeconds(8);
 
-    private readonly IReadOnlyList<HomeFeature> _features;
-    private readonly double _resumeHeight;
+    private const string Top = "top";
+
+    private readonly string[] _order;
+    private readonly Dictionary<string, Grid> _places = [];
+    private readonly Dictionary<string, string> _filled = [];
+    private readonly string _wide;
+    private IReadOnlyList<HomeFeature> _features = [];
+    private bool _reserved, _featured;
+    private double _width, _height;
     private readonly Grid _hero = new();
     private readonly Button _heroHit;
     private readonly StackPanel _info = new() { HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Bottom, IsHitTestVisible = false };
@@ -57,9 +65,21 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     private int _index, _generation;
     private bool _preview, _hovered, _compact;
 
-    public EngineHomeSurface(IReadOnlyList<HomeFeature> features, IReadOnlyList<MediaRow> rows) : base(ShellLayout.ContentLeft, 0.45)
+    /// <param name="order">The rows from top to bottom, by id.</param>
+    /// <param name="wide">The row (继续观看) that shows whole under the first screen when it is there.</param>
+    public EngineHomeSurface(IReadOnlyList<string> order, string wide) : base(ShellLayout.ContentLeft, 0.45)
     {
-        _features = features;
+        _order = [Top, .. order];
+        _wide = wide;
+        foreach (var id in _order)
+        {
+            var place = new Grid { Visibility = id == Top ? Visibility.Visible : Visibility.Collapsed };
+            _places[id] = place;
+            Column.Children.Add(place);
+        }
+        Column.Children.Add(End());
+        Under(Glow(.75, .30, .72, 0xFF3A4766));
+        Under(Glow(.18, .85, .75, 0xFF1A2233));
         _heroHit = Bare("");
         _heroHit.HorizontalAlignment = HorizontalAlignment.Stretch;
         _heroHit.VerticalAlignment = VerticalAlignment.Stretch;
@@ -81,23 +101,6 @@ internal sealed class EngineHomeSurface : EngineRowsPage
             target.LostFocus += (_, _) => Arm();
         }
 
-        var top = new Line("top", _hero) { ToTop = true };
-        top.Stops.AddRange([("play", _play), ("open", _heroHit)]);
-        Place(top);
-        rows = rows.Where(r => r.Cards.Count > 0).ToList();
-        foreach (var row in rows) Place(Cards(row.Title, row));
-        Column.Children.Add(End());
-        // 继续观看 shows whole under the first screen when there is one.
-        _resumeHeight = rows.FirstOrDefault() is { Shape: MediaCardShape.Landscape } ? HeightOf(MediaCardShape.Landscape) + 24 : 0;
-        _said = string.Join(", ", rows.Select(r => $"{r.Title} {r.Cards.Count}"));
-
-        void Place(Line line)
-        {
-            var slot = new Grid { Margin = new Thickness(0, 0, 0, line.ToTop ? 0 : 24) };
-            Column.Children.Add(slot);
-            Put(line, slot);
-        }
-
         var queue = DispatcherQueue;
         _rotate = queue.CreateTimer();
         _rotate.Interval = RotateEvery;
@@ -111,19 +114,276 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         Loaded += (_, _) => Arm();
         Unloaded += (_, _) => { _rotate.Stop(); _settle.Stop(); _generation++; };
         RegisterPropertyChangedCallback(VisibilityProperty, (_, _) => Arm());
-        ShowDots();
-        if ((features.FirstOrDefault() ?? rows.SelectMany(r => r.Cards).Select(c => c.Feature).FirstOrDefault(f => f is not null)) is { } first)
+    }
+
+    /// <summary>A soft light behind the page while it has no picture (the stable app's resting background).</summary>
+    private static Border Glow(double x, double y, double size, uint color) => new()
+    {
+        IsHitTestVisible = false,
+        Background = new RadialGradientBrush
         {
-            Say(first, null);
-            _ = Present(first);
+            Center = new Point(x, y), GradientOrigin = new Point(x, y), RadiusX = size, RadiusY = size,
+            GradientStops =
+            {
+                new GradientStop { Offset = 0, Color = PlayerUi.Brush(color).Color },
+                new GradientStop { Offset = 1, Color = PlayerUi.Brush(color & 0x00FFFFFF).Color },
+            },
+        },
+    };
+
+    // ---- what the page shows ----
+
+    /// <summary>The titles taking turns at the top. The one on show stays when it is still among them.</summary>
+    public void Features(IReadOnlyList<HomeFeature> features)
+    {
+        if (features.Count == 0) return;
+        var at = _features.Count > 0 ? _features[_index].Key : null;
+        _features = features;
+        _index = Math.Max(0, features.ToList().FindIndex(f => f.Key == at));
+        if (_preview) return;
+        var now = features[_index];
+        ShowDots();
+        if (_shown is null) Say(now, null);
+        Feature();
+        if (_shown?.Key != now.Key || at is null) _ = Present(now);
+    }
+
+    /// <summary>Puts the picture's words and 播放 at the top, in place of a note.</summary>
+    private void Feature()
+    {
+        if (_featured) return;
+        _featured = true;
+        var line = new Line(Top, _hero) { ToTop = true };
+        line.Stops.AddRange([("play", _play), ("open", _heroHit)]);
+        Put(line, _places[Top]);
+        Order(_order);
+    }
+
+    /// <summary>At the top instead of a title: a heading, a line about it, and what can be done.</summary>
+    public void TopNote(string title, string note, string action, Action run)
+    {
+        if (_featured) return;
+        var words = new StackPanel { Spacing = 20, Margin = new Thickness(Leading, 12, Right, 0), Children = { Heading(title), Note(note) } };
+        var again = Pill(action, PlayerIcons.Refresh, run);
+        (again.HorizontalAlignment, again.VerticalAlignment) = (HorizontalAlignment.Left, VerticalAlignment.Bottom);
+        again.Margin = new Thickness(Leading, 0, 0, ButtonsBottom);
+        Replace(Placed(Top, new Grid { Children = { words, again } }, [("again", again)], toTop: true));
+    }
+
+    /// <summary>The top while its titles are on their way: their places, breathing.</summary>
+    public void TopWaiting()
+    {
+        if (_featured) return;
+        var anchor = Bare("正在加载推荐");
+        anchor.Content = Block(220, 68, 34);
+        var parts = new StackPanel
+        {
+            Width = 900, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(Leading, 0, 0, ButtonsBottom),
+            Children =
+            {
+                Block(160, 32, below: 24), Block(560, 84, below: 24), Block(360, 26, below: 20), Block(780, 24, below: 14), Block(620, 24, below: 32),
+                new StackPanel { Orientation = Orientation.Horizontal, Spacing = 40, Children = { anchor, Block(170, 60, 30) } },
+            },
+        };
+        Breathe(parts);
+        Replace(Placed(Top, parts, [("wait", anchor)], toTop: true));
+    }
+
+    /// <summary>Nothing is set up yet: what Viora needs, with a button for each.</summary>
+    public void Welcome(Action? addServer, Action? setTmdb)
+    {
+        if (_featured) return;
+        var tag = PlayerUi.Text(20);
+        tag.Text = "开始使用";
+        tag.CharacterSpacing = 50;
+        var title = PlayerUi.Text(112, bold: true);
+        title.Text = "欢迎使用 Viora";
+        title.CharacterSpacing = 54;
+        title.LineHeight = 112;
+        title.LineStackingStrategy = LineStackingStrategy.BlockLineHeight;
+        title.Margin = new Thickness(0, 22, 0, 22);
+        var body = PlayerUi.Text(24, color: PlayerUi.TextSecondary);
+        body.Text = string.Join("\n", new[]
+        {
+            addServer is null ? null : "添加 Emby / Jellyfin 服务器后，这里会显示继续观看和最近入库。",
+            setTmdb is null ? null : "配置 TMDB 后会显示今日趋势、正在热映等推荐，并标注你的媒体库里有没有资源。",
+        }.OfType<string>());
+        body.TextWrapping = TextWrapping.Wrap;
+        body.LineHeight = 24 * 1.7;
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 32, Margin = new Thickness(0, 40, 0, 0) };
+        var stops = new List<(string, Control)>();
+        void Offer(string key, string label, string icon, Action? run, bool large)
+        {
+            if (run is null) return;
+            var pill = Pill(label, icon, run, large);
+            pill.VerticalAlignment = VerticalAlignment.Center;
+            buttons.Children.Add(pill);
+            stops.Add((key, pill));
         }
+        Offer("server", "添加服务器", PlayerIcons.Add, addServer, large: true);
+        Offer("tmdb", "设置 TMDB", PlayerIcons.MovieFilterOutlined, setTmdb, large: addServer is null);
+        var view = new StackPanel
+        {
+            Width = 980, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(Leading, 0, 0, ButtonsBottom),
+            Children =
+            {
+                new Border { Background = PlayerUi.Brush(0x24FFFFFF), CornerRadius = new CornerRadius(6), Padding = new Thickness(12, 4, 12, 4), HorizontalAlignment = HorizontalAlignment.Left, Child = tag },
+                title, body, buttons,
+            },
+        };
+        Replace(Placed(Top, view, stops, toTop: true));
+    }
+
+    private void Replace(Line top)
+    {
+        Put(top, _places[Top]);
+        Order(_order);
+    }
+
+    /// <summary>A row of cards; without any the row goes away.</summary>
+    public void Row(string id, MediaRow row)
+    {
+        if (row.Cards.Count == 0) { Without(id); return; }
+        // The same cards again (a refresh that changed nothing) stay as they are; only the heading may differ.
+        var drawn = string.Join("\n", row.Cards.Select(c => $"{c.Key} {c.Title} {c.Suffix} {c.Subtitle} {c.Caption} {c.Progress}"));
+        if (_filled.GetValueOrDefault(id) != drawn)
+        {
+            var line = Cards(id, row);
+            _headings[id] = (TextBlock)((StackPanel)line.View).Children[0];
+            Fill(id, line, drawn);
+        }
+        _headings[id].Text = row.Title;
+        _counts[id] = $"{row.Title} {row.Cards.Count}";
+    }
+
+    /// <summary>A row on its way: the places of its cards, breathing.</summary>
+    public void Waiting(string id, string title, MediaCardShape shape)
+    {
+        var (width, height, radius, gap, _) = Size(shape);
+        var round = shape == MediaCardShape.Person;
+        var items = new StackPanel { Orientation = Orientation.Horizontal, Spacing = gap };
+        var anchor = Bare($"{title}，正在加载");
+        for (var x = 0.0; x < 2240 - Leading + width; x += width + gap)
+        {
+            var picture = Block(width, height, radius);
+            var column = new StackPanel { Spacing = 14 };
+            if (x == 0) { anchor.Content = picture; column.Children.Add(anchor); }
+            else column.Children.Add(picture);
+            var words = Block(width * (round ? .7 : .75), 20, 6);
+            if (round) words.HorizontalAlignment = HorizontalAlignment.Center;
+            column.Children.Add(words);
+            items.Children.Add(column);
+        }
+        Breathe(items);
+        var status = PlayerUi.Text(20, color: PlayerUi.TextTertiary);
+        status.Text = "加载中…";
+        status.VerticalAlignment = VerticalAlignment.Bottom;
+        var view = new StackPanel
+        {
+            Height = HeightOf(shape), Spacing = 20, Padding = new Thickness(Leading, 0, 0, 0),
+            Children =
+            {
+                new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16, Children = { Heading(title), status } },
+                // Cards past the right edge are cut, not squeezed.
+                new ScrollViewer
+                {
+                    Content = items, IsTabStop = false, HorizontalScrollMode = ScrollMode.Disabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
+                    VerticalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled, BringIntoViewOnFocusChange = false,
+                },
+            },
+        };
+        Fill(id, Placed(id, view, [("wait", anchor)]), "waiting");
+    }
+
+    /// <summary>A row with nothing to show: why, and what can be done.</summary>
+    public void Missing(string id, string title, MediaCardShape shape, string note, string action, Action run)
+    {
+        var again = Pill(action, PlayerIcons.Refresh, run);
+        again.HorizontalAlignment = HorizontalAlignment.Left;
+        again.Margin = new Thickness(0, 6, 0, 0);
+        var view = new StackPanel
+        {
+            Height = HeightOf(shape), Spacing = 20, Padding = new Thickness(Leading, 12, Right, 0),
+            Children = { Heading(title), Note(note), again },
+        };
+        Fill(id, Placed(id, view, [("again", again)]), "missing " + note);
+    }
+
+    public void Without(string id)
+    {
+        if (!_filled.Remove(id)) return;
+        _counts.Remove(id);
+        Drop(id, _places[id]);
+        _places[id].Visibility = Visibility.Collapsed;
+        Reserve();
+    }
+
+    /// <summary>The row shows cards (not places or a note).</summary>
+    public bool Has(string id) => _counts.ContainsKey(id);
+
+    private void Fill(string id, Line line, string drawn)
+    {
+        var place = _places[id];
+        place.Margin = new Thickness(0, 0, 0, 24);
+        place.Visibility = Visibility.Visible;
+        _filled[id] = drawn;
+        _counts.Remove(id);
+        Put(line, place);
+        Order(_order);
+        Reserve();
+    }
+
+    private void Reserve()
+    {
+        var reserved = _filled.ContainsKey(_wide);
+        if (reserved == _reserved) return;
+        _reserved = reserved;
+        if (_height > 0) Fit(_width, _height);
+    }
+
+    private static TextBlock Heading(string title)
+    {
+        var words = PlayerUi.Text(28, bold: true, color: 0xEBFFFFFF);
+        words.Text = title;
+        AutomationProperties.SetHeadingLevel(words, Microsoft.UI.Xaml.Automation.Peers.AutomationHeadingLevel.Level2);
+        return words;
+    }
+
+    private static TextBlock Note(string text)
+    {
+        var words = PlayerUi.Text(22, color: PlayerUi.TextSecondary);
+        words.Text = text;
+        words.TextWrapping = TextWrapping.Wrap;
+        return words;
+    }
+
+    private static Border Block(double width, double height, double radius = 10, double below = 0) => new()
+    {
+        Width = width, Height = height, CornerRadius = new CornerRadius(radius), Background = PlayerUi.Brush(0x1FFFFFFF),
+        HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 0, 0, below),
+    };
+
+    private void Breathe(FrameworkElement view)
+    {
+        if (!Motion) { view.Opacity = .6; return; }
+        var fade = new DoubleAnimation
+        {
+            From = .45, To = 1, Duration = TimeSpan.FromMilliseconds(1100), AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever,
+            EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut },
+        };
+        Storyboard.SetTarget(fade, view);
+        Storyboard.SetTargetProperty(fade, "Opacity");
+        var board = new Storyboard { Children = { fade } };
+        view.Loaded += (_, _) => board.Begin();
+        view.Unloaded += (_, _) => board.Stop();
     }
 
     private Button HeroTarget => _play.Visibility == Visibility.Visible ? _play : _heroHit;
-    private readonly string _said;
+    private readonly Dictionary<string, string> _counts = [];
+    private readonly Dictionary<string, TextBlock> _headings = [];
 
     /// <summary>For the CI pictures: which title is up and how many take turns.</summary>
-    public string Describe => $"{_features.Count} at the top, showing {_index + 1}{(_preview ? " (a card's)" : "")}, play {_play.Visibility == Visibility.Visible}, logo {_info.Children.OfType<Image>().Any()}; rows {_said}";
+    public string Describe => $"{_features.Count} at the top, showing {_index + 1}{(_preview ? " (a card's)" : "")}, play {_play.Visibility == Visibility.Visible}, logo {_info.Children.OfType<Image>().Any()}; rows {string.Join(", ", _order.Where(_counts.ContainsKey).Select(id => _counts[id]))}";
 
     protected override void Scrolled() => Arm();
 
@@ -132,14 +392,18 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         if (card.Feature is not { } feature) return;
         _preview = true;
         ShowDots();
+        if (_shown is null) Say(feature, null);
+        Feature();
         Want(feature);
     }
 
     protected override void Fit(double width, double height)
     {
+        (_width, _height) = (width, height);
         var preferred = Math.Clamp(height * 0.68, 600, 1100);
-        _hero.Height = _resumeHeight > 0 ? Math.Min(preferred, Math.Max(600, height - _resumeHeight)) : preferred;
-        var compact = _hero.Height < 740;
+        var top = _reserved ? Math.Min(preferred, Math.Max(600, height - HeightOf(MediaCardShape.Landscape) - 24)) : preferred;
+        _places[Top].Height = top;
+        var compact = top < 740;
         _info.Width = Math.Min(900, width - Leading - Right);
         if (compact == _compact) return;
         _compact = compact;
@@ -149,7 +413,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     // ---- the top ----
 
     private bool CanRotate => IsLoaded && Visibility == Visibility.Visible && Motion && _features.Count > 1 && !_preview && !_hovered &&
-        HeroTarget.FocusState != FocusState.Keyboard && Scroll.VerticalOffset < _hero.Height && !_settle.IsRunning;
+        HeroTarget.FocusState != FocusState.Keyboard && Scroll.VerticalOffset < _places[Top].Height && !_settle.IsRunning;
 
     private void Arm()
     {

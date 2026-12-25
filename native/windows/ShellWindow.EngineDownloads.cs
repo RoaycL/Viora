@@ -37,8 +37,8 @@ internal sealed partial class ShellWindow
     {
         get
         {
-            System.IO.Directory.CreateDirectory(EngineTrialWindow.DownloadDir);
-            var downloads = Engine.Downloads(EngineTrialWindow.DownloadDir);
+            System.IO.Directory.CreateDirectory(EnginePlaces.DownloadDir);
+            var downloads = Engine.Downloads(EnginePlaces.DownloadDir);
             if (_downloadsChanged is null) downloads.SetListener(_downloadsChanged = new DownloadsChanged(this));
             return downloads;
         }
@@ -66,7 +66,7 @@ internal sealed partial class ShellWindow
             public string? Drawn { get; set; }
         }
 
-        private static string Dir => EngineTrialWindow.DownloadDir;
+        private static string Dir => EnginePlaces.DownloadDir;
         private readonly Dictionary<string, Block> _blocks = [];
         private readonly StackPanel _list = new() { Spacing = 28 };
         private readonly TextBlock _note = Words("", 18, PlayerUi.TextTertiary), _held = Words("正在播放，下载已暂停，关掉播放页后自动继续", 18, Warn);

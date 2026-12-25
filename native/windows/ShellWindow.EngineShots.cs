@@ -32,6 +32,11 @@ internal sealed partial class ShellWindow
             Viora.WinUI.Mpv.MpvTrace.Sink = Note;
             try
             {
+                if (Engine.LastServer() is null)
+                {
+                    Show(ShellPage.Home);
+                    await Shot("0-first-run", 8);
+                }
                 if (Engine.LastServer() is null && Environment.GetEnvironmentVariable("VIORA_SHOTS_JELLYFIN") is { Length: > 0 } demo)
                 {
                     await Engine.SignIn(ServerKind.Jellyfin, demo, "demo", "");
@@ -78,7 +83,7 @@ internal sealed partial class ShellWindow
                     var items = await Engine.Items(library.Id);
                     if (items.FirstOrDefault() is { } item)
                     {
-                        OpenEngineDetail(new HomeTile.Item(item));
+                        OpenOn(new uniffi.viora_engine.ServerItem(record.Id, item));
                         await Shot("5-detail", 8);
                         Note($"detail: {TopDetail?.Describe ?? "none"}");
                         for (var i = 0; i < 2; i++) TopDetail?.View.Navigate(Windows.System.VirtualKey.Down);

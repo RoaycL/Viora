@@ -61,6 +61,7 @@ internal sealed partial class ShellWindow
         (_enginePage as EngineListPage)?.Return();
         FocusContent(FocusState.Programmatic);
         TopDetail?.Refresh();
+        RefreshResume();
     }
 }
 #endif

@@ -188,9 +188,6 @@ internal sealed class EngineSettings(Store store, ISecretVault secrets, string d
         }
     }
 
-    public Dictionary<string, string> RatingKeys() =>
-        RatingIds.ToDictionary(r => r.Id, r => secrets.Get("ratings." + r.Id) ?? "");
-
     public bool RatingsSyncKeys() => Flag(Read(SettingsSection.Ratings), "syncKeys");
     public void SetRatingsSyncKeys(bool on) => Edit(SettingsSection.Ratings, o => o["syncKeys"] = on);
 

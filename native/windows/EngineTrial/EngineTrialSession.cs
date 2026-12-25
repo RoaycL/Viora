@@ -50,31 +50,7 @@ internal sealed class MemoryVault : ISecretVault
 
 internal sealed record SavedServer(ServerKind Kind, string Address, string Username);
 
-/// <summary>One line of the home page: a title, a server item, or a TMDB card with this server's copy.</summary>
-internal abstract record HomeEntry
-{
-    internal sealed record Header(string Text) : HomeEntry;
-    internal sealed record Item(MediaItem Value) : HomeEntry;
-    internal sealed record Card(TmdbCard Value, MediaItem? OnServer) : HomeEntry;
-}
-
 /// <summary>One stream for the system player plus what the progress reports need.</summary>
-/// <summary>One card on home: a title on the server, or a TMDB title (with this server's copy when there is one).</summary>
-internal abstract record HomeTile
-{
-    internal sealed record Item(MediaItem Value) : HomeTile;
-    internal sealed record Card(TmdbCard Value, MediaItem? OnServer) : HomeTile;
-}
-
-internal sealed record HomeShelf(string Title, IReadOnlyList<HomeTile> Tiles);
-
-internal sealed record HomePage(IReadOnlyList<HomeTile> Hero, string HeroBadge, IReadOnlyList<HomeShelf> Shelves, IReadOnlyList<string> Notes)
-{
-    /// <summary>热门人物 and 播出平台 (stable home rows 7 and 8); empty without TMDB.</summary>
-    internal IReadOnlyList<TmdbPerson> People { get; init; } = [];
-    internal IReadOnlyList<TmdbNetwork> Networks { get; init; } = [];
-}
-
 internal sealed record TrialPlayback(
     string Title, string Url, IReadOnlyDictionary<string, string> Headers, long StartMs,
     MediaSource Source, string? PlaySessionId, MediaItem Item, bool Offline = false, string? SubtitlePath = null,
@@ -374,14 +350,6 @@ internal sealed partial class EngineTrialSession : IDisposable
         return await Downloads(dir).Add(id, Scope(id), item, source, request);
     }
 
-    /// <summary>Continues a paused or failed download with a fresh address from its own server.</summary>
-    public async Task ResumeDownload(DownloadEntry entry, string dir)
-    {
-        var account = Account;
-        if (entry.ServerId != ServerId) throw new InvalidOperationException("先登录这个下载所在的服务器");
-        await Downloads(dir).Resume(entry.Id, ForPlayback(entry.ServerId, await account.StreamRequest(entry.Source, null)));
-    }
-
     /// <summary>
     /// The address to give the Windows player. A URL source can't send request headers, so a
     /// stream that needs them (fnOS: Authorization) goes through the engine's loopback relay,
@@ -668,114 +636,8 @@ internal sealed partial class EngineTrialSession : IDisposable
         };
     }
 
-    private const int HomeRow = 20;
-    /// <summary>The stable app's TMDB shelves on home, in its order (row numbers 3–6, 9).</summary>
-    private static readonly (TmdbRow Row, string Title)[] TmdbRows =
-        [(TmdbRow.NowPlaying, "正在热映"), (TmdbRow.OnTheAir, "正在播出"), (TmdbRow.TrendingWeek, "本周趋势"),
-         (TmdbRow.AnimeToday, "今日动漫"), (TmdbRow.TopRatedTv, "高分剧集")];
-
-    private TmdbConfig TmdbSettingsForEngine()
-    {
-        var tmdb = Settings.Tmdb;
-        var kids = Settings.Parental();
-        return new TmdbConfig(tmdb.ApiKey, tmdb.BaseUrl, tmdb.UseProxy ? Settings.ProxyBase : "", kids.Enabled ? kids.MaxAge : null,
-            (int)TimeZoneInfo.Local.GetUtcOffset(DateTime.UtcNow).TotalMinutes);
-    }
-
-    /// <summary>
-    /// The stable app's home. Hero: TMDB 今日趋势 (titles with a backdrop), else the newest
-    /// arrivals. Shelves: 继续观看, 最近入库, then the TMDB rows when a TMDB key (own or
-    /// built-in) is there. A TMDB title found on this server (local index) plays from it.
-    /// </summary>
-    public async Task<HomePage> HomePage()
-    {
-        var account = Account;
-        var shelves = new List<HomeShelf>();
-        var notes = new List<string>();
-        var resume = await account.Resume(HomeRow);
-        var latest = await account.Latest(null, HomeRow);
-        if (resume.Length > 0) shelves.Add(new HomeShelf("继续观看", resume.Select(i => (HomeTile)new HomeTile.Item(i)).ToList()));
-        if (latest.Length > 0) shelves.Add(new HomeShelf("最近入库", latest.Select(i => (HomeTile)new HomeTile.Item(i)).ToList()));
-        var hero = new List<HomeTile>();
-        var heroBadge = "最近入库";
-        TmdbPerson[] people = [];
-        TmdbNetwork[] networks = [];
-        var config = TmdbSettingsForEngine();
-        if (VioraEngineMethods.TmdbEnabled(config))
-        {
-            var failed = new List<string>();
-            using var tmdb = new TmdbClient(_store, _identity, config);
-            try
-            {
-                foreach (var card in (await tmdb.Row(TmdbRow.TrendingDay)).Where(c => !string.IsNullOrEmpty(c.BackdropPath)).Take(8))
-                    hero.Add(new HomeTile.Card(card, await OnServer(card)));
-                heroBadge = "今日趋势";
-            }
-            catch (EngineException) { failed.Add("今日推荐"); }
-            foreach (var (row, title) in TmdbRows)
-            {
-                TmdbCard[] cards;
-                try { cards = await tmdb.Row(row); }
-                catch (EngineException) { failed.Add(title); continue; }
-                if (cards.Length == 0) continue;
-                var tiles = new List<HomeTile>();
-                foreach (var card in cards.Take(HomeRow)) tiles.Add(new HomeTile.Card(card, await OnServer(card)));
-                shelves.Add(new HomeShelf(title, tiles));
-            }
-            try { people = (await tmdb.PopularPeople()).Take(HomeRow).ToArray(); }
-            catch (EngineException) { failed.Add("热门人物"); }
-            networks = VioraEngineMethods.TmdbNetworks();
-            if (failed.Count > 0) notes.Add($"TMDB 暂时读不到：{string.Join("、", failed)}");
-        }
-        if (hero.Count == 0) hero.AddRange(latest.Take(8).Select(i => (HomeTile)new HomeTile.Item(i)));
-        return new HomePage(hero, heroBadge, shelves, notes) { People = people, Networks = networks };
-    }
-
-    /// <summary>A person's work on TMDB, each with this server's copy when it has one.</summary>
-    public async Task<List<HomeTile>> PersonCredits(long id)
-    {
-        using var tmdb = new TmdbClient(_store, _identity, TmdbSettingsForEngine());
-        var tiles = new List<HomeTile>();
-        foreach (var card in (await tmdb.Person(id)).Credits) tiles.Add(new HomeTile.Card(card, await OnServer(card)));
-        return tiles;
-    }
-
-    /// <summary>A network's shows on TMDB, each with this server's copy when it has one.</summary>
-    public async Task<List<HomeTile>> NetworkTitles(long id)
-    {
-        using var tmdb = new TmdbClient(_store, _identity, TmdbSettingsForEngine());
-        var tiles = new List<HomeTile>();
-        foreach (var card in await tmdb.Network(id)) tiles.Add(new HomeTile.Card(card, await OnServer(card)));
-        return tiles;
-    }
-
-    /// <summary>The same home as flat rows (header, then its titles), for the list page.</summary>
-    public async Task<List<HomeEntry>> Home()
-    {
-        var page = await HomePage();
-        var output = new List<HomeEntry>();
-        foreach (var shelf in page.Shelves)
-        {
-            output.Add(new HomeEntry.Header(shelf.Title));
-            foreach (var tile in shelf.Tiles)
-                output.Add(tile switch
-                {
-                    HomeTile.Item i => new HomeEntry.Item(i.Value),
-                    HomeTile.Card c => new HomeEntry.Card(c.Value, c.OnServer),
-                    _ => throw new InvalidOperationException(),
-                });
-        }
-        output.AddRange(page.Notes.Select(n => new HomeEntry.Header(n)));
-        return output;
-    }
-
     /// <summary>A TMDB image (poster "w342", backdrop "w1280"), through the proxy when that is on.</summary>
     public string TmdbImage(string path, string size) => VioraEngineMethods.TmdbImageUrl(TmdbSettingsForEngine(), path, size);
-
-    /// <summary>A library's own picture (the server page's wide cards); the server sizes it like a poster.</summary>
-    public async Task<PlaybackRequest?> LibraryImageRequest(MediaLibrary library, uint width) =>
-        _account is null || string.IsNullOrEmpty(library.PrimaryImageTag) ? null
-            : await _account.ImageRequest(LibraryAsItem(library), width);
 
     private static MediaItem LibraryAsItem(MediaLibrary library) => new(library.Id, library.Name, null, ItemKind.Other, null, [], null, null, null, null,
         null, null, null, null, library.PrimaryImageTag, null, null, null, null, null, null, null, null);
@@ -785,16 +647,6 @@ internal sealed partial class EngineTrialSession : IDisposable
     {
         var account = _itemServer.TryGetValue(item.Id, out var other) && _others.TryGetValue(other, out var side) ? side.Account : _account;
         return account is null ? null : await account.BackdropRequest(item, width);
-    }
-
-    /// <summary>This server's copy of a TMDB title, through the local index.</summary>
-    public async Task<MediaItem?> OnServer(TmdbCard card)
-    {
-        if (ServerId is not { } id) return null;
-        await EnsureIndex();
-        var kind = card.IsTv ? ItemKind.Series : ItemKind.Movie;
-        return _store.IndexByTmdb(kind, card.Id.ToString(System.Globalization.CultureInfo.InvariantCulture), null)
-            .FirstOrDefault(c => c.ServerId == id)?.Item;
     }
 
     private async Task EnsureIndex()
@@ -895,17 +747,6 @@ internal sealed partial class EngineTrialSession : IDisposable
         SearchMissed = missed;
     }
 
-    /// <summary>继续观看 first, then what was played recently, without repeats.</summary>
-    public async Task<MediaItem[]> History()
-    {
-        var resume = await Account.Resume(HistoryLimit);
-        var seen = new HashSet<string>(resume.Select(i => i.Id));
-        var recent = await Account.RecentlyPlayed(HistoryLimit);
-        return resume.Concat(recent.Where(i => seen.Add(i.Id))).ToArray();
-    }
-
-    public Task<MediaItem[]> Favorites() => Account.Favorites();
-
     /// <summary>
     /// Title search on the signed-in server through the engine's local index (pinyin
     /// and initials work). The first search of a session brings the index up to date.
@@ -972,9 +813,6 @@ internal sealed partial class EngineTrialSession : IDisposable
 
     /// <summary>The newest titles of one library, for the server page's 最新 rows.</summary>
     public Task<MediaItem[]> Latest(string libraryId, int count) => Account.Latest(libraryId, count);
-
-    /// <summary>The current server's 继续观看.</summary>
-    public Task<MediaItem[]> ResumeItems(int count) => Account.Resume(count);
 
     public async Task<MediaLibrary[]> SwitchTo(string id)
     {
@@ -1071,19 +909,6 @@ internal sealed partial class EngineTrialSession : IDisposable
         if (ratings.Count > 0) lines.Add("评分：" + string.Join("　", ratings));
         if (overview.Length > 0) lines.Add(overview);
         return (Caption(item), lines);
-    }
-
-    /// <summary>TMDB cast (with photos) and 相似推荐 for the detail page's rows; empty without TMDB.</summary>
-    public async Task<(TmdbPerson[] Cast, List<HomeTile> Similar, string? Logo)> DetailRows(MediaItem item)
-    {
-        var config = TmdbSettingsForEngine();
-        if (!long.TryParse(item.TmdbId, out var tmdbId) || item.Kind == ItemKind.Episode || !VioraEngineMethods.TmdbEnabled(config))
-            return ([], [], null);
-        using var tmdb = new TmdbClient(_store, _identity, config);
-        var d = await tmdb.Title(item.Kind == ItemKind.Series, tmdbId);
-        var similar = new List<HomeTile>();
-        foreach (var card in d.Recommendations) similar.Add(new HomeTile.Card(card, await OnServer(card)));
-        return (d.Cast, similar, string.IsNullOrWhiteSpace(d.LogoPath) ? null : d.LogoPath);
     }
 
     private async Task<List<string>> Ratings(MediaItem item) =>

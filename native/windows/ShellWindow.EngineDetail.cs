@@ -62,14 +62,6 @@ internal sealed partial class ShellWindow
         _layers.Clear();
     }
 
-    /// <summary>A server's title opens with that server's data; a TMDB title finds its copies on every server.</summary>
-    private void OpenEngineDetail(HomeTile tile)
-    {
-        if (tile is HomeTile.Card { Value: var card }) Open(new EngineDetail(this, card));
-        else if (tile is HomeTile.Item { Value: var item } && (Engine.ServerOf(item) ?? Engine.ServerId) is { } server)
-            Open(new EngineDetail(this, new ServerItem(server, item)));
-    }
-
     private void Open(EngineDetail detail)
     {
         PushLayer(detail.View, detail);
@@ -77,11 +69,9 @@ internal sealed partial class ShellWindow
     }
 
     /// <summary>选集, and 继续观看's right click: the series, at this episode.</summary>
-    private async void OpenWatched(MediaItem item, string? server = null)
+    private async void OpenWatched(MediaItem item, string server)
     {
-        server ??= Engine.ServerOf(item) ?? Engine.ServerId;
-        if (server is null) return;
-        if (item is not { Kind: ItemKind.Episode, SeriesId: { } series }) { OpenEngineDetail(new HomeTile.Item(item)); return; }
+        if (item is not { Kind: ItemKind.Episode, SeriesId: { } series }) { OpenOn(new ServerItem(server, item)); return; }
         try
         {
             var whole = await Engine.Item(server, series);
@@ -472,7 +462,7 @@ internal sealed partial class ShellWindow
             }
             if (chosen is { Source.IsRemote: false, Item.Kind: ItemKind.Movie or ItemKind.Episode })
             {
-                var state = Engine.DownloadOf(chosen, EngineTrialWindow.DownloadDir)?.State;
+                var state = Engine.DownloadOf(chosen, EnginePlaces.DownloadDir)?.State;
                 buttons.Add(new("download", state switch
                 {
                     DownloadState.Done => "已下载（到「下载」页播放或删除）", DownloadState.Downloading => "下载中", DownloadState.Queued => "等待下载",
@@ -518,8 +508,8 @@ internal sealed partial class ShellWindow
         {
             try
             {
-                System.IO.Directory.CreateDirectory(EngineTrialWindow.DownloadDir);
-                _shell.SayOnHome(await Engine.ToggleDownload(o, EngineTrialWindow.DownloadDir));
+                System.IO.Directory.CreateDirectory(EnginePlaces.DownloadDir);
+                _shell.SayOnHome(await Engine.ToggleDownload(o, EnginePlaces.DownloadDir));
             }
             catch (Exception e) { _shell.SayOnHome("下载失败：" + EngineTrialSession.Describe(e)); }
             ShowButtons();
@@ -613,16 +603,8 @@ internal sealed partial class ShellWindow
         }
 
         private void ShowMore(TmdbDetail t) => View.More(
-            new MediaRow("演职员", MediaCardShape.Person, t.Cast.Select(p => new MediaCard($"person-{p.Id}", p.Name,
-                () => _shell.ShowEngineCards(p.Name, "参与的作品", () => Engine.PersonCredits(p.Id)))
-            {
-                Subtitle = p.Role, Picture = p.ProfilePath is { Length: > 0 } face ? () => _shell.TmdbArt(face, "w185", 320) : null,
-            }).ToList()),
-            new MediaRow("相似推荐", MediaCardShape.Poster, t.Recommendations.Select(c => new MediaCard($"tmdb-{c.Id}", c.Title,
-                () => _shell.Open(new EngineDetail(_shell, c)))
-            {
-                Subtitle = PlayerRules.PosterLine(c), Picture = c.PosterPath is { Length: > 0 } poster ? () => _shell.TmdbArt(poster, "w500", (int)HomePosterWidth) : null,
-            }).ToList()));
+            new MediaRow("演职员", MediaCardShape.Person, t.Cast.Select(_shell.PersonCard).ToList()),
+            new MediaRow("相似推荐", MediaCardShape.Poster, t.Recommendations.Select(_shell.TitleCard).ToList()));
 
         /// <summary>For the CI pictures.</summary>
         public string Describe => $"{(_home is null ? "tmdb" : "library")} title, tmdb {_tmdb is not null}, logo {_logo is not null}, copies {_copies.Count}, versions {_options.Count}, loading {Loading}, ratings {_ratings.Count}, cast {_tmdb?.Cast.Length ?? 0}, similar {_tmdb?.Recommendations.Length ?? 0}"

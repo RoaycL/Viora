@@ -22,8 +22,6 @@ internal sealed partial class ShellWindow
     private const uint HomeBackdropWidth = 1920;
     private EngineTrialSession? _engine;
     private PosterCache? _engineImages;
-    private int _engineHomeGeneration;
-    private TextBlock? _engineHomeStatus;
 
     private EngineTrialSession Engine
     {
@@ -31,7 +29,7 @@ internal sealed partial class ShellWindow
         {
             if (_engine is null)
             {
-                _engine = EngineTrialWindow.NewSession();
+                _engine = EnginePlaces.NewSession();
                 Closed += (_, _) => { _engine?.Dispose(); _engine = null; };
             }
             return _engine;
@@ -39,135 +37,217 @@ internal sealed partial class ShellWindow
     }
 
     private PosterCache EngineImages => _engineImages ??= new PosterCache(
-        System.IO.Path.Combine(EngineTrialWindow.DataDir, "images"), Engine.PosterRequest);
-
-    /// <summary>On 首页 with a saved server: sign in with what was saved, then mount the server's home.</summary>
-    private void LoadEngineHome()
-    {
-        int generation = ++_engineHomeGeneration;
-        if (Engine.LastServer() is null) return;
-        _engineHomeStatus = new TextBlock { Text = "正在读取服务器首页…", FontFamily = BodyFont, Foreground = Secondary, FontSize = 19 };
-        _view.Children.Add(_engineHomeStatus);
-        _ = Load();
-
-        async Task Load()
-        {
-            try
-            {
-                if (Engine.ServerId is null && await Engine.Resume() is null)
-                {
-                    SetEngineHomeStatus(generation, "保存的登录信息不能用了，请在「服务器首页」里重新登录。");
-                    return;
-                }
-                var page = await Engine.HomePage();
-                if (generation != _engineHomeGeneration || _selected != ShellPage.Home || _engineHome is not null) return;
-                if (page.Hero.Count == 0 && page.Shelves.Count == 0)
-                {
-                    SetEngineHomeStatus(generation, "这个服务器上还没有内容。");
-                    return;
-                }
-                MountEngineHome(page, generation);
-            }
-            catch (Exception e)
-            {
-                SetEngineHomeStatus(generation, "服务器首页 · " + EngineTrialSession.Describe(e));
-            }
-        }
-    }
-
-    private void SetEngineHomeStatus(int generation, string text)
-    {
-        if (generation == _engineHomeGeneration && _engineHomeStatus is { } status) status.Text = text;
-    }
+        System.IO.Path.Combine(EnginePlaces.DataDir, "images"), Engine.PosterRequest);
 
     private EngineHomeSurface? _engineHome;
 
-    private void MountEngineHome(HomePage page, int generation)
+    /// <summary>What 首页 showed last: it is there at once the next time and refreshed behind it.</summary>
+    private sealed class HomeKept
     {
-        // Another server may be the current one by the time a card is used.
-        var server = Engine.ServerId ?? "";
-        var here = Engine.ServerName(server);
-        ServerItem On(MediaItem item) => new(server, item);
-        void OpenTile(HomeTile tile)
-        {
-            if (tile is HomeTile.Item { Value: var item }) OpenOn(On(item));
-            else OpenEngineDetail(tile);
-        }
+        public required (string Servers, TmdbConfig Tmdb) Scope { get; init; }
+        public IReadOnlyList<ServerItem> Resume { get; set; } = [];
+        public IReadOnlyList<ServerItem> Recent { get; set; } = [];
+        public Dictionary<TmdbRow, TmdbCard[]> Titles { get; } = [];
+        public TmdbPerson[] People { get; set; } = [];
+    }
 
-        HomeFeature Feature(HomeTile tile, string badge)
-        {
-            void Open() => OpenTile(tile);
-            async Task<ImageSource?> Backdrop() => await BackdropFile(tile) is { } path ? Bitmap(path, (int)HomeBackdropWidth) : null;
-            if (tile is HomeTile.Card { Value: var card })
-                return new HomeFeature($"tmdb-{card.Id}", card.Title, badge, card.IsTv ? "剧集" : "电影", Open)
-                {
-                    LatinTitle = card.OriginalTitle, Year = card.Year, Genres = card.Genres, Rating = card.Rating, Overview = card.Overview,
-                    Backdrop = Backdrop, Logo = () => TitleArt(card.IsTv, card.Id),
-                };
-            var item = ((HomeTile.Item)tile).Value;
-            var episode = item.Kind == ItemKind.Episode;
-            var kind = item.Kind switch { ItemKind.Series => "剧集", ItemKind.Episode => "单集", _ => "电影" };
-            return new HomeFeature(item.Id, episode ? item.SeriesName ?? item.Name : item.Name, badge, here.Length > 0 ? $"{kind} · {here}" : kind, Open)
-            {
-                LatinTitle = episode ? $"S{item.SeasonNumber ?? 0}E{item.EpisodeNumber ?? 0}  {item.Name}" : item.OriginalTitle,
-                Year = item.Year, Genres = item.Genres, Rating = item.CommunityRating is > 0 ? item.CommunityRating : null, Overview = item.Overview ?? "",
-                Play = item.Kind == ItemKind.Series ? Open : () => PlayOn(On(item)),
-                Backdrop = Backdrop,
-                Logo = !episode && long.TryParse(item.TmdbId, out var tmdb) ? () => TitleArt(item.Kind == ItemKind.Series, tmdb) : null,
-            };
-        }
+    private HomeKept? _homeKept;
 
-        MediaCard Poster(HomeTile tile, string badge)
-        {
-            var (title, _, key) = TileText(tile);
-            return new MediaCard(key, title, () => OpenTile(tile))
-            {
-                Subtitle = tile switch
-                {
-                    HomeTile.Item { Value: var i } => PlayerRules.PosterLine(i),
-                    HomeTile.Card { Value: var c } => PlayerRules.PosterLine(c), _ => null,
-                },
-                Play = tile is HomeTile.Item { Value: { Kind: ItemKind.Movie or ItemKind.Episode } playable } ? () => PlayOn(On(playable)) : null,
-                Picture = () => PosterArt(tile), Feature = Feature(tile, badge),
-            };
-        }
+    private const string ResumeRow = "resume", RecentRow = "recent", PeopleRow = "people", NetworkRow = "networks";
+    /// <summary>The stable app's rows in its order.</summary>
+    private static readonly string[] HomeOrder =
+        [ResumeRow, RecentRow, nameof(TmdbRow.NowPlaying), nameof(TmdbRow.OnTheAir), nameof(TmdbRow.TrendingWeek), nameof(TmdbRow.AnimeToday), PeopleRow, NetworkRow, nameof(TmdbRow.TopRatedTv)];
+    private static readonly (TmdbRow Row, string Title)[] TmdbHomeRows =
+        [(TmdbRow.NowPlaying, "正在热映"), (TmdbRow.OnTheAir, "正在播出"), (TmdbRow.TrendingWeek, "本周趋势"), (TmdbRow.AnimeToday, "今日动漫"), (TmdbRow.TopRatedTv, "高分剧集")];
 
-        // 观看记录's card, with the title at the top of the page while it is in focus.
-        MediaCard Resume(MediaItem item) => WatchedCard(On(item)) with
-        {
-            Open = () => { if (item.UserData?.Played == true) OpenWatched(item, server); else PlayOn(On(item)); },
-            Feature = Feature(new HomeTile.Item(item), "继续观看"),
-        };
-
-        MediaRow Shelf(EngineTrial.HomeShelf shelf) => shelf.Title == "继续观看"
-            ? new MediaRow(shelf.Title, MediaCardShape.Landscape, PlayerRules.OncePerTitle(shelf.Tiles.OfType<HomeTile.Item>().Select(t => t.Value)).Select(Resume).ToList())
-            : new MediaRow(shelf.Title, MediaCardShape.Poster, shelf.Tiles.Select(t => Poster(t, shelf.Title)).ToList());
-
-        // The stable order: 高分剧集 comes after 热门人物 and 播出平台.
-        const string last = "高分剧集";
-        var rows = page.Shelves.Where(s => s.Title != last).Select(Shelf).ToList();
-        rows.Add(new MediaRow("热门人物", MediaCardShape.Person, page.People.Select(p => new MediaCard($"person-{p.Id}", p.Name,
-            () => ShowEngineCards(p.Name, "参与的作品", () => Engine.PersonCredits(p.Id)))
-        {
-            Subtitle = p.Role, Picture = p.ProfilePath is { Length: > 0 } face ? () => TmdbArt(face, "w185", 320) : null,
-        }).ToList()));
-        rows.Add(new MediaRow("播出平台", MediaCardShape.Brand, page.Networks.Select(n => new MediaCard($"network-{n.Id}", n.Name,
-            () => ShowEngineCards(n.Name, "正在播出的剧", () => Engine.NetworkTitles(n.Id))) { Picture = () => TmdbArt(n.LogoPath, "w300", 300) }).ToList()));
-        rows.AddRange(page.Shelves.Where(s => s.Title == last).Select(Shelf));
-
-        var home = new EngineHomeSurface(page.Hero.Select(t => Feature(t, page.HeroBadge)).ToList(), rows);
-        _view.Children.Remove(_engineHomeStatus);
-        _engineHomeStatus = null;
+    /// <summary>首页: every row has its place at once and fills when its own source answers.</summary>
+    private void ShowEngineHome()
+    {
+        var home = new EngineHomeSurface(HomeOrder, ResumeRow);
         _view.Visibility = Visibility.Collapsed;
         _welcomeBackdrop.Visibility = Visibility.Collapsed;
         _root.Children.Insert(Math.Max(0, _root.Children.IndexOf(_railShade)), home);
         _engineHome = home;
-        home.Loaded += Once;
-        void Once(object sender, RoutedEventArgs args)
+        AddAccelerator(home, Windows.System.VirtualKey.O, Windows.System.VirtualKeyModifiers.Control, () => OpenPlayer());
+
+        var scope = Engine.HomeScope;
+        if (_homeKept is not { } kept || kept.Scope != scope) _homeKept = kept = new HomeKept { Scope = scope };
+        bool Alive() => ReferenceEquals(_engineHome, home) && !_exiting;
+        var tmdb = Engine.TmdbOn;
+        var servers = Engine.VisibleServers().Length > 0;
+        void ToSettings() => SelectPage(ShellPage.Settings);
+
+        // ---- the top: 今日趋势, else what came in last, else why there is nothing ----
+        var trendingFailed = false;
+        var trendingAsked = false;
+        void ShowTop()
         {
-            home.Loaded -= Once;
-            if (generation == _engineHomeGeneration && _layers.Count == 0) home.FocusFirst(_keyboard ? FocusState.Keyboard : FocusState.Programmatic);
+            var trending = kept.Titles.GetValueOrDefault(TmdbRow.TrendingDay) ?? [];
+            var features = trending.Where(c => !string.IsNullOrEmpty(c.BackdropPath)).Take(8).Select(c => TmdbFeature(c, "今日趋势")).ToList();
+            if (features.Count == 0)
+                features = kept.Recent.Where(o => !string.IsNullOrEmpty(o.Item.BackdropImageTag)).Take(8).Select(o => ServerFeature(o, "最近入库", named: false)).ToList();
+            if (features.Count > 0) home.Features(features);
+            else if (!tmdb) home.Welcome(servers ? null : () => { SelectPage(ShellPage.Library); EditServer(null); }, ToSettings);
+            else if (trendingFailed) home.TopNote("今日推荐", "推荐加载失败", "重试", () => _ = FillTrending());
+            else if (trendingAsked) home.TopNote("今日推荐", "暂无今日推荐", "重试", () => _ = FillTrending());
+            else home.TopWaiting();
         }
+        async Task FillTrending()
+        {
+            trendingFailed = trendingAsked = false;
+            ShowTop();
+            try { kept.Titles[TmdbRow.TrendingDay] = await Engine.TmdbTitles(TmdbRow.TrendingDay); }
+            catch (Exception e) when (Expected(e)) { trendingFailed = true; }
+            trendingAsked = true;
+            if (Alive()) ShowTop();
+        }
+
+        async Task FillRecent()
+        {
+            void Show(IReadOnlyList<ServerItem> items)
+            {
+                if (!Alive()) return;
+                kept.Recent = items;
+                home.Row(RecentRow, new MediaRow("最近入库", MediaCardShape.Poster, items.Select(o => PosterCard(o) with { Feature = ServerFeature(o, "最近入库") }).ToList()));
+                ShowTop();
+            }
+            if (kept.Recent.Count > 0) Show(kept.Recent);
+            try { Show(await Engine.RecentlyAdded(p => { if (p.Count > 0) Show(p); })); }
+            catch (Exception e) when (Expected(e)) { } // the row keeps what it had; 继续观看 says when no server answers
+        }
+
+        async Task FillTitles(TmdbRow row, string title)
+        {
+            var id = row.ToString();
+            void Show(TmdbCard[] cards, string heading) => home.Row(id, new MediaRow(heading, MediaCardShape.Poster, cards.Select(c => TitleCard(c) with { Feature = TmdbFeature(c, title) }).ToList()));
+            var before = kept.Titles.GetValueOrDefault(row) ?? [];
+            if (before.Length > 0) Show(before, title);
+            else home.Waiting(id, title, MediaCardShape.Poster);
+            try
+            {
+                var cards = await Engine.TmdbTitles(row);
+                kept.Titles[row] = cards;
+                if (!Alive()) return;
+                if (cards.Length > 0) Show(cards, title);
+                else home.Missing(id, title, MediaCardShape.Poster, "暂无推荐内容", "重试", () => _ = FillTitles(row, title));
+            }
+            catch (Exception e) when (Expected(e))
+            {
+                if (!Alive()) return;
+                if (before.Length > 0) Show(before, title + " · 暂未刷新");
+                else home.Missing(id, title, MediaCardShape.Poster, "推荐加载失败", "重试", () => _ = FillTitles(row, title));
+            }
+        }
+
+        async Task FillPeople()
+        {
+            void Show() => home.Row(PeopleRow, new MediaRow("热门人物", MediaCardShape.Person, kept.People.Select(PersonCard).ToList()));
+            if (kept.People.Length > 0) Show();
+            else home.Waiting(PeopleRow, "热门人物", MediaCardShape.Person);
+            var failed = false;
+            try { kept.People = await Engine.PopularPeople(); }
+            catch (Exception e) when (Expected(e)) { failed = true; }
+            if (!Alive()) return;
+            if (kept.People.Length > 0) Show();
+            else home.Missing(PeopleRow, "热门人物", MediaCardShape.Person, failed ? "人物加载失败" : "暂无人物推荐", "重试", () => _ = FillPeople());
+        }
+
+        if (servers)
+        {
+            _ = FillResume(home, kept);
+            _ = FillRecent();
+        }
+        if (tmdb)
+        {
+            _ = FillTrending();
+            foreach (var (row, title) in TmdbHomeRows) _ = FillTitles(row, title);
+            _ = FillPeople();
+            home.Row(NetworkRow, new MediaRow("播出平台", MediaCardShape.Brand, VioraEngineMethods.TmdbNetworks().Select(n => new MediaCard($"network-{n.Id}", n.Name,
+                () => ShowEngineCards(n.Name, "正在播出的剧", () => Engine.NetworkTitles(n.Id))) { Picture = () => TmdbArt(n.LogoPath, "w300", 300) }).ToList()));
+        }
+        else
+        {
+            ShowTop();
+            const string note = "配置 TMDB 后显示（设置 → 接口与网络）";
+            foreach (var (row, title) in TmdbHomeRows) home.Missing(row.ToString(), title, MediaCardShape.Poster, note, "设置 TMDB", ToSettings);
+            home.Missing(PeopleRow, "热门人物", MediaCardShape.Person, note, "设置 TMDB", ToSettings);
+        }
+
+        WhenLoaded(home, () =>
+        {
+            if (Alive() && _layers.Count == 0 && _enginePage is null) home.FocusFirst(_keyboard ? FocusState.Keyboard : FocusState.Programmatic);
+        });
+    }
+
+    private static bool Expected(Exception e) => e is EngineException or InvalidOperationException or ObjectDisposedException;
+
+    private async Task FillResume(EngineHomeSurface home, HomeKept kept)
+    {
+        void Show(IReadOnlyList<ServerItem> items, bool syncing)
+        {
+            if (!ReferenceEquals(_engineHome, home) || _exiting) return;
+            kept.Resume = items;
+            home.Row(ResumeRow, new MediaRow(syncing ? "继续观看 · 同步中" : "继续观看", MediaCardShape.Landscape, items.Select(ResumeCard).ToList()));
+        }
+        if (kept.Resume.Count > 0) Show(kept.Resume, true);
+        else home.Waiting(ResumeRow, "继续观看", MediaCardShape.Landscape);
+        try { Show(await Engine.ContinueWatching(p => { if (kept.Resume.Count == 0 && p.Count > 0) Show(p, true); }), false); }
+        catch (Exception e) when (Expected(e))
+        {
+            Show(kept.Resume, false);
+            if (ReferenceEquals(_engineHome, home)) SayOnHome("服务器暂时连不上：" + EngineTrialSession.Describe(e));
+        }
+    }
+
+    /// <summary>After playing: the title moves to the front of 继续观看, once the server has heard where it stopped.</summary>
+    private async void RefreshResume()
+    {
+        if (_engineHome is null) return;
+        await Task.Delay(TimeSpan.FromSeconds(1.5));
+        if (_engineHome is { } home && _homeKept is { } kept && !_exiting) await FillResume(home, kept);
+    }
+
+    /// <summary>观看记录's card, with the title at the top of the page while it is in focus. A finished one opens at what comes next.</summary>
+    private MediaCard ResumeCard(ServerItem o) => WatchedCard(o) with
+    {
+        Open = () => { if (o.Item.UserData?.Played == true) OpenWatched(o.Item, o.ServerId); else PlayOn(o); },
+        Feature = ServerFeature(o, "继续观看"),
+    };
+
+    private MediaCard PersonCard(TmdbPerson p) => new($"person-{p.Id}", p.Name, () => ShowEngineCards(p.Name, "参与的作品", () => Engine.PersonCredits(p.Id)))
+    {
+        Subtitle = p.Role, Picture = p.ProfilePath is { Length: > 0 } face ? () => TmdbArt(face, "w185", 320) : null,
+    };
+
+    /// <summary>A TMDB title only shows what it is; its page looks for it on the servers.</summary>
+    private MediaCard TitleCard(TmdbCard c) => new($"tmdb-{c.Id}", c.Title, () => Open(new EngineDetail(this, c)))
+    {
+        Subtitle = PlayerRules.PosterLine(c), Picture = c.PosterPath is { Length: > 0 } poster ? () => TmdbArt(poster, "w500", (int)HomePosterWidth) : null,
+    };
+
+    private HomeFeature TmdbFeature(TmdbCard card, string badge) =>
+        new($"tmdb-{card.Id}", card.Title, badge, card.IsTv ? "剧集" : "电影", () => Open(new EngineDetail(this, card)))
+        {
+            LatinTitle = card.OriginalTitle, Year = card.Year, Genres = card.Genres, Rating = card.Rating, Overview = card.Overview,
+            Backdrop = card.BackdropPath is { Length: > 0 } path ? () => TmdbArt(path, "w1280", (int)HomeBackdropWidth) : null,
+            Logo = () => TitleArt(card.IsTv, card.Id),
+        };
+
+    /// <param name="named">Says which server it is on.</param>
+    private HomeFeature ServerFeature(ServerItem o, string badge, bool named = true)
+    {
+        var item = o.Item;
+        var episode = item.Kind == ItemKind.Episode;
+        var kind = item.Kind switch { ItemKind.Series => "剧集", ItemKind.Episode => "单集", _ => "电影" };
+        var server = named ? Engine.ServerName(o.ServerId) : "";
+        return new HomeFeature(KeyOf(o), episode ? item.SeriesName ?? item.Name : item.Name, badge, server.Length > 0 ? $"{kind} · {server}" : kind, () => OpenOn(o))
+        {
+            LatinTitle = episode ? $"{PlayerRules.EpisodeCode(item)}  {item.Name}".Trim() : item.OriginalTitle,
+            Year = item.Year, Genres = item.Genres, Rating = item.CommunityRating is > 0 ? item.CommunityRating : null, Overview = item.Overview ?? "",
+            Play = item.Kind == ItemKind.Series ? () => OpenOn(o) : () => PlayOn(o),
+            Backdrop = () => ServerArt(o.ServerId, item, (int)HomeBackdropWidth, backdrop: true),
+            Logo = !episode && Engine.TmdbOn && long.TryParse(item.TmdbId, out var tmdb) ? () => TitleArt(item.Kind == ItemKind.Series, tmdb) : null,
+        };
     }
 
     /// <summary>A line over the home for a few seconds.</summary>
@@ -194,35 +274,6 @@ internal sealed partial class ShellWindow
 
     private async Task<ImageSource?> TitleArt(bool tv, long id) => await Engine.TmdbLogo(tv, id) is { } path ? await TmdbArt(path, "w500", 620) : null;
 
-    private async Task<ImageSource?> PosterArt(HomeTile tile) => tile switch
-    {
-        HomeTile.Item { Value: var item } => await EngineImages.File(item, HomePosterWidth) is { } path ? Bitmap(path, (int)HomePosterWidth) : null,
-        HomeTile.Card { Value.PosterPath: { Length: > 0 } poster } => await TmdbArt(poster, "w500", (int)HomePosterWidth),
-        _ => null,
-    };
-
-    private static (string Title, string? Subtitle, string Id) TileText(HomeTile tile) => tile switch
-    {
-        HomeTile.Item { Value: var item } => (item.Kind == ItemKind.Episode && item.SeriesName is { } series ? series : item.Name,
-            item.Kind == ItemKind.Episode
-                ? $"S{item.SeasonNumber ?? 0}E{item.EpisodeNumber ?? 0} {item.Name}"
-                : item.Year?.ToString(), item.Id),
-        HomeTile.Card { Value: var card } => (card.Title, card.Year?.ToString(), $"tmdb-{card.Id}"),
-        _ => ("", null, ""),
-    };
-
-    private Task<string?> EngineBackdropFile(MediaItem item, uint width) => item.BackdropImageTag is { Length: > 0 } tag
-        ? EngineImages.File($"{item.Id}|backdrop|{tag}|{width}", () => Engine.BackdropRequest(item, width)) : Task.FromResult<string?>(null);
-
-    private Task<string?> BackdropFile(HomeTile tile) => tile switch
-    {
-        HomeTile.Item { Value: var item } => EngineBackdropFile(item, HomeBackdropWidth),
-        HomeTile.Card { Value: { BackdropPath: { Length: > 0 } path } } =>
-            EngineImages.File($"tmdb|{path}|w1280", () => Task.FromResult<PlaybackRequest?>(new PlaybackRequest(Engine.TmdbImage(path, "w1280"), []))),
-        HomeTile.Card { OnServer: { } item } => BackdropFile(new HomeTile.Item(item)),
-        _ => Task.FromResult<string?>(null),
-    };
-
     private static BitmapImage Bitmap(string path, int width) => new() { DecodePixelWidth = width, UriSource = new Uri(path) };
 
     /// <summary>
@@ -235,7 +286,6 @@ internal sealed partial class ShellWindow
     private async Task PlayOnEngine(MediaItem item, string? sourceId = null, long? atMs = null, bool ask = true)
     {
         Viora.WinUI.Mpv.MpvTrace.Write("play: start");
-        if (Engine.ServerOf(item) is { } other) await Engine.SwitchTo(other);
         var info = await Engine.Versions(item);
         var source = info.Sources.FirstOrDefault(s => s.Id == sourceId) ?? info.Sources[0];
         Viora.WinUI.Mpv.MpvTrace.Write($"play: {info.Sources.Length} versions");
@@ -308,7 +358,7 @@ internal sealed partial class ShellWindow
             $"{o.Name} · {o.Provider}{(o.Language is { } l ? " · " + l : "")}{(o.Format is { } f ? " · " + f : "")}").ToList();
         return new ServerOnlineSubtitles(labels, found.Errors, async index =>
         {
-            var dir = System.IO.Path.Combine(EngineTrialWindow.DataDir, "subtitles");
+            var dir = System.IO.Path.Combine(EnginePlaces.DataDir, "subtitles");
             System.IO.Directory.CreateDirectory(dir);
             return await Engine.DownloadSubtitle(found.Subtitles[index], dir);
         });

@@ -167,7 +167,7 @@ internal sealed partial class ShellWindow : Window
 #if VIORA_ENGINE
         if (_layers.Count > 0) return _layers[^1].View is EngineRowsPage top ? top.FocusLast(state) : FocusManager.FindFirstFocusableElement(_layers[^1].View) is Control first0 && first0.Focus(state);
         if (_enginePage is EngineRowsPage page) return page.FocusLast(state);
-        if (_enginePage is null && _engineHome is { } engineHome) return engineHome.FocusFirst(state);
+        if (_enginePage is null && _engineHome is { } engineHome) return engineHome.FocusLast(state);
 #endif
         if (_fullLibraryDraft is { } first && _libraryChrome?.Add is { IsEnabled: false } add &&
             (_lastContent is null || ReferenceEquals(_lastContent, add)) && IsDescendant(first, _view) &&
@@ -208,9 +208,10 @@ internal sealed partial class ShellWindow : Window
         _pageFocus = null;
         if (page == ShellPage.Home)
         {
-            ShowWelcome();
 #if VIORA_ENGINE
-            LoadEngineHome();
+            ShowEngineHome();
+#else
+            ShowWelcome();
 #endif
         }
         else if (page == ShellPage.Library)
@@ -267,18 +268,12 @@ internal sealed partial class ShellWindow : Window
         }
         else
         {
-#if VIORA_ENGINE
-            if (EngineModeFor(page) is null)
-#endif
             _view.Children.Add(new TextBlock
             {
                 Text = "此页尚未接入原生预览；稳定版功能没有变更。",
                 FontFamily = BodyFont, Foreground = Secondary, FontSize = 19, TextWrapping = TextWrapping.Wrap,
             });
         }
-#if VIORA_ENGINE
-        AddEngineEntry(page);
-#endif
         Layout();
     }
 

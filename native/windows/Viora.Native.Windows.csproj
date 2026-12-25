@@ -20,15 +20,15 @@
   <PropertyGroup Condition="'$(Configuration)' == 'Release' and '$(VioraCiLocalPlayerStages)' == 'true'">
     <DefineConstants>$(DefineConstants);VIORA_CI_LOCAL_PLAYER_STAGES</DefineConstants>
   </PropertyGroup>
-  <!-- Media servers on the Rust engine (EngineTrial/ window + ShellWindow.Engine.cs), in any
+  <!-- Media servers on the Rust engine (EngineTrial/ + ShellWindow.Engine*.cs), in any
        configuration. Needs the engine DLL and its generated C# bindings:
        -p:VioraEngine=true -p:VioraEngineBindings=<dir> -p:VioraEngineDll=<viora_engine.dll>.
-       VioraEngineTrial=true is the older name. Debug also accepts the engine-trial switch. -->
+       VioraEngineTrial=true is the older name. -->
   <PropertyGroup Condition="'$(VioraEngineTrial)' == 'true'">
     <VioraEngine>true</VioraEngine>
   </PropertyGroup>
   <PropertyGroup Condition="'$(VioraEngine)' == 'true'">
-    <DefineConstants>$(DefineConstants);VIORA_ENGINE;VIORA_ENGINE_TRIAL</DefineConstants>
+    <DefineConstants>$(DefineConstants);VIORA_ENGINE</DefineConstants>
     <NoWarn>$(NoWarn);CS8981;CS0618</NoWarn>
   </PropertyGroup>
   <ItemGroup Condition="'$(VioraEngine)' == 'true'">

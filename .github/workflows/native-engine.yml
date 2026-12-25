@@ -351,15 +351,15 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (!(Test-Path "$env:RUNNER_TEMP/viora-engine-trial/viora_engine.dll")) { throw 'viora_engine.dll was not copied next to the app' }
           if (!(Test-Path "$env:RUNNER_TEMP/viora-engine-trial/libmpv-2.dll")) { throw 'libmpv-2.dll was not copied next to the app' }
-      - name: The trial window starts and stays up
+      - name: The app starts on a fresh computer and stays up
         shell: pwsh
         run: |
           $exe = "$env:RUNNER_TEMP/viora-engine-trial/Viora.Native.Windows.exe"
-          $p = Start-Process -FilePath $exe -ArgumentList '--engine-trial' -PassThru
+          $p = Start-Process -FilePath $exe -PassThru
           Start-Sleep -Seconds 20
-          if ($p.HasExited) { throw "The engine trial window exited early with code $($p.ExitCode)" }
+          if ($p.HasExited) { throw "The app exited early with code $($p.ExitCode)" }
           $p.Refresh()
-          Write-Output "Engine trial window running: '$($p.MainWindowTitle)'"
+          Write-Output "App running: '$($p.MainWindowTitle)'"
           Stop-Process -Id $p.Id -Force
       - name: Screenshots of the server pages (public Jellyfin demo)
         shell: pwsh
@@ -370,11 +370,11 @@ jobs:
           $env:VIORA_SHOTS_DIR = $shots
           $env:VIORA_SHOTS_JELLYFIN = 'https://demo.jellyfin.org/stable'
           $p = Start-Process -FilePath "$env:RUNNER_TEMP/viora-engine-trial/Viora.Native.Windows.exe" -PassThru
-          if (!$p.WaitForExit(240000)) { Stop-Process -Id $p.Id -Force }
+          if (!$p.WaitForExit(420000)) { Stop-Process -Id $p.Id -Force }
           Get-Content "$shots/shots.log" -ErrorAction SilentlyContinue
           Get-ChildItem $shots
           if ($p.HasExited) { Write-Output "app exit code: $($p.ExitCode)" }
-          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = (Get-Date).AddMinutes(-6) } -ErrorAction SilentlyContinue |
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = (Get-Date).AddMinutes(-9) } -ErrorAction SilentlyContinue |
             Where-Object { $_.ProviderName -in 'Application Error', '.NET Runtime', 'Windows Error Reporting' } |
             Select-Object -First 6 | ForEach-Object { Write-Output "---- $($_.ProviderName)"; Write-Output ($_.Message -split "`n" | Select-Object -First 25) }
       - uses: actions/upload-artifact@v4
