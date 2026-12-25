@@ -48,6 +48,6 @@ open
 sleep 15
 adb logcat -d -s VioraEngine:V AndroidRuntime:E ActivityTaskManager:I | grep -E 'stable|EngineTvActivity|FATAL' | tee upgrade.txt || true
 # One server, one password (the count of what was sealed), and none that has to be typed again.
-grep -q 'stable import: .*服务器 1 台.* 1 个密码' upgrade.txt
+grep -q 'stable import: .*服务器 1 台.*，1 个密码' upgrade.txt
 if grep -qE '没能读出来|stable vault:|FATAL' upgrade.txt; then exit 1; fi
 echo "Upgrade over the stable release: the server and its password came along." | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"

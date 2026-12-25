@@ -194,7 +194,7 @@ pub fn settings(config: &Value, secrets: &mut Vec<LegacySecret>) -> Vec<(String,
         for (json_key, field) in plain {
             let value = section.remove(*json_key).unwrap_or(Value::Null);
             let text = match &value {
-                Value::Array(_) => Some(value.to_string()),
+                Value::Array(list) if !list.is_empty() => Some(value.to_string()),
                 Value::String(s) if !s.is_empty() => Some(s.clone()),
                 _ => None,
             };
