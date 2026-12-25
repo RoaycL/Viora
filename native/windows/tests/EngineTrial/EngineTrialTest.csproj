@@ -17,6 +17,7 @@
     <Compile Include="../../EngineTrial/EngineTrialSession.Player.cs" />
     <Compile Include="../../EngineTrial/EngineTrialSession.Servers.cs" />
     <Compile Include="../../EngineTrial/EngineTrialSession.Settings.cs" />
+    <Compile Include="../../EngineTrial/EngineTrialSession.Preload.cs" />
     <Compile Include="../../EngineTrial/DesktopNetwork.cs" />
     <Compile Include="../../EngineTrial/PlayerRules.cs" />
     <Compile Include="../../EngineTrial/EngineSettings.cs" />

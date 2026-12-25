@@ -26,7 +26,7 @@ internal enum SubtitleDefault { Auto, ZhHans, ZhHant, En, Off }
 /// <summary>设置 → 播放 and 弹幕, in the stable app's JSON.</summary>
 internal sealed class PlaybackOptions(EngineSettings settings)
 {
-    public static readonly int[] BufferChoices = [64, 256, 512, 1024, 2048], SeekChoices = [5, 10, 15, 30], DanmakuCounts = [1000, 3000, 5000, 0];
+    public static readonly int[] BufferChoices = [64, 256, 512, 1024, 2048], WarmChoices = [2, 8, 32, 128], SeekChoices = [5, 10, 15, 30], DanmakuCounts = [1000, 3000, 5000, 0];
     /// <summary>Past this the buffer goes to the disk.</summary>
     public const int MemoryLimitMb = 256;
 
@@ -50,6 +50,9 @@ internal sealed class PlaybackOptions(EngineSettings settings)
     }
 
     public int BufferMb { get => Pick(P, "bufferMb", BufferChoices, 256); set => Put(P, "bufferMb", value); }
+    /// <summary>播放预加载: the first <see cref="WarmMb"/> of a title are read before it is started.</summary>
+    public bool Preload { get => Flag(P, "preload", true); set => Put(P, "preload", value); }
+    public int WarmMb { get => Pick(P, "warmMb", WarmChoices, 2); set => Put(P, "warmMb", value); }
     public int SeekSeconds { get => Pick(P, "seekStepSeconds", SeekChoices, 10); set => Put(P, "seekStepSeconds", value); }
     public SourceOrder Order { get => Named(P, "sourceOrder", SourceOrder.Quality); set => Name(P, "sourceOrder", value); }
     public string? PinnedServer { get => Word(P, "pinnedServerId") is { Length: > 0 } id ? id : null; set => Put(P, "pinnedServerId", value); }

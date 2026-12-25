@@ -29,6 +29,10 @@ internal static class PlayerRulesTest
 
         check(PlayerRules.Duration(65 * 60_000) == "1 小时 05 分" && PlayerRules.Duration(48 * 60_000) == "48 分钟", "duration");
         check(PlayerRules.PosterLine(Item("m", ItemKind.Movie, "片", year: 2020) with { CommunityRating = 7.84 }) == "2020 · ★ 7.8", "a poster's line");
+        const long mb = 1 << 20;
+        check(EngineTrialSession.WarmSpots(10 * mb, 1000 * mb, 100_000, 50_000).SequenceEqual([(0, 4 * mb), (998 * mb, 2 * mb), (500 * mb, 4 * mb)]), "warms the beginning, the end and the place to go on at");
+        check(EngineTrialSession.WarmSpots(10 * mb, 1000 * mb, 100_000, 0).SequenceEqual([(0, 8 * mb), (998 * mb, 2 * mb)]), "from the start, the beginning gets both parts");
+        check(EngineTrialSession.WarmSpots(10 * mb, null, null, 50_000).SequenceEqual([(0, 8 * mb)]), "an unknown size warms only the beginning");
         check(PlayerRules.OncePerTitle([all[1], all[2], Item("m", ItemKind.Movie, "片")]).Select(i => i.Id).SequenceEqual(["b1", "m"]), "one card a series in 继续观看");
 
         MediaItem Seen(MediaItem e, bool played, long at = 0, long? when = null) => e with { UserData = new UserData(at, played, false, when) };

@@ -38,6 +38,7 @@ internal sealed partial class ShellWindow
         /// <summary>What the search finds: a title, its category, more words for it.</summary>
         private static readonly (string Title, int Category, string Words)[] Index =
         [
+            ("播放预加载", Playback, "预热 流量"), ("起播预热量", Playback, "预加载 MB"),
             ("播放缓冲", Playback, "缓存 内存 buffer"), ("资源排序", Playback, "多版本 画质优先 速度优先 指定服务器 换源"),
             ("默认字幕", Playback, "字幕语言 简体 繁体 英文 内封 subtitle"), ("还在观看吗", Playback, "连续播放 自动播放 睡着"),
             ("快进 / 快退步长", Playback, "快进 快退 秒"), ("关闭播放器后清除播放缓存", Playback, "缓存 磁盘"), ("立即清除播放缓存", Playback, "缓存 清理"),

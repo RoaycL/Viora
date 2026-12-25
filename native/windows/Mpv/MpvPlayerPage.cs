@@ -466,6 +466,8 @@ internal sealed partial class MpvPlayerPage : Grid
     {
         _streak = _goingOn ? _streak + 1 : 0;
         _goingOn = false;
+        if (!_goingRound) _tried.Clear();
+        _goingRound = false;
         AnswerStill(false);
         _subtitleChosen = false;
         ClosePanel();
@@ -572,8 +574,12 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private void OnEnd(int reason, int error)
     {
-        if (reason != MpvNative.EndFileError || _switching || TryTranscode()) return;
-        Fail("这个片源播放失败：" + MpvNative.Error(error));
+        if (reason != MpvNative.EndFileError || _switching) return;
+        var early = !_loaded;
+        if (TryTranscode()) return;
+        var message = "这个片源播放失败：" + MpvNative.Error(error);
+        if (early) _ = Another(message);
+        else Fail(message);
     }
 
     private void Fail(string message)
@@ -586,6 +592,7 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private void Retry()
     {
+        _tried.Clear();
         _error.Visibility = Visibility.Collapsed;
         if (_stream is { } stream) Open(stream with { StartMs = Math.Max((long)(_positionS * 1000), 0) }, transcoded: _transcoded);
     }
@@ -606,8 +613,42 @@ internal sealed partial class MpvPlayerPage : Grid
             try { url = await transcode(at); }
             catch (Exception e) when (e is not OutOfMemoryException) { MpvTrace.Write($"transcode: {e.GetType().Name}"); }
             if (_closed || !ReferenceEquals(_stream, stream)) return;
-            if (url is null) Fail("这个片源放不了，服务器也没法转码。");
+            if (url is null) await Another("这个片源放不了，服务器也没法转码。");
             else Open(stream with { Url = url, StartMs = at }, transcoded: true);
+        }
+    }
+
+    private const int OthersSeconds = 15;
+    /// <summary>The versions of this title that would not open, so that two of them don't take turns.</summary>
+    private readonly HashSet<string> _tried = [];
+    private bool _goingRound;
+
+    private static string VersionKey(string server, string source) => server + "/" + source;
+
+    /// <summary>A version that never started: the best one not tried yet takes over, on whichever server.</summary>
+    private async Task Another(string message)
+    {
+        if (_stream is not { } stream || _context is not { } context) { Fail(message); return; }
+        _tried.Add(VersionKey(context.ServerId, context.Source.Id));
+        var at = Math.Max((long)(_positionS * 1000), stream.StartMs);
+        Toast("当前版本无法播放，正在尝试其他版本…", 5);
+        while (true)
+        {
+            IReadOnlyList<PlayerSource> more = [];
+            if (_elsewhere is null || _elsewhere.IsFaulted) _elsewhere = _engine.SourcesEverywhere(context.Item);
+            try { more = await _elsewhere.WaitAsync(TimeSpan.FromSeconds(OthersSeconds)); }
+            // This server's own versions are known without the others.
+            catch (Exception e) when (e is not OutOfMemoryException) { MpvTrace.Write($"other versions: {e.GetType().Name}"); }
+            if (_closed || _switching || !ReferenceEquals(_stream, stream)) return;
+            var next = _engine.Ranked([.. context.Sources, .. more], context.ServerId).FirstOrDefault(o => !_tried.Contains(VersionKey(o.ServerId, o.Source.Id)));
+            if (next is null) { Fail(message); return; }
+            _tried.Add(VersionKey(next.ServerId, next.Source.Id));
+            Toast($"已切换到 {PlayerRules.Resolution(next.Source)} {PlayerRules.Range(next.Source)} · {next.ServerName}", 5);
+            _goingRound = true;
+            var opened = await HandOver(() => context.PlaySource(next, at), quiet: true);
+            _goingRound = false;
+            if (opened || _closed) return;
+            _switching = false;
         }
     }
 
@@ -633,17 +674,27 @@ internal sealed partial class MpvPlayerPage : Grid
     }
 
     /// <summary>Another episode or version takes over in this page; the old one stops first.</summary>
-    private async Task HandOver(Func<Task> start)
+    /// <returns>False when it could not be opened; <paramref name="quiet"/> leaves saying so to the caller.</returns>
+    private async Task<bool> HandOver(Func<Task> start, bool quiet = false)
     {
-        if (_switching) return;
+        if (_switching) return false;
         ClosePanel();
         StopCountdown();
         StopReporting(ended: false);
         _switching = true;
         _loaded = false;
         _mpv?.Command("stop");
-        try { await start(); }
-        catch (Exception e) when (e is not OutOfMemoryException) { if (!_closed) Fail(EngineTrialSession.Describe(e)); }
+        try
+        {
+            await start();
+            return true;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            MpvTrace.Write($"hand over: {e.GetType().Name}");
+            if (!_closed && !quiet) Fail(EngineTrialSession.Describe(e));
+            return false;
+        }
     }
 
     private Task GoTo(MediaItem episode) => _context is { } context ? HandOver(() => context.PlayEpisode(episode)) : Task.CompletedTask;
@@ -683,6 +734,21 @@ internal sealed partial class MpvPlayerPage : Grid
             (int)Math.Round(_video.ActualHeight * _video.CompositionScaleY), _video.CompositionScaleX, _video.CompositionScaleY);
     }
 
+    private string? _preloaded;
+
+    /// <summary>The next episode's beginning is read when this one is 85 % through. It opens in its first version.</summary>
+    private async void PreloadNext()
+    {
+        if (!_loaded || _durationS <= 0 || _positionS < _durationS * 0.85 || _context is not { } context || _next is not { } next || _preloaded == next.Id) return;
+        _preloaded = next.Id;
+        try
+        {
+            if ((await _engine.SourcesOf(context.ServerId, next)).FirstOrDefault() is { } first)
+                await _engine.Preload(first, next.UserData is { Played: false } seen ? seen.PositionMs : 0);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { MpvTrace.Write($"preload next: {e.GetType().Name}"); }
+    }
+
     // ---- four times a second: times, status, auto-hide, 片头片尾, sleep ----
 
     private void Tick()
@@ -694,6 +760,7 @@ internal sealed partial class MpvPlayerPage : Grid
         if (_osdShown || _mini) ShowTimes();
         if (now >= _slowTick)
         {
+            PreloadNext();
             _slowTick = now.AddSeconds(1);
             _clock.Text = DateTime.Now.ToString("HH:mm", CultureInfo.InvariantCulture);
             if (_osdShown) _download.Text = PlayerRules.DownloadStatus(_loaded ? _mpv?.GetDouble("cache-speed") : null, _cacheS - _positionS) ?? "";

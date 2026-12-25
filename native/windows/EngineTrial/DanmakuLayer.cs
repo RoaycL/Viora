@@ -19,7 +19,7 @@ internal sealed class DanmakuLayer : Canvas
     private const long FixedMs = 4_000;
     private const long ShowLateMs = 1_000;
 
-    private sealed record Live(DanmakuComment Comment, TextBlock View, double Width, int Lane, long ShownAt);
+    private sealed record Live(DanmakuComment Comment, FrameworkElement View, double Width, int Lane, long ShownAt);
 
     private readonly List<Live> _scrolling = [];
     private readonly List<Live> _top = [];
@@ -170,12 +170,24 @@ internal sealed class DanmakuLayer : Canvas
         return null;
     }
 
-    private static TextBlock Text(DanmakuComment c, double size) => new()
+    /// <summary>The words over a thin dark edge (a light one for dark words), so that they read on any picture.</summary>
+    private static Grid Text(DanmakuComment c, double size)
     {
-        Text = c.Text,
-        FontSize = size,
-        FontWeight = FontWeights.Bold,
-        Foreground = new SolidColorBrush(ColorHelper.FromArgb(255, (byte)(c.Color >> 16), (byte)(c.Color >> 8), (byte)c.Color)),
-        IsHitTestVisible = false,
-    };
+        double r = (byte)(c.Color >> 16), g = (byte)(c.Color >> 8), b = (byte)c.Color;
+        var edge = new SolidColorBrush(Linear(r) * 0.2126 + Linear(g) * 0.7152 + Linear(b) * 0.0722 < 0.12 ? ColorHelper.FromArgb(0xBF, 255, 255, 255) : ColorHelper.FromArgb(0xBF, 0, 0, 0));
+        // XAML has no outlined text: four copies, half the stable app's stroke away from the words.
+        var off = Math.Clamp(size / 11, 2, 5) / 2;
+        var view = new Grid { IsHitTestVisible = false };
+        foreach (var (x, y) in new[] { (-off, -off), (off, -off), (-off, off), (off, off) }) view.Children.Add(Words(edge, x, y));
+        view.Children.Add(Words(new SolidColorBrush(ColorHelper.FromArgb(255, (byte)r, (byte)g, (byte)b)), 0, 0));
+        return view;
+
+        TextBlock Words(Brush ink, double x, double y) => new()
+        {
+            Text = c.Text, FontSize = size, FontWeight = FontWeights.SemiBold, Foreground = ink,
+            RenderTransform = new TranslateTransform { X = x, Y = y },
+        };
+
+        static double Linear(double channel) => channel / 255 is var v && v <= 0.03928 ? v / 12.92 : Math.Pow((v + 0.055) / 1.055, 2.4);
+    }
 }

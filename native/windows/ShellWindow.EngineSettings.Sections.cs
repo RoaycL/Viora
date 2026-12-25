@@ -24,9 +24,11 @@ internal sealed partial class ShellWindow
         private void BuildPlayback()
         {
             var o = Options;
+            Toggle("播放预加载", o.Preload, v => o.Preload = v, "在详情页停留时提前准备播放信息并预热视频；剧集看到 85% 时预加载下一集。会多用少量流量");
+            if (o.Preload) Pick("起播预热量（按下播放前提前读取的数据：片头、续播位置、片尾索引）", PlaybackOptions.WarmChoices.Select(m => (m, $"{m} MB")).ToList(), o.WarmMb, v => o.WarmMb = v);
             Pick("播放缓冲上限（边播边预读的最大数据量；超过 256 MB 时写入磁盘缓存，不占内存）",
                 PlaybackOptions.BufferChoices.Select(m => (m, m >= 1024 ? $"{m / 1024} GB" : $"{m} MB")).ToList(), o.BufferMb, v => o.BufferMb = v, 16);
-            Pick("资源排序（一部片有多个版本时默认选哪个。这部剧上次用的服务器始终排最前）",
+            Pick("资源排序（一部片有多个版本时默认选哪个；播放失败自动换源也按这个顺序。这部剧上次用的服务器始终排最前）",
                 [(SourceOrder.Quality, "画质优先"), (SourceOrder.Speed, "速度优先"), (SourceOrder.Server, "指定服务器优先")], o.Order, v => o.Order = v);
             if (o.Order == SourceOrder.Server)
             {

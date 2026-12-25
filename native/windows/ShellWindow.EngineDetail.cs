@@ -387,6 +387,17 @@ internal sealed partial class ShellWindow
             finally { _busy = false; }
         }
 
+        private string? _warmed;
+
+        /// <summary>播放预加载: somebody who stays on this page for a moment is likely to press 播放.</summary>
+        private async void Warm(PlayerSource? o, long atMs)
+        {
+            if (o is null || Loading || _warmed == Key(o)) return;
+            var key = _warmed = Key(o);
+            await Task.Delay(1_500);
+            if (_open && !_busy && _warmed == key) await Engine.Preload(o, atMs);
+        }
+
         // ---- drawing ----
 
         private void ShowBelow()
@@ -441,6 +452,7 @@ internal sealed partial class ShellWindow
             var options = Options;
             var chosen = Chosen(options);
             var resume = PlayerRules.ResumeAt(options, chosen, Engine.LastPlayedOf);
+            Warm(chosen, resume);
             var episode = chosen?.Item is { } playing ? PlayerRules.EpisodeCode(playing) : null;
             var place = _target is { Length: > 0 } t ? " " + t : "";
             var label = chosen is null ? Loading ? "正在获取资源" : _series ? $"暂无{place} 资源" : "暂无可播放资源"
