@@ -18,6 +18,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -233,7 +234,6 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         source = o
         startAt = atMs ?: o.item.userData?.takeUnless { it.played }?.positionMs ?: 0L
         if (!same) reset(o)
-        everywhereFor(null)
         osd.title(PlayerRules.title(o.item))
         showButtons()
         showOsd()
@@ -255,6 +255,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     private fun startOffline(one: DownloadEntry) {
         val next = browser.offline(one)
+        broken = false
         startAt = next.startMs
         osd.title(PlayerRules.title(one.item))
         showButtons()
@@ -279,6 +280,9 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         everywhere = null
         next = null
         previous = null
+        danmakuJob?.cancel()
+        danmakuJob = null
+        danmakuLoading = false
         danmakuTrack = null
         danmakuError = null
         danmaku.comments = emptyList()
@@ -795,8 +799,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     // ---- 播放资源 / 选集 ----
 
-    private fun everywhereFor(o: PlayerSource?): Deferred<List<PlayerSource>>? {
-        if (o == null) return null
+    private fun everywhereFor(o: PlayerSource): Deferred<List<PlayerSource>> {
         everywhere?.takeIf { !(it.isCompleted && it.getCompletionExceptionOrNull() != null) }?.let { return it }
         // Asked once per title: other servers may need signing in first.
         return scope.async { browser.sourcesEverywhere(ServerItem(o.serverId, o.item)) }.also { everywhere = it }
@@ -821,7 +824,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     override fun sources() {
         val o = source ?: return
-        panel(SourcesPanel(this, o, emptyList(), scope, everywhereFor(o)!!, { browser.ranked(it, o.serverId) }) { other ->
+        panel(SourcesPanel(this, o, emptyList(), scope, everywhereFor(o), { browser.ranked(it, o.serverId) }) { other ->
             closePanel()
             if (key(other) == key(o)) return@SourcesPanel
             stage.toast("切换到 ${PlayerRules.resolution(other.source)} ${PlayerRules.range(other.source)} · ${other.serverName}")
@@ -857,7 +860,8 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         if (browser.danmakuConfig() == null) return showDanmaku()
         danmakuJob?.cancel()
         danmakuLoading = true
-        danmakuJob = scope.launch {
+        var mine: Job? = null
+        mine = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 val result = load()
                 if (source?.item?.id != o.item.id) return@launch
@@ -872,10 +876,15 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
                 danmakuError = EngineBrowser.describe(failure)
                 if (announce) stage.toast("加载弹幕失败：$danmakuError")
             } finally {
-                danmakuLoading = false
-                showDanmaku()
+                // A newer title or search may have taken over.
+                if (danmakuJob === mine) {
+                    danmakuLoading = false
+                    showDanmaku()
+                }
             }
         }
+        danmakuJob = mine
+        mine.start()
     }
 
     fun showDanmaku(on: Boolean = danmakuWanted) {
