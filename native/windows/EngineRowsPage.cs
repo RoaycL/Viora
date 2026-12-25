@@ -227,7 +227,7 @@ internal abstract class EngineRowsPage : Grid
         Scroll = new ScrollViewer
         {
             Content = Column, IsTabStop = false, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, BringIntoViewOnFocusChange = false,
-            HorizontalScrollMode = ScrollMode.Disabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            HorizontalScrollMode = ScrollMode.Disabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, UseSystemFocusVisuals = false,
         };
         Scroll.ViewChanged += (_, _) =>
         {
@@ -285,8 +285,25 @@ internal abstract class EngineRowsPage : Grid
     /// <summary>Back on the card a page was opened from.</summary>
     public bool FocusLast(FocusState state) => _last is { } last && last.XamlRoot is not null && last.Focus(state) || FocusFirst(state);
 
-    public virtual bool FocusFirst(FocusState state) =>
-        _lines.OrderByDescending(l => l.Id == FirstLine).Select(l => l.Entry()).FirstOrDefault(e => e is not null)?.Focus(state) == true;
+    /// <summary>The page's first button or card. While the page has none yet it holds the focus itself, so that the navigation does not take it and open.</summary>
+    public virtual bool FocusFirst(FocusState state)
+    {
+        if (_lines.OrderByDescending(l => l.Id == FirstLine).Select(l => l.Entry()).FirstOrDefault(e => e is not null) is { } entry) return entry.Focus(state);
+        Scroll.IsTabStop = true;
+        _held = state;
+        return Scroll.Focus(FocusState.Programmatic);
+    }
+
+    private FocusState? _held;
+
+    /// <summary>The first thing to reach is there: it takes the focus the page held for it.</summary>
+    private void HandOver()
+    {
+        if (_held is not { } state) return;
+        _held = null;
+        if (XamlRoot is { } root && ReferenceEquals(FocusManager.GetFocusedElement(root), Scroll)) FocusFirst(state);
+        if (_held is null) Scroll.IsTabStop = false;
+    }
 
     /// <summary>The line that takes the focus when the page opens; the top one without.</summary>
     protected string? FirstLine { get; set; }
@@ -395,6 +412,11 @@ internal abstract class EngineRowsPage : Grid
         {
             main.Loaded += Take;
             void Take(object sender, RoutedEventArgs e) { main.Loaded -= Take; if (!_moved) main.Focus(FocusState.Programmatic); }
+        }
+        if (_held is not null && line.Entry() is { } first)
+        {
+            if (first.IsLoaded) HandOver();
+            else first.Loaded += (_, _) => HandOver();
         }
         LoadVisible();
     }
