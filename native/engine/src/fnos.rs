@@ -426,6 +426,24 @@ impl FnosClient {
         self.parse_all(&rows).await
     }
 
+    /// Films and series the server finds for `term`.
+    pub async fn search(&self, term: &str, limit: i32) -> Result<Vec<MediaItem>, Error> {
+        let list = self.get("/search/list", &[("q", term.to_owned())]).await?;
+        let rows: Vec<Value> = match &list {
+            // Nothing found.
+            Value::Null => Vec::new(),
+            list => list
+                .as_array()
+                .ok_or(Error::InvalidResponse(String::new()))?
+                .iter()
+                .filter(|r| matches!(r["type"].as_str(), Some("Movie" | "TV")))
+                .take(limit.clamp(1, 200) as usize)
+                .cloned()
+                .collect(),
+        };
+        self.parse_all(&rows).await
+    }
+
     async fn all_pages(
         &self,
         path: &str,

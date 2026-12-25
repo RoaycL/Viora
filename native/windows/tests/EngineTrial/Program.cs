@@ -97,6 +97,8 @@ _ = Task.Run(async () =>
         else if (path == "/emby/Users/u1/Items/Resume")
             reply = new { Items = new[] { new { Id = "m1", Name = "Movie", Type = "Movie", ProductionYear = 2020, ImageTags = new { Primary = "t1" },
                 BackdropImageTags = new[] { "b1" }, UserData = new { PlaybackPositionTicks = 600_000_000L, Played = false } } }, TotalRecordCount = 1 };
+        else if (path == "/emby/Users/u1/Items" && ctx.Request.QueryString["SearchTerm"] is not null)
+            reply = new { Items = Array.Empty<object>(), TotalRecordCount = 0 };
         else if (path == "/emby/Users/u1/Items")
             reply = new
             {
@@ -152,6 +154,9 @@ _ = Task.Run(async () =>
         else if (token != "tok-2") status = 401;
         else if (path == "/emby/Users/u2/Views")
             reply = new { Items = new[] { new { Id = "libB", Name = "纪录片", CollectionType = "movies" } }, TotalRecordCount = 1 };
+        else if (path == "/emby/Users/u2/Items" && ctx.Request.QueryString["SearchTerm"] is { } term)
+            reply = new { Items = "Planet Earth".Contains(term, StringComparison.OrdinalIgnoreCase)
+                ? new object[] { new { Id = "b1", Name = "Planet Earth", Type = "Movie", ProductionYear = 2006 } } : [], TotalRecordCount = 1 };
         else if (path == "/emby/Users/u2/Items")
             reply = new { Items = new object[] { new { Id = "b1", Name = "Planet Earth", Type = "Movie", ProductionYear = 2006 } }, TotalRecordCount = 1 };
         else status = 404;
@@ -364,6 +369,9 @@ try
         Check(trial.RecentSearches().SequenceEqual(["ONE", "two"]), "recent searches, each once");
         var found = await trial.SearchEverywhere("planet");
         Check(found is [{ Copies: [var copy] }] && copy.ServerId == b.Id, "search names the server of each copy");
+        await trial.SetIndexed(b.Id, false);
+        Check(await trial.SearchEverywhere("earth") is [{ Copies: [{ Item.Id: "b1" }] }] && (await trial.SearchEverywhere("e")).All(t => t.Copies[0].ServerId == a.Id), "a server without an index is asked itself, but not for one letter");
+        await trial.SetIndexed(b.Id, true);
         var arrivals = await trial.RecentlyAdded();
         Check(arrivals.Select(o => o.ServerId).ToHashSet().SetEquals([a.Id, b.Id]), "最近入库 comes from every server");
         Check(await trial.ContinueWatching() is [{ Item.Id: "m1" } going] && going.ServerId == a.Id, "继续观看 goes on without the server that failed");

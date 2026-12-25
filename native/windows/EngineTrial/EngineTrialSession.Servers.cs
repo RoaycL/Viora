@@ -219,21 +219,78 @@ internal sealed partial class EngineTrialSession
         return (resume, played, feed.Missed);
     }
 
+    private const int LiveLimit = 20, RenamedLimit = 10;
+    private static readonly TimeSpan LiveTimeout = TimeSpan.FromSeconds(5);
+
     /// <summary>
-    /// Titles by name, pinyin or initials on every server, through the local indexes. What is indexed already
-    /// shows at once through <paramref name="partial"/>.
+    /// Titles by name, pinyin or initials on every server (lib/features/search/search_page.dart). What the local
+    /// indexes know shows at once through <paramref name="partial"/>; then each server is asked itself, which finds
+    /// what is not indexed, and TMDB for the other names of a title.
     /// </summary>
     public async Task<IReadOnlyList<AggregatedTitle>> SearchEverywhere(string query, Action<IReadOnlyList<AggregatedTitle>>? partial = null)
     {
         if (!await Ready()) throw new FormException("还没有登录媒体服务器，到「资源库」添加一台");
-        var visible = VisibleServers().Select(r => r.Id).ToHashSet();
-        IReadOnlyList<AggregatedTitle> Find(Func<string, bool> known) => _store.SearchIndex(query, SearchLimit)
-            .Select(t => new AggregatedTitle(t.Copies.Where(c => visible.Contains(c.ServerId) && known(c.ServerId)).ToArray()))
-            .Where(t => t.Copies.Length > 0).ToList();
-        await EnsureIndex();
-        partial?.Invoke(Find(id => AccountOf(id) is not null));
-        await PrepareOtherServers(all: true);
-        return Find(id => AccountOf(id) is not null);
+        var servers = VisibleServers().ToArray();
+        var visible = servers.Select(r => r.Id).ToHashSet();
+        ServerItem[] Indexed() => _store.SearchIndex(query, SearchLimit).SelectMany(t => t.Copies).Where(c => visible.Contains(c.ServerId)).ToArray();
+        var local = Indexed();
+        ServerItem[] renamed = [];
+        var live = new Dictionary<string, MediaItem[]>();
+        EngineException? failure = null;
+        // A server that is not signed in can't show or play what it has.
+        AggregatedTitle[] All() => VioraEngineMethods.GroupTitles(local.Concat(renamed).Concat(servers.Where(r => live.ContainsKey(r.Id)).SelectMany(r => live[r.Id].Select(i => new ServerItem(r.Id, i))))
+            .Where(c => AccountOf(c.ServerId) is not null).ToArray());
+        partial?.Invoke(All());
+
+        async Task<T?> InTime<T>(Task<T> asking) where T : class
+        {
+            try { if (await Task.WhenAny(asking, Task.Delay(LiveTimeout)) == asking) return await asking; }
+            catch (EngineException) { return null; }
+            _ = asking.ContinueWith(t => _ = t.Exception, TaskScheduler.Default);
+            return null;
+        }
+        async Task Ask(ServerRecord record)
+        {
+            if (AccountOf(record.Id) is { } account && await InTime(account.Search(query, LiveLimit)) is { } found) live[record.Id] = found;
+        }
+        async Task Rename()
+        {
+            var cards = await InTime(Tmdb(t => t.Search(query))) ?? [];
+            renamed = cards.Take(RenamedLimit).SelectMany(c => _store.IndexByTmdb(c.IsTv ? ItemKind.Series : ItemKind.Movie, c.Id.ToString(System.Globalization.CultureInfo.InvariantCulture), null))
+                .Where(c => visible.Contains(c.ServerId)).ToArray();
+        }
+        async Task Refresh()
+        {
+            await EnsureIndex();
+            local = Indexed();
+            partial?.Invoke(All());
+            await PrepareOtherServers(all: true);
+            local = Indexed();
+        }
+        // One letter matches half a library: only the indexes answer that.
+        var worth = new System.Globalization.StringInfo(query.Trim()).LengthInTextElements >= 2;
+        var asked = new List<Task> { Refresh() };
+        if (worth)
+        {
+            if (TmdbOn) asked.Add(Rename());
+            asked.AddRange(servers.Select(async record =>
+            {
+                if (AccountOf(record.Id) is null) await SignInOthers([record]);
+                await Ask(record);
+            }));
+        }
+        for (var left = asked; left.Count > 0;)
+        {
+            var one = await Task.WhenAny(left);
+            left.Remove(one);
+            try { await one; }
+            catch (EngineException e) { failure = e; }
+            if (left.Count > 0) partial?.Invoke(All());
+        }
+        var found = All();
+        if (found.Length == 0 && failure is not null) throw failure;
+        SearchMissed = SearchMissed.Concat(servers.Where(r => AccountOf(r.Id) is null).Select(NameOf)).Distinct().ToArray();
+        return found;
     }
 
     // ---- one server: speed test, line, sign-in, index, place ----

@@ -230,6 +230,18 @@ impl ServerAccount {
         traced(name, "favorites", result).map(|v| self.kids(v))
     }
 
+    /// Films and series the server itself finds by name: for what the local
+    /// index doesn't have (switched off, or not read yet).
+    pub async fn search(&self, query: String, limit: i32) -> Result<Vec<MediaItem>, Error> {
+        limit_arg(limit)?;
+        let term = query.trim();
+        if term.is_empty() {
+            return Ok(vec![]);
+        }
+        dispatch!(&*self.client.read().await, "search", c => c.search(term, limit).await)
+            .map(|v| self.kids(v))
+    }
+
     pub async fn item(&self, id: String) -> Result<MediaItem, Error> {
         id_arg("id", &id)?;
         dispatch!(&*self.client.read().await, "item", c => c.item(&id).await)

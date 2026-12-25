@@ -52,6 +52,10 @@ private const val HISTORY_LIMIT = 60
 private const val CONTINUE_LIMIT = 40
 private const val LATEST_LIMIT = 24
 private const val SEARCH_LIMIT = 100
+/** What one server is asked for, and how long it may take. */
+private const val LIVE_LIMIT = 20
+private const val LIVE_TIMEOUT_MS = 5_000L
+private const val RENAMED_LIMIT = 10
 private const val WATCHED_ON = "local.watched_on"
 private const val LAST_SERVERS_KEPT = 500
 private const val MARKS = "player.manualSegments"
@@ -144,18 +148,45 @@ internal suspend fun EngineBrowser.history(partial: (suspend (History) -> Unit)?
 }
 
 /**
- * Titles by name, pinyin or initials on every server, through the local indexes. What is indexed
- * already shows at once through [partial]. Also names the servers that can't be reached.
+ * Titles by name, pinyin or initials on every server (lib/features/search/search_page.dart). What the
+ * local indexes know shows at once through [partial]; then each server is asked itself, which finds
+ * what is not indexed, and TMDB for the other names of a title. Also names the servers that can't be reached.
  */
-internal suspend fun EngineBrowser.search(query: String, partial: (suspend (List<AggregatedTitle>) -> Unit)? = null): Pair<List<AggregatedTitle>, List<String>> {
-    suspend fun find() = withContext(Dispatchers.IO) {
-        val visible = visibleServers().map { it.id }.toSet()
-        store.searchIndex(query, SEARCH_LIMIT.toUInt()).map { t -> AggregatedTitle(t.copies.filter { it.serverId in visible }) }.filter { it.copies.isNotEmpty() }
+internal suspend fun EngineBrowser.search(query: String, partial: (suspend (List<AggregatedTitle>) -> Unit)? = null): Pair<List<AggregatedTitle>, List<String>> = coroutineScope {
+    val servers = visibleServers()
+    if (servers.isEmpty()) throw FormException("还没有登录媒体服务器，到「资源库」添加一台")
+    val visible = servers.map { it.id }.toSet()
+    suspend fun indexed() = withContext(Dispatchers.IO) { store.searchIndex(query, SEARCH_LIMIT.toUInt()).flatMap { it.copies }.filter { it.serverId in visible } }
+    var local = indexed()
+    val live = ConcurrentHashMap<String, List<ServerItem>>()
+    var renamed = emptyList<ServerItem>()
+    val silent = ConcurrentHashMap.newKeySet<String>()
+    fun all() = groupTitles(local + renamed + servers.flatMap { live[it.id].orEmpty() })
+    partial?.invoke(all())
+    // One letter matches half a library: only the indexes answer that.
+    val worth = query.trim().let { it.codePointCount(0, it.length) } >= 2
+    val asked = buildList {
+        if (worth) for (record in servers) add(async {
+            val account = withTimeoutOrNull(SIDE_TIMEOUT_MS) { open(record.id) }
+            if (account == null) silent += nameOf(record)
+            else live[record.id] = withTimeoutOrNull(LIVE_TIMEOUT_MS) { quietly { account.search(query, LIVE_LIMIT) } }.orEmpty().map { ServerItem(record.id, it) }
+        })
+        if (worth && tmdbOn) add(async {
+            val cards = withTimeoutOrNull(LIVE_TIMEOUT_MS) { quietly { tmdb { it.search(query) } } }.orEmpty()
+            renamed = withContext(Dispatchers.IO) {
+                cards.take(RENAMED_LIMIT).flatMap { store.indexByTmdb(if (it.isTv) ItemKind.SERIES else ItemKind.MOVIE, it.id.toString(), null) }.filter { it.serverId in visible }
+            }
+        })
+        add(async {
+            silent += withContext(Dispatchers.IO) { prepareServers(all = true) }
+            local = indexed()
+        })
     }
-    if (visibleServers().isEmpty()) throw FormException("还没有登录媒体服务器，到「资源库」添加一台")
-    partial?.invoke(find())
-    val missed = withContext(Dispatchers.IO) { prepareServers(all = true) }
-    return find() to missed
+    for (one in asked) {
+        one.await()
+        if (partial != null && asked.any { !it.isCompleted }) partial(all())
+    }
+    all() to servers.map(::nameOf).filter { it in silent }.distinct()
 }
 
 // ---- 最近搜索 ----

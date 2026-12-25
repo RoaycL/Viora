@@ -397,6 +397,20 @@ impl EmbyClient {
         Ok(items)
     }
 
+    /// Films and series whose name the server finds for `term`.
+    pub async fn search(&self, term: &str, limit: i32) -> Result<Vec<MediaItem>, Error> {
+        let path = format!("/Users/{}/Items", encode(self.user_id()?));
+        let mut query = vec![
+            ("Recursive", "true".to_owned()),
+            ("IncludeItemTypes", "Movie,Series".to_owned()),
+            ("SearchTerm", term.to_owned()),
+            ("Limit", limit.clamp(1, 200).to_string()),
+            ("Fields", self.fields()),
+        ];
+        query.extend(Self::image_query());
+        Ok(self.item_list(&path, &query).await?.0)
+    }
+
     /// Every favorite film and series, complete or an error: a list cut
     /// short (total changed, a repeated item) must not replace a good one.
     pub async fn favorites(&self) -> Result<Vec<MediaItem>, Error> {

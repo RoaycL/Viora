@@ -315,6 +315,9 @@ class EngineBrowserTest {
                 !auth.contains("tok-b") -> 401 to "{}"
                 path == "/Users/u2/Views" ->
                     200 to """{"Items":[{"Id":"libB","Name":"纪录片","CollectionType":"movies"}],"TotalRecordCount":1}"""
+                path == "/Users/u2/Items" && exchange.requestURI.query.orEmpty().contains("SearchTerm=") ->
+                    if (exchange.requestURI.query.contains("SearchTerm=脉动")) 200 to """{"Items":[{"Id":"b1","Name":"地球脉动","Type":"Movie","ProductionYear":2006}],"TotalRecordCount":1}"""
+                    else 200 to """{"Items":[],"TotalRecordCount":0}"""
                 // The library read and the incremental index read get the same two titles.
                 path == "/Users/u2/Items" ->
                     200 to """{"Items":[{"Id":"b1","Name":"地球脉动","Type":"Movie","ProductionYear":2006,"ImageTags":{"Primary":"tb"}},
@@ -350,6 +353,11 @@ class EngineBrowserTest {
                 assertTrue(browser.picture(found.first.single().copies.single(), 300)!!.url.startsWith(otherAddress))
                 // On both: one title with two copies.
                 assertEquals(listOf(setOf(first to "m1", second to "b2")), ids(browser.search("流浪地球")))
+                // Without its index a server is still asked itself.
+                browser.setIndexed(second, false)
+                assertTrue(browser.search("dqmd").first.isEmpty())
+                assertEquals(listOf(setOf(second to "b1")), ids(browser.search("脉动")))
+                browser.setIndexed(second, true)
                 // Every version on every server; the one watched last comes first.
                 val movie = browser.items().first { it.id == "m1" }
                 val everywhere = browser.sourcesEverywhere(ServerItem(first, movie))

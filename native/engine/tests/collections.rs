@@ -111,3 +111,50 @@ async fn plex_recently_played_merges_sections_by_last_view() {
     assert_eq!(ids, vec!["20", "10"]);
     assert!(account.favorites().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn emby_search_asks_the_server_for_films_and_series() {
+    let (base, seen) = serve(Box::new(|_| {
+        (
+            200,
+            json!({"Items": [item("m")], "TotalRecordCount": 1}).to_string(),
+        )
+    }));
+    let account = emby(base).await;
+    assert_eq!(account.search(" 流浪 ".into(), 20).await.unwrap().len(), 1);
+    assert!(account.search("  ".into(), 20).await.unwrap().is_empty());
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(query(&seen[0].target, "Limit").as_deref(), Some("20"));
+    assert_eq!(
+        query(&seen[0].target, "IncludeItemTypes").as_deref(),
+        Some("Movie,Series")
+    );
+    assert!(query(&seen[0].target, "SearchTerm").is_some());
+}
+
+#[tokio::test]
+async fn plex_search_reads_every_section_by_title() {
+    let (base, seen) = serve(Box::new(|s| {
+        let c = |v: serde_json::Value| (200, json!({ "MediaContainer": v }).to_string());
+        match s.target.split('?').next().unwrap() {
+            "/library/sections" => c(json!({"Directory": [
+                {"key": "1", "type": "movie", "title": "M"}, {"key": "2", "type": "show", "title": "S"}]})),
+            "/library/sections/1/all" => c(json!({"Metadata": [
+                {"ratingKey": "10", "type": "movie", "title": "Film"}]})),
+            "/library/sections/2/all" => c(json!({"Metadata": [
+                {"ratingKey": "20", "type": "show", "title": "Show"}]})),
+            _ => (404, "{}".into()),
+        }
+    }));
+    let account = ServerAccount::new(ServerKind::Plex, base, "me".into(), identity()).unwrap();
+    account.restore("u".into(), "tok".into()).await.unwrap();
+    let found = account.search("o".into(), 20).await.unwrap();
+    assert_eq!(
+        found.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+        ["10", "20"]
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(query(&seen[1].target, "title").as_deref(), Some("o"));
+    assert_eq!(query(&seen[2].target, "type").as_deref(), Some("2"));
+}

@@ -451,6 +451,26 @@ impl PlexClient {
             .collect())
     }
 
+    /// Films and series whose title contains `term`, from every section.
+    pub async fn search(&self, term: &str, limit: i32) -> Result<Vec<MediaItem>, Error> {
+        let limit = limit.clamp(1, 200);
+        let mut found = Vec::new();
+        for section in self.sections().await? {
+            let path = format!("/library/sections/{}/all", encode(&section.key));
+            let query = [
+                ("type", if section.movies { "1" } else { "2" }.to_owned()),
+                ("title", term.to_owned()),
+                ("includeGuids", "1".to_owned()),
+                ("X-Plex-Container-Start", "0".to_owned()),
+                ("X-Plex-Container-Size", limit.to_string()),
+            ];
+            let c = self.container(&path, &query).await?;
+            found.extend(metadata(&c).into_iter().filter_map(parse_item));
+        }
+        found.truncate(limit as usize);
+        Ok(found)
+    }
+
     /// Recently added; episodes and seasons are shown as their series.
     pub async fn latest(
         &self,
