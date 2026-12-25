@@ -44,7 +44,11 @@ internal sealed partial class ShellWindow
         },
     };
     private static readonly SolidColorBrush ChromeBorder = Brush(ShellLayout.GlassBorder);
-    private static readonly SolidColorBrush RailOpen = Brush(ShellLayout.RailOpen);
+    /// <summary>Frosted: the open rail lies over the page.</summary>
+    private static readonly AcrylicBrush RailOpen = new()
+    {
+        TintColor = Brush(ShellLayout.RailOpen | 0xFF000000).Color, TintOpacity = 0.32, TintLuminosityOpacity = 0.2, FallbackColor = Brush(0xE61C1E25).Color,
+    };
     private static readonly SolidColorBrush RailSelected = Brush(ShellLayout.RailSelected);
     private static readonly SolidColorBrush RailIdleInk = Brush(ShellLayout.RailIdleInk);
     private static readonly SolidColorBrush RailFocusInk = Brush(ShellLayout.RailFocusInk);
@@ -57,6 +61,12 @@ internal sealed partial class ShellWindow
     private readonly Border _railShade = new() { IsHitTestVisible = false, Visibility = Visibility.Collapsed };
     private readonly StackPanel _pages = new();
     private readonly List<(ShellPage Page, Button Button, NavigationRow Visual)> _nav = [];
+    /// <summary>The mark at the top of the rail follows 桌面图标, like the taskbar's.</summary>
+    private void ShowLogo(bool light) => _logo.Background = new ImageBrush
+    {
+        ImageSource = new BitmapImage(new Uri($"ms-appx:///Assets/Images/{(light ? "app_icon_light" : "app_icon")}.png")),
+    };
+
     private readonly StackPanel _logoRow = new() { Orientation = Orientation.Horizontal };
     private readonly Grid _logoSlot = new();
     private readonly Border _logo = new() { HorizontalAlignment = HorizontalAlignment.Center };
@@ -111,10 +121,7 @@ internal sealed partial class ShellWindow
         var navGrid = new Grid();
         navGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         navGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        _logo.Background = new ImageBrush
-        {
-            ImageSource = new BitmapImage(new Uri("ms-appx:///Assets/Images/app_icon.png")),
-        };
+        ShowLogo(light: false);
         _logoSlot.Children.Add(_logo);
         _logoRow.Children.Add(_logoSlot);
         _logoRow.Children.Add(_logoWordmark);

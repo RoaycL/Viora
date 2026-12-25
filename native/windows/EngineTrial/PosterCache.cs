@@ -4,6 +4,7 @@
 // name. Four downloads at a time. No WinUI here (tested on Linux).
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
 using System.Net.Http;
 using System.Security.Cryptography;
@@ -17,7 +18,26 @@ namespace Viora.WinUI.EngineTrial;
 internal sealed class PosterCache(string dir, Func<MediaItem, uint, Task<PlaybackRequest?>> request)
 {
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
-    private readonly SemaphoreSlim _gate = new(4);
+    private readonly Stack<TaskCompletionSource> _waiting = new();
+    private int _free = 4;
+
+    /// <summary>Four at a time, and the last one asked for goes first: that is what the page now open shows.</summary>
+    private Task Enter()
+    {
+        lock (_waiting)
+        {
+            if (_free > 0) { _free--; return Task.CompletedTask; }
+            var turn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _waiting.Push(turn);
+            return turn.Task;
+        }
+    }
+
+    private void Leave()
+    {
+        lock (_waiting)
+            if (_waiting.TryPop(out var next)) next.SetResult(); else _free++;
+    }
     private readonly ConcurrentDictionary<string, Task<string?>> _loading = new();
 
     public static string Key(MediaItem item, uint width) =>
@@ -49,7 +69,7 @@ internal sealed class PosterCache(string dir, Func<MediaItem, uint, Task<Playbac
 
     private async Task<string?> Download(Func<Task<PlaybackRequest?>> source, string path)
     {
-        await _gate.WaitAsync();
+        await Enter();
         try
         {
             if (await source() is not { } req) return null;
@@ -71,7 +91,7 @@ internal sealed class PosterCache(string dir, Func<MediaItem, uint, Task<Playbac
         }
         finally
         {
-            _gate.Release();
+            Leave();
         }
     }
 }

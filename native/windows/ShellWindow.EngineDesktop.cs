@@ -97,6 +97,29 @@ internal sealed partial class ShellWindow
     {
         if (File.Exists(IconFile(tray: false))) AppWindow.SetIcon(IconFile(tray: false));
         if (_tray is not null) ShowTray();
+        ShowLogo(LightIcon);
+        if (!Watched) ApplyShortcuts();
+    }
+
+    /// <summary>
+    /// The shortcuts to this program get the same icon. A new version of the program is a reason to do it again:
+    /// installing puts the program's own icon back. Shortcuts to anything else, such as another Viora, stay as they are.
+    /// </summary>
+    private void ApplyShortcuts()
+    {
+        const string Done = "shortcut_icon";
+        if (Environment.ProcessPath is not { } exe) return;
+        var light = LightIcon;
+        var was = Engine.LocalText(Done);
+        if (!light && string.IsNullOrEmpty(was)) return;
+        try
+        {
+            var stamp = $"{exe}|{File.GetLastWriteTimeUtc(exe).Ticks}";
+            if (light && was == stamp) return;
+            Shortcuts.SetIcon(exe, light ? IconFile(tray: false) : exe);
+            Engine.SetLocalText(Done, light ? stamp : "");
+        }
+        catch (Exception e) when (e is COMException or IOException or UnauthorizedAccessException) { AppLog.Write($"shortcut icon: {e.GetType().Name}"); }
     }
 
     private async Task LookForUpdate()
