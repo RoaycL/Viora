@@ -32,12 +32,14 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.text.TextOutput
+import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -161,14 +163,24 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
     }
 
     /** What may be read ahead lives in the Java heap: at most a quarter of it, and less on a small box. */
-    private fun buffer(): DefaultLoadControl {
+    private fun buffer(): LoadControl {
         val manager = activity.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val memory = ActivityManager.MemoryInfo().also(manager::getMemoryInfo)
         val small = manager.isLowRamDevice || memory.totalMem in 1..(2560L shl 20)
         val bytes = (options.bufferMb.toLong() shl 20).coerceAtMost(Runtime.getRuntime().maxMemory() / 4)
             .let { if (small) it.coerceAtMost(96L shl 20) else it }.coerceIn(32L shl 20, Int.MAX_VALUE.toLong())
-        return DefaultLoadControl.Builder().setBufferDurationsMs(15_000, 600_000, 1_000, 2_500)
-            .setTargetBufferBytes(bytes.toInt()).setPrioritizeTimeOverSizeThresholds(false).build()
+        return Buffer(bytes.toInt())
+    }
+
+    /**
+     * 15 s to 10 min ahead within [bytes]. A subtitle turned on while playing has nothing buffered yet; with the
+     * memory full of film it would wait for seconds until some is used up, so a second ahead is always allowed.
+     */
+    private class Buffer(bytes: Int) : DefaultLoadControl(
+        DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE), 15_000, 15_000, 600_000, 600_000, 1_000, 1_000, 2_500, 2_500,
+        bytes, false, false, 0, false,
+    ) {
+        override fun shouldContinueLoading(parameters: LoadControl.Parameters) = super.shouldContinueLoading(parameters) || parameters.bufferedDurationUs < 1_000_000
     }
 
     fun open(playback: EngineBrowser.Playback, startMs: Long, paused: Boolean = false) {
