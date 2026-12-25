@@ -37,6 +37,7 @@ internal sealed partial class ShellWindow
             MpvTrace.Write("page built");
         }
         page.Open(stream);
+        HoldDownloads(true);
     }
 
     /// <summary>The caption buttons come and go with the player's controls; the small window has neither them nor the drag strip.</summary>
@@ -55,6 +56,8 @@ internal sealed partial class ShellWindow
         _mpvPage = null;
         _root.Children.Remove(page);
         if (_exiting) return;
+        HoldDownloads(false);
+        (_enginePage as EngineListPage)?.Return();
         FocusContent(FocusState.Programmatic);
         TopDetail?.Refresh();
     }

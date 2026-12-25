@@ -53,13 +53,27 @@ internal sealed partial class ShellWindow
                 await Shot("2-library", 3);
                 var record = Engine.Servers().First();
                 var libraries = await Engine.OpenServer(record.Id) ?? [];
-                GoDeeper(ShowEngineLibrary);
-                ShowEngineServer(record, libraries);
+                if (_enginePage is LibraryPage cards)
+                {
+                    cards.ShotMenu();
+                    await Shot("2b-library-menu", 2);
+                    cards.Dismiss();
+                    cards.ShotAsk();
+                    await Shot("2c-library-remove", 2);
+                    cards.Dismiss();
+                }
+                EditServer(null);
+                await Shot("2d-server-add", 3);
+                EngineBack();
+                EditServer(record.Id);
+                await Shot("2e-server-edit", 3);
+                EngineBack();
+                Go(new ServerPage(this, record.Id), deeper: true);
                 await Shot("3-server", 10);
                 var library = libraries.FirstOrDefault(l => l.Name.Length > 0);
                 if (library is not null)
                 {
-                    await OpenEngineLibrary(library);
+                    Go(new WallPage(this, record.Id, library), deeper: true);
                     await Shot("4-library-grid", 8);
                     var items = await Engine.Items(library.Id);
                     if (items.FirstOrDefault() is { } item)
@@ -119,8 +133,9 @@ internal sealed partial class ShellWindow
                 SelectPage(ShellPage.Favorites);
                 await Shot("7-favorites", 6);
                 SelectPage(ShellPage.Search);
-                await RunSearch("the");
-                await Shot("8-search", 6);
+                await Shot("8-search-start", 3);
+                (_enginePage as SearchPage)?.Run("the");
+                await Shot("8-search", 8);
                 SelectPage(ShellPage.Downloads);
                 await Shot("8b-downloads", 3);
                 SelectPage(ShellPage.Settings);

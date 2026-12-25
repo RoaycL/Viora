@@ -461,6 +461,23 @@ internal sealed partial class EngineTrialSession
 
     public void ForgetSearches() => _store.SetSetting(RecentKey, null);
 
+    /// <summary>Goes on with a stopped download from its own server.</summary>
+    public async Task ResumeAnywhere(DownloadEntry entry, string dir)
+    {
+        if (_store.Server(entry.ServerId) is not { } record) throw new FormException("服务器已删除，无法继续下载");
+        if (AccountOf(entry.ServerId) is null && !await ReadyFor(record)) throw new FormException("连不上这个下载所在的服务器");
+        await Downloads(dir).Resume(entry.Id, await On(entry.ServerId).StreamRequest(entry.Source, null));
+    }
+
+    /// <summary>Downloads to list, newest first: of the account now used on each server, and what kids mode allows.</summary>
+    public IReadOnlyList<DownloadEntry> DownloadsShown(string dir)
+    {
+        var kids = Settings.Parental().Enabled;
+        var visible = VisibleServers().Select(r => r.Id).ToHashSet();
+        return Downloads(dir).Entries().Where(e => _store.Server(e.ServerId) is null ? !kids : visible.Contains(e.ServerId) && ScopeOf(e.ServerId) == e.Account)
+            .OrderByDescending(e => e.AddedMs).ToList();
+    }
+
     // ---- a server's own page ----
 
     /// <summary>One server's libraries, without making it the current one.</summary>

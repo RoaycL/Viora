@@ -1,121 +1,213 @@
 #if VIORA_ENGINE
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using uniffi.viora_engine;
 using Viora.WinUI.EngineTrial;
+using Viora.WinUI.Mpv;
 
 namespace Viora.WinUI;
 
-// 下载, as the stable page: title, then one row per title with its state; click plays a finished
-// one (no network) or pauses / resumes, right click deletes. The list follows the engine's downloader.
+// 下载 (lib/features/downloads/downloads_page.dart): speed limit and pausing while something plays, then one
+// block per title with its state and buttons. The list follows the engine's downloader.
 internal sealed partial class ShellWindow
 {
     private sealed class DownloadsChanged(ShellWindow shell) : DownloadListener
     {
-        public void Changed() => shell.DispatcherQueue.TryEnqueue(() =>
+        private int _waiting;
+
+        public void Changed()
         {
-            if (shell._selected == ShellPage.Downloads && shell._enginePage is not null && shell._engineBack.Count == 0) shell.ShowEngineDownloads();
-        });
+            // The downloader speaks from its own threads, many times a second.
+            if (System.Threading.Interlocked.Exchange(ref _waiting, 1) == 1) return;
+            shell.DispatcherQueue.TryEnqueue(() =>
+            {
+                System.Threading.Volatile.Write(ref _waiting, 0);
+                if (!shell._exiting) (shell._enginePage as DownloadsPage)?.Draw();
+            });
+        }
     }
 
     private DownloadsChanged? _downloadsChanged;
 
-    private void ShowEngineDownloads()
+    private Downloads EngineDownloads
     {
-        System.IO.Directory.CreateDirectory(EngineTrialWindow.DownloadDir);
-        var downloads = Engine.Downloads(EngineTrialWindow.DownloadDir);
-        downloads.SetListener(_downloadsChanged ??= new DownloadsChanged(this));
-        var entries = downloads.Entries();
-        var column = new StackPanel { Spacing = 16 };
-        var header = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 24, Margin = new Thickness(0, 0, 0, 24) };
-        header.Children.Add(Heading("下载"));
-        header.Children.Add(Muted(entries.Length == 0 ? "" : $"{entries.Length} 项"));
-        column.Children.Add(header);
-        var note = Muted("", 18);
-        if (entries.Length == 0)
+        get
         {
-            column.Children.Add(new TextBlock { Text = "还没有下载", FontFamily = ChromeBold, FontSize = 32, Foreground = White, Margin = new Thickness(0, 60, 0, 0) });
-            column.Children.Add(Muted("下载好的电影和剧集会列在这里，播放不走网络。在详情页点「下载」。"));
+            System.IO.Directory.CreateDirectory(EngineTrialWindow.DownloadDir);
+            var downloads = Engine.Downloads(EngineTrialWindow.DownloadDir);
+            if (_downloadsChanged is null) downloads.SetListener(_downloadsChanged = new DownloadsChanged(this));
+            return downloads;
         }
-        Button? first = null;
-        foreach (var entry in entries)
-        {
-            var row = DownloadRow(entry, note);
-            first ??= row;
-            column.Children.Add(row);
-        }
-        column.Children.Add(note);
-        column.Children.Add(Muted("单击：播放已下载的，或暂停 / 继续 · 右键：删除", 16));
-        MountEnginePage(column);
-        if (first is not null) FocusOnLoad(first);
     }
 
-    private Button DownloadRow(DownloadEntry entry, TextBlock note)
+    /// <summary>An open player holds the downloads back (unless that is switched off).</summary>
+    private async void HoldDownloads(bool playing)
     {
-        var image = new Image { Stretch = Microsoft.UI.Xaml.Media.Stretch.UniformToFill };
-        var art = new Border { Width = 80, Height = 120, CornerRadius = new CornerRadius(10), Background = Brush(0xFF172336), Child = image };
-        var text = new StackPanel { Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
-        text.Children.Add(new TextBlock { Text = EngineTrialSession.Caption(entry.Item), FontFamily = BodyFont, FontSize = 24, Foreground = White, TextTrimming = TextTrimming.CharacterEllipsis });
-        text.Children.Add(new TextBlock
-        {
-            Text = EngineTrialSession.DownloadCaption(entry), FontFamily = BodyFont, FontSize = 18, TextTrimming = TextTrimming.CharacterEllipsis,
-            Foreground = entry.State == DownloadState.Failed ? Brush(0xFFFF8A80) : Brush(0x8CFFFFFF),
-        });
-        var body = new Grid { ColumnSpacing = 24 };
-        body.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        body.ColumnDefinitions.Add(new ColumnDefinition());
-        body.Children.Add(art);
-        Grid.SetColumn(text, 1);
-        body.Children.Add(text);
-        var button = new Button
-        {
-            Content = body, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            Padding = new Thickness(16), CornerRadius = new CornerRadius(18), Background = Brush(0x14FFFFFF), BorderThickness = new Thickness(0),
-            MaxWidth = 1200,
-        };
-        button.GotFocus += (_, _) => button.Background = Brush(0x29FFFFFF);
-        button.LostFocus += (_, _) => button.Background = Brush(0x14FFFFFF);
-        button.Click += async (_, _) =>
-        {
-            try
-            {
-                var downloads = Engine.Downloads(EngineTrialWindow.DownloadDir);
-                switch (entry.State)
-                {
-                    case DownloadState.Done:
-                        PlayOffline(entry);
-                        break;
-                    case DownloadState.Downloading or DownloadState.Queued:
-                        downloads.Pause(entry.Id);
-                        break;
-                    default:
-                        await Engine.ResumeDownload(entry, EngineTrialWindow.DownloadDir);
-                        break;
-                }
-            }
-            catch (Exception e) { note.Text = EngineTrialSession.Describe(e); }
-        };
-        button.RightTapped += async (_, _) =>
-        {
-            if (_root.XamlRoot is not { } root) return;
-            var dialog = new ContentDialog
-            {
-                Title = "删除下载", Content = $"删除《{EngineTrialSession.Caption(entry.Item)}》和已下载的文件？",
-                PrimaryButtonText = "删除", CloseButtonText = "取消", XamlRoot = root,
-            };
-            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
-            Engine.Downloads(EngineTrialWindow.DownloadDir).Remove(entry.Id);
-            ShowEngineDownloads();
-        };
-        _ = Paint();
-        return button;
+        try { await EngineDownloads.SetPlaying(playing); }
+        catch (Exception e) when (e is EngineException or System.IO.IOException) { System.Diagnostics.Debug.WriteLine($"downloads: {e.GetType().Name}"); }
+    }
 
-        async Task Paint()
+    private void ShowEngineDownloads() => Go(new DownloadsPage(this));
+
+    private sealed class DownloadsPage(ShellWindow shell) : EngineListPage(bottom: 64)
+    {
+        /// <summary>One title's block; only what changed is drawn again, so a button is not swapped under the pointer.</summary>
+        private sealed class Block
         {
-            if (await EngineImages.File(entry.Item, 240) is { } path) image.Source = Bitmap(path, 240);
+            public required StackPanel View { get; init; }
+            public required TextBlock Status { get; init; }
+            public required Border Track { get; init; }
+            public required Border Bar { get; init; }
+            public required StackPanel Buttons { get; init; }
+            public string? Drawn { get; set; }
+        }
+
+        private static string Dir => EngineTrialWindow.DownloadDir;
+        private readonly Dictionary<string, Block> _blocks = [];
+        private readonly StackPanel _list = new() { Spacing = 28 };
+        private readonly TextBlock _note = Words("", 18, PlayerUi.TextTertiary), _held = Words("正在播放，下载已暂停，关掉播放页后自动继续", 18, Warn);
+        private StackPanel? _switches;
+        private string? _switchesDrawn;
+
+        private Downloads Queue => shell.EngineDownloads;
+
+        public override void Start()
+        {
+            var title = Title("下载");
+            AddMargin(title);
+            Column.Children.Add(title);
+            AddMargin(_note, 12);
+            Column.Children.Add(_note);
+            _switches = Section("switches", 24);
+            AddMargin(_held, 12);
+            Column.Children.Add(_held);
+            _list.Margin = new Thickness(0, 32, 0, 0);
+            Column.Children.Add(_list);
+            Draw();
+        }
+
+        private static string Limit(uint mb) => mb == 0 ? "不限" : $"{mb} MB/s";
+
+        private void DrawSwitches()
+        {
+            var limit = Queue.SpeedLimit();
+            var pauses = shell.Engine.PauseWhilePlaying;
+            if (_switchesDrawn == $"{limit} {pauses}") return;
+            _switchesDrawn = $"{limit} {pauses}";
+            Button? speed = null;
+            speed = Pill($"限速：{Limit(limit)}", PlayerIcons.Speed, () => OpenMenu("下载限速（单个连接、一次只下一个）", () => VioraEngineMethods.DownloadSpeedLimits()
+                .Select(v => new PlayerMenuItem($"{Limit(v)}{(v == Queue.SpeedLimit() ? "  ✓" : "")}", v == 0 ? PlayerIcons.AllInclusive : PlayerIcons.Speed, () =>
+                {
+                    shell.Engine.SetSpeedLimit(v, Dir);
+                    Draw();
+                }) { ClosesAll = true }).ToList(), speed!));
+            var pause = Pill(pauses ? "播放时暂停下载：开" : "播放时暂停下载：关", pauses ? PlayerIcons.PauseCircleOutline : PlayerIcons.Sync, async () =>
+            {
+                await shell.Engine.SetPauseWhilePlaying(!pauses, Dir);
+                Draw();
+            });
+            Set(_switches!, Buttons("switches", [("speed", speed), ("pause", pause)], toTop: true));
+        }
+
+        public void Draw()
+        {
+            if (_switches is null) return;
+            var entries = shell.Engine.DownloadsShown(Dir);
+            DrawSwitches();
+            _note.Text = entries.Count == 0 ? "在详情页按「下载」，没有网络时也能在这里看" : $"已下载 {entries.Count(e => e.State == DownloadState.Done)} 个 · 共 {entries.Count} 个";
+            _held.Visibility = Queue.WaitingForPlayback() ? Visibility.Visible : Visibility.Collapsed;
+
+            foreach (var gone in _blocks.Keys.Except(entries.Select(e => e.Id)).ToList())
+            {
+                Drop(gone, _blocks[gone].Buttons);
+                _list.Children.Remove(_blocks[gone].View);
+                _blocks.Remove(gone);
+            }
+            if (entries.Count == 0)
+            {
+                if (_list.Children.Count == 0) _list.Children.Add(Hint(PlayerIcons.DownloadForOffline, "还没有下载", "下载好的电影和剧集会列在这里，播放不走网络", 48));
+                return;
+            }
+            if (_blocks.Count == 0) _list.Children.Clear();
+            for (var i = 0; i < entries.Count; i++)
+            {
+                if (!_blocks.TryGetValue(entries[i].Id, out var block))
+                {
+                    _blocks[entries[i].Id] = block = NewBlock(entries[i]);
+                    _list.Children.Insert(i, block.View);
+                }
+                Fill(block, entries[i]);
+            }
+            Order(entries.Select(e => e.Id).Prepend("switches").ToArray());
+        }
+
+        private Block NewBlock(DownloadEntry e)
+        {
+            var item = e.Item;
+            var name = Words(string.Join("  ", new[] { item.SeriesName, PlayerRules.EpisodeCode(item), item.Name }.Where(s => !string.IsNullOrEmpty(s))), 22);
+            AddMargin(name);
+            var status = Words("", 18);
+            AddMargin(status, 6);
+            var bar = new Border { CornerRadius = new CornerRadius(3), Background = Brush(Accent), HorizontalAlignment = HorizontalAlignment.Left, Width = 0 };
+            var track = new Border { Width = 640, Height = 6, CornerRadius = new CornerRadius(3), Background = Brush(0x22FFFFFF), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(Leading, 10, 0, 0), Child = bar };
+            var buttons = new StackPanel { Margin = new Thickness(0, 14, 0, 0) };
+            return new Block { View = new StackPanel { Children = { name, status, track, buttons } }, Status = status, Track = track, Bar = bar, Buttons = buttons };
+        }
+
+        private void Fill(Block block, DownloadEntry e)
+        {
+            var size = PlayerRules.FileSize(e.Total ?? e.Received);
+            var part = e.Total is > 0 and var total ? Math.Clamp((double)e.Received / total, 0, 1) : (double?)null;
+            var status = e.State switch
+            {
+                DownloadState.Done => e.Played ? $"{size} · 已看完" : e.PositionMs > 0 ? $"{size} · 看到 {PlayerRules.Clock(e.PositionMs / 1000.0)}" : size,
+                DownloadState.Downloading => $"下载中 {(part is { } p ? $"{p * 100:0.0}%" : PlayerRules.FileSize(e.Received))} · {PlayerRules.FileSize(e.Received)} / {size}",
+                DownloadState.Queued => "等待下载",
+                DownloadState.Paused => $"已暂停 · {PlayerRules.FileSize(e.Received)} / {size}",
+                _ => $"下载失败：{e.Error ?? "未知错误"}",
+            };
+            block.Status.Text = $"{PlayerRules.Resolution(e.Source)} · {status}";
+            block.Status.Foreground = Brush(e.State == DownloadState.Failed ? Bad : PlayerUi.TextTertiary);
+            block.Track.Visibility = e.State != DownloadState.Done && part is not null ? Visibility.Visible : Visibility.Collapsed;
+            block.Bar.Width = 640 * (part ?? 0);
+
+            var goes = e.PositionMs > 0 && !e.Played;
+            var drawn = $"{e.State} {goes}";
+            if (block.Drawn == drawn) return;
+            block.Drawn = drawn;
+            var id = e.Id;
+            // The newest state counts when the button is pressed, not the one drawn with it.
+            void Now(Action<DownloadEntry> act) { if (Queue.Entries().FirstOrDefault(x => x.Id == id) is { } now) act(now); }
+            var main = e.State switch
+            {
+                DownloadState.Done => Pill(goes ? "继续播放" : "播放", PlayerIcons.PlayArrow, () => Now(shell.PlayOffline)),
+                DownloadState.Downloading or DownloadState.Queued => Pill("暂停", PlayerIcons.Pause, () => { Queue.Pause(id); Draw(); }),
+                DownloadState.Paused => Pill("继续下载", PlayerIcons.Download, () => Now(x => _ = Resume(x))),
+                _ => Pill("重试", PlayerIcons.Refresh, () => Now(x => _ = Resume(x))),
+            };
+            var delete = Round(e.State == DownloadState.Done ? "删除下载的文件" : "取消下载", PlayerIcons.DeleteOutline, () => _ = Remove(id));
+            Put(Buttons(id, [("main", main), ("delete", delete)]), block.Buttons);
+        }
+
+        private async Task Resume(DownloadEntry e)
+        {
+            try { await shell.Engine.ResumeAnywhere(e, Dir); }
+            catch (Exception failure) when (failure is not OutOfMemoryException) { shell.SayOnHome(EngineTrialSession.Describe(failure)); }
+            if (shell.Showing(this)) Draw();
+        }
+
+        private async Task Remove(string id)
+        {
+            if (Queue.Entries().FirstOrDefault(e => e.Id == id) is not { } entry) return;
+            // A finished file is gone for good; one still on its way starts again with a click.
+            if (entry.State == DownloadState.Done && !await Ask("删除下载的文件？", $"《{EngineTrialSession.Caption(entry.Item)}》会从这台电脑上删除，要看的话得重新下载。", "删除", PlayerIcons.DeleteForever, dangerous: true)) return;
+            try { Queue.Remove(id); }
+            catch (EngineException e) { shell.SayOnHome(EngineTrialSession.Describe(e)); }
+            Draw();
         }
     }
 
@@ -125,15 +217,6 @@ internal sealed partial class ShellWindow
         var playback = EngineTrialSession.Offline(entry);
         OpenServerPlayer(new ServerStream(new Uri(playback.Url), playback.Title, playback.StartMs,
             (_, _) => Task.CompletedTask, _ => Task.CompletedTask, null));
-    }
-
-    /// <summary>详情 → 下载: the first version, into the downloads folder.</summary>
-    private async Task<string> DownloadOnEngine(MediaItem item)
-    {
-        var info = await Engine.Versions(item);
-        System.IO.Directory.CreateDirectory(EngineTrialWindow.DownloadDir);
-        await Engine.Download(item, info, info.Sources[0], EngineTrialWindow.DownloadDir);
-        return "已加入下载，在「下载」里看进度";
     }
 }
 #endif

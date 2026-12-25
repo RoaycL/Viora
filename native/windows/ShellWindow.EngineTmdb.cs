@@ -8,126 +8,63 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using uniffi.viora_engine;
 using Viora.WinUI.EngineTrial;
+using Viora.WinUI.Mpv;
 
 namespace Viora.WinUI;
 
-// TMDB rows on the detail page, and a person's work or a network's shows as a poster grid;
-// titles on this server open their detail.
+// A person's work or a network's shows, as a poster wall.
 internal sealed partial class ShellWindow
 {
-    private static FrameworkElement TmdbRow(string heading, IEnumerable<Button> buttons)
+    /// <summary>TMDB titles as a poster wall over the current page; Esc comes back.</summary>
+    private void ShowEngineCards(string title, string subtitle, Func<Task<List<HomeTile>>> read) => Over(new TitlesPage(this, title, subtitle, read));
+
+    private sealed class TitlesPage(ShellWindow shell, string title, string subtitle, Func<Task<List<HomeTile>>> read) : EngineListPage
     {
-        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 24 };
-        foreach (var button in buttons) row.Children.Add(button);
-        return new StackPanel
+        private StackPanel? _body;
+        private TextBlock? _note;
+
+        public override void Start()
         {
-            Spacing = 16,
-            Children =
+            (var head, _note) = Header(title, subtitle, 20, 24);
+            Column.Children.Add(head);
+            _body = Section("titles", 12);
+            _ = Fill();
+        }
+
+        private async Task Fill()
+        {
+            _body!.Children.Clear();
+            _body.Children.Add(Waiting(MediaCardShape.Poster, 3));
+            try
             {
-                new TextBlock { Text = heading, FontFamily = BodyFont, FontSize = 28, FontWeight = new() { Weight = 700 }, Foreground = Brush(0xEBFFFFFF) },
-                new ScrollViewer
+                var tiles = await read();
+                if (!shell.Showing(this)) return;
+                _note!.Text = $"{subtitle} · {tiles.Count} 部";
+                if (tiles.Count == 0)
                 {
-                    Content = row, HorizontalScrollMode = ScrollMode.Enabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
-                    VerticalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled, IsTabStop = false,
-                    Padding = new Thickness(0, 8, 0, 8),
-                },
-            },
-        };
-    }
-
-    private Button PersonButton(TmdbPerson person)
-    {
-        var image = new Image { Stretch = Stretch.UniformToFill };
-        var art = new Border { Width = 160, Height = 160, CornerRadius = new CornerRadius(80), Background = Brush(0xFF1F2433), Child = image };
-        var body = new StackPanel { Spacing = 6, Width = 180 };
-        body.Children.Add(art);
-        art.HorizontalAlignment = HorizontalAlignment.Center;
-        body.Children.Add(new TextBlock
-        {
-            Text = person.Name, FontFamily = BodyFont, FontSize = 20, Foreground = Brush(0xE0FFFFFF), Margin = new Thickness(0, 6, 0, 0),
-            HorizontalAlignment = HorizontalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis,
-        });
-        if (!string.IsNullOrEmpty(person.Role))
-            body.Children.Add(new TextBlock
-            {
-                Text = person.Role, FontFamily = BodyFont, FontSize = 16, Foreground = Brush(0x8CFFFFFF),
-                HorizontalAlignment = HorizontalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis,
-            });
-        var button = CardButton(body, art);
-        button.Click += (_, _) => ShowEngineCards(person.Name, "参与的作品", () => Engine.PersonCredits(person.Id));
-        if (person.ProfilePath is { Length: > 0 } path) _ = TmdbPicture(image, path, "w185", 185);
-        return button;
-    }
-
-    private static Button CardButton(UIElement body, Border art)
-    {
-        var button = new Button
-        {
-            Content = body, Padding = new Thickness(0), Background = Brush(0x00000000), BorderThickness = new Thickness(0),
-        };
-        button.GotFocus += (_, _) => { art.BorderBrush = White; art.BorderThickness = new Thickness(3); };
-        button.LostFocus += (_, _) => art.BorderThickness = new Thickness(0);
-        return button;
-    }
-
-    private async Task TmdbPicture(Image image, string path, string size, int width)
-    {
-        var file = await EngineImages.File($"tmdb|{path}|{size}", () => Task.FromResult<PlaybackRequest?>(
-            new PlaybackRequest(Engine.TmdbImage(path, size), [])));
-        if (file is not null) image.Source = Bitmap(file, width);
-    }
-
-    /// <summary>TMDB titles as a poster grid over the current page; Esc comes back.</summary>
-    private void ShowEngineCards(string title, string subtitle, Func<Task<List<HomeTile>>> read)
-    {
-        var column = new StackPanel { Spacing = 12 };
-        column.Children.Add(Heading(title));
-        var status = Muted("正在读取…", 22);
-        column.Children.Add(status);
-        if (_layers.Count > 0) PushLayer(EnginePage(column));
-        else
-        {
-            MountEnginePage(column);
-            GoDeeper(() => ClearEnginePage());
-        }
-        _ = Fill();
-
-        async Task Fill()
-        {
-            List<HomeTile> tiles;
-            try { tiles = await read(); }
-            catch (Exception failure) when (failure is EngineException or InvalidOperationException)
-            {
-                if (column.IsLoaded) status.Text = EngineTrialSession.Describe(failure);
-                return;
+                    _body.Children.Clear();
+                    _body.Children.Add(Hint(PlayerIcons.SearchOff, "没有找到", "TMDB 上没有相关的作品", 80));
+                    return;
+                }
+                NewWall(_body, "titles", MediaCardShape.Poster).Show(tiles.Select(shell.TitleCard).ToList());
             }
-            if (!column.IsLoaded) return;
-            status.Text = tiles.Count == 0 ? "TMDB 上没有找到" : $"{subtitle} · {tiles.Count} 部";
-            var grid = new VariableSizedWrapGrid { Orientation = Orientation.Horizontal, ItemWidth = 248, ItemHeight = 440, Margin = new Thickness(0, 24, 0, 0) };
-            foreach (var tile in tiles) grid.Children.Add(TileButton(tile));
-            column.Children.Add(grid);
-            if (grid.Children.FirstOrDefault() is Control first) FocusOnLoad(first);
+            catch (Exception e) when (e is EngineException or InvalidOperationException)
+            {
+                if (shell.Showing(this)) Set(_body, Failure("titles", EngineTrialSession.Describe(e), () => _ = Fill()));
+            }
+            FocusFirst(shell._keyboard ? FocusState.Keyboard : FocusState.Programmatic);
         }
     }
 
-    private Button TileButton(HomeTile tile)
+    /// <summary>A TMDB title: green when a server has it.</summary>
+    private MediaCard TitleCard(HomeTile tile)
     {
-        var (title, subtitle, _) = TileText(tile);
-        var image = new Image { Stretch = Stretch.UniformToFill };
-        var art = new Border { Width = 220, Height = 330, CornerRadius = new CornerRadius(14), Background = Brush(0xFF172336), Child = image };
-        var caption = new StackPanel { Spacing = 4, Width = 220, Margin = new Thickness(0, 12, 0, 0) };
-        caption.Children.Add(new TextBlock { Text = title, FontFamily = BodyFont, FontSize = 20, Foreground = Brush(0xE0FFFFFF), TextTrimming = TextTrimming.CharacterEllipsis });
-        var onServer = tile is HomeTile.Card { OnServer: not null };
-        var line = string.Join(" · ", new[] { subtitle, onServer ? "媒体库已有" : null }.Where(s => !string.IsNullOrEmpty(s)));
-        if (line.Length > 0)
-            caption.Children.Add(new TextBlock { Text = line, FontFamily = BodyFont, FontSize = 17, Foreground = Brush(0x8CFFFFFF), TextTrimming = TextTrimming.CharacterEllipsis });
-        var body = new StackPanel();
-        body.Children.Add(art);
-        body.Children.Add(caption);
-        var button = CardButton(body, art);
-        button.Click += (_, _) => OpenEngineDetail(tile);
-        if (tile is HomeTile.Card { Value.PosterPath: { Length: > 0 } poster }) _ = TmdbPicture(image, poster, "w342", 342);
-        return button;
+        var (title, _, key) = TileText(tile);
+        return new MediaCard(key, title, () => OpenEngineDetail(tile))
+        {
+            Subtitle = tile is HomeTile.Card { Value: var card } ? PlayerRules.PosterLine(card) : null,
+            Resources = tile is HomeTile.Card { OnServer: not null } ? 1 : null, Picture = () => PosterArt(tile),
+        };
     }
 }
 #endif

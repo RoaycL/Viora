@@ -84,11 +84,19 @@ internal sealed partial class ShellWindow
 
     private void MountEngineHome(HomePage page, int generation)
     {
-        var here = Engine.ServerId is { } id ? Engine.ServerName(id) : "";
+        // Another server may be the current one by the time a card is used.
+        var server = Engine.ServerId ?? "";
+        var here = Engine.ServerName(server);
+        ServerItem On(MediaItem item) => new(server, item);
+        void OpenTile(HomeTile tile)
+        {
+            if (tile is HomeTile.Item { Value: var item }) OpenOn(On(item));
+            else OpenEngineDetail(tile);
+        }
 
         HomeFeature Feature(HomeTile tile, string badge)
         {
-            void Open() => OpenEngineDetail(tile);
+            void Open() => OpenTile(tile);
             async Task<ImageSource?> Backdrop() => await BackdropFile(tile) is { } path ? Bitmap(path, (int)HomeBackdropWidth) : null;
             if (tile is HomeTile.Card { Value: var card })
                 return new HomeFeature($"tmdb-{card.Id}", card.Title, badge, card.IsTv ? "剧集" : "电影", Open)
@@ -103,7 +111,7 @@ internal sealed partial class ShellWindow
             {
                 LatinTitle = episode ? $"S{item.SeasonNumber ?? 0}E{item.EpisodeNumber ?? 0}  {item.Name}" : item.OriginalTitle,
                 Year = item.Year, Genres = item.Genres, Rating = item.CommunityRating is > 0 ? item.CommunityRating : null, Overview = item.Overview ?? "",
-                Play = item.Kind == ItemKind.Series ? Open : () => PlayFromHome(item),
+                Play = item.Kind == ItemKind.Series ? Open : () => PlayOn(On(item)),
                 Backdrop = Backdrop,
                 Logo = !episode && long.TryParse(item.TmdbId, out var tmdb) ? () => TitleArt(item.Kind == ItemKind.Series, tmdb) : null,
             };
@@ -112,37 +120,24 @@ internal sealed partial class ShellWindow
         MediaCard Poster(HomeTile tile, string badge)
         {
             var (title, _, key) = TileText(tile);
-            return new MediaCard(key, title, () => OpenEngineDetail(tile))
+            return new MediaCard(key, title, () => OpenTile(tile))
             {
                 Subtitle = tile switch
                 {
                     HomeTile.Item { Value: var i } => PlayerRules.PosterLine(i),
                     HomeTile.Card { Value: var c } => PlayerRules.PosterLine(c), _ => null,
                 },
-                Play = tile is HomeTile.Item { Value: { Kind: ItemKind.Movie or ItemKind.Episode } playable } ? () => PlayFromHome(playable) : null,
+                Play = tile is HomeTile.Item { Value: { Kind: ItemKind.Movie or ItemKind.Episode } playable } ? () => PlayOn(On(playable)) : null,
                 Picture = () => PosterArt(tile), Feature = Feature(tile, badge),
             };
         }
 
-        // 观看记录's look: how far it was watched on the picture, the episode after the title.
-        MediaCard Resume(MediaItem item)
+        // 观看记录's card, with the title at the top of the page while it is in focus.
+        MediaCard Resume(MediaItem item) => WatchedCard(On(item)) with
         {
-            var at = item.UserData?.PositionMs ?? 0;
-            var played = item.UserData?.Played == true;
-            var left = item.RuntimeMs is { } length && at > 0 ? length - at : 0;
-            var tile = new HomeTile.Item(item);
-            return new MediaCard(item.Id, item.Kind == ItemKind.Episode ? item.SeriesName ?? item.Name : item.Name,
-                () => { if (played) OpenWatched(item); else PlayFromHome(item); })
-            {
-                Suffix = item is { Kind: ItemKind.Episode, SeasonNumber: { } season, EpisodeNumber: { } number } ? $"第 {season} 季 · {number} 集" : null,
-                Subtitle = string.Join(" · ", new[] { left > 0 ? "剩 " + PlayerRules.Duration(left) : "", here }.Where(s => s.Length > 0)),
-                Caption = played ? "已看完" : at > 0 ? "看到 " + PlayerRules.Clock(at / 1000.0) : null,
-                Progress = played ? 1 : item.RuntimeMs is > 0 and var total && at > 0 ? (double)at / total : null,
-                Play = () => PlayFromHome(item), Menu = () => OpenWatched(item),
-                Picture = async () => await EngineBackdropFile(item, 800) is { } path ? Bitmap(path, 800) : await PosterArt(tile),
-                Feature = Feature(tile, "继续观看"),
-            };
-        }
+            Open = () => { if (item.UserData?.Played == true) OpenWatched(item, server); else PlayOn(On(item)); },
+            Feature = Feature(new HomeTile.Item(item), "继续观看"),
+        };
 
         MediaRow Shelf(EngineTrial.HomeShelf shelf) => shelf.Title == "继续观看"
             ? new MediaRow(shelf.Title, MediaCardShape.Landscape, PlayerRules.OncePerTitle(shelf.Tiles.OfType<HomeTile.Item>().Select(t => t.Value)).Select(Resume).ToList())
@@ -173,12 +168,6 @@ internal sealed partial class ShellWindow
             home.Loaded -= Once;
             if (generation == _engineHomeGeneration && _layers.Count == 0) home.FocusFirst(_keyboard ? FocusState.Keyboard : FocusState.Programmatic);
         }
-    }
-
-    private async void PlayFromHome(MediaItem item)
-    {
-        try { await PlayOnEngine(item); }
-        catch (Exception e) { SayOnHome("播放失败：" + EngineTrialSession.Describe(e)); }
     }
 
     /// <summary>A line over the home for a few seconds.</summary>

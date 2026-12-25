@@ -192,6 +192,10 @@ internal static class PlayerRules
             : span.TotalDays < 30 ? $"{(int)span.TotalDays} 天前" : at.Year == now.Year ? $"{at.Month} 月 {at.Day} 日" : $"{at.Year} 年 {at.Month} 月";
     }
 
+    /// <summary>As 下载 counts: down to KB.</summary>
+    public static string FileSize(long bytes) => bytes < 1L << 20 ? $"{bytes / 1024.0:0} KB" : bytes >= 1L << 30 ? Size(bytes)
+        : (bytes / (double)(1 << 20)).ToString("0.0", CultureInfo.InvariantCulture) + " MB";
+
     public static string Size(long bytes) => bytes >= 1L << 30
         ? (bytes / (double)(1L << 30)).ToString("0.00", CultureInfo.InvariantCulture) + " GB" : $"{Math.Round(bytes / (double)(1 << 20))} MB";
 

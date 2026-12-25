@@ -322,9 +322,31 @@ internal sealed partial class EngineTrialSession : IDisposable
     {
         lock (Downloaders)
         {
-            if (!Downloaders.TryGetValue(_storePath, out var d)) Downloaders[_storePath] = d = new Downloads(_store, dir);
+            if (Downloaders.TryGetValue(_storePath, out var d)) return d;
+            Downloaders[_storePath] = d = new Downloads(_store, dir);
+            if (uint.TryParse(_store.Setting(SpeedKey), out var limit)) d.SetSpeedLimit(limit);
+            if (!PauseWhilePlaying) _ = d.SetPauseWhilePlaying(false);
             return d;
         }
+    }
+
+    // Kept on this device, as in the stable app.
+    private const string SpeedKey = "downloads.speed_limit", PauseKey = "downloads.pause_while_playing";
+
+    /// <summary>「播放时暂停下载」: on unless switched off.</summary>
+    public bool PauseWhilePlaying => _store.Setting(PauseKey) != "0";
+
+    public async Task SetPauseWhilePlaying(bool on, string dir)
+    {
+        _store.SetSetting(PauseKey, on ? null : "0");
+        await Downloads(dir).SetPauseWhilePlaying(on);
+    }
+
+    /// <summary>MB/s; 0 = no limit.</summary>
+    public void SetSpeedLimit(uint limit, string dir)
+    {
+        _store.SetSetting(SpeedKey, limit == 0 ? null : limit.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        Downloads(dir).SetSpeedLimit(limit);
     }
 
     /// <summary>Stops this store's downloader and lets go of the database (tests; the app keeps it for the process).</summary>

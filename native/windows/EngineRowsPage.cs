@@ -16,7 +16,7 @@ using VirtualKey = Windows.System.VirtualKey;
 
 namespace Viora.WinUI;
 
-internal enum MediaCardShape { Poster, Landscape, Person, Brand, Source }
+internal enum MediaCardShape { Poster, Landscape, Person, Brand, Source, Library }
 
 internal sealed record MediaCard(string Key, string Title, Action Open)
 {
@@ -124,14 +124,18 @@ internal abstract class EngineRowsPage : Grid
         /// <summary>Shows these cards; the ones that only go on after those there are added.</summary>
         public void Show(IReadOnlyList<MediaCard> cards)
         {
-            var same = cards.Count >= _cards.Count && !_cards.Where((c, i) => c.Key != cards[i].Key || c.Subtitle != cards[i].Subtitle || c.Title != cards[i].Title).Any();
+            var same = _cards.Count > 0 && cards.Count >= _cards.Count && !_cards.Where((c, i) => c.Key != cards[i].Key || c.Subtitle != cards[i].Subtitle || c.Title != cards[i].Title || c.Caption != cards[i].Caption || c.Progress != cards[i].Progress || c.Resources != cards[i].Resources).Any();
             if (same)
             {
                 foreach (var card in cards.Skip(_cards.Count)) _cards.Add(card);
                 return;
             }
+            var focused = _page.XamlRoot is { } root && FocusManager.GetFocusedElement(root) is Control at && Find(at) >= 0 ? at.FocusState : FocusState.Unfocused;
+            _items.ItemsSource = null;
             _cards.Clear();
             foreach (var card in cards) _cards.Add(card);
+            _items.ItemsSource = _cards;
+            if (focused != FocusState.Unfocused) Entry()?.Focus(focused);
         }
 
         public void Fit(double width)
@@ -235,6 +239,8 @@ internal abstract class EngineRowsPage : Grid
         SizeChanged += (_, _) => Resize();
         Loaded += (_, _) => Resize();
         Column.SizeChanged += (_, _) => LoadVisible();
+        // The page scrolls itself (Reveal); a button that takes the focus while the page fills must not pull it down.
+        Column.BringIntoViewRequested += (_, e) => e.Handled = true;
     }
 
     /// <summary>The page's size on the design canvas changed.</summary>
@@ -270,10 +276,10 @@ internal abstract class EngineRowsPage : Grid
     public bool FocusLast(FocusState state) => _last is { } last && last.XamlRoot is not null && last.Focus(state) || FocusFirst(state);
 
     public bool FocusFirst(FocusState state) =>
-        _lines.OrderByDescending(l => l.Id == Start).Select(l => l.Entry()).FirstOrDefault(e => e is not null)?.Focus(state) == true;
+        _lines.OrderByDescending(l => l.Id == FirstLine).Select(l => l.Entry()).FirstOrDefault(e => e is not null)?.Focus(state) == true;
 
     /// <summary>The line that takes the focus when the page opens; the top one without.</summary>
-    protected string? Start { get; set; }
+    protected string? FirstLine { get; set; }
 
     /// <summary>Back from further down: to the top and its button. False when already there.</summary>
     public bool BackToTop(FocusState state)
@@ -544,6 +550,14 @@ internal abstract class EngineRowsPage : Grid
         return button;
     }
 
+    /// <summary>A line whose things the page has placed itself.</summary>
+    protected static Line Placed(string id, FrameworkElement view, IEnumerable<(string Key, Control Target)> stops, bool toTop = false)
+    {
+        var line = new Line(id, view) { ToTop = toTop };
+        line.Stops.AddRange(stops);
+        return line;
+    }
+
     /// <summary>Buttons next to each other; they scroll sideways when the window is narrow.</summary>
     protected Line Buttons(string id, IEnumerable<(string Key, Control Target)> buttons, double gap = 18, bool toTop = false)
     {
@@ -571,6 +585,7 @@ internal abstract class EngineRowsPage : Grid
         MediaCardShape.Person => (160, 160, 80, 40, 228),
         MediaCardShape.Brand => (300, 170, 16, 24, 170),
         MediaCardShape.Source => (440, 220, 16, 24, 220),
+        MediaCardShape.Library => (400, 225, 16, 24, 225),
         _ => (220, 330, 16, 24, 406),
     };
 
@@ -623,6 +638,29 @@ internal abstract class EngineRowsPage : Grid
             (var view, drawn) = draw();
             art.Background = PlayerUi.Brush(0);
             art.Children.Add(view);
+        }
+        TextBlock? over0 = null;
+        if (shape == MediaCardShape.Library)
+        {
+            art.Children.Add(Shade(new(0, 0), new(0, 1), (0, 0), (1, 0xB3000000)));
+            // The server's own cover has the name on it already.
+            over0 = PlayerUi.Text(28, bold: true);
+            over0.Text = model.Title;
+            over0.VerticalAlignment = VerticalAlignment.Bottom;
+            over0.Margin = new Thickness(24, 0, 24, 20);
+            over0.Visibility = model.Picture is null ? Visibility.Visible : Visibility.Collapsed;
+            art.Children.Add(over0);
+        }
+        if (shape == MediaCardShape.Poster && model.Resources is { } copies)
+        {
+            var words = PlayerUi.Text(14, bold: true, color: copies > 0 ? 0xFFB4F7CB : PlayerUi.TextSecondary);
+            words.Text = copies > 0 ? $"{copies} 个资源" : "无资源";
+            art.Children.Add(new Border
+            {
+                Child = words, Background = PlayerUi.Brush(copies > 0 ? 0xCC0E3A22 : 0xA6000000), CornerRadius = new CornerRadius(6), Padding = new Thickness(10, 3, 10, 3),
+                BorderBrush = PlayerUi.Brush(copies > 0 ? 0x665BE38Au : 0x33FFFFFFu), BorderThickness = new Thickness(1),
+                HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(12, 12, 0, 0), IsHitTestVisible = false,
+            });
         }
         if (shape == MediaCardShape.Landscape)
         {
@@ -753,6 +791,7 @@ internal abstract class EngineRowsPage : Grid
         {
             try { picture.Source = await model.Picture!(); }
             catch (Exception e) when (e is not OutOfMemoryException) { System.Diagnostics.Debug.WriteLine($"home card: {e.GetType().Name}"); }
+            if (over0 is not null && picture.Source is null) over0.Visibility = Visibility.Visible;
         }
 
         static TextBlock Centered(string text, double size, uint color, double top)

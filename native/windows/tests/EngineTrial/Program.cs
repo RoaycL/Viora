@@ -9,11 +9,22 @@ static void Check(bool ok, string what)
     Console.WriteLine("ok - " + what);
 }
 
-var port = Random.Shared.Next(20000, 60000);
+// A port that is free right now; HttpListener can't pick one itself.
+static (HttpListener Listener, int Port) Listen()
+{
+    for (var tries = 0; ; tries++)
+    {
+        var port = Random.Shared.Next(20000, 60000);
+        var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        try { listener.Start(); return (listener, port); }
+        catch (HttpListenerException) when (tries < 20) { listener.Close(); }
+    }
+}
+
+var (listener, port) = Listen();
+using var _1 = listener;
 var address = $"http://127.0.0.1:{port}";
-using var listener = new HttpListener();
-listener.Prefixes.Add(address + "/");
-listener.Start();
 var seen = new List<string>();
 string? cloud = null;
 _ = Task.Run(async () =>
@@ -118,11 +129,9 @@ _ = Task.Run(async () =>
 });
 
 // A second Emby with a title the first server doesn't have.
-var port2 = port == 60000 ? port - 1 : port + 1;
+var (listener2, port2) = Listen();
+using var _2 = listener2;
 var address2 = $"http://127.0.0.1:{port2}";
-using var listener2 = new HttpListener();
-listener2.Prefixes.Add(address2 + "/");
-listener2.Start();
 _ = Task.Run(async () =>
 {
     while (listener2.IsListening)

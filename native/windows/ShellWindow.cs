@@ -162,6 +162,7 @@ internal sealed partial class ShellWindow : Window
         if (_populatedDetail is null && _populatedHome is { } home) return home.FocusFirstPoster(state);
 #if VIORA_ENGINE
         if (_layers.Count > 0) return _layers[^1].View is EngineRowsPage top ? top.FocusLast(state) : FocusManager.FindFirstFocusableElement(_layers[^1].View) is Control first0 && first0.Focus(state);
+        if (_enginePage is EngineRowsPage page) return page.FocusLast(state);
         if (_enginePage is null && _engineHome is { } engineHome) return engineHome.FocusFirst(state);
 #endif
         if (_fullLibraryDraft is { } first && _libraryChrome?.Add is { IsEnabled: false } add &&
@@ -860,12 +861,18 @@ internal sealed partial class ShellWindow : Window
         _keyboard = true;
         var focused = FocusManager.GetFocusedElement(_root.XamlRoot);
 #if VIORA_ENGINE
-        if (key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down && (TopDetail?.View ?? (EngineRowsPage?)_engineHome) is { Visibility: Visibility.Visible } rows &&
-            focused is DependencyObject onRows && IsDescendant(onRows, rows) && (rows.Navigate(key) || rows is EngineDetailSurface))
+        if (key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down && TopRows is { Visibility: Visibility.Visible } rows &&
+            focused is DependencyObject onRows && IsDescendant(onRows, rows))
         {
-            args.Handled = true;
-            Layout();
-            return;
+            // In a text box ← → move the caret.
+            if (focused is TextBox or PasswordBox && key is VirtualKey.Left or VirtualKey.Right) return;
+            // At a page's left edge the key goes on to the navigation; a page over another has none beside it.
+            if (rows.Navigate(key) || _layers.Count > 0)
+            {
+                args.Handled = true;
+                Layout();
+                return;
+            }
         }
 #endif
         // Let the mounted native media rail receive horizontal input after shell preview.
@@ -877,10 +884,10 @@ internal sealed partial class ShellWindow : Window
             return;
         }
 #if VIORA_ENGINE
-        if (key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down && TopDetail is { } open)
+        if (key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down && _layers.Count > 0 && _layers[^1].View is EngineRowsPage open)
         {
             // A 详情 covers the navigation: focus lost under it comes back to the page.
-            open.View.FocusLast(FocusState.Keyboard);
+            open.FocusLast(FocusState.Keyboard);
             args.Handled = true;
             return;
         }
