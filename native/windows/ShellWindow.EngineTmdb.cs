@@ -11,39 +11,10 @@ using Viora.WinUI.EngineTrial;
 
 namespace Viora.WinUI;
 
-// The stable home's last two rows, from TMDB: 热门人物 (round 160 portraits, name and
-// department) and 播出平台 (300×170 network logos on light grey). A person opens their
-// work, a network its shows, as a poster grid; titles on this server open their detail.
+// TMDB rows on the detail page, and a person's work or a network's shows as a poster grid;
+// titles on this server open their detail.
 internal sealed partial class ShellWindow
 {
-    private const double HomeRowsWidth = 1920 - 176;
-
-    private void AppendTmdbRows(LegacyPopulatedHomeSurface home, HomePage page)
-    {
-        if (page.People.Count > 0)
-            home.AppendRow(ScaledRow(home, TmdbRow("热门人物", page.People.Select(PersonButton))));
-        if (page.Networks.Count > 0)
-            home.AppendRow(ScaledRow(home, TmdbRow("播出平台", page.Networks.Select(NetworkButton))));
-    }
-
-    /// <summary>Design-unit content scaled like the rails around it (ShellLayout.Scale), 36 apart.</summary>
-    private static Viewbox ScaledRow(FrameworkElement home, FrameworkElement content)
-    {
-        content.Width = HomeRowsWidth;
-        var box = new Viewbox { Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Left, Child = content };
-        void Fit()
-        {
-            var s = ShellLayout.Scale(home.XamlRoot?.Size.Width ?? home.ActualWidth);
-            if (s <= 0) return;
-            box.Width = HomeRowsWidth * s;
-            box.Margin = new Thickness(0, 36 * s, 0, 0);
-        }
-        Fit();
-        home.SizeChanged += (_, _) => Fit();
-        home.Loaded += (_, _) => Fit();
-        return box;
-    }
-
     private static FrameworkElement TmdbRow(string heading, IEnumerable<Button> buttons)
     {
         var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 24 };
@@ -87,20 +58,6 @@ internal sealed partial class ShellWindow
         if (person.ProfilePath is { Length: > 0 } path) _ = TmdbPicture(image, path, "w185", 185);
         return button;
     }
-
-    private Button NetworkButton(TmdbNetwork network)
-    {
-        var image = new Image { Stretch = Stretch.Uniform, Margin = new Thickness(40, 30, 40, 30) };
-        var art = new Border { Width = 300, Height = 170, CornerRadius = new CornerRadius(16), Background = Brush(0xFFF2F2F5), Child = image };
-        var button = CardButton(art, art);
-        AutomationName(button, network.Name);
-        button.Click += (_, _) => ShowEngineCards(network.Name, "正在播出的剧", () => Engine.NetworkTitles(network.Id));
-        _ = TmdbPicture(image, network.LogoPath, "w300", 300);
-        return button;
-    }
-
-    private static void AutomationName(Button button, string name) =>
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, name);
 
     private static Button CardButton(UIElement body, Border art)
     {

@@ -14,9 +14,8 @@ using Viora.WinUI.EngineTrial;
 namespace Viora.WinUI;
 
 // 首页 on a media server, in the stable app's look: the big backdrop with title, summary and
-// 详情, then poster shelves (继续观看, 最近入库, TMDB rows). Focusing a poster brings its
-// backdrop and summary up top. The engine supplies the data; LegacyPopulatedHomeSurface
-// and LegacyDetailSurface (ported from the stable app) draw it.
+// facts, then the rows. The engine supplies the data; EngineHomeSurface draws it, and
+// LegacyDetailSurface (ported from the stable app) the detail.
 internal sealed partial class ShellWindow
 {
     private const uint HomePosterWidth = 440;   // 220 design px cards at up to 200% scaling
@@ -61,7 +60,7 @@ internal sealed partial class ShellWindow
                     return;
                 }
                 var page = await Engine.HomePage();
-                if (generation != _engineHomeGeneration || _selected != ShellPage.Home || _populatedHome is not null) return;
+                if (generation != _engineHomeGeneration || _selected != ShellPage.Home || _engineHome is not null) return;
                 if (page.Hero.Count == 0 && page.Shelves.Count == 0)
                 {
                     SetEngineHomeStatus(generation, "这个服务器上还没有内容。");
@@ -81,48 +80,138 @@ internal sealed partial class ShellWindow
         if (generation == _engineHomeGeneration && _engineHomeStatus is { } status) status.Text = text;
     }
 
-    private sealed record EngineTileView(HomeTile Tile, LegacyHomePoster Model);
+    private EngineHomeSurface? _engineHome;
 
     private void MountEngineHome(HomePage page, int generation)
     {
         var fallback = Brush(0xFF172336);
-        var views = new List<EngineTileView>();
-        LegacyHomePoster Make(HomeTile tile, string badge)
+        var here = Engine.ServerId is { } id ? Engine.ServerName(id) : "";
+
+        HomeFeature Feature(HomeTile tile, string badge)
         {
-            var (title, subtitle, id) = TileText(tile);
-            var spotlight = new LegacyHomeSpotlight(title, TileSummary(tile), null, fallback,
-                () => OpenEngineDetail(tile, fallback), badge);
-            LegacyHomePoster? model = null;
-            var poster = new LegacyPoster(title, subtitle, null, fallback, null,
-                () => OpenEngineDetail(tile, fallback),
-                Preview: () => { if (model is not null) _ = PaintEngineBackdrop(generation, tile, model.Spotlight); },
-                CatalogNoCoverPalette: LegacyMediaPosterRail.CatalogNoCoverPalette(id));
-            model = new LegacyHomePoster(poster, spotlight);
-            views.Add(new EngineTileView(tile, model));
-            return model;
+            void Open() => OpenEngineDetail(tile, fallback);
+            async Task<ImageSource?> Backdrop() => await BackdropFile(tile) is { } path ? Bitmap(path, (int)HomeBackdropWidth) : null;
+            if (tile is HomeTile.Card { Value: var card })
+                return new HomeFeature($"tmdb-{card.Id}", card.Title, badge, card.IsTv ? "剧集" : "电影", Open)
+                {
+                    LatinTitle = card.OriginalTitle, Year = card.Year, Genres = card.Genres, Rating = card.Rating, Overview = card.Overview,
+                    Backdrop = Backdrop, Logo = () => TitleArt(card.IsTv, card.Id),
+                };
+            var item = ((HomeTile.Item)tile).Value;
+            var episode = item.Kind == ItemKind.Episode;
+            var kind = item.Kind switch { ItemKind.Series => "剧集", ItemKind.Episode => "单集", _ => "电影" };
+            return new HomeFeature(item.Id, episode ? item.SeriesName ?? item.Name : item.Name, badge, here.Length > 0 ? $"{kind} · {here}" : kind, Open)
+            {
+                LatinTitle = episode ? $"S{item.SeasonNumber ?? 0}E{item.EpisodeNumber ?? 0}  {item.Name}" : item.OriginalTitle,
+                Year = item.Year, Genres = item.Genres, Rating = item.CommunityRating is > 0 ? item.CommunityRating : null, Overview = item.Overview ?? "",
+                Play = item.Kind == ItemKind.Series ? Open : () => PlayFromHome(item),
+                Backdrop = Backdrop,
+                Logo = !episode && long.TryParse(item.TmdbId, out var tmdb) ? () => TitleArt(item.Kind == ItemKind.Series, tmdb) : null,
+            };
         }
 
-        var hero = page.Hero.Select(t => Make(t, page.HeroBadge)).ToList();
-        var rails = new List<LegacyHomeRail>();
-        foreach (var shelf in page.Shelves)
-            rails.Add(new LegacyHomeRail(shelf.Title, shelf.Tiles.Select(t => Make(t, shelf.Title)).ToList()));
-        var first = hero.FirstOrDefault() ?? rails.SelectMany(r => r.Posters).First();
-        var home = new LegacyPopulatedHomeSurface(first.Spotlight, rails);
-        AppendTmdbRows(home, page);
+        MediaCard Poster(HomeTile tile, string badge)
+        {
+            var (title, _, key) = TileText(tile);
+            return new MediaCard(key, title, () => OpenEngineDetail(tile, fallback))
+            {
+                Subtitle = tile switch
+                {
+                    HomeTile.Item { Value: var i } => PlayerRules.PosterLine(i),
+                    HomeTile.Card { Value: var c } => PlayerRules.PosterLine(c), _ => null,
+                },
+                Play = tile is HomeTile.Item { Value: { Kind: ItemKind.Movie or ItemKind.Episode } playable } ? () => PlayFromHome(playable) : null,
+                Picture = () => PosterArt(tile), Feature = Feature(tile, badge),
+            };
+        }
+
+        // 观看记录's look: how far it was watched on the picture, the episode after the title.
+        MediaCard Resume(MediaItem item)
+        {
+            var at = item.UserData?.PositionMs ?? 0;
+            var played = item.UserData?.Played == true;
+            var left = item.RuntimeMs is { } length && at > 0 ? length - at : 0;
+            var tile = new HomeTile.Item(item);
+            return new MediaCard(item.Id, item.Kind == ItemKind.Episode ? item.SeriesName ?? item.Name : item.Name,
+                () => { if (played) OpenEngineDetail(tile, fallback); else PlayFromHome(item); })
+            {
+                Suffix = item is { Kind: ItemKind.Episode, SeasonNumber: { } season, EpisodeNumber: { } number } ? $"第 {season} 季 · {number} 集" : null,
+                Subtitle = string.Join(" · ", new[] { left > 0 ? "剩 " + PlayerRules.Duration(left) : "", here }.Where(s => s.Length > 0)),
+                Caption = played ? "已看完" : at > 0 ? "看到 " + PlayerRules.Clock(at / 1000.0) : null,
+                Progress = played ? 1 : item.RuntimeMs is > 0 and var total && at > 0 ? (double)at / total : null,
+                Play = () => PlayFromHome(item), Menu = () => OpenEngineDetail(tile, fallback),
+                Picture = async () => await EngineBackdropFile(item, 800) is { } path ? Bitmap(path, 800) : await PosterArt(tile),
+                Feature = Feature(tile, "继续观看"),
+            };
+        }
+
+        MediaRow Shelf(EngineTrial.HomeShelf shelf) => shelf.Title == "继续观看"
+            ? new MediaRow(shelf.Title, MediaCardShape.Landscape, PlayerRules.OncePerTitle(shelf.Tiles.OfType<HomeTile.Item>().Select(t => t.Value)).Select(Resume).ToList())
+            : new MediaRow(shelf.Title, MediaCardShape.Poster, shelf.Tiles.Select(t => Poster(t, shelf.Title)).ToList());
+
+        // The stable order: 高分剧集 comes after 热门人物 and 播出平台.
+        const string last = "高分剧集";
+        var rows = page.Shelves.Where(s => s.Title != last).Select(Shelf).ToList();
+        rows.Add(new MediaRow("热门人物", MediaCardShape.Person, page.People.Select(p => new MediaCard($"person-{p.Id}", p.Name,
+            () => ShowEngineCards(p.Name, "参与的作品", () => Engine.PersonCredits(p.Id)))
+        {
+            Subtitle = p.Role, Picture = p.ProfilePath is { Length: > 0 } face ? () => TmdbArt(face, "w185", 320) : null,
+        }).ToList()));
+        rows.Add(new MediaRow("播出平台", MediaCardShape.Brand, page.Networks.Select(n => new MediaCard($"network-{n.Id}", n.Name,
+            () => ShowEngineCards(n.Name, "正在播出的剧", () => Engine.NetworkTitles(n.Id))) { Picture = () => TmdbArt(n.LogoPath, "w300", 300) }).ToList()));
+        rows.AddRange(page.Shelves.Where(s => s.Title == last).Select(Shelf));
+
+        var home = new EngineHomeSurface(page.Hero.Select(t => Feature(t, page.HeroBadge)).ToList(), rows);
         _view.Children.Remove(_engineHomeStatus);
         _engineHomeStatus = null;
-        MountPopulatedHome(home);
-        var firstTile = views.First(v => ReferenceEquals(v.Model, first)).Tile;
-        home.Loaded += Painted;
-        void Painted(object sender, RoutedEventArgs args)
+        _view.Visibility = Visibility.Collapsed;
+        _welcomeBackdrop.Visibility = Visibility.Collapsed;
+        _root.Children.Insert(Math.Max(0, _root.Children.IndexOf(_railShade)), home);
+        _engineHome = home;
+        home.Loaded += Once;
+        void Once(object sender, RoutedEventArgs args)
         {
-            home.Loaded -= Painted;
-            if (generation != _engineHomeGeneration) return;
-            foreach (var view in views) _ = PaintEnginePoster(generation, home, view);
-            _ = PaintEngineBackdrop(generation, firstTile, first.Spotlight);
-            home.FocusFirstPoster(_keyboard ? FocusState.Keyboard : FocusState.Programmatic);
+            home.Loaded -= Once;
+            if (generation == _engineHomeGeneration && _populatedDetail is null) home.FocusHero(_keyboard ? FocusState.Keyboard : FocusState.Programmatic);
         }
     }
+
+    private async void PlayFromHome(MediaItem item)
+    {
+        try { await PlayOnEngine(item); }
+        catch (Exception e) { SayOnHome("播放失败：" + EngineTrialSession.Describe(e)); }
+    }
+
+    /// <summary>A line over the home for a few seconds.</summary>
+    private void SayOnHome(string text)
+    {
+        var words = new TextBlock { Text = text, FontFamily = BodyFont, FontSize = 18, Foreground = White, TextWrapping = TextWrapping.Wrap };
+        var note = new Border
+        {
+            Child = words, Background = Brush(0xE61C1E25), CornerRadius = new CornerRadius(20), Padding = new Thickness(24, 12, 24, 12), MaxWidth = 700,
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 60), IsHitTestVisible = false,
+        };
+        Canvas.SetZIndex(note, 40);
+        _root.Children.Add(note);
+        var timer = DispatcherQueue.CreateTimer();
+        timer.Interval = TimeSpan.FromSeconds(5);
+        timer.IsRepeating = false;
+        timer.Tick += (_, _) => _root.Children.Remove(note);
+        timer.Start();
+    }
+
+    private async Task<ImageSource?> TmdbArt(string path, string size, int width) =>
+        await EngineImages.File($"tmdb|{path}|{size}", () => Task.FromResult<PlaybackRequest?>(new PlaybackRequest(Engine.TmdbImage(path, size), []))) is { } file
+            ? Bitmap(file, width) : null;
+
+    private async Task<ImageSource?> TitleArt(bool tv, long id) => await Engine.TmdbLogo(tv, id) is { } path ? await TmdbArt(path, "w500", 620) : null;
+
+    private async Task<ImageSource?> PosterArt(HomeTile tile) => tile switch
+    {
+        HomeTile.Item { Value: var item } => await EngineImages.File(item, HomePosterWidth) is { } path ? Bitmap(path, (int)HomePosterWidth) : null,
+        HomeTile.Card { Value.PosterPath: { Length: > 0 } poster } => await TmdbArt(poster, "w500", (int)HomePosterWidth),
+        _ => null,
+    };
 
     private static (string Title, string? Subtitle, string Id) TileText(HomeTile tile) => tile switch
     {
@@ -134,38 +223,12 @@ internal sealed partial class ShellWindow
         _ => ("", null, ""),
     };
 
-    private static string? TileSummary(HomeTile tile) => tile switch
-    {
-        HomeTile.Item { Value: var item } => item.Overview,
-        HomeTile.Card { Value: var card } => card.Overview,
-        _ => null,
-    } is { Length: > 0 } text ? text : null;
-
-    private async Task PaintEnginePoster(int generation, LegacyPopulatedHomeSurface home, EngineTileView view)
-    {
-        string? path = view.Tile switch
-        {
-            HomeTile.Item { Value: var item } => await EngineImages.File(item, HomePosterWidth),
-            HomeTile.Card { Value.PosterPath: { Length: > 0 } poster } =>
-                await EngineImages.File($"tmdb|{poster}|w500", () => Task.FromResult<PlaybackRequest?>(
-                    new PlaybackRequest(Engine.TmdbImage(poster, "w500"), []))),
-            _ => null,
-        };
-        if (path is null || generation != _engineHomeGeneration) return;
-        home.TrySetPosterArtwork(view.Model, Bitmap(path, (int)HomePosterWidth));
-    }
-
-    private async Task PaintEngineBackdrop(int generation, HomeTile tile, LegacyHomeSpotlight spotlight)
-    {
-        var path = await BackdropFile(tile);
-        if (path is null || generation != _engineHomeGeneration || _populatedHome is not { } home) return;
-        home.TrySetBackdrop(spotlight, Bitmap(path, (int)HomeBackdropWidth));
-    }
+    private Task<string?> EngineBackdropFile(MediaItem item, uint width) => item.BackdropImageTag is { Length: > 0 } tag
+        ? EngineImages.File($"{item.Id}|backdrop|{tag}|{width}", () => Engine.BackdropRequest(item, width)) : Task.FromResult<string?>(null);
 
     private Task<string?> BackdropFile(HomeTile tile) => tile switch
     {
-        HomeTile.Item { Value: { BackdropImageTag: { Length: > 0 } tag } item } =>
-            EngineImages.File($"{item.Id}|backdrop|{tag}|{HomeBackdropWidth}", () => Engine.BackdropRequest(item, HomeBackdropWidth)),
+        HomeTile.Item { Value: var item } => EngineBackdropFile(item, HomeBackdropWidth),
         HomeTile.Card { Value: { BackdropPath: { Length: > 0 } path } } =>
             EngineImages.File($"tmdb|{path}|w1280", () => Task.FromResult<PlaybackRequest?>(new PlaybackRequest(Engine.TmdbImage(path, "w1280"), []))),
         HomeTile.Card { OnServer: { } item } => BackdropFile(new HomeTile.Item(item)),
@@ -179,7 +242,7 @@ internal sealed partial class ShellWindow
     private void OpenEngineDetail(HomeTile tile, Brush fallback)
     {
         // An engine page (a person's work) can lie over Home: the detail goes over the top one.
-        FrameworkElement? home = _enginePage ?? (FrameworkElement?)_populatedHome;
+        FrameworkElement? home = _enginePage ?? _engineHome ?? (FrameworkElement?)_populatedHome;
         if (home is null || _populatedDetail is not null) return;
         var item = tile switch { HomeTile.Item ti => ti.Value, HomeTile.Card tc => tc.OnServer, _ => null };
         var (title, _, _) = TileText(tile);

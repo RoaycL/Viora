@@ -39,6 +39,15 @@ internal sealed partial class ShellWindow
                 }
                 Show(ShellPage.Home);
                 await Shot("1-home", 15);
+                Note($"home: {_engineHome?.Describe ?? "none"}");
+                if (_engineHome is { } home)
+                {
+                    for (var i = 0; i < 2; i++) home.Navigate(Windows.System.VirtualKey.Down);
+                    await Shot("1b-home-row", 4);
+                    for (var i = 0; i < 9; i++) home.Navigate(Windows.System.VirtualKey.Down);
+                    await Shot("1c-home-end", 4);
+                    home.BackToTop(FocusState.Programmatic);
+                }
                 Note($"tmdb built in: {uniffi.viora_engine.VioraEngineMethods.TmdbBuiltinAvailable()}");
                 SelectPage(ShellPage.Library);
                 await Shot("2-library", 3);

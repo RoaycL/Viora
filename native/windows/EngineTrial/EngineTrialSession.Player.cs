@@ -162,6 +162,15 @@ internal sealed partial class EngineTrialSession
         return lists.SelectMany(l => l).ToList();
     }
 
+    /// <summary>The title drawn as art (TMDB); null without one, or without TMDB.</summary>
+    public async Task<string?> TmdbLogo(bool tv, long id)
+    {
+        var config = TmdbSettingsForEngine();
+        if (!VioraEngineMethods.TmdbEnabled(config)) return null;
+        using var tmdb = new TmdbClient(_store, _identity, config);
+        return (await tmdb.Title(tv, id)).LogoPath is { Length: > 0 } path ? path : null;
+    }
+
     /// <summary>A whole series' episodes, for 选集 and 下一集.</summary>
     public Task<MediaItem[]> SeriesEpisodes(MediaItem episode) =>
         episode.SeriesId is { } id ? Account.Episodes(id, null) : Task.FromResult<MediaItem[]>([]);

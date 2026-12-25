@@ -96,6 +96,35 @@ internal static class PlayerRules
         return t.TotalHours >= 1 ? $"{(int)t.TotalHours}:{t.Minutes:00}:{t.Seconds:00}" : $"{t.Minutes:00}:{t.Seconds:00}";
     }
 
+    /// <summary>「1 小时 05 分」 or 「48 分钟」.</summary>
+    public static string Duration(long ms)
+    {
+        var minutes = ms / 60000;
+        return minutes >= 60 ? $"{minutes / 60} 小时 {minutes % 60:00} 分" : $"{minutes} 分钟";
+    }
+
+    /// <summary>Under a poster: 「2020 · ★ 7.8 · 3 季」.</summary>
+    public static string PosterLine(MediaItem item) => string.Join(" · ", new[]
+    {
+        item.Year is { } y ? $"{y}" : "",
+        item.CommunityRating is > 0 and var r ? "★ " + r.ToString("0.0", CultureInfo.InvariantCulture) : "",
+        item.Kind == ItemKind.Series && item.ChildCount is { } n ? $"{n} 季" : "",
+    }.Where(s => s.Length > 0));
+
+    public static string PosterLine(TmdbCard card) => string.Join(" · ", new[]
+    {
+        card.Year is { } y ? $"{y}" : "",
+        card.Rating is { } r ? "★ " + r.ToString("0.0", CultureInfo.InvariantCulture) : "",
+        card.Year is null && card.Rating is null ? card.IsTv ? "剧集" : "电影" : "",
+    }.Where(s => s.Length > 0));
+
+    /// <summary>One card a series in 继续观看: its newest.</summary>
+    public static IReadOnlyList<MediaItem> OncePerTitle(IEnumerable<MediaItem> items)
+    {
+        var seen = new HashSet<string>();
+        return items.Where(i => seen.Add(i.Kind == ItemKind.Episode ? "ep:" + (i.SeriesName ?? i.SeriesId) : i.TmdbId is { } t ? $"{i.Kind}:{t}" : $"{i.Kind}:{i.Name}:{i.Year}")).ToList();
+    }
+
     public static string Speed(double bytesPerSecond) => bytesPerSecond >= 1 << 20
         ? (bytesPerSecond / (1 << 20)).ToString("0.0", CultureInfo.InvariantCulture) + " MB/s"
         : $"{Math.Round(bytesPerSecond / 1024)} KB/s";

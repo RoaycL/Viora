@@ -67,7 +67,7 @@ internal sealed partial class ShellWindow
     {
         if (!keepBack) { _engineBack.Clear(); _enginePageGeneration++; }
         if (_enginePage is null) return;
-        if (_populatedDetail is { } detail && _populatedHome is null)
+        if (_populatedDetail is { } detail && _populatedHome is null && _engineHome is null)
         {
             _root.Children.Remove(detail);
             _populatedDetail = null;
@@ -75,6 +75,12 @@ internal sealed partial class ShellWindow
         }
         _root.Children.Remove(_enginePage);
         _enginePage = null;
+        if (_engineHome is { } home)
+        {
+            // A person's work or a network's shows lay over 首页: back on the card they came from.
+            if (!keepBack) home.FocusLast(_keyboard ? FocusState.Keyboard : FocusState.Programmatic);
+            return;
+        }
         _view.Visibility = Visibility.Visible;
     }
 

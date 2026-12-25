@@ -27,6 +27,10 @@ internal static class PlayerRulesTest
         check(PlayerRules.Clock(3723) == "1:02:03" && PlayerRules.Clock(63) == "01:03", "clock");
         check(PlayerRules.DownloadStatus(0, 72) == "已缓冲 1 分 12 秒" && PlayerRules.DownloadStatus(0, 1) == "0 KB/s", "a full buffer is not a lost connection");
 
+        check(PlayerRules.Duration(65 * 60_000) == "1 小时 05 分" && PlayerRules.Duration(48 * 60_000) == "48 分钟", "duration");
+        check(PlayerRules.PosterLine(Item("m", ItemKind.Movie, "片", year: 2020) with { CommunityRating = 7.84 }) == "2020 · ★ 7.8", "a poster's line");
+        check(PlayerRules.OncePerTitle([all[1], all[2], Item("m", ItemKind.Movie, "片")]).Select(i => i.Id).SequenceEqual(["b1", "m"]), "one card a series in 继续观看");
+
         var mark = new ManualMark(null, 90_000, 60_000);
         SkipSegment[] found = [new(SegmentType.Intro, 5_000, 80_000, "server", 1), new(SegmentType.Recap, 0, 5_000, "server", 1)];
         var merged = mark.Over(found, 1_000_000);

@@ -160,6 +160,9 @@ internal sealed partial class ShellWindow : Window
     private bool FocusContent(FocusState state)
     {
         if (_populatedDetail is null && _populatedHome is { } home) return home.FocusFirstPoster(state);
+#if VIORA_ENGINE
+        if (_populatedDetail is null && _enginePage is null && _engineHome is { } engineHome) return engineHome.FocusHero(state);
+#endif
         if (_fullLibraryDraft is { } first && _libraryChrome?.Add is { IsEnabled: false } add &&
             (_lastContent is null || ReferenceEquals(_lastContent, add)) && IsDescendant(first, _view) &&
             first.Focus(state)) return true;
@@ -854,6 +857,15 @@ internal sealed partial class ShellWindow : Window
         if (alt) return;
         _keyboard = true;
         var focused = FocusManager.GetFocusedElement(_root.XamlRoot);
+#if VIORA_ENGINE
+        if (key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down && _engineHome is { Visibility: Visibility.Visible } engineHome &&
+            focused is DependencyObject onHome && IsDescendant(onHome, engineHome) && engineHome.Navigate(key))
+        {
+            args.Handled = true;
+            Layout();
+            return;
+        }
+#endif
         // Let the mounted native media rail receive horizontal input after shell preview.
         if (key is VirtualKey.Left or VirtualKey.Right &&
             _populatedHome is { } populated && focused is DependencyObject element &&

@@ -35,7 +35,7 @@ internal sealed partial class ShellWindow
         FrameworkElement? current = _populatedHome;
 #if VIORA_ENGINE
         // A detail over an engine page (which may itself lie over Home) returns to that page.
-        if (_enginePage is not null) current = _enginePage;
+        if ((_enginePage ?? (FrameworkElement?)_engineHome) is { } engine) current = engine;
 #endif
         if (current is null || _populatedDetail is not { } detail) return false;
         var poster = _returnPosterFocus;
@@ -47,6 +47,9 @@ internal sealed partial class ShellWindow
         _root.Children.Remove(detail);
         current.Visibility = Visibility.Visible;
         current.UpdateLayout();
+#if VIORA_ENGINE
+        if (poster is null && current is EngineHomeSurface top) return top.FocusHero(FocusState.Keyboard);
+#endif
         // A detail opened by mouse may have had no focused poster to return to.
         if (poster is null)
             return current is LegacyPopulatedHomeSurface home ? home.FocusFirstPoster(FocusState.Keyboard) : current.Focus(FocusState.Keyboard);
@@ -82,6 +85,14 @@ internal sealed partial class ShellWindow
             _root.Children.Remove(home);
             _view.Visibility = Visibility.Visible;
         }
+#if VIORA_ENGINE
+        if (_engineHome is { } engineHome)
+        {
+            _root.Children.Remove(engineHome);
+            _engineHome = null;
+            _view.Visibility = Visibility.Visible;
+        }
+#endif
         _populatedDetail = null;
         _populatedHome = null;
         _returnPosterFocus = null;
@@ -407,6 +418,13 @@ internal sealed partial class ShellWindow
         if (_root.XamlRoot is not { } root ||
             FocusManager.GetFocusedElement(root) is not DependencyObject focused) return;
 
+#if VIORA_ENGINE
+        if (_engineHome is { } top)
+        {
+            if (IsDescendant(focused, top)) top.BackToTop(state);
+            return;
+        }
+#endif
         var populated = _populatedHome;
         var welcome = _welcome;
         (ScrollViewer Scroll, FrameworkElement Hero, Button Target) home;
