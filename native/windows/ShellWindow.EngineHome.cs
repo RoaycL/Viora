@@ -328,6 +328,7 @@ internal sealed partial class ShellWindow
     /// </summary>
     private async Task PlayOnEngine(MediaItem item)
     {
+        Viora.WinUI.Mpv.MpvTrace.Write("play: start");
         if (Engine.ServerOf(item) is { } other) await Engine.SwitchTo(other);
         var info = await Engine.Versions(item);
         var source = info.Sources[0];

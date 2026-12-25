@@ -13,12 +13,14 @@ internal sealed partial class ShellWindow
 
     private void OpenServerPlayer(ServerStream stream)
     {
+        MpvTrace.Write($"open: mpv available {MpvPlayerWindow.Available}");
         if (MpvPlayerWindow.Available)
         {
             var window = _mpvWindow;
             if (window is null)
             {
                 window = new MpvPlayerWindow(() => _seekStepMs);
+                MpvTrace.Write("window built");
                 _mpvWindow = window;
                 window.Closed += (_, _) =>
                 {
@@ -27,6 +29,7 @@ internal sealed partial class ShellWindow
                 };
             }
             window.Activate();
+            MpvTrace.Write("window shown");
             window.Open(stream);
             return;
         }

@@ -311,6 +311,10 @@ jobs:
           if (!$p.WaitForExit(240000)) { Stop-Process -Id $p.Id -Force }
           Get-Content "$shots/shots.log" -ErrorAction SilentlyContinue
           Get-ChildItem $shots
+          if ($p.HasExited) { Write-Output "app exit code: $($p.ExitCode)" }
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = (Get-Date).AddMinutes(-6) } -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProviderName -in 'Application Error', '.NET Runtime', 'Windows Error Reporting' } |
+            Select-Object -First 6 | ForEach-Object { Write-Output "---- $($_.ProviderName)"; Write-Output ($_.Message -split "`n" | Select-Object -First 25) }
       - uses: actions/upload-artifact@v4
         with:
           name: viora-windows-shots
