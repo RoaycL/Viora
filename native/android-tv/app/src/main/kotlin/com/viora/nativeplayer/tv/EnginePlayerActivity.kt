@@ -879,7 +879,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         afterOsd()
     }
 
-    private fun closePanel() {
+    internal fun closePanel() {
         if (osd.panel == null) return
         picture.requestFocus()
         osd.panel(null)

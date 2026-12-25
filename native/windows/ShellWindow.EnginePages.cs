@@ -339,8 +339,8 @@ internal sealed partial class ShellWindow
             if (!shell._portraits.TryGetValue(known, out var asked))
                 shell._portraits[known] = asked = shell.EngineImages.File(known, () => Engine.Avatar(s.Id, 160));
             if (await asked is not { } path || shell._exiting) return;
-            over.Child = null;
-            over.Background = new ImageBrush { ImageSource = Bitmap(path, 160), Stretch = Stretch.UniformToFill };
+            // The tile stays under it: some pictures are transparent.
+            over.Child = new Border { CornerRadius = over.CornerRadius, Background = new ImageBrush { ImageSource = Bitmap(path, 160), Stretch = Stretch.UniformToFill } };
         }
 
         private void Enter(ServerRecord s)
