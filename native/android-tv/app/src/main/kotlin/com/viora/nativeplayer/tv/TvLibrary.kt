@@ -353,7 +353,7 @@ internal class WallPage(app: EngineTvActivity, private val server: String, priva
         view.cards(sorted.map { app.cards.poster(ServerItem(server, it)) }, then)
     }
 
-    private companion object { val SORTS = listOf("最近添加", "名称", "年份", "评分") }
+    private companion object { val SORTS = listOf("最近添加", "名称", "上映时间", "评分") }
 }
 
 /** 添加 / 编辑服务器 (lib/features/library/server_edit_page.dart). */

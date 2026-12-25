@@ -30,7 +30,7 @@ internal fun firstFocusable(view: View): View? {
     return null
 }
 
-private fun View.isEnabledForFocus() = isEnabled || this is FocusBox
+private fun View.isEnabledForFocus() = isEnabled || this is PillButton
 
 /** A line of ordinary views side by side (or a block of them): it remembers which one had the focus. */
 @SuppressLint("ViewConstructor")

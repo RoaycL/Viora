@@ -175,8 +175,10 @@ internal open class FocusBox(
         isClickable = true
         clipChildren = false
         clipToPadding = false
+        // Without a background a group skips draw(), and with it the ring.
+        setWillNotDraw(false)
         defaultFocusHighlightEnabled(false)
-        setOnClickListener { onOpen?.invoke() }
+        setOnClickListener { if (isEnabled) onOpen?.invoke() }
         setOnLongClickListener { onMenu?.invoke(); onMenu != null }
     }
 
@@ -268,6 +270,7 @@ internal class PillButton(context: Context, label: String, icon: Icon? = null, l
     private val wait = context.spinner(if (large) 26 else 22)
     private val line = context.row()
     private var shown: Icon? = null
+    private var able = true
 
     var label: String
         get() = words.text.toString()
@@ -300,10 +303,11 @@ internal class PillButton(context: Context, label: String, icon: Icon? = null, l
         busy = busy
     }
 
+    /** A waiting button keeps its place in the row: it can be focused, it only does nothing. The system never focuses a disabled view, so it isn't told. */
+    override fun isEnabled() = able
+
     override fun setEnabled(enabled: Boolean) {
-        super.setEnabled(enabled)
-        // A waiting button keeps its place in the row: it can be focused, it only does nothing.
-        isFocusable = true
+        able = enabled
         repaint(isFocused)
     }
 
