@@ -181,10 +181,15 @@ try
         lock (seen) Check(!seen.Any(x => x.Contains("/Images/")), "no second poster request");
         Check(await posters.File(items[0] with { PrimaryImageTag = null }, 320) is null, "no poster tag: nothing to load");
         var home = await trial.HomePage();
-        Check(string.Join("|", home.Shelves.Select(s => s.Title)) == "继续观看|最近入库" && home.HeroBadge == "最近入库" &&
-              home.Hero.Count == 1 && home.Hero[0] is HomeTile.Item { Value.Id: "m1", Value.BackdropImageTag: "b1" },
-            "home: the stable app's shelves, newest arrivals up top without TMDB");
-        var heroItem = ((HomeTile.Item)home.Hero[0]).Value;
+        if (!VioraEngineMethods.TmdbBuiltinAvailable())
+            Check(string.Join("|", home.Shelves.Select(s => s.Title)) == "继续观看|最近入库" && home.HeroBadge == "最近入库" &&
+                  home.Hero.Count == 1 && home.Hero[0] is HomeTile.Item { Value.Id: "m1", Value.BackdropImageTag: "b1" },
+                "home: the stable app's shelves, newest arrivals up top without TMDB");
+        else // CI builds carry the built-in TMDB key: its rows join from the network, the server's shelves stay.
+            Check(string.Join("|", home.Shelves.Select(s => s.Title).Where(t => t is "继续观看" or "最近入库")) == "继续观看|最近入库",
+                "home: the stable app's shelves next to the built-in TMDB rows");
+        var heroItem = home.Shelves.First(s => s.Title == "最近入库").Tiles.OfType<HomeTile.Item>().First().Value;
+        Check(heroItem is { Id: "m1", BackdropImageTag: "b1" }, "newest arrival carries its backdrop");
         var backdrop = await posters.File($"m1|backdrop|b1|1920", () => trial.BackdropRequest(heroItem, 1920));
         lock (seen) Check(backdrop is not null && seen.Any(x => x.EndsWith("/Items/m1/Images/Backdrop/0")),
             "backdrop fetched from the server, cached by identity");
