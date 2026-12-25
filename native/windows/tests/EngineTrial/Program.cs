@@ -26,6 +26,7 @@ var (listener, port) = Listen();
 using var _1 = listener;
 var address = $"http://127.0.0.1:{port}";
 var seen = new List<string>();
+var fetched = false; // the first server downloaded a subtitle
 string? cloud = null;
 _ = Task.Run(async () =>
 {
@@ -115,7 +116,13 @@ _ = Task.Run(async () =>
                 {
                     new { Type = "Subtitle", Index = 2, Codec = "srt", IsExternal = true, Language = "chi", IsDefault = true },
                     new { Type = "Subtitle", Index = 3, Codec = "ass", IsExternal = true, Language = "eng", IsDefault = false },
-                } } } };
+                }.Concat(fetched ? [new { Type = "Subtitle", Index = 4, Codec = "srt", IsExternal = true, Language = "chi", IsDefault = false }] : []).ToArray() } } };
+        else if (path == "/emby/Users/u1/Items/m1" && ctx.Request.QueryString["Fields"] == "Chapters")
+            reply = new { Id = "m1", Chapters = new object[] { new { Name = "Start", StartPositionTicks = 0L }, new { Name = "Second", StartPositionTicks = 600_000_000L } } };
+        else if (path == "/emby/Items/m1/RemoteSearch/Subtitles/chi")
+            reply = new[] { new { Id = "srt/7", Name = "Movie.zh", ProviderName = "Open Subtitles", Format = "srt", DownloadCount = 12 } };
+        else if (path == "/emby/Items/m1/RemoteSearch/Subtitles/eng") status = 403;
+        else if (path.StartsWith("/emby/Items/m1/RemoteSearch/Subtitles/")) { fetched = true; status = 204; }
         else if (path.StartsWith("/emby/Sessions/Playing")) status = 204;
         else if (path is "/emby/Users/u1/FavoriteItems/m1" or "/emby/Users/u1/PlayedItems/m1") reply = new { };
         else status = 404;
@@ -266,6 +273,15 @@ try
         using (var http = new HttpClient())
             Check(await http.GetStringAsync(relayed) == "VIDEO-BYTES-0123456789", "the relay adds the header");
         trial.ReleaseRelay();
+
+        // The server's own subtitle plugin, chapters and timeline pictures.
+        var plugin = (await trial.FindSubtitles(playback, SubtitleLanguage.Chinese)).Found.FirstOrDefault();
+        Check(plugin?.Label == "Movie.zh · 服务器 · Open Subtitles · SRT · 12 次下载", "the server's plugin finds subtitles: " + plugin?.Label);
+        var fetchedUrl = await plugin!.Fetch(dir.FullName);
+        Check(fetchedUrl?.Contains("/Subtitles/4/") == true, "a subtitle the server fetched plays from the server");
+        Check((await trial.FindSubtitles(playback, SubtitleLanguage.English)).Denied, "an account that may not search says so");
+        Check((await trial.ChaptersOf(trial.ServerId!, playback.Item)) is [_, { Name: "Second", StartMs: 60_000 }], "the server's chapters");
+        Check(await trial.PreviewsOf(trial.ServerId!, playback.Source) is null, "no timeline pictures is no error");
 
         trial.Settings.Danmaku = new DanmakuSettings(true, ["https://danmu.example.com/secret-token/ ", "", "https://danmu.example.com/secret-token"], false);
         Check(trial.Settings.Danmaku is { Enabled: true, UseBuiltin: false, Servers: [var only] } && only.Contains("secret-token"),

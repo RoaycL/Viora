@@ -556,6 +556,19 @@ impl FnosClient {
         Ok(rows)
     }
 
+    pub async fn chapters(&self, _id: &str) -> Result<Vec<crate::segments::ServerChapter>, Error> {
+        Ok(vec![])
+    }
+
+    /// fnOS makes no seek-bar pictures.
+    pub async fn previews(
+        &self,
+        _id: &str,
+        _source_id: &str,
+    ) -> Result<Option<crate::previews::Previews>, Error> {
+        Ok(None)
+    }
+
     /// fnOS exposes no intro/credits markers or chapters.
     pub async fn markers(&self, _id: &str) -> Result<crate::segments::ServerMarkers, Error> {
         Ok(crate::segments::ServerMarkers::default())

@@ -576,12 +576,14 @@ internal class EngineBrowser(
     suspend fun onlineSubtitles(playback: Playback, language: SubtitleLanguage = SubtitleLanguage.CHINESE): SubtitleSearchResult {
         val item = checkNotNull(playback.item) { "Nothing is playing." }
         val episode = item.kind == ItemKind.EPISODE
+        // The sources know an episode by its series' ids and its numbers, never by the episode's own id.
+        val title = if (!episode) item else item.seriesId?.takeUnless { playback.offline }?.let { quietly { accountOf(playback.serverId)?.item(it) } }
         val query = SubtitleQuery(
-            title = if (episode) item.seriesName ?: item.name else item.name,
-            originalTitle = item.originalTitle,
-            year = item.year,
-            tmdbId = item.tmdbId?.toLongOrNull(),
-            imdbId = item.imdbId,
+            title = if (episode) item.seriesName ?: title?.name ?: item.name else item.name,
+            originalTitle = title?.originalTitle,
+            year = title?.year,
+            tmdbId = title?.tmdbId?.toLongOrNull(),
+            imdbId = title?.imdbId,
             season = item.seasonNumber.takeIf { episode },
             episode = item.episodeNumber.takeIf { episode },
         )

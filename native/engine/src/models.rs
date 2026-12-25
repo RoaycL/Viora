@@ -1,5 +1,12 @@
 //! Provider-neutral models handed to the UI.
 
+/// A named place in a file, for the player's chapter menu.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct Chapter {
+    pub name: String,
+    pub start_ms: i64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum ServerKind {
     Emby,

@@ -76,6 +76,12 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     private lateinit var skipHost: FrameLayout
     private lateinit var glass: View
     private lateinit var glassText: android.widget.TextView
+    private lateinit var thumb: FrameThumb
+    private var pictures: FramePictures? = null
+    /** The file [loadExtras] last asked about, on its server. */
+    private var extrasOf: String? = null
+    var chapters: List<uniffi.viora_engine.Chapter> = emptyList()
+        private set
     private lateinit var ring: View
     private lateinit var info: InfoPanel
 
@@ -166,10 +172,13 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         ring = spinner(72)
         skipHost = FrameLayout(this).apply { clipChildren = false }
         glassText = text(44, face = Tv.BOLD).apply { fontFeatureSettings = "tnum" }
-        glass = FrameLayout(this).apply {
+        thumb = FrameThumb(this, scope, 400)
+        glass = column {
+            gravity = Gravity.CENTER_HORIZONTAL
             setPadding(36, 20, 36, 20)
             background = Tv.round(0xCC14161E.toInt(), 24f, 1, Tv.LINE)
-            addView(glassText)
+            addView(thumb, linear(bottom = 16))
+            addView(glassText, linear())
             visibility = View.GONE
         }
         info = InfoPanel(this).apply { visibility = View.GONE }
@@ -264,6 +273,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     /** What belongs to one title is gone with it. */
     private fun reset(o: PlayerSource) {
+        dropExtras()
         streak = if (goingOn) streak + 1 else 0
         goingOn = false
         subtitleChosen = false
@@ -446,6 +456,43 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         styleSubtitles()
         askStillWatching()
         changed()
+        loadExtras(what)
+    }
+
+    /** The timeline's pictures and the chapters, once it plays: neither may hold up the start. */
+    private fun loadExtras(what: EngineBrowser.Playback) {
+        val file = "${what.serverId}|${what.source.itemId}|${what.source.id}"
+        if (what.offline || extrasOf == file) return // the same one, transcoded or opened again
+        dropExtras()
+        extrasOf = file
+        fun ask(block: suspend () -> Unit) = scope.launch {
+            try {
+                block()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Log.i(TAG, "extras: ${failure.javaClass.simpleName}")
+            }
+        }
+        ask {
+            val found = browser.previews(what) ?: return@ask
+            if (extrasOf != file) return@ask found.close()
+            pictures = FramePictures(found)
+            thumb.pictures = pictures
+            Log.i(TAG, "previews: ready")
+        }
+        ask {
+            val found = browser.chapters(what)
+            if (extrasOf == file) chapters = found
+        }
+    }
+
+    private fun dropExtras() {
+        extrasOf = null
+        chapters = emptyList()
+        thumb.pictures = null
+        pictures?.let { old -> browser.work.launch { old.close() } }
+        pictures = null
     }
 
     override fun changed() {
@@ -948,6 +995,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         pending = to
         glassText.text = "${PlayerRules.clock(to)} / ${PlayerRules.clock(durationMs)}"
         glass.visibility = View.VISIBLE
+        thumb.show(to)
         showOsd()
         osd.times(to, durationMs, player?.bufferedMs ?: 0)
         commit?.cancel()
@@ -1071,6 +1119,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     override fun onDestroy() {
         stopPlayer(ended = false)
+        dropExtras()
         window.attributes = window.attributes.apply { preferredDisplayModeId = startMode }
         scope.cancel()
         holdDownloads(false)

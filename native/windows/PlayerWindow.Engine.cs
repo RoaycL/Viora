@@ -45,13 +45,21 @@ internal sealed record PlayerContext(uniffi.viora_engine.MediaItem Item, string 
     public required Func<Task<(uniffi.viora_engine.DanmakuTrack Track, long ShiftMs)?>> Danmaku { get; init; }
     public required Func<long, Task<uniffi.viora_engine.SkipSegment[]>> Segments { get; init; }
     public required Func<uniffi.viora_engine.SubtitleLanguage, Task<ServerOnlineSubtitles>> Subtitles { get; init; }
+    /// <summary>The timeline's pictures, when the server has them.</summary>
+    public Func<Task<uniffi.viora_engine.Previews?>>? Previews { get; init; }
+    public Func<Task<uniffi.viora_engine.Chapter[]>>? Chapters { get; init; }
     public string UserAgent { get; init; } = "";
 }
 
 internal sealed record ServerSkip(long StartMs, long EndMs, string Label);
 
-/// <summary>What an online search found: one line per subtitle, sources that failed, and a download to a local file.</summary>
-internal sealed record ServerOnlineSubtitles(IReadOnlyList<string> Labels, IReadOnlyList<string> Errors, Func<int, Task<string>> Download);
+/// <summary>What an online search found: one line per subtitle, sources that failed, and the picked one as a
+/// file or an address (null: the server has it, but lists it only the next time).</summary>
+internal sealed record ServerOnlineSubtitles(IReadOnlyList<string> Labels, IReadOnlyList<string> Errors, Func<int, Task<string?>> Download)
+{
+    /// <summary>The server's plugins may not be used with this account.</summary>
+    public bool Denied { get; init; }
+}
 
 public sealed partial class PlayerWindow
 {
@@ -272,6 +280,11 @@ public sealed partial class PlayerWindow
             Status.Text = "正在下载字幕…";
             var path = await found.Download(Math.Max(0, list.SelectedIndex));
             if (!ReferenceEquals(_server, stream) || _player is not { } player) return;
+            if (path is null)
+            {
+                Status.Text = "字幕已下载到服务器，重新打开播放后可在字幕菜单里选择";
+                return;
+            }
             if (System.IO.Path.GetExtension(path).ToLowerInvariant() is ".ass" or ".ssa")
             {
                 Status.Text = "这条是 ASS 特效字幕，Windows 系统播放器显示不了，换一条 SRT 的试试";

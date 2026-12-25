@@ -346,6 +346,8 @@ internal sealed partial class ShellWindow
                 Danmaku = () => Engine.Danmaku(current),
                 Segments = duration => Engine.Segments(current, duration),
                 Subtitles = language => OnlineSubtitlesFor(current, language),
+                Previews = () => Engine.PreviewsOf(server, source),
+                Chapters = () => Engine.ChaptersOf(server, item),
                 UserAgent = Engine.PlayerUserAgent,
             },
         });
@@ -353,15 +355,13 @@ internal sealed partial class ShellWindow
 
     private async Task<ServerOnlineSubtitles> OnlineSubtitlesFor(TrialPlayback playback, SubtitleLanguage language)
     {
-        var found = await Engine.OnlineSubtitles(playback, language);
-        var labels = found.Subtitles.Select(o =>
-            $"{o.Name} · {o.Provider}{(o.Language is { } l ? " · " + l : "")}{(o.Format is { } f ? " · " + f : "")}").ToList();
-        return new ServerOnlineSubtitles(labels, found.Errors, async index =>
+        var search = await Engine.FindSubtitles(playback, language);
+        return new ServerOnlineSubtitles(search.Found.Select(f => f.Label).ToList(), search.Errors, index =>
         {
             var dir = System.IO.Path.Combine(EnginePlaces.DataDir, "subtitles");
             System.IO.Directory.CreateDirectory(dir);
-            return await Engine.DownloadSubtitle(found.Subtitles[index], dir);
-        });
+            return search.Found[index].Fetch(dir);
+        }) { Denied = search.Denied };
     }
 
     private static string SourceCaption(uniffi.viora_engine.MediaSource source)

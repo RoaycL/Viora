@@ -10,8 +10,8 @@ use crate::emby::EmbyClient;
 use crate::fnos::FnosClient;
 use crate::log::{self, Level};
 use crate::models::{
-    ItemKind, MediaItem, MediaLibrary, MediaSource, MediaStream, PlaybackInfo, PlaybackRequest,
-    PublicInfo, ReportKind, ServerKind, Session,
+    Chapter, ItemKind, MediaItem, MediaLibrary, MediaSource, MediaStream, PlaybackInfo,
+    PlaybackRequest, PublicInfo, ReportKind, ServerKind, Session,
 };
 use crate::plex::{PlexClient, PlexPin};
 use crate::segments::{self, Lookup, SegmentConfig, SegmentResult};
@@ -63,6 +63,28 @@ fn id_arg(name: &str, value: &str) -> Result<(), Error> {
         return Err(Error::InvalidArgument(format!("{name} is empty")));
     }
     Ok(())
+}
+
+fn chapter_menu(all: Vec<segments::ServerChapter>) -> Vec<Chapter> {
+    let mut out: Vec<Chapter> = all
+        .into_iter()
+        .filter(|c| {
+            !matches!(
+                c.marker.as_deref(),
+                Some("IntroStart" | "IntroEnd" | "CreditsStart")
+            )
+        })
+        .map(|c| Chapter {
+            name: c.name.trim().to_owned(),
+            start_ms: c.start_ms.max(0),
+        })
+        .collect();
+    out.sort_by_key(|c| c.start_ms);
+    out.dedup_by_key(|c| c.start_ms);
+    if out.len() < 2 {
+        out.clear();
+    }
+    out
 }
 
 fn limit_arg(limit: i32) -> Result<(), Error> {
@@ -457,6 +479,27 @@ impl ServerAccount {
         dispatch!(&*self.client.read().await, "set_played", c => c.set_played(&item_id, played).await)
     }
 
+    /// Pictures for the seek bar; None when the server made none (or can't).
+    pub async fn previews(
+        &self,
+        item_id: String,
+        source_id: String,
+    ) -> Result<Option<Arc<crate::previews::Previews>>, Error> {
+        id_arg("item_id", &item_id)?;
+        id_arg("source_id", &source_id)?;
+        dispatch!(&*self.client.read().await, "previews", c => c.previews(&item_id, &source_id).await)
+            .map(|p| p.map(Arc::new))
+    }
+
+    /// A file's chapters in order, one per moment, without Emby's intro and
+    /// credits marks; empty when there are fewer than two.
+    pub async fn chapters(&self, item_id: String) -> Result<Vec<Chapter>, Error> {
+        id_arg("item_id", &item_id)?;
+        let all =
+            dispatch!(&*self.client.read().await, "chapters", c => c.chapters(&item_id).await)?;
+        Ok(chapter_menu(all))
+    }
+
     /// Subtitles the server's plugins can find; Plex and fnOS have none (empty).
     pub async fn search_subtitles(
         &self,
@@ -493,6 +536,42 @@ impl ServerAccount {
         };
         let name = self.client.read().await.name();
         traced(name, "download_subtitle", result)
+    }
+
+    /// `download_subtitle`, then the new external stream of `source` once the
+    /// server lists it (asked for a few seconds). None when it doesn't yet:
+    /// the file is on the server and shows up the next time this is played.
+    pub async fn fetch_subtitle(
+        &self,
+        source: MediaSource,
+        subtitle_id: String,
+    ) -> Result<Option<MediaStream>, Error> {
+        self.download_subtitle(source.item_id.clone(), subtitle_id)
+            .await?;
+        for attempt in 0..5 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            let info = self.playback_info(source.item_id.clone(), false).await?;
+            let added = info
+                .sources
+                .into_iter()
+                .find(|s| s.id == source.id)
+                .and_then(|now| {
+                    now.streams.into_iter().rfind(|s| {
+                        s.kind == crate::models::StreamKind::Subtitle
+                            && s.is_external
+                            && !source
+                                .streams
+                                .iter()
+                                .any(|old| old.kind == s.kind && old.index == s.index)
+                    })
+                });
+            if added.is_some() {
+                return Ok(added);
+            }
+        }
+        Ok(None)
     }
 
     /// Plex servers have no favorites: `Unsupported`.

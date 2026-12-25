@@ -117,6 +117,13 @@ internal class ShotsWalk(private val app: EngineTvActivity, private val dir: Fil
             app.toggleInfo()
             delay(1_500)
             save(app, dir, "$name-info")
+            app.toggleInfo()
+            // The first jump fetches the sheet of frames, the second shows one before the player follows.
+            press(app, KeyEvent.KEYCODE_5)
+            delay(5_000)
+            press(app, KeyEvent.KEYCODE_4)
+            delay(600)
+            save(app, dir, "$name-seek")
         }
     }
 }

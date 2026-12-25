@@ -111,7 +111,7 @@ internal sealed partial class ShellWindow
                                 mpv.ShotShowChrome();
                                 await Shot("5b-player", 1, mpv);
                                 Note($"player state: {mpv.ShotState}");
-                                foreach (var view in new[] { "more", "subtitles", "sources", "info", "slider" })
+                                foreach (var view in new[] { "more", "subtitles", "sources", "info", "seek", "slider" })
                                 {
                                     mpv.ShotOpen(view);
                                     await Shot($"5b-player-{view}", 2, mpv);

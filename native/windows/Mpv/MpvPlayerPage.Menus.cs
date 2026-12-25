@@ -49,7 +49,7 @@ internal sealed partial class MpvPlayerPage
             if (IsEpisode) items.Add(new("选集", PlayerIcons.VideoLibraryOutlined, OpenEpisodes) { ClosesAll = true });
         }
         items.Add(PlayerMenuItem.Sub($"倍速 · {PlayerRules.Rate(_rate)}x", PlayerIcons.Speed, "倍速", RateItems));
-        if (_mpv?.Chapters() is { Count: >= 2 } chapters)
+        if (Chapters() is { Count: >= 2 } chapters)
             items.Add(PlayerMenuItem.Sub($"章节 · {chapters.Count} 个", PlayerIcons.BookmarksOutlined, "章节", ChapterItems));
         items.Add(PlayerMenuItem.Sub($"睡眠定时 · {PlayerSleep.Label}", PlayerIcons.BedtimeOutlined, "睡眠定时", SleepItems));
         items.Add(PlayerMenuItem.Sub($"画面比例 · {Fits[_fit]}", PlayerIcons.AspectRatio, "画面比例",
@@ -84,9 +84,12 @@ internal sealed partial class MpvPlayerPage
         Toast(on ? "已改为硬解" : "已改为软解（CPU 占用会变高，4K 片源可能卡顿）");
     }
 
+    /// <summary>The server's chapters, else the file's own (a server may not have read them, a download has no server).</summary>
+    private List<(double Start, string Name)> Chapters() => _chapters.Count >= 2 ? _chapters : _mpv?.Chapters() ?? [];
+
     private IReadOnlyList<PlayerMenuItem> ChapterItems()
     {
-        var chapters = _mpv?.Chapters() ?? [];
+        var chapters = Chapters();
         var now = chapters.FindLastIndex(c => c.Start <= _positionS + 0.5);
         return chapters.Select((c, i) => new PlayerMenuItem(
             $"{PlayerRules.Clock(c.Start)}  {(c.Name.Length == 0 ? $"第 {i + 1} 章" : c.Name)}{Mark(i == now)}",
@@ -272,7 +275,7 @@ internal sealed partial class MpvPlayerPage
         return items;
     }
 
-    /// <summary>OpenSubtitles / 射手网: the results open as a menu; the one picked is added and shown at once.</summary>
+    /// <summary>The server's plugins, OpenSubtitles and 射手网: the results open as a menu; the one picked is added and shown at once.</summary>
     private async Task SearchSubtitles(SubtitleLanguage language, string name)
     {
         if (_context is not { } context) return;
@@ -284,7 +287,8 @@ internal sealed partial class MpvPlayerPage
             if (!Same()) return;
             if (found.Labels.Count == 0)
             {
-                Toast(found.Errors.Count > 0 ? "搜索字幕失败：" + string.Join("；", found.Errors) : $"没有找到{name}字幕", 4);
+                Toast(found.Errors.Count > 0 ? "搜索字幕失败：" + string.Join("；", found.Errors)
+                    : found.Denied ? "当前账号没有字幕管理权限：请在服务器的用户设置里允许管理字幕" : $"没有找到{name}字幕", 4);
                 return;
             }
             Toast(found.Errors.Count > 0 ? string.Join("；", found.Errors) : $"找到 {found.Labels.Count} 条{name}字幕");
@@ -301,6 +305,11 @@ internal sealed partial class MpvPlayerPage
             {
                 var path = await found.Download(index);
                 if (!Same() || _mpv is null) return;
+                if (path is null)
+                {
+                    Toast("字幕已下载到服务器，重新打开播放后可在字幕菜单里选择", 4);
+                    return;
+                }
                 _subtitlePicked = false;
                 _mpv.AddSubtitle(path, select: true);
                 Toast("已加载字幕：" + found.Labels[index]);

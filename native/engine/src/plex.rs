@@ -2,6 +2,7 @@
 //! plex.tv sign-in or plex.tv/link PIN, then the server's own access token
 //! from plex.tv resources (needed for shared servers), falling back to the
 //! account token.
+use crate::previews::{self, Bif, Previews};
 use crate::segments::{ServerChapter, ServerMarkers, ServerMediaSegment};
 use std::collections::HashSet;
 use std::time::Duration;
@@ -568,6 +569,31 @@ impl PlexClient {
                 })
                 .collect(),
         })
+    }
+
+    pub async fn chapters(&self, id: &str) -> Result<Vec<ServerChapter>, Error> {
+        Ok(self.markers(id).await?.chapters)
+    }
+
+    /// Plex's "video preview thumbnails" of one part, a BIF; None without them.
+    pub async fn previews(&self, _id: &str, part: &str) -> Result<Option<Previews>, Error> {
+        let token = &self
+            .session
+            .as_ref()
+            .ok_or(Error::NotSignedIn(String::new()))?
+            .token;
+        let url = self.url(&format!("/library/parts/{}/indexes/sd", encode(part)), &[]);
+        let request = self
+            .with_identity(self.http.get(url), Some(token))
+            .timeout(previews::BIF_TIMEOUT);
+        match net::send("plex", request).await {
+            Ok(r) => Ok(
+                Bif::parse(net::bytes("plex previews", r, previews::MAX_BYTES).await?)
+                    .map(Previews::bif),
+            ),
+            Err(Error::ItemUnavailable(_) | Error::InvalidArgument(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn seasons(&self, series_id: &str) -> Result<Vec<MediaItem>, Error> {

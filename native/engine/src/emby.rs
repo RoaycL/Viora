@@ -1,6 +1,7 @@
 //! Emby / Jellyfin client. Same requests and identity rules as the stable
 //! app (lib/data/emby/emby_client.dart, lib/data/net/request_composer.dart);
 //! paging completeness comes from `viora_core::catalog::next_page`.
+use crate::previews::{self, Bif, Previews, Tiles};
 use crate::segments::{ServerChapter, ServerMarkers, ServerMediaSegment};
 use std::collections::HashSet;
 use std::time::Duration;
@@ -37,6 +38,7 @@ const LIBRARY_TYPES: [Option<&str>; 6] = [
 
 /// One server line (address) plus the account on it. Create a new client
 /// whenever the line, account or identity changes; nothing is shared.
+#[derive(Clone)]
 pub struct EmbyClient {
     kind: ServerKind,
     base: Url,
@@ -508,25 +510,6 @@ impl EmbyClient {
     /// IntroEnd / CreditsStart on them) and, on Jellyfin 10.10+, media
     /// segments (older Jellyfin answers 404/400: none).
     pub async fn markers(&self, id: &str) -> Result<ServerMarkers, Error> {
-        let path = format!("/Users/{}/Items/{}", encode(self.user_id()?), encode(id));
-        let chapters = async {
-            let item = self
-                .get_json(&path, &[("Fields", "Chapters".to_owned())])
-                .await?;
-            Ok::<_, Error>(
-                item["Chapters"]
-                    .as_array()
-                    .map(Vec::as_slice)
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|c| ServerChapter {
-                        name: c["Name"].as_str().unwrap_or_default().to_owned(),
-                        start_ms: ticks_to_ms(c["StartPositionTicks"].as_f64()).unwrap_or(0),
-                        marker: c["MarkerType"].as_str().map(str::to_owned),
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        };
         let segments = async {
             if self.kind != ServerKind::Jellyfin {
                 return Ok(Vec::new());
@@ -550,11 +533,75 @@ impl EmbyClient {
                 Err(e) => Err(e),
             }
         };
-        let (chapters, media_segments) = tokio::join!(chapters, segments);
+        let (chapters, media_segments) = tokio::join!(self.chapters(id), segments);
         Ok(ServerMarkers {
             media_segments: media_segments?,
             chapters: chapters?,
         })
+    }
+
+    pub async fn chapters(&self, id: &str) -> Result<Vec<ServerChapter>, Error> {
+        let path = format!("/Users/{}/Items/{}", encode(self.user_id()?), encode(id));
+        let item = self
+            .get_json(&path, &[("Fields", "Chapters".to_owned())])
+            .await?;
+        Ok(item["Chapters"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .map(|c| ServerChapter {
+                name: c["Name"].as_str().unwrap_or_default().to_owned(),
+                start_ms: ticks_to_ms(c["StartPositionTicks"].as_f64()).unwrap_or(0),
+                marker: c["MarkerType"].as_str().map(str::to_owned),
+            })
+            .collect())
+    }
+
+    /// Seek-bar pictures of one file; None when the server made none.
+    pub async fn previews(&self, id: &str, source_id: &str) -> Result<Option<Previews>, Error> {
+        if self.kind == ServerKind::Jellyfin {
+            let path = format!("/Users/{}/Items/{}", encode(self.user_id()?), encode(id));
+            let item = self
+                .get_json(&path, &[("Fields", "Trickplay".to_owned())])
+                .await?;
+            return Ok(Tiles::parse(&item["Trickplay"], source_id)
+                .map(|tiles| Previews::tiles(self.clone(), id, source_id, tiles)));
+        }
+        let url = self.url(
+            &format!("/Videos/{}/index.bif", encode(id)),
+            &[
+                ("Width", "320".to_owned()),
+                ("MediaSourceId", source_id.to_owned()),
+            ],
+        );
+        let request = self
+            .request(reqwest::Method::GET, url, true)
+            .timeout(previews::BIF_TIMEOUT);
+        match net::send(self.provider(), request).await {
+            Ok(r) => Ok(
+                Bif::parse(net::bytes("emby previews", r, previews::MAX_BYTES).await?)
+                    .map(Previews::bif),
+            ),
+            Err(Error::ItemUnavailable(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// One JPEG of Jellyfin's trickplay pictures.
+    pub(crate) async fn preview_sheet(
+        &self,
+        id: &str,
+        source_id: &str,
+        width: u32,
+        sheet: u32,
+    ) -> Result<Vec<u8>, Error> {
+        let path = format!("/Videos/{}/Trickplay/{width}/{sheet}.jpg", encode(id));
+        let query = [("MediaSourceId", source_id.to_owned())];
+        let response = self
+            .send(reqwest::Method::GET, &path, &query, None, true)
+            .await?;
+        net::bytes("jellyfin previews", response, previews::MAX_BYTES).await
     }
 
     pub async fn seasons(&self, series_id: &str) -> Result<Vec<MediaItem>, Error> {

@@ -277,9 +277,16 @@ internal sealed partial class EngineTrialSession : IDisposable
     {
         var item = playback.Item;
         var episode = item.Kind == ItemKind.Episode;
+        // The sources know an episode by its series' ids and its numbers, never by the episode's own id.
+        var title = episode ? null : item;
+        if (episode && item.SeriesId is { } series && !playback.Offline)
+        {
+            try { title = await Account.Item(series); }
+            catch (EngineException e) { System.Diagnostics.Debug.WriteLine($"series: {e.GetType().Name}"); }
+        }
         var query = new SubtitleQuery(
-            episode ? item.SeriesName ?? item.Name : item.Name, item.OriginalTitle, item.Year,
-            long.TryParse(item.TmdbId, out var tmdb) ? tmdb : null, item.ImdbId,
+            episode ? item.SeriesName ?? title?.Name ?? item.Name : item.Name, title?.OriginalTitle, title?.Year,
+            long.TryParse(title?.TmdbId, out var tmdb) ? tmdb : null, title?.ImdbId,
             episode ? item.SeasonNumber : null, episode ? item.EpisodeNumber : null);
         using var search = SubtitleSearch();
         return await search.Search(query, language);

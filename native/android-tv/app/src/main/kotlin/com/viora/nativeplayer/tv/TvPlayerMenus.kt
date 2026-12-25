@@ -58,6 +58,7 @@ internal class PlayerMenus(private val app: EnginePlayerActivity) {
                 if (app.isEpisode) add(last("选集", Icon.VIDEO_LIBRARY_OUTLINED, app::episodes))
             }
             add(sub("倍速 · ${PlayerRules.rate(app.rate)}x", Icon.SPEED, "倍速", items = ::rateItems))
+            if (app.chapters.size >= 2) add(sub("章节 · ${app.chapters.size} 个", Icon.BOOKMARKS_OUTLINED, "章节", items = ::chapterItems))
             add(sub("睡眠定时 · ${SleepTimer.label}", Icon.BEDTIME_OUTLINED, "睡眠定时", items = ::sleepItems))
             add(sub("画面比例 · ${EnginePlayerActivity.FITS[app.fit]}", Icon.ASPECT_RATIO, "画面比例") {
                 EnginePlayerActivity.FITS.mapIndexed { i, label -> PlayItem(label + mark(i == app.fit), Icon.ASPECT_RATIO) { app.fit(i) } }
@@ -68,6 +69,13 @@ internal class PlayerMenus(private val app: EnginePlayerActivity) {
                     "片头片尾标记（${if (app.isEpisode) "第 ${o.item.seasonNumber ?: 0} 季各集通用" else "这部电影"}）", items = ::markItems))
             }
             add(last("媒体信息", Icon.INFO_OUTLINED, app::toggleInfo))
+        }
+    }
+
+    private fun chapterItems(): List<PlayItem> {
+        val now = app.chapters.indexOfLast { it.startMs <= app.positionMs + 500 }
+        return app.chapters.mapIndexed { i, c ->
+            PlayItem("${PlayerRules.clock(c.startMs)}  ${c.name.ifEmpty { "第 ${i + 1} 章" }}${mark(i == now)}", Icon.BOOKMARK_BORDER) { app.seekTo(c.startMs) }
         }
     }
 
@@ -168,23 +176,28 @@ internal class PlayerMenus(private val app: EnginePlayerActivity) {
         stage.toast("字幕：${next?.label ?: "关闭"}")
     }
 
-    /** OpenSubtitles / 射手网: the results open as a menu, the one picked is shown at once. */
+    /** The server's plugins, OpenSubtitles and 射手网: the results open as a menu, the one picked is shown at once. */
     private fun search(language: SubtitleLanguage, name: String) {
         val playback = app.playback ?: return
         stage.toast("正在搜索${name}字幕…")
         work("搜索字幕失败：") {
-            val found = browser.onlineSubtitles(playback, language)
+            val found = browser.findSubtitles(playback, language)
             if (app.item?.id != playback.item?.id) return@work
-            if (found.subtitles.isEmpty()) return@work stage.toast(if (found.errors.isEmpty()) "没有找到${name}字幕" else "搜索字幕失败：" + found.errors.joinToString("；"))
-            stage.toast(if (found.errors.isEmpty()) "找到 ${found.subtitles.size} 条${name}字幕" else found.errors.joinToString("；"))
+            if (found.found.isEmpty()) return@work stage.toast(when {
+                found.errors.isNotEmpty() -> "搜索字幕失败：" + found.errors.joinToString("；")
+                found.denied -> "当前账号没有字幕管理权限：请在服务器的用户设置里允许管理字幕"
+                else -> "没有找到${name}字幕"
+            })
+            stage.toast(if (found.errors.isEmpty()) "找到 ${found.found.size} 条${name}字幕" else found.errors.joinToString("；"))
             app.showOsd()
-            menus.open("${name}字幕 · ${found.subtitles.size} 个结果", app.osd.subtitle) {
-                found.subtitles.map { one ->
-                    PlayItem(one.name, Icon.CLOSED_CAPTION_OUTLINED, one.provider) {
+            menus.open("${name}字幕 · ${found.found.size} 个结果", app.osd.subtitle) {
+                found.found.map { one ->
+                    PlayItem(one.name, Icon.CLOSED_CAPTION_OUTLINED, one.detail) {
                         stage.toast("正在下载字幕…")
                         work("下载字幕失败：") {
-                            val file = browser.downloadSubtitle(one, File(app.cacheDir, "subtitles").apply { mkdirs() })
+                            val file = one.fetch(File(app.cacheDir, "subtitles").apply { mkdirs() })
                             if (app.item?.id != playback.item?.id) return@work
+                            if (file == null) return@work stage.toast("字幕已下载到服务器，重新打开播放后可在字幕菜单里选择")
                             app.addSubtitle(file)
                             stage.toast("已加载字幕：${one.name}")
                         }

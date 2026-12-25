@@ -76,6 +76,11 @@ internal sealed partial class MpvPlayerPage : Grid
     };
     private readonly TextBlock _seekText = PlayerUi.Text(44, bold: true, tabular: true);
     private readonly Border _seekGlass;
+    private readonly PreviewThumb _seekThumb = new(400);
+    private PlayerPreview? _preview;
+    /// <summary>What <see cref="LoadExtras"/> last asked for: one file on one server.</summary>
+    private string? _extrasOf;
+    private List<(double Start, string Name)> _chapters = [];
     private readonly Grid _skipHost = new() { HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom };
     private readonly Border _info;
     private readonly StackPanel _infoRows = new() { Spacing = 8, Margin = new Thickness(0, 16, 0, 0) };
@@ -142,7 +147,8 @@ internal sealed partial class MpvPlayerPage : Grid
         _episodesButton = PlayerUi.TextButton(PlayerUi.ButtonLabel("选集"), OpenEpisodes);
         _rateButton = PlayerUi.TextButton(_rateText, () => OpenRateMenu());
 
-        _seekGlass = PlayerUi.Glass(24, new Thickness(36, 20, 36, 20), _seekText);
+        _seekGlass = PlayerUi.Glass(24, new Thickness(36, 20, 36, 20), new StackPanel { Spacing = 16, Children = { _seekThumb, _seekText } });
+        _seekText.HorizontalAlignment = HorizontalAlignment.Center;
         _info = BuildInfo();
         _error = BuildError();
         _toast = PlayerUi.Glass(30, new Thickness(32, 16, 32, 16), _toastText);
@@ -483,6 +489,12 @@ internal sealed partial class MpvPlayerPage : Grid
         _sleepStopped = false;
         PlayerSleep.EndOfItem = false;
         _seekBar.Mark([]);
+        if (_extrasOf is not null && (_context is not { } same || _extrasOf != $"{same.ServerId}|{same.Item.Id}|{same.Source.Id}"))
+        {
+            _extrasOf = null;
+            _chapters = [];
+            DropPreview();
+        }
         _elsewhere = null;
         _next = _previous = null;
         _danmakuTrack = null;
@@ -563,13 +575,49 @@ internal sealed partial class MpvPlayerPage : Grid
         mpv.PausedChanged += p => Ui(() => { _paused = p; ShowPlaying(); if (p) ShowOsd(); });
         mpv.BufferingChanged += b => Ui(() => _buffering = b);
         mpv.SpeedChanged += s => Ui(() => { _rate = s; _rateText.Text = Math.Abs(s - 1) < 0.001 ? "倍速" : PlayerRules.Rate(s) + "x"; });
-        mpv.FileLoaded += () => Ui(() => { _loaded = true; StyleSubtitles(); PickSubtitle(); if (_sleepStopped) mpv.Paused = true; AskStillWatching(); });
+        mpv.FileLoaded += () => Ui(() => { _loaded = true; StyleSubtitles(); PickSubtitle(); if (_sleepStopped) mpv.Paused = true; AskStillWatching(); LoadExtras(); });
         mpv.TracksChanged += () => Ui(PickSubtitle);
         mpv.EndFile += (reason, error) => Ui(() => OnEnd(reason, error));
         mpv.Finished += () => Ui(() => { _finished = true; _ = OnFinished(); });
         mpv.Log += MpvTrace.Write;
         mpv.FileLoaded += () => MpvTrace.Write("file loaded");
         mpv.EndFile += (reason, error) => MpvTrace.Write($"end file {reason} {error}");
+    }
+
+    private void DropPreview()
+    {
+        _seekBar.Preview = _seekThumb.Source = null;
+        _preview?.Dispose();
+        _preview = null;
+    }
+
+    /// <summary>The timeline's pictures and the server's chapters, once it plays: neither may hold up the start.</summary>
+    private async void LoadExtras()
+    {
+        if (_context is not { } context) return;
+        var file = $"{context.ServerId}|{context.Item.Id}|{context.Source.Id}";
+        if (_extrasOf == file) return; // the same one, transcoded or opened again
+        _extrasOf = file;
+        bool Same() => !_closed && _extrasOf == file;
+        async Task Pictures()
+        {
+            if (context.Previews is null || await context.Previews() is not { } found) return;
+            if (!Same()) { found.Dispose(); return; }
+            DropPreview();
+            _seekBar.Preview = _seekThumb.Source = _preview = new PlayerPreview(found);
+            MpvTrace.Write("previews: ready");
+        }
+        async Task Names()
+        {
+            if (context.Chapters is null) return;
+            var found = await context.Chapters();
+            if (Same()) _chapters = found.Select(c => (c.StartMs / 1000.0, c.Name)).ToList();
+        }
+        foreach (var part in new[] { Pictures(), Names() })
+        {
+            try { await part; }
+            catch (Exception e) when (e is not OutOfMemoryException) { MpvTrace.Write($"extras: {e.GetType().Name}"); }
+        }
     }
 
     private void OnEnd(int reason, int error)
@@ -1104,6 +1152,7 @@ internal sealed partial class MpvPlayerPage : Grid
         if (_durationS > 0) target = Math.Min(target, Math.Max(0, _durationS - 1));
         _pendingSeek = target;
         _seekText.Text = PlayerRules.Clock(target);
+        _seekThumb.Show(target);
         _seekGlass.Visibility = Visibility.Visible;
         ShowOsd();
         ShowTimes();
@@ -1295,6 +1344,7 @@ internal sealed partial class MpvPlayerPage : Grid
         ShowPointer(true);
         foreach (var timer in new[] { _tick, _report, _toastTimer, _seekTimer, _countdownTimer, _volumeTimer }) timer.Stop();
         _danmaku.Clock = null;
+        DropPreview();
         var renderer = _renderer;
         var mpv = _mpv;
         _renderer = null;
@@ -1318,6 +1368,7 @@ internal sealed partial class MpvPlayerPage : Grid
         _menu.CloseAll();
         ClosePanel();
         _seekBar.ShotHover(null);
+        _seekGlass.Visibility = Visibility.Collapsed;
         if (_info.Visibility == Visibility.Visible) ToggleInfo();
         ShowOsd();
         switch (what)
@@ -1326,6 +1377,11 @@ internal sealed partial class MpvPlayerPage : Grid
             case "subtitles": OpenSubtitleMenu(); break;
             case "sources": OpenSources(); break;
             case "info": ToggleInfo(); _seekBar.ShotHover(0.4); break;
+            case "seek":
+                _seekText.Text = PlayerRules.Clock(_durationS * 0.6);
+                _seekThumb.Show(_durationS * 0.6);
+                _seekGlass.Visibility = Visibility.Visible;
+                break;
             case "slider": Adjust(AdjustSpec.SubtitleDelay, 0, _ => { }, _ => { }); break;
             case "slider-done": _adjuster?.Finish(); break;
             case "small": ToggleMini(); _miniHover = true; ShowMiniPlaying(); break;

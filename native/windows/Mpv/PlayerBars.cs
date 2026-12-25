@@ -21,9 +21,10 @@ internal sealed class PlayerSeekBar : Grid
     private readonly Ellipse _knob = new() { Width = 22, Height = 22, Fill = PlayerUi.Brush(0xFFFFFFFF), Visibility = Visibility.Collapsed };
     private readonly Border _tip;
     private readonly TextBlock _tipText = PlayerUi.Text(20, tabular: true);
+    private readonly PreviewThumb _thumb = new(320);
     private readonly List<Rectangle> _marks = [];
     private double _position, _length, _cache;
-    private double? _hover, _drag;
+    private double? _hover, _drag, _shown;
     private IReadOnlyList<double> _markSeconds = [];
 
     public event Action<double>? Seek;
@@ -39,9 +40,10 @@ internal sealed class PlayerSeekBar : Grid
             Width = 120, Padding = new Thickness(12, 6, 12, 6), CornerRadius = new CornerRadius(6),
             Background = PlayerUi.Brush(0xE614161E), Child = _tipText, Visibility = Visibility.Collapsed,
         };
-        foreach (var part in new UIElement[] { _rail, _buffered, _played, _knob, _tip }) _canvas.Children.Add(part);
+        foreach (var part in new UIElement[] { _rail, _buffered, _played, _knob, _tip, _thumb }) _canvas.Children.Add(part);
         Children.Add(_canvas);
         SizeChanged += (_, _) => Draw();
+        _thumb.SizeChanged += (_, _) => Draw(); // its height follows the picture
         PointerMoved += (_, e) => { var f = At(e); if (_drag is not null) _drag = f; _hover = f; Draw(); };
         PointerExited += (_, _) => { _hover = null; Draw(); };
         PointerPressed += (_, e) =>
@@ -76,6 +78,13 @@ internal sealed class PlayerSeekBar : Grid
         _length = length;
         _cache = cache;
         Draw();
+    }
+
+    /// <summary>Pictures over the pointer; null: only the time.</summary>
+    public PlayerPreview? Preview
+    {
+        get => _thumb.Source;
+        set { _thumb.Source = value; _shown = null; Draw(); }
     }
 
     /// <summary>Seconds where a 片头 or 片尾 starts or ends.</summary>
@@ -120,14 +129,25 @@ internal sealed class PlayerSeekBar : Grid
             Canvas.SetTop(_marks[i], (44 - h) / 2);
         }
         _knob.Visibility = _tip.Visibility = thick ? Visibility.Visible : Visibility.Collapsed;
-        if (!thick) return;
+        _thumb.Visibility = thick && _thumb.Source is not null ? Visibility.Visible : Visibility.Collapsed;
+        if (!thick) { _shown = null; return; }
         Canvas.SetLeft(_knob, played * width - 11);
         Canvas.SetTop(_knob, 11);
         var over = _drag ?? _hover!.Value;
         _tipText.Text = EngineTrial.PlayerRules.Clock(over * _length);
         _tip.Measure(new Windows.Foundation.Size(120, 100));
         Canvas.SetLeft(_tip, Math.Clamp(over * width - 60, 0, Math.Max(0, width - 120)));
-        Canvas.SetTop(_tip, 44 - 46 - _tip.DesiredSize.Height);
+        var top = 44 - 46 - _tip.DesiredSize.Height;
+        Canvas.SetTop(_tip, top);
+        if (_thumb.Source is null) return;
+        var left = Math.Clamp(over * width - _thumb.Width / 2, 0, Math.Max(0, width - _thumb.Width));
+        Canvas.SetLeft(_thumb, left);
+        Canvas.SetTop(_thumb, top - 6 - _thumb.Height);
+        Canvas.SetLeft(_tip, left + (_thumb.Width - 120) / 2);
+        // The bar is drawn anew four times a second while it plays: only a new place asks for a picture.
+        if (_shown == over) return;
+        _shown = over;
+        _thumb.Show(over * _length);
     }
 
 #if DEBUG

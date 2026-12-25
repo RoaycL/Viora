@@ -145,6 +145,28 @@ pub async fn json(what: &str, response: reqwest::Response) -> Result<Value, Erro
         .map_err(|e| Error::InvalidResponse(format!("{what}: body is not JSON ({e})")))
 }
 
+/// A binary body, refused past `limit` instead of read to the end.
+pub async fn bytes(
+    what: &str,
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| Error::from(e).context(what))?
+    {
+        if out.len() + chunk.len() > limit {
+            return Err(Error::InvalidResponse(format!(
+                "{what}: larger than {limit} bytes"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 /// One path segment. Ids come from the server and must not add path parts.
 pub fn encode(segment: &str) -> String {
     url::form_urlencoded::byte_serialize(segment.as_bytes())

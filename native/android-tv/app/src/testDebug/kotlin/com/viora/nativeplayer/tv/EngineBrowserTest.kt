@@ -18,6 +18,7 @@ import uniffi.viora_engine.SegmentType
 import uniffi.viora_engine.AggregatedTitle
 import uniffi.viora_engine.ServerItem
 import uniffi.viora_engine.danmakuTarget
+import uniffi.viora_engine.SubtitleLanguage
 import uniffi.viora_engine.segmentConfigDefaults
 import uniffi.viora_engine.WebDavConfig
 import uniffi.viora_engine.ServerKind
@@ -98,6 +99,12 @@ class EngineBrowserTest {
                 path.startsWith("/Sessions/Playing") -> 204 to ""
                 path == "/MediaSegments/m1" ->
                     200 to """{"Items":[{"Type":"Intro","StartTicks":0,"EndTicks":900000000},{"Type":"Outro","StartTicks":64000000000,"EndTicks":72000000000}]}"""
+                path == "/Users/u1/Items/m1" && exchange.requestURI.query.orEmpty().contains("Trickplay") ->
+                    200 to """{"Id":"m1","Trickplay":{"src1":{"320":{"Width":320,"Height":180,"TileWidth":10,"TileHeight":10,"ThumbnailCount":720,"Interval":10000}}}}"""
+                path == "/Videos/m1/Trickplay/320/1.jpg" -> 200 to "SHEET"
+                path == "/Items/m1/RemoteSearch/Subtitles/chi" ->
+                    200 to """[{"Id":"srt/7","Name":"流浪地球.zh","ProviderName":"Open Subtitles","Format":"srt","DownloadCount":12}]"""
+                path == "/Items/m1/RemoteSearch/Subtitles/eng" -> 403 to ""
                 path == "/Users/u1/Items/m1" -> 200 to """{"Id":"m1","Chapters":[]}"""
                 else -> 404 to "{}"
             }
@@ -465,6 +472,15 @@ class EngineBrowserTest {
             assertTrue(playback.url, playback.url.startsWith("$address/Videos/m1/stream.mp4?"))
             assertTrue(playback.url, playback.url.contains("MediaSourceId=src1") && playback.url.contains("PlaySessionId=ps1"))
             assertEquals(60_000L, playback.startMs)
+            browser.previews(playback)!!.use { pictures ->
+                val cell = pictures.cell(1_130_000L)
+                assertEquals(listOf(1u, 960u, 180u, 320u), listOf(cell.sheet, cell.x, cell.y, cell.width))
+                assertEquals("SHEET", String(pictures.sheet(cell.sheet)))
+            }
+            assertTrue(browser.chapters(playback).isEmpty())
+            val mine = browser.findSubtitles(playback, SubtitleLanguage.CHINESE).found.first()
+            assertEquals("流浪地球.zh" to "服务器 · Open Subtitles · SRT · 12 次下载", mine.name to mine.detail)
+            assertTrue(browser.findSubtitles(playback, SubtitleLanguage.ENGLISH).denied)
             val transcoded = browser.transcoded(playback, 30_000L)
             assertTrue(transcoded.url, transcoded.url.startsWith("$address/Videos/m1/master.m3u8?") && transcoded.url.contains("VideoCodec=h264"))
             assertEquals(30_000L to true, transcoded.startMs to transcoded.transcoded)

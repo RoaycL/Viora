@@ -21,6 +21,7 @@ pub mod models;
 pub mod net;
 pub mod parental;
 pub mod plex;
+pub mod previews;
 pub mod qr;
 pub mod ratings;
 pub mod segments;
