@@ -68,6 +68,9 @@ internal class PlayerMenus(private val app: EnginePlayerActivity) {
                 add(sub("片头片尾标记" + if (app.mark.isEmpty) "" else " · 已标记", Icon.BOOKMARK_ADD_OUTLINED,
                     "片头片尾标记（${if (app.isEpisode) "第 ${o.item.seasonNumber ?: 0} 季各集通用" else "这部电影"}）", items = ::markItems))
             }
+            if (app.playback != null) add(options.hardwareDecoding.let { hard ->
+                PlayItem("解码方式 · ${if (hard) "硬解" else "软解"}（切换到${if (hard) "软解" else "硬解"}）", Icon.DEVELOPER_BOARD) { stage.closeAll(); app.decodeInHardware(!hard) }
+            })
             add(last("媒体信息", Icon.INFO_OUTLINED, app::toggleInfo))
         }
     }
@@ -137,6 +140,12 @@ internal class PlayerMenus(private val app: EnginePlayerActivity) {
         return buildList {
             add(PlayItem("关闭字幕" + mark(tracks.none { it.selected }), Icon.SUBTITLES_OFF) { app.chooseSubtitle(null) })
             for (t in tracks) add(PlayItem(t.label + mark(t.selected), Icon.CLOSED_CAPTION) { app.chooseSubtitle(t) })
+            val more = tracks.filter { !it.selected && isPlainText(it.format) }
+            if (tracks.any { it.selected } && more.isNotEmpty()) add(sub("第二字幕 · ${app.player?.second?.label ?: "关"}", Icon.SUBTITLES, "第二字幕（双语：显示在主字幕下方；只支持文字字幕）") {
+                val now = app.player?.second
+                listOf(PlayItem("关闭" + mark(now == null), Icon.SUBTITLES_OFF) { app.player?.second = null }) +
+                    more.map { t -> PlayItem(t.label + mark(now?.group?.mediaTrackGroup == t.group.mediaTrackGroup), Icon.SUBTITLES) { app.player?.second = t } }
+            })
             if (app.source != null) add(sub("在线搜索字幕", Icon.TRAVEL_EXPLORE) {
                 listOf(last("中文字幕", Icon.TRANSLATE) { search(SubtitleLanguage.CHINESE, "中文") }, last("英文字幕", Icon.TRANSLATE) { search(SubtitleLanguage.ENGLISH, "英文") })
             })

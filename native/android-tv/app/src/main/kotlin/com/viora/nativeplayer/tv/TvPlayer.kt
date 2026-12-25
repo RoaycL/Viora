@@ -35,7 +35,9 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -89,8 +91,18 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
     private var words: SubtitleView? = null
     private var cues: List<Cue> = emptyList()
     private val ass = AssHandler(AssRenderType.OVERLAY_OPEN_GL, AssHandlerConfig())
-    private val renderers = TvRenderers(activity) { view.post { baseLayer = true } }
+    /** 第二字幕: under the first one and smaller. */
+    private var lowWords: SubtitleView? = null
+    private var lowCues: List<Cue> = emptyList()
+    private val renderers = TvRenderers(activity, object : TextOutput {
+        override fun onCues(cueGroup: CueGroup) {
+            lowCues = cueGroup.cues
+            stack()
+        }
+        @Deprecated("Deprecated in Java") override fun onCues(cues: List<Cue>) = Unit
+    }) { view.post { baseLayer = true } }
     private val selector = DefaultTrackSelector(activity)
+    private val both = TwoSubtitles(selector)
     private val received = AtomicLong()
     private var speedAt = System.nanoTime()
     private var speedFrom = 0L
@@ -132,10 +144,11 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
         val parser = AssSubtitleParserFactory(ass)
         val sources = DefaultMediaSourceFactory(DataSource.Factory { source.createDataSource() }, DefaultExtractorsFactory().withAssMkvSupport(parser, ass))
             .setSubtitleParserFactory(parser)
+        if (!options.hardwareDecoding) renderers.setMediaCodecSelector(MediaCodecSelector.PREFER_SOFTWARE)
         exo = ExoPlayer.Builder(activity)
             .setMediaSourceFactory(sources)
             .setRenderersFactory(renderers.withAssSupport(ass))
-            .setTrackSelector(selector)
+            .setTrackSelector(both)
             .setLoadControl(buffer())
             .build()
         ass.init(exo)
@@ -187,6 +200,15 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
         val next = side(before.size, subtitle)
         wanted = next.id
         item = now.buildUpon().setSubtitleConfigurations(before + next).build().also { exo.setMediaItem(it, positionMs) }
+        exo.prepare()
+    }
+
+    /** Goes on where [old] was, with its tracks and the subtitles added to it. */
+    fun likewise(old: TvPlayer, atMs: Long, paused: Boolean) {
+        selector.parameters = old.selector.parameters
+        both.second = old.both.second
+        item = old.item?.also { exo.setMediaItem(it, atMs) }
+        exo.playWhenReady = !paused
         exo.prepare()
     }
 
@@ -247,6 +269,17 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
         selector.parameters = next.build()
     }
 
+    /** A subtitle shown together with the selected one; null: only that one. Goes with the file. */
+    var second: PlayerTrack?
+        get() = both.second?.let { now -> subtitles.firstOrNull { it.group.mediaTrackGroup == now.group && it.index == now.index && !it.selected } }
+        set(track) {
+            both.second = track?.let { TwoSubtitles.Second(it.group.mediaTrackGroup, it.index) }
+            if (track == null) {
+                lowCues = emptyList()
+                stack()
+            }
+        }
+
     // ---- subtitles: Media3 draws plain ones, libass the styled ones ----
 
     var subtitleDelayMs = 0L
@@ -288,38 +321,61 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
             picture.addView(v, FILL, FILL)
             v.setCues(cues)
         }
-        now.setApplyEmbeddedStyles(true)
-        now.setFractionalTextSize(SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * options.subtitleScale.toFloat())
-        val lift = (100 - options.subtitlePosition).coerceIn(0, 60) / 100f
-        now.setBottomPaddingFraction(SubtitleView.DEFAULT_BOTTOM_PADDING_FRACTION + lift)
+        val low = lowWords?.takeIf { it.tag == density } ?: SubtitleView(now.context).also { v ->
+            lowWords?.let(picture::removeView)
+            v.tag = density
+            lowWords = v
+            picture.addView(v, FILL, FILL)
+        }
+        val size = SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * options.subtitleScale.toFloat()
+        now.setFractionalTextSize(size)
+        low.setFractionalTextSize(size * SECOND_SIZE)
         val black = 0xE6000000.toInt()
-        when {
-            look == SubtitleLook(-1, "auto", 1.0) -> now.setUserDefaultStyle()
-            look.edge == "box" -> now.setStyle(CaptionStyleCompat(look.color, 0x99000000.toInt(), 0, CaptionStyleCompat.EDGE_TYPE_NONE, black, null))
-            else -> now.setStyle(CaptionStyleCompat(look.color, 0, 0,
+        for (v in listOf(now, low)) when {
+            look == SubtitleLook(-1, "auto", 1.0) -> v.setUserDefaultStyle()
+            look.edge == "box" -> v.setStyle(CaptionStyleCompat(look.color, 0x99000000.toInt(), 0, CaptionStyleCompat.EDGE_TYPE_NONE, black, null))
+            else -> v.setStyle(CaptionStyleCompat(look.color, 0, 0,
                 if (look.edge == "shadow") CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW else CaptionStyleCompat.EDGE_TYPE_OUTLINE, black, null))
         }
         val light = if (hdr != null) options.hdrSubtitles.toFloat() else 1f
-        for (i in 0 until picture.childCount) picture.getChildAt(i).takeIf { it === now || it is AssSubtitleView }?.let { v ->
+        for (i in 0 until picture.childCount) picture.getChildAt(i).takeIf { it === now || it === low || it is AssSubtitleView }?.let { v ->
             if (light > 0.99f) v.setLayerType(View.LAYER_TYPE_NONE, null)
             else v.setLayerType(View.LAYER_TYPE_HARDWARE, Paint().apply { colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setScale(light, light, light, 1f) }) })
         }
         this.covered = covered
-        dodge()
+        stack()
     }
 
     private var covered = 0f
+    private val lift get() = (100 - options.subtitlePosition).coerceIn(0, 60) / 100f
+
+    /** Plain lines at the bottom (not a sign placed somewhere in the picture). */
+    private fun atBottom(all: List<Cue>) = all.isNotEmpty() && all.all { it.line == Cue.DIMEN_UNSET || it.lineType == Cue.LINE_TYPE_FRACTION && it.line > 0.6f || it.lineType == Cue.LINE_TYPE_NUMBER && it.line < 0 }
+
+    /** The second subtitle at the bottom and the first right above it; under an ASS one, which has its own places, at the top. */
+    private fun stack() {
+        val high = words ?: return
+        val low = lowWords ?: return
+        val base = SubtitleView.DEFAULT_BOTTOM_PADDING_FRACTION + lift
+        val lines = lowCues.sumOf { cue -> cue.text?.trim()?.lineSequence()?.count() ?: 0 }
+        val tall = lines * SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * options.subtitleScale.toFloat() * SECOND_SIZE * LINE
+        val styled = subtitles.firstOrNull { it.selected }?.let { !isPlainText(it.format) } == true
+        low.setBottomPaddingFraction(if (styled) (1f - SubtitleView.DEFAULT_BOTTOM_PADDING_FRACTION - tall).coerceAtLeast(0f) else base)
+        high.setBottomPaddingFraction(base + if (styled) 0f else tall)
+        // Its place is ours to choose, whatever the file says.
+        low.setCues(lowCues.map { it.buildUpon().setLine(Cue.DIMEN_UNSET, Cue.TYPE_UNSET).setLineAnchor(Cue.TYPE_UNSET).setPosition(Cue.DIMEN_UNSET).setPositionAnchor(Cue.TYPE_UNSET).build() })
+        dodge()
+    }
 
     /** Lines at the bottom move above the controls while those are shown; signs placed elsewhere stay. */
     private fun dodge() {
         val v = words ?: return
         val high = view.height.toFloat()
         if (high <= 0 || v.height <= 0) return
-        val below = cues.isNotEmpty() && cues.all { it.line == Cue.DIMEN_UNSET || it.lineType == Cue.LINE_TYPE_FRACTION && it.line > 0.6f || it.lineType == Cue.LINE_TYPE_NUMBER && it.line < 0 }
-        val lift = (100 - options.subtitlePosition).coerceIn(0, 60) / 100f
+        val below = atBottom(cues) || cues.isEmpty() && lowCues.isNotEmpty()
         val bottom = picture.top + v.height * (1 - SubtitleView.DEFAULT_BOTTOM_PADDING_FRACTION - lift)
         val to = if (covered > 0 && below) minOf(0f, high * (1 - covered) - bottom) else 0f
-        if (v.translationY != to) v.animate().translationY(to).setDuration(if (cues.isEmpty()) 0 else Tv.SCROLL_MS).start()
+        for (one in listOfNotNull(v, lowWords)) if (one.translationY != to) one.animate().translationY(to).setDuration(if (cues.isEmpty() && lowCues.isEmpty()) 0 else Tv.SCROLL_MS).start()
     }
 
     fun fit(mode: Int) {
@@ -356,6 +412,7 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
             wanted?.let { id ->
                 subtitles.firstOrNull { sideId(it.format)?.toString() == id }?.let { wanted = null; select(C.TRACK_TYPE_TEXT, it) }
             }
+            stack()
             events.tracks()
             fun missing(type: Int) = tracks.groups.filter { it.type == type }.let { all -> all.isNotEmpty() && all.none { it.isSupported } }
             val picture = missing(C.TRACK_TYPE_VIDEO)
@@ -408,6 +465,9 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
 
     private companion object {
         const val SIDE = 128
+        /** The second subtitle against the first (lib/player/mpv_engine.dart), and a line's height against its text. */
+        const val SECOND_SIZE = 0.8f
+        const val LINE = 1.25f
         val PASSED = mapOf(C.ENCODING_AC3 to "Dolby Digital", C.ENCODING_E_AC3 to "Dolby Digital Plus", C.ENCODING_E_AC3_JOC to "Dolby Digital Plus（Atmos）",
             C.ENCODING_AC4 to "Dolby AC-4", C.ENCODING_DOLBY_TRUEHD to "Dolby TrueHD", C.ENCODING_DTS to "DTS", C.ENCODING_DTS_HD to "DTS-HD", C.ENCODING_DTS_UHD_P2 to "DTS:X")
         val CODECS = mapOf(MimeTypes.AUDIO_AC3 to "AC3", MimeTypes.AUDIO_E_AC3 to "E-AC3", MimeTypes.AUDIO_E_AC3_JOC to "E-AC3 Atmos", MimeTypes.AUDIO_TRUEHD to "TrueHD",

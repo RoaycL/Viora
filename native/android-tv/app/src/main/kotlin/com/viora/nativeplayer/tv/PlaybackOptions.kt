@@ -73,6 +73,10 @@ internal class PlaybackOptions(private val settings: EngineSettings) {
     var autoFrameRate: Boolean
         get() = playback.optBoolean("autoFrameRate", true)
         set(value) = put(P, "autoFrameRate", value)
+    /** 解码方式. Off: the TV's software decoders, for files its hardware shows broken. */
+    var hardwareDecoding: Boolean
+        get() = playback.optBoolean("mpvHardwareDecoding", true)
+        set(value) = put(P, "mpvHardwareDecoding", value)
     var tunneling: Boolean
         get() = playback.optBoolean("tunneling", false)
         set(value) = put(P, "tunneling", value)

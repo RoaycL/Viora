@@ -21,6 +21,7 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.text.TextOutput
+import androidx.media3.exoplayer.text.TextRenderer
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
 
@@ -30,7 +31,7 @@ import androidx.media3.exoplayer.video.VideoRendererEventListener
  * and FFmpeg after the system's own sound decoders, so passthrough stays as it is.
  */
 @OptIn(UnstableApi::class)
-internal class TvRenderers(private val app: Context, private val onBaseLayer: () -> Unit) : DefaultRenderersFactory(app) {
+internal class TvRenderers(private val app: Context, private val second: TextOutput, private val onBaseLayer: () -> Unit) : DefaultRenderersFactory(app) {
     /** 音画同步: the picture follows the sound's clock, so a clock that is ahead shows the picture earlier. Positive = sound later. */
     @Volatile var audioDelayUs = 0L
     /** Positive = subtitles later. */
@@ -55,6 +56,8 @@ internal class TvRenderers(private val app: Context, private val onBaseLayer: ()
     override fun buildTextRenderers(context: Context, output: TextOutput, outputLooper: Looper, extensionRendererMode: Int, out: ArrayList<Renderer>) {
         val built = ArrayList<Renderer>()
         super.buildTextRenderers(context, output, outputLooper, extensionRendererMode, built)
+        // 第二字幕. The last one: TwoSubtitles gives it its track, Media3 itself never picks it.
+        built += TextRenderer(second, outputLooper)
         built.mapTo(out) { text ->
             object : ForwardingRenderer(text) {
                 override fun render(positionUs: Long, elapsedRealtimeUs: Long) = super.render(positionUs - subtitleDelayUs, elapsedRealtimeUs)

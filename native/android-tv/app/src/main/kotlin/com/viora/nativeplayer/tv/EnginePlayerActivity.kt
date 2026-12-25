@@ -583,6 +583,24 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         player?.rate(value)
     }
 
+    /** 解码方式: Media3 chooses its decoders when it starts, so the same stream opens again where it is. */
+    fun decodeInHardware(on: Boolean) {
+        options.hardwareDecoding = on
+        val what = playback ?: return
+        val old = player ?: return
+        val at = positionMs
+        val still = old.paused
+        commit?.cancel()
+        pending = null
+        screen.removeAllViews()
+        old.release()
+        val chosen = defaultSubtitle
+        run(what.copy(startMs = at))
+        defaultSubtitle = chosen
+        player?.likewise(old, at, still)
+        stage.toast(if (on) "已改为硬解" else "已改为软解（CPU 占用会变高，4K 片源可能卡顿）")
+    }
+
     fun fit(mode: Int) {
         fit = mode
         player?.fit(mode)

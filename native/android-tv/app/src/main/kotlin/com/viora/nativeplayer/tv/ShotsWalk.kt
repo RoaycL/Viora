@@ -3,9 +3,11 @@ package com.viora.nativeplayer.tv
 import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.net.Uri
 import android.util.Log
 import android.view.KeyEvent
 import android.view.View
+import androidx.media3.common.MimeTypes
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -124,6 +126,28 @@ internal class ShotsWalk(private val app: EngineTvActivity, private val dir: Fil
             press(app, KeyEvent.KEYCODE_4)
             delay(600)
             save(app, dir, "$name-seek")
+            delay(3_000)
+            subtitles(app, dir, name)
+            note(dir, "player done")
+        }
+
+        /** The demo has no subtitles, so two of ours: both at once, then the same after the change to software decoding. */
+        private suspend fun subtitles(app: EnginePlayerActivity, dir: File, name: String) {
+            for ((tag, words) in listOf("en" to "The second subtitle, in a smaller size", "zh" to "第一字幕，在第二字幕的上方")) {
+                val file = File(app.cacheDir, "shot-$tag.srt")
+                file.writeText("1\n00:00:00,000 --> 09:00:00,000\n$words\n")
+                app.player?.add(EngineBrowser.Subtitle(Uri.fromFile(file).toString(), MimeTypes.APPLICATION_SUBRIP, tag, tag, false))
+                delay(5_000)
+            }
+            fun state() = "subtitles=${app.player?.subtitles?.map { "${it.label} ${it.selected}" }} second=${app.player?.second?.label} decoder=${app.player?.decoder}"
+            app.player?.let { one -> one.second = one.subtitles.firstOrNull { !it.selected } }
+            delay(4_000)
+            save(app, dir, "$name-two-subtitles")
+            note(dir, state())
+            app.decodeInHardware(false)
+            delay(12_000)
+            save(app, dir, "$name-software")
+            note(dir, state())
         }
     }
 }
