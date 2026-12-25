@@ -136,7 +136,10 @@ internal class ShotsWalk(private val app: EngineTvActivity, private val dir: Fil
         private suspend fun subtitles(app: EnginePlayerActivity, dir: File, name: String) {
             for ((tag, words) in listOf("en" to "The second subtitle, in a smaller size", "zh" to "第一字幕，在第二字幕的上方")) {
                 val file = File(app.cacheDir, "shot-$tag.srt")
-                file.writeText("1\n00:00:00,000 --> 09:00:00,000\n$words\n")
+                // Line after line like a real file: Media3 takes the start of the last line for the end of the file,
+                // so with one line for the whole film nothing is read again once the track was turned off.
+                fun at(s: Int) = "%02d:%02d:%02d,000".format(Locale.ROOT, s / 3600, s / 60 % 60, s % 60)
+                file.writeText((0 until 2_700).joinToString("\n") { i -> "${i + 1}\n${at(i * 4)} --> ${at(i * 4 + 4)}\n$words\n" })
                 app.player?.add(EngineBrowser.Subtitle(Uri.fromFile(file).toString(), MimeTypes.APPLICATION_SUBRIP, tag, tag, false))
                 delay(5_000)
             }
