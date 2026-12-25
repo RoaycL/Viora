@@ -1,0 +1,65 @@
+using uniffi.viora_engine;
+using Viora.WinUI.EngineTrial;
+
+/// <summary>The player's rules and saved settings, without a window or a server.</summary>
+internal static class PlayerRulesTest
+{
+    private static MediaItem Item(string id, ItemKind kind, string name = "", int? season = null, int? episode = null, int? year = null) => new(
+        id, name, null, kind, year, [], null, null, null, null, null, null, null, null, null, null, null,
+        kind == ItemKind.Episode ? "series" : null, kind == ItemKind.Episode ? "剧" : null, null, season, episode, null);
+
+    public static void Run(Action<bool, string> check)
+    {
+        check(PlayerRules.Title(Item("m", ItemKind.Movie, "片", year: 2020)) == "片 (2020)", "movie title carries its year");
+        check(PlayerRules.Title(Item("e", ItemKind.Episode, "开端", 2, 3)) == "剧 第 2 季 第 3 集 - 开端", "episode title");
+        check(PlayerRules.Title(Item("e", ItemKind.Episode, "第 3 集", 1, 3)) == "剧 第 3 集", "season 1 and a plain name are left out");
+        check(PlayerRules.EpisodeLabel(Item("e", ItemKind.Episode, "第3集", 1, 3)) == "第 3 集", "episode label does not repeat itself");
+
+        MediaItem[] all = [Item("s0", ItemKind.Episode, season: 0, episode: 1), Item("b1", ItemKind.Episode, season: 2, episode: 1),
+            Item("a2", ItemKind.Episode, season: 1, episode: 2), Item("a1", ItemKind.Episode, season: 1, episode: 1)];
+        check(PlayerRules.Neighbour(all, "a2", 1)?.Id == "b1" && PlayerRules.Neighbour(all, "a2", -1)?.Id == "a1", "next and previous cross seasons in order");
+        check(PlayerRules.Neighbour(all, "b1", 1) is null && PlayerRules.Neighbour(all, "s0", 1) is null, "the last episode does not lead to the specials");
+        check(PlayerRules.Seasons(all).SequenceEqual([1, 2, 0]), "specials come last");
+
+        check(PlayerRules.Volume(0.98, 1.03, held: false) == 1 && PlayerRules.Volume(1, 1.05, held: false) == 1.05, "volume stops at 100% before the boost");
+        check(PlayerRules.Volume(1, 1.05, held: true) == 1 && PlayerRules.Volume(1.98, 2.5, held: false) == 2, "a held key stays at 100%, the top is 200%");
+        check(PlayerRules.StepRate(1, 1) == 1.25 && PlayerRules.StepRate(3, 1) == 3 && PlayerRules.StepRate(0.5, -1) == 0.5, "speed steps stay in range");
+        check(PlayerRules.Clock(3723) == "1:02:03" && PlayerRules.Clock(63) == "01:03", "clock");
+        check(PlayerRules.DownloadStatus(0, 72) == "已缓冲 1 分 12 秒" && PlayerRules.DownloadStatus(0, 1) == "0 KB/s", "a full buffer is not a lost connection");
+
+        var mark = new ManualMark(null, 90_000, 60_000);
+        SkipSegment[] found = [new(SegmentType.Intro, 5_000, 80_000, "server", 1), new(SegmentType.Recap, 0, 5_000, "server", 1)];
+        var merged = mark.Over(found, 1_000_000);
+        check(merged.Count == 3 && merged.Single(s => s.Kind == SegmentType.Intro) is { Provider: "manual", EndMs: 90_000 }, "a mark replaces the found one of its kind only");
+        check(merged.Single(s => s.Kind == SegmentType.Credits) is { StartMs: 940_000, EndMs: 1_000_000 }, "credits are counted from the end");
+        check(new ManualMark(null, 90_000, null).For(60_000).Count == 0, "a mark longer than the file is ignored");
+
+        var modes = new SkipModes(SkipMode.Auto, SkipMode.Button, SkipMode.Auto, true);
+        SkipAction? At(long ms, MediaItem item, bool next = true) => PlayerRules.Skip(merged, ms, 1_000_000, item, next, modes, _ => false);
+        check(At(6_000, all[2]) is { Automatic: true } && At(6_000, all[3]) is { Automatic: false }, "the first episode's intro is only offered");
+        check(At(950_000, all[2]) is { NextEpisode: true } && At(950_000, all[2], next: false) is { NextEpisode: false }, "credits lead on when there is a next episode");
+        check(At(500_000, all[2]) is null, "nothing to skip in the middle");
+        SkipSegment[] early = [new(SegmentType.Credits, 900_000, 950_000, "server", 1)];
+        check(PlayerRules.Skip(early, 910_000, 1_000_000, all[2], true, modes, _ => false) is { NextEpisode: false }, "a scene after the credits is not lost");
+    }
+
+    public static void Preferences(EngineTrialSession session, Action<bool, string> check)
+    {
+        var p = session.Player;
+        check(p.Volume == 1 && p.HardwareDecoding && p.SubtitleLook.Label == "默认" && p.Skips.Intro == SkipMode.Auto, "player defaults");
+        p.Volume = 1.2;
+        p.AudioDelayMs = -250;
+        p.SubtitleLook = new SubtitleLook(0xFFFFE15A, "shadow", 1.6);
+        p.DanmakuFont = 40;
+        var again = session.Player;
+        check(again.Volume == 1.2 && again.AudioDelayMs == -250 && again.DanmakuFont == 40, "player settings are saved");
+        check(again.SubtitleLook.Label == "黄 · 阴影 · 粗", "subtitle look is saved");
+
+        var episode = Item("e1", ItemKind.Episode, season: 1, episode: 1);
+        session.SaveMark(episode, new ManualMark(null, 90_000, null));
+        check(session.Mark(Item("e2", ItemKind.Episode, season: 1, episode: 2)).IntroEndMs == 90_000, "a mark serves the whole season");
+        check(session.Mark(Item("e3", ItemKind.Episode, season: 2, episode: 1)).IsEmpty, "another season has its own");
+        session.SaveMark(episode, new ManualMark());
+        check(session.Mark(episode).IsEmpty, "a mark can be cleared");
+    }
+}

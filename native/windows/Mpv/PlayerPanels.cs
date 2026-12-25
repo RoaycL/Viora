@@ -1,0 +1,345 @@
+#if VIORA_ENGINE
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
+using uniffi.viora_engine;
+using Viora.WinUI.EngineTrial;
+using Windows.System;
+
+namespace Viora.WinUI.Mpv;
+
+/// <summary>
+/// The two panels that take the button row's place (stable SourcesPanel and EpisodesPanel): a
+/// line with the groups or seasons, then cards side by side. ← → pick a card, ↑ ↓ change the
+/// group, Enter plays it.
+/// </summary>
+internal abstract class PlayerPanel : Grid
+{
+    private readonly StackPanel _head = new() { Orientation = Orientation.Horizontal };
+    private readonly StackPanel _cards = new() { Orientation = Orientation.Horizontal, Spacing = 20 };
+    private readonly ScrollViewer _scroll;
+    private readonly List<(FrameworkElement View, Action<bool> Paint, Action Pick)> _items = [];
+    private int _selected = -1;
+
+    protected PlayerPanel(double height, double cardsHeight)
+    {
+        Height = height;
+        _head.VerticalAlignment = VerticalAlignment.Top;
+        _scroll = new ScrollViewer
+        {
+            Height = cardsHeight, Content = _cards, IsTabStop = false, VerticalAlignment = VerticalAlignment.Bottom,
+            HorizontalScrollMode = ScrollMode.Enabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
+            VerticalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+        };
+        Children.Add(_head);
+        Children.Add(_scroll);
+        // The wheel goes along the row.
+        _scroll.AddHandler(PointerWheelChangedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, e) =>
+        {
+            e.Handled = true;
+            _scroll.ChangeView(_scroll.HorizontalOffset - e.GetCurrentPoint(_scroll).Properties.MouseWheelDelta, null, null);
+        }), true);
+        // The page's click-to-pause must not see clicks between the cards.
+        Tapped += (_, e) => e.Handled = true;
+    }
+
+    protected void Head(string title, IEnumerable<(string Label, bool Selected, Action Pick)> groups, string? note = null, bool failed = false)
+    {
+        _head.Children.Clear();
+        var text = PlayerUi.Text(22, bold: true);
+        text.Text = title;
+        _head.Children.Add(text);
+        foreach (var (label, selected, pick) in groups) _head.Children.Add(PlayerUi.TextButton(PlayerUi.ButtonLabel(label), pick, selected));
+        if (note is null) return;
+        var small = PlayerUi.Text(18, color: failed ? 0xFFFF6B6B : PlayerUi.TextTertiary);
+        small.Text = note;
+        small.Margin = new Thickness(20, 0, 0, 0);
+        _head.Children.Add(small);
+    }
+
+    protected void Cards(IReadOnlyList<(FrameworkElement View, Action<bool> Paint, Action Pick)> cards, int entry)
+    {
+        _cards.Children.Clear();
+        _items.Clear();
+        _items.AddRange(cards);
+        _selected = -1;
+        for (int i = 0; i < cards.Count; i++)
+        {
+            var index = i;
+            var (view, paint, pick) = cards[i];
+            paint(false);
+            view.PointerEntered += (_, _) => Select(index, scroll: false);
+            view.PointerExited += (_, _) => { if (_selected == index) Select(-1); };
+            view.Tapped += (_, e) => { e.Handled = true; pick(); };
+            _cards.Children.Add(view);
+        }
+        if (entry < 0 || entry >= cards.Count) return;
+        // Opens at the current one, in the middle.
+        void Center()
+        {
+            var width = cards[entry].View.Width + 20;
+            _scroll.UpdateLayout();
+            _scroll.ChangeView(Math.Max(0, entry * width - (_scroll.ViewportWidth - cards[entry].View.Width) / 2), null, null, true);
+        }
+        if (_scroll.IsLoaded) Center();
+        else _scroll.Loaded += (_, _) => Center();
+        _entry = entry;
+    }
+
+    private int _entry;
+
+    private void Select(int index, bool scroll = true)
+    {
+        if (_selected >= 0 && _selected < _items.Count) _items[_selected].Paint(false);
+        _selected = index;
+        if (index < 0 || index >= _items.Count) return;
+        _items[index].Paint(true);
+        if (scroll) _items[index].View.StartBringIntoView(new BringIntoViewOptions { HorizontalAlignmentRatio = 0.5 });
+    }
+
+    /// <summary>The next group (season, resolution) in this direction.</summary>
+    protected abstract void NextGroup(int way);
+
+    public bool Key(VirtualKey key)
+    {
+        switch (key)
+        {
+            case VirtualKey.Left: Select(_selected < 0 ? _entry : Math.Max(0, _selected - 1)); return true;
+            case VirtualKey.Right: Select(_selected < 0 ? _entry : Math.Min(_items.Count - 1, _selected + 1)); return true;
+            case VirtualKey.Up: NextGroup(-1); return true;
+            case VirtualKey.Down: NextGroup(1); return true;
+            case VirtualKey.Enter when _selected >= 0 && _selected < _items.Count: _items[_selected].Pick(); return true;
+            default: return false;
+        }
+    }
+}
+
+/// <summary>「播放资源」: this title's versions, on every server, by resolution.</summary>
+internal sealed class PlayerSourcesPanel : PlayerPanel
+{
+    private static readonly string[] Groups = ["4K", "1080P", "其他"];
+    private readonly string _server, _source;
+    private readonly Action<PlayerSource> _pick;
+    private IReadOnlyList<PlayerSource> _options;
+    private string? _group;
+    private string? _note;
+    private bool _failed;
+
+    public PlayerSourcesPanel(string server, string source, IReadOnlyList<PlayerSource> known, Task<IReadOnlyList<PlayerSource>>? more,
+        Action<PlayerSource> pick) : base(270, 180)
+    {
+        (_server, _source, _options, _pick) = (server, source, known, pick);
+        if (more is { IsCompleted: false }) _note = "正在查找各服务器上的资源…";
+        if (more is not null) _ = Add(more);
+        Show();
+    }
+
+    private async Task Add(Task<IReadOnlyList<PlayerSource>> more)
+    {
+        var before = _options.Count;
+        try
+        {
+            _options = [.. _options, .. await more];
+            _note = null;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { (_note, _failed) = ("查找资源失败", true); }
+        Show();
+        MpvTrace.Write($"sources: {before} here, {_options.Count - before} more");
+    }
+
+    private bool Current(PlayerSource o) => o.ServerId == _server && o.Source.Id == _source;
+
+    private string[] Shown() => Groups.Where(g => _options.Any(o => PlayerRules.ResolutionGroup(o.Source) == g)).ToArray();
+
+    private void Show()
+    {
+        var groups = Shown();
+        var current = _options.FirstOrDefault(Current);
+        var group = _group ?? (current is null ? groups.FirstOrDefault() : PlayerRules.ResolutionGroup(current.Source));
+        Head("播放资源：", groups.Select(g => (g, g == group, (Action)(() => { _group = g; Show(); }))), _note, _failed);
+        var options = _options.Where(o => PlayerRules.ResolutionGroup(o.Source) == group).ToList();
+        Cards(options.Select(o => Card(o, Current(o))).ToList(), Math.Max(0, options.FindIndex(Current)));
+    }
+
+    protected override void NextGroup(int way)
+    {
+        var groups = Shown();
+        if (groups.Length < 2) return;
+        var current = _group ?? (_options.FirstOrDefault(Current) is { } c ? PlayerRules.ResolutionGroup(c.Source) : groups[0]);
+        _group = groups[Math.Clamp(Array.IndexOf(groups, current) + way, 0, groups.Length - 1)];
+        Show();
+    }
+
+    private (FrameworkElement, Action<bool>, Action) Card(PlayerSource option, bool current)
+    {
+        var s = option.Source;
+        var badges = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10.5, VerticalAlignment = VerticalAlignment.Center };
+        if (PlayerRules.Resolution(s) is var r and not "未知") badges.Children.Add(Badge(r, 0xFFFFFFFF));
+        var range = PlayerRules.Range(s);
+        if (range is "SDR")
+        {
+            var sdr = PlayerUi.Text(16.5, bold: true, color: 0x99FFFFFF);
+            sdr.Text = range;
+            badges.Children.Add(sdr);
+        }
+        else badges.Children.Add(Badge(range, range == "杜比视界" ? 0xFFFFFFFF : 0xFFFFD27A));
+        var top = new Grid { Height = 30 };
+        top.Children.Add(badges);
+        var check = PlayerIcons.Create(current ? PlayerIcons.CheckCircle : PlayerIcons.RadioButtonUnchecked, 26, PlayerUi.Brush(current ? 0xFF7BE07B : 0x66FFFFFF));
+        check.HorizontalAlignment = HorizontalAlignment.Right;
+        top.Children.Add(check);
+
+        StackPanel Fact(string icon, string text)
+        {
+            var words = PlayerUi.Text(20, color: 0xB3FFFFFF);
+            words.Text = text;
+            return new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children = { PlayerIcons.Create(icon, 20, PlayerUi.Brush(0xB3FFFFFF)), words } };
+        }
+        var facts = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 20 };
+        facts.Children.Add(Fact(PlayerIcons.SdStorageOutlined, s.Size is { } size ? $"{size / 1073741824.0:0.00} GB" : "—"));
+        facts.Children.Add(Fact(PlayerIcons.Speed, s.Bitrate is { } rate ? $"{rate / 1_000_000.0:0.00} Mbps" : "—"));
+        var server = PlayerUi.Text(20);
+        server.Text = option.ServerName;
+        server.Margin = new Thickness(0, 10, 0, 0);
+        var card = new Border
+        {
+            Width = 340, Height = 160, Padding = new Thickness(24, 20, 20, 18), CornerRadius = new CornerRadius(14),
+            BorderThickness = new Thickness(1.5), BorderBrush = PlayerUi.Brush(current ? 0x99FFFFFFu : 0x1AFFFFFFu),
+            Child = new Grid
+            {
+                Children = { top, new StackPanel { VerticalAlignment = VerticalAlignment.Bottom, Children = { facts, server } } },
+            },
+        };
+        top.VerticalAlignment = VerticalAlignment.Top;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(card, $"{PlayerRules.Resolution(s)} {range} {option.ServerName}");
+        return (card, on => card.Background = PlayerUi.Brush(on ? 0x40FFFFFFu : 0x26FFFFFFu), () => _pick(option));
+    }
+
+    private static Border Badge(string text, uint color)
+    {
+        const double height = 30;
+        var words = PlayerUi.Text(height * 0.58, bold: true, color: color);
+        words.Text = text;
+        return new Border
+        {
+            Height = height, Padding = new Thickness(height * 0.28, 0, height * 0.28, 0), CornerRadius = new CornerRadius(height * 0.18),
+            BorderBrush = PlayerUi.Brush(color), BorderThickness = new Thickness(height / 14), Child = words,
+        };
+    }
+}
+
+/// <summary>「选集」: the series' episodes, season by season.</summary>
+internal sealed class PlayerEpisodesPanel : PlayerPanel
+{
+    private readonly string _current;
+    private readonly Action<MediaItem> _pick;
+    private readonly Func<MediaItem, Task<string?>>? _picture;
+    private MediaItem[] _episodes = [];
+    private int? _season;
+
+    public PlayerEpisodesPanel(Task<MediaItem[]> episodes, string current, Func<MediaItem, Task<string?>>? picture, Action<MediaItem> pick) : base(310, 230)
+    {
+        (_current, _picture, _pick) = (current, picture, pick);
+        if (!episodes.IsCompletedSuccessfully)
+        {
+            Head("选集", []);
+            Cards(Enumerable.Range(0, 7).Select(_ => Skeleton()).ToList(), -1);
+        }
+        _ = Load(episodes);
+    }
+
+    private async Task Load(Task<MediaItem[]> episodes)
+    {
+        try { _episodes = await episodes; }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            Head("获取集列表失败", []);
+            Cards([], -1);
+            return;
+        }
+        Show();
+    }
+
+    private void Show()
+    {
+        var seasons = PlayerRules.Seasons(_episodes);
+        var current = _episodes.FirstOrDefault(e => e.Id == _current);
+        int? season = _season ?? (current is null ? seasons.Length > 0 ? seasons[0] : null : current.SeasonNumber ?? 1);
+        var shown = _episodes.Where(e => (e.SeasonNumber ?? 1) == season).ToList();
+        Head(seasons.Length > 1 ? $"选集 · 共 {shown.Count} 集：" : $"选集{(season is { } s ? " · " + PlayerRules.SeasonLabel(s) : "")} · 共 {shown.Count} 集",
+            seasons.Length > 1 ? seasons.Select(n => (PlayerRules.SeasonLabel(n), n == season, (Action)(() => { _season = n; Show(); }))) : []);
+        Cards(shown.Select(Card).ToList(), Math.Max(0, shown.FindIndex(e => e.Id == _current)));
+    }
+
+    protected override void NextGroup(int way)
+    {
+        var seasons = PlayerRules.Seasons(_episodes);
+        if (seasons.Length < 2) return;
+        var now = _season ?? _episodes.FirstOrDefault(e => e.Id == _current)?.SeasonNumber ?? seasons[0];
+        _season = seasons[Math.Clamp(Array.IndexOf(seasons, now) + way, 0, seasons.Length - 1)];
+        Show();
+    }
+
+    private static (FrameworkElement, Action<bool>, Action) Skeleton() => (new StackPanel
+    {
+        Width = 320, Spacing = 14, IsHitTestVisible = false,
+        Children =
+        {
+            new Border { Height = 180, CornerRadius = new CornerRadius(14), Background = PlayerUi.Brush(0x1AFFFFFF) },
+            new Border { Width = 150, Height = 18, CornerRadius = new CornerRadius(6), Background = PlayerUi.Brush(0x14FFFFFF), HorizontalAlignment = HorizontalAlignment.Left },
+        },
+    }, _ => { }, () => { });
+
+    private (FrameworkElement, Action<bool>, Action) Card(MediaItem episode)
+    {
+        var current = episode.Id == _current;
+        var image = new Image { Stretch = Stretch.UniformToFill, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+        var picture = new Grid { Height = 180, CornerRadius = new CornerRadius(14), Background = PlayerUi.Brush(0xFF1C2230), Children = { image } };
+        if (episode is { UserData: { Played: false, PositionMs: > 0 } data, RuntimeMs: > 0 and var length })
+        {
+            picture.Children.Add(new Border { Height = 5, VerticalAlignment = VerticalAlignment.Bottom, Background = PlayerUi.Brush(0x4DFFFFFF) });
+            picture.Children.Add(new Border
+            {
+                Height = 5, VerticalAlignment = VerticalAlignment.Bottom, HorizontalAlignment = HorizontalAlignment.Left,
+                Width = 320 * Math.Clamp((double)data.PositionMs / length, 0, 1), Background = PlayerUi.Brush(0xFFA9B6FF),
+            });
+        }
+        if (current)
+        {
+            var now = PlayerUi.Text(16, bold: true);
+            now.Text = "正在播放";
+            picture.Children.Add(new Border
+            {
+                Margin = new Thickness(10), Padding = new Thickness(10, 3, 10, 3), CornerRadius = new CornerRadius(6), Child = now,
+                Background = PlayerUi.Brush(0xFFA9B6FF), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
+            });
+        }
+        var ring = new Border { CornerRadius = new CornerRadius(14), BorderThickness = new Thickness(3), IsHitTestVisible = false };
+        picture.Children.Add(ring);
+        var label = PlayerUi.Text(22, color: current ? 0xFFFFFFFF : 0xCCFFFFFF);
+        label.Text = PlayerRules.EpisodeLabel(episode);
+        var card = new StackPanel { Width = 320, Spacing = 10, Background = PlayerUi.Brush(0), Children = { picture, label } };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(card, label.Text);
+        // Only cards near the screen fetch their picture: a season can have hundreds.
+        var asked = false;
+        card.EffectiveViewportChanged += (sender, e) =>
+        {
+            if (asked || _picture is null || e.BringIntoViewDistanceX > 800) return;
+            asked = true;
+            _ = Load();
+        };
+        return (card, on => ring.BorderBrush = PlayerUi.Brush(on ? 0xFFFFFFFF : 0), () => _pick(episode));
+
+        async Task Load()
+        {
+            try { if (await _picture!(episode) is { } path) image.Source = new BitmapImage { DecodePixelWidth = 640, UriSource = new Uri(path) }; }
+            catch (Exception e) when (e is not OutOfMemoryException) { System.Diagnostics.Debug.WriteLine($"episode picture: {e.GetType().Name}"); }
+        }
+    }
+}
+#endif

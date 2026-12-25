@@ -384,6 +384,9 @@ try
         var text = System.Text.Encoding.UTF8.GetString(File.ReadAllBytes(file.FullName));
         Check(!text.Contains("tmdb-key") && !text.Contains("abcd1234") && !text.Contains("pmdb-key"), $"no key in {file.Name}");
     }
+    PlayerRulesTest.Run(Check);
+    using (var p = new EngineTrialSession(Path.Combine(dir.FullName, "p.sqlite"), "0.2.0", "P", new MemoryVault()))
+        PlayerRulesTest.Preferences(p, Check);
     Console.WriteLine("Windows engine trial test passed");
 }
 finally

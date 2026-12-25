@@ -1,0 +1,205 @@
+// The stable player's rules (lib/features/player, lib/player/segment_skip_controller.dart),
+// without any UI: titles, labels, volume steps, seeking while a key is held, and what to do
+// inside a 片头 / 片尾. No WinUI here, so the Linux test runs them.
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Text.RegularExpressions;
+using uniffi.viora_engine;
+
+namespace Viora.WinUI.EngineTrial;
+
+internal enum SkipMode { Auto, Button, Off }
+
+/// <summary>What the player does about 片头 / 前情 / 片尾 (settings → 片头片尾).</summary>
+internal sealed record SkipModes(SkipMode Intro, SkipMode Recap, SkipMode Credits, bool FirstEpisodeException);
+
+/// <summary>A segment the position is inside: skip to its end or on to the next episode, by itself or with a button.</summary>
+internal sealed record SkipAction(SkipSegment Segment, bool NextEpisode, bool Automatic);
+
+internal static class PlayerRules
+{
+    public static readonly double[] Rates = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
+    public const double MaxVolume = 2;
+
+    /// <summary>「剧名 第 2 季 第 3 集 - 集名」 or 「片名 (年份)」.</summary>
+    public static string Title(MediaItem item)
+    {
+        if (item.Kind != ItemKind.Episode) return item.Year is { } y ? $"{item.Name} ({y})" : item.Name;
+        var number = string.Join(" ", new[]
+        {
+            item.SeasonNumber is > 1 ? $"第 {item.SeasonNumber} 季" : "",
+            item.EpisodeNumber is { } e ? $"第 {e} 集" : "",
+        }.Where(s => s.Length > 0));
+        return string.Join(" ", new[]
+        {
+            item.SeriesName ?? "", number,
+            item.Name.Length > 0 && !item.Name.Contains('第') ? $"- {item.Name}" : "",
+        }.Where(s => s.Length > 0));
+    }
+
+    /// <summary>An episode's card: its number, and its name unless that is just 「第 N 集」.</summary>
+    public static string EpisodeLabel(MediaItem item)
+    {
+        var name = item.Name.Trim();
+        return string.Join("  ", new[]
+        {
+            item.EpisodeNumber is { } e ? $"第 {e} 集" : "",
+            Regex.IsMatch(name, @"^第\s*\d+\s*[集话話]$") ? "" : name,
+        }.Where(s => s.Length > 0));
+    }
+
+    public static string SeasonLabel(int season) => season == 0 ? "特别篇" : $"第 {season} 季";
+
+    /// <summary>In order, 特别篇 last.</summary>
+    public static int[] Seasons(IEnumerable<MediaItem> episodes) =>
+        episodes.Select(e => e.SeasonNumber ?? 1).Distinct().OrderBy(s => s == 0 ? int.MaxValue : s).ToArray();
+
+    /// <summary>The episode <paramref name="step"/> places on in season order (特别篇 are only followed by 特别篇).</summary>
+    public static MediaItem? Neighbour(IReadOnlyList<MediaItem> episodes, string currentId, int step)
+    {
+        var current = episodes.FirstOrDefault(e => e.Id == currentId);
+        if (current is null) return null;
+        var special = current.SeasonNumber == 0;
+        var order = episodes.Where(e => (e.SeasonNumber == 0) == special)
+            .OrderBy(e => e.SeasonNumber ?? 1).ThenBy(e => e.EpisodeNumber ?? int.MaxValue).ToList();
+        var at = order.FindIndex(e => e.Id == currentId) + step;
+        return at >= 0 && at < order.Count ? order[at] : null;
+    }
+
+    public static MediaStream? Video(MediaSource source) => source.Streams.FirstOrDefault(s => s.Kind == StreamKind.Video);
+
+    public static string Resolution(MediaSource source)
+    {
+        if (Video(source) is not { Width: { } w } video) return "未知";
+        var h = video.Height ?? 0;
+        return w >= 3200 || h >= 1800 ? "4K" : w >= 1800 || h >= 1000 ? "1080P" : w >= 1200 || h >= 700 ? "720P" : "SD";
+    }
+
+    /// <summary>The panel's groups.</summary>
+    public static string ResolutionGroup(MediaSource source) => Resolution(source) is var r and ("4K" or "1080P") ? r : "其他";
+
+    public static string Range(MediaSource source) => (Video(source)?.Range ?? VideoRange.Sdr) switch
+    {
+        VideoRange.Hdr10 => "HDR10", VideoRange.Hdr10Plus => "HDR10+", VideoRange.Hlg => "HLG",
+        VideoRange.DolbyVision => "杜比视界", _ => "SDR",
+    };
+
+    public static string Rate(double rate) => rate.ToString("0.##", CultureInfo.InvariantCulture);
+
+    /// <summary>1:02:03 or 02:03.</summary>
+    public static string Clock(double seconds)
+    {
+        if (double.IsNaN(seconds) || seconds < 0) seconds = 0;
+        var t = TimeSpan.FromSeconds(seconds);
+        return t.TotalHours >= 1 ? $"{(int)t.TotalHours}:{t.Minutes:00}:{t.Seconds:00}" : $"{t.Minutes:00}:{t.Seconds:00}";
+    }
+
+    public static string Speed(double bytesPerSecond) => bytesPerSecond >= 1 << 20
+        ? (bytesPerSecond / (1 << 20)).ToString("0.0", CultureInfo.InvariantCulture) + " MB/s"
+        : $"{Math.Round(bytesPerSecond / 1024)} KB/s";
+
+    /// <summary>
+    /// Players download in bursts: a full buffer stops and shows speed 0, which is not a lost
+    /// connection. So with 5 s or more ahead, 0 reads 「已缓冲 …」.
+    /// </summary>
+    public static string? DownloadStatus(double? bytesPerSecond, double aheadSeconds)
+    {
+        if (bytesPerSecond is not { } speed) return null;
+        if (speed > 0 || aheadSeconds < 5) return Speed(Math.Max(0, speed));
+        int m = (int)aheadSeconds / 60, s = (int)aheadSeconds % 60;
+        return "已缓冲 " + (m > 0 ? s == 0 ? $"{m} 分" : $"{m} 分 {s} 秒" : $"{s} 秒");
+    }
+
+    /// <summary>Past 100% is a boost: coming from below stops at 100% first, and a held key never goes past it.</summary>
+    public static double Volume(double now, double wanted, bool held)
+    {
+        var v = Math.Clamp(Math.Round(wanted * 100), 0, MaxVolume * 100) / 100;
+        return v > 1 && (now < 1 || held && now <= 1) ? 1 : v;
+    }
+
+    /// <summary>A held arrow key speeds up: about 1, 4, then 16 minutes a second, whatever the key repeat rate.</summary>
+    public static double HoldSeconds(TimeSpan held, TimeSpan sinceLast)
+    {
+        var speed = held < TimeSpan.FromSeconds(1.5) ? 60 : held < TimeSpan.FromSeconds(4) ? 240 : 960;
+        return Math.Clamp(speed * Math.Clamp(sinceLast.TotalMilliseconds, 0, 250), 1000, 60000) / 1000;
+    }
+
+    public static double StepRate(double rate, int direction)
+    {
+        var at = Array.FindIndex(Rates, r => r >= rate - 0.001);
+        return Rates[Math.Clamp((at < 0 ? Rates.Length - 1 : at) + direction, 0, Rates.Length - 1)];
+    }
+
+    /// <summary>「推后 1.5 秒」 / 「提前 0.3 秒」 / 「不偏移」.</summary>
+    public static string Shift(double seconds, string later, string earlier) => Math.Abs(seconds) < 0.05
+        ? "不偏移"
+        : $"{(seconds > 0 ? later : earlier)} {Math.Abs(seconds).ToString("0.0", CultureInfo.InvariantCulture)} 秒";
+
+    public static string AudioDelay(double seconds)
+    {
+        var ms = (int)Math.Round(seconds * 1000);
+        return ms == 0 ? "不偏移" : $"声音{(ms > 0 ? "推后" : "提前")} {Math.Abs(ms)} 毫秒";
+    }
+
+    public static string SubtitleLift(int position) => Math.Clamp(100 - position, 0, 60) is > 0 and var lift ? $"上移 {lift}%" : "默认";
+
+    /// <summary>
+    /// The segment the position is in that still asks for something. The first episode's 片头 is
+    /// never skipped by itself (unless that exception is off); credits lead to the next episode
+    /// only when they run to the end of the file, so a scene after them is not lost.
+    /// </summary>
+    public static SkipAction? Skip(IReadOnlyList<SkipSegment> segments, long atMs, long durationMs, MediaItem item, bool hasNext,
+        SkipModes modes, Func<SkipSegment, bool> handled)
+    {
+        foreach (var s in segments)
+        {
+            if (atMs < s.StartMs || atMs >= s.EndMs || handled(s)) continue;
+            var mode = s.Kind switch
+            {
+                SegmentType.Intro => modes.Intro, SegmentType.Recap => modes.Recap, SegmentType.Credits => modes.Credits, _ => SkipMode.Off,
+            };
+            if (mode == SkipMode.Off) continue;
+            if (s.Kind == SegmentType.Intro && mode == SkipMode.Auto && modes.FirstEpisodeException &&
+                item is { Kind: ItemKind.Episode, SeasonNumber: 1, EpisodeNumber: 1 }) mode = SkipMode.Button;
+            var next = s.Kind == SegmentType.Credits && hasNext && s.EndMs >= durationMs - 1000;
+            return new SkipAction(s, next, mode == SkipMode.Auto);
+        }
+        return null;
+    }
+
+    public static string SegmentName(SegmentType kind) => kind switch
+    {
+        SegmentType.Intro => "片头", SegmentType.Recap => "前情提要", SegmentType.Credits => "片尾", _ => "预告",
+    };
+
+    public static string ProviderName(string provider) => provider switch
+    {
+        "manual" => "手动标记", "server" => "媒体服务器", "chapters" => "章节名", "theintrodb" => "TheIntroDB",
+        "introdb" => "IntroDB", "publicmetadb" => "PublicMetaDB", _ => provider,
+    };
+}
+
+/// <summary>片头 / 片尾 marked by hand; one mark serves a whole season (times from the start, the credits from the end).</summary>
+internal sealed record ManualMark(long? IntroStartMs = null, long? IntroEndMs = null, long? CreditsFromEndMs = null)
+{
+    public bool IsEmpty => IntroEndMs is null && CreditsFromEndMs is null;
+
+    public IReadOnlyList<SkipSegment> For(long durationMs)
+    {
+        var list = new List<SkipSegment>();
+        if (IntroEndMs is { } end && end > 0 && end < durationMs)
+            list.Add(new SkipSegment(SegmentType.Intro, IntroStartMs is { } start && start < end ? start : 0, end, "manual", 1));
+        if (CreditsFromEndMs is { } fromEnd && fromEnd > 0 && fromEnd < durationMs && (IntroEndMs is null || durationMs - fromEnd > IntroEndMs))
+            list.Add(new SkipSegment(SegmentType.Credits, durationMs - fromEnd, durationMs, "manual", 1));
+        return list;
+    }
+
+    /// <summary>Marks replace what the sources found of the same kind.</summary>
+    public IReadOnlyList<SkipSegment> Over(IReadOnlyList<SkipSegment> found, long durationMs)
+    {
+        var mine = For(durationMs);
+        return found.Where(s => mine.All(m => m.Kind != s.Kind)).Concat(mine).OrderBy(s => s.StartMs).ToList();
+    }
+}

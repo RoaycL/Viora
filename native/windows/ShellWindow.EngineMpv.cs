@@ -1,41 +1,60 @@
 #if VIORA_ENGINE
+using System;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
 using Viora.WinUI.Mpv;
+using Windows.UI;
 
 namespace Viora.WinUI;
 
 /// <summary>
-/// Server titles play on libmpv (the stable app's engine) when its DLLs ship with the
-/// app; otherwise in the Windows system player window, as before.
+/// Server titles play on libmpv (the stable app's engine) when its DLLs ship with the app, in
+/// this window over the page they were opened from, as in the stable app; otherwise in the
+/// Windows system player's window, as before.
 /// </summary>
 internal sealed partial class ShellWindow
 {
-    private MpvPlayerWindow? _mpvWindow;
+    private MpvPlayerPage? _mpvPage;
 
     private void OpenServerPlayer(ServerStream stream)
     {
-        MpvTrace.Write($"open: mpv available {MpvPlayerWindow.Available}");
-        if (MpvPlayerWindow.Available)
+        MpvTrace.Write($"open: mpv available {MpvPlayerPage.Available}");
+        if (!MpvPlayerPage.Available)
         {
-            var window = _mpvWindow;
-            if (window is null)
-            {
-                window = new MpvPlayerWindow(() => _seekStepMs);
-                MpvTrace.Write("window built");
-                _mpvWindow = window;
-                window.Closed += (_, _) =>
-                {
-                    if (ReferenceEquals(_mpvWindow, window)) _mpvWindow = null;
-                    if (!_exiting) Activate();
-                };
-            }
-            window.Activate();
-            MpvTrace.Write("window shown");
-            window.Open(stream);
+            var player = _playerWindow ?? CreatePlayerWindow();
+            player.Activate();
+            player.OpenServerStream(stream);
             return;
         }
-        var player = _playerWindow ?? CreatePlayerWindow();
-        player.Activate();
-        player.OpenServerStream(stream);
+        if (_exiting) return;
+        if (_mpvPage is not { } page)
+        {
+            var host = new PlayerHost(AppWindow, WinRT.Interop.WindowNative.GetWindowHandle(this), () => _seekStepMs / 1000.0, FramePlayer, ClosePlayerPage);
+            page = _mpvPage = new MpvPlayerPage(host, Engine);
+            // Over every page, under the strip that drags the window.
+            Canvas.SetZIndex(page, 50);
+            _root.Children.Add(page);
+            MpvTrace.Write("page built");
+        }
+        page.Open(stream);
+    }
+
+    /// <summary>The caption buttons come and go with the player's controls; the small window has neither them nor the drag strip.</summary>
+    private void FramePlayer(bool buttons, bool small)
+    {
+        if (_titleDrag is not { } drag) return;
+        drag.Visibility = small ? Visibility.Collapsed : Visibility.Visible;
+        var bar = AppWindow.TitleBar;
+        bar.ButtonForegroundColor = Color.FromArgb(buttons ? (byte)0xB3 : (byte)0, 255, 255, 255);
+        bar.ButtonInactiveForegroundColor = Color.FromArgb(buttons ? (byte)0x88 : (byte)0, 255, 255, 255);
+    }
+
+    private void ClosePlayerPage()
+    {
+        if (_mpvPage is not { } page) return;
+        _mpvPage = null;
+        _root.Children.Remove(page);
+        if (!_exiting) FocusContent(FocusState.Programmatic);
     }
 }
 #endif

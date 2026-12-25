@@ -11,6 +11,9 @@ namespace Viora.WinUI.Mpv;
 /// <summary>One track as mpv lists it (track-list/N/...).</summary>
 internal sealed record MpvTrack(long Id, string Type, string? Title, string? Language, string? Codec, bool Selected, bool External, int? Channels)
 {
+    /// <summary>Only text can be a second subtitle; PGS, VobSub and DVB are pictures.</summary>
+    public bool IsText => Codec is not ("hdmv_pgs_subtitle" or "dvd_subtitle" or "dvb_subtitle" or "xsub");
+
     public string Label
     {
         get
@@ -34,7 +37,7 @@ internal sealed record MpvTrack(long Id, string Type, string? Title, string? Lan
 internal sealed unsafe class MpvPlayer : IDisposable
 {
     private const ulong ObsPosition = 1, ObsDuration = 2, ObsPause = 3, ObsCache = 4, ObsBuffering = 5, ObsSpeed = 6,
-        ObsVolume = 7, ObsMute = 8, ObsTracks = 9;
+        ObsTracks = 9, ObsEof = 10;
 
     private IntPtr _ctx;
     private readonly Thread _events;
@@ -51,10 +54,10 @@ internal sealed unsafe class MpvPlayer : IDisposable
     public event Action<double>? CacheChanged;
     public event Action<bool>? BufferingChanged;
     public event Action<double>? SpeedChanged;
-    public event Action<double>? VolumeChanged;
-    public event Action<bool>? MuteChanged;
     public event Action? TracksChanged;
     public event Action? FileLoaded;
+    /// <summary>The last frame is shown (the file stays open and paused).</summary>
+    public event Action? Finished;
     /// <summary>reason (MpvNative.EndFile*) and mpv's error code.</summary>
     public event Action<int, int>? EndFile;
     public event Action<string>? Log;
@@ -70,7 +73,7 @@ internal sealed unsafe class MpvPlayer : IDisposable
             ("cache", "yes"), ("demuxer-max-bytes", "150MiB"), ("demuxer-max-back-bytes", "50MiB"),
             ("audio-client-name", "Viora"), ("user-agent", userAgent), ("sub-auto", "no"),
             ("subs-fallback", "yes"), ("sub-codepage", "auto"), ("slang", "chi,zho,zh,chs,sc,zh-Hans,zh-CN"),
-            ("alang", "chi,zho,zh,jpn,ja,eng,en"), ("network-timeout", "30"),
+            ("volume-max", "200"), ("alang", "chi,zho,zh,jpn,ja,eng,en"), ("network-timeout", "30"),
         })
         {
             MpvNative.SetOptionString(_ctx, name, value);
@@ -86,8 +89,7 @@ internal sealed unsafe class MpvPlayer : IDisposable
         MpvNative.ObserveProperty(_ctx, ObsCache, "demuxer-cache-time", MpvNative.FormatDouble);
         MpvNative.ObserveProperty(_ctx, ObsBuffering, "paused-for-cache", MpvNative.FormatFlag);
         MpvNative.ObserveProperty(_ctx, ObsSpeed, "speed", MpvNative.FormatDouble);
-        MpvNative.ObserveProperty(_ctx, ObsVolume, "volume", MpvNative.FormatDouble);
-        MpvNative.ObserveProperty(_ctx, ObsMute, "mute", MpvNative.FormatFlag);
+        MpvNative.ObserveProperty(_ctx, ObsEof, "eof-reached", MpvNative.FormatFlag);
         MpvNative.ObserveProperty(_ctx, ObsTracks, "track-list/count", MpvNative.FormatInt64);
         _events = new Thread(Pump) { IsBackground = true, Name = "mpv events" };
         _events.Start();
@@ -148,8 +150,8 @@ internal sealed unsafe class MpvPlayer : IDisposable
         Command("seek", Math.Max(0, seconds).ToString("0.###", CultureInfo.InvariantCulture), "absolute");
 
     public void SetSpeed(double speed) => Set("speed", speed.ToString("0.##", CultureInfo.InvariantCulture));
-    public void SetVolume(double volume) => Set("volume", Math.Clamp(volume, 0, 100).ToString("0", CultureInfo.InvariantCulture));
-    public void SetMute(bool mute) => Set("mute", mute ? "yes" : "no");
+    /// <summary>In percent; past 100 is mpv's boost.</summary>
+    public void SetVolume(double volume) => Set("volume", Math.Clamp(volume, 0, 200).ToString("0", CultureInfo.InvariantCulture));
 
     /// <summary>Audio, video and subtitle tracks of the loaded file.</summary>
     public List<MpvTrack> Tracks()
@@ -168,6 +170,23 @@ internal sealed unsafe class MpvPlayer : IDisposable
 
     public void SelectAudio(long id) => Set("aid", id.ToString(CultureInfo.InvariantCulture));
     public void SelectSubtitle(long? id) => Set("sid", id is { } v ? v.ToString(CultureInfo.InvariantCulture) : "no");
+
+    /// <summary>The second subtitle's track, or null.</summary>
+    public long? SecondSubtitle
+    {
+        get => long.TryParse(Get("secondary-sid"), out var id) ? id : null;
+        set => Set("secondary-sid", value is { } v ? v.ToString(CultureInfo.InvariantCulture) : "no");
+    }
+
+    /// <summary>The file's own chapters: start in seconds, and name.</summary>
+    public List<(double Start, string Name)> Chapters()
+    {
+        var list = new List<(double, string)>();
+        if (!int.TryParse(Get("chapter-list/count"), out var count)) return list;
+        for (int i = 0; i < count; i++)
+            if (GetDouble($"chapter-list/{i}/time") is { } at) list.Add((at, Get($"chapter-list/{i}/title")?.Trim() ?? ""));
+        return list;
+    }
 
     /// <summary>A subtitle file or address (SRT, ASS, VTT...), shown right away when <paramref name="select"/>.</summary>
     public void AddSubtitle(string pathOrUrl, bool select) => Command("sub-add", pathOrUrl, select ? "select" : "auto");
@@ -224,8 +243,7 @@ internal sealed unsafe class MpvPlayer : IDisposable
             case ObsCache: CacheChanged?.Invoke(D()); break;
             case ObsBuffering: BufferingChanged?.Invoke(F()); break;
             case ObsSpeed: SpeedChanged?.Invoke(D()); break;
-            case ObsVolume: VolumeChanged?.Invoke(D()); break;
-            case ObsMute: MuteChanged?.Invoke(F()); break;
+            case ObsEof: if (F()) Finished?.Invoke(); break;
             case ObsTracks: TracksChanged?.Invoke(); break;
         }
     }

@@ -103,6 +103,9 @@ internal sealed partial class ShellWindow : Window
 #endif
             _timer.Stop();
             _playerWindow?.Close();
+#if VIORA_ENGINE
+            _mpvPage?.Shutdown();
+#endif
         };
         Show(ShellPage.Home);
 #if VIORA_ENGINE && DEBUG
@@ -763,6 +766,13 @@ internal sealed partial class ShellWindow : Window
             args.GetCurrentPoint(_root).Properties.PointerUpdateKind != PointerUpdateKind.XButton1Pressed) return;
         _keyboard = false;
         args.Handled = true;
+#if VIORA_ENGINE
+        if (_mpvPage is { } player)
+        {
+            player.Back();
+            return;
+        }
+#endif
         NavigateBack(false);
     }
 
@@ -796,6 +806,13 @@ internal sealed partial class ShellWindow : Window
 
         _cancelSettingsPanelEntry?.Invoke();
         if (args.Handled || _exiting || _draftDialogOpen) return;
+#if VIORA_ENGINE
+        if (_mpvPage is { } player)
+        {
+            player.OnKey(args);
+            return;
+        }
+#endif
         var key = args.Key;
         if (key is not (VirtualKey.Escape or VirtualKey.GoBack or
             VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down)) return;

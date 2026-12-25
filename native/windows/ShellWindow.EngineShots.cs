@@ -67,15 +67,24 @@ internal sealed partial class ShellWindow
                         try
                         {
                             await PlayOnEngine(item);
-                            if (_mpvWindow is { } mpv)
+                            if (_mpvPage is { } mpv)
                             {
-                                mpv.AppWindow.Resize(new Windows.Graphics.SizeInt32(1920, 1080));
                                 await Task.Delay(TimeSpan.FromSeconds(25));
                                 mpv.ShotShowChrome();
-                                await Shot("5b-player", 1, mpv.ShotRoot);
+                                await Shot("5b-player", 1, mpv);
                                 Note($"player state: {mpv.ShotState}");
+                                foreach (var view in new[] { "more", "subtitles", "sources", "info", "slider" })
+                                {
+                                    mpv.ShotOpen(view);
+                                    await Shot($"5b-player-{view}", 2, mpv);
+                                }
+                                mpv.ShotOpen("slider-done");
                                 var probe = await mpv.ShotProbe(Path.Combine(dir, "5c-mpv-frame.bmp"));
                                 Note($"mpv picture: {(probe is { } p ? $"top 0x{p.Top:X8} bottom 0x{p.Bottom:X8}" : "none")}");
+                                mpv.ShotOpen("small");
+                                await Shot("5b-player-small", 2, mpv);
+                                Note($"small window: {AppWindow.Size.Width}x{AppWindow.Size.Height}");
+                                mpv.ShotOpen("small-done");
                                 Note($"online subtitles: {await mpv.ShotOnlineSubtitles()}");
                                 Note($"transcode fallback started: {mpv.ShotTranscode()}");
                                 await Task.Delay(TimeSpan.FromSeconds(20));
@@ -83,6 +92,7 @@ internal sealed partial class ShellWindow
                                 var again = await mpv.ShotProbe(Path.Combine(dir, "5d-mpv-transcoded.bmp"));
                                 Note($"transcoded picture: {(again is { } t ? $"top 0x{t.Top:X8} bottom 0x{t.Bottom:X8}" : "none")}");
                                 mpv.Close();
+                                Note($"player closed: {_mpvPage is null}; window {AppWindow.Size.Width}x{AppWindow.Size.Height}");
                             }
                             else if (_playerWindow is { } player)
                             {

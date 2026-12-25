@@ -42,7 +42,7 @@ internal sealed class EngineSettings(Store store, ISecretVault secrets, string d
         }
     }
 
-    private void Edit(SettingsSection section, Action<JsonObject> change)
+    public void Edit(SettingsSection section, Action<JsonObject> change)
     {
         var o = Read(section);
         change(o);

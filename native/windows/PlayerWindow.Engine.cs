@@ -29,6 +29,23 @@ internal sealed record ServerStream(
     public Func<Task<(uniffi.viora_engine.DanmakuComment[] Comments, long ShiftMs)?>>? Danmaku { get; init; }
     /// <summary>在线字幕 (OpenSubtitles / 射手网) for this title: the 字幕 menu offers a search.</summary>
     public Func<Task<ServerOnlineSubtitles>>? OnlineSubtitles { get; init; }
+    /// <summary>What the mpv player page also shows and switches; null for a downloaded file.</summary>
+    public PlayerContext? Context { get; init; }
+}
+
+/// <summary>The title behind a stream: its versions, episodes, danmaku and 片头片尾.</summary>
+internal sealed record PlayerContext(uniffi.viora_engine.MediaItem Item, string ServerId, uniffi.viora_engine.MediaSource Source)
+{
+    public IReadOnlyList<PlayerSource> Sources { get; init; } = [];
+    /// <summary>Goes on with another version (on this or another server) from a position in ms.</summary>
+    public required Func<PlayerSource, long, Task> PlaySource { get; init; }
+    /// <summary>Plays another episode of this server.</summary>
+    public required Func<uniffi.viora_engine.MediaItem, Task> PlayEpisode { get; init; }
+    public required Func<uniffi.viora_engine.MediaItem, Task<string?>> Picture { get; init; }
+    public required Func<Task<(uniffi.viora_engine.DanmakuTrack Track, long ShiftMs)?>> Danmaku { get; init; }
+    public required Func<long, Task<uniffi.viora_engine.SkipSegment[]>> Segments { get; init; }
+    public required Func<uniffi.viora_engine.SubtitleLanguage, Task<ServerOnlineSubtitles>> Subtitles { get; init; }
+    public string UserAgent { get; init; } = "";
 }
 
 internal sealed record ServerSkip(long StartMs, long EndMs, string Label);

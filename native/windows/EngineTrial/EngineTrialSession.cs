@@ -87,7 +87,7 @@ internal sealed record ServerSubtitle(string Url, IReadOnlyDictionary<string, st
 /// The engine does network and storage; this keeps the signed-in account.
 /// Passwords and tokens go to the vault, never to the engine's SQLite store.
 /// </summary>
-internal sealed class EngineTrialSession : IDisposable
+internal sealed partial class EngineTrialSession : IDisposable
 {
     private const string LastServerKey = "trial.last_server";
     private const int HistoryLimit = 60;
@@ -279,12 +279,8 @@ internal sealed class EngineTrialSession : IDisposable
     /// <summary>One playing episode's danmaku and the viewer's time shift; null when off or nothing fits.</summary>
     public async Task<(DanmakuTrack Track, long ShiftMs)?> Danmaku(TrialPlayback playback)
     {
-        var settings = Settings.Danmaku;
-        if (ServerId is not { } server || !settings.Enabled) return null;
-        if (settings.Servers.Length == 0 && !(settings.UseBuiltin && VioraEngineMethods.DanmakuBuiltinAvailable())) return null;
+        if (ServerId is not { } server || !Settings.Danmaku.Enabled || DanmakuSources() is not { } config) return null;
         var target = VioraEngineMethods.DanmakuTarget(server, playback.Item);
-        var config = new DanmakuConfig(settings.Servers, settings.UseBuiltin, DanmakuConvert.None, DanmakuColorMode.None,
-            "", "解说,手语", 3000);
         if (await VioraEngineMethods.DanmakuResolve(_store, config, target) is not { } track) return null;
         return (track, VioraEngineMethods.DanmakuChoice(_store, target.Key)?.ShiftMs ?? 0);
     }

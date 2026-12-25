@@ -361,14 +361,16 @@ internal sealed partial class ShellWindow
     /// on the shell's session: the engine opens the stream (fnOS through its local relay),
     /// hears progress every 10 s and on close, and transcodes once when Windows can't decode.
     /// </summary>
-    private async Task PlayOnEngine(MediaItem item)
+    /// <param name="sourceId">This version, without asking; also set when the player goes on by itself.</param>
+    /// <param name="atMs">Goes on from here instead of the saved position (another version of the same title).</param>
+    private async Task PlayOnEngine(MediaItem item, string? sourceId = null, long? atMs = null, bool ask = true)
     {
         Viora.WinUI.Mpv.MpvTrace.Write("play: start");
         if (Engine.ServerOf(item) is { } other) await Engine.SwitchTo(other);
         var info = await Engine.Versions(item);
-        var source = info.Sources[0];
+        var source = info.Sources.FirstOrDefault(s => s.Id == sourceId) ?? info.Sources[0];
         Viora.WinUI.Mpv.MpvTrace.Write($"play: {info.Sources.Length} versions");
-        if (info.Sources.Length > 1 && _root.XamlRoot is { } root && Environment.GetEnvironmentVariable("VIORA_SHOTS_DIR") is not { Length: > 0 })
+        if (ask && info.Sources.Length > 1 && _root.XamlRoot is { } root && Environment.GetEnvironmentVariable("VIORA_SHOTS_DIR") is not { Length: > 0 })
         {
             var list = new ListView { ItemsSource = info.Sources.Select(SourceCaption).ToList(), SelectedIndex = 0 };
             var dialog = new ContentDialog { Title = "选择版本", Content = list, PrimaryButtonText = "播放", CloseButtonText = "取消", XamlRoot = root };
@@ -376,6 +378,7 @@ internal sealed partial class ShellWindow
             source = info.Sources[Math.Max(0, list.SelectedIndex)];
         }
         var playback = await Engine.Open(item, info, source);
+        if (atMs is { } at) playback = playback with { StartMs = Math.Max(0, at) };
         Viora.WinUI.Mpv.MpvTrace.Write("play: opened");
         var url = await Engine.PlayerUrl(playback);
         Viora.WinUI.Mpv.MpvTrace.Write("play: address ready");
@@ -392,7 +395,7 @@ internal sealed partial class ShellWindow
             catch (Exception e) { System.Diagnostics.Debug.WriteLine($"report {kind}: {e.GetType().Name}"); }
         }
         _ = Report(ReportKind.Start, playback.StartMs, false);
-        OpenServerPlayer(new ServerStream(new Uri(url), playback.Title, playback.StartMs,
+        OpenServerPlayer(new ServerStream(new Uri(url), PlayerRules.Title(item), playback.StartMs,
             (at, paused) => Report(ReportKind.Progress, at, paused),
             async at =>
             {
@@ -409,13 +412,28 @@ internal sealed partial class ShellWindow
             Segments = async duration => (await Engine.Segments(current, duration))
                 .Select(s => new ServerSkip(s.StartMs, s.EndMs, EngineTrialSession.SkipLabel(s.Kind))).ToList(),
             Danmaku = async () => await Engine.Danmaku(current) is { } found ? (found.Track.Comments, found.ShiftMs) : null,
-            OnlineSubtitles = () => OnlineSubtitlesFor(current),
+            OnlineSubtitles = () => OnlineSubtitlesFor(current, SubtitleLanguage.Chinese),
+            Context = Engine.ServerId is not { } server ? null : new PlayerContext(item, server, source)
+            {
+                Sources = Engine.SourcesHere(item, info),
+                PlaySource = async (option, position) =>
+                {
+                    if (option.ServerId != Engine.ServerId) await Engine.SwitchTo(option.ServerId);
+                    await PlayOnEngine(option.Item, option.Source.Id, position, ask: false);
+                },
+                PlayEpisode = episode => PlayOnEngine(episode, ask: false),
+                Picture = episode => EngineImages.File(episode, HomePosterWidth),
+                Danmaku = () => Engine.Danmaku(current),
+                Segments = duration => Engine.Segments(current, duration),
+                Subtitles = language => OnlineSubtitlesFor(current, language),
+                UserAgent = Engine.PlayerUserAgent,
+            },
         });
     }
 
-    private async Task<ServerOnlineSubtitles> OnlineSubtitlesFor(TrialPlayback playback)
+    private async Task<ServerOnlineSubtitles> OnlineSubtitlesFor(TrialPlayback playback, SubtitleLanguage language)
     {
-        var found = await Engine.OnlineSubtitles(playback);
+        var found = await Engine.OnlineSubtitles(playback, language);
         var labels = found.Subtitles.Select(o =>
             $"{o.Name} · {o.Provider}{(o.Language is { } l ? " · " + l : "")}{(o.Format is { } f ? " · " + f : "")}").ToList();
         return new ServerOnlineSubtitles(labels, found.Errors, async index =>

@@ -18,8 +18,6 @@ internal sealed class DanmakuLayer : Canvas
 {
     private const long FixedMs = 4_000;
     private const long ShowLateMs = 1_000;
-    private const double Area = 0.5;
-    private const long CrossingMs = 9_000;
 
     private sealed record Live(DanmakuComment Comment, TextBlock View, double Width, int Lane, long ShownAt);
 
@@ -35,6 +33,14 @@ internal sealed class DanmakuLayer : Canvas
 
     /// <summary>Later by this much (negative = earlier), from the viewer's per-season choice.</summary>
     public long ShiftMs { get; set; }
+
+    /// <summary>Lettering for a picture <see cref="DesignWidth"/> wide; it grows and shrinks with the picture.</summary>
+    public double FontSize { get; set; } = 34;
+    public double DesignWidth { get; set; } = 1920;
+    /// <summary>How much of the height scrolling comments may use, from the top.</summary>
+    public double Area { get; set; } = 0.5;
+    /// <summary>How long one comment takes to cross the picture.</summary>
+    public long CrossingMs { get; set; } = 9_000;
 
     public DanmakuLayer()
     {
@@ -89,7 +95,7 @@ internal sealed class DanmakuLayer : Canvas
         if (_last == long.MinValue || now < _last - 500 || now > _last + 2_000) Reset(now);
         _last = now;
 
-        var size = 34 * width / 1920;
+        var size = FontSize * width / DesignWidth;
         var lineHeight = size * 1.35;
         var scrollLanes = Math.Max(1, (int)(height * Area / lineHeight));
         var fixedLanes = Math.Max(1, (int)(height * 0.25 / lineHeight));
@@ -139,7 +145,7 @@ internal sealed class DanmakuLayer : Canvas
     }
 
     /// <summary>Right edge at ShownAt, fully gone after CrossingMs.</summary>
-    private static double X(Live live, long now, double width) =>
+    private double X(Live live, long now, double width) =>
         width - (double)(now - live.ShownAt) / CrossingMs * (width + live.Width);
 
     private int? FreeScrollLane(int lanes, long now, double width)

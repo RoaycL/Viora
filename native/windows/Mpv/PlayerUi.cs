@@ -1,0 +1,219 @@
+#if VIORA_ENGINE
+using System;
+using Microsoft.UI;
+using Microsoft.UI.Input;
+using Microsoft.UI.Text;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Windows.UI;
+
+namespace Viora.WinUI.Mpv;
+
+/// <summary>
+/// Building blocks of the player page, in the stable app's sizes and colours
+/// (lib/features/player/player_osd.dart, lib/ui/glass/glass.dart, lib/app/theme.dart).
+/// Everything is laid out on its 2240-wide design canvas; the page scales it.
+/// </summary>
+internal static class PlayerUi
+{
+    public const uint Ink = 0xFF0B0C10;
+    public const uint TextSecondary = 0xC7FFFFFF;
+    public const uint TextTertiary = 0x8CFFFFFF;
+    public const double SafeH = 96, SafeV = 54;
+
+    public static readonly FontFamily Regular = new("ms-appx:///Assets/Fonts/MiSans-400.ttf#MiSans");
+    public static readonly FontFamily Bold = new("ms-appx:///Assets/Fonts/MiSans-700.ttf#MiSans");
+
+    public static Color Argb(uint argb) => Color.FromArgb((byte)(argb >> 24), (byte)(argb >> 16), (byte)(argb >> 8), (byte)argb);
+
+    public static SolidColorBrush Brush(uint argb) => new(Argb(argb));
+
+    public static TextBlock Text(double size, bool bold = false, uint color = 0xFFFFFFFF, bool tabular = false)
+    {
+        var text = new TextBlock
+        {
+            FontSize = size, Foreground = Brush(color), FontFamily = bold ? Bold : Regular,
+            FontWeight = bold ? FontWeights.SemiBold : FontWeights.Normal, VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis, TextWrapping = TextWrapping.NoWrap, IsHitTestVisible = false,
+        };
+        if (tabular) Microsoft.UI.Xaml.Documents.Typography.SetNumeralAlignment(text, FontNumeralAlignment.Tabular);
+        return text;
+    }
+
+    /// <summary>The frosted glass over the video: a light tint, white mist fading downwards, a thin edge.</summary>
+    public static Border Glass(double radius, Thickness padding, UIElement? child)
+    {
+        var mist = new Border
+        {
+            CornerRadius = new CornerRadius(radius), Padding = padding, Child = child,
+            Background = new LinearGradientBrush
+            {
+                StartPoint = new Windows.Foundation.Point(0.5, 0), EndPoint = new Windows.Foundation.Point(0.5, 1),
+                GradientStops =
+                {
+                    new GradientStop { Color = Argb(0x14FFFFFF), Offset = 0 },
+                    new GradientStop { Color = Argb(0x05FFFFFF), Offset = 1 },
+                },
+            },
+        };
+        return new Border
+        {
+            CornerRadius = new CornerRadius(radius), BorderBrush = Brush(0x24FFFFFF), BorderThickness = new Thickness(1), Child = mist,
+            Background = new AcrylicBrush
+            {
+                TintColor = Argb(0xFF14161C), TintOpacity = 0.32, TintLuminosityOpacity = 0.2, FallbackColor = Argb(0xE61C1E25),
+            },
+        };
+    }
+
+    /// <summary>A button that never takes the keyboard: every key belongs to the player.</summary>
+    private static Button Bare(string name, double radius, uint idle)
+    {
+        var button = new Button
+        {
+            IsTabStop = false, AllowFocusOnInteraction = false, Padding = new Thickness(0), BorderThickness = new Thickness(0),
+            CornerRadius = new CornerRadius(radius), MinWidth = 0, MinHeight = 0, UseSystemFocusVisuals = false,
+            HorizontalContentAlignment = HorizontalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center, RenderTransformOrigin = new Windows.Foundation.Point(0.5, 0.5),
+            RenderTransform = new ScaleTransform(),
+        };
+        AutomationProperties.SetName(button, name);
+        Background(button, idle, 0xFFFFFFFF);
+        return button;
+    }
+
+    public static void Background(Button button, uint idle, uint hover)
+    {
+        button.Background = Brush(idle);
+        button.Resources["ButtonBackgroundPointerOver"] = Brush(hover);
+        button.Resources["ButtonBackgroundPressed"] = Brush(hover);
+        button.Resources["ButtonBackgroundDisabled"] = Brush(0);
+    }
+
+    /// <summary>Calls <paramref name="paint"/> when the pointer comes and goes, and grows the button a little.</summary>
+    private static void Hover(Button button, double scale, Action<bool> paint)
+    {
+        void Set(bool on)
+        {
+            on = on && button.IsEnabled;
+            var transform = (ScaleTransform)button.RenderTransform;
+            transform.ScaleX = transform.ScaleY = on ? scale : 1;
+            paint(on);
+        }
+        button.PointerEntered += (_, _) => Set(true);
+        button.PointerExited += (_, _) => Set(false);
+        button.PointerCanceled += (_, _) => Set(false);
+        button.PointerCaptureLost += (_, e) => { if (!IsOver(button, e)) Set(false); };
+        button.IsEnabledChanged += (_, _) => Set(false);
+        paint(false);
+    }
+
+    private static bool IsOver(FrameworkElement element, PointerRoutedEventArgs e)
+    {
+        var p = e.GetCurrentPoint(element).Position;
+        return p.X >= 0 && p.Y >= 0 && p.X <= element.ActualWidth && p.Y <= element.ActualHeight;
+    }
+
+    /// <summary>「4K」「选集」「倍速」: text on nothing, dark on white under the pointer; a chosen one keeps a faint fill.</summary>
+    public static Button TextButton(TextBlock label, Action click, bool selected = false)
+    {
+        var button = Bare(label.Text, 10, selected ? 0x33FFFFFFu : 0);
+        button.Margin = new Thickness(8, 0, 0, 0);
+        button.Padding = new Thickness(22, 12, 22, 12);
+        button.Content = label;
+        button.Click += (_, _) => click();
+        Hover(button, 1.04, on => label.Foreground = Brush(on ? Ink : 0xFFFFFFFF));
+        return button;
+    }
+
+    public static TextBlock ButtonLabel(string text)
+    {
+        var label = Text(26, bold: true);
+        label.Text = text;
+        return label;
+    }
+
+    /// <summary>A pill in the slider panel: 「恢复默认」「完成」.</summary>
+    public static Button Pill(string text, bool primary, Action click)
+    {
+        var label = Text(19, bold: true, color: primary ? Ink : 0xFFFFFFFF);
+        label.Text = text;
+        var button = Bare(text, 22, primary ? 0xFFFFFFFF : 0x1FFFFFFFu);
+        Background(button, primary ? 0xFFFFFFFF : 0x1FFFFFFFu, primary ? 0xFFFFFFFF : 0x1FFFFFFFu);
+        button.Height = 44;
+        button.Padding = new Thickness(24, 0, 24, 0);
+        button.Content = label;
+        button.Click += (_, _) => click();
+        Hover(button, 1.04, _ => { });
+        return button;
+    }
+
+    /// <summary>A round icon button; the icon and name can change while it is shown.</summary>
+    public sealed class IconButton
+    {
+        private readonly Func<string, bool, UIElement> _draw;
+        private string _icon;
+        private bool _hover;
+        private string _name;
+
+        public Button View { get; }
+
+        public IconButton(string icon, string name, Action click, double iconSize = 32, double size = 64, Func<string, bool, UIElement>? draw = null)
+        {
+            _icon = icon;
+            _name = name;
+            _draw = draw ?? ((data, hover) => PlayerIcons.Create(data, iconSize,
+                Brush(!View!.IsEnabled ? TextTertiary : hover ? Ink : 0xFFFFFFFF)));
+            View = Bare(name, size / 2, 0);
+            View.Width = View.Height = size;
+            View.Margin = new Thickness(4, 0, 4, 0);
+            ToolTipService.SetToolTip(View, name);
+            View.Click += (_, _) => click();
+            Hover(View, 1.06, on => { _hover = on; Draw(); });
+        }
+
+        public void Set(string icon, string name)
+        {
+            if (icon == _icon && name == _name) return;
+            _icon = icon;
+            _name = name;
+            AutomationProperties.SetName(View, name);
+            ToolTipService.SetToolTip(View, name);
+            Draw();
+        }
+
+        public void Draw() => View.Content = _draw(_icon, _hover);
+    }
+
+    /// <summary>「弹」 in a ring; a slash across it while danmaku is off.</summary>
+    public static UIElement DanmakuGlyph(bool on, bool hover)
+    {
+        var color = hover ? Ink : 0xFFFFFFFF;
+        var word = Text(14, bold: true, color: color);
+        word.Text = "弹";
+        word.HorizontalAlignment = HorizontalAlignment.Center;
+        var glyph = new Grid { Width = 36, Height = 36, IsHitTestVisible = false };
+        glyph.Children.Add(new Border
+        {
+            Width = 26, Height = 26, CornerRadius = new CornerRadius(13), BorderBrush = Brush(color), BorderThickness = new Thickness(2), Child = word,
+        });
+        if (!on)
+        {
+            glyph.Children.Add(new Border
+            {
+                Width = 34, Height = 2.6, CornerRadius = new CornerRadius(1.3), Background = Brush(color),
+                BorderBrush = Brush(hover ? 0xFFFFFFFF : Ink), BorderThickness = new Thickness(0.6),
+                VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center,
+                RenderTransformOrigin = new Windows.Foundation.Point(0.5, 0.5), RenderTransform = new RotateTransform { Angle = -45 },
+            });
+        }
+        return glyph;
+    }
+
+    /// <summary>+1 for a wheel turn away from the viewer, -1 towards.</summary>
+    public static int Wheel(PointerRoutedEventArgs e, UIElement on) => e.GetCurrentPoint(on).Properties.MouseWheelDelta > 0 ? 1 : -1;
+}
+#endif

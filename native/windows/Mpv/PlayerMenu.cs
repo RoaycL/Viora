@@ -1,0 +1,236 @@
+#if VIORA_ENGINE
+using System;
+using System.Collections.Generic;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Windows.Foundation;
+using Windows.System;
+
+namespace Viora.WinUI.Mpv;
+
+/// <summary>
+/// One row: an action, or a submenu when <see cref="Items"/> is set. <see cref="ClosesAll"/>:
+/// the action takes the screen over (a slider, a panel, a search), so no level stays open.
+/// </summary>
+internal sealed record PlayerMenuItem(string Label, string Icon, Action? Run = null)
+{
+    public string? Detail { get; init; }
+    public string? Title { get; init; }
+    public Func<IReadOnlyList<PlayerMenuItem>>? Items { get; init; }
+    public bool ClosesAll { get; init; }
+
+    public static PlayerMenuItem Sub(string label, string icon, string title, Func<IReadOnlyList<PlayerMenuItem>> items, string? detail = null) =>
+        new(label, icon) { Title = title, Items = items, Detail = detail };
+}
+
+/// <summary>
+/// The stable app's compact popup menu (lib/ui/panels/context_menu.dart): 340 wide, below the
+/// button that opened it, submenus beside their row. A pick in a submenu goes back to the menu
+/// above, which shows the new value. Keys: ↑↓, Enter, → into a submenu, ← / Esc back.
+/// </summary>
+internal sealed class PlayerMenu : Grid
+{
+    private const double MenuWidth = 340, Edge = 16;
+
+    private sealed class Level
+    {
+        public required string Title { get; init; }
+        public required Func<IReadOnlyList<PlayerMenuItem>> Build { get; init; }
+        public required Grid Layer { get; init; }
+        public required Func<Size, Point> Place { get; init; }
+        public IReadOnlyList<PlayerMenuItem> Items { get; set; } = [];
+        public List<Border> Rows { get; } = [];
+        public ScrollViewer? Scroll { get; set; }
+        public int Selected { get; set; } = -1;
+    }
+
+    private readonly List<Level> _levels = [];
+
+    public event Action? Closed;
+    public bool IsOpen => _levels.Count > 0;
+
+    public PlayerMenu() => Visibility = Visibility.Collapsed;
+
+    /// <summary>Below <paramref name="button"/> (above it when there is no room), or at a point when it is empty-sized.</summary>
+    public void Open(string title, Func<IReadOnlyList<PlayerMenuItem>> items, Rect button, bool keyboard)
+    {
+        CloseAll(notify: false);
+        Visibility = Visibility.Visible;
+        Push(title, items, size =>
+        {
+            const double gap = 10;
+            var x = button.Left;
+            if (x + size.Width > ActualWidth - Edge) x = button.Right - size.Width;
+            var y = button.Bottom + (button.Height > 0 ? gap : 0);
+            if (y + size.Height > ActualHeight - Edge && button.Top - gap - size.Height >= Edge) y = button.Top - gap - size.Height;
+            return new Point(x, y);
+        }, keyboard);
+    }
+
+    private void Push(string title, Func<IReadOnlyList<PlayerMenuItem>> items, Func<Size, Point> place, bool keyboard)
+    {
+        var layer = new Grid { Background = PlayerUi.Brush(0) };
+        var level = new Level { Title = title, Build = items, Layer = layer, Place = place };
+        // A click beside a menu closes it, and only it.
+        layer.PointerPressed += (_, e) =>
+        {
+            e.Handled = true;
+            if (ReferenceEquals(e.OriginalSource, layer)) Pop();
+        };
+        layer.RightTapped += (_, e) => e.Handled = true;
+        layer.DoubleTapped += (_, e) => e.Handled = true;
+        layer.Tapped += (_, e) => e.Handled = true;
+        _levels.Add(level);
+        Children.Add(layer);
+        Fill(level);
+        if (keyboard) Select(level, 0);
+    }
+
+    private void Fill(Level level)
+    {
+        level.Items = level.Build();
+        level.Rows.Clear();
+        level.Layer.Children.Clear();
+        var rows = new StackPanel();
+        for (int i = 0; i < level.Items.Count; i++) rows.Children.Add(Row(level, i));
+        level.Scroll = new ScrollViewer
+        {
+            Content = rows, IsTabStop = false, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollMode = ScrollMode.Auto, HorizontalScrollMode = ScrollMode.Disabled,
+        };
+        var body = new Grid();
+        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        if (level.Title.Length > 0)
+        {
+            var title = PlayerUi.Text(16, color: PlayerUi.TextTertiary);
+            title.Text = level.Title;
+            title.Margin = new Thickness(12, 8, 12, 6);
+            body.Children.Add(title);
+        }
+        Grid.SetRow(level.Scroll, 1);
+        body.Children.Add(level.Scroll);
+        var glass = PlayerUi.Glass(16, new Thickness(6), body);
+        glass.Width = MenuWidth;
+        glass.MaxHeight = Math.Max(100, ActualHeight - 2 * Edge);
+        glass.HorizontalAlignment = HorizontalAlignment.Left;
+        glass.VerticalAlignment = VerticalAlignment.Top;
+        level.Layer.Children.Add(glass);
+        glass.Measure(new Size(MenuWidth, glass.MaxHeight));
+        var size = new Size(MenuWidth, glass.DesiredSize.Height);
+        var at = level.Place(size);
+        glass.Margin = new Thickness(
+            Math.Clamp(at.X, Edge, Math.Max(Edge, ActualWidth - size.Width - Edge)),
+            Math.Clamp(at.Y, Edge, Math.Max(Edge, ActualHeight - size.Height - Edge)), 0, 0);
+        if (level.Selected >= 0) Select(level, Math.Min(level.Selected, level.Items.Count - 1));
+    }
+
+    private Border Row(Level level, int index)
+    {
+        var item = level.Items[index];
+        var line = new Grid { ColumnSpacing = 12, IsHitTestVisible = false };
+        line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        line.Children.Add(PlayerIcons.Create(item.Icon, 21, PlayerUi.Brush(0xE6FFFFFF)));
+        var label = PlayerUi.Text(19);
+        label.Text = item.Label;
+        FrameworkElement words = label;
+        if (item.Detail is { } detail)
+        {
+            var small = PlayerUi.Text(19 * 0.75, color: 0x99FFFFFF);
+            small.Text = detail;
+            words = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center, Children = { label, small } };
+        }
+        Grid.SetColumn(words, 1);
+        line.Children.Add(words);
+        if (item.Items is not null)
+        {
+            var chevron = PlayerIcons.Create(PlayerIcons.ChevronRight, 21, PlayerUi.Brush(0x80FFFFFF));
+            Grid.SetColumn(chevron, 2);
+            line.Children.Add(chevron);
+        }
+        var row = new Border
+        {
+            Height = item.Detail is null ? 46 : 60, Padding = new Thickness(12, 0, 12, 0), CornerRadius = new CornerRadius(10),
+            Background = PlayerUi.Brush(0), Child = line,
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(row, item.Label);
+        row.PointerEntered += (_, _) => Select(level, index, scroll: false);
+        row.PointerExited += (_, _) => { if (level.Selected == index) Select(level, -1); };
+        row.Tapped += (_, e) => { e.Handled = true; Activate(level, index, keyboard: false); };
+        level.Rows.Add(row);
+        return row;
+    }
+
+    private static void Select(Level level, int index, bool scroll = true)
+    {
+        level.Selected = index;
+        for (int i = 0; i < level.Rows.Count; i++) level.Rows[i].Background = PlayerUi.Brush(i == index ? 0x1FFFFFFFu : 0);
+        if (scroll && index >= 0 && index < level.Rows.Count)
+            level.Rows[index].StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
+    }
+
+    private void Activate(Level level, int index, bool keyboard)
+    {
+        if (_levels.Count == 0 || !ReferenceEquals(_levels[^1], level) || index < 0 || index >= level.Items.Count) return;
+        var item = level.Items[index];
+        if (item.Items is { } items)
+        {
+            var row = level.Rows[index];
+            var at = row.TransformToVisual(this).TransformBounds(new Rect(0, 0, row.ActualWidth, row.ActualHeight));
+            // Right of the row, or left of the whole menu when that doesn't fit.
+            Push(item.Title ?? item.Label, items,
+                size => new Point(at.Right + 6 + size.Width > ActualWidth - Edge ? at.Left - Edge - size.Width : at.Right + 6, at.Top - 10), keyboard);
+            return;
+        }
+        if (item.ClosesAll) CloseAll();
+        else Pop();
+        item.Run?.Invoke();
+        if (_levels.Count > 0) Fill(_levels[^1]);
+    }
+
+    /// <summary>Closes the top level; the one below shows its new values.</summary>
+    public void Pop()
+    {
+        if (_levels.Count == 0) return;
+        Children.Remove(_levels[^1].Layer);
+        _levels.RemoveAt(_levels.Count - 1);
+        if (_levels.Count > 0) Fill(_levels[^1]);
+        else End();
+    }
+
+    public void CloseAll(bool notify = true)
+    {
+        if (_levels.Count == 0) return;
+        _levels.Clear();
+        Children.Clear();
+        End(notify);
+    }
+
+    private void End(bool notify = true)
+    {
+        Visibility = Visibility.Collapsed;
+        if (notify) Closed?.Invoke();
+    }
+
+    /// <summary>True when the menu used the key; it takes every navigation key while it is open.</summary>
+    public bool Key(VirtualKey key)
+    {
+        if (_levels.Count == 0) return false;
+        var top = _levels[^1];
+        switch (key)
+        {
+            case VirtualKey.Down: Select(top, top.Selected + 1 >= top.Items.Count ? 0 : top.Selected + 1); break;
+            case VirtualKey.Up: Select(top, top.Selected <= 0 ? top.Items.Count - 1 : top.Selected - 1); break;
+            case VirtualKey.Enter: Activate(top, top.Selected, keyboard: true); break;
+            case VirtualKey.Right when top.Selected >= 0 && top.Selected < top.Items.Count && top.Items[top.Selected].Items is not null:
+                Activate(top, top.Selected, keyboard: true);
+                break;
+            case VirtualKey.Left or VirtualKey.Escape or VirtualKey.Back or VirtualKey.GoBack or VirtualKey.Application: Pop(); break;
+        }
+        return true;
+    }
+}
+#endif

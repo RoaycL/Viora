@@ -16,6 +16,8 @@ internal sealed partial class ShellWindow
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr hwnd);
 
+    private Grid? _titleDrag;
+
     private void InstallStableTitleBar()
     {
         if (!AppWindowTitleBar.IsCustomizationSupported()) return;
@@ -36,8 +38,10 @@ internal sealed partial class ShellWindow
             titleBar.ButtonInactiveForegroundColor = Color.FromArgb(0x88, 255, 255, 255);
             titleBar.ButtonHoverForegroundColor = Colors.White;
             titleBar.ButtonHoverBackgroundColor = Color.FromArgb(0x24, 255, 255, 255);
+            Canvas.SetZIndex(drag, 100); // over the player page too
             _root.Children.Add(drag);
             SetTitleBar(drag);
+            _titleDrag = drag;
         }
         catch (COMException error)
         {
