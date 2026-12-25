@@ -3,15 +3,23 @@ plugins {
     id("com.android.application") version "9.1.0"
 }
 
+// `-Pviora.stableIdentity`: the package that takes over from the stable Flutter app on TV boxes.
+// Same application ID and the same certificate as the stable app (android/app/build.gradle.kts,
+// keystore/viora-test.jks unless CI injects one), and a versionCode above every stable code
+// (stable uses build numbers plus Flutter's per-ABI 1000/2000 offsets), so installing it is an
+// ordinary upgrade that keeps the stable app's data. The default build stays the preview package.
+val stableIdentity = providers.gradleProperty("viora.stableIdentity").isPresent
+val stableTakeoverBase = 100_000
+
 android {
     namespace = "com.viora.nativeplayer.tv"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.viora.nativeplayer.tv"
+        applicationId = if (stableIdentity) "com.viora.viora" else "com.viora.nativeplayer.tv"
         minSdk = 24
         targetSdk = 36
-        versionCode = 2
+        versionCode = (if (stableIdentity) stableTakeoverBase else 0) + 2
         versionName = "0.2.0"
         testInstrumentationRunner = "com.viora.nativeplayer.tv.NativePlaybackSmoke"
         // The Rust libraries exist only for these; JNA would otherwise add x86/mips folders without them.
@@ -19,6 +27,19 @@ android {
         if (!providers.gradleProperty("viora.abiSplits").isPresent) {
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
         }
+    }
+
+    if (stableIdentity) {
+        signingConfigs {
+            create("stable") {
+                val envStore = System.getenv("VIORA_KEYSTORE_PATH")
+                storeFile = if (envStore.isNullOrBlank()) rootProject.file("../../android/keystore/viora-test.jks") else File(envStore)
+                storePassword = System.getenv("VIORA_KEYSTORE_PASSWORD") ?: "viora-test"
+                keyAlias = System.getenv("VIORA_KEY_ALIAS") ?: "viora"
+                keyPassword = System.getenv("VIORA_KEY_PASSWORD") ?: "viora-test"
+            }
+        }
+        buildTypes.getByName("release").signingConfig = signingConfigs.getByName("stable")
     }
 
     // `-Pviora.abiSplits`: one APK per processor type (about a third of the size each) next to

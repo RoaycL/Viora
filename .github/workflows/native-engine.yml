@@ -152,7 +152,7 @@ jobs:
           import xml.etree.ElementTree as ET
           report = Path('native/android-tv/app/build/test-results/testDebugUnitTest/TEST-com.viora.nativeplayer.tv.EngineBrowserTest.xml')
           suite = ET.parse(report).getroot()
-          if suite.get('tests') != '12' or any(suite.get(k) != '0' for k in ('failures', 'errors', 'skipped')):
+          if suite.get('tests') != '13' or any(suite.get(k) != '0' for k in ('failures', 'errors', 'skipped')):
               raise SystemExit(f'EngineBrowserTest did not fully pass: {suite.attrib}')
           print('Engine page: sign-in, libraries, titles and playback start verified over the loopback server.')
           PY
@@ -176,6 +176,36 @@ jobs:
           name: viora-tv-android-test-apk
           path: native/android-tv/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
           retention-days: 3
+      - name: Takeover package (stable app's ID and certificate, above its version codes)
+        # Built last: it reuses the release output folder. Not published anywhere.
+        working-directory: native/android-tv
+        env:
+          VIORA_MAVEN_CENTRAL_MIRROR: google-cloud
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gradle --no-daemon :app:assembleRelease -Pviora.stableIdentity
+          mkdir -p "$RUNNER_TEMP/takeover"
+          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/takeover/viora-tv-takeover.apk"
+          tag=$(gh api repos/${{ github.repository }}/releases/latest --jq .tag_name)
+          gh release download "$tag" --repo ${{ github.repository }} --pattern 'Viora-*-android.apk' --dir "$RUNNER_TEMP/stable"
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          badge() { "$bt/aapt2" dump badging "$1" | head -1; }
+          cert() { "$bt/apksigner" verify --print-certs "$1" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p'; }
+          new=$(badge "$RUNNER_TEMP/takeover/viora-tv-takeover.apk"); old=$(badge "$RUNNER_TEMP"/stable/*.apk)
+          echo "takeover: $new"; echo "stable $tag: $old"
+          code() { sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" <<<"$1"; }
+          grep -q "name='com.viora.viora'" <<<"$new"
+          test "$(code "$new")" -gt "$(code "$old")"
+          test -n "$(cert "$RUNNER_TEMP/takeover/viora-tv-takeover.apk")"
+          test "$(cert "$RUNNER_TEMP/takeover/viora-tv-takeover.apk")" = "$(cert "$RUNNER_TEMP"/stable/*.apk)"
+          cp "$RUNNER_TEMP"/stable/*.apk "$RUNNER_TEMP/takeover/stable.apk"
+          echo "Takeover package: same ID and certificate as stable $tag, higher version code." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viora-tv-takeover-apk
+          path: ${{ runner.temp }}/takeover/*.apk
+          retention-days: 7
 
   tv-scroll:
     # Poster wall smoothness on an x86_64 Android TV emulator. A report, not a gate:
@@ -192,6 +222,10 @@ jobs:
         with:
           name: viora-tv-android-test-apk
           path: apk
+      - uses: actions/download-artifact@v4
+        with:
+          name: viora-tv-takeover-apk
+          path: takeover
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -220,6 +254,20 @@ jobs:
             sleep 40; (adb exec-out run-as com.viora.nativeplayer.tv cat files/shots/13-player.png > tv-shots/files/shots/13-player.png) || true
             adb logcat -d -s VioraEngine:I AndroidRuntime:E ActivityTaskManager:I | tail -40 || true
             cat tv-shots/files/shots/shots.log || true
+            # Upgrade from the latest stable release: install it, open it once (it writes its settings),
+            # then install the takeover package over it. Failing here means users could not upgrade.
+            adb install -r -g takeover/stable.apk
+            adb shell monkey -p com.viora.viora -c android.intent.category.LEANBACK_LAUNCHER 1 || adb shell monkey -p com.viora.viora 1 || true
+            sleep 20; adb shell am force-stop com.viora.viora
+            adb logcat -c
+            adb install -r -g takeover/viora-tv-takeover.apk
+            adb shell dumpsys package com.viora.viora | grep -m1 versionCode
+            adb shell monkey -p com.viora.viora -c android.intent.category.LEANBACK_LAUNCHER 1 || adb shell monkey -p com.viora.viora 1
+            sleep 15
+            adb logcat -d -s VioraEngine:I AndroidRuntime:E ActivityTaskManager:I | grep -E 'stable import|EngineTvActivity|FATAL' | tee upgrade.txt || true
+            grep -q 'stable import' upgrade.txt
+            ! grep -q 'FATAL' upgrade.txt
+            echo "Upgrade over the stable release: installed and opened on the engine home." >> "$GITHUB_STEP_SUMMARY"
       - name: Upload TV screenshots
         if: always()
         uses: actions/upload-artifact@v4

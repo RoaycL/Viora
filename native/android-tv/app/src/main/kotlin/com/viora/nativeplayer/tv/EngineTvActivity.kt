@@ -102,8 +102,14 @@ class EngineTvActivity : ComponentActivity() {
             android.os.Build.MODEL ?: "Android TV",
             KeystoreVault(this),
         )
+        // Installed over the stable app (same package): its settings file is in our data folder.
+        val imported = runCatching {
+            browser.importStableOnce(File(dataDir, "shared_prefs/FlutterSharedPreferences.xml"))
+        }.onFailure { Log.w("VioraEngine", "stable import: ${it.javaClass.simpleName}") }.getOrNull()
+        Log.i("VioraEngine", "stable import: ${if (imported != null) "done" else "nothing to do"}")
         images = PosterLoader(this, scope, { item, width -> browser.posterRequest(item, width) })
         setContentView(layout())
+        imported?.let(::toast)
         page = Page.entries.firstOrNull { it.name == intent.getStringExtra(PAGE) } ?: Page.HOME
         val debuggable = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
         shotsDir = intent.getStringExtra(SHOTS)?.takeIf { debuggable }?.let { File(filesDir, "shots").apply { mkdirs() } }

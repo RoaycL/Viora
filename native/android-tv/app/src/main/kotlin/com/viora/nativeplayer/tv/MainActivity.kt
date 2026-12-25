@@ -186,6 +186,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (packageName == STABLE_PACKAGE) {
+            // The package that replaces the stable app opens straight on the media-server pages
+            // (the stable app's TV look); back from there leaves the app.
+            startActivity(Intent(this, EngineTvActivity::class.java))
+            finish()
+            return
+        }
         setContentView(R.layout.home)
         onBackPressedDispatcher.addCallback(this) {
             val accepted = back.system(SystemClock.uptimeMillis(), KeyEvent.KEYCODE_BACK)
@@ -1301,6 +1308,9 @@ class MainActivity : ComponentActivity() {
 }
 
 internal const val VIDEO_URI = "com.viora.nativeplayer.tv.VIDEO_URI"
+
+/** The stable Flutter app's application ID, which the takeover build (-Pviora.stableIdentity) carries. */
+internal const val STABLE_PACKAGE = "com.viora.viora"
 
 internal const val PREVIEW_STOP_POSITION_MS = "viora.debug.preview_stop_position_ms"
 

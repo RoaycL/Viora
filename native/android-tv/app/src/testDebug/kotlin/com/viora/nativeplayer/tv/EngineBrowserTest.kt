@@ -354,6 +354,33 @@ class EngineBrowserTest {
     }
 
     @Test
+    fun installedOverTheStableAppImportsItsSettingsOnce() {
+        // The stable app's Android shared_preferences file, as the takeover package inherits it.
+        val config = org.json.JSONObject()
+            .put("version", 1)
+            .put("servers", org.json.JSONArray().put(org.json.JSONObject()
+                .put("id", "s1").put("type", "jellyfin").put("username", "me").put("password", "")
+                .put("lines", org.json.JSONArray().put(org.json.JSONObject().put("id", "l").put("url", "https://media.example")))))
+            .put("webdav", org.json.JSONObject().put("url", "https://dav.example").put("password", "dav-pw"))
+            .toString()
+        val escaped = config.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;")
+        val prefs = File(dir, "FlutterSharedPreferences.xml").apply {
+            writeText("<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n    <string name=\"flutter.viora.config.v1\">$escaped</string>\n</map>\n")
+        }
+        val vault = MemoryVault()
+        browser(vault = vault).use { browser ->
+            val text = browser.importStableOnce(prefs)!!
+            assertTrue(text, text.contains("服务器 1 台"))
+            // The stable app kept this server's password encrypted: the sign-in form asks for it.
+            assertTrue(text, text.contains("登录时再输一次"))
+            assertEquals("https://media.example", browser.lastServer()?.address)
+            assertEquals("dav-pw", vault.get("webdav.password"))
+            assertNull("only once", browser.importStableOnce(prefs))
+        }
+        browser(name = "fresh").use { assertNull("no file, nothing to do", it.importStableOnce(File(dir, "missing.xml"))) }
+    }
+
+    @Test
     fun historyFavoritesAndSearchForTheShellTabs() = runBlocking {
         browser().use { browser ->
             browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")

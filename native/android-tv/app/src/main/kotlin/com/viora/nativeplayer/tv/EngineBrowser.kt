@@ -258,6 +258,49 @@ internal class EngineBrowser(
         secrets.put(WEBDAV_PASSPHRASE, config.passphrase)
     }
 
+    /**
+     * 从稳定版导入: the takeover package (same application ID as the stable app) inherits the
+     * stable app's data folder, so its shared_preferences file sits next to ours. Servers,
+     * settings and play times come over once; existing ones stay. Passwords the stable app kept in
+     * its own encrypted store can't be read: those servers ask for the password at sign-in.
+     * Returns null when there is nothing to import or it was done before.
+     */
+    fun importStableOnce(prefs: java.io.File): String? {
+        if (store.setting(STABLE_IMPORTED) != null || !prefs.isFile) return null
+        val summary = store.importFlutterPrefs(prefs.readText())
+        store.setSetting(STABLE_IMPORTED, "1")
+        var moved = 0
+        var missing = 0
+        for (secret in summary.secrets) {
+            val key = when (secret.field) {
+                "password" -> secret.serverId?.let { PW + it }
+                "webdav_password" -> WEBDAV_PASSWORD
+                "webdav_passphrase" -> WEBDAV_PASSPHRASE
+                "opensubtitles_password" -> EngineSettings.OS_PASSWORD
+                "tmdb_api_key" -> EngineSettings.TMDB_KEY
+                "assrt_token" -> EngineSettings.ASSRT_TOKEN
+                "danmaku_servers" -> DANMAKU_SERVERS
+                else -> null // tokens: a fresh sign-in makes a new one
+            } ?: continue
+            val value = secret.value
+            if (!value.isNullOrEmpty()) {
+                if (secrets.get(key).isNullOrEmpty()) secrets.put(key, value)
+                moved++
+            } else if (secret.field == "password") {
+                missing++
+            }
+        }
+        // The sign-in form opens on an imported server, so only its password may be missing.
+        if (store.setting(LAST_SERVER) == null) store.servers().firstOrNull()?.let { store.setSetting(LAST_SERVER, it.id) }
+        if (summary.serversAdded == 0u && summary.settings == 0u && summary.playTimes == 0u) return null
+        val parts = mutableListOf("服务器 ${summary.serversAdded} 台", "设置 ${summary.settings} 项")
+        if (summary.playTimes > 0u) parts += "播放时间 ${summary.playTimes} 条"
+        if (moved > 0) parts += "$moved 个密码或 Key"
+        var text = "已从旧版导入：" + parts.joinToString("，")
+        if (missing > 0) text += "。$missing 台服务器的密码旧版加密存着，登录时再输一次"
+        return text
+    }
+
     /** One WebDAV sync of servers and settings; see the engine's `webdav_sync` for the rules. */
     suspend fun sync(config: WebDavConfig, mode: SyncMode = SyncMode.AUTO): SyncOutcome {
         // Saved first: the WebDAV section is part of what syncs, so the next run sees no change.
@@ -1029,6 +1072,7 @@ internal class EngineBrowser(
         const val UPDATE_MANIFEST = "update.manifest_url"
         const val UPDATE_BETA = "update.include_beta"
         private const val DANMAKU_SERVERS = "danmaku.servers"
+        private const val STABLE_IMPORTED = "tv.stable_imported"
         private const val PW = "pw."
         private const val SESSION = "session."
         private val DOWNLOADERS = HashMap<String, Downloads>()
