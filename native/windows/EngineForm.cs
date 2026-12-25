@@ -14,7 +14,7 @@ namespace Viora.WinUI;
 /// The stable form controls (lib/ui/widgets/form.dart): a box with its label above, a switch across the whole
 /// row, a row of choices. <c>compact</c> is their smaller form in 设置.
 /// </summary>
-internal static class EngineForm
+internal static partial class EngineForm
 {
     /// <summary>One text box with its label; <see cref="Stops"/> is what the keys reach, left to right.</summary>
     internal sealed class Field
@@ -75,9 +75,9 @@ internal static class EngineForm
             Draw();
             Input.KeyDown += (_, e) =>
             {
-                if (e.Key != Windows.System.VirtualKey.Enter) return;
+                if (e.Key != Windows.System.VirtualKey.Enter || Entered is null) return;
                 e.Handled = true;
-                Entered?.Invoke();
+                Entered();
             };
             var row = new Grid { ColumnSpacing = 12 };
             row.ColumnDefinitions.Add(new ColumnDefinition());
@@ -190,6 +190,8 @@ internal static class EngineForm
     internal sealed class Toggle
     {
         private readonly TextBlock _note;
+        private readonly Border _tip = new() { VerticalAlignment = VerticalAlignment.Center };
+        private readonly bool _compact;
         private readonly Border _track, _knob;
         private readonly string _label;
         private bool _on;
@@ -212,15 +214,18 @@ internal static class EngineForm
         {
             set
             {
+                // In 设置 a long note waits behind an 「i」.
+                var tucked = _compact && value is { Length: > ShortNote };
                 _note.Text = value ?? "";
-                _note.Visibility = string.IsNullOrEmpty(value) ? Visibility.Collapsed : Visibility.Visible;
+                _note.Visibility = tucked || string.IsNullOrEmpty(value) ? Visibility.Collapsed : Visibility.Visible;
+                _tip.Child = tucked ? Tip(value!) : null;
                 AutomationProperties.SetHelpText(View, value ?? "");
             }
         }
 
         public Toggle(string label, bool on, Action<bool> changed, string? note = null, bool compact = false)
         {
-            _label = label;
+            (_label, _compact) = (label, compact);
             View = Press(label);
             View.HorizontalAlignment = HorizontalAlignment.Stretch;
             var words = PlayerUi.Text(compact ? 19 : 22);
@@ -233,7 +238,7 @@ internal static class EngineForm
             var row = new Grid { ColumnSpacing = 16 };
             row.ColumnDefinitions.Add(new ColumnDefinition());
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            row.Children.Add(new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 2, Children = { words, _note } });
+            row.Children.Add(new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 2, Children = { new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { words, _tip } }, _note } });
             Grid.SetColumn(_track, 1);
             row.Children.Add(_track);
             var face = new Border

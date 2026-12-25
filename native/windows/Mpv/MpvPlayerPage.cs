@@ -357,6 +357,7 @@ internal sealed partial class MpvPlayerPage : Grid
         _stream = stream;
         _transcoded = transcoded;
         _loaded = _switching = _finished = false;
+        _defaultSubtitle = null;
         _pendingSeek = null;
         _error.Visibility = Visibility.Collapsed;
         _title.Text = stream.Title;
@@ -376,12 +377,97 @@ internal sealed partial class MpvPlayerPage : Grid
         }
         if (!ReferenceEquals(_stream, stream) || _mpv is null) return;
         MpvTrace.Write("loading");
-        _mpv.Load(stream.Url.AbsoluteUri, null, stream.StartMs, stream.Subtitles.Select(u => u.IsFile ? u.LocalPath : u.AbsoluteUri));
+        Buffer(_mpv);
+        // As they are when it starts: the system's proxy may have come or gone since.
+        if (_engine.Local(SystemProxy.Key)) SystemProxy.Apply(true);
+        _mpv.Set("http-proxy", SystemProxy.ForPlayer(stream.Url));
+        _mpv.Load(stream.Url.AbsoluteUri, _context?.UserAgent is { Length: > 0 } agent ? new Dictionary<string, string> { ["User-Agent"] = agent } : null, stream.StartMs, stream.Subtitles.Select(u => u.IsFile ? u.LocalPath : u.AbsoluteUri));
         _danmaku.Clock = () => _mpv is null || !_loaded ? null : (long)(_positionS * 1000);
+    }
+
+    private void Buffer(MpvPlayer mpv)
+    {
+        var megabytes = _engine.Options.BufferMb;
+        string? folder = null;
+        if (megabytes > PlaybackOptions.MemoryLimitMb)
+            try { folder = Directory.CreateDirectory(PlaybackCache.Dir).FullName; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { megabytes = PlaybackOptions.MemoryLimitMb; }
+        mpv.Buffer((long)megabytes << 20, folder);
+    }
+
+    // ---- 默认字幕 ----
+
+    private bool _subtitleChosen;
+    private (bool Change, long? Id)? _defaultSubtitle;
+
+    /// <summary>设置 → 默认字幕, until the viewer picks one. The server's own files arrive after the video's tracks, so this runs again for them.</summary>
+    private void PickSubtitle()
+    {
+        if (_subtitleChosen || !_loaded || _mpv is not { } mpv) return;
+        var pick = SubtitlePick.Pick(mpv.Tracks().Where(t => t.Type == "sub").Select(t => (t.Id, t.Title, t.Language, t.External)), _engine.Options.Subtitle);
+        if (!pick.Change || pick == _defaultSubtitle) return;
+        _defaultSubtitle = pick;
+        mpv.SelectSubtitle(pick.Id);
+    }
+
+    // ---- 「还在观看吗？」 ----
+
+    private const int StreakAsks = 3;
+    private int _streak;
+    private bool _goingOn;
+    private Border? _still;
+
+    /// <summary>A key or a click: somebody is there.</summary>
+    private void SomebodyThere() => _streak = 0;
+
+    /// <summary>Three episodes went by themselves: stop, and ask. Closing the question any other way leaves it paused.</summary>
+    private void AskStillWatching()
+    {
+        if (_streak < StreakAsks || _still is not null || !_engine.Options.AskStillWatching) return;
+        if (_mpv is { } mpv) mpv.Paused = true;
+        var title = PlayerUi.Text(32, bold: true);
+        title.Text = "还在观看吗？";
+        var message = PlayerUi.Text(20, color: PlayerUi.TextSecondary);
+        message.Text = $"已经连续自动播放了 {_streak} 集";
+        message.Margin = new Thickness(0, 12, 0, 32);
+        _still = PlayerUi.Glass(24, new Thickness(40, 36, 40, 32), new StackPanel
+        {
+            Children =
+            {
+                title, message,
+                new StackPanel
+                {
+                    Orientation = Orientation.Horizontal, Spacing = 16, HorizontalAlignment = HorizontalAlignment.Right,
+                    Children = { PlayerUi.Pill("退出播放", false, Close), PlayerUi.Pill("继续观看", true, () => AnswerStill(true)) },
+                },
+            },
+        });
+        (_still.Width, _still.HorizontalAlignment, _still.VerticalAlignment) = (640, HorizontalAlignment.Center, VerticalAlignment.Center);
+        _design.Children.Add(_still);
+        ShowOsd();
+    }
+
+    private void AnswerStill(bool goOn)
+    {
+        if (_still is not { } asked) return;
+        _still = null;
+        _design.Children.Remove(asked);
+        SomebodyThere();
+        if (goOn && _mpv is { } mpv) mpv.Paused = false;
+    }
+
+    /// <summary>The window went to the notification area.</summary>
+    public void PauseHidden()
+    {
+        if (_mpv is { } mpv && _loaded) mpv.Paused = true;
     }
 
     private void Reset(ServerStream stream)
     {
+        _streak = _goingOn ? _streak + 1 : 0;
+        _goingOn = false;
+        AnswerStill(false);
+        _subtitleChosen = false;
         ClosePanel();
         _menu.CloseAll();
         _context = stream.Context;
@@ -475,7 +561,8 @@ internal sealed partial class MpvPlayerPage : Grid
         mpv.PausedChanged += p => Ui(() => { _paused = p; ShowPlaying(); if (p) ShowOsd(); });
         mpv.BufferingChanged += b => Ui(() => _buffering = b);
         mpv.SpeedChanged += s => Ui(() => { _rate = s; _rateText.Text = Math.Abs(s - 1) < 0.001 ? "倍速" : PlayerRules.Rate(s) + "x"; });
-        mpv.FileLoaded += () => Ui(() => { _loaded = true; StyleSubtitles(); if (_sleepStopped) mpv.Paused = true; });
+        mpv.FileLoaded += () => Ui(() => { _loaded = true; StyleSubtitles(); PickSubtitle(); if (_sleepStopped) mpv.Paused = true; AskStillWatching(); });
+        mpv.TracksChanged += () => Ui(PickSubtitle);
         mpv.EndFile += (reason, error) => Ui(() => OnEnd(reason, error));
         mpv.Finished += () => Ui(() => { _finished = true; _ = OnFinished(); });
         mpv.Log += MpvTrace.Write;
@@ -541,7 +628,7 @@ internal sealed partial class MpvPlayerPage : Grid
         if (Sleeping()) return;
         if (context is not null && IsEpisode) await FindNeighbours(context);
         if (_closed || !ReferenceEquals(_context, context) || Sleeping()) return;
-        if (_next is { } next) await GoTo(next);
+        if (_next is { } next) { _goingOn = true; await GoTo(next); }
         else Close();
     }
 
@@ -801,6 +888,7 @@ internal sealed partial class MpvPlayerPage : Grid
             return;
         }
         StopCountdown();
+        _goingOn = _next is not null;
         PlayNeighbour(1);
     }
 
@@ -887,6 +975,7 @@ internal sealed partial class MpvPlayerPage : Grid
         _danmaku.Opacity = _prefs.DanmakuOpacity;
         _danmaku.Area = _prefs.DanmakuArea;
         _danmaku.CrossingMs = (long)(_prefs.DanmakuSpeed * 1000);
+        _danmaku.ShowFixed = _engine.Options.DanmakuFixed;
     }
 
     // ---- volume, seeking, rate ----
@@ -1143,11 +1232,13 @@ internal sealed partial class MpvPlayerPage : Grid
         var mpv = _mpv;
         _renderer = null;
         _mpv = null;
+        var clear = _engine.Options.ClearCacheOnExit;
         // The renderer goes first (it holds mpv's render context), then mpv.
         _ = Task.Run(() =>
         {
             try { renderer?.Dispose(); } catch (Exception e) { System.Diagnostics.Debug.WriteLine($"mpv renderer: {e.GetType().Name}"); }
             try { mpv?.Dispose(); } catch (Exception e) { System.Diagnostics.Debug.WriteLine($"mpv: {e.GetType().Name}"); }
+            if (clear) PlaybackCache.Clear();
         });
     }
 

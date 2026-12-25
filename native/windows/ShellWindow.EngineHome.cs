@@ -264,6 +264,7 @@ internal sealed partial class ShellWindow
             catch (Exception e) { System.Diagnostics.Debug.WriteLine($"report {kind}: {e.GetType().Name}"); }
         }
         _ = Report(ReportKind.Start, playback.StartMs, false);
+        if (Engine.ServerId is { } from) Engine.RememberServer(item, from);
         OpenServerPlayer(new ServerStream(new Uri(url), PlayerRules.Title(item), playback.StartMs,
             (at, paused) => Report(ReportKind.Progress, at, paused),
             async at =>

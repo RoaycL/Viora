@@ -95,6 +95,19 @@ internal sealed unsafe class MpvPlayer : IDisposable
         _events.Start();
     }
 
+    /// <summary>
+    /// 播放缓冲上限: how much is read ahead, and a quarter of it kept behind. With <paramref name="folder"/> it is
+    /// kept in files there instead of in memory.
+    /// </summary>
+    public void Buffer(long bytes, string? folder)
+    {
+        string Count(long n) => n.ToString(CultureInfo.InvariantCulture);
+        Set("demuxer-max-bytes", Count(bytes));
+        Set("demuxer-max-back-bytes", Count(Math.Clamp(bytes / 4, 16L << 20, 128L << 20)));
+        if (folder is not null) Set("cache-dir", folder);
+        Set("cache-on-disk", folder is null ? "no" : "yes");
+    }
+
     /// <summary>Opens <paramref name="url"/> with these request headers, from <paramref name="startMs"/>; subtitles are added once it is loaded.</summary>
     public void Load(string url, IReadOnlyDictionary<string, string>? headers, long startMs, IEnumerable<string>? subtitles = null)
     {

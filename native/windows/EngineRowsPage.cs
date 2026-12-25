@@ -241,7 +241,15 @@ internal abstract class EngineRowsPage : Grid
         Column.SizeChanged += (_, _) => LoadVisible();
         // The page scrolls itself (Reveal); a button that takes the focus while the page fills must not pull it down.
         Column.BringIntoViewRequested += (_, e) => e.Handled = true;
+        AddHandler(PreviewKeyDownEvent, new KeyEventHandler((_, _) => _moved = true), true);
+        AddHandler(PointerPressedEvent, new PointerEventHandler((_, _) => _moved = true), true);
     }
+
+    /// <summary>
+    /// The reader has used the page. Before that the focus only comes and goes as the page fills (XAML gives it to
+    /// whatever is there first), and must not scroll the page or stay below its main button.
+    /// </summary>
+    private bool _moved;
 
     /// <summary>The page's size on the design canvas changed.</summary>
     protected abstract void Fit(double width, double height);
@@ -266,6 +274,8 @@ internal abstract class EngineRowsPage : Grid
 
     /// <summary>Something over the whole page (a panel); null-safe to take away with <see cref="Uncover"/>.</summary>
     protected void Cover(FrameworkElement view) => _design.Children.Add(view);
+    /// <summary>Something under what the page scrolls.</summary>
+    protected void Under(FrameworkElement view) => _design.Children.Insert(0, view);
     protected void Uncover(FrameworkElement view) => _design.Children.Remove(view);
 
     // ---- focus ----
@@ -275,7 +285,7 @@ internal abstract class EngineRowsPage : Grid
     /// <summary>Back on the card a page was opened from.</summary>
     public bool FocusLast(FocusState state) => _last is { } last && last.XamlRoot is not null && last.Focus(state) || FocusFirst(state);
 
-    public bool FocusFirst(FocusState state) =>
+    public virtual bool FocusFirst(FocusState state) =>
         _lines.OrderByDescending(l => l.Id == FirstLine).Select(l => l.Entry()).FirstOrDefault(e => e is not null)?.Focus(state) == true;
 
     /// <summary>The line that takes the focus when the page opens; the top one without.</summary>
@@ -301,6 +311,7 @@ internal abstract class EngineRowsPage : Grid
     public virtual bool Navigate(VirtualKey key)
     {
         if (_menu is { IsOpen: true } menu) return menu.Key(key);
+        _moved = true;
         var (line, stop) = At();
         if (line < 0) return false;
         if (key is not (VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down)) return false;
@@ -315,9 +326,10 @@ internal abstract class EngineRowsPage : Grid
     // ---- a menu over the page ----
 
     private PlayerMenu? _menu;
+    protected bool MenuOpen => _menu is { IsOpen: true };
 
     /// <summary>The stable context menu, at a button or (without one) where the pointer is.</summary>
-    protected void OpenMenu(string title, Func<IReadOnlyList<PlayerMenuItem>> items, FrameworkElement by, Point? at = null)
+    protected void OpenMenu(string title, Func<IReadOnlyList<PlayerMenuItem>> items, FrameworkElement by, Point? at = null, double? width = null)
     {
         if (_menu is null)
         {
@@ -330,7 +342,9 @@ internal abstract class EngineRowsPage : Grid
             };
         }
         var box = by.TransformToVisual(_design).TransformBounds(new Rect(0, 0, by.ActualWidth, by.ActualHeight));
-        _menu.Open(title, items, at is { } p ? new Rect(p.X, p.Y, 0, 0) : box, keyboard: by is Control { FocusState: FocusState.Keyboard });
+        // A wide row's menu hangs at its right end, under the value it changes.
+        if (width is { } w) box = new Rect(box.Right - w, box.Y, w, box.Height);
+        _menu.Open(title, items, at is { } p ? new Rect(p.X, p.Y, 0, 0) : box, keyboard: by is Control { FocusState: FocusState.Keyboard }, width ?? 340);
     }
 
     protected Point PointOf(RightTappedRoutedEventArgs e) => e.GetPosition(_design);
@@ -377,6 +391,11 @@ internal abstract class EngineRowsPage : Grid
                 void Once(object sender, RoutedEventArgs e) { next.Loaded -= Once; next.Focus(state); }
             }
         }
+        else if (!_moved && line.ToTop && at > 0 && line.Stops.Select(s => s.Target).FirstOrDefault(Usable) is { } main)
+        {
+            main.Loaded += Take;
+            void Take(object sender, RoutedEventArgs e) { main.Loaded -= Take; if (!_moved) main.Focus(FocusState.Programmatic); }
+        }
         LoadVisible();
     }
 
@@ -384,7 +403,7 @@ internal abstract class EngineRowsPage : Grid
     {
         _last = target;
         line.Remembered = key;
-        if (target.FocusState == FocusState.Keyboard) Reveal(line, target);
+        if (_moved && target.FocusState == FocusState.Keyboard) Reveal(line, target);
     };
 
     /// <summary>Takes a line away (nothing to show); focus inside goes to the first line.</summary>
@@ -395,6 +414,14 @@ internal abstract class EngineRowsPage : Grid
         if (old >= 0) _lines.RemoveAt(old);
         from.Children.Clear();
         if (inside) FocusFirst(FocusState.Programmatic);
+    }
+
+    /// <summary>Takes every line away: other things come in their place.</summary>
+    protected void Clear()
+    {
+        _lines.Clear();
+        _last = null;
+        Column.Children.Clear();
     }
 
     /// <summary>Lines are walked in the order they stand on the page.</summary>

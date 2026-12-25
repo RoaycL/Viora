@@ -159,20 +159,47 @@ internal static class PlayerRules
         return all.OrderBy(s => s.Key == 0 ? int.MaxValue : s.Key).Select(s => (s.Key, s.Value)).ToList();
     }
 
-    /// <summary>The server being browsed first, then the resolution, then the bitrate; the first one is chosen.</summary>
-    public static IReadOnlyList<PlayerSource> Rank(IEnumerable<PlayerSource> options, string? home) => options
-        .DistinctBy(o => (o.ServerId, o.Item.Id, o.Source.Id))
-        .OrderByDescending(o => o.ServerId == home)
-        .ThenByDescending(o => Resolution(o.Source) switch { "4K" => 3, "1080P" => 2, "720P" => 1, _ => 0 })
-        .ThenByDescending(o => o.Source.Bitrate ?? 0).ToList();
+    /// <summary>
+    /// 资源排序 (lib/data/aggregate/sources.dart): the server this title was last watched on, then by <paramref name="order"/>.
+    /// 画质: resolution, line speed, bitrate, with the server being browsed first; 速度: line speed first; 指定服务器: that one first.
+    /// Lines within 80 ms are equally fast.
+    /// </summary>
+    public static IReadOnlyList<PlayerSource> Rank(IEnumerable<PlayerSource> options, string? home, SourceOrder order = SourceOrder.Quality,
+        string? pinned = null, string? remembered = null, Func<string, int?>? latency = null)
+    {
+        var first = remembered ?? (order == SourceOrder.Quality ? home : null);
+        int Is(PlayerSource o, string? server) => server is not null && o.ServerId == server ? 1 : 0;
+        int Size(PlayerSource o) => Resolution(o.Source) switch { "4K" => 3, "1080P" => 2, "720P" => 1, _ => 0 };
+        int Compare(PlayerSource a, PlayerSource b)
+        {
+            if (Is(b, first) - Is(a, first) is var p and not 0) return p;
+            if (order == SourceOrder.Server && Is(b, pinned) - Is(a, pinned) is var q and not 0) return q;
+            var late = (latency?.Invoke(a.ServerId) ?? 99_999) - (latency?.Invoke(b.ServerId) ?? 99_999);
+            if (Math.Abs(late) <= 80) late = 0;
+            var size = Size(b) - Size(a);
+            var by = order == SourceOrder.Speed ? late != 0 ? late : size : size != 0 ? size : late;
+            return by != 0 ? by : (b.Source.Bitrate ?? 0).CompareTo(a.Source.Bitrate ?? 0);
+        }
+        // 「As fast as」 is not transitive, which a library sort may not like: insertion always ends.
+        var list = new List<PlayerSource>();
+        foreach (var option in options.DistinctBy(o => (o.ServerId, o.Item.Id, o.Source.Id)))
+        {
+            var at = list.Count;
+            while (at > 0 && Compare(option, list[at - 1]) < 0) at--;
+            list.Insert(at, option);
+        }
+        return list;
+    }
 
     /// <summary>
-    /// Where to go on, whichever server it was watched on: the chosen version's own place, else the furthest one
-    /// (the engine does not know which server was used last). 0 to start over.
+    /// Where to go on, whichever server it was watched on: the copy played last (<paramref name="lastPlayed"/>), else
+    /// the chosen version's own place, else the furthest one. 0 to start over.
     /// </summary>
-    public static long ResumeAt(IEnumerable<PlayerSource> options, PlayerSource? chosen)
+    public static long ResumeAt(IReadOnlyCollection<PlayerSource> options, PlayerSource? chosen, Func<PlayerSource, long>? lastPlayed = null)
     {
         static long At(PlayerSource o) => o.Item.UserData is { Played: false, PositionMs: > 0 } d ? d.PositionMs : 0;
+        if (lastPlayed is not null && options.Where(o => At(o) > 0).Select(o => (At: At(o), When: lastPlayed(o))).OrderByDescending(x => x.When).FirstOrDefault() is { When: > 0 } newest)
+            return newest.At;
         return chosen is not null && At(chosen) is > 0 and var own ? own : options.Select(At).DefaultIfEmpty(0).Max();
     }
 

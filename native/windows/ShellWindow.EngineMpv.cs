@@ -29,12 +29,13 @@ internal sealed partial class ShellWindow
         if (_exiting) return;
         if (_mpvPage is not { } page)
         {
-            var host = new PlayerHost(AppWindow, WinRT.Interop.WindowNative.GetWindowHandle(this), () => _seekStepMs / 1000.0, FramePlayer, ClosePlayerPage);
+            var host = new PlayerHost(AppWindow, WinRT.Interop.WindowNative.GetWindowHandle(this), () => Engine.Options.SeekSeconds, FramePlayer, ClosePlayerPage);
             page = _mpvPage = new MpvPlayerPage(host, Engine);
             // Over every page, under the strip that drags the window.
             Canvas.SetZIndex(page, 50);
             _root.Children.Add(page);
             MpvTrace.Write("page built");
+            if (!Watched && Engine.Local(FullscreenOnPlay)) page.FillScreen();
         }
         page.Open(stream);
         HoldDownloads(true);

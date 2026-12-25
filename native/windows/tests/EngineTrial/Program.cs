@@ -405,6 +405,41 @@ try
     var dav = new WebDavConfig($"{address}/dav", "Viora/config.json", "", "", "口令");
     using (var a = new EngineTrialSession(Path.Combine(dir.FullName, "a.sqlite"), "0.2.0", "A", vaultA))
     {
+        var o = a.Options;
+        (o.BufferMb, o.SeekSeconds, o.Order, o.Subtitle, o.Convert, o.DanmakuCount) = (512, 30, SourceOrder.Speed, SubtitleDefault.ZhHans, DanmakuConvert.T2s, 0);
+        o.SaveBlockWords("剧透,前方高能", "解说");
+        a.Player.Skips = new SkipModes(SkipMode.Button, SkipMode.Off, SkipMode.Button, false);
+        Check(a.Options is { BufferMb: 512, SeekSeconds: 30, Order: SourceOrder.Speed, Subtitle: SubtitleDefault.ZhHans, Convert: DanmakuConvert.T2s, DanmakuCount: 0, BlockedCount: 3 }, "playback and danmaku choices are kept");
+        Check(a.Settings.Read(SettingsSection.Playback)["subtitlePreference"]!.GetValue<string>() == "zhHans" && a.Settings.Read(SettingsSection.Danmaku)["convert"]!.GetValue<string>() == "t2s", "by the stable app's names");
+        Check(a.Player.Skips == new SkipModes(SkipMode.Button, SkipMode.Off, SkipMode.Button, false), "a chosen 显示按钮 stays");
+        var order = a.Settings.Ratings();
+        a.Settings.SaveRatings([order[2] with { ApiKey = "m-key", Enabled = true }, order[0], order[1] with { Enabled = false }]);
+        Check(a.Settings.Ratings()[0] is { Id: "mdblist", Configured: true } && a.Settings.RatingsConfig().Providers[0].Enabled && !a.Settings.RatingsConfig().Providers[2].Enabled, "评分 order, key and switch");
+        a.Settings.SaveRatings(order);
+        Check(EngineTrialSession.ProxyAddress("emby.a.com/proxy") == "https://emby.a.com/proxy/", "a proxy address is completed");
+        (long, string?, string?, bool)[] tracks = [(1, "English", "eng", false), (2, "繁體中文 CHT", "chi", false), (3, null, "chi", false), (4, "简体", "chi", true)];
+        Check(SubtitlePick.Pick(tracks, SubtitleDefault.ZhHans) == (true, 4) && SubtitlePick.Pick(tracks, SubtitleDefault.ZhHant) == (true, 2)
+            && SubtitlePick.Pick(tracks, SubtitleDefault.En) == (true, 1) && SubtitlePick.Pick(tracks, SubtitleDefault.Off) == (true, null)
+            && SubtitlePick.Pick(tracks[..1], SubtitleDefault.ZhHans) == (false, null), "默认字幕 picks the fitting track");
+        Check(a.Restore(a.Backup()).Length > 0, "a backup goes back in");
+        try { a.Restore("{}"); Check(false, "a file that is no backup is refused"); } catch (FormException) { }
+        a.SetLocal("tray", false);
+        Check(!a.Local("tray", true), "this PC's own switches");
+        Check(SystemProxy.Parse(true, "http=127.0.0.1:7890;https=127.0.0.1:7891", "*.lan;<local>") is { Address: "127.0.0.1:7891", Bypass: ["*.lan", "<local>"] }
+            && SystemProxy.Parse(true, "http://10.0.0.2:8080/", null) is { Address: "10.0.0.2:8080" } && SystemProxy.Parse(false, "a:1", "") is null, "Windows' proxy setting");
+        Check(SystemProxy.Direct("*.lan", "nas.lan") && SystemProxy.Direct("<local>", "nas") && !SystemProxy.Direct("*.lan", "lan.example"), "addresses Windows leaves out");
+        var film = new MediaItem("m", "Film", null, ItemKind.Movie, null, [], null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
+        PlayerSource Copy(string server, int width, long bitrate) => new(server, server, ServerKind.Emby, film,
+            new MediaSource("s", "m", "mkv", null, null, bitrate, null, false, null,
+                [new MediaStream(0, null, StreamKind.Video, null, null, null, true, false, width, null, null, null, null, VideoRange.Sdr, null)]));
+        PlayerSource[] copies = [Copy("near", 1920, 5), Copy("far", 3840, 9), Copy("mid", 3840, 20)];
+        int? Late(string server) => server switch { "near" => 20, "mid" => 60, _ => 400 };
+        string First(SourceOrder order, string? home = null, string? pinned = null, string? used = null) => PlayerRules.Rank(copies, home, order, pinned, used, Late)[0].ServerId;
+        Check(First(SourceOrder.Quality) == "mid" && First(SourceOrder.Quality, home: "near") == "near" && First(SourceOrder.Speed, home: "far") == "mid"
+            && First(SourceOrder.Server, pinned: "near") == "near" && First(SourceOrder.Speed, used: "far") == "far", "资源排序");
+        a.RememberServer(film, "far");
+        Check(a.Ranked(copies, "near")[0].ServerId == "far", "the server a title was last watched on comes first");
+        Check(VioraEngineMethods.QrMatrix("http://192.168.1.2:8090/").Size >= 21, "a QR code");
         a.Settings.Tmdb = new TmdbSettings(" tmdb-key ", true);
         a.Settings.SaveRatings(new Dictionary<string, string> { ["omdb"] = "https://www.omdbapi.com/?apikey=abcd1234" }, false);
         Check(vaultA.Get("tmdb.apiKey") == "tmdb-key" && vaultA.Get("ratings.omdb") == "abcd1234", "keys in the vault, normalized");

@@ -164,9 +164,6 @@ internal sealed partial class ShellWindow
 
         void AddCategory(string name, Symbol symbol, bool enabled = false, SearchCategory searchKey = SearchCategory.None)
         {
-#if VIORA_ENGINE
-            enabled = true; // every section has its engine settings
-#endif
             var row = new StackPanel { Orientation = Orientation.Horizontal };
             var marker = new Border { Background = Accent, VerticalAlignment = VerticalAlignment.Center };
             int index = categories.Count;
@@ -453,9 +450,6 @@ internal sealed partial class ShellWindow
         }
         if (index == 0) PopulatePlaybackSettings(settings);
         else if (settings.Categories[index].SearchKey == SearchCategory.Appearance) PopulateAppearanceSettings(settings);
-#if VIORA_ENGINE
-        PopulateEngineSettings(settings, index);
-#endif
         Layout();
     }
 }

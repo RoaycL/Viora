@@ -140,8 +140,20 @@ internal sealed partial class ShellWindow
                 await Shot("8b-downloads", 3);
                 SelectPage(ShellPage.Settings);
                 await Shot("9-settings", 3);
-                SelectSettingsCategory(4);
-                await Shot("10-settings-network", 3);
+                if (_enginePage is SettingsPage settings)
+                {
+                    for (var i = 1; i <= SettingsPage.About; i++)
+                    {
+                        settings.Choose(i);
+                        await Shot($"9-settings-{i}", 2);
+                    }
+                    foreach (var form in new[] { "send", "receive", "webdav", "menu" })
+                    {
+                        settings.ShotOpen(form);
+                        await Shot($"9-settings-{form}", 4);
+                        settings.Dismiss();
+                    }
+                }
                 Note("done");
             }
             catch (Exception e)

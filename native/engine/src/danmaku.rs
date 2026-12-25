@@ -203,7 +203,7 @@ pub fn split_keywords(s: &str) -> Vec<String> {
 // ---- HTTP -------------------------------------------------------------
 
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
+    crate::net::client_builder()
         .connect_timeout(Duration::from_secs(8))
         // The first fetch of an episode makes the server scrape video sites.
         .timeout(Duration::from_secs(60))

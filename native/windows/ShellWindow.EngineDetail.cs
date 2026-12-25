@@ -375,7 +375,7 @@ internal sealed partial class ShellWindow
             }
         }
 
-        private IReadOnlyList<PlayerSource> Options => PlayerRules.Rank(_options, _home?.ServerId);
+        private IReadOnlyList<PlayerSource> Options => Engine.Ranked(_options, _home?.ServerId);
 
         private static string Key(PlayerSource o) => $"{o.ServerId}/{o.Item.Id}/{o.Source.Id}";
 
@@ -389,7 +389,7 @@ internal sealed partial class ShellWindow
             _busy = true;
             try
             {
-                var at = fromStart ? 0 : PlayerRules.ResumeAt(_options, o);
+                var at = fromStart ? 0 : PlayerRules.ResumeAt(_options, o, Engine.LastPlayedOf);
                 if (o.ServerId != Engine.ServerId) await Engine.SwitchTo(o.ServerId);
                 await _shell.PlayOnEngine(o.Item, o.Source.Id, at, ask: false);
             }
@@ -450,7 +450,7 @@ internal sealed partial class ShellWindow
             if (!_open) return;
             var options = Options;
             var chosen = Chosen(options);
-            var resume = PlayerRules.ResumeAt(options, chosen);
+            var resume = PlayerRules.ResumeAt(options, chosen, Engine.LastPlayedOf);
             var episode = chosen?.Item is { } playing ? PlayerRules.EpisodeCode(playing) : null;
             var place = _target is { Length: > 0 } t ? " " + t : "";
             var label = chosen is null ? Loading ? "正在获取资源" : _series ? $"暂无{place} 资源" : "暂无可播放资源"

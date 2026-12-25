@@ -28,6 +28,7 @@ aes-gcm = "0.10"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 base64 = "0.22"
 getrandom = "0.2"
+qrcodegen = "1.8"
 
 [features]
 # Builds the `uniffi-bindgen` binary used to generate Kotlin bindings.

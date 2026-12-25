@@ -50,6 +50,7 @@ internal sealed partial class MpvPlayerPage
             _lastPointer = at;
             if (!first) ShowOsd();
         }), true);
+        AddHandler(PointerPressedEvent, new PointerEventHandler((_, _) => SomebodyThere()), true);
         PointerExited += (_, _) => { _lastPointer = null; ShowPointer(true); };
     }
 
@@ -97,6 +98,13 @@ internal sealed partial class MpvPlayerPage
 
     private bool Press(VirtualKey key, bool repeat)
     {
+        if (_still is not null)
+        {
+            if (!repeat && key is VirtualKey.Enter or VirtualKey.Space) AnswerStill(true);
+            else if (!repeat && key is VirtualKey.Escape or VirtualKey.Back or VirtualKey.GoBack) AnswerStill(false);
+            return true;
+        }
+        SomebodyThere();
         if (_menu.Key(key)) return true;
         if (_adjuster is { } adjuster && adjuster.Key(key)) return true;
         if (key is VirtualKey.Escape or VirtualKey.Back or VirtualKey.GoBack or VirtualKey.XButton1)
@@ -175,6 +183,14 @@ internal sealed partial class MpvPlayerPage
         SetFullscreen(!Fullscreen);
         _enteredFullscreen = Fullscreen;
         ShowOsd();
+    }
+
+    /// <summary>开始播放时全屏: the window goes back when the player closes.</summary>
+    public void FillScreen()
+    {
+        if (Fullscreen || _mini) return;
+        SetFullscreen(true);
+        _enteredFullscreen = true;
     }
 
     private void SetFullscreen(bool on)

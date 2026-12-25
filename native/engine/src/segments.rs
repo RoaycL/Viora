@@ -313,7 +313,7 @@ where
         ms if ms > 0 => Duration::from_millis(ms as u64),
         _ => DEFAULT_TIMEOUT,
     };
-    let http = reqwest::Client::builder()
+    let http = crate::net::client_builder()
         .connect_timeout(timeout)
         .timeout(timeout)
         .user_agent(format!("{user_agent} (segments)"))

@@ -10,7 +10,7 @@ using uniffi.viora_engine;
 
 namespace Viora.WinUI.EngineTrial;
 
-internal sealed record TmdbSettings(string ApiKey, bool UseProxy);
+internal sealed record TmdbSettings(string ApiKey, bool UseProxy, string BaseUrl = "");
 internal sealed record SubtitleSettings(string OsUsername, string OsPassword, string AssrtToken);
 internal sealed record DanmakuSettings(bool Enabled, string[] Servers, bool UseBuiltin);
 /// <summary>One 片头片尾 database: switch, address and personal key (the key lives in the vault).</summary>
@@ -47,7 +47,12 @@ internal sealed class EngineSettings(Store store, ISecretVault secrets, string d
         var o = Read(section);
         change(o);
         VioraEngineMethods.SettingsSet(store, section, o.ToJsonString());
+        Touch();
     }
+
+    /// <summary>Something that syncs was changed here.</summary>
+    public event Action? Changed;
+    public void Touch() => Changed?.Invoke();
 
     private static string Text(JsonObject o, string key) =>
         o[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : "";
@@ -71,10 +76,10 @@ internal sealed class EngineSettings(Store store, ISecretVault secrets, string d
 
     public TmdbSettings Tmdb
     {
-        get => new(secrets.Get(TmdbKey) ?? "", Flag(Read(SettingsSection.Tmdb), "useProxy"));
+        get => Read(SettingsSection.Tmdb) is var o ? new(secrets.Get(TmdbKey) ?? "", Flag(o, "useProxy"), Text(o, "baseUrl").Trim()) : null!;
         set
         {
-            Edit(SettingsSection.Tmdb, o => o["useProxy"] = value.UseProxy);
+            Edit(SettingsSection.Tmdb, o => (o["useProxy"], o["baseUrl"]) = (value.UseProxy, value.BaseUrl.Trim()));
             secrets.Put(TmdbKey, value.ApiKey.Trim());
         }
     }
@@ -106,18 +111,33 @@ internal sealed class EngineSettings(Store store, ISecretVault secrets, string d
         }
     }
 
-    /// <summary>Each provider on when it has a key (own or built in), unless switched off in the settings.</summary>
-    public RatingsConfig RatingsConfig()
+    /// <summary>The services in the saved order; one never saved is on when it has a key, own or built in.</summary>
+    public RatingService[] Ratings()
     {
-        var saved = Read(SettingsSection.Ratings)["providers"] as JsonArray;
-        bool Off(string id) => saved?.Any(n => n is JsonObject o && Text(o, "id") == id && !Flag(o, "enabled", true)) == true;
-        return new RatingsConfig(RatingIds.Select(r =>
+        var saved = (Read(SettingsSection.Ratings)["providers"] as JsonArray)?.OfType<JsonObject>().ToList() ?? [];
+        return RatingIds.OrderBy(r => saved.FindIndex(p => Text(p, "id") == r.Id) is >= 0 and var at ? at : saved.Count).Select(r =>
         {
-            var key = secrets.Get("ratings." + r.Id) ?? "";
-            return new RatingProviderConfig(r.Provider,
-                (key.Length > 0 || VioraEngineMethods.RatingBuiltinKeyAvailable(r.Provider)) && !Off(r.Id), "", key);
-        }).ToArray(), "");
+            var before = saved.FirstOrDefault(p => Text(p, "id") == r.Id);
+            return new RatingService(r.Id, r.Provider, before is null || Flag(before, "enabled", true), before is null ? "" : Text(before, "baseUrl").Trim(), secrets.Get("ratings." + r.Id) ?? "");
+        }).ToArray();
     }
+
+    public void SaveRatings(IEnumerable<RatingService> sources)
+    {
+        var list = sources.ToList();
+        Edit(SettingsSection.Ratings, o => o["providers"] = new JsonArray(list.Select(p => (JsonNode)new JsonObject
+        {
+            ["id"] = p.Id, ["enabled"] = p.Enabled, ["baseUrl"] = p.BaseUrl.Trim(),
+        }).ToArray()));
+        foreach (var p in list) secrets.Put("ratings." + p.Id, p.ApiKey);
+    }
+
+    public bool RatingsProxied { get => Flag(Read(SettingsSection.Ratings), "useProxy"); set => Edit(SettingsSection.Ratings, o => o["useProxy"] = value); }
+
+    /// <summary>The saved order, switches and addresses; a service without any key stays off.</summary>
+    public RatingsConfig RatingsConfig() => new(
+        Ratings().Select(p => new RatingProviderConfig(p.Provider, p.Enabled && p.Configured, p.BaseUrl, p.ApiKey)).ToArray(),
+        RatingsProxied ? ProxyBase : "");
 
     public static readonly Dictionary<string, string> SegmentLabels = new()
     {
@@ -172,6 +192,7 @@ internal sealed class EngineSettings(Store store, ISecretVault secrets, string d
         RatingIds.ToDictionary(r => r.Id, r => secrets.Get("ratings." + r.Id) ?? "");
 
     public bool RatingsSyncKeys() => Flag(Read(SettingsSection.Ratings), "syncKeys");
+    public void SetRatingsSyncKeys(bool on) => Edit(SettingsSection.Ratings, o => o["syncKeys"] = on);
 
     /// <summary>Keys are normalized (a pasted URL or apikey= works); a provider with a key is switched on.</summary>
     public void SaveRatings(IReadOnlyDictionary<string, string> keys, bool syncKeys)
@@ -207,6 +228,9 @@ internal sealed class EngineSettings(Store store, ISecretVault secrets, string d
         var age = o["maxAge"] is JsonValue v && v.TryGetValue<int>(out var a) && a is 7 or 12 or 16 ? a : 12;
         return new ParentalConfig(Flag(o, "enabled"), age, Text(o, "pinHash"), Flag(o, "blockUnrated"));
     }
+
+    /// <summary>The age and the unrated switch, chosen before kids mode is on.</summary>
+    public void SaveParentalChoices(int maxAge, bool blockUnrated) => Write(Parental() with { MaxAge = maxAge, BlockUnrated = blockUnrated });
 
     /// <summary>Turns kids mode on with a new 4-digit PIN; every engine list is filtered from now on.</summary>
     public void EnableParental(int maxAge, string pin, bool blockUnrated)

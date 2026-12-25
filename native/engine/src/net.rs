@@ -1,5 +1,6 @@
 //! Shared plumbing for the provider clients: address checks, the HTTP
 //! client, request logging, lenient JSON reads and random ids.
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -34,9 +35,64 @@ pub fn base_url(address: &str) -> Result<Url, Error> {
     Ok(base)
 }
 
+struct SystemProxy {
+    address: Url,
+    bypass: Vec<String>,
+}
+
+static SYSTEM_PROXY: RwLock<Option<SystemProxy>> = RwLock::new(None);
+
+/// 跟随系统代理: every client goes through `address` (`host:port` or a URL) from its next
+/// connection on; None = direct. Addresses on the local network, and those matching `bypass`
+/// (`*.example.com`, as Windows lists them), always go direct.
+#[uniffi::export]
+pub fn set_system_proxy(address: Option<String>, bypass: Vec<String>) -> Result<(), Error> {
+    let next = match address
+        .map(|a| a.trim().to_owned())
+        .filter(|a| !a.is_empty())
+    {
+        None => None,
+        Some(a) => {
+            let full = if a.contains("://") {
+                a
+            } else {
+                format!("http://{a}")
+            };
+            let address =
+                Url::parse(&full).map_err(|e| Error::InvalidAddress(format!("proxy: {e}")))?;
+            let bypass = bypass
+                .iter()
+                .map(|b| b.trim().to_ascii_lowercase())
+                .filter(|b| !b.is_empty())
+                .collect();
+            Some(SystemProxy { address, bypass })
+        }
+    };
+    *SYSTEM_PROXY.write().unwrap_or_else(|e| e.into_inner()) = next;
+    Ok(())
+}
+
+fn proxy_for(url: &Url) -> Option<Url> {
+    let guard = SYSTEM_PROXY.read().unwrap_or_else(|e| e.into_inner());
+    let proxy = guard.as_ref()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    let bypassed = proxy.bypass.iter().any(|b| match b.split_once('*') {
+        Some((head, tail)) => {
+            host.len() >= head.len() + tail.len() && host.starts_with(head) && host.ends_with(tail)
+        }
+        None => host == *b,
+    });
+    (!bypassed && !crate::lines::is_lan_host(host)).then(|| proxy.address.clone())
+}
+
+/// What every client starts from: direct, or through the system proxy while one is set.
+pub(crate) fn client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().proxy(reqwest::Proxy::custom(proxy_for))
+}
+
 /// No redirects: a server must never forward our credentials elsewhere.
 pub fn http_client(identity: &ClientIdentity, timeout: Duration) -> Result<reqwest::Client, Error> {
-    reqwest::Client::builder()
+    client_builder()
         .connect_timeout(Duration::from_secs(8))
         .timeout(timeout)
         .user_agent(identity.user_agent.clone())
@@ -151,6 +207,25 @@ pub fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_proxy_leaves_the_local_network_alone() {
+        let to = |u: &str| proxy_for(&Url::parse(u).unwrap()).map(|p| p.to_string());
+        assert_eq!(to("https://media.example/x"), None);
+        set_system_proxy(
+            Some("127.0.0.1:7890".into()),
+            vec!["*.cn".into(), "<local>".into(), "10.*".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            to("https://media.example/x").as_deref(),
+            Some("http://127.0.0.1:7890/")
+        );
+        assert_eq!(to("https://a.cn/"), None);
+        assert_eq!(to("http://192.168.1.5:8096/"), None);
+        set_system_proxy(None, vec![]).unwrap();
+        assert_eq!(to("https://media.example/x"), None);
+    }
 
     #[test]
     fn addresses_are_checked_with_a_reason() {

@@ -987,7 +987,7 @@ impl RatingsResolver {
         let namespace = sha_hex(
             &json!({"v": 1, "providers": keys, "proxy": config.proxy_base.trim()}).to_string(),
         );
-        let http = reqwest::Client::builder()
+        let http = crate::net::client_builder()
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(8))
             .user_agent(format!("{} (external ratings)", identity.user_agent))

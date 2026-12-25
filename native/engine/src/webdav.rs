@@ -492,7 +492,7 @@ impl Dav {
                 B64.encode(format!("{}:{}", config.username, config.password))
             )
         });
-        let http = reqwest::Client::builder()
+        let http = crate::net::client_builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .user_agent("Viora")

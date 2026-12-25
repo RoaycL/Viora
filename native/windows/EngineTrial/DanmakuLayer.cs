@@ -42,6 +42,9 @@ internal sealed class DanmakuLayer : Canvas
     /// <summary>How long one comment takes to cross the picture.</summary>
     public long CrossingMs { get; set; } = 9_000;
 
+    /// <summary>The ones that hold still at the top and the bottom.</summary>
+    public bool ShowFixed { get; set; } = true;
+
     public DanmakuLayer()
     {
         IsHitTestVisible = false;
@@ -104,7 +107,7 @@ internal sealed class DanmakuLayer : Canvas
         while (_next < _comments.Length && _comments[_next].TimeMs <= now && admitted < scrollLanes * 2)
         {
             var c = _comments[_next++];
-            if (now - c.TimeMs > ShowLateMs) continue;
+            if (now - c.TimeMs > ShowLateMs || !ShowFixed && c.Mode != DanmakuMode.Scroll) continue;
             admitted++;
             var view = Text(c, size);
             view.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));

@@ -126,6 +126,10 @@ internal sealed partial class ShellWindow : Window
         // Empty pages must leave a usable target, not focus an empty container.
         if (_pageFocus is null)
         {
+#if VIORA_ENGINE
+            // Engine pages take the focus themselves once they are in the tree.
+            if (TopRows is not null) return;
+#endif
             (page == ShellPage.Search ? _search : SelectedRailButton()).Focus(state);
             return;
         }
@@ -255,7 +259,11 @@ internal sealed partial class ShellWindow : Window
         }
         else if (page == ShellPage.Settings)
         {
+#if VIORA_ENGINE
+            ShowEngineSettings();
+#else
             ShowPlaybackPreferences();
+#endif
         }
         else
         {
@@ -294,9 +302,6 @@ internal sealed partial class ShellWindow : Window
     {
         var settings = MountSettings();
         PopulatePlaybackSettings(settings);
-#if VIORA_ENGINE
-        PopulateEngineSettings(settings, 0);
-#endif
     }
 
     private const string PlaybackPreferenceHint = "仅用于原生预览，下次打开视频时生效。";

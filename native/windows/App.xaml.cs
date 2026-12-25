@@ -1,3 +1,4 @@
+using System;
 using Microsoft.UI.Xaml;
 
 namespace Viora.WinUI;
@@ -47,9 +48,35 @@ public partial class App : Application
             return;
         }
 #endif
+#if VIORA_ENGINE
+        StartShell();
+    }
+
+    /// <summary>One Viora however often it is started: a second start brings the first one's window back.</summary>
+    private async void StartShell()
+    {
+        if (System.Environment.GetEnvironmentVariable("VIORA_SHOTS_DIR") is not { Length: > 0 })
+        {
+            var first = Microsoft.Windows.AppLifecycle.AppInstance.FindOrRegisterForKey("viora-main");
+            if (!first.IsCurrent)
+            {
+                await first.RedirectActivationToAsync(Microsoft.Windows.AppLifecycle.AppInstance.GetCurrent().GetActivatedEventArgs());
+                Exit();
+                return;
+            }
+            var queue = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+            first.Activated += (_, _) => queue.TryEnqueue(() => (_window as ShellWindow)?.Restore());
+        }
+        var shell = new ShellWindow();
+        _window = shell;
+        shell.Activate();
+        shell.StartDesktop();
+    }
+#else
         _window = new ShellWindow();
         _window.Activate();
     }
+#endif
 
 #if DEBUG
     private async void RunHttpsFixtureWindow(string[] arguments)

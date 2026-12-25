@@ -107,13 +107,21 @@ internal sealed class PlayerPreferences(EngineSettings settings)
             return new SkipModes(Mode("intro", SkipMode.Auto), Mode("recap", SkipMode.Button), Mode("credits", SkipMode.Auto),
                 Flag(SettingsSection.Segments, "first_episode_exception", true));
         }
+        set => settings.Edit(SettingsSection.Segments, o =>
+        {
+            static string Name(SkipMode mode) => mode switch { SkipMode.Auto => "auto", SkipMode.Off => "off", _ => "button" };
+            (o["intro"], o["recap"], o["credits"]) = (Name(value.Intro), Name(value.Recap), Name(value.Credits));
+            o["first_episode_exception"] = value.FirstEpisodeException;
+            // From here on 「显示按钮」 is a choice.
+            if (o["defaults_version"] is not JsonValue v || !v.TryGetValue<int>(out var n) || n < 2) o["defaults_version"] = 2;
+        });
     }
 }
 
 internal sealed partial class EngineTrialSession
 {
     /// <summary>What the player calls itself to the server: the user's own text, else Viora's.</summary>
-    public string PlayerUserAgent => Settings.UserAgent is { Length: > 0 } own ? own : _identity.UserAgent;
+    public string PlayerUserAgent => PlaybackUserAgent(ServerId is { } id ? _store.Server(id) : null);
 
     private const string MarksKey = "player.manualSegments";
 
@@ -246,14 +254,14 @@ internal sealed partial class EngineTrialSession
                 Downloads(dir).Pause(running.Id);
                 return "已暂停下载";
             case { State: DownloadState.Paused or DownloadState.Failed } stopped:
-                await Downloads(dir).Resume(stopped.Id, await account.StreamRequest(stopped.Source, null));
+                await Downloads(dir).Resume(stopped.Id, ForPlayback(o.ServerId, await account.StreamRequest(stopped.Source, null)));
                 return "继续下载";
             case { State: DownloadState.Done }:
                 return "已下载，到「下载」页播放或删除";
         }
         var info = await account.PlaybackInfo(o.Item.Id, true);
         var source = info.Sources.FirstOrDefault(s => s.Id == o.Source.Id) ?? o.Source;
-        await Downloads(dir).Add(o.ServerId, Scope(o.ServerId), o.Item, source, await account.StreamRequest(source, info.PlaySessionId));
+        await Downloads(dir).Add(o.ServerId, Scope(o.ServerId), o.Item, source, ForPlayback(o.ServerId, await account.StreamRequest(source, info.PlaySessionId)));
         return "已开始下载，可在「下载」页查看进度";
     }
 
@@ -287,7 +295,7 @@ internal sealed partial class EngineTrialSession
     {
         var s = Settings.Danmaku;
         return s.Servers.Length == 0 && !(s.UseBuiltin && VioraEngineMethods.DanmakuBuiltinAvailable()) ? null
-            : new DanmakuConfig(s.Servers, s.UseBuiltin, DanmakuConvert.None, DanmakuColorMode.None, "", "解说,手语", 3000);
+            : new DanmakuConfig(s.Servers, s.UseBuiltin, Options.Convert, Options.Colors, Options.BlockWords, Options.SearchBlockWords, Options.DanmakuCount);
     }
 
     public bool DanmakuReady => DanmakuSources() is not null;

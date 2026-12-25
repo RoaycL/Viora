@@ -111,7 +111,7 @@ pub async fn local_stream(
     }
     let upstream = url::Url::parse(&request.url)
         .map_err(|e| Error::InvalidAddress(format!("stream address: {e}")))?;
-    let http = reqwest::Client::builder()
+    let http = crate::net::client_builder()
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(60))
         .user_agent(identity.user_agent.clone())

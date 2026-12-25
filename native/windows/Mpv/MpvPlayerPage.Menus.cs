@@ -226,6 +226,7 @@ internal sealed partial class MpvPlayerPage
     {
         (_subtitlePick, _subtitlePicked) = (id, true);
         if (id is not null && _mpv?.SecondSubtitle == id) _mpv.SecondSubtitle = null;
+        _subtitleChosen = true;
         _mpv?.SelectSubtitle(id);
         PlaceSubtitles();
     }

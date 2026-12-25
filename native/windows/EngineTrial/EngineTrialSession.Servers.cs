@@ -68,11 +68,6 @@ internal sealed partial class EngineTrialSession
     private readonly Dictionary<string, Task<bool>> _opening = new();
     private readonly HashSet<string> _offline = [];
 
-    /// <summary>What this server is told the app is: its own UA, else the one from 设置, else Viora's.</summary>
-    private ClientIdentity IdentityFor(ServerRecord record) =>
-        record.UserAgent is { Length: > 0 } own ? _identity with { UserAgent = own }
-            : Settings.UserAgent is { Length: > 0 } general ? _identity with { UserAgent = general } : _identity;
-
     public static string NameOf(ServerRecord r) => r.Name.Length > 0 ? r.Name
         : r.Lines.Length > 0 && Uri.TryCreate(r.Lines[0].Url, UriKind.Absolute, out var u) ? u.Host : r.Username;
 
@@ -90,7 +85,10 @@ internal sealed partial class EngineTrialSession
 
     private void Change(string id, Func<ServerRecord, ServerRecord> change)
     {
-        if (_store.Server(id) is { } record) _store.SaveServer(change(record));
+        if (_store.Server(id) is not { } record) return;
+        var next = change(record);
+        _store.SaveServer(next);
+        if (next with { LastAccessMs = record.LastAccessMs } != record) Settings.Touch();
     }
 
     public void Touch(string id) => Change(id, r => r with { LastAccessMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
@@ -231,7 +229,7 @@ internal sealed partial class EngineTrialSession
             .Where(t => t.Copies.Length > 0).ToList();
         await EnsureIndex();
         partial?.Invoke(Find(id => AccountOf(id) is not null));
-        await PrepareOtherServers();
+        await PrepareOtherServers(all: true);
         return Find(id => AccountOf(id) is not null);
     }
 
@@ -346,6 +344,7 @@ internal sealed partial class EngineTrialSession
         ids.RemoveAt(from);
         ids.Insert(to, id);
         _store.ReorderServers(ids.ToArray());
+        Settings.Touch();
     }
 
     /// <summary>Forgets a server: its sign-in, password and index. Nothing changes on the server.</summary>
@@ -361,6 +360,7 @@ internal sealed partial class EngineTrialSession
         _secrets.Put(Pw + id, null);
         _secrets.Put(SessionKey + id, null);
         _store.RemoveServer(id);
+        Settings.Touch();
         _offline.Remove(id);
         if (_store.Setting(LastServerKey) == id) _store.SetSetting(LastServerKey, _store.Servers().FirstOrDefault()?.Id);
     }
@@ -423,6 +423,7 @@ internal sealed partial class EngineTrialSession
         // An empty password is a real one for some servers; the vault can't hold it, so the sign-in alone stays.
         _secrets.Put(Pw + record.Id, draft.Password);
         _offline.Remove(record.Id);
+        Settings.Touch();
         Take(record.Id, account, userId);
         return _store.Server(record.Id)!;
 
@@ -440,10 +441,10 @@ internal sealed partial class EngineTrialSession
 
     // ---- plex.tv/link ----
 
-    public Task<PlexPin> PlexPin() => VioraEngineMethods.PlexCreatePin(_identity);
+    public Task<PlexPin> PlexPin() => VioraEngineMethods.PlexCreatePin(Named());
 
     /// <summary>The account's token once the code was typed in; null while waiting.</summary>
-    public Task<string?> PlexToken(long pin) => VioraEngineMethods.PlexCheckPin(_identity, pin);
+    public Task<string?> PlexToken(long pin) => VioraEngineMethods.PlexCheckPin(Named(), pin);
 
     // ---- 最近搜索 ----
 

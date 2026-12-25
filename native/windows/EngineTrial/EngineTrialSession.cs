@@ -133,6 +133,7 @@ internal sealed partial class EngineTrialSession : IDisposable
         _identity = new ClientIdentity(
             ClientName: "Viora Windows", DeviceName: deviceName, InstallId: _store.DeviceId(),
             AppVersion: appVersion, UserAgent: $"Viora/{appVersion} (Windows)");
+        AppLog.Listen();
     }
 
     /// <summary>Every server in the store (after a sync or a LAN import), with the password if one is known.</summary>
@@ -262,7 +263,7 @@ internal sealed partial class EngineTrialSession : IDisposable
         var current = VioraEngineMethods.AppVersionParse(_identity.AppVersion)
                       ?? throw new InvalidOperationException($"读不出这个版本号：{_identity.AppVersion}");
         return await VioraEngineMethods.UpdateCheck(_identity,
-            new UpdateConfig("", "", manifest, UpdateBeta, Settings.ProxyBase, false), UpdatePlatform.Windows, null, current);
+            new UpdateConfig("", "", manifest, UpdateBeta, Settings.ProxyBase, UpdateProxied), UpdatePlatform.Windows, null, current);
     }
 
     private sealed class UpdateProgressSink(Action<long, long?> report) : UpdateProgress
@@ -369,7 +370,7 @@ internal sealed partial class EngineTrialSession : IDisposable
     {
         var account = Account;
         var id = ServerId ?? throw new InvalidOperationException("Sign in first.");
-        var request = await account.StreamRequest(source, info.PlaySessionId);
+        var request = ForPlayback(id, await account.StreamRequest(source, info.PlaySessionId));
         return await Downloads(dir).Add(id, Scope(id), item, source, request);
     }
 
@@ -378,7 +379,7 @@ internal sealed partial class EngineTrialSession : IDisposable
     {
         var account = Account;
         if (entry.ServerId != ServerId) throw new InvalidOperationException("先登录这个下载所在的服务器");
-        await Downloads(dir).Resume(entry.Id, await account.StreamRequest(entry.Source, null));
+        await Downloads(dir).Resume(entry.Id, ForPlayback(entry.ServerId, await account.StreamRequest(entry.Source, null)));
     }
 
     /// <summary>
@@ -475,7 +476,7 @@ internal sealed partial class EngineTrialSession : IDisposable
         SignOut();
         var url = address.Trim().TrimEnd('/');
         var user = username.Trim();
-        var next = new ServerAccount(kind, url, user, _identity);
+        var next = new ServerAccount(kind, url, user, Named());
         try
         {
             var session = await next.Login(password);
@@ -589,7 +590,7 @@ internal sealed partial class EngineTrialSession : IDisposable
     /// <paramref name="changed"/> and <paramref name="imported"/> run on a background thread.
     /// </summary>
     public Task<LanReceiver> LanReceive(Action changed, Action<string> imported, ushort[]? ports = null) =>
-        VioraEngineMethods.LanReceive($"Viora · {_deviceName}", _identity.AppVersion, new LanHandler(this, changed, imported), ports);
+        VioraEngineMethods.LanReceive($"Viora · {Named().DeviceName}", _identity.AppVersion, new LanHandler(this, changed, imported), ports);
 
     /// <summary>Devices on this network with 接收配置 open.</summary>
     public Task<LanTarget[]> LanDiscover() => VioraEngineMethods.LanDiscover(700, null, null);
@@ -626,8 +627,10 @@ internal sealed partial class EngineTrialSession : IDisposable
 
     private sealed class Host(EngineTrialSession session) : SyncHost
     {
-        public string Payload() => VioraEngineMethods.SyncBuildPayload(session._store, Enum.GetValues<SyncSection>(),
-            session.SyncSecrets(), $"Windows · {session._deviceName}");
+        public string Payload() => Payload(Enum.GetValues<SyncSection>());
+
+        public string Payload(SyncSection[] sections) => VioraEngineMethods.SyncBuildPayload(session._store, sections,
+            session.SyncSecrets(), $"Windows · {session.Named().DeviceName}");
 
         public string Apply(string remote, bool replaceServers)
         {
@@ -675,7 +678,7 @@ internal sealed partial class EngineTrialSession : IDisposable
     {
         var tmdb = Settings.Tmdb;
         var kids = Settings.Parental();
-        return new TmdbConfig(tmdb.ApiKey, "", tmdb.UseProxy ? Settings.ProxyBase : "", kids.Enabled ? kids.MaxAge : null,
+        return new TmdbConfig(tmdb.ApiKey, tmdb.BaseUrl, tmdb.UseProxy ? Settings.ProxyBase : "", kids.Enabled ? kids.MaxAge : null,
             (int)TimeZoneInfo.Local.GetUtcOffset(DateTime.UtcNow).TotalMinutes);
     }
 
@@ -872,9 +875,10 @@ internal sealed partial class EngineTrialSession : IDisposable
     /// when older than six hours. A server that can't be reached in time is left out and
     /// named in <see cref="SearchMissed"/>; the search still runs.
     /// </summary>
-    private async Task PrepareOtherServers()
+    /// <param name="all">Also the servers left out of 聚合搜索: the 搜索 page asks every one.</param>
+    private async Task PrepareOtherServers(bool all = false)
     {
-        var records = _store.Servers().Where(r => r.IndexEnabled && r.Aggregate && r.Id != ServerId).ToArray();
+        var records = _store.Servers().Where(r => r.IndexEnabled && (all || r.Aggregate) && r.Id != ServerId).ToArray();
         var missed = await SignInOthers(records);
         var scopes = IndexScopes();
         _store.BindIndexAccounts(scopes);
@@ -1004,7 +1008,7 @@ internal sealed partial class EngineTrialSession : IDisposable
     public async Task<TrialPlayback> Open(MediaItem item, PlaybackInfo info, MediaSource source)
     {
         var account = Account;
-        var request = await account.StreamRequest(source, info.PlaySessionId);
+        var request = ForPlayback(ServerId, await account.StreamRequest(source, info.PlaySessionId));
         var resume = item.UserData is { Played: false } data ? Math.Max(0, data.PositionMs) : 0L;
         var subtitles = new List<ServerSubtitle>();
         foreach (var stream in source.Streams)
@@ -1022,7 +1026,7 @@ internal sealed partial class EngineTrialSession : IDisposable
     /// <summary>The same version transcoded to H.264/AAC (for files Windows can't decode).</summary>
     public async Task<TrialPlayback> Transcoded(TrialPlayback playback, long atMs)
     {
-        var request = await Account.TranscodeRequest(playback.Source, playback.PlaySessionId, null, 0);
+        var request = ForPlayback(ServerId, await Account.TranscodeRequest(playback.Source, playback.PlaySessionId, null, 0));
         return playback with
         {
             Url = request.Url,
@@ -1153,6 +1157,7 @@ internal sealed partial class EngineTrialSession : IDisposable
 
     public void Dispose()
     {
+        StopAutoSync();
         SignOut();
         _store.Dispose();
     }

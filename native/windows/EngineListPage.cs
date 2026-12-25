@@ -23,10 +23,13 @@ internal abstract class EngineListPage : EngineRowsPage
 
     private readonly List<string> _order = [];
     private readonly List<Wall> _walls = [];
-    private double _width;
+    private double _width, _height;
 
     protected EngineListPage(UIElement? glow = null, double bottom = 200) : base(ShellLayout.ContentLeft, 0, plain: true, glow: glow) =>
         Column.Padding = new Thickness(0, ShellLayout.PageTop, 0, bottom);
+
+    /// <summary>For a page that places what it scrolls itself.</summary>
+    protected EngineListPage(double leading) : base(leading, 0, plain: true) { }
 
     /// <summary>The page is on the screen for the first time.</summary>
     public virtual void Start() { }
@@ -38,7 +41,8 @@ internal abstract class EngineListPage : EngineRowsPage
 
     protected override void Fit(double width, double height)
     {
-        _width = width;
+        (_width, _height) = (width, height);
+        if (_form is { } form) form.Panel.MaxHeight = Math.Max(300, height - 120);
         foreach (var wall in _walls) wall.Fit(width);
     }
 
@@ -248,8 +252,181 @@ internal abstract class EngineListPage : EngineRowsPage
         asked.Answer.TrySetResult(yes);
     }
 
+    // ---- a form over the page ----
+
+    private sealed record OpenForm(FrameworkElement View, Border Panel, StackPanel Rows, ScrollViewer Scroll, List<IReadOnlyList<Control>> Stops, Control? Back, Action? Closed);
+    private OpenForm? _form;
+    private bool _saving;
+
+    /// <summary>One row of a form: what it looks like and what the keys reach in it, left to right.</summary>
+    protected sealed record FormRow(FrameworkElement View, params Control[] Stops)
+    {
+        public double Gap { get; init; } = 20;
+        public static implicit operator FormRow(EngineForm.Field field) => new(field.View, field.Stops.ToArray());
+        public static implicit operator FormRow(EngineForm.Toggle toggle) => new(toggle.View, toggle.View);
+        /// <summary>Two boxes side by side.</summary>
+        public static FormRow Pair(EngineForm.Field left, EngineForm.Field right)
+        {
+            var row = new Grid { ColumnSpacing = 20 };
+            row.ColumnDefinitions.Add(new ColumnDefinition());
+            row.ColumnDefinitions.Add(new ColumnDefinition());
+            SetColumn(right.View, 1);
+            row.Children.Add(left.View);
+            row.Children.Add(right.View);
+            return new FormRow(row, left.Stops.Concat(right.Stops).ToArray());
+        }
+    }
+
+    /// <summary>
+    /// The stable form dialog. It stays open when <paramref name="save"/> gives false; Esc and a click beside it are 取消.
+    /// </summary>
+    protected void OpenFormDialog(string title, string? about, IReadOnlyList<FormRow> rows, Func<Task<bool>> save, string saveLabel = "保存", Action? closed = null)
+    {
+        Button? yes = null;
+        async void Save()
+        {
+            if (_saving || _form is not { } mine) return;
+            _saving = true;
+            Label(yes!, "保存中…");
+            var done = false;
+            try { done = await save(); }
+            catch (Exception e) when (e is not OutOfMemoryException) { Say(EngineTrial.EngineTrialSession.Describe(e)); }
+            finally
+            {
+                _saving = false;
+                Label(yes!, saveLabel);
+            }
+            if (done && ReferenceEquals(_form, mine)) CloseForm();
+        }
+        var no = Pill("取消", null, CloseForm);
+        yes = Pill(saveLabel, PlayerIcons.Check, Save);
+        ShowForm(title, about, rows, [no, yes], 920, closed, new Thickness(40, 36, 40, 32));
+        foreach (var box in rows.SelectMany(r => r.Stops)) box.KeyDown += (_, e) =>
+        {
+            if (e.Key == VirtualKey.Enter && box is TextBox or PasswordBox) { e.Handled = true; Save(); }
+        };
+
+        static void Label(Button button, string text) => ((TextBlock)((StackPanel)((Border)button.Content).Child).Children[1]).Text = text;
+    }
+
+    /// <summary>A short line at the bottom of the window.</summary>
+    protected virtual void Say(string text) { }
+
+    protected void ShowForm(string? title, string? about, IReadOnlyList<FormRow> rows, IReadOnlyList<Button> buttons, double width, Action? closed, Thickness padding)
+    {
+        CloseForm();
+        var back = XamlRoot is { } root ? FocusManager.GetFocusedElement(root) as Control : null;
+        var body = new StackPanel();
+        var stops = new List<IReadOnlyList<Control>>();
+        AddRows(body, stops, rows);
+        var scroll = new ScrollViewer { Content = body, IsTabStop = false, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollMode = ScrollMode.Disabled };
+        var inside = new Grid { RowDefinitions = { new RowDefinition { Height = GridLength.Auto }, new RowDefinition(), new RowDefinition { Height = GridLength.Auto } } };
+        var head = new StackPanel { Spacing = 10, Margin = new Thickness(0, 0, 0, title is null ? 0 : 28) };
+        if (title is not null) head.Children.Add(Words(title, 32, bold: true, wrap: true));
+        if (about is not null)
+        {
+            var words = Words(about, 20, PlayerUi.TextSecondary, wrap: true);
+            words.LineHeight = 30;
+            head.Children.Add(words);
+        }
+        inside.Children.Add(head);
+        SetRow(scroll, 1);
+        inside.Children.Add(scroll);
+        if (buttons.Count > 0)
+        {
+            var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 32, 0, 0) };
+            foreach (var b in buttons) line.Children.Add(b);
+            SetRow(line, 2);
+            inside.Children.Add(line);
+            stops.Add(buttons);
+        }
+        var panel = new Border
+        {
+            Width = width, MaxHeight = Math.Max(300, _height - 120), CornerRadius = new CornerRadius(24), Background = PlayerUi.Brush(0xF2171920),
+            BorderBrush = PlayerUi.Brush(0x14FFFFFF), BorderThickness = new Thickness(1), Padding = padding,
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Child = inside,
+        };
+        var cover = new Grid { Background = PlayerUi.Brush(0x8C07080B), Children = { panel }, TabFocusNavigation = KeyboardNavigationMode.Cycle };
+        cover.Tapped += (_, e) => { if (ReferenceEquals(e.OriginalSource, cover)) CloseForm(); };
+        cover.RightTapped += (_, e) => e.Handled = true;
+        _form = new OpenForm(cover, panel, body, scroll, stops, back, closed);
+        Cover(cover);
+        var first = stops.SelectMany(s => s).FirstOrDefault();
+        if (first is not null) first.Loaded += Once;
+        void Once(object sender, RoutedEventArgs e)
+        {
+            first.Loaded -= Once;
+            first.Focus(back?.FocusState == FocusState.Keyboard ? FocusState.Keyboard : FocusState.Programmatic);
+        }
+    }
+
+    private static void AddRows(StackPanel body, List<IReadOnlyList<Control>> stops, IReadOnlyList<FormRow> rows)
+    {
+        for (var i = 0; i < rows.Count; i++)
+        {
+            rows[i].View.Margin = new Thickness(0, i == 0 ? 0 : rows[i].Gap, 0, 0);
+            body.Children.Add(rows[i].View);
+            if (rows[i].Stops.Length > 0) stops.Add(rows[i].Stops);
+        }
+    }
+
+    /// <summary>Other rows in the open form (devices were found); a control that is still there keeps the focus.</summary>
+    protected void ChangeForm(IReadOnlyList<FormRow> rows)
+    {
+        if (_form is not { } form || XamlRoot is not { } root) return;
+        var focused = FocusManager.GetFocusedElement(root) as Control;
+        var offset = form.Scroll.VerticalOffset;
+        var buttons = form.Stops[^1];
+        form.Rows.Children.Clear();
+        form.Stops.Clear();
+        AddRows(form.Rows, form.Stops, rows);
+        form.Stops.Add(buttons);
+        form.Rows.UpdateLayout();
+        form.Scroll.ChangeView(null, offset, null, true);
+        if (focused is not null && form.Stops.Any(s => s.Contains(focused))) focused.Focus(FocusState.Programmatic);
+        else form.Stops[0][0].Focus(FocusState.Programmatic);
+    }
+
+    protected bool FormOpen => _form is not null;
+    /// <summary>A menu or a question is open and takes the keys.</summary>
+    protected bool Busy => _asked is not null || MenuOpen;
+
+    protected void CloseForm()
+    {
+        if (_form is not { } form) return;
+        _form = null;
+        Uncover(form.View);
+        form.Closed?.Invoke();
+        if (form.Back is not { XamlRoot: not null } back || !back.Focus(FocusState.Programmatic)) FocusLast(FocusState.Programmatic);
+    }
+
+    private void WalkForm(OpenForm form, VirtualKey key)
+    {
+        var at = XamlRoot is { } root ? FocusManager.GetFocusedElement(root) as Control : null;
+        var row = form.Stops.FindIndex(s => at is not null && s.Contains(at));
+        if (row < 0) { form.Stops[0][0].Focus(FocusState.Keyboard); return; }
+        var place = form.Stops[row].ToList().IndexOf(at!);
+        if (key is VirtualKey.Left or VirtualKey.Right)
+        {
+            var to = place + (key == VirtualKey.Left ? -1 : 1);
+            if (to >= 0 && to < form.Stops[row].Count) form.Stops[row][to].Focus(FocusState.Keyboard);
+            return;
+        }
+        var next = row + (key == VirtualKey.Up ? -1 : 1);
+        if (next < 0 || next >= form.Stops.Count) return;
+        // The last line's main button is at its right end.
+        var target = next == form.Stops.Count - 1 ? form.Stops[next][^1] : form.Stops[next][Math.Min(place, form.Stops[next].Count - 1)];
+        target.Focus(FocusState.Keyboard);
+        target.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false, VerticalAlignmentRatio = .5 });
+    }
+
     public override bool Navigate(VirtualKey key)
     {
+        if (_asked is null && _form is { } form)
+        {
+            WalkForm(form, key);
+            return true;
+        }
         if (_asked is not { } asked) return base.Navigate(key);
         if (key is VirtualKey.Left or VirtualKey.Up) asked.No.Focus(FocusState.Keyboard);
         else asked.Yes.Focus(FocusState.Keyboard);
@@ -258,8 +435,9 @@ internal abstract class EngineListPage : EngineRowsPage
 
     public override bool Dismiss()
     {
-        if (_asked is null) return base.Dismiss();
-        Answer(false);
+        if (_asked is not null) { Answer(false); return true; }
+        if (_form is null) return base.Dismiss();
+        CloseForm();
         return true;
     }
 }

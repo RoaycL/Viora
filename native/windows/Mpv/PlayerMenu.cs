@@ -19,6 +19,8 @@ internal sealed record PlayerMenuItem(string Label, string Icon, Action? Run = n
     public string? Title { get; init; }
     public Func<IReadOnlyList<PlayerMenuItem>>? Items { get; init; }
     public bool ClosesAll { get; init; }
+    /// <summary>One of several values (设置): no icon, a tick at the end of the one in use.</summary>
+    public bool? Ticked { get; init; }
 
     public static PlayerMenuItem Sub(string label, string icon, string title, Func<IReadOnlyList<PlayerMenuItem>> items, string? detail = null) =>
         new(label, icon) { Title = title, Items = items, Detail = detail };
@@ -31,7 +33,8 @@ internal sealed record PlayerMenuItem(string Label, string Icon, Action? Run = n
 /// </summary>
 internal sealed class PlayerMenu : Grid
 {
-    private const double MenuWidth = 340, Edge = 16;
+    private const double Edge = 16;
+    private double _width = 340;
 
     private sealed class Level
     {
@@ -53,9 +56,10 @@ internal sealed class PlayerMenu : Grid
     public PlayerMenu() => Visibility = Visibility.Collapsed;
 
     /// <summary>Below <paramref name="button"/> (above it when there is no room), or at a point when it is empty-sized.</summary>
-    public void Open(string title, Func<IReadOnlyList<PlayerMenuItem>> items, Rect button, bool keyboard)
+    public void Open(string title, Func<IReadOnlyList<PlayerMenuItem>> items, Rect button, bool keyboard, double width = 340)
     {
         CloseAll(notify: false);
+        _width = width;
         Visibility = Visibility.Visible;
         UpdateLayout(); // it was collapsed: its size places the menu
         Push(title, items, size =>
@@ -113,13 +117,13 @@ internal sealed class PlayerMenu : Grid
         Grid.SetRow(level.Scroll, 1);
         body.Children.Add(level.Scroll);
         var glass = PlayerUi.Glass(16, new Thickness(6), body);
-        glass.Width = MenuWidth;
+        glass.Width = _width;
         glass.MaxHeight = Math.Max(100, ActualHeight - 2 * Edge);
         glass.HorizontalAlignment = HorizontalAlignment.Left;
         glass.VerticalAlignment = VerticalAlignment.Top;
         level.Layer.Children.Add(glass);
-        glass.Measure(new Size(MenuWidth, glass.MaxHeight));
-        var size = new Size(MenuWidth, glass.DesiredSize.Height);
+        glass.Measure(new Size(_width, glass.MaxHeight));
+        var size = new Size(_width, glass.DesiredSize.Height);
         var at = level.Place(size);
         glass.Margin = new Thickness(
             Math.Clamp(at.X, Edge, Math.Max(Edge, ActualWidth - size.Width - Edge)),
@@ -134,8 +138,9 @@ internal sealed class PlayerMenu : Grid
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        line.Children.Add(PlayerIcons.Create(item.Icon, 21, PlayerUi.Brush(0xE6FFFFFF)));
-        var label = PlayerUi.Text(19);
+        if (item.Ticked is null) line.Children.Add(PlayerIcons.Create(item.Icon, 21, PlayerUi.Brush(0xE6FFFFFF)));
+        else line.ColumnSpacing = 0;
+        var label = PlayerUi.Text(item.Ticked is null ? 19 : 18, bold: item.Ticked == true);
         label.Text = item.Label;
         FrameworkElement words = label;
         if (item.Detail is { } detail)
@@ -146,6 +151,12 @@ internal sealed class PlayerMenu : Grid
         }
         Grid.SetColumn(words, 1);
         line.Children.Add(words);
+        if (item.Ticked == true)
+        {
+            var tick = PlayerIcons.Create(PlayerIcons.Check, 22, PlayerUi.Brush(0xFFFFFFFF));
+            Grid.SetColumn(tick, 2);
+            line.Children.Add(tick);
+        }
         if (item.Items is not null)
         {
             var chevron = PlayerIcons.Create(PlayerIcons.ChevronRight, 21, PlayerUi.Brush(0x80FFFFFF));
@@ -154,7 +165,7 @@ internal sealed class PlayerMenu : Grid
         }
         var row = new Border
         {
-            Height = item.Detail is null ? 46 : 60, Padding = new Thickness(12, 0, 12, 0), CornerRadius = new CornerRadius(10),
+            Height = item.Ticked is not null ? 50 : item.Detail is null ? 46 : 60, Padding = new Thickness(12, 0, 12, 0), CornerRadius = new CornerRadius(10),
             Background = PlayerUi.Brush(0), Child = line,
         };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(row, item.Label);

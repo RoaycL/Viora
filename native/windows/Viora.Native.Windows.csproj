@@ -64,7 +64,7 @@
     <Content Include="../../assets/fonts/MiSans-400.ttf;../../assets/fonts/MiSans-700.ttf;../../assets/fonts/MiSans-LICENSE.txt"
              Link="Assets/Fonts/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest"
              CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="../../assets/images/app_icon.png;../../assets/images/emby_logo.png;../../assets/images/jellyfin_logo.png;../../assets/images/fnos_logo.png"
+    <Content Include="../../assets/images/app_icon.png;../../assets/images/emby_logo.png;../../assets/images/jellyfin_logo.png;../../assets/images/fnos_logo.png;../../assets/images/app_icon.ico;../../assets/images/app_icon_light.ico;../../assets/images/tray_icon.ico;../../assets/images/tmdb_logo.png"
              Link="Assets/Images/%(Filename)%(Extension)"
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="../../assets/icons/MaterialIcons-LICENSE.txt" Link="Assets/Icons/MaterialIcons-LICENSE.txt"

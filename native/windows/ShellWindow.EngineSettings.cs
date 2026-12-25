@@ -1,124 +1,436 @@
 #if VIORA_ENGINE
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using uniffi.viora_engine;
 using Viora.WinUI.EngineTrial;
+using Viora.WinUI.Mpv;
+using VirtualKey = Windows.System.VirtualKey;
 
 namespace Viora.WinUI;
 
-// The engine's settings inside the stable 设置 page: each section of the stable app gets its
-// rows (title, what is set now, click to change). Changing opens the same dialogs the engine
-// pages use, over this window; the result shows under the rows.
+// 设置 as the stable app lays it out (lib/features/settings/settings_page.dart): the categories with a
+// search box at the left, one panel at the right, everything changed in place or in a form over the
+// page. This file is the page itself; what each category holds is in ShellWindow.EngineSettings.*.cs.
 internal sealed partial class ShellWindow
 {
-    private EngineTrialWindow? _settingsDialogs;
-    private TextBlock? _engineSettingsNote;
+    private void ShowEngineSettings() => Go(new SettingsPage(this));
 
-    private void PopulateEngineSettings(SettingsView settings, int category)
+    private sealed partial class SettingsPage : EngineListPage
     {
-        var name = settings.Categories[category].Label.Text;
-        var engine = Engine;
-        var s = engine.Settings;
-        string Or(string value, string empty) => string.IsNullOrWhiteSpace(value) ? empty : value;
-        (string Title, string Now, Func<Task> Change)[] rows = name switch
-        {
-            "播放" =>
-            [
-                ("播放 User-Agent", Or(s.UserAgent, "Viora 自己的"), () => Dialog(1)),
-                ("在线字幕（OpenSubtitles / 射手网）",
-                    s.Subtitles is var sub && (sub.OsUsername.Length > 0 || sub.AssrtToken.Length > 0) ? "已填账号" : "没有填账号，搜索不到时用不了", () => Dialog(3)),
-            ],
-            "片头片尾" =>
-            [
-                ("片头片尾数据源", string.Join(" → ", s.Segments().Sources.Where(p => p.Enabled).Select(p => p.Label)) is { Length: > 0 } order ? order : "都没开",
-                    () => Dialog(10)),
-            ],
-            "弹幕" => [("弹幕", s.Danmaku.Enabled ? $"开 · {s.Danmaku.Servers.Length} 个自己的服务器" + (s.Danmaku.UseBuiltin ? " · 内置弹弹play" : "") : "关", () => Dialog(6))],
-            "媒体服务器" =>
-            [
-                ("服务器（登录、切换、删除保存的密码）", $"{engine.Servers().Length} 台", () => { OpenEngine(EngineMode.Library); return Task.CompletedTask; }),
-                ("资源库", "服务器卡片、媒体库和海报墙", () => { SelectPage(ShellPage.Library); return Task.CompletedTask; }),
-            ],
-            "接口与网络" =>
-            [
-                ("反向代理", Or(s.ProxyBase, "不用"), () => Dialog(0)),
-                ("TMDB", (s.Tmdb.ApiKey.Length > 0 ? "自己的 Key" : "内置 Key") + (s.Tmdb.UseProxy ? " · 经反向代理" : ""), () => Dialog(2)),
-                ("外部评分（OMDb / Trakt / MDBList）", "IMDb、烂番茄、Metacritic、Trakt", () => Dialog(4)),
-            ],
-            "同步与备份" =>
-            [
-                ("WebDAV 同步", Or(engine.WebDav().Url, "没设置"), () => Dialog(7)),
-                ("接收配置（手机扫码 / 别的设备发来）", "在局域网里打开一个配对码", () => Dialog(11)),
-                ("发送配置到局域网里的设备", "找开着「接收配置」的电视或电脑", () => Dialog(12)),
-                ("从稳定版导入", "服务器、设置、播放时间", () => Dialog(9)),
-            ],
-            "家长控制" => [("儿童模式", s.Parental() is { Enabled: true } kids ? $"已开启 · {kids.MaxAge} 岁以下" : "关", () => Dialog(5))],
-            "关于与更新" => [("检查更新", $"当前版本 {engine.AppVersion}", () => Dialog(8))],
-            _ => [],
-        };
-        if (rows.Length == 0) return;
-        foreach (var (title, now, change) in rows) settings.Section.Children.Add(SettingRow(title, now, change, settings, category));
-        double k = ShellLayout.Scale(_root.ActualWidth > 0 ? _root.ActualWidth : 1920);
-        _engineSettingsNote = new TextBlock { FontFamily = BodyFont, Foreground = SettingsMuted, TextWrapping = TextWrapping.Wrap, FontSize = 17 * k };
-        settings.Section.Children.Add(_engineSettingsNote);
-        settings.Section.Children.Add(new TextBlock
-        {
-            Text = "密码和 Key 存在 Windows 凭据管理器，不进数据库；WebDAV 同步会带上这些设置。",
-            FontFamily = BodyFont, Foreground = SettingsMuted, TextWrapping = TextWrapping.Wrap, FontSize = 15 * k, Margin = new Thickness(0, 12 * k, 0, 0),
-        });
-        if (_pageFocus is null && settings.Section.Children.OfType<Button>().FirstOrDefault() is { } first) _pageFocus = first;
-    }
+        private const double CategoryWidth = 340, Gap = 48, Inset = 36;
 
-    private Button SettingRow(string title, string now, Func<Task> change, SettingsView settings, int category)
-    {
-        // Sized like the shell's own settings rows (LayoutSettings scales by the window width).
-        double k = ShellLayout.Scale(_root.ActualWidth > 0 ? _root.ActualWidth : 1920);
-        var body = new Grid { ColumnSpacing = 16 * k, IsHitTestVisible = false };
-        body.ColumnDefinitions.Add(new ColumnDefinition());
-        body.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        var text = new StackPanel { Spacing = 4 * k };
-        text.Children.Add(new TextBlock { Text = title, FontFamily = BodyFont, Foreground = White, FontSize = 19 * k, TextWrapping = TextWrapping.Wrap });
-        text.Children.Add(new TextBlock { Text = now, FontFamily = BodyFont, Foreground = SettingsMuted, FontSize = 16 * k, TextTrimming = TextTrimming.CharacterEllipsis });
-        body.Children.Add(text);
-        var chevron = new FontIcon { Glyph = "\uE76C", FontSize = 16 * k, Foreground = SettingsMuted, VerticalAlignment = VerticalAlignment.Center };
-        Grid.SetColumn(chevron, 1);
-        body.Children.Add(chevron);
-        var button = new Button
+        private static readonly (string Name, string Icon)[] Categories =
+        [
+            ("播放", PlayerIcons.PlayCircleOutline), ("片头片尾", PlayerIcons.FastForwardOutlined), ("弹幕", PlayerIcons.ChatOutlined),
+            ("媒体服务器", PlayerIcons.DnsOutlined), ("接口与网络", PlayerIcons.HubOutlined), ("同步与备份", PlayerIcons.QrCode2),
+            ("界面与窗口", PlayerIcons.Tune), ("家长控制", PlayerIcons.ShieldOutlined), ("关于与更新", PlayerIcons.InfoOutlined),
+        ];
+        internal const int Playback = 0, Skipping = 1, Danmaku = 2, Servers = 3, Network = 4, Sync = 5, Display = 6, Parental = 7, About = 8;
+
+        /// <summary>What the search finds: a title, its category, more words for it.</summary>
+        private static readonly (string Title, int Category, string Words)[] Index =
+        [
+            ("播放缓冲", Playback, "缓存 内存 buffer"), ("资源排序", Playback, "多版本 画质优先 速度优先 指定服务器 换源"),
+            ("默认字幕", Playback, "字幕语言 简体 繁体 英文 内封 subtitle"), ("还在观看吗", Playback, "连续播放 自动播放 睡着"),
+            ("快进 / 快退步长", Playback, "快进 快退 秒"), ("关闭播放器后清除播放缓存", Playback, "缓存 磁盘"), ("立即清除播放缓存", Playback, "缓存 清理"),
+            ("自动跳过片头 / 前情提要 / 片尾", Skipping, "跳过 片头 片尾 前情提要 下一集 skip"), ("第一集不自动跳过片头", Skipping, "第一集 片头"),
+            ("片头片尾数据来源", Skipping, "TheIntroDB 手动标记 章节 Intro Skipper API Key"),
+            ("弹幕服务器", Network, "弹幕源 danmu_api 地址 token 弹弹play"), ("播放时显示弹幕", Danmaku, "弹幕开关"), ("弹幕数量上限", Danmaku, "密度 数量"),
+            ("弹幕字号 / 不透明度 / 显示区域 / 速度", Danmaku, "字号 透明度 区域 速度 大小"), ("顶部 / 底部弹幕、繁简转换、弹幕颜色", Danmaku, "繁简 颜色 固定弹幕"),
+            ("弹幕屏蔽词", Danmaku, "屏蔽 关键词 剧透"),
+            ("播放 UA", Servers, "User-Agent UA 客户端"), ("客户端名称 / 设备名称", Servers, "Emby Jellyfin 设备"), ("API 与图片请求也使用播放 UA", Servers, "UA"),
+            ("聚合搜索", Servers, "搜索 服务器"), ("本地索引", Servers, "索引 搜索 拼音"),
+            ("反向代理", Network, "代理 proxy emby-reverse-proxy-go 线路"), ("跟随 Windows 系统代理", Network, "系统代理 Clash VPN proxy"),
+            ("TMDB API", Network, "TMDB API Key 元数据 推荐 中文标题"), ("评分", Network, "OMDb Trakt MDBList IMDb 烂番茄"),
+            ("在线字幕", Network, "字幕 射手网 assrt OpenSubtitles 下载 token 账号"), ("片头片尾数据库", Network, "TheIntroDB 代理"),
+            ("自定义更新地址", Network, "latest.json 更新"),
+            ("发送到电视 / 接收配置", Sync, "扫码 二维码 电视 手机 同步"), ("配置备份", Sync, "导入 导出 备份 文件"), ("WebDAV 同步", Sync, "WebDAV 坚果云 同步 云"),
+            ("从稳定版导入", Sync, "旧版 导入 迁移"),
+            ("打开软件时全屏", Display, "全屏 启动"), ("开始播放时全屏", Display, "全屏 播放"), ("桌面图标", Display, "图标 任务栏 日间 夜间"),
+            ("左侧导航栏", Display, "导航 紧凑 居中"), ("关闭窗口时最小化到托盘", Display, "托盘 关闭 退出 后台"),
+            ("家长控制", Parental, "儿童 分级 PIN 年龄"),
+            ("检查更新", About, "版本 更新 升级"), ("启动时自动检查更新", About, "自动更新"), ("检查测试版", About, "测试版 预发布 beta"), ("导出日志", About, "日志 log 反馈 问题"),
+        ];
+
+        private sealed record Part(string Id, FrameworkElement View, (string Key, Control Target)[] Stops, double Gap);
+
+        private readonly ShellWindow shell;
+        private readonly StackPanel _list = new();
+        private readonly TextBox _find = new() { PlaceholderText = "搜索设置", IsSpellCheckEnabled = false };
+        private readonly List<Button> _entries = [];
+        private readonly List<Part> _parts = [];
+        private readonly Dictionary<string, StackPanel> _places = [];
+        private readonly DispatcherQueueTimer _save;
+        private readonly Dictionary<string, Action> _unsaved = [];
+        private int _category;
+        private string[] _shown = [];
+
+        private EngineTrialSession Engine => shell.Engine;
+        private EngineSettings Saved => shell.Engine.Settings;
+        private PlaybackOptions Options => shell.Engine.Options;
+
+        public SettingsPage(ShellWindow window) : base(0)
         {
-            Content = body, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            VerticalContentAlignment = VerticalAlignment.Center, Background = SettingsChoiceFill, BorderThickness = new Thickness(0),
-            MinHeight = 56 * k, CornerRadius = new CornerRadius(14 * k), Padding = new Thickness(20 * k, 8 * k, 20 * k, 8 * k),
-            Margin = new Thickness(0, 0, 0, ShellSettingsLayout.GroupGap * k),
-        };
-        button.Click += async (_, _) =>
-        {
-            try { await change(); }
-            catch (Exception e) { SayInSettings(EngineTrialSession.Describe(e)); }
-            // The row texts follow what was saved.
-            if (_selected == ShellPage.Settings && ReferenceEquals(_settings, settings) && settings.ActiveCategory == category)
+            shell = window;
+            Column.Padding = new Thickness(Inset);
+            var left = ShellLayout.ContentLeft + CategoryWidth + Gap;
+            Scroll.Margin = new Thickness(left, ShellLayout.PageTop + 1, ShellLayout.SafeRight, PlayerUi.SafeV + 1);
+            Under(new Border
             {
-                var note = _engineSettingsNote?.Text;
-                Show(ShellPage.Settings);
-                if (category != 0) SelectSettingsCategory(category);
-                if (!string.IsNullOrEmpty(note)) SayInSettings(note);
+                Margin = new Thickness(left, ShellLayout.PageTop, ShellLayout.SafeRight, PlayerUi.SafeV), CornerRadius = new CornerRadius(24),
+                Background = PlayerUi.Brush(0x0DFFFFFF), BorderBrush = PlayerUi.Brush(0x12FFFFFF), BorderThickness = new Thickness(1),
+            });
+            var heading = Words("设置", 40, bold: true);
+            AutomationProperties.SetHeadingLevel(heading, Microsoft.UI.Xaml.Automation.Peers.AutomationHeadingLevel.Level1);
+            var side = new Grid
+            {
+                Width = CategoryWidth, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(ShellLayout.ContentLeft, ShellLayout.PageTop, 0, PlayerUi.SafeV),
+                RowDefinitions = { new RowDefinition { Height = GridLength.Auto }, new RowDefinition { Height = GridLength.Auto }, new RowDefinition() },
+            };
+            var search = SearchBox();
+            var scroll = new ScrollViewer { Content = _list, IsTabStop = false, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, HorizontalScrollMode = ScrollMode.Disabled };
+            SetRow(search, 1);
+            SetRow(scroll, 2);
+            side.Children.Add(heading);
+            side.Children.Add(search);
+            side.Children.Add(scroll);
+            Under(side);
+
+            _save = DispatcherQueue.CreateTimer();
+            _save.Interval = TimeSpan.FromSeconds(.8);
+            _save.IsRepeating = false;
+            _save.Tick += (_, _) => Flush();
+            Unloaded += (_, _) => { Flush(); Leave(); };
+        }
+
+        protected override void Say(string text) => shell.SayOnHome(text);
+
+        public override void Start()
+        {
+            DrawList();
+            Draw();
+        }
+
+        public override void Return() => Draw();
+
+        /// <summary>The page is gone: what listens for it stops.</summary>
+        private Action Leave { get; set; } = () => { };
+
+        // ---- the categories and the search ----
+
+        private Border SearchBox()
+        {
+            EngineForm.Bare(_find, 19);
+            var clear = new Button { Content = PlayerIcons.Create(PlayerIcons.Close, 20, PlayerUi.Brush(PlayerUi.TextTertiary)), Style = (Style)Application.Current.Resources["VioraShellChromeButton"], Padding = new Thickness(6), BorderThickness = new Thickness(0), MinWidth = 0, MinHeight = 0, Background = PlayerUi.Brush(0), Visibility = Visibility.Collapsed, IsTabStop = false };
+            AutomationProperties.SetName(clear, "清除搜索");
+            AutomationProperties.SetName(_find, "搜索设置");
+            var row = new Grid { ColumnSpacing = 12 };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new ColumnDefinition());
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var icon = PlayerIcons.Create(PlayerIcons.Search, 20, PlayerUi.Brush(PlayerUi.TextTertiary));
+            SetColumn(_find, 1);
+            SetColumn(clear, 2);
+            row.Children.Add(icon);
+            row.Children.Add(_find);
+            row.Children.Add(clear);
+            var box = new Border { Height = 48, CornerRadius = new CornerRadius(10), Background = PlayerUi.Brush(0x0FFFFFFF), BorderThickness = new Thickness(1), BorderBrush = PlayerUi.Brush(0), Padding = new Thickness(15, 0, 10, 0), Margin = new Thickness(0, 24, 0, 20), Child = row };
+            _find.GotFocus += (_, _) => box.BorderBrush = PlayerUi.Brush(0x66FFFFFF);
+            _find.LostFocus += (_, _) => box.BorderBrush = PlayerUi.Brush(0);
+            box.Tapped += (_, _) => _find.Focus(FocusState.Pointer);
+            _find.TextChanged += (_, _) =>
+            {
+                clear.Visibility = _find.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+                DrawList();
+            };
+            clear.Click += (_, _) => { _find.Text = ""; _find.Focus(FocusState.Programmatic); };
+            return box;
+        }
+
+        private void DrawList()
+        {
+            _list.Children.Clear();
+            _entries.Clear();
+            var words = _find.Text.Trim().ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (words.Length == 0)
+            {
+                _list.Spacing = 10;
+                for (var i = 0; i < Categories.Length; i++) _entries.Add(CategoryButton(i));
             }
-        };
-        return button;
-    }
+            else
+            {
+                _list.Spacing = 6;
+                foreach (var hit in Index.Where(e => words.All($"{e.Title} {Categories[e.Category].Name} {e.Words}".ToLowerInvariant().Contains)))
+                    _entries.Add(HitButton(hit.Title, hit.Category));
+                if (_entries.Count == 0)
+                {
+                    var none = Words("没有找到相关设置", 22, PlayerUi.TextTertiary);
+                    none.Margin = new Thickness(18, 12, 0, 0);
+                    _list.Children.Add(none);
+                }
+            }
+            foreach (var entry in _entries) _list.Children.Add(entry);
+        }
 
-    private void SayInSettings(string text)
-    {
-        if (_engineSettingsNote is { } note) note.Text = text;
-    }
+        private Button CategoryButton(int index)
+        {
+            var (name, icon) = Categories[index];
+            var chosen = index == _category;
+            var button = Bare(name);
+            button.HorizontalAlignment = HorizontalAlignment.Stretch;
+            AutomationProperties.SetItemStatus(button, chosen ? "已选" : "");
+            var ink = PlayerUi.Brush(chosen ? 0xFFFFFFFF : PlayerUi.TextSecondary);
+            var label = Words(name, 19, chosen ? 0xFFFFFFFF : PlayerUi.TextSecondary, bold: chosen);
+            label.VerticalAlignment = VerticalAlignment.Center;
+            var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 14, Children = { PlayerIcons.Create(icon, 21, ink), label } };
+            if (chosen) line.Children.Insert(0, new Border { Width = 3, Height = 20, CornerRadius = new CornerRadius(2), Background = PlayerUi.Brush(Accent), VerticalAlignment = VerticalAlignment.Center });
+            var face = new Border { Height = 48, CornerRadius = new CornerRadius(10), Padding = new Thickness(16, 0, 16, 0), Child = line };
+            button.Content = face;
+            Watch(button, on =>
+            {
+                face.Background = PlayerUi.Brush(chosen ? 0x14FFFFFFu : on ? 0x0AFFFFFFu : 0);
+                face.BorderBrush = PlayerUi.Brush(button.FocusState == FocusState.Keyboard ? 0xFFFFFFFFu : 0);
+                face.BorderThickness = new Thickness(button.FocusState == FocusState.Keyboard ? 2 : 0);
+            });
+            // The keys show a category as they pass it.
+            button.GotFocus += (_, _) => { if (button.FocusState == FocusState.Keyboard && index != _category) Choose(index, FocusState.Keyboard); };
+            button.Click += (_, _) => { if (index != _category) Choose(index, FocusState.Programmatic); };
+            return button;
+        }
 
-    /// <summary>One of the engine's settings dialogs, shown over this window.</summary>
-    private Task Dialog(int index)
-    {
-        if (_root.XamlRoot is not { } root) return Task.CompletedTask;
-        _settingsDialogs ??= new EngineTrialWindow(EngineMode.Settings, Engine);
-        return _settingsDialogs.OpenSettingFor(index, root, SayInSettings);
+        private Button HitButton(string title, int category)
+        {
+            var button = Bare($"{title}，{Categories[category].Name}");
+            button.HorizontalAlignment = HorizontalAlignment.Stretch;
+            var name = Words(title, 22, wrap: true);
+            var face = new Border
+            {
+                CornerRadius = new CornerRadius(10), Padding = new Thickness(18, 10, 18, 10),
+                Child = new StackPanel { Children = { name, Words(Categories[category].Name, 18, PlayerUi.TextTertiary) } },
+            };
+            button.Content = face;
+            Watch(button, on => face.Background = PlayerUi.Brush(on ? 0x24FFFFFFu : 0x0AFFFFFFu));
+            button.Click += (_, _) =>
+            {
+                _find.Text = "";
+                Choose(category, button.FocusState);
+            };
+            return button;
+        }
+
+        /// <summary>Shows a category; the keys (or the pointer) are on its name then.</summary>
+        internal void Choose(int index, FocusState state = FocusState.Programmatic)
+        {
+            Flush();
+            _category = index;
+            DrawList();
+            Draw();
+            _entries[index].UpdateLayout();
+            _entries[index].Focus(state);
+        }
+
+        // ---- the panel ----
+
+        /// <summary>Everything of the category again, as it is saved now. The same things in the same places keep the focus and the scroll.</summary>
+        private void Draw()
+        {
+            Flush();
+            _parts.Clear();
+            Put("title", Heading(24, Categories[_category].Name), 0);
+            switch (_category)
+            {
+                case Playback: BuildPlayback(); break;
+                case Skipping: BuildSkipping(); break;
+                case Danmaku: BuildDanmaku(); break;
+                case Servers: BuildServers(); break;
+                case Network: BuildNetwork(); break;
+                case Sync: BuildSync(); break;
+                case Display: BuildDisplay(); break;
+                case Parental: BuildParental(); break;
+                case About: BuildAbout(); break;
+            }
+            var ids = _parts.Select(p => p.Id).Prepend(Categories[_category].Name).ToArray();
+            var focused = XamlRoot is { } root && FocusManager.GetFocusedElement(root) is Control at ? Holder(at) : null;
+            if (!ids.SequenceEqual(_shown))
+            {
+                var moved = _shown.FirstOrDefault() != ids[0];
+                _shown = ids;
+                Clear();
+                _places.Clear();
+                foreach (var part in _parts)
+                {
+                    var place = new StackPanel { Margin = new Thickness(0, part.Gap, 0, 0) };
+                    _places[part.Id] = place;
+                    Column.Children.Add(place);
+                }
+                if (moved) Scroll.ChangeView(null, 0, null, true);
+            }
+            foreach (var part in _parts) base.Put(Placed(part.Id, part.View, part.Stops), _places[part.Id]);
+            Order(ids);
+            // Things came or went around the one in use: back to its place, or to the first there is.
+            if (focused is not null && !FormOpen && XamlRoot is { } now && (FocusManager.GetFocusedElement(now) is not Control still || Holder(still) is null))
+                (_parts.FirstOrDefault(p => p.Id == focused && p.Stops.Length > 0) ?? _parts.FirstOrDefault(p => p.Stops.Length > 0))?.Stops[0].Target.Focus(FocusState.Programmatic);
+        }
+
+        private string? Holder(DependencyObject at)
+        {
+            for (var x = at; x is not null; x = VisualTreeHelper.GetParent(x))
+                if (x is StackPanel p && _places.FirstOrDefault(e => ReferenceEquals(e.Value, p)).Key is { } id) return id;
+            return null;
+        }
+
+        private void Put(string id, FrameworkElement view, double gap, params Control[] stops) =>
+            _parts.Add(new Part(id, view, stops.Select((s, i) => ($"{i}", s)).ToArray(), gap));
+
+        private static TextBlock Heading(double size, string text)
+        {
+            var words = Words(text, size);
+            words.FontWeight = new() { Weight = 600 };
+            AutomationProperties.SetHeadingLevel(words, Microsoft.UI.Xaml.Automation.Peers.AutomationHeadingLevel.Level2);
+            return words;
+        }
+
+        /// <summary>A heading inside the category, with room above.</summary>
+        private void Subtitle(string text) => Put("sub:" + text, Heading(21, text), 36);
+
+        private void Text(string id, string text, double gap = 16, double size = 18, uint color = PlayerUi.TextTertiary)
+        {
+            var words = Words(text, size, color, wrap: true);
+            words.LineHeight = size * 1.6;
+            Put(id, words, gap);
+        }
+
+        private void Intro(string text) => Text("intro", text, 16, 20, PlayerUi.TextSecondary);
+
+        private void Toggle(string label, bool on, Action<bool> set, string? note = null, double gap = 12, string? id = null)
+        {
+            var toggle = new EngineForm.Toggle(label, on, v => { set(v); Draw(); }, note, compact: true);
+            Put(id ?? label, toggle.View, gap, toggle.View);
+        }
+
+        private void Pick<T>(string label, IReadOnlyList<(T Value, string Label)> options, T now, Action<T> set, double gap = 12)
+        {
+            var same = EqualityComparer<T>.Default;
+            var text = options.FirstOrDefault(o => same.Equals(o.Value, now)).Label ?? $"{now}";
+            var row = EngineForm.Picker(label, text, by => OpenMenu("", () => options.Select(o => new PlayerMenuItem(o.Label, "", () => { set(o.Value); Draw(); })
+            {
+                Ticked = same.Equals(o.Value, now), ClosesAll = true,
+            }).ToList(), by, width: Math.Clamp(by.ActualWidth * .4, 280, 440)));
+            Put(label, row, gap, row);
+        }
+
+        /// <summary>A row with 「设置」 (or another action) at its end, and what else it needs before that.</summary>
+        private void Entry(string title, string? note, string? status, Action configure, double gap = 12, string? action = null, string? icon = null, string? id = null, params Control[] more)
+        {
+            var word = action ?? "设置";
+            Control[] controls = [.. more, EngineForm.Small(icon ?? PlayerIcons.Tune, word, word + title, configure)];
+            Put(id ?? title, EngineForm.Entry(title, note, status, controls), gap, controls);
+        }
+
+        private static Button UpDown(bool up, string name, Action? run) =>
+            EngineForm.Small(up ? PlayerIcons.ArrowUpward : PlayerIcons.ArrowDownward, null, (up ? "上移 " : "下移 ") + name, run);
+
+        /// <summary>A box that saves by itself, 0.8 s after the last key and when it is left.</summary>
+        private EngineForm.Field Typed(string id, string label, string value, string hint, Action<string> save, string? helper = null)
+        {
+            var field = new EngineForm.Field(label, value, hint, compact: true) { Helper = helper };
+            var kept = value;
+            field.Changed = () =>
+            {
+                _unsaved[id] = () =>
+                {
+                    if (field.Text == kept) return;
+                    kept = field.Text;
+                    save(field.Text);
+                };
+                _save.Stop();
+                _save.Start();
+            };
+            field.Input.LostFocus += (_, _) => Flush();
+            return field;
+        }
+
+        private void Flush()
+        {
+            _save.Stop();
+            if (_unsaved.Count == 0) return;
+            var all = _unsaved.Values.ToArray();
+            _unsaved.Clear();
+            foreach (var save in all)
+                try { save(); }
+                catch (FormException e) { Say(e.Message); }
+        }
+
+        private void Field(string id, EngineForm.Field field, double gap = 16) => Put(id, field.View, gap, field.Stops.ToArray());
+
+        /// <summary>Work that takes a while; what goes wrong is said, and the page shows what is true afterwards.</summary>
+        private async void Do(Func<Task> work)
+        {
+            try { await work(); }
+            catch (Exception e) when (e is not OutOfMemoryException) { Say(EngineTrialSession.Describe(e)); }
+            if (shell.Showing(this) && !FormOpen) Draw();
+        }
+
+        /// <summary>A form in the compact size of this page.</summary>
+        private void Form(string title, string? about, string saveLabel, Func<Task<bool>> save, params FormRow[] rows) =>
+            OpenFormDialog(title, about, rows, save, saveLabel, () => { if (shell.Showing(this)) Draw(); });
+
+        // ---- keys: the categories at the left, the panel at the right ----
+
+        private bool OnPanel => XamlRoot is { } root && FocusManager.GetFocusedElement(root) is DependencyObject at && Holder(at) is not null;
+
+        public override bool FocusFirst(FocusState state) =>
+            _entries.Count > 0 && _entries[_find.Text.Trim().Length == 0 ? _category : 0].Focus(state) || _find.Focus(state);
+
+        public override bool Navigate(VirtualKey key)
+        {
+            if (FormOpen || Busy) return base.Navigate(key);
+            if (OnPanel)
+            {
+                if (base.Navigate(key)) return true;
+                return key == VirtualKey.Left && FocusFirst(FocusState.Keyboard);
+            }
+            var at = XamlRoot is { } root ? FocusManager.GetFocusedElement(root) as Control : null;
+            var place = at is Button b ? _entries.IndexOf(b) : -1;
+            switch (key)
+            {
+                case VirtualKey.Left: return false;
+                case VirtualKey.Right:
+                    _parts.SelectMany(p => p.Stops).Select(s => s.Target).FirstOrDefault(t => t.IsEnabled)?.Focus(FocusState.Keyboard);
+                    return true;
+                case VirtualKey.Up when place <= 0:
+                    _find.Focus(FocusState.Keyboard);
+                    return true;
+                case VirtualKey.Down when place < 0:
+                    if (_entries.Count > 0) FocusFirst(FocusState.Keyboard);
+                    return true;
+                default:
+                    var to = place + (key == VirtualKey.Up ? -1 : 1);
+                    if (to < _entries.Count) _entries[to].Focus(FocusState.Keyboard);
+                    return true;
+            }
+        }
+
+        public override bool Dismiss()
+        {
+            if (base.Dismiss()) return true;
+            if (_find.Text.Length > 0)
+            {
+                _find.Text = "";
+                FocusFirst(FocusState.Programmatic);
+                return true;
+            }
+            if (!OnPanel) return false;
+            return FocusFirst(FocusState.Keyboard);
+        }
     }
 }
 #endif

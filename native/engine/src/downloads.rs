@@ -517,7 +517,7 @@ impl Downloads {
     pub fn new(store: Arc<Store>, dir: String) -> Result<Arc<Self>, Error> {
         let dir = PathBuf::from(dir);
         std::fs::create_dir_all(&dir).map_err(|e| Error::Storage(format!("download dir: {e}")))?;
-        let http = reqwest::Client::builder()
+        let http = crate::net::client_builder()
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
