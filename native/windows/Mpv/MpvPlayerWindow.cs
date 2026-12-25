@@ -25,7 +25,7 @@ namespace Viora.WinUI.Mpv;
 /// below; 弹幕, 音轨 and 字幕 (with 在线搜索字幕) menus; the 片头/片尾 skip pill; keys
 /// like the stable app. The engine side comes in as a <see cref="ServerStream"/>.
 /// </summary>
-internal sealed partial class MpvPlayerWindow : Window
+internal sealed class MpvPlayerWindow : Window
 {
     private const string Regular = "ms-appx:///Assets/Fonts/MiSans-400.ttf#MiSans";
     private const string Bold = "ms-appx:///Assets/Fonts/MiSans-700.ttf#MiSans";

@@ -7,7 +7,7 @@ namespace Viora.WinUI;
 /// Server titles play on libmpv (the stable app's engine) when its DLLs ship with the
 /// app; otherwise in the Windows system player window, as before.
 /// </summary>
-public sealed partial class ShellWindow
+internal sealed partial class ShellWindow
 {
     private MpvPlayerWindow? _mpvWindow;
 
