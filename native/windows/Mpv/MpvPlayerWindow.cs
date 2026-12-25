@@ -198,6 +198,12 @@ internal sealed class MpvPlayerWindow : Window
         mute.Click += (_, _) => _mpv?.SetMute(_muteIcon.Glyph != "\uE74F");
         Grid.SetColumn(mute, 1);
         row.Children.Add(mute);
+        // White like the rest of the chrome, not the system accent.
+        foreach (var key in new[] { "SliderTrackValueFill", "SliderTrackValueFillPointerOver", "SliderTrackValueFillPressed",
+                     "SliderThumbBackground", "SliderThumbBackgroundPointerOver", "SliderThumbBackgroundPressed" })
+            _volume.Resources[key] = new SolidColorBrush(Colors.White);
+        _volume.Resources["SliderTrackFill"] = Brush(0x4DFFFFFF);
+        _volume.Resources["SliderTrackFillPointerOver"] = Brush(0x66FFFFFF);
         _volume.ValueChanged += (_, e) => { if (Math.Abs(e.NewValue - e.OldValue) >= 1) _mpv?.SetVolume(e.NewValue); };
         Grid.SetColumn(_volume, 2);
         row.Children.Add(_volume);
