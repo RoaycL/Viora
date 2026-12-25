@@ -30,6 +30,17 @@ internal sealed partial class ShellWindow
     private Grid MountEnginePage(FrameworkElement content, bool scrolls = true)
     {
         ClearEnginePage(keepBack: true);
+        var page = EnginePage(content, scrolls);
+        _view.Visibility = Visibility.Collapsed;
+        _welcomeBackdrop.Visibility = Visibility.Collapsed;
+        int railIndex = _root.Children.IndexOf(_railShade);
+        _root.Children.Insert(Math.Max(0, railIndex), page);
+        _enginePage = page;
+        return page;
+    }
+
+    private Grid EnginePage(FrameworkElement content, bool scrolls = true)
+    {
         var page = new Grid { Background = Brush(ShellLayout.Background) };
         page.Children.Add(CreateLibraryAmbient());
         var canvas = new Grid();
@@ -55,24 +66,13 @@ internal sealed partial class ShellWindow
             });
         }
         else canvas.Children.Add(content);
-        _view.Visibility = Visibility.Collapsed;
-        _welcomeBackdrop.Visibility = Visibility.Collapsed;
-        int railIndex = _root.Children.IndexOf(_railShade);
-        _root.Children.Insert(Math.Max(0, railIndex), page);
-        _enginePage = page;
         return page;
     }
 
     private void ClearEnginePage(bool keepBack = false)
     {
-        if (!keepBack) { _engineBack.Clear(); _enginePageGeneration++; }
+        if (!keepBack) { _engineBack.Clear(); _enginePageGeneration++; ClearLayers(); }
         if (_enginePage is null) return;
-        if (_populatedDetail is { } detail && _populatedHome is null && _engineHome is null)
-        {
-            _root.Children.Remove(detail);
-            _populatedDetail = null;
-            _returnPosterFocus = null;
-        }
         _root.Children.Remove(_enginePage);
         _enginePage = null;
         if (_engineHome is { } home)
@@ -87,6 +87,7 @@ internal sealed partial class ShellWindow
     /// <summary>Esc / Back inside the engine pages; false at the first page (the shell takes over).</summary>
     private bool EngineBack()
     {
+        if (PopLayer()) return true;
         if (_engineBack.Count == 0) return false;
         _engineBack.Pop()();
         return true;
@@ -451,7 +452,7 @@ internal sealed partial class ShellWindow
         };
         button.GotFocus += (_, _) => { art.BorderBrush = White; art.BorderThickness = new Thickness(3); };
         button.LostFocus += (_, _) => art.BorderThickness = new Thickness(0);
-        button.Click += (_, _) => OpenEngineDetail(new HomeTile.Item(item), Brush(0xFF172336));
+        button.Click += (_, _) => OpenEngineDetail(new HomeTile.Item(item));
         _ = Paint();
         return button;
 
@@ -525,7 +526,7 @@ internal sealed partial class ShellWindow
         }
         grid.ItemsSource = sortable ? Sorted(items, GridSort.Added) : items.ToList();
         grid.ContainerContentChanging += OnGridPoster;
-        grid.ItemClick += (_, e) => { if (e.ClickedItem is MediaItem item) OpenEngineDetail(new HomeTile.Item(item), Brush(0xFF172336)); };
+        grid.ItemClick += (_, e) => { if (e.ClickedItem is MediaItem item) OpenEngineDetail(new HomeTile.Item(item)); };
         MountEnginePage(layout, scrolls: false);
         if (extra is null)
             grid.Loaded += (_, _) =>

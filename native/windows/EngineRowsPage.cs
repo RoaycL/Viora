@@ -1,0 +1,639 @@
+#if VIORA_ENGINE
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
+using Viora.WinUI.Mpv;
+using Windows.Foundation;
+using VirtualKey = Windows.System.VirtualKey;
+
+namespace Viora.WinUI;
+
+internal enum MediaCardShape { Poster, Landscape, Person, Brand, Source }
+
+internal sealed record MediaCard(string Key, string Title, Action Open)
+{
+    public string? Suffix { get; init; }
+    public string? Subtitle { get; init; }
+    /// <summary>In a wide card's corner: 「已入库」; with a tick when chosen.</summary>
+    public string? Tag { get; init; }
+    public bool Chosen { get; init; }
+    /// <summary>A card without a picture draws itself (a version in 播放资源); the action paints it in focus or not.</summary>
+    public Func<(FrameworkElement View, Action<bool> Paint)>? Drawn { get; init; }
+    /// <summary>On a wide card's picture: 「看到 26:16」.</summary>
+    public string? Caption { get; init; }
+    public double? Progress { get; init; }
+    public Action? Play { get; init; }
+    /// <summary>Right click.</summary>
+    public Action? Menu { get; init; }
+    public Func<Task<ImageSource?>>? Picture { get; init; }
+    /// <summary>Shown at the top while the card is in focus.</summary>
+    public HomeFeature? Feature { get; init; }
+}
+
+internal sealed record MediaRow(string Title, MediaCardShape Shape, IReadOnlyList<MediaCard> Cards);
+
+/// <summary>
+/// A page of rows over a full picture, as the stable app draws 首页 and 详情 (lib/ui/widgets/backdrop.dart,
+/// lib/ui/rows/focus_row.dart, lib/ui/rows/cards.dart, lib/ui/widgets/buttons.dart). All sizes are on the
+/// 2240-wide design canvas. Arrow keys walk along a line and between lines, each remembering its place.
+/// </summary>
+internal abstract class EngineRowsPage : Grid
+{
+    protected const double Right = ShellLayout.SafeRight, Bleed = 28, RowHeader = 48;
+
+    protected readonly double Leading;
+    protected readonly bool Motion = new Windows.UI.ViewManagement.UISettings().AnimationsEnabled;
+    protected readonly StackPanel Column = new();
+    protected readonly ScrollViewer Scroll;
+    private readonly double _shadeDepth;
+    private readonly Grid _design = new() { HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top };
+    private readonly ScaleTransform _scale = new();
+    private readonly Image[] _pictures = [Picture(), Picture()];
+    private readonly Border _shade = new() { Background = PlayerUi.Brush(ShellLayout.Background), Opacity = 0, IsHitTestVisible = false };
+    private readonly List<Line> _lines = [];
+    private int _front;
+    private Button? _last;
+    private Point? _pointer;
+
+    /// <summary>One line of things to reach with the keys: buttons, chips or cards.</summary>
+    protected sealed class Line(string id, FrameworkElement view)
+    {
+        public string Id => id;
+        public FrameworkElement View => view;
+        public ScrollViewer? Scroll { get; init; }
+        public List<(string Key, Button Target)> Stops { get; } = [];
+        public List<Action> Loads { get; } = [];
+        /// <summary>A card's place along the line; 0 for buttons of their own widths.</summary>
+        public double Pitch { get; init; }
+        /// <summary>The first line shows the whole top of the page with it.</summary>
+        public bool ToTop { get; init; }
+        public string? Remembered { get; set; }
+    }
+
+    protected EngineRowsPage(double leading, double shadeDepth, string? seed = null)
+    {
+        (Leading, _shadeDepth) = (leading, shadeDepth);
+        Background = PlayerUi.Brush(ShellLayout.Background);
+        _design.RenderTransform = _scale;
+        Children.Add(_design);
+        if (seed is not null) _design.Children.Add(new Border { Background = LegacyMediaPosterRail.NoCover(seed), IsHitTestVisible = false });
+        foreach (var picture in _pictures) _design.Children.Add(picture);
+        _design.Children.Add(Shade(new(0, 0), new(1, 0), (0, 0x9907080B), (.32, 0x8007080B), (.65, 0x1F07080B), (1, 0x0007080B)));
+        _design.Children.Add(Shade(new(0, 0), new(0, 1), (.4, 0x0007080B), (.66, 0xD907080B), (.82, 0xFF07080B)));
+        _design.Children.Add(_shade);
+        Scroll = new ScrollViewer
+        {
+            Content = Column, IsTabStop = false, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, BringIntoViewOnFocusChange = false,
+            HorizontalScrollMode = ScrollMode.Disabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+        };
+        Scroll.ViewChanged += (_, _) =>
+        {
+            _shade.Opacity = Math.Clamp(Scroll.VerticalOffset / 500, 0, 1) * _shadeDepth;
+            LoadVisible();
+            Scrolled();
+        };
+        _design.Children.Add(Scroll);
+        SizeChanged += (_, _) => Resize();
+        Loaded += (_, _) => Resize();
+        Column.SizeChanged += (_, _) => LoadVisible();
+    }
+
+    /// <summary>The page's size on the design canvas changed.</summary>
+    protected abstract void Fit(double width, double height);
+
+    protected virtual void Scrolled() { }
+
+    /// <summary>A card took the focus (keys or pointer).</summary>
+    protected virtual void Used(MediaCard card) { }
+
+    private void Resize()
+    {
+        if (ActualWidth < 1 || ActualHeight < 1) return;
+        var k = ShellLayout.Scale(ActualWidth);
+        _scale.ScaleX = _scale.ScaleY = k;
+        double width = ActualWidth / k, height = ActualHeight / k;
+        _design.Width = width;
+        _design.Height = height;
+        foreach (var picture in _pictures) (picture.Width, picture.Height) = (width, height);
+        Fit(width, height);
+        LoadVisible();
+    }
+
+    /// <summary>Something over the whole page (a panel); null-safe to take away with <see cref="Uncover"/>.</summary>
+    protected void Cover(FrameworkElement view) => _design.Children.Add(view);
+    protected void Uncover(FrameworkElement view) => _design.Children.Remove(view);
+
+    // ---- focus ----
+
+    private static bool Usable(Button b) => b.Visibility == Visibility.Visible && b.IsEnabled;
+
+    /// <summary>Back on the card a page was opened from.</summary>
+    public bool FocusLast(FocusState state) => _last is { } last && last.XamlRoot is not null && last.Focus(state) || FocusFirst(state);
+
+    public bool FocusFirst(FocusState state) =>
+        _lines.FirstOrDefault()?.Stops.Select(s => s.Target).FirstOrDefault(Usable)?.Focus(state) == true;
+
+    /// <summary>Back from further down: to the top and its button. False when already there.</summary>
+    public bool BackToTop(FocusState state)
+    {
+        if (Scroll.VerticalOffset < 1 && At().Line == 0) return false;
+        Scroll.ChangeView(null, 0, null, !Motion);
+        return FocusFirst(state);
+    }
+
+    private (int Line, int Stop) At()
+    {
+        if (XamlRoot is not { } root || FocusManager.GetFocusedElement(root) is not Button at) return (-1, -1);
+        for (var i = 0; i < _lines.Count; i++)
+            if (_lines[i].Stops.FindIndex(s => ReferenceEquals(s.Target, at)) is var j and >= 0) return (i, j);
+        return (-1, -1);
+    }
+
+    /// <summary>Arrow keys: along a line, and between lines to the place last used there. False leaves the page (to the rail).</summary>
+    public virtual bool Navigate(VirtualKey key)
+    {
+        var (line, stop) = At();
+        if (line < 0) return false;
+        if (key is VirtualKey.Left or VirtualKey.Right)
+        {
+            var way = key == VirtualKey.Left ? -1 : 1;
+            var stops = _lines[line].Stops;
+            for (var i = stop + way; i >= 0 && i < stops.Count; i += way)
+                if (Usable(stops[i].Target)) { stops[i].Target.Focus(FocusState.Keyboard); return true; }
+            return key == VirtualKey.Right;
+        }
+        if (key is not (VirtualKey.Up or VirtualKey.Down)) return false;
+        for (var i = line + (key == VirtualKey.Up ? -1 : 1); i >= 0 && i < _lines.Count; i += key == VirtualKey.Up ? -1 : 1)
+        {
+            var stops = _lines[i].Stops;
+            var entry = stops.Where(s => s.Key == _lines[i].Remembered).Concat(stops).Select(s => s.Target).FirstOrDefault(Usable);
+            if (entry is not null) return entry.Focus(FocusState.Keyboard);
+        }
+        return true;
+    }
+
+    // ---- lines ----
+
+    /// <summary>Puts <paramref name="line"/> where the one of the same name was, or at the end; focus inside stays on the same thing.</summary>
+    protected void Put(Line line, Panel into)
+    {
+        var old = _lines.FindIndex(l => l.Id == line.Id);
+        var (at, stop) = At();
+        var focused = old >= 0 && at == old ? _lines[old].Stops[stop].Key : null;
+        var state = focused is null ? FocusState.Unfocused : _lines[old].Stops[stop].Target.FocusState;
+        if (old >= 0)
+        {
+            line.Remembered = _lines[old].Remembered;
+            if (_lines[old].Scroll is { } was && line.Scroll is { } now && _lines[old].Stops.FirstOrDefault().Key == line.Stops.FirstOrDefault().Key)
+            {
+                var offset = was.HorizontalOffset;
+                if (offset > 0) now.Loaded += (_, _) => now.ChangeView(offset, null, null, true);
+            }
+            _lines[old] = line;
+        }
+        else _lines.Add(line);
+        into.Children.Clear();
+        into.Children.Add(line.View);
+        foreach (var (key, target) in line.Stops)
+            target.GotFocus += (_, _) =>
+            {
+                _last = target;
+                line.Remembered = key;
+                if (target.FocusState == FocusState.Keyboard) Reveal(line, target);
+            };
+        if (focused is not null)
+        {
+            var next = line.Stops.FirstOrDefault(s => s.Key == focused).Target ?? line.Stops.Select(s => s.Target).FirstOrDefault(Usable);
+            if (next is null) FocusFirst(state);
+            else if (next.IsLoaded) next.Focus(state);
+            else
+            {
+                next.Loaded += Once;
+                void Once(object sender, RoutedEventArgs e) { next.Loaded -= Once; next.Focus(state); }
+            }
+        }
+        LoadVisible();
+    }
+
+    /// <summary>Takes a line away (nothing to show); focus inside goes to the first line.</summary>
+    protected void Drop(string id, Panel from)
+    {
+        var old = _lines.FindIndex(l => l.Id == id);
+        var inside = old >= 0 && At().Line == old;
+        if (old >= 0) _lines.RemoveAt(old);
+        from.Children.Clear();
+        if (inside) FocusFirst(FocusState.Programmatic);
+    }
+
+    /// <summary>Lines are walked in the order they stand on the page.</summary>
+    protected void Order(params string[] ids) => _lines.Sort((a, b) => Array.IndexOf(ids, a.Id).CompareTo(Array.IndexOf(ids, b.Id)));
+
+    private void Reveal(Line line, Button target)
+    {
+        if (line.Scroll is { } scroll)
+        {
+            var box = target.TransformToVisual((UIElement)scroll.Content).TransformBounds(new Rect(0, 0, target.ActualWidth, target.ActualHeight));
+            double left = box.Left, right = box.Right + Bleed;
+            if (left < scroll.HorizontalOffset) scroll.ChangeView(Math.Max(0, left), null, null, !Motion);
+            else if (right > scroll.HorizontalOffset + scroll.ViewportWidth) scroll.ChangeView(right - scroll.ViewportWidth, null, null, !Motion);
+        }
+        // A line chosen with the keys comes to about a third of the way down.
+        var top = line.View.TransformToVisual(Column).TransformPoint(new Point(0, 0)).Y;
+        var to = line.ToTop ? 0 : Math.Clamp(top - (Scroll.ViewportHeight - line.View.ActualHeight) * 0.32, 0, Math.Max(0, Scroll.ScrollableHeight));
+        if (Math.Abs(to - Scroll.VerticalOffset) >= 1) Scroll.ChangeView(null, to, null, !Motion);
+    }
+
+    /// <summary>Pictures are fetched for the cards on the screen and about one screen around it.</summary>
+    private void LoadVisible()
+    {
+        var height = _design.Height;
+        if (double.IsNaN(height) || !IsLoaded) return;
+        foreach (var line in _lines)
+        {
+            if (line.Pitch <= 0 || line.Loads.Count == 0 || line.View.XamlRoot is null) continue;
+            var top = line.View.TransformToVisual(Column).TransformPoint(new Point(0, 0)).Y - Scroll.VerticalOffset;
+            if (top > height + 900 || top + line.View.ActualHeight < -900) continue;
+            var offset = line.Scroll?.HorizontalOffset ?? 0;
+            var first = (int)Math.Max(0, (offset - 1600) / line.Pitch);
+            var last = (int)((offset + _design.Width + 1600) / line.Pitch);
+            for (var i = first; i <= last && i < line.Loads.Count; i++) line.Loads[i]();
+        }
+    }
+
+    // ---- pieces ----
+
+    private static Image Picture() => new() { Stretch = Stretch.UniformToFill, Opacity = 0, IsHitTestVisible = false };
+
+    /// <summary>The picture behind the page; the one before fades out under it.</summary>
+    protected void Paint(ImageSource? art)
+    {
+        var old = _pictures[_front];
+        _front = 1 - _front;
+        var next = _pictures[_front];
+        next.Source = art;
+        Fade(next, art is null ? 0 : 1);
+        Fade(old, 0);
+    }
+
+    private void Fade(UIElement element, double to)
+    {
+        var fade = new DoubleAnimation { To = to, Duration = TimeSpan.FromMilliseconds(Motion ? 400 : 0) };
+        Storyboard.SetTarget(fade, element);
+        Storyboard.SetTargetProperty(fade, "Opacity");
+        new Storyboard { Children = { fade } }.Begin();
+    }
+
+    protected static Border Shade(Point from, Point to, params (double Offset, uint Color)[] stops)
+    {
+        var brush = new LinearGradientBrush { StartPoint = from, EndPoint = to };
+        foreach (var (offset, color) in stops) brush.GradientStops.Add(new GradientStop { Offset = offset, Color = PlayerUi.Argb(color) });
+        return new Border { Background = brush, IsHitTestVisible = false };
+    }
+
+    protected static Button Bare(string name)
+    {
+        var button = new Button
+        {
+            Style = (Style)Application.Current.Resources["VioraShellChromeButton"], Padding = new Thickness(0), BorderThickness = new Thickness(0),
+            MinWidth = 0, MinHeight = 0, UseSystemFocusVisuals = false, Background = PlayerUi.Brush(0),
+            HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch,
+        };
+        if (name.Length > 0) AutomationProperties.SetName(button, name);
+        return button;
+    }
+
+    /// <summary>Calls <paramref name="paint"/> when the pointer or the keyboard comes and goes.</summary>
+    protected static void Watch(Button button, Action<bool> paint)
+    {
+        var over = false;
+        void Draw() => paint(button.IsEnabled && (over || button.FocusState == FocusState.Keyboard));
+        button.PointerEntered += (_, _) => { over = true; Draw(); };
+        button.PointerExited += (_, _) => { over = false; Draw(); };
+        button.GotFocus += (_, _) => Draw();
+        button.LostFocus += (_, _) => Draw();
+        Draw();
+    }
+
+    /// <summary>The stable pill button: 76 high for the main action, 68 for the others. Without an action it is dim but still takes the focus.</summary>
+    protected static Button Pill(string label, string? icon, Action? run, bool large = false)
+    {
+        var button = Bare(label);
+        var words = PlayerUi.Text(large ? 26 : 24, bold: large);
+        words.Text = label;
+        double glyph = large ? 32 : 28, height = large ? 76 : 68;
+        var mark = new Border { Width = glyph, Height = glyph };
+        var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Children = { words } };
+        if (icon is not null) line.Children.Insert(0, mark);
+        var pill = new Border
+        {
+            Height = height, CornerRadius = new CornerRadius(height / 2), BorderThickness = new Thickness(1),
+            Padding = new Thickness(icon is null ? 32 : 28, 0, large ? 40 : 32, 0), Child = line,
+        };
+        button.Content = pill;
+        Watch(button, on =>
+        {
+            pill.Background = PlayerUi.Brush(!on ? 0x1FFFFFFFu : run is null ? 0x33FFFFFFu : 0xFFFFFFFFu);
+            pill.BorderBrush = PlayerUi.Brush(on ? 0xFFFFFFFFu : 0x2EFFFFFFu);
+            var ink = PlayerUi.Brush(run is null ? PlayerUi.TextTertiary : on ? PlayerUi.Ink : 0xFFFFFFFF);
+            words.Foreground = ink;
+            if (icon is not null) mark.Child = PlayerIcons.Create(icon, glyph, ink);
+        });
+        if (run is not null) button.Click += (_, _) => run();
+        return button;
+    }
+
+    /// <summary>The stable round button, 68 across.</summary>
+    protected static Button Round(string name, string icon, Action run)
+    {
+        var button = Bare(name);
+        ToolTipService.SetToolTip(button, name);
+        var disc = new Border { Width = 68, Height = 68, CornerRadius = new CornerRadius(34), BorderThickness = new Thickness(1) };
+        button.Content = disc;
+        Watch(button, on =>
+        {
+            disc.Background = PlayerUi.Brush(on ? 0xFFFFFFFFu : 0x1FFFFFFFu);
+            disc.BorderBrush = PlayerUi.Brush(on ? 0xFFFFFFFFu : 0x2EFFFFFFu);
+            disc.Child = PlayerIcons.Create(icon, 28, PlayerUi.Brush(on ? PlayerUi.Ink : 0xFFFFFFFF));
+        });
+        button.Click += (_, _) => run();
+        return button;
+    }
+
+    /// <summary>A season or a resolution: 56 high, brighter when chosen.</summary>
+    protected static Button Chip(string label, bool chosen, Action run)
+    {
+        var button = Bare(label);
+        var words = PlayerUi.Text(22, bold: chosen);
+        words.Text = label;
+        words.MaxWidth = 268;
+        var pill = new Border { Height = 56, CornerRadius = new CornerRadius(28), Padding = new Thickness(26, 0, 26, 0), Child = words };
+        button.Content = pill;
+        Watch(button, on =>
+        {
+            pill.Background = PlayerUi.Brush(on ? 0xFFFFFFFFu : chosen ? 0x33FFFFFFu : 0x0DFFFFFFu);
+            words.Foreground = PlayerUi.Brush(on ? PlayerUi.Ink : 0xFFFFFFFF);
+        });
+        button.Click += (_, _) => run();
+        return button;
+    }
+
+    /// <summary>Buttons next to each other; they scroll sideways when the window is narrow.</summary>
+    protected Line Buttons(string id, IEnumerable<(string Key, Button Target)> buttons, double gap = 18, bool toTop = false)
+    {
+        var items = new StackPanel { Orientation = Orientation.Horizontal, Spacing = gap, Margin = new Thickness(Leading, 0, Right, 0) };
+        var scroll = Sideways(items);
+        var line = new Line(id, scroll) { Scroll = scroll, ToTop = toTop };
+        foreach (var (key, target) in buttons)
+        {
+            target.VerticalAlignment = VerticalAlignment.Center;
+            items.Children.Add(target);
+            line.Stops.Add((key, target));
+        }
+        return line;
+    }
+
+    private static ScrollViewer Sideways(UIElement items) => new()
+    {
+        Content = items, IsTabStop = false, HorizontalScrollMode = ScrollMode.Enabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
+        VerticalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled, BringIntoViewOnFocusChange = false,
+    };
+
+    private static (double Width, double Height, double Radius, double Gap, double Extent) Size(MediaCardShape shape) => shape switch
+    {
+        MediaCardShape.Landscape => (400, 225, 16, 24, 301),
+        MediaCardShape.Person => (160, 160, 80, 40, 228),
+        MediaCardShape.Brand => (300, 170, 16, 24, 170),
+        MediaCardShape.Source => (440, 220, 16, 24, 220),
+        _ => (220, 330, 16, 24, 406),
+    };
+
+    protected static double HeightOf(MediaCardShape shape, bool titled = true) => (titled ? RowHeader : 0) + Size(shape).Extent + Bleed * 2;
+
+    /// <summary>A titled row of cards.</summary>
+    protected Line Cards(string id, MediaRow model)
+    {
+        var size = Size(model.Shape);
+        // Cards that went past the left edge do not show behind the navigation.
+        var items = new StackPanel { Orientation = Orientation.Horizontal, Spacing = size.Gap, Margin = new Thickness(Bleed, Bleed, Right, Bleed) };
+        var scroll = Sideways(items);
+        scroll.Margin = new Thickness(Leading - Bleed, 0, 0, 0);
+        var section = new StackPanel { Height = HeightOf(model.Shape, model.Title.Length > 0) };
+        if (model.Title.Length > 0)
+        {
+            var heading = PlayerUi.Text(28, bold: true, color: 0xEBFFFFFF);
+            heading.Text = model.Title;
+            heading.Margin = new Thickness(Leading, 0, Right, 0);
+            AutomationProperties.SetHeadingLevel(heading, Microsoft.UI.Xaml.Automation.Peers.AutomationHeadingLevel.Level2);
+            section.Children.Add(heading);
+        }
+        section.Children.Add(scroll);
+        var line = new Line(id, section) { Scroll = scroll, Pitch = size.Width + size.Gap };
+        foreach (var card in model.Cards)
+        {
+            var (slot, target, load) = Card(card, model.Shape);
+            items.Children.Add(slot);
+            line.Stops.Add((card.Key, target));
+            line.Loads.Add(load);
+        }
+        scroll.ViewChanged += (_, _) => LoadVisible();
+        return line;
+    }
+
+    private (FrameworkElement Slot, Button Target, Action Load) Card(MediaCard model, MediaCardShape shape)
+    {
+        var size = Size(shape);
+        var picture = new Image { Stretch = shape == MediaCardShape.Brand ? Stretch.Uniform : Stretch.UniformToFill };
+        var art = new Grid
+        {
+            Width = size.Width, Height = size.Height, CornerRadius = new CornerRadius(size.Radius),
+            Background = shape == MediaCardShape.Brand ? PlayerUi.Brush(0xFFF2F2F5) : LegacyMediaPosterRail.NoCover(model.Key),
+        };
+        if (shape == MediaCardShape.Brand) picture.Margin = new Thickness(56, 48, 56, 48);
+        art.Children.Add(picture);
+        Action<bool>? drawn = null;
+        if (model.Drawn is { } draw)
+        {
+            (var view, drawn) = draw();
+            art.Background = PlayerUi.Brush(0);
+            art.Children.Add(view);
+        }
+        if (shape == MediaCardShape.Landscape)
+        {
+            art.Children.Add(Shade(new(0, 0), new(0, 1), (.5, 0), (1, 0x99000000)));
+            if (model.Tag is { Length: > 0 } tag)
+            {
+                var words = PlayerUi.Text(16, color: 0xE6FFFFFF);
+                words.Text = tag;
+                words.MaxWidth = 260;
+                var label = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children = { words } };
+                if (model.Chosen) label.Children.Insert(0, PlayerIcons.Create(PlayerIcons.CheckCircle, 16, PlayerUi.Brush(0xE6FFFFFF)));
+                art.Children.Add(new Border
+                {
+                    Child = label, Background = PlayerUi.Brush(0x8C101216), CornerRadius = new CornerRadius(6), Padding = new Thickness(10, 4, 10, 4),
+                    HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(16, 14, 0, 0), IsHitTestVisible = false,
+                });
+            }
+            if (model.Caption is { Length: > 0 } caption)
+            {
+                var words = PlayerUi.Text(18, color: 0xE0FFFFFF);
+                words.Text = caption;
+                words.HorizontalAlignment = HorizontalAlignment.Left;
+                words.VerticalAlignment = VerticalAlignment.Bottom;
+                words.Margin = new Thickness(16, 0, 0, 24);
+                art.Children.Add(words);
+            }
+            if (model.Progress is { } progress)
+                art.Children.Add(new Border
+                {
+                    Height = 4, CornerRadius = new CornerRadius(2), Background = PlayerUi.Brush(0x40FFFFFF), Margin = new Thickness(16, 0, 16, 12),
+                    VerticalAlignment = VerticalAlignment.Bottom, IsHitTestVisible = false,
+                    Child = new Border
+                    {
+                        CornerRadius = new CornerRadius(2), Background = PlayerUi.Brush(0xFFFFFFFF), HorizontalAlignment = HorizontalAlignment.Left,
+                        Width = 368 * Math.Clamp(progress, 0, 1),
+                    },
+                });
+        }
+        var ring = new Border { CornerRadius = new CornerRadius(size.Radius), BorderBrush = PlayerUi.Brush(0xFFFFFFFF), BorderThickness = new Thickness(2), Opacity = 0, IsHitTestVisible = false };
+        art.Children.Add(ring);
+
+        var target = Bare(model.Title);
+        target.Content = art;
+        target.CornerRadius = new CornerRadius(size.Radius);
+        AutomationProperties.SetHelpText(target, string.Join("，", new[] { model.Suffix, model.Subtitle, model.Caption }.Where(s => !string.IsNullOrEmpty(s))));
+        var grow = new ScaleTransform();
+        var frame = new Grid { RenderTransform = grow, RenderTransformOrigin = new Point(.5, .5), Children = { target }, HorizontalAlignment = HorizontalAlignment.Center };
+        Button? quick = null;
+        if (model.Play is { } play)
+        {
+            // Under the pointer: ▶ plays at once; the rest of the card does what the card does.
+            quick = Bare("直接播放");
+            quick.IsTabStop = false;
+            quick.AllowFocusOnInteraction = false;
+            quick.Width = quick.Height = 48;
+            quick.CornerRadius = new CornerRadius(24);
+            quick.Content = new Border { CornerRadius = new CornerRadius(24), Background = PlayerUi.Brush(0xFFFFFFFF), Child = PlayerIcons.Create(PlayerIcons.PlayArrow, 32, PlayerUi.Brush(PlayerUi.Ink)) };
+            quick.HorizontalAlignment = HorizontalAlignment.Right;
+            quick.VerticalAlignment = shape == MediaCardShape.Landscape ? VerticalAlignment.Top : VerticalAlignment.Bottom;
+            quick.Margin = shape == MediaCardShape.Landscape ? new Thickness(0, 12, 14, 0) : new Thickness(0, 0, 12, 12);
+            quick.Visibility = Visibility.Collapsed;
+            quick.Click += (_, _) => play();
+            frame.Children.Add(quick);
+        }
+
+        var slot = new StackPanel { Width = size.Width, Children = { frame } };
+        if (shape == MediaCardShape.Person)
+        {
+            slot.Children.Add(Centered(model.Title, 20, 0xFFFFFFFF, 12));
+            if (model.Subtitle is { Length: > 0 } role) slot.Children.Add(Centered(role, 16, PlayerUi.TextTertiary, 0));
+        }
+        else if (shape is MediaCardShape.Poster or MediaCardShape.Landscape)
+        {
+            var title = PlayerUi.Text(22, color: 0xE0FFFFFF);
+            title.Text = model.Title;
+            title.Margin = new Thickness(0, 12, 0, 0);
+            if (model.Suffix is { Length: > 0 } suffix)
+                title.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = "  " + suffix, Foreground = PlayerUi.Brush(PlayerUi.TextTertiary) });
+            slot.Children.Add(title);
+            if (model.Subtitle is { Length: > 0 } line)
+            {
+                var sub = PlayerUi.Text(18, color: PlayerUi.TextTertiary);
+                sub.Text = line;
+                sub.Margin = new Thickness(0, 4, 0, 0);
+                slot.Children.Add(sub);
+            }
+        }
+
+        var over = false;
+        void Draw()
+        {
+            var on = over || target.FocusState == FocusState.Keyboard;
+            ring.Opacity = on ? 1 : 0;
+            drawn?.Invoke(on);
+            if (quick is not null) quick.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+            Grow(grow, on ? 1.04 : 1);
+        }
+        // Only a real move counts: a page scrolling under a still pointer must not change anything.
+        frame.PointerMoved += (_, e) =>
+        {
+            var at = e.GetCurrentPoint(null).Position;
+            if (_pointer is { } last && Math.Abs(last.X - at.X) < 1 && Math.Abs(last.Y - at.Y) < 1) return;
+            _pointer = at;
+            if (over) return;
+            over = true;
+            Draw();
+            if (target.FocusState == FocusState.Unfocused) target.Focus(FocusState.Pointer);
+        };
+        frame.PointerExited += (_, _) => { over = false; Draw(); };
+        target.GotFocus += (_, _) =>
+        {
+            Draw();
+            Used(model);
+        };
+        target.LostFocus += (_, _) => Draw();
+        target.Click += (_, _) => model.Open();
+        if (model.Menu is { } menu) target.RightTapped += (_, e) => { e.Handled = true; menu(); };
+
+        var asked = false;
+        return (slot, target, () =>
+        {
+            if (asked || model.Picture is null) return;
+            asked = true;
+            _ = Load();
+        });
+
+        async Task Load()
+        {
+            try { picture.Source = await model.Picture!(); }
+            catch (Exception e) when (e is not OutOfMemoryException) { System.Diagnostics.Debug.WriteLine($"home card: {e.GetType().Name}"); }
+        }
+
+        static TextBlock Centered(string text, double size, uint color, double top)
+        {
+            var words = PlayerUi.Text(size, color: color);
+            words.Text = text;
+            words.TextAlignment = TextAlignment.Center;
+            words.Margin = new Thickness(-10, top, -10, 0);
+            return words;
+        }
+    }
+
+    private void Grow(ScaleTransform transform, double to)
+    {
+        if (!Motion) return;
+        var board = new Storyboard();
+        foreach (var axis in new[] { "ScaleX", "ScaleY" })
+        {
+            var step = new DoubleAnimation { To = to, Duration = TimeSpan.FromMilliseconds(150), EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
+            Storyboard.SetTarget(step, transform);
+            Storyboard.SetTargetProperty(step, axis);
+            board.Children.Add(step);
+        }
+        board.Begin();
+    }
+
+    /// <summary>「已经到底了」 between two lines.</summary>
+    protected Grid End()
+    {
+        var words = PlayerUi.Text(20, color: PlayerUi.TextTertiary);
+        words.Text = "已经到底了";
+        words.Margin = new Thickness(20, 0, 20, 0);
+        var line = new Grid { Height = 112, Padding = new Thickness(Leading, 48, Right, 24) };
+        for (var i = 0; i < 3; i++)
+        {
+            line.ColumnDefinitions.Add(new ColumnDefinition { Width = i == 1 ? GridLength.Auto : new GridLength(1, GridUnitType.Star) });
+            FrameworkElement part = i == 1 ? words : new Border { Height = 1, Background = PlayerUi.Brush(0x1FFFFFFF), VerticalAlignment = VerticalAlignment.Center };
+            SetColumn(part, i);
+            line.Children.Add(part);
+        }
+        return line;
+    }
+}
+#endif

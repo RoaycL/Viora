@@ -125,6 +125,86 @@ internal static class PlayerRules
         return items.Where(i => seen.Add(i.Kind == ItemKind.Episode ? "ep:" + (i.SeriesName ?? i.SeriesId) : i.TmdbId is { } t ? $"{i.Kind}:{t}" : $"{i.Kind}:{i.Name}:{i.Year}")).ToList();
     }
 
+    /// <summary>Where a series goes on: the last episode begun, or the one after the last one finished. Null when nothing was watched.</summary>
+    public static MediaItem? StartEpisode(IReadOnlyList<MediaItem> episodes)
+    {
+        var last = episodes.Where(e => e is { SeasonNumber: > 0, EpisodeNumber: not null } && e.UserData is { } d && (d.Played || d.PositionMs > 0))
+            .MaxBy(e => e.SeasonNumber!.Value * 10000 + e.EpisodeNumber!.Value);
+        if (last is null || last.UserData!.Played == false) return last;
+        return Neighbour(episodes, last.Id, 1) ?? last;
+    }
+
+    /// <summary>TMDB's episodes of a season and the server's own on top (aired ahead, or not on TMDB yet).</summary>
+    public static IReadOnlyList<TmdbEpisode> SeasonEpisodes(IEnumerable<TmdbEpisode> listed, IEnumerable<MediaItem> library, int season)
+    {
+        var all = new SortedDictionary<int, TmdbEpisode>();
+        foreach (var e in listed.Where(e => e.Season == season)) all[e.Number] = e;
+        foreach (var item in library.Where(i => i.SeasonNumber == season && i.EpisodeNumber is not null))
+            all.TryAdd(item.EpisodeNumber!.Value, new TmdbEpisode(season, item.EpisodeNumber!.Value, item.Name, item.Overview ?? "", null, null,
+                item.RuntimeMs is { } ms ? (int)(ms / 60000) : null));
+        return all.Values.ToList();
+    }
+
+    /// <summary>Seasons in order, 特别篇 last; one only a server has keeps its number as its name.</summary>
+    public static IReadOnlyList<(int Number, string Name)> SeasonList(IEnumerable<TmdbSeason> listed, IEnumerable<MediaItem> library)
+    {
+        var all = new Dictionary<int, string>();
+        foreach (var s in listed) all.TryAdd(s.Number, s.Name.Length > 0 ? s.Name : SeasonLabel(s.Number));
+        foreach (var n in library.Select(e => e.SeasonNumber).OfType<int>()) all.TryAdd(n, SeasonLabel(n));
+        return all.OrderBy(s => s.Key == 0 ? int.MaxValue : s.Key).Select(s => (s.Key, s.Value)).ToList();
+    }
+
+    /// <summary>The server being browsed first, then the resolution, then the bitrate; the first one is chosen.</summary>
+    public static IReadOnlyList<PlayerSource> Rank(IEnumerable<PlayerSource> options, string? home) => options
+        .DistinctBy(o => (o.ServerId, o.Item.Id, o.Source.Id))
+        .OrderByDescending(o => o.ServerId == home)
+        .ThenByDescending(o => Resolution(o.Source) switch { "4K" => 3, "1080P" => 2, "720P" => 1, _ => 0 })
+        .ThenByDescending(o => o.Source.Bitrate ?? 0).ToList();
+
+    /// <summary>
+    /// Where to go on, whichever server it was watched on: the chosen version's own place, else the furthest one
+    /// (the engine does not know which server was used last). 0 to start over.
+    /// </summary>
+    public static long ResumeAt(IEnumerable<PlayerSource> options, PlayerSource? chosen)
+    {
+        static long At(PlayerSource o) => o.Item.UserData is { Played: false, PositionMs: > 0 } d ? d.PositionMs : 0;
+        return chosen is not null && At(chosen) is > 0 and var own ? own : options.Select(At).DefaultIfEmpty(0).Max();
+    }
+
+    /// <summary>「S1E3」.</summary>
+    public static string? EpisodeCode(MediaItem item) =>
+        item is { Kind: ItemKind.Episode, EpisodeNumber: { } number } ? $"S{item.SeasonNumber ?? 1}E{number}" : null;
+
+    public static bool Chinese(string? text) => text?.Any(c => c is >= '\u4e00' and <= '\u9fff') == true;
+
+    public static string Size(long bytes) => bytes >= 1L << 30
+        ? (bytes / (double)(1L << 30)).ToString("0.00", CultureInfo.InvariantCulture) + " GB" : $"{Math.Round(bytes / (double)(1 << 20))} MB";
+
+    public static string Bitrate(long bps) => (bps / 1e6).ToString(bps >= 10_000_000 ? "0.0" : "0.00", CultureInfo.InvariantCulture) + " Mbps";
+
+    public static string Fps(double f) => f.ToString(f % 1 == 0 ? "0" : "0.000", CultureInfo.InvariantCulture) + " fps";
+
+    public static string Channels(int c) => c >= 6 ? $"{c - 1}.1" : $"{c}.0";
+
+    public static string Language(string? code) => code?.ToLowerInvariant() switch
+    {
+        null => "", "chi" or "zho" or "zh" => "中文", "chs" => "简体中文", "cht" => "繁体中文", "eng" or "en" => "英语", "jpn" or "ja" => "日语",
+        "kor" or "ko" => "韩语", "fre" or "fra" => "法语", "ger" or "deu" => "德语", "spa" => "西班牙语", "ita" => "意大利语", "rus" => "俄语",
+        "tha" => "泰语", "und" => "未知", _ => code!,
+    };
+
+    /// <summary>「HEVC · 10bit · 23.976 fps · TRUEHD 7.1」.</summary>
+    public static string Specs(MediaSource source)
+    {
+        var v = Video(source);
+        var a = source.Streams.Where(s => s.Kind == StreamKind.Audio).OrderByDescending(s => s.IsDefault).FirstOrDefault();
+        return string.Join(" · ", new[]
+        {
+            v?.Codec?.ToUpperInvariant() ?? "", v?.BitDepth is { } d ? $"{d}bit" : "", v?.FrameRate is { } f ? Fps(f) : "",
+            a is null ? "" : $"{a.Codec?.ToUpperInvariant()} {(a.Channels is { } c ? Channels(c) : "")}".Trim(),
+        }.Where(s => s.Length > 0));
+    }
+
     public static string Speed(double bytesPerSecond) => bytesPerSecond >= 1 << 20
         ? (bytesPerSecond / (1 << 20)).ToString("0.0", CultureInfo.InvariantCulture) + " MB/s"
         : $"{Math.Round(bytesPerSecond / 1024)} KB/s";

@@ -1065,7 +1065,10 @@ internal sealed partial class EngineTrialSession : IDisposable
         return (d.Cast, similar, string.IsNullOrWhiteSpace(d.LogoPath) ? null : d.LogoPath);
     }
 
-    private async Task<List<string>> Ratings(MediaItem item)
+    private async Task<List<string>> Ratings(MediaItem item) =>
+        (await RatingsOf(item)).Select(r => $"{RatingLabel(r.Source)} {r.Formatted}").ToList();
+
+    private static RatingQuery? RatingQueryOf(MediaItem item, MediaItem? series)
     {
         RatingKind? kind = item.Kind switch
         {
@@ -1074,18 +1077,11 @@ internal sealed partial class EngineTrialSession : IDisposable
             ItemKind.Episode => RatingKind.Episode,
             _ => null,
         };
-        if (kind is not { } k || (item.ImdbId is null && item.TmdbId is null)) return [];
+        if (kind is not { } k || (item.ImdbId ?? item.TmdbId ?? series?.ImdbId ?? series?.TmdbId) is null) return null;
         var episode = k == RatingKind.Episode;
-        var query = new RatingQuery(k, item.ImdbId, long.TryParse(item.TmdbId, out var t) ? t : null, null, null,
+        return new RatingQuery(k, item.ImdbId, long.TryParse(item.TmdbId, out var t) ? t : null,
+            series?.ImdbId, long.TryParse(series?.TmdbId, out var st) ? st : null,
             episode ? item.SeasonNumber : null, episode ? item.EpisodeNumber : null);
-        var found = new List<ExternalRating>();
-        try
-        {
-            using var resolver = new RatingsResolver(_store, _identity, Settings.RatingsConfig());
-            foreach (var provider in resolver.Active()) found.AddRange((await resolver.Resolve(provider, query)).Data.Ratings);
-        }
-        catch (EngineException) { }
-        return found.DistinctBy(r => r.Source).Select(r => $"{RatingLabel(r.Source)} {r.Formatted}").ToList();
     }
 
     public static string RatingLabel(RatingSource source) => source switch

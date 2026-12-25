@@ -31,6 +31,15 @@ internal static class PlayerRulesTest
         check(PlayerRules.PosterLine(Item("m", ItemKind.Movie, "片", year: 2020) with { CommunityRating = 7.84 }) == "2020 · ★ 7.8", "a poster's line");
         check(PlayerRules.OncePerTitle([all[1], all[2], Item("m", ItemKind.Movie, "片")]).Select(i => i.Id).SequenceEqual(["b1", "m"]), "one card a series in 继续观看");
 
+        MediaItem Seen(MediaItem e, bool played, long at = 0) => e with { UserData = new UserData(at, played, false) };
+        check(PlayerRules.StartEpisode(all) is null, "an unwatched series has no place to go on");
+        check(PlayerRules.StartEpisode([Seen(all[3], true), all[2], all[1]])?.Id == "a2", "a series goes on after the last finished episode");
+        check(PlayerRules.StartEpisode([Seen(all[3], true), Seen(all[2], false, 5000), all[1]])?.Id == "a2", "a series goes on in the episode begun");
+        var listed = PlayerRules.SeasonEpisodes([new TmdbEpisode(1, 1, "一", "", null, null, 40)], all, 1);
+        check(listed.Count == 2 && listed[0].Name == "一" && listed[1].Number == 2, "the server's extra episodes join TMDB's");
+        check(PlayerRules.SeasonList([new TmdbSeason(0, "特别篇", 1, null, null), new TmdbSeason(1, "第 1 季", 2, null, null)], all).Select(s => s.Number).SequenceEqual([1, 2, 0]), "seasons from both, specials last");
+        check(PlayerRules.Size(3L << 30) == "3.00 GB" && PlayerRules.Bitrate(24_500_000) == "24.5 Mbps" && PlayerRules.Channels(8) == "7.1", "sizes");
+
         var mark = new ManualMark(null, 90_000, 60_000);
         SkipSegment[] found = [new(SegmentType.Intro, 5_000, 80_000, "server", 1), new(SegmentType.Recap, 0, 5_000, "server", 1)];
         var merged = mark.Over(found, 1_000_000);

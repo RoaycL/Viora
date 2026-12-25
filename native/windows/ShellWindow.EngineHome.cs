@@ -14,8 +14,8 @@ using Viora.WinUI.EngineTrial;
 namespace Viora.WinUI;
 
 // 首页 on a media server, in the stable app's look: the big backdrop with title, summary and
-// facts, then the rows. The engine supplies the data; EngineHomeSurface draws it, and
-// LegacyDetailSurface (ported from the stable app) the detail.
+// facts, then the rows. The engine supplies the data; EngineHomeSurface draws it
+// (详情: ShellWindow.EngineDetail.cs).
 internal sealed partial class ShellWindow
 {
     private const uint HomePosterWidth = 440;   // 220 design px cards at up to 200% scaling
@@ -84,12 +84,11 @@ internal sealed partial class ShellWindow
 
     private void MountEngineHome(HomePage page, int generation)
     {
-        var fallback = Brush(0xFF172336);
         var here = Engine.ServerId is { } id ? Engine.ServerName(id) : "";
 
         HomeFeature Feature(HomeTile tile, string badge)
         {
-            void Open() => OpenEngineDetail(tile, fallback);
+            void Open() => OpenEngineDetail(tile);
             async Task<ImageSource?> Backdrop() => await BackdropFile(tile) is { } path ? Bitmap(path, (int)HomeBackdropWidth) : null;
             if (tile is HomeTile.Card { Value: var card })
                 return new HomeFeature($"tmdb-{card.Id}", card.Title, badge, card.IsTv ? "剧集" : "电影", Open)
@@ -113,7 +112,7 @@ internal sealed partial class ShellWindow
         MediaCard Poster(HomeTile tile, string badge)
         {
             var (title, _, key) = TileText(tile);
-            return new MediaCard(key, title, () => OpenEngineDetail(tile, fallback))
+            return new MediaCard(key, title, () => OpenEngineDetail(tile))
             {
                 Subtitle = tile switch
                 {
@@ -133,13 +132,13 @@ internal sealed partial class ShellWindow
             var left = item.RuntimeMs is { } length && at > 0 ? length - at : 0;
             var tile = new HomeTile.Item(item);
             return new MediaCard(item.Id, item.Kind == ItemKind.Episode ? item.SeriesName ?? item.Name : item.Name,
-                () => { if (played) OpenEngineDetail(tile, fallback); else PlayFromHome(item); })
+                () => { if (played) OpenWatched(item); else PlayFromHome(item); })
             {
                 Suffix = item is { Kind: ItemKind.Episode, SeasonNumber: { } season, EpisodeNumber: { } number } ? $"第 {season} 季 · {number} 集" : null,
                 Subtitle = string.Join(" · ", new[] { left > 0 ? "剩 " + PlayerRules.Duration(left) : "", here }.Where(s => s.Length > 0)),
                 Caption = played ? "已看完" : at > 0 ? "看到 " + PlayerRules.Clock(at / 1000.0) : null,
                 Progress = played ? 1 : item.RuntimeMs is > 0 and var total && at > 0 ? (double)at / total : null,
-                Play = () => PlayFromHome(item), Menu = () => OpenEngineDetail(tile, fallback),
+                Play = () => PlayFromHome(item), Menu = () => OpenWatched(item),
                 Picture = async () => await EngineBackdropFile(item, 800) is { } path ? Bitmap(path, 800) : await PosterArt(tile),
                 Feature = Feature(tile, "继续观看"),
             };
@@ -172,7 +171,7 @@ internal sealed partial class ShellWindow
         void Once(object sender, RoutedEventArgs args)
         {
             home.Loaded -= Once;
-            if (generation == _engineHomeGeneration && _populatedDetail is null) home.FocusHero(_keyboard ? FocusState.Keyboard : FocusState.Programmatic);
+            if (generation == _engineHomeGeneration && _layers.Count == 0) home.FocusFirst(_keyboard ? FocusState.Keyboard : FocusState.Programmatic);
         }
     }
 
@@ -236,188 +235,6 @@ internal sealed partial class ShellWindow
     };
 
     private static BitmapImage Bitmap(string path, int width) => new() { DecodePixelWidth = width, UriSource = new Uri(path) };
-
-    // ---- 详情 ----
-
-    private void OpenEngineDetail(HomeTile tile, Brush fallback)
-    {
-        // An engine page (a person's work) can lie over Home: the detail goes over the top one.
-        FrameworkElement? home = _enginePage ?? _engineHome ?? (FrameworkElement?)_populatedHome;
-        if (home is null || _populatedDetail is not null) return;
-        var item = tile switch { HomeTile.Item ti => ti.Value, HomeTile.Card tc => tc.OnServer, _ => null };
-        var (title, _, _) = TileText(tile);
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16 };
-        var below = new StackPanel { Spacing = 18, Margin = new Thickness(0, 0, 96, 0) };
-        var facts = new TextBlock { FontFamily = BodyFont, Foreground = Secondary, FontSize = 20, TextWrapping = TextWrapping.Wrap };
-        below.Children.Add(facts);
-        var detail = new LegacyDetailSurface(null, fallback, title, actions, below);
-
-        Button Action(string caption, bool primary, Func<Task> run)
-        {
-            var button = new Button
-            {
-                Content = caption, FontFamily = BodyFont, FontSize = 22, Height = 60, CornerRadius = new CornerRadius(30),
-                Padding = new Thickness(28, 0, 28, 0),
-                Background = Brush(primary ? 0xFFF8F8F8 : 0x33FFFFFF), Foreground = Brush(primary ? 0xFF141414 : 0xFFFFFFFF),
-            };
-            button.Click += async (_, _) =>
-            {
-                try { await run(); }
-                catch (Exception e) { facts.Text = EngineTrialSession.Describe(e); }
-            };
-            actions.Children.Add(button);
-            return button;
-        }
-
-        Button first;
-        if (item is null)
-        {
-            first = Action("返回", true, () => { ClosePopulatedDetail(); return Task.CompletedTask; });
-            facts.Text = "这个服务器上没有这部作品。";
-            if (tile is HomeTile.Card { Value: var card })
-                below.Children.Add(Paragraph(string.Join(" · ", new[] { card.Year?.ToString(), card.Rating is > 0 ? $"TMDB {card.Rating:0.0}" : null, string.Join(" / ", card.Genres) }.Where(s => !string.IsNullOrEmpty(s))) + "\n\n" + card.Overview));
-        }
-        else
-        {
-            var resume = item.UserData is { Played: false, PositionMs: > 0 } d ? d.PositionMs : 0;
-            first = item.Kind == ItemKind.Series
-                ? Action("选集", true, () => { ShowEpisodes(item, below); return Task.CompletedTask; })
-                : Action(resume > 0 ? $"继续播放 {TimeSpan.FromMilliseconds(resume):h\\:mm\\:ss}" : "播放", true, () => PlayOnEngine(item));
-            bool favorite = item.UserData?.Favorite == true;
-            Button? fav = null;
-            fav = Action(favorite ? "已收藏" : "收藏", false, async () =>
-            {
-                await Engine.SetFavorite(item, !favorite);
-                favorite = !favorite;
-                fav!.Content = favorite ? "已收藏" : "收藏";
-            });
-            bool played = item.UserData?.Played == true;
-            Button? mark = null;
-            mark = Action(played ? "标为未看" : "标为已看", false, async () =>
-            {
-                await Engine.SetPlayed(item, !played);
-                played = !played;
-                mark!.Content = played ? "标为未看" : "标为已看";
-            });
-            if (item.Kind is ItemKind.Movie or ItemKind.Episode)
-                Action("下载", false, async () => facts.Text = await DownloadOnEngine(item));
-            _ = FillDetail(item, facts, below);
-            if (item.Kind == ItemKind.Series) ShowEpisodes(item, below);
-        }
-
-        _detailLogo = null;
-        _returnPosterFocus = _root.XamlRoot is { } root && FocusManager.GetFocusedElement(root) is Control c && IsDescendant(c, home) ? c : null;
-        _populatedDetail = detail;
-        _root.Children.Add(detail);
-        home.Visibility = Visibility.Collapsed;
-        detail.UpdateLayout();
-        first.Focus(_keyboard ? FocusState.Keyboard : FocusState.Programmatic);
-        _ = PaintDetailBackdrop(tile, detail, fallback, title, actions, below);
-    }
-
-    /// <summary>The backdrop arrives after the page opens; the page is rebuilt around it only while it is still open.</summary>
-    private async Task PaintDetailBackdrop(HomeTile tile, LegacyDetailSurface detail, Brush fallback, string title, StackPanel actions, StackPanel below)
-    {
-        var path = await BackdropFile(tile);
-        if (path is null || !ReferenceEquals(_populatedDetail, detail)) return;
-        var focused = _root.XamlRoot is { } root ? FocusManager.GetFocusedElement(root) as Control : null;
-        var painted = new LegacyDetailSurface(Bitmap(path, (int)HomeBackdropWidth), fallback, title, Detach(actions), Detach(below));
-        if (_detailLogo is { } logo) painted.ShowTitleArt(Detach(logo));
-        int index = _root.Children.IndexOf(detail);
-        _root.Children[index] = painted;
-        _populatedDetail = painted;
-        painted.UpdateLayout();
-        focused?.Focus(FocusState.Programmatic);
-    }
-
-    private static T Detach<T>(T element) where T : FrameworkElement
-    {
-        switch (element.Parent)
-        {
-            case Panel panel: panel.Children.Remove(element); break;
-            case Border border: border.Child = null; break;
-            case ContentControl content: content.Content = null; break;
-        }
-        return element;
-    }
-
-    private async Task FillDetail(MediaItem item, TextBlock facts, StackPanel below)
-    {
-        try
-        {
-            var (_, lines) = await Engine.Detail(item);
-            facts.Text = lines.FirstOrDefault() ?? "";
-            int at = below.Children.IndexOf(facts);
-            // The cast gets its own row of photos below (演职员), as on the stable detail page.
-            foreach (var line in lines.Skip(1).Where(l => !l.StartsWith("演员："))) below.Children.Insert(++at, Paragraph(line));
-        }
-        catch (Exception e)
-        {
-            facts.Text = EngineTrialSession.Describe(e);
-        }
-        try
-        {
-            var (cast, similar, logo) = await Engine.DetailRows(item);
-            if (!below.IsLoaded && below.Parent is null) return;
-            if (logo is not null && _populatedDetail is LegacyDetailSurface surface)
-            {
-                // TMDB's title art in place of the title text (stable detail page); kept across the backdrop repaint.
-                var art = new Image { Height = 200, MaxWidth = 620, Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Left };
-                await TmdbPicture(art, logo, "w500", 500);
-                if (art.Source is not null && _populatedDetail is LegacyDetailSurface current && current.Contains(below))
-                {
-                    _detailLogo = art;
-                    current.ShowTitleArt(art);
-                }
-            }
-            if (cast.Length > 0)
-            {
-                var buttons = cast.Select(PersonButton).ToList();
-                foreach (var b in buttons) b.Click += (_, _) => ClosePopulatedDetail();
-                below.Children.Add(TmdbRow("演职员", buttons));
-            }
-            if (similar.Count > 0)
-            {
-                var buttons = similar.Select(t => (Tile: t, Button: TileButton(t))).ToList();
-                foreach (var (tile, b) in buttons)
-                    b.Click += (_, _) => { ClosePopulatedDetail(); OpenEngineDetail(tile, Brush(0xFF172336)); };
-                below.Children.Add(TmdbRow("相似推荐", buttons.Select(x => x.Button)));
-            }
-        }
-        catch (Exception e) { System.Diagnostics.Debug.WriteLine($"detail rows: {e.GetType().Name}"); }
-    }
-
-    private Image? _detailLogo;
-
-    private TextBlock Paragraph(string text) => new()
-    {
-        Text = text, FontFamily = BodyFont, Foreground = White, FontSize = 20, TextWrapping = TextWrapping.Wrap,
-        MaxWidth = 1100, HorizontalAlignment = HorizontalAlignment.Left,
-    };
-
-    /// <summary>A series' episodes as a poster rail under the summary; each plays.</summary>
-    private void ShowEpisodes(MediaItem series, StackPanel below)
-    {
-        if (below.Children.OfType<LegacyMediaPosterRail>().Any()) return;
-        _ = Load();
-        async Task Load()
-        {
-            var episodes = await Engine.Episodes(series);
-            if (below.Children.OfType<LegacyMediaPosterRail>().Any() || episodes.Length == 0) return;
-            var fallback = Brush(0xFF172336);
-            var cards = episodes.Select(e => new LegacyPoster(
-                $"S{e.SeasonNumber ?? 0}E{e.EpisodeNumber ?? 0}", e.Name, null, fallback, null,
-                () => _ = PlayOnEngine(e), CatalogNoCoverPalette: LegacyMediaPosterRail.CatalogNoCoverPalette(e.Id))).ToArray();
-            var rail = new LegacyMediaPosterRail($"分集 · {episodes.Length} 集", cards);
-            below.Children.Add(rail);
-            for (int i = 0; i < episodes.Length; i++)
-            {
-                int index = i;
-                if (await EngineImages.File(episodes[i], HomePosterWidth) is { } path && rail.Parent is not null)
-                    rail.SetArtwork(index, Bitmap(path, (int)HomePosterWidth));
-            }
-        }
-    }
 
     /// <summary>
     /// Plays a movie or episode in the shell's player window (the stable app's player chrome),

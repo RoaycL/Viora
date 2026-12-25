@@ -179,7 +179,7 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
     {
         var s = option.Source;
         var badges = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10.5, VerticalAlignment = VerticalAlignment.Center };
-        if (PlayerRules.Resolution(s) is var r and not "未知") badges.Children.Add(Badge(r, 0xFFFFFFFF));
+        if (PlayerRules.Resolution(s) is var r and not "未知") badges.Children.Add(PlayerUi.Badge(r, 0xFFFFFFFF));
         var range = PlayerRules.Range(s);
         if (range is "SDR")
         {
@@ -187,7 +187,7 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
             sdr.Text = range;
             badges.Children.Add(sdr);
         }
-        else badges.Children.Add(Badge(range, range == "杜比视界" ? 0xFFFFFFFF : 0xFFFFD27A));
+        else badges.Children.Add(PlayerUi.Badge(range, range == "杜比视界" ? 0xFFFFFFFF : 0xFFFFD27A));
         var top = new Grid { Height = 30 };
         top.Children.Add(badges);
         var check = PlayerIcons.Create(current ? PlayerIcons.CheckCircle : PlayerIcons.RadioButtonUnchecked, 26, PlayerUi.Brush(current ? 0xFF7BE07B : 0x66FFFFFF));
@@ -218,18 +218,6 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
         top.VerticalAlignment = VerticalAlignment.Top;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(card, $"{PlayerRules.Resolution(s)} {range} {option.ServerName}");
         return (card, on => card.Background = PlayerUi.Brush(on ? 0x40FFFFFFu : 0x26FFFFFFu), () => _pick(option));
-    }
-
-    private static Border Badge(string text, uint color)
-    {
-        const double height = 30;
-        var words = PlayerUi.Text(height * 0.58, bold: true, color: color);
-        words.Text = text;
-        return new Border
-        {
-            Height = height, Padding = new Thickness(height * 0.28, 0, height * 0.28, 0), CornerRadius = new CornerRadius(height * 0.18),
-            BorderBrush = PlayerUi.Brush(color), BorderThickness = new Thickness(height / 14), Child = words,
-        };
     }
 }
 

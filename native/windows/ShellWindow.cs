@@ -161,7 +161,8 @@ internal sealed partial class ShellWindow : Window
     {
         if (_populatedDetail is null && _populatedHome is { } home) return home.FocusFirstPoster(state);
 #if VIORA_ENGINE
-        if (_populatedDetail is null && _enginePage is null && _engineHome is { } engineHome) return engineHome.FocusHero(state);
+        if (_layers.Count > 0) return _layers[^1].View is EngineRowsPage top ? top.FocusLast(state) : FocusManager.FindFirstFocusableElement(_layers[^1].View) is Control first0 && first0.Focus(state);
+        if (_enginePage is null && _engineHome is { } engineHome) return engineHome.FocusFirst(state);
 #endif
         if (_fullLibraryDraft is { } first && _libraryChrome?.Add is { IsEnabled: false } add &&
             (_lastContent is null || ReferenceEquals(_lastContent, add)) && IsDescendant(first, _view) &&
@@ -775,6 +776,7 @@ internal sealed partial class ShellWindow : Window
             player.Back();
             return;
         }
+        if (EngineBack()) return;
 #endif
         NavigateBack(false);
     }
@@ -858,8 +860,8 @@ internal sealed partial class ShellWindow : Window
         _keyboard = true;
         var focused = FocusManager.GetFocusedElement(_root.XamlRoot);
 #if VIORA_ENGINE
-        if (key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down && _engineHome is { Visibility: Visibility.Visible } engineHome &&
-            focused is DependencyObject onHome && IsDescendant(onHome, engineHome) && engineHome.Navigate(key))
+        if (key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down && (TopDetail?.View ?? (EngineRowsPage?)_engineHome) is { Visibility: Visibility.Visible } rows &&
+            focused is DependencyObject onRows && IsDescendant(onRows, rows) && (rows.Navigate(key) || rows is EngineDetailSurface))
         {
             args.Handled = true;
             Layout();
@@ -874,6 +876,15 @@ internal sealed partial class ShellWindow : Window
             Layout();
             return;
         }
+#if VIORA_ENGINE
+        if (key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down && TopDetail is { } open)
+        {
+            // A 详情 covers the navigation: focus lost under it comes back to the page.
+            open.View.FocusLast(FocusState.Keyboard);
+            args.Handled = true;
+            return;
+        }
+#endif
         if (OnRail())
         {
             args.Handled = true;

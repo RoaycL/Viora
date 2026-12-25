@@ -171,6 +171,111 @@ internal sealed partial class EngineTrialSession
         return (await tmdb.Title(tv, id)).LogoPath is { Length: > 0 } path ? path : null;
     }
 
+    // ---- 详情: the same title on every server, TMDB's seasons and episodes, ratings. ----
+
+    private TmdbClient? Tmdb()
+    {
+        var config = TmdbSettingsForEngine();
+        return VioraEngineMethods.TmdbEnabled(config) ? new TmdbClient(_store, _identity, config) : null;
+    }
+
+    /// <summary>TMDB's page of the title, or null without TMDB.</summary>
+    public async Task<TmdbDetail?> TmdbTitle(bool tv, long id)
+    {
+        using var tmdb = Tmdb();
+        return tmdb is null ? null : await tmdb.Title(tv, id);
+    }
+
+    public async Task<TmdbEpisode[]> TmdbSeason(long id, int season)
+    {
+        using var tmdb = Tmdb();
+        return tmdb is null ? [] : await tmdb.Season(id, season);
+    }
+
+    /// <summary>This movie or series on every saved server: by TMDB / IMDb id through the index, <paramref name="home"/> itself first.</summary>
+    public async Task<IReadOnlyList<ServerItem>> CopiesOf(MediaItem? home, bool series, string? tmdbId, string? imdbId)
+    {
+        var found = new List<ServerItem>();
+        if (home is not null && (ServerOf(home) ?? ServerId) is { } own) found.Add(new ServerItem(own, home));
+        if (tmdbId is null && imdbId is null) return found;
+        await EnsureIndex();
+        await PrepareOtherServers();
+        foreach (var copy in _store.IndexByTmdb(series ? ItemKind.Series : ItemKind.Movie, tmdbId ?? "", imdbId))
+            if (!found.Any(f => f.ServerId == copy.ServerId && f.Item.Id == copy.Item.Id) && AccountOf(copy.ServerId) is not null) found.Add(copy);
+        return found;
+    }
+
+    private ServerAccount? AccountOf(string server) => server == ServerId ? Account : _others.TryGetValue(server, out var side) ? side.Account : null;
+
+    public async Task<MediaItem[]> EpisodesOf(ServerItem series) =>
+        AccountOf(series.ServerId) is { } account ? await account.Episodes(series.Item.Id, null) : [];
+
+    /// <summary>The versions of one movie or episode on its server.</summary>
+    public async Task<PlayerSource[]> SourcesOf(string server, MediaItem item)
+    {
+        if (AccountOf(server) is not { } account) return [];
+        var info = await account.PlaybackInfo(item.Id, true);
+        return info.Sources.Select(s => new PlayerSource(server, ServerName(server), KindOf(server), item, s)).ToArray();
+    }
+
+    // A title keeps its own server while another one plays, so these name the server.
+
+    private ServerAccount On(string server) => AccountOf(server) ?? throw new InvalidOperationException("这台服务器没有登录");
+
+    public Task<MediaItem?> NextUp(string server, string series) => On(server).NextUp(series);
+
+    public Task<MediaItem> Item(string server, string id) => On(server).Item(id);
+
+    public Task SetFavorite(string server, MediaItem item, bool favorite) => On(server).SetFavorite(item.Id, favorite);
+
+    public Task SetPlayed(string server, MediaItem item, bool played) => On(server).SetPlayed(item.Id, played);
+
+    public async Task<PlaybackRequest?> Picture(string server, MediaItem item, uint width, bool backdrop = false) => AccountOf(server) is not { } account ? null
+        : backdrop ? await account.BackdropRequest(item, width) : await account.ImageRequest(item, width);
+
+    /// <summary>This version's download on its own server's account, if there is one.</summary>
+    public DownloadEntry? DownloadOf(PlayerSource o, string dir) => Downloads(dir).Find(o.ServerId, o.Item.Id, Scope(o.ServerId), o.Source.Id);
+
+    /// <summary>Starts, pauses or goes on with the download of one version; says what it did.</summary>
+    public async Task<string> ToggleDownload(PlayerSource o, string dir)
+    {
+        var account = On(o.ServerId);
+        switch (DownloadOf(o, dir))
+        {
+            case { State: DownloadState.Downloading or DownloadState.Queued } running:
+                Downloads(dir).Pause(running.Id);
+                return "已暂停下载";
+            case { State: DownloadState.Paused or DownloadState.Failed } stopped:
+                await Downloads(dir).Resume(stopped.Id, await account.StreamRequest(stopped.Source, null));
+                return "继续下载";
+            case { State: DownloadState.Done }:
+                return "已下载，到「下载」页播放或删除";
+        }
+        var info = await account.PlaybackInfo(o.Item.Id, true);
+        var source = info.Sources.FirstOrDefault(s => s.Id == o.Source.Id) ?? o.Source;
+        await Downloads(dir).Add(o.ServerId, Scope(o.ServerId), o.Item, source, await account.StreamRequest(source, info.PlaySessionId));
+        return "已开始下载，可在「下载」页查看进度";
+    }
+
+    public Task<IReadOnlyList<ExternalRating>> RatingsOf(MediaItem item, MediaItem? series = null) => Rate(RatingQueryOf(item, series));
+
+    public Task<IReadOnlyList<ExternalRating>> RatingsOf(TmdbDetail title) =>
+        Rate(new RatingQuery(title.Card.IsTv ? RatingKind.Series : RatingKind.Movie, title.ImdbId, title.Card.Id, null, null, null, null));
+
+    private async Task<IReadOnlyList<ExternalRating>> Rate(RatingQuery? asked)
+    {
+        if (asked is not { } query) return [];
+        var found = new List<ExternalRating>();
+        using var resolver = new RatingsResolver(_store, _identity, Settings.RatingsConfig());
+        foreach (var provider in resolver.Active())
+        {
+            // One service down does not hide the others.
+            try { found.AddRange((await resolver.Resolve(provider, query)).Data.Ratings); }
+            catch (EngineException e) { System.Diagnostics.Debug.WriteLine($"rating: {e.GetType().Name}"); }
+        }
+        return found.DistinctBy(r => r.Source).ToList();
+    }
+
     /// <summary>A whole series' episodes, for 选集 and 下一集.</summary>
     public Task<MediaItem[]> SeriesEpisodes(MediaItem episode) =>
         episode.SeriesId is { } id ? Account.Episodes(id, null) : Task.FromResult<MediaItem[]>([]);

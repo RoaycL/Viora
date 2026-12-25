@@ -69,6 +69,19 @@ internal static class PlayerUi
         };
     }
 
+    /// <summary>「4K」 / 「HDR10」 in a thin frame.</summary>
+    public static Border Badge(string text, uint color)
+    {
+        const double height = 30;
+        var words = Text(height * 0.58, bold: true, color: color);
+        words.Text = text;
+        return new Border
+        {
+            Height = height, Padding = new Thickness(height * 0.28, 0, height * 0.28, 0), CornerRadius = new CornerRadius(height * 0.18),
+            BorderBrush = Brush(color), BorderThickness = new Thickness(height / 14), Child = words,
+        };
+    }
+
     /// <summary>A button that never takes the keyboard: every key belongs to the player.</summary>
     private static Button Bare(string name, double radius, uint idle)
     {

@@ -64,15 +64,14 @@ internal sealed partial class ShellWindow
                     var items = await Engine.Items(library.Id);
                     if (items.FirstOrDefault() is { } item)
                     {
-                        OpenEngineDetail(new HomeTile.Item(item), Brush(0xFF172336));
+                        OpenEngineDetail(new HomeTile.Item(item));
                         await Shot("5-detail", 8);
-                        try
-                        {
-                            var (cast, similar, logo) = await Engine.DetailRows(item);
-                            Note($"detail rows: tmdb {item.TmdbId ?? "-"}, cast {cast.Length}, similar {similar.Count}, logo {logo is not null}");
-                        }
-                        catch (Exception e) { Note($"detail rows: {e.GetType().Name}: {EngineTrialSession.Describe(e)}"); }
-                        ClosePopulatedDetail();
+                        Note($"detail: {TopDetail?.Describe ?? "none"}");
+                        for (var i = 0; i < 2; i++) TopDetail?.View.Navigate(Windows.System.VirtualKey.Down);
+                        await Shot("5a-detail-rows", 4);
+                        for (var i = 0; i < 8; i++) TopDetail?.View.Navigate(Windows.System.VirtualKey.Down);
+                        await Shot("5a-detail-end", 4);
+                        PopLayer();
                         try
                         {
                             await PlayOnEngine(item);

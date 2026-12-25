@@ -80,13 +80,16 @@ internal sealed partial class ShellWindow
     /// <summary>TMDB titles as a poster grid over the current page; Esc comes back.</summary>
     private void ShowEngineCards(string title, string subtitle, Func<Task<List<HomeTile>>> read)
     {
-        int generation = ++_enginePageGeneration;
         var column = new StackPanel { Spacing = 12 };
         column.Children.Add(Heading(title));
         var status = Muted("正在读取…", 22);
         column.Children.Add(status);
-        MountEnginePage(column);
-        GoDeeper(() => ClearEnginePage());
+        if (_layers.Count > 0) PushLayer(EnginePage(column));
+        else
+        {
+            MountEnginePage(column);
+            GoDeeper(() => ClearEnginePage());
+        }
         _ = Fill();
 
         async Task Fill()
@@ -95,10 +98,10 @@ internal sealed partial class ShellWindow
             try { tiles = await read(); }
             catch (Exception failure) when (failure is EngineException or InvalidOperationException)
             {
-                if (generation == _enginePageGeneration) status.Text = EngineTrialSession.Describe(failure);
+                if (column.IsLoaded) status.Text = EngineTrialSession.Describe(failure);
                 return;
             }
-            if (generation != _enginePageGeneration) return;
+            if (!column.IsLoaded) return;
             status.Text = tiles.Count == 0 ? "TMDB 上没有找到" : $"{subtitle} · {tiles.Count} 部";
             var grid = new VariableSizedWrapGrid { Orientation = Orientation.Horizontal, ItemWidth = 248, ItemHeight = 440, Margin = new Thickness(0, 24, 0, 0) };
             foreach (var tile in tiles) grid.Children.Add(TileButton(tile));
@@ -122,7 +125,7 @@ internal sealed partial class ShellWindow
         body.Children.Add(art);
         body.Children.Add(caption);
         var button = CardButton(body, art);
-        button.Click += (_, _) => OpenEngineDetail(tile, Brush(0xFF172336));
+        button.Click += (_, _) => OpenEngineDetail(tile);
         if (tile is HomeTile.Card { Value.PosterPath: { Length: > 0 } poster }) _ = TmdbPicture(image, poster, "w342", 342);
         return button;
     }

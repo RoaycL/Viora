@@ -54,7 +54,9 @@ internal sealed partial class ShellWindow
         if (_mpvPage is not { } page) return;
         _mpvPage = null;
         _root.Children.Remove(page);
-        if (!_exiting) FocusContent(FocusState.Programmatic);
+        if (_exiting) return;
+        FocusContent(FocusState.Programmatic);
+        TopDetail?.Refresh();
     }
 }
 #endif

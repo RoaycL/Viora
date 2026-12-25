@@ -33,10 +33,6 @@ internal sealed partial class ShellWindow
     private bool ClosePopulatedDetail()
     {
         FrameworkElement? current = _populatedHome;
-#if VIORA_ENGINE
-        // A detail over an engine page (which may itself lie over Home) returns to that page.
-        if ((_enginePage ?? (FrameworkElement?)_engineHome) is { } engine) current = engine;
-#endif
         if (current is null || _populatedDetail is not { } detail) return false;
         var poster = _returnPosterFocus;
         _populatedDetail = null;
@@ -47,9 +43,6 @@ internal sealed partial class ShellWindow
         _root.Children.Remove(detail);
         current.Visibility = Visibility.Visible;
         current.UpdateLayout();
-#if VIORA_ENGINE
-        if (poster is null && current is EngineHomeSurface top) return top.FocusHero(FocusState.Keyboard);
-#endif
         // A detail opened by mouse may have had no focused poster to return to.
         if (poster is null)
             return current is LegacyPopulatedHomeSurface home ? home.FocusFirstPoster(FocusState.Keyboard) : current.Focus(FocusState.Keyboard);
