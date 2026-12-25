@@ -32,6 +32,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
     private IntPtr _display, _eglDevice, _config, _glContext, _surface, _render;
     private delegate* unmanaged[Stdcall]<void> _glFinish;
     private TaskCompletionSource<(uint Top, uint Bottom)?>? _probe;
+    private string? _probeFile;
 
     /// <summary>For the SwapChainPanel (ISwapChainPanelNative.SetSwapChain).</summary>
     public IDXGISwapChain1 SwapChain { get; }
@@ -90,8 +91,9 @@ internal sealed unsafe class MpvRenderer : IDisposable
     }
 
     /// <summary>The colour near the top and the bottom of the last frame (0xAARRGGBB), read back from the texture.</summary>
-    public Task<(uint Top, uint Bottom)?> Probe()
+    public Task<(uint Top, uint Bottom)?> Probe(string? saveBmp = null)
     {
+        _probeFile = saveBmp;
         var probe = new TaskCompletionSource<(uint, uint)?>(TaskCreationOptions.RunContinuationsAsynchronously);
         Volatile.Write(ref _probe, probe);
         _wake.Set();
@@ -270,12 +272,25 @@ internal sealed unsafe class MpvRenderer : IDisposable
         try
         {
             uint At(int y) => *(uint*)((byte*)map.DataPointer + (long)y * map.RowPitch + (_width / 2) * 4);
+            if (Interlocked.Exchange(ref _probeFile, null) is { } file) SaveBmp(file, (byte*)map.DataPointer, (int)map.RowPitch);
             return (At(Math.Min(_height - 1, _height / 8)), At(_height - 1 - _height / 8));
         }
         finally
         {
             _context.Unmap(staging, 0);
         }
+    }
+
+    /// <summary>The frame as a top-down 32-bit BMP (debug shots: shows what the texture really holds).</summary>
+    private void SaveBmp(string path, byte* data, int pitch)
+    {
+        int w = _width, h = _height, row = w * 4;
+        using var f = System.IO.File.Create(path);
+        using var b = new System.IO.BinaryWriter(f);
+        b.Write((ushort)0x4D42); b.Write(54 + row * h); b.Write(0); b.Write(54);
+        b.Write(40); b.Write(w); b.Write(-h); b.Write((ushort)1); b.Write((ushort)32); b.Write(0); b.Write(row * h);
+        b.Write(2835); b.Write(2835); b.Write(0); b.Write(0);
+        for (int y = 0; y < h; y++) b.Write(new ReadOnlySpan<byte>(data + (long)y * pitch, row));
     }
 
     private void StopGl()

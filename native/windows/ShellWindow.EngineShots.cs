@@ -63,16 +63,11 @@ internal sealed partial class ShellWindow
                             if (_mpvWindow is { } mpv)
                             {
                                 mpv.AppWindow.Resize(new Windows.Graphics.SizeInt32(1920, 1080));
-                                await Task.Delay(TimeSpan.FromSeconds(12));
+                                await Task.Delay(TimeSpan.FromSeconds(25));
                                 await Shot("5b-player", 1, mpv.ShotRoot);
                                 Note($"player state: {mpv.ShotState}");
-                                var probe = await mpv.ShotProbe();
+                                var probe = await mpv.ShotProbe(Path.Combine(dir, "5c-mpv-frame.bmp"));
                                 Note($"mpv picture: {(probe is { } p ? $"top 0x{p.Top:X8} bottom 0x{p.Bottom:X8}" : "none")}");
-                                await mpv.OpenTestPattern();
-                                await Task.Delay(TimeSpan.FromSeconds(6));
-                                var pattern = await mpv.ShotProbe();
-                                Note($"mpv test pattern (blue over red): {(pattern is { } q ? $"top 0x{q.Top:X8} bottom 0x{q.Bottom:X8}" : "none")}; {mpv.ShotState}");
-                                await Shot("5c-mpv-pattern", 1, mpv.ShotRoot);
                                 mpv.Close();
                             }
                             else if (_playerWindow is { } player)

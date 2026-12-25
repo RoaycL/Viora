@@ -754,16 +754,8 @@ internal sealed class MpvPlayerWindow : Window
     internal string ShotState => $"mpv {(_loaded ? (_paused ? "Paused" : "Playing") : "loading")} at {Clock(_positionS)} of {Clock(_durationS)}; status '{_status.Text}'";
 
     /// <summary>The colours near the top and bottom of the picture, read back from the GPU (proves mpv draws).</summary>
-    internal Task<(uint Top, uint Bottom)?> ShotProbe() => _renderer?.Probe() ?? Task.FromResult<(uint, uint)?>(null);
+    internal Task<(uint Top, uint Bottom)?> ShotProbe(string? saveBmp = null) => _renderer?.Probe(saveBmp) ?? Task.FromResult<(uint, uint)?>(null);
 
-    /// <summary>A known picture (blue over red) to check that frames arrive and are the right way up.</summary>
-    internal async Task OpenTestPattern()
-    {
-        await EnsurePlayer();
-        _loaded = false;
-        _mpv!.Load("av://lavfi:color=c=blue:s=640x360:r=25:d=60,drawbox=x=0:y=ih/2:w=iw:h=ih/2:color=red:t=fill", null, 0);
-        _tick.Start();
-    }
 #endif
 }
 #endif
