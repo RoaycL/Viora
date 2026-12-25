@@ -751,6 +751,7 @@ internal sealed class MpvPlayerWindow : Window
 
 #if DEBUG
     internal UIElement ShotRoot => _root;
+    internal void ShotShowChrome() => ShowChrome();
     internal string ShotState => $"mpv {(_loaded ? (_paused ? "Paused" : "Playing") : "loading")} at {Clock(_positionS)} of {Clock(_durationS)}; status '{_status.Text}'";
 
     /// <summary>The colours near the top and bottom of the picture, read back from the GPU (proves mpv draws).</summary>

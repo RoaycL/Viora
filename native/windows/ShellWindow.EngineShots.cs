@@ -64,6 +64,7 @@ internal sealed partial class ShellWindow
                             {
                                 mpv.AppWindow.Resize(new Windows.Graphics.SizeInt32(1920, 1080));
                                 await Task.Delay(TimeSpan.FromSeconds(25));
+                                mpv.ShotShowChrome();
                                 await Shot("5b-player", 1, mpv.ShotRoot);
                                 Note($"player state: {mpv.ShotState}");
                                 var probe = await mpv.ShotProbe(Path.Combine(dir, "5c-mpv-frame.bmp"));
