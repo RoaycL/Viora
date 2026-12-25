@@ -30,7 +30,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import io.github.peerless2012.ass.media.kt.buildWithAssSupport
+import io.github.peerless2012.ass.media.type.AssRenderType
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -511,7 +512,13 @@ class EngineBrowseActivity : ComponentActivity() {
             .setDefaultRequestProperties(playback.headers)
             .setAllowCrossProtocolRedirects(true)
         // DefaultDataSource: the stream over HTTP, downloaded online subtitles from local files.
-        val next = ExoPlayer.Builder(this).setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(this, http))).build()
+        // libass draws ASS/SSA subtitles (embedded or side-loaded) with their own styling, on its own GL thread.
+        val next = ExoPlayer.Builder(this).buildWithAssSupport(
+            this,
+            AssRenderType.OVERLAY_OPEN_GL,
+            subtitleView = video.subtitleView,
+            dataSourceFactory = DefaultDataSource.Factory(this, http),
+        )
         player = next
         playing = playback
         video.player = next
@@ -576,8 +583,10 @@ class EngineBrowseActivity : ComponentActivity() {
 
     /** External subtitles ride along; the controller's subtitle button lists them with embedded ones. */
     private fun mediaItem(playback: EngineBrowser.Playback): androidx.media3.common.MediaItem {
-        val subtitles = playback.subtitles.map {
+        val subtitles = playback.subtitles.mapIndexed { index, it ->
             androidx.media3.common.MediaItem.SubtitleConfiguration.Builder(Uri.parse(it.url))
+                // libass keys side-loaded tracks by id; keep them clear of the file's own track ids.
+                .setId((128 + index).toString())
                 .setMimeType(it.mimeType)
                 .setLanguage(it.language)
                 .setLabel(it.label)

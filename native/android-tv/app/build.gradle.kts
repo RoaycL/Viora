@@ -71,6 +71,9 @@ dependencies {
     implementation("androidx.recyclerview:recyclerview:1.4.0")
     implementation("androidx.media3:media3-exoplayer:1.11.1")
     implementation("androidx.media3:media3-ui:1.11.1")
+    // libass for ASS/SSA subtitles with their styling and effects (the stable app gets this from mpv).
+    // MIT wrapper around libass (ISC); its Media3 version must match ours when upgrading.
+    implementation("io.github.peerless2012:ass-media:0.6.0-rc01")
     // Engine bindings (UniFFI): JNA loads libviora_engine.so; suspend calls need coroutines.
     implementation("net.java.dev.jna:jna:5.17.0@aar")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
