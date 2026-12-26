@@ -1,9 +1,17 @@
 #!/usr/bin/env dotnet
 #:include ../PlaybackProgress.cs
+#:include ../SeekPosition.cs
 #:include ../LocalBookmark.cs
 #:include ../LocalHistory.cs
 #:property PublishAot=false
+using System.Runtime.InteropServices;
 using Viora.WinUI;
+
+if (args.Length != 1) throw new ArgumentException("Usage: VerifyResume <native Viora Rust library>");
+var core = Path.GetFullPath(args[0]);
+NativeLibrary.SetDllImportResolver(typeof(SeekPosition).Assembly, (name, _, _) =>
+    name == "viora_core" ? NativeLibrary.Load(core) : IntPtr.Zero);
+SeekPosition.CheckAbi();
 
 static void Assert(bool value, string message)
 {
@@ -77,6 +85,21 @@ try
     current.Playing();
     current.Seek(0);
     Assert(current.Finish() == 0, "explicit zero ignored");
+    var interrupted = new PlaybackProgress(23_000);
+    interrupted.Playing();
+    interrupted.SeekTargetMs = 61_000;
+    interrupted.Sample(61_000);
+    Assert(interrupted.Finish() == 23_000, "decoder closed before SeekCompleted saved the requested target");
+    interrupted.Seek(60_000);
+    Assert(interrupted.PositionMs == 23_000, "late SeekCompleted changed the previous file");
+    var rewind = new PlaybackProgress(45_000);
+    rewind.Seek(0);
+    Assert(rewind.PositionMs == 45_000 && rewind.Playing() && rewind.PositionMs == 0,
+        "restart must be deferred until Playing");
+    rewind.SeekTargetMs = 12_000;
+    rewind.Seek(11_910);
+    Assert(rewind.SeekTargetMs is null && rewind.PositionMs == 11_910, "seek stored a request instead of the decoder clock");
+    Assert(rewind.Finish(90_000) == 90_000 && rewind.Finish(1) is null, "natural completion reported the wrong position or reported twice");
 
     reloaded.Save(8_000);
     Expect<IOException>(() => original.Save(45_000));

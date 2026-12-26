@@ -49,7 +49,7 @@ python -B -m unittest discover -s scripts/native -p test_windows_stage.py
 
 ```sh
 dotnet run --file native/windows/tests/VerifySeek.cs -- native/fixtures/playback-contract-v1.json native/core/target/release/viora_core.dll
-dotnet run --file native/windows/tests/VerifyResume.cs
+dotnet run --file native/windows/tests/VerifyResume.cs -- native/core/target/release/viora_core.dll
 dotnet run --file native/windows/tests/VerifyShellLayout.cs
 dotnet run --file native/windows/tests/VerifyProviderDrafts.cs -- native/core/target/release/viora_core.dll
 ```
@@ -205,7 +205,7 @@ dotnet run --file native/windows/tests/VerifyAudioTracks.cs -- --window $app
 
 ## 续播边界
 
-- 同一文件再次由用户选择，已有正进度时可选「继续播放」「从头播放」或「取消」。取消不换源。先收到实际 Playing 才保存，打开失败不能擦掉旧记录。播放中每 15 秒、暂停、J/L 跳转、换源和正常关闭时保存；退出窗口会等待排队写入。突然断电或强制结束仍可能丢失最近一次落盘后的进度。
+- 同一文件再次由用户选择，已有正进度时可选「继续播放」「从头播放」或「取消」。取消不换源。先收到实际 Playing 才保存，打开失败不能擦掉旧记录。播放中每 2 秒、暂停、跳转确认、换源和正常关闭时保存；退出窗口会等待排队写入。突然断电或强制结束仍可能丢失最近一次落盘后的进度。
 - 每次打开都生成独立会话。播放器、计时器的旧回调不能覆盖新状态；自动采样的 0 不清进度。明确从头开始、J 键跳回 0 或正常播完才清记录。系统进度条的 0 采样没有明确用户来源，若要清记录请用「从头播放」。
 - 仅使用 `%LOCALAPPDATA%\Viora.Native.Windows\Resume\v1`，每个文件用路径、大小、修改时间的 SHA-256 作键，内容仅为十进制毫秒。断点文件不含片名或原始路径；摘要不等于加密。改名或改动元数据一般会产生新键，旧记录可在关闭原生预览后清理。相同路径、大小、修改时间的替换文件无法区分。
 - 本地写入依次执行，先刷新同目录临时文件再替换；写前检查记录自读取以来是否已变化。损坏记录不覆盖；锁冲突或写盘失败在当前窗口提示。未接入跨设备合并，也不保证磁盘无法写入时的退出保存。

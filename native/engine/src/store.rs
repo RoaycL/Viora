@@ -81,6 +81,14 @@ const SCHEMA: &[&str] = &[
         progress_ms INTEGER,
         added_ms INTEGER NOT NULL
     )",
+    // 8: identify the most recent index request even across concurrent connections.
+    "ALTER TABLE index_accounts ADD COLUMN sync_id INTEGER",
+    // 9: local resume survives an ACK. Existing Flutter stops are still pending.
+    "ALTER TABLE pending_reports ADD COLUMN revision TEXT NOT NULL DEFAULT '';
+     UPDATE pending_reports SET revision='legacy-' || hex(randomblob(16));
+     ALTER TABLE pending_reports ADD COLUMN duration_ms INTEGER;
+     ALTER TABLE pending_reports ADD COLUMN ended INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE play_history ADD COLUMN resume_ms INTEGER",
 ];
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -211,12 +219,13 @@ pub(crate) fn parse_lines(v: &Value) -> Vec<ServerLine> {
 #[derive(uniffi::Object)]
 pub struct Store {
     db: Mutex<Connection>,
+    pub(crate) downloads: Mutex<std::sync::Weak<crate::downloads::Downloads>>,
 }
 
 impl Store {
     fn open_connection(db: Connection) -> Result<Arc<Self>, Error> {
         db.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=3000;",
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=3000;",
         )
         .map_err(storage)?;
         let version: i64 = db
@@ -225,7 +234,9 @@ impl Store {
         let known = SCHEMA.len() as i64;
         if version > known {
             // Written by a newer Viora: don't touch it.
-            return Err(Error::Storage(String::new()));
+            return Err(Error::Storage(format!(
+                "store.open: database schema {version} is newer than supported version {known}"
+            )));
         }
         for (i, step) in SCHEMA.iter().enumerate().skip(version as usize) {
             db.execute_batch(&format!(
@@ -234,7 +245,10 @@ impl Store {
             ))
             .map_err(storage)?;
         }
-        Ok(Arc::new(Self { db: Mutex::new(db) }))
+        Ok(Arc::new(Self {
+            db: Mutex::new(db),
+            downloads: Mutex::default(),
+        }))
     }
 
     pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -320,7 +334,7 @@ impl Store {
         Ok(())
     }
 
-    fn trim_history(db: &Connection) -> rusqlite::Result<()> {
+    pub(crate) fn trim_history(db: &Connection) -> rusqlite::Result<()> {
         db.execute(
             "DELETE FROM play_history WHERE rowid NOT IN
              (SELECT rowid FROM play_history ORDER BY played_at_ms DESC LIMIT ?1)",
@@ -330,15 +344,18 @@ impl Store {
     }
 
     fn insert_report(db: &Connection, r: &PendingReport, replace: bool) -> rusqlite::Result<usize> {
-        let verb = if replace {
-            "INSERT OR REPLACE"
+        let conflict = if replace {
+            "DO UPDATE SET server_id=excluded.server_id, source_id=excluded.source_id,
+             position_ms=excluded.position_ms, at_ms=excluded.at_ms, play_session_id=excluded.play_session_id,
+             revision=excluded.revision
+             WHERE pending_reports.revision LIKE 'legacy-%' AND excluded.at_ms >= pending_reports.at_ms"
         } else {
-            "INSERT OR IGNORE"
+            "DO NOTHING"
         };
         db.execute(
             &format!(
-                "{verb} INTO pending_reports (account, item_id, server_id, source_id, position_ms, at_ms, play_session_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+                "INSERT INTO pending_reports (account, item_id, server_id, source_id, position_ms, at_ms, play_session_id, revision)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'legacy-' || hex(randomblob(16))) ON CONFLICT(account, item_id) {conflict}"
             ),
             params![r.account, r.item_id, r.server_id, r.source_id, r.position_ms, r.at_ms, r.play_session_id],
         )
@@ -408,8 +425,10 @@ impl Store {
                 .map_err(storage)?;
             let all = stmt.query_map([], |r| r.get(0)).map_err(storage)?;
             let listed: HashSet<&String> = ids.iter().collect();
-            all.filter_map(Result::ok)
-                .filter(|id: &String| !listed.contains(id))
+            all.collect::<Result<Vec<String>, _>>()
+                .map_err(storage)?
+                .into_iter()
+                .filter(|id| !listed.contains(id))
                 .collect()
         };
         for (i, id) in ids.iter().chain(&rest).enumerate() {
@@ -460,24 +479,22 @@ impl Store {
         if let Some(id) = existing.filter(|s| !s.is_empty()) {
             return Ok(id);
         }
-        let id = crate::net::random_hex(2);
-        db.execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES ('device_id', ?1)",
-            [&id],
+        // Another connection may have initialized it after the read.
+        db.query_row(
+            "INSERT INTO settings (key, value) VALUES ('device_id', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = COALESCE(NULLIF(value, ''), excluded.value)
+             RETURNING value",
+            [crate::net::random_hex(2)],
+            |r| r.get(0),
         )
-        .map_err(storage)?;
-        Ok(id)
+        .map_err(storage)
     }
 
     /// Local last-played time, for servers whose resume list has none.
     pub fn record_played(&self, account: String, item_id: String, at_ms: i64) -> Result<(), Error> {
         let mut db = self.conn();
         let tx = db.transaction().map_err(storage)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO play_history (account, item_id, played_at_ms) VALUES (?1, ?2, ?3)",
-            params![account, item_id, at_ms],
-        )
-        .map_err(storage)?;
+        Self::insert_play_time(&tx, &account, &item_id, at_ms).map_err(storage)?;
         Self::trim_history(&tx).map_err(storage)?;
         tx.commit().map_err(storage)
     }
@@ -503,7 +520,7 @@ impl Store {
     pub fn remove_pending_report(&self, account: String, item_id: String) -> Result<(), Error> {
         self.conn()
             .execute(
-                "DELETE FROM pending_reports WHERE account = ?1 AND item_id = ?2",
+                "DELETE FROM pending_reports WHERE account = ?1 AND item_id = ?2 AND revision LIKE 'legacy-%'",
                 params![account, item_id],
             )
             .map(drop)
@@ -543,12 +560,31 @@ impl Store {
         contents: String,
         vault: HashMap<String, String>,
     ) -> Result<ImportSummary, Error> {
-        let prefs =
-            crate::legacy::read_prefs(&contents).ok_or(Error::InvalidResponse(String::new()))?;
-        let config: Value = prefs
-            .get("viora.config.v1")
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or(Value::Null);
+        let invalid = |section: &str| {
+            Error::InvalidResponse(format!(
+                "import_flutter_prefs: malformed {section}, no changes saved"
+            ))
+        };
+        let prefs = crate::legacy::read_prefs(&contents).ok_or_else(|| invalid("preferences"))?;
+        // A missing section is normal. A present but damaged section must not
+        // be marked imported by the host, or the next startup cannot retry.
+        let section = |key: &str, valid: fn(&Value) -> bool| -> Result<Option<Value>, Error> {
+            prefs
+                .get(key)
+                .map(|encoded| {
+                    serde_json::from_str(encoded)
+                        .ok()
+                        .filter(valid)
+                        .ok_or_else(|| invalid(key))
+                })
+                .transpose()
+        };
+        let config = section("viora.config.v1", Value::is_object)?.unwrap_or(Value::Null);
+        if config.get("servers").is_some_and(|v| !v.is_array()) {
+            return Err(invalid("viora.config.v1.servers"));
+        }
+        let history = section("viora.playHistory.v1", Value::is_object)?;
+        let pending = section("viora.pendingPlayReports.v1", Value::is_array)?;
         let mut summary = ImportSummary {
             servers_added: 0,
             servers_skipped: 0,
@@ -582,10 +618,7 @@ impl Store {
                 )
                 .map_err(storage)? as u32;
         }
-        if let Some(Value::Object(times)) = prefs
-            .get("viora.playHistory.v1")
-            .and_then(|s| serde_json::from_str(s).ok())
-        {
+        if let Some(Value::Object(times)) = history {
             for (key, ms) in times {
                 let (Some(rest), Some(ms)) = (key.strip_prefix("v2/"), ms.as_i64()) else {
                     continue;
@@ -598,10 +631,7 @@ impl Store {
             }
             Self::trim_history(&tx).map_err(storage)?;
         }
-        if let Some(Value::Array(list)) = prefs
-            .get("viora.pendingPlayReports.v1")
-            .and_then(|s| serde_json::from_str(s).ok())
-        {
+        if let Some(Value::Array(list)) = pending {
             for r in list.iter().filter_map(crate::legacy::pending_report) {
                 summary.pending_reports +=
                     Self::insert_report(&tx, &r, false).map_err(storage)? as u32;

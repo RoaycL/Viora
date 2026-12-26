@@ -341,3 +341,62 @@ fn newer_schema_is_left_alone() {
     drop(db);
     assert!(Store::open(path).is_err());
 }
+
+#[test]
+fn v7_index_survives_upgrade_and_remains_writable() {
+    let path = temp_db("index_upgrade");
+    let bind = HashMap::from([("s".to_owned(), "a".to_owned())]);
+    let store = Store::open(path.clone()).unwrap();
+    store.bind_index_accounts(bind.clone()).unwrap();
+    drop(store);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "ALTER TABLE index_accounts DROP COLUMN sync_id;
+        ALTER TABLE pending_reports DROP COLUMN revision;
+        ALTER TABLE pending_reports DROP COLUMN duration_ms;
+        ALTER TABLE pending_reports DROP COLUMN ended;
+        ALTER TABLE play_history DROP COLUMN resume_ms;
+        UPDATE index_accounts SET full_ms=42,synced_ms=50;
+        PRAGMA user_version=7;",
+    )
+    .unwrap();
+    drop(db);
+    let store = Store::open(path.clone()).unwrap();
+    store.bind_index_accounts(bind).unwrap();
+    assert_eq!(store.index_synced_at("s".into()).unwrap(), Some(50));
+    assert!(viora_engine::index::replace_for_test(&store, "s", "a", &[]));
+    assert_eq!(
+        Store::open(path)
+            .unwrap()
+            .index_synced_at("s".into())
+            .unwrap(),
+        Some(1)
+    );
+}
+
+#[test]
+fn truncated_import_is_retryable_without_committing_one_good_section() {
+    let store = Store::in_memory().unwrap();
+    let broken = json!({
+        "flutter.viora.config.v1": legacy_config(),
+        "flutter.viora.playHistory.v1": "{"
+    });
+    let err = store
+        .import_flutter_prefs(broken.to_string(), HashMap::new())
+        .unwrap_err();
+    assert!(err.to_string().contains("playHistory"));
+    assert!(store.servers().unwrap().is_empty());
+    let config = json!({"flutter.viora.config.v1": legacy_config()});
+    let summary = store
+        .import_flutter_prefs(config.to_string(), HashMap::new())
+        .unwrap();
+    assert_eq!(summary.servers_added, 2);
+}
+
+#[test]
+fn late_local_play_time_cannot_reorder_newer_history() {
+    let store = Store::in_memory().unwrap();
+    store.record_played("a".into(), "m".into(), 50).unwrap();
+    store.record_played("a".into(), "m".into(), 10).unwrap();
+    assert_eq!(store.last_played("a".into(), "m".into()).unwrap(), Some(50));
+}

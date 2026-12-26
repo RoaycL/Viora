@@ -1,6 +1,5 @@
 //! Engine log lines go to the host's logger (Logcat, the Windows log file).
-//! Lines name the provider, method, path (never the query, which holds
-//! tokens) and duration, so a failure can be traced from the log alone.
+//! Log the operation, stage and error category without request URLs or headers.
 use std::sync::{Arc, RwLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]

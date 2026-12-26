@@ -508,9 +508,10 @@ async fn reports_send_ticks_and_surface_unconfirmed_stops() {
             .report(ReportKind::Progress, &src, -1, None, false)
             .await
             .unwrap_err(),
-        Error::InvalidResponse(_)
+        Error::InvalidArgument(ref why) if why.contains("position_ms")
     ));
     let log = log.lock().unwrap();
+    assert_eq!(log.len(), 3, "invalid position must be rejected before I/O");
     let bodies: Vec<Value> = log
         .iter()
         .map(|s| serde_json::from_str(&s.body).unwrap())

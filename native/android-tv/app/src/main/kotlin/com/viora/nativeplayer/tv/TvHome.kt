@@ -373,7 +373,7 @@ internal class HomePage(app: EngineTvActivity) : TvPage(app) {
             if (!browser.options.preload) return@launch
             quietly {
                 val best = browser.ranked(browser.sourcesOf(o.serverId, o.item), o.serverId).firstOrNull() ?: return@quietly
-                browser.preload(app.applicationContext, best, o.item.userData?.positionMs ?: 0L)
+                browser.preload(app.applicationContext, best, browser.resumePosition(best))
             }
         }
     }

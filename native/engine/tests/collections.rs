@@ -158,3 +158,38 @@ async fn plex_search_reads_every_section_by_title() {
     assert_eq!(query(&seen[1].target, "title").as_deref(), Some("o"));
     assert_eq!(query(&seen[2].target, "type").as_deref(), Some("2"));
 }
+
+#[tokio::test]
+async fn favorites_cannot_accept_more_items_than_the_reported_total() {
+    let (base, _) = serve(Box::new(|_| {
+        (
+            200,
+            json!({
+                "Items": [item("a"), item("b")], "TotalRecordCount": 1
+            })
+            .to_string(),
+        )
+    }));
+    assert!(matches!(
+        emby(base).await.favorites().await,
+        Err(viora_engine::Error::InvalidResponse(_))
+    ));
+}
+
+#[tokio::test]
+async fn favorites_without_a_total_still_follow_short_pages_to_empty() {
+    let (base, requests) = serve(Box::new(|s| {
+        let rows = match query(&s.target, "StartIndex").as_deref() {
+            Some("0") => vec![item("a")],
+            Some("1") => vec![item("b")],
+            _ => vec![],
+        };
+        (200, json!({"Items": rows}).to_string())
+    }));
+    let items = emby(base).await.favorites().await.unwrap();
+    assert_eq!(
+        items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    assert_eq!(requests.lock().unwrap().len(), 3);
+}

@@ -98,4 +98,32 @@ class ResumeRulesTest {
         session.stop(10_000)
         assertEquals(listOf(0L), writes)
     }
+
+    @Test fun repeatedCheckpointsAndUnknownFinalPositionCannotLoseOrDuplicateWrites() {
+        val writes = mutableListOf<Long>()
+        val session = ResumeSession(42_000) { writes.add(it) }
+        session.playing()
+        repeat(5) { session.sample(42_000) }
+        session.seek(1_234)
+        session.sample(1_234)
+        session.stop(Long.MIN_VALUE)
+        session.seek(0)
+        session.sample(42_500)
+        assertEquals(listOf(1_234L), writes)
+        assertEquals(1_234L, session.positionMs)
+    }
+
+    @Test fun completedVideoOnlyResumesSavingAfterASeekAndPlayback() {
+        val writes = mutableListOf<Long>()
+        val session = ResumeSession(9_000) { writes.add(it) }
+        session.playing()
+        session.ended()
+        session.playing()
+        session.sample(9_999)
+        session.seek(0)
+        session.sample(9_999)
+        session.playing()
+        session.stop(2_345)
+        assertEquals(listOf(0L, 2_345L), writes)
+    }
 }

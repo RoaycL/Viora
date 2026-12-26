@@ -27,7 +27,7 @@ enum Client {
 impl Client {
     fn name(&self) -> &'static str {
         match self {
-            Client::Emby(_) => "emby",
+            Client::Emby(c) => c.provider(),
             Client::Plex(_) => "plex",
             Client::Fnos(_) => "fnos",
         }
@@ -52,7 +52,13 @@ macro_rules! dispatch {
 fn traced<T>(provider: &str, op: &str, result: Result<T, Error>) -> Result<T, Error> {
     result.map_err(|e| {
         let e = e.context(&format!("{provider}.{op}"));
-        log::emit(Level::Warn, &e.to_string());
+        log::emit(
+            Level::Warn,
+            &format!(
+                "operation={op} provider={provider} outcome=failed errorCode={}",
+                e.code()
+            ),
+        );
         e
     })
 }
@@ -101,9 +107,57 @@ fn limit_arg(limit: i32) -> Result<(), Error> {
 #[derive(uniffi::Object)]
 pub struct ServerAccount {
     client: RwLock<Client>,
+    kind: ServerKind,
+    username: String,
 }
 
 impl ServerAccount {
+    fn verify_owner(&self, client: &Client, server: &str, scope: &str) -> Result<(), Error> {
+        let user = match client {
+            Client::Emby(c) => c.session().map(|s| s.user_id.clone()),
+            Client::Plex(c) => c.session().map(|s| s.user_id.clone()),
+            Client::Fnos(c) => c.session().map(|s| s.user_id),
+        };
+        if user.is_none() {
+            return Err(Error::NotSignedIn(
+                "playback requires a signed-in account".into(),
+            ));
+        }
+        if crate::store::account_scope(server.into(), self.kind, self.username.clone(), user)
+            != scope
+        {
+            return Err(Error::InvalidArgument(
+                "playback account_scope does not match the signed-in account".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn playback_owner(&self, server: &str, scope: &str) -> Result<(), Error> {
+        let client = self
+            .client
+            .try_read()
+            .map_err(|_| Error::Cancelled("account is changing".into()))?;
+        self.verify_owner(&client, server, scope)
+    }
+
+    // Hold the same client read guard through validation and delivery. A login
+    // cannot redirect an already queued stop to the new account.
+    pub(crate) async fn deliver(&self, event: &crate::playback::Delivery<'_>) -> Result<(), Error> {
+        let client = self.client.read().await;
+        self.verify_owner(&client, event.server, event.scope)?;
+        if let Client::Fnos(c) = &*client {
+            if event.replay {
+                return traced(
+                    "fnos",
+                    "replay",
+                    c.record_saved(event.source, event.position_ms).await,
+                );
+            }
+        }
+        dispatch!(&*client, "report", c => c.report(event.kind, event.source, event.position_ms, event.session, event.paused).await)
+    }
+
     /// Key for kids-mode memory of series ratings (one per account object).
     fn scope(&self) -> String {
         format!("{:p}", self)
@@ -130,7 +184,7 @@ impl ServerAccount {
     ) -> Result<Option<Vec<MediaItem>>, Error> {
         match &*self.client.read().await {
             Client::Emby(c) => traced(
-                "emby",
+                c.provider(),
                 "changed_since",
                 c.changed_since(since_ms).await.map(Some),
             ),
@@ -169,6 +223,8 @@ impl ServerAccount {
         };
         Ok(Arc::new(Self {
             client: RwLock::new(client),
+            kind,
+            username,
         }))
     }
 
@@ -243,13 +299,13 @@ impl ServerAccount {
 
     /// Every favorite, complete or an error. Plex servers have none (empty).
     pub async fn favorites(&self) -> Result<Vec<MediaItem>, Error> {
-        let result = match &*self.client.read().await {
+        let client = self.client.read().await;
+        let result = match &*client {
             Client::Emby(c) => c.favorites().await,
             Client::Plex(_) => Ok(vec![]),
             Client::Fnos(c) => c.favorites().await,
         };
-        let name = self.client.read().await.name();
-        traced(name, "favorites", result).map(|v| self.kids(v))
+        traced(client.name(), "favorites", result).map(|v| self.kids(v))
     }
 
     /// Films and series the server itself finds by name: for what the local
@@ -377,6 +433,7 @@ impl ServerAccount {
         play_session_id: Option<String>,
     ) -> Result<PlaybackRequest, Error> {
         id_arg("source.id", &source.id)?;
+        id_arg("source.item_id", &source.item_id)?;
         dispatch!(&*self.client.read().await, "stream_request", c => c.stream_request(&source, play_session_id.as_deref()))
     }
 
@@ -391,10 +448,16 @@ impl ServerAccount {
         start_ms: i64,
     ) -> Result<PlaybackRequest, Error> {
         id_arg("source.id", &source.id)?;
-        if start_ms < 0 || max_bitrate.is_some_and(|b| b <= 0) {
-            return Err(Error::InvalidArgument(format!(
-                "start_ms {start_ms} and max_bitrate {max_bitrate:?} must be positive"
-            )));
+        id_arg("source.item_id", &source.item_id)?;
+        if start_ms < 0 {
+            return Err(Error::InvalidArgument(
+                "transcode_request: start_ms must be >= 0".into(),
+            ));
+        }
+        if max_bitrate.is_some_and(|b| b <= 0) {
+            return Err(Error::InvalidArgument(
+                "transcode_request: max_bitrate must be > 0 or omitted".into(),
+            ));
         }
         let client = self.client.read().await;
         let result = match &*client {
@@ -521,12 +584,12 @@ impl ServerAccount {
                 "language {language:?} is not a three-letter code"
             )));
         }
-        let result = match &*self.client.read().await {
+        let client = self.client.read().await;
+        let result = match &*client {
             Client::Emby(c) => c.search_subtitles(&item_id, &language).await,
             Client::Plex(_) | Client::Fnos(_) => Ok(vec![]),
         };
-        let name = self.client.read().await.name();
-        traced(name, "search_subtitles", result)
+        traced(client.name(), "search_subtitles", result)
     }
 
     /// The server downloads it next to the video; reload playback info to see it.
@@ -537,14 +600,14 @@ impl ServerAccount {
     ) -> Result<(), Error> {
         id_arg("item_id", &item_id)?;
         id_arg("subtitle_id", &subtitle_id)?;
-        let result = match &*self.client.read().await {
+        let client = self.client.read().await;
+        let result = match &*client {
             Client::Emby(c) => c.download_subtitle(&item_id, &subtitle_id).await,
             Client::Plex(_) | Client::Fnos(_) => Err(Error::Unsupported(
                 "this server can't fetch subtitles itself".into(),
             )),
         };
-        let name = self.client.read().await.name();
-        traced(name, "download_subtitle", result)
+        traced(client.name(), "download_subtitle", result)
     }
 
     /// `download_subtitle`, then the new external stream of `source` once the
@@ -586,15 +649,15 @@ impl ServerAccount {
     /// Plex servers have no favorites: `Unsupported`.
     pub async fn set_favorite(&self, item_id: String, favorite: bool) -> Result<(), Error> {
         id_arg("item_id", &item_id)?;
-        let result = match &*self.client.read().await {
+        let client = self.client.read().await;
+        let result = match &*client {
             Client::Emby(c) => c.set_favorite(&item_id, favorite).await,
             Client::Plex(_) => Err(Error::Unsupported(
                 "Plex has no favorites; hide the button for Plex".into(),
             )),
             Client::Fnos(c) => c.set_favorite(&item_id, favorite).await,
         };
-        let name = self.client.read().await.name();
-        traced(name, "set_favorite", result)
+        traced(client.name(), "set_favorite", result)
     }
 }
 

@@ -452,7 +452,7 @@ internal class ServerFormPage(app: EngineTvActivity, private val id: String?) : 
             addView(kindLogo(app, k, 64), linear(64, 64))
             addView(app.text(20, value = kindName(k)), linear(top = 14))
         }, FILL, FILL)
-        val usable = id == null || k == kind
+        val usable = this@ServerFormPage.id == null || k == kind
         alpha = if (usable) 1f else 0.4f
         isFocusable = usable
         paint = { focused -> background = Tv.round(if (k == kind) 0xFF34363D.toInt() else if (focused) 0xFF2B2D35.toInt() else 0xFF16181E.toInt(), 16f, if (k == kind) 2 else 1, if (k == kind) 0xB3FFFFFF.toInt() else Tv.LINE) }

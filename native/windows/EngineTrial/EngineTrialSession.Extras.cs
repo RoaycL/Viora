@@ -29,7 +29,7 @@ internal sealed partial class EngineTrialSession
     /// <summary>The server's subtitle plugins and the online sources, asked at once; the server's come first.</summary>
     public async Task<FoundSubtitles> FindSubtitles(TrialPlayback playback, SubtitleLanguage language)
     {
-        var account = playback.Offline ? null : Account;
+        var account = playback.Offline ? null : Owner(playback);
         var denied = false;
         async Task<RemoteSubtitle[]> Server()
         {
@@ -48,7 +48,7 @@ internal sealed partial class EngineTrialSession
         static string? Times(long? n) => n is { } count ? $"{count} 次下载" : null;
         var found = (await asked).Take(SubtitlesPerSource).Select(r => new FoundSubtitle(
                 Line(r.Name, r.Provider.Length == 0 ? "服务器" : $"服务器 · {r.Provider}", r.Format?.ToUpperInvariant(), Times(r.Downloads)),
-                _ => FromServer(account!, playback.Source, r.Id)))
+                _ => FromServer(playback, r.Id)))
             .Concat(online.Subtitles.Select(o => new FoundSubtitle(
                 Line(o.Name, o.Provider, o.Language, o.Format?.ToUpperInvariant(), Times(o.Downloads)),
                 async dir => await DownloadSubtitle(o, dir))));
@@ -56,9 +56,11 @@ internal sealed partial class EngineTrialSession
     }
 
     /// <summary>The server fetches it and keeps it next to the video, then it plays like its other subtitles.</summary>
-    private async Task<string?> FromServer(ServerAccount account, MediaSource source, string id)
+    private async Task<string?> FromServer(TrialPlayback playback, string id)
     {
+        var account = Owner(playback);
+        var source = playback.Source;
         if (await account.FetchSubtitle(source, id) is not { } stream || await account.SubtitleRequest(source, stream) is not { } sub) return null;
-        return await PlayerSubtitleUrl(new ServerSubtitle(sub.Url, sub.Headers.ToDictionary(h => h.Name, h => h.Value), stream.Language, stream.Title ?? "", false));
+        return await playback.Session!.Address(sub.Url, sub.Headers.ToDictionary(h => h.Name, h => h.Value));
     }
 }

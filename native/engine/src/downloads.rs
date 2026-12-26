@@ -6,14 +6,13 @@
 //! download. The list lives in SQLite; the stream address (which may carry
 //! a token) is only held in memory, so after a restart the host passes it
 //! again to resume.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rusqlite::OptionalExtension;
-use tokio::sync::Notify;
+use tokio::sync::oneshot;
 
 use crate::log::{self, Level};
 use crate::models::{ItemKind, MediaItem, MediaSource, PlaybackRequest};
@@ -47,14 +46,21 @@ impl DownloadState {
         }
     }
 
-    fn parse(s: &str) -> Self {
-        match s {
+    fn parse(s: &str) -> rusqlite::Result<Self> {
+        Ok(match s {
             "queued" => Self::Queued,
             "downloading" => Self::Downloading,
             "done" => Self::Done,
             "failed" => Self::Failed,
-            _ => Self::Paused,
-        }
+            "paused" => Self::Paused,
+            _ => {
+                return Err(rusqlite::Error::FromSqlConversionFailure(
+                    6,
+                    rusqlite::types::Type::Text,
+                    "unknown download state".into(),
+                ))
+            }
+        })
     }
 }
 
@@ -90,44 +96,37 @@ pub trait DownloadListener: Send + Sync {
 /// `剧名 S1E2 标题 [条目 ID].扩展名`, without characters file systems refuse.
 #[uniffi::export]
 pub fn download_file_name(item: MediaItem, source: MediaSource) -> String {
+    file_name(&item, &source)
+}
+
+fn file_name(item: &MediaItem, source: &MediaSource) -> String {
     let ext = source
         .container
         .split(',')
         .next()
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
+        .map(str::trim)
+        .filter(|s| (1..=16).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .unwrap_or("mkv");
     let mut parts = Vec::new();
     if item.kind == ItemKind::Episode {
-        if let Some(s) = &item.series_name {
-            parts.push(s.clone());
-        }
+        parts.extend(item.series_name.clone());
         if let (Some(s), Some(e)) = (item.season_number, item.episode_number) {
             parts.push(format!("S{s}E{e}"));
         }
     }
     parts.push(item.name.clone());
-    let joined: String = parts
-        .join(" ")
-        .chars()
-        .map(|c| {
-            if "\\/:*?\"<>|".contains(c) || (c as u32) < 0x20 {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    let safe = joined.split_whitespace().collect::<Vec<_>>().join(" ");
-    let short: String = if safe.chars().count() > 80 {
-        safe.chars().take(80).collect::<String>().trim().to_owned()
-    } else {
-        safe
+    // Both title and ID come from the server. Keep space for the ID,
+    // collision suffix and ".part" on byte-limited filesystems.
+    let clean = |text: &str, max: usize| {
+        let safe = text.replace(|c: char| c.is_control() || "\\/:*?\"<>|".contains(c), " ");
+        let safe = safe.split_whitespace().collect::<Vec<_>>().join(" ");
+        safe[..safe.floor_char_boundary(max)].trim().to_string()
     };
+    let id = clean(&item.id, 64);
+    let title = clean(&parts.join(" "), 208 - id.len());
     format!(
-        "{short} [{}].{}",
-        item.id,
-        if ext.is_empty() { "mkv" } else { &ext }
+        "{} [{id}].{ext}",
+        title.chars().take(80).collect::<String>().trim()
     )
 }
 
@@ -135,14 +134,113 @@ fn part(path: &str) -> PathBuf {
     PathBuf::from(format!("{path}.part"))
 }
 
-fn file_len(path: &Path) -> i64 {
-    std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0)
+fn file_len(path: &Path) -> Result<i64, Error> {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => {
+            i64::try_from(m.len()).map_err(|_| Error::Storage("download exceeds i64".into()))
+        }
+        Ok(_) => Err(Error::Storage("expected a regular download file".into())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(Error::Storage(format!("download metadata: {e}"))),
+    }
+}
+
+/// Validate the single open-ended Range *before* opening the part file.
+/// A partial response's Content-Length counts the suffix, not the file.
+fn download_span(
+    response: &reqwest::Response,
+    from: i64,
+    expected: Option<i64>,
+) -> Result<(i64, Option<i64>), String> {
+    let status = response.status().as_u16();
+    let expected = expected.filter(|&n| n > 0);
+    let invalid = || {
+        format!(
+            "HTTP {status} 下载范围或长度不符（请求起点 {from}，预期总长 {}）",
+            expected.map_or_else(|| "未知".to_string(), |n| n.to_string())
+        )
+    };
+    let start = match status {
+        200 => 0,
+        206 if from > 0 => from,
+        _ => return Err(format!("服务器未返回所需的文件（HTTP {status}）")),
+    };
+    let mut ranges = response.headers().get_all("content-range").iter();
+    let length = response
+        .content_length()
+        .map(|n| i64::try_from(n).map_err(|_| invalid()))
+        .transpose()?;
+    let total = if let Some(range) = ranges.next() {
+        let (unit, range) = range
+            .to_str()
+            .ok()
+            .and_then(|v| v.split_once(' '))
+            .ok_or_else(invalid)?;
+        let (span, size) = range.split_once('/').ok_or_else(invalid)?;
+        let (first, last) = span.split_once('-').ok_or_else(invalid)?;
+        let number = |s: &str| {
+            s.bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| s.parse::<i64>().ok())
+                .flatten()
+                .ok_or_else(invalid)
+        };
+        let total = number(size)?;
+        if !unit.eq_ignore_ascii_case("bytes")
+            || ranges.next().is_some()
+            || number(first)? != start
+            || total <= start
+            || number(last)? != total - 1
+            || length.is_some_and(|len| len != total - start)
+        {
+            return Err(invalid());
+        }
+        Some(total)
+    } else if status == 206 {
+        return Err(invalid());
+    } else {
+        length
+    };
+    if total == Some(0) || expected.zip(total).is_some_and(|(a, b)| a != b) {
+        return Err(invalid());
+    }
+    let total = total.or(expected);
+    // Close-delimited HTTP/1.x cannot distinguish a truncated file from EOF.
+    if total.is_none()
+        && response.version() < reqwest::Version::HTTP_2
+        && !response
+            .headers()
+            .get("transfer-encoding")
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"chunked"))
+    {
+        return Err(format!("HTTP {status} 缺少可验证的下载长度"));
+    }
+    Ok((start, total))
+}
+
+fn validate_request(req: &PlaybackRequest) -> Result<(), Error> {
+    if !url::Url::parse(&req.url)
+        .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+    {
+        return Err(Error::InvalidAddress(
+            "download requires an HTTP(S) stream URL".into(),
+        ));
+    }
+    if req
+        .headers
+        .iter()
+        .any(|h| h.name.eq_ignore_ascii_case("range") || h.name.eq_ignore_ascii_case("if-range"))
+    {
+        return Err(Error::InvalidArgument(
+            "download manages Range and If-Range; omit both headers".into(),
+        ));
+    }
+    Ok(())
 }
 
 struct Active {
     id: String,
-    cancel: Arc<AtomicBool>,
-    wake: Arc<Notify>,
+    cancel: Option<oneshot::Sender<()>>,
     received: i64,
     total: Option<i64>,
 }
@@ -153,8 +251,6 @@ struct Inner {
     active: Option<Active>,
     hold: bool,
     pause_while_playing: bool,
-    /// The active download stopped to make way for playback.
-    yielding: bool,
     speed_limit: u32,
 }
 
@@ -172,7 +268,7 @@ impl Downloads {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn notify(&self) {
+    pub(crate) fn notify(&self) {
         let l = self
             .listener
             .lock()
@@ -197,7 +293,7 @@ impl Downloads {
             item: serde_json::from_str(&item).map_err(bad)?,
             source: serde_json::from_str(&source).map_err(bad)?,
             path: r.get("path")?,
-            state: DownloadState::parse(&state),
+            state: DownloadState::parse(&state)?,
             received: r.get("received")?,
             total: r.get("total")?,
             error: r.get("error")?,
@@ -214,34 +310,37 @@ impl Downloads {
             .prepare("SELECT * FROM downloads ORDER BY added_ms, id")
             .map_err(storage)?;
         let rows = stmt.query_map([], Self::row).map_err(storage)?;
-        // A row that no longer decodes is skipped, not fatal.
-        Ok(rows.filter_map(Result::ok).collect())
+        rows.collect::<Result<_, _>>().map_err(storage)
     }
 
-    fn get(&self, id: &str) -> Option<DownloadEntry> {
+    fn get(&self, id: &str) -> Result<Option<DownloadEntry>, Error> {
         self.store
             .conn()
             .query_row("SELECT * FROM downloads WHERE id = ?1", [id], Self::row)
             .optional()
-            .ok()
-            .flatten()
+            .map_err(storage)
     }
 
-    fn set_state(&self, id: &str, state: DownloadState, error: Option<&str>) {
-        let done = self.store.conn().execute(
-            "UPDATE downloads SET state = ?2, error = ?3 WHERE id = ?1",
-            rusqlite::params![id, state.key(), error],
-        );
-        if let Err(e) = done {
-            log::emit(Level::Warn, &format!("downloads: {e}"));
-        }
+    fn set_state(&self, id: &str, state: DownloadState) -> Result<(), Error> {
+        self.store
+            .conn()
+            .execute(
+                "UPDATE downloads SET state = ?2, error = NULL WHERE id = ?1 AND state != 'done'",
+                rusqlite::params![id, state.key()],
+            )
+            .map_err(storage)?;
+        Ok(())
     }
 
-    fn set_progress(&self, id: &str, received: i64, total: Option<i64>) {
-        let _ = self.store.conn().execute(
-            "UPDATE downloads SET received = ?2, total = ?3 WHERE id = ?1",
-            rusqlite::params![id, received, total],
-        );
+    fn set_progress(&self, id: &str, received: i64, total: Option<i64>) -> Result<(), Error> {
+        self.store
+            .conn()
+            .execute(
+                "UPDATE downloads SET received = ?2, total = ?3 WHERE id = ?1",
+                rusqlite::params![id, received, total],
+            )
+            .map_err(storage)?;
+        Ok(())
     }
 
     fn unique_path(&self, name: &str) -> Result<String, Error> {
@@ -249,11 +348,14 @@ impl Downloads {
             Some(i) if i > 0 => (&name[..i], &name[i..]),
             _ => (name, ""),
         };
-        let used: Vec<String> = self
-            .all()?
-            .into_iter()
-            .map(|e| e.path.to_lowercase())
-            .collect();
+        let used: HashSet<String> = {
+            let db = self.store.conn();
+            let mut stmt = db.prepare("SELECT path FROM downloads").map_err(storage)?;
+            let rows = stmt
+                .query_map([], |r| Ok(r.get::<_, String>(0)?.to_lowercase()))
+                .map_err(storage)?;
+            rows.collect::<Result<_, _>>().map_err(storage)?
+        };
         for n in 1.. {
             let file = if n == 1 {
                 format!("{base}{ext}")
@@ -272,91 +374,98 @@ impl Downloads {
         unreachable!()
     }
 
-    /// Starts the next queued download when nothing runs and no player holds us.
+    // Serialize claiming a row with pause/remove/add. Call the host only
+    // after releasing the lock: listeners can reenter the queue immediately.
     fn pump(self: &Arc<Self>) {
-        let next = {
-            let inner = self.lock();
-            if inner.active.is_some() || (inner.hold && inner.pause_while_playing) {
-                return;
-            }
-            drop(inner);
-            self.all().unwrap_or_default().into_iter().find(|e| {
-                self.get(&e.id)
-                    .is_some_and(|x| x.state == DownloadState::Queued)
-            })
-        };
-        let Some(entry) = next else { return };
+        if let Err(e) = self.start_next() {
+            log::emit(
+                Level::Error,
+                &format!("operation=download stage=claim outcome=error {e}"),
+            );
+        }
+        self.notify();
+    }
+
+    fn start_next(self: &Arc<Self>) -> Result<(), Error> {
         let mut inner = self.lock();
+        if inner.active.is_some() || (inner.hold && inner.pause_while_playing) {
+            return Ok(());
+        }
+        let Some(entry) = self
+            .store
+            .conn()
+            .query_row(
+                "SELECT * FROM downloads WHERE state = 'queued' ORDER BY added_ms, id LIMIT 1",
+                [],
+                Self::row,
+            )
+            .optional()
+            .map_err(storage)?
+        else {
+            return Ok(());
+        };
         let Some(request) = inner.requests.get(&entry.id).cloned() else {
-            drop(inner);
-            // Nothing to fetch it with since the restart: the host resumes it.
-            self.set_state(&entry.id, DownloadState::Paused, None);
-            self.notify();
-            return self.pump();
+            self.set_state(&entry.id, DownloadState::Paused)?;
+            return Err(Error::InvalidArgument(
+                "missing stream request; resume the download".into(),
+            ));
         };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let cancel = Arc::new(AtomicBool::new(false));
-        let wake = Arc::new(Notify::new());
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|_| Error::InvalidArgument("downloads require a Tokio runtime".into()))?;
+        self.set_state(&entry.id, DownloadState::Downloading)?;
+        let (tx, rx) = oneshot::channel();
         inner.active = Some(Active {
             id: entry.id.clone(),
-            cancel: cancel.clone(),
-            wake: wake.clone(),
+            cancel: Some(tx),
             received: entry.received,
             total: entry.total,
         });
-        drop(inner);
         let this = self.clone();
         handle.spawn(async move {
-            let result = this.run(&entry, &request, &cancel, &wake).await;
-            let yielding = {
-                let mut inner = this.lock();
-                inner.active = None;
-                std::mem::take(&mut inner.yielding)
+            let started = Instant::now();
+            // Cancellation must also interrupt DNS, headers and throttle sleeps.
+            let result = tokio::select! {
+                biased;
+                _ = rx => Err("已暂停".to_owned()),
+                r = this.run(&entry, &request) => r,
             };
-            match result {
-                Ok(()) => {}
-                Err(_) if cancel.load(Ordering::SeqCst) => {
-                    // Made way for playback: back in the queue. A user pause stays paused.
-                    if this
-                        .get(&entry.id)
-                        .is_some_and(|e| e.state == DownloadState::Downloading)
-                    {
-                        let state = if yielding {
-                            DownloadState::Queued
-                        } else {
-                            DownloadState::Paused
-                        };
-                        this.set_state(&entry.id, state, None);
-                    }
+            let error = {
+                let mut inner = this.lock();
+                let Some(active) = inner.active.take() else {
+                    return;
+                };
+                // A cancelled worker no longer owns the row. The user may
+                // already have removed it and added another with the same id.
+                if active.cancel.is_none() {
+                    None
+                } else if let Err(e) = result.and_then(|n| this.finish(&entry, n)) {
+                    let saved = this.save_active(&active, DownloadState::Failed, Some(&e));
+                    Some(match saved {
+                        Ok(()) => e,
+                        Err(db) => format!("{e} stage=save_error {db}"),
+                    })
+                } else {
+                    inner.requests.remove(&entry.id);
+                    None
                 }
-                Err(e) => {
-                    log::emit(Level::Warn, &format!("download {}: {e}", entry.item.id));
-                    if this
-                        .get(&entry.id)
-                        .is_some_and(|x| x.state == DownloadState::Downloading)
-                    {
-                        this.set_state(&entry.id, DownloadState::Failed, Some(&e));
-                    }
-                }
+            };
+            if let Some(e) = error {
+                log::emit(
+                    Level::Warn,
+                    &format!(
+                        "operation=download stage=transfer elapsedMs={} outcome=error {e}",
+                        started.elapsed().as_millis()
+                    ),
+                );
             }
-            this.notify();
             this.pump();
         });
+        Ok(())
     }
 
-    async fn run(
-        &self,
-        entry: &DownloadEntry,
-        request: &PlaybackRequest,
-        cancel: &AtomicBool,
-        wake: &Notify,
-    ) -> Result<(), String> {
-        self.set_state(&entry.id, DownloadState::Downloading, None);
-        self.notify();
+    async fn run(&self, entry: &DownloadEntry, request: &PlaybackRequest) -> Result<i64, String> {
         let part_path = part(&entry.path);
-        let mut start = file_len(&part_path);
+        let mut start = file_len(&part_path).map_err(|e| e.to_string())?;
         let get = |from: i64| {
             let mut req = self.http.get(&request.url);
             for h in &request.headers {
@@ -371,74 +480,64 @@ impl Downloads {
             r.map_err(|e| format!("连接失败：{}", e.without_url()))
         };
         let mut response = sent(get(start).await)?;
-        let mut status = response.status().as_u16();
-        // 416: the .part already holds everything (finished, not yet renamed)
-        // or no longer matches the server's file.
-        if status == 416 {
-            let full = response
-                .headers()
-                .get("content-range")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.rsplit('/').next())
-                .and_then(|n| n.trim().parse::<i64>().ok())
-                .or(entry.total);
-            if start > 0 && full == Some(start) {
-                return self.finish(entry, start);
-            }
+        // 416 never authenticates a local prefix, even if the sizes match.
+        if start > 0 && response.status() == 416 {
             start = 0;
             response = sent(get(0).await)?;
-            status = response.status().as_u16();
-            if status == 416 {
-                return Err("服务器拒绝了下载请求（416）".into());
-            }
         }
-        if status >= 400 {
-            return Err(format!("服务器返回 HTTP {status}"));
-        }
-        if (300..400).contains(&status) {
-            return Err(format!("服务器要求跳转（HTTP {status}），没有跟随"));
-        }
-        // No Range support (200 instead of 206): start over.
-        if start > 0 && status != 206 {
-            start = 0;
-        }
-        let total = response
-            .content_length()
-            .map(|l| start + l as i64)
-            .or(entry.total);
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(start > 0)
-            .truncate(start == 0)
-            .open(&part_path)
-            .map_err(|e| format!("无法写入文件：{e}"))?;
+        let (start, total) = download_span(&response, start, entry.total)?;
         let mut received = start;
-        self.set_progress(&entry.id, received, total);
+        let mut file = {
+            let mut inner = self.lock();
+            let active = inner
+                .active
+                .as_mut()
+                .filter(|a| a.cancel.is_some())
+                .ok_or("已暂停")?;
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(start > 0)
+                .truncate(start == 0)
+                .open(&part_path)
+                .map_err(|e| format!("无法写入文件：{e}"))?;
+            active.received = received;
+            active.total = total;
+            self.set_progress(&entry.id, received, total)
+                .map_err(|e| e.to_string())?;
+            file
+        };
         let mut last_notify = Instant::now();
         let mut last_save = Instant::now();
         let mut clock = Instant::now();
         let mut got: u64 = 0;
         let mut base_limit = self.lock().speed_limit;
-        loop {
-            let chunk = tokio::select! {
-                c = response.chunk() => c.map_err(|e| format!("连接中断：{}", e.without_url()))?,
-                () = wake.notified() => None,
-            };
-            if cancel.load(Ordering::SeqCst) {
-                let _ = std::io::Write::flush(&mut file);
-                self.set_progress(&entry.id, received, total);
-                return Err("已暂停".into());
-            }
-            let Some(chunk) = chunk else { break };
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| format!("连接中断：{}", e.without_url()))?
+        {
+            received = received
+                .checked_add(chunk.len() as i64)
+                .filter(|&n| total.is_none_or(|t| n <= t))
+                .ok_or("响应超出声明的下载长度")?;
             std::io::Write::write_all(&mut file, &chunk)
                 .map_err(|e| format!("写入文件失败：{e}"))?;
-            received += chunk.len() as i64;
-            if let Some(a) = self.lock().active.as_mut() {
-                a.received = received;
-                a.total = total;
-            }
-            let limit = self.lock().speed_limit;
+            let limit = {
+                let mut inner = self.lock();
+                let active = inner
+                    .active
+                    .as_mut()
+                    .filter(|a| a.cancel.is_some())
+                    .ok_or("已暂停")?;
+                active.received = received;
+                if last_save.elapsed().as_millis() > SAVE_EVERY_MS {
+                    last_save = Instant::now();
+                    self.set_progress(&entry.id, received, total)
+                        .map_err(|e| e.to_string())?;
+                }
+                inner.speed_limit
+            };
             // A new limit counts from now, not from bytes received at the old one.
             if limit != base_limit {
                 base_limit = limit;
@@ -447,9 +546,9 @@ impl Downloads {
             }
             if limit > 0 {
                 got += chunk.len() as u64;
-                let due = Duration::from_micros(got * 1_000_000 / (u64::from(limit) << 20));
+                let due = Duration::from_secs_f64(got as f64 / (u64::from(limit) << 20) as f64);
                 // Short sleeps so a pause, a player or a new limit takes effect at once.
-                while !cancel.load(Ordering::SeqCst) && self.lock().speed_limit == limit {
+                while self.lock().speed_limit == limit {
                     let ahead = due.saturating_sub(clock.elapsed());
                     if ahead <= Duration::from_millis(20) {
                         break;
@@ -461,23 +560,25 @@ impl Downloads {
                 last_notify = Instant::now();
                 self.notify();
             }
-            if last_save.elapsed().as_millis() > SAVE_EVERY_MS {
-                last_save = Instant::now();
-                self.set_progress(&entry.id, received, total);
-            }
         }
         std::io::Write::flush(&mut file).map_err(|e| format!("写入文件失败：{e}"))?;
-        drop(file);
-        self.set_progress(&entry.id, received, total);
-        if total.is_some_and(|t| received < t) {
-            return Err("连接中断，下载不完整".into());
+        if received <= 0 || total.is_some_and(|t| received != t) {
+            return Err(format!(
+                "下载不完整，收到 {received} 字节，预期 {} 字节",
+                total.unwrap_or(1)
+            ));
         }
-        self.finish(entry, received)
+        Ok(received)
     }
 
     /// `.part` becomes the real file.
     fn finish(&self, entry: &DownloadEntry, size: i64) -> Result<(), String> {
-        let _ = std::fs::remove_file(&entry.path);
+        if Path::new(&entry.path).exists() {
+            return Err("目标文件已存在，未覆盖".into());
+        }
+        if file_len(&part(&entry.path)).map_err(|e| e.to_string())? != size {
+            return Err("临时文件长度发生变化，未完成下载".into());
+        }
         std::fs::rename(part(&entry.path), &entry.path)
             .map_err(|e| format!("无法完成文件：{e}"))?;
         self.store
@@ -487,24 +588,49 @@ impl Downloads {
                 rusqlite::params![entry.id, size],
             )
             .map_err(|e| e.to_string())?;
-        self.lock().requests.remove(&entry.id);
         Ok(())
     }
 
-    fn stop_active(&self, id: Option<&str>, yielding: bool) {
+    fn update_hold(self: &Arc<Self>, playing: Option<bool>, pause: Option<bool>) {
         let mut inner = self.lock();
-        let hit = inner
-            .active
-            .as_ref()
-            .filter(|a| id.is_none_or(|i| a.id == i))
-            .map(|a| (a.cancel.clone(), a.wake.clone()));
-        if let Some((cancel, wake)) = hit {
-            if yielding {
-                inner.yielding = true;
+        inner.hold = playing.unwrap_or(inner.hold);
+        inner.pause_while_playing = pause.unwrap_or(inner.pause_while_playing);
+        if inner.hold && inner.pause_while_playing {
+            if let Some(a) = inner.active.as_mut() {
+                if let Err(e) = self.stop_active(a, DownloadState::Queued) {
+                    drop(inner);
+                    log::emit(
+                        Level::Error,
+                        &format!("operation=download stage=hold outcome=error {e}"),
+                    );
+                    return;
+                }
             }
-            cancel.store(true, Ordering::SeqCst);
-            wake.notify_one();
         }
+        drop(inner);
+        self.pump();
+    }
+
+    fn stop_active(&self, a: &mut Active, state: DownloadState) -> Result<(), Error> {
+        if a.cancel.is_none() {
+            return Ok(());
+        }
+        self.save_active(a, state, None)?;
+        drop(a.cancel.take()); // dropping the sole sender wakes the transfer
+        Ok(())
+    }
+
+    fn save_active(
+        &self,
+        a: &Active,
+        state: DownloadState,
+        error: Option<&str>,
+    ) -> Result<(), Error> {
+        self.store.conn().execute(
+            "UPDATE downloads SET state = ?2, received = ?3, total = ?4, error = ?5 WHERE id = ?1",
+            rusqlite::params![a.id, state.key(), a.received, a.total, error],
+        ).map_err(storage)?;
+        Ok(())
     }
 }
 
@@ -535,19 +661,27 @@ impl Downloads {
         });
         for e in this.all()? {
             if e.state == DownloadState::Done {
-                if !Path::new(&e.path).exists() {
-                    let _ = this
-                        .store
+                if !Path::new(&e.path)
+                    .try_exists()
+                    .map_err(|e| Error::Storage(format!("download metadata: {e}")))?
+                {
+                    this.store
                         .conn()
-                        .execute("DELETE FROM downloads WHERE id = ?1", [&e.id]);
+                        .execute("DELETE FROM downloads WHERE id = ?1", [&e.id])
+                        .map_err(storage)?;
                 }
             } else {
-                this.set_progress(&e.id, file_len(&part(&e.path)), e.total);
+                this.set_progress(&e.id, file_len(&part(&e.path))?, e.total)?;
                 if matches!(e.state, DownloadState::Queued | DownloadState::Downloading) {
-                    this.set_state(&e.id, DownloadState::Paused, None);
+                    this.set_state(&e.id, DownloadState::Paused)?;
                 }
             }
         }
+        *this
+            .store
+            .downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&this);
         Ok(this)
     }
 
@@ -557,9 +691,9 @@ impl Downloads {
 
     /// Every download, oldest first, with live progress for the running one.
     pub fn entries(&self) -> Result<Vec<DownloadEntry>, Error> {
-        let mut all = self.all()?;
         let inner = self.lock();
-        if let Some(a) = &inner.active {
+        let mut all = self.all()?;
+        if let Some(a) = inner.active.as_ref().filter(|a| a.cancel.is_some()) {
             if let Some(e) = all.iter_mut().find(|e| e.id == a.id) {
                 e.received = a.received;
                 e.total = a.total;
@@ -578,19 +712,47 @@ impl Downloads {
         source: MediaSource,
         request: PlaybackRequest,
     ) -> Result<DownloadEntry, Error> {
-        let id = format!("{account}/{}/{}", item.id, source.id);
-        if let Some(existing) = self.get(&id) {
-            if existing.state != DownloadState::Done {
-                self.clone().resume(id.clone(), request).await?;
-            }
-            return self
-                .get(&id)
-                .ok_or_else(|| Error::Storage("download vanished".into()));
+        if [&server_id, &account, &item.id, &source.id]
+            .iter()
+            .any(|id| id.trim().is_empty())
+            || source.item_id != item.id
+        {
+            return Err(Error::InvalidArgument(
+                "download needs a server, account, item and a source belonging to that item".into(),
+            ));
         }
-        let mut stored = source.clone();
+        validate_request(&request)?;
+        let id = format!("{account}/{}/{}", item.id, source.id);
+        let mut inner = self.lock();
+        if let Some(mut existing) = self.get(&id)? {
+            if existing.server_id != server_id
+                || existing.item.id != item.id
+                || existing.source.id != source.id
+                || existing.account != account
+            {
+                return Err(Error::InvalidArgument(
+                    "download ID belongs to another account, item or source".into(),
+                ));
+            }
+            if !matches!(
+                existing.state,
+                DownloadState::Done | DownloadState::Downloading
+            ) {
+                self.set_state(&id, DownloadState::Queued)?;
+                inner.requests.insert(id, request);
+                existing.state = DownloadState::Queued;
+                existing.error = None;
+                drop(inner);
+                self.start_next()?;
+                self.notify();
+            }
+            return Ok(existing);
+        }
+        let total = source.size.filter(|&s| s > 0);
+        let mut stored = source;
         // External subtitle addresses can carry tokens and don't work offline.
         stored.streams.retain(|s| !s.is_external);
-        let path = self.unique_path(&download_file_name(item.clone(), source.clone()))?;
+        let path = self.unique_path(&file_name(&item, &stored))?;
         let entry = DownloadEntry {
             id: id.clone(),
             server_id,
@@ -600,7 +762,7 @@ impl Downloads {
             path,
             state: DownloadState::Queued,
             received: 0,
-            total: source.size,
+            total,
             error: None,
             position_ms: 0,
             played: false,
@@ -629,21 +791,33 @@ impl Downloads {
                 ],
             )
             .map_err(storage)?;
-        self.lock().requests.insert(id, request);
+        inner.requests.insert(id, request);
+        drop(inner);
+        self.start_next()?;
         self.notify();
-        self.pump();
         Ok(entry)
     }
 
     pub fn pause(&self, id: String) {
-        if self
-            .get(&id)
-            .is_some_and(|e| e.state != DownloadState::Done)
-        {
-            self.set_state(&id, DownloadState::Paused, None);
-            self.stop_active(Some(&id), false);
-            self.notify();
+        let result = {
+            let mut inner = self.lock();
+            if let Some(a) = inner
+                .active
+                .as_mut()
+                .filter(|a| a.id == id && a.cancel.is_some())
+            {
+                self.stop_active(a, DownloadState::Paused)
+            } else {
+                self.set_state(&id, DownloadState::Paused)
+            }
+        };
+        if let Err(e) = result {
+            log::emit(
+                Level::Error,
+                &format!("operation=download stage=pause outcome=error {e}"),
+            );
         }
+        self.notify();
     }
 
     /// Queues it again with a fresh stream request.
@@ -652,39 +826,52 @@ impl Downloads {
         id: String,
         request: PlaybackRequest,
     ) -> Result<(), Error> {
-        let Some(e) = self.get(&id) else {
-            return Err(Error::InvalidArgument(format!("no download {id}")));
+        validate_request(&request)?;
+        let mut inner = self.lock();
+        let Some(e) = self.get(&id)? else {
+            return Err(Error::InvalidArgument(
+                "no such download; call add first".into(),
+            ));
         };
         if matches!(e.state, DownloadState::Done | DownloadState::Downloading) {
             return Ok(());
         }
-        self.lock().requests.insert(id.clone(), request);
-        self.set_state(&id, DownloadState::Queued, None);
+        self.set_state(&id, DownloadState::Queued)?;
+        inner.requests.insert(id, request);
+        drop(inner);
+        self.start_next()?;
         self.notify();
-        self.pump();
         Ok(())
     }
 
     /// Deletes the download and its files.
     pub fn remove(&self, id: String) -> Result<(), Error> {
-        self.stop_active(Some(&id), false);
-        let Some(e) = self.get(&id) else {
+        let mut inner = self.lock();
+        let Some(e) = self.get(&id)? else {
             return Ok(());
         };
         self.store
             .conn()
             .execute("DELETE FROM downloads WHERE id = ?1", [&id])
             .map_err(storage)?;
-        self.lock().requests.remove(&id);
-        for p in [PathBuf::from(&e.path), part(&e.path)] {
-            if p.exists() {
-                if let Err(err) = std::fs::remove_file(&p) {
-                    log::emit(Level::Warn, &format!("downloads: delete: {err}"));
-                }
-            }
+        if let Some(a) = inner.active.as_mut().filter(|a| a.id == id) {
+            drop(a.cancel.take());
         }
+        inner.requests.remove(&id);
+        let path = if e.state == DownloadState::Done {
+            PathBuf::from(e.path)
+        } else {
+            part(&e.path)
+        };
+        let result = match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(Error::Storage(format!("download file removal: {e}")))
+            }
+            _ => Ok(()),
+        };
+        drop(inner);
         self.notify();
-        Ok(())
+        result
     }
 
     /// The finished download of this item (this version when given) for
@@ -702,7 +889,9 @@ impl Downloads {
                 && e.account == account
                 && e.state == DownloadState::Done
                 && source_id.as_ref().is_none_or(|s| *s == e.source.id)
-                && Path::new(&e.path).exists()
+                && e.received > 0
+                && e.total == Some(e.received)
+                && file_len(Path::new(&e.path)) == Ok(e.received)
         })
     }
 
@@ -714,16 +903,11 @@ impl Downloads {
         account: String,
         source_id: Option<String>,
     ) -> Option<DownloadEntry> {
-        let all: Vec<DownloadEntry> = self
-            .entries()
+        self.entries()
             .ok()?
             .into_iter()
             .filter(|e| e.server_id == server_id && e.item.id == item_id && e.account == account)
-            .collect();
-        all.iter()
-            .find(|e| source_id.as_ref() == Some(&e.source.id))
-            .or(all.first())
-            .cloned()
+            .min_by_key(|e| source_id.as_ref() != Some(&e.source.id))
     }
 
     /// Where the player stopped on a downloaded item.
@@ -769,27 +953,12 @@ impl Downloads {
 
     /// Default on: an open player pauses the download, which resumes after.
     pub async fn set_pause_while_playing(self: Arc<Self>, on: bool) {
-        let playing = {
-            let mut inner = self.lock();
-            inner.pause_while_playing = on;
-            inner.hold
-        };
-        self.clone().set_playing(playing).await;
+        self.update_hold(None, Some(on));
     }
 
     /// The host calls this when a player opens (true) and closes (false).
     pub async fn set_playing(self: Arc<Self>, playing: bool) {
-        let holds = {
-            let mut inner = self.lock();
-            inner.hold = playing;
-            playing && inner.pause_while_playing
-        };
-        if holds {
-            self.stop_active(None, true);
-        } else {
-            self.pump();
-        }
-        self.notify();
+        self.update_hold(Some(playing), None);
     }
 
     /// Something is waiting for the player to close (the page says so).

@@ -1,7 +1,10 @@
 package com.viora.nativeplayer.tv
 
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -36,6 +39,10 @@ class EngineBrowserTest {
     private lateinit var server: HttpServer
     private lateinit var dir: File
     @Volatile private var cloud: String? = null
+    private val video = "VIDEO-BYTES-0123456789"
+    @Volatile private var videoSize = 4_200_000_000L
+    @Volatile private var refuseStop = false
+    private val stoppedTicks = Collections.synchronizedList(mutableListOf<Long>())
 
     @Before
     fun start() {
@@ -65,7 +72,7 @@ class EngineBrowserTest {
                 path == "/dtok/api/v2/match" ->
                     200 to """{"isMatched":true,"matches":[{"episodeId":77,"animeId":7,"animeTitle":"流浪地球","episodeTitle":"电影"}]}"""
                 path == "/dtok/api/v2/comment/77" -> 200 to """{"comments":[{"p":"1.5,1,16777215","m":"开场"}]}"""
-                path.startsWith("/Videos/m1/stream") -> 200 to "VIDEO-BYTES-0123456789"
+                path.startsWith("/Videos/m1/stream") -> 200 to video
                 path == "/Users/u1/FavoriteItems/m1" || path == "/Users/u1/PlayedItems/m1" -> 200 to "{}"
                 path == "/System/Info/Public" -> 200 to """{"ServerName":"loopback","Version":"10.9.0","Id":"srv"}"""
                 !auth.contains("tok-123") -> 401 to "{}"
@@ -89,13 +96,17 @@ class EngineBrowserTest {
                     200 to """{"Items":[{"Id":"s1","Name":"三体","Type":"Series"}],"TotalRecordCount":1}"""
                 path == "/Items/m1/PlaybackInfo" ->
                     200 to """{"MediaSources":[
-                        {"Id":"src1","Container":"mp4","Protocol":"File","SupportsDirectPlay":true,"Size":4200000000,
+                        {"Id":"src1","Container":"mp4","Protocol":"File","SupportsDirectPlay":true,"Size":$videoSize,
                          "MediaStreams":[{"Type":"Video","Index":0,"Codec":"h264","Width":1920,"Height":1080},
                                          {"Type":"Subtitle","Index":2,"Codec":"srt","Language":"chi","DisplayTitle":"中文","IsExternal":true,"IsDefault":true},
                                          {"Type":"Subtitle","Index":3,"Codec":"PGSSUB","Language":"eng","IsExternal":false}]},
                         {"Id":"src2","Container":"mkv","Protocol":"File","SupportsDirectPlay":true,
                          "MediaStreams":[{"Type":"Video","Index":0,"Codec":"hevc","Width":3840,"Height":2160}]}
                     ],"PlaySessionId":"ps1"}"""
+                path == "/Sessions/Playing/Stopped" -> {
+                    stoppedTicks += JSONObject(body).getLong("PositionTicks")
+                    (if (refuseStop) 503 else 204) to ""
+                }
                 path.startsWith("/Sessions/Playing") -> 204 to ""
                 path == "/MediaSegments/m1" ->
                     200 to """{"Items":[{"Type":"Intro","StartTicks":0,"EndTicks":900000000},{"Type":"Outro","StartTicks":64000000000,"EndTicks":72000000000}]}"""
@@ -105,7 +116,7 @@ class EngineBrowserTest {
                 path == "/Items/m1/RemoteSearch/Subtitles/chi" ->
                     200 to """[{"Id":"srt/7","Name":"流浪地球.zh","ProviderName":"Open Subtitles","Format":"srt","DownloadCount":12}]"""
                 path == "/Items/m1/RemoteSearch/Subtitles/eng" -> 403 to ""
-                path == "/Users/u1/Items/m1" -> 200 to """{"Id":"m1","Chapters":[]}"""
+                path == "/Users/u1/Items/m1" -> 200 to """{"Id":"m1","Name":"流浪地球","Type":"Movie","Chapters":[]}"""
                 else -> 404 to "{}"
             }
             val bytes = reply.toByteArray()
@@ -128,6 +139,9 @@ class EngineBrowserTest {
 
     private suspend fun EngineBrowser.items() = itemsOf(serverId!!, "lib1")
     private suspend fun EngineBrowser.movie() = sourcesOf(serverId!!, items().first { it.id == "m1" })
+    private suspend fun EngineBrowser.awaitReplay() = withTimeout(5_000) {
+        work.coroutineContext[Job]!!.children.toList().forEach { it.join() }
+    }
     private fun EngineBrowser.saved() = visibleServers().map { saved(it) to passwordOf(it.id) }
 
     @Test
@@ -270,6 +284,8 @@ class EngineBrowserTest {
 
     @Test
     fun downloadFinishesAndPlaysOfflineWithoutReports() = runBlocking {
+        // The stream is a small real payload; only the caption test uses the synthetic 4.2 GB size.
+        videoSize = video.toByteArray().size.toLong()
         browser().use { browser ->
             browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
             val version = browser.movie()[0]
@@ -286,8 +302,17 @@ class EngineBrowserTest {
             assertEquals(entry.id, browser.downloadOf(version, target)?.id)
             val offline = browser.offline(entry)
             assertTrue(offline.url.startsWith("file:"))
+            assertTrue(runCatching { browser.resumeDownload(entry.copy(account = "different"), target) }.exceptionOrNull() is FormException)
             seen.clear()
-            browser.report(ReportKind.START, offline, 0L, false)
+            browser.openPlayback(offline).use { run ->
+                assertFalse(run.record(ReportKind.START, 0, false, false))
+                assertFalse(run.record(ReportKind.PROGRESS, 12_345, true, false))
+                assertEquals(12_345L, browser.downloads(target).entries().single().positionMs)
+                assertFalse(run.record(ReportKind.STOPPED, 15_000, false, true))
+                val finished = browser.downloads(target).entries().single()
+                assertTrue(finished.played)
+                assertEquals(0L, finished.positionMs)
+            }
             assertTrue("offline playback reports nothing", seen.none { it.contains("Sessions") })
             browser.downloads(target).remove(entry.id)
             assertFalse(File(entry.path).exists())
@@ -412,6 +437,26 @@ class EngineBrowserTest {
     }
 
     @Test
+    fun vaultDroppingWritesDoesNotMarkImportComplete() {
+        val prefs = File(dir, "prefs.json").apply {
+            writeText(org.json.JSONObject().put("flutter.viora.config.v1", """{"webdav":{"password":"example"}}""").toString())
+        }
+        val dropping = object : SecretVault by MemoryVault() {
+            override fun put(key: String, value: String?) = Unit
+        }
+        browser(vault = dropping).use {
+            val error = runCatching { it.importStableOnce(prefs) }.exceptionOrNull()
+            assertTrue(error is IllegalStateException && error.message.orEmpty().contains("凭据"))
+        }
+        val restored = MemoryVault()
+        browser(vault = restored).use {
+            assertTrue(it.importStableOnce(prefs).orEmpty().contains("1 个密码"))
+            assertEquals("example", restored.get("webdav.password"))
+            assertNull(it.importStableOnce(prefs))
+        }
+    }
+
+    @Test
     fun historyFavoritesAndSearchForTheShellTabs() = runBlocking {
         browser().use { browser ->
             browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
@@ -459,6 +504,120 @@ class EngineBrowserTest {
     }
 
     @Test
+    fun badPositionsAndChangedAccountsNeverWriteAResumePoint() = runBlocking {
+        browser().use { browser ->
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            val choice = browser.movie().first()
+            val playback = browser.playback(choice)
+            seen.clear()
+            assertTrue(runCatching { browser.playback(choice, -1) }.exceptionOrNull() is IllegalArgumentException)
+            browser.openPlayback(playback).use { run ->
+                val error = runCatching { run.record(ReportKind.STOPPED, -1, false, false) }.exceptionOrNull()
+                assertTrue(error is EngineException.InvalidArgument)
+            }
+            val server = browser.store.server(choice.serverId)!!
+            browser.store.saveServer(server.copy(username = "another"))
+            val late = runCatching { browser.openPlayback(playback) }
+            assertTrue(late.exceptionOrNull() is FormException)
+            assertTrue(runCatching { browser.transcoded(playback, 42_000) }.exceptionOrNull() is FormException)
+            assertTrue(runCatching { browser.toggleDownload(choice, File(dir, "downloads")) }.exceptionOrNull() is FormException)
+            assertTrue("Rejected locally before a new playback or a report", seen.isEmpty())
+        }
+    }
+
+    @Test
+    fun removedVersionNeverOpensOrDownloadsAnotherFile() = runBlocking {
+        browser().use { browser ->
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            val choice = browser.movie().first()
+            val gone = choice.copy(source = choice.source.copy(id = "removed"))
+            val target = File(dir, "downloads")
+            val play = runCatching { browser.playback(gone) }.exceptionOrNull()
+            val download = runCatching { browser.toggleDownload(gone, target) }.exceptionOrNull()
+            assertEquals("所选版本已不可用，请重新选择版本", play?.message)
+            assertEquals(play?.message, download?.message)
+            assertTrue(browser.downloads(target).entries().isEmpty())
+        }
+    }
+
+    @Test
+    fun failedStopResumesLocallyAndReplaysOnSessionRestore() = runBlocking {
+        val vault = MemoryVault()
+        browser(vault = vault).use { browser ->
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            browser.awaitReplay()
+            val choices = browser.movie()
+            refuseStop = true
+            browser.openPlayback(browser.playback(choices.first())).use { run ->
+                assertTrue(run.record(ReportKind.STOPPED, 12_345, false, false))
+                assertTrue(runCatching { run.flush() }.exceptionOrNull() is EngineException)
+            }
+            assertEquals(12_345L, browser.resumeAcross(choices, choices.last()))
+            assertEquals(0L, browser.playback(choices.first(), 0).startMs)
+            assertEquals(12_345L, browser.store.pendingReports().single().positionMs)
+        }
+        refuseStop = false
+        stoppedTicks.clear()
+        browser(vault = vault).use { restored ->
+            assertTrue(restored.ready())
+            restored.awaitReplay()
+            assertEquals(listOf(123_450_000L), stoppedTicks.toList())
+            assertTrue(restored.store.pendingReports().isEmpty())
+            assertEquals(12_345L, restored.playback(restored.movie().first()).startMs)
+        }
+    }
+
+    @Test
+    fun interruptedPlaybackRecoversTheLastThrottledSampleEvenIfReplayFails() = runBlocking {
+        val vault = MemoryVault()
+        browser(vault = vault).use { browser ->
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            browser.awaitReplay()
+            browser.openPlayback(browser.playback(browser.movie().first())).use { run ->
+                assertTrue(run.record(ReportKind.START, 60_000, false, false))
+                run.flush()
+                assertFalse(run.record(ReportKind.PROGRESS, 62_500, false, false))
+                // The process disappears here, with neither a network update nor a STOPPED callback.
+            }
+        }
+        assertTrue(stoppedTicks.isEmpty())
+        refuseStop = true
+        val warnings = mutableListOf<String>()
+        EngineBrowser(File(dir, "engine.sqlite").absolutePath, "0.2.0", "JVM test", vault) { warnings += it }.use { restored ->
+            assertTrue(restored.ready())
+            restored.awaitReplay()
+            assertTrue(warnings.single().contains("重试"))
+            assertEquals(62_500L, restored.playback(restored.movie().first()).startMs)
+            assertEquals(62_500L, restored.store.pendingReports().single().positionMs)
+        }
+    }
+
+    @Test
+    fun preloadNeverStealsProgressAndLateCallbacksCannotUndoCompletion() = runBlocking {
+        browser().use { browser ->
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            browser.awaitReplay()
+            val choices = browser.movie()
+            browser.openPlayback(browser.playback(choices.first())).use { old ->
+                assertTrue(old.record(ReportKind.START, 60_000, false, false))
+                old.flush()
+                val prepared = browser.playback(choices.last(), 0)
+                assertFalse(old.record(ReportKind.PROGRESS, 62_500, false, false))
+                assertEquals(62_500L, browser.resumePosition(choices.last()))
+                browser.openPlayback(prepared).use { next ->
+                    assertTrue(next.record(ReportKind.START, 0, false, false))
+                    next.flush()
+                    assertTrue(next.record(ReportKind.STOPPED, 65_000, false, true))
+                    next.flush()
+                    val stale = runCatching { old.record(ReportKind.STOPPED, 63_000, false, false) }
+                    assertTrue(stale.exceptionOrNull() is EngineException.Cancelled)
+                    assertEquals(0L, browser.resumeAcross(choices, choices.first()))
+                }
+            }
+        }
+    }
+
+    @Test
     fun movieOpensAtSavedPositionAndReportsToTheServer() = runBlocking {
         browser().use { browser ->
             browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
@@ -485,8 +644,12 @@ class EngineBrowserTest {
             assertTrue(transcoded.url, transcoded.url.startsWith("$address/Videos/m1/master.m3u8?") && transcoded.url.contains("VideoCodec=h264"))
             assertEquals(30_000L to true, transcoded.startMs to transcoded.transcoded)
             assertEquals(playback.subtitles, transcoded.subtitles)
-            browser.report(ReportKind.START, playback, playback.startMs, false)
-            browser.report(ReportKind.STOPPED, playback, 75_000L, false)
+            browser.openPlayback(playback).use { run ->
+                assertTrue(run.record(ReportKind.START, playback.startMs, false, false))
+                run.flush()
+                assertTrue(run.record(ReportKind.STOPPED, 75_000L, false, false))
+                run.flush()
+            }
             // Server markers only (the online databases stay off in a test).
             val offline = segmentConfigDefaults().copy(providers = emptyList())
             val segments = browser.segments(playback, 7_200_000L, offline)

@@ -17,6 +17,7 @@ import java.io.File
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
@@ -32,6 +33,7 @@ import uniffi.viora_engine.DanmakuTrack
 import uniffi.viora_engine.DownloadEntry
 import uniffi.viora_engine.ItemKind
 import uniffi.viora_engine.MediaItem
+import uniffi.viora_engine.PlaybackRun
 import uniffi.viora_engine.ReportKind
 import uniffi.viora_engine.ServerItem
 import uniffi.viora_engine.SkipSegment
@@ -95,10 +97,12 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     private var entry: DownloadEntry? = null
     private var opening: Job? = null
     private var ready = false
-    private var started = false
+    private var progress: PlaybackRun? = null
+    private lateinit var flushes: CompletableJob
+    private var reportedPaused = false
     private var startAt = 0L
     private var broken = false
-    private val tried = HashSet<String>()
+    private val tried = HashSet<Triple<String, String, String>>()
     var rate = 1f
         private set
     var fit = 0
@@ -138,10 +142,10 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     // Keys and time.
     private var osdUntil = 0L
-    private var pending: Long? = null
+    private val preview by lazy { TvSeekPreview(options.seekSeconds * 1_000L) }
     private var commit: Job? = null
-    private var heldSince = 0L
-    private var lastKey = 0L
+    private var backgrounded = false
+    private lateinit var reportId: String
     private var reportedAt = 0L
     private var slowAt = 0L
     private var startMode = 0
@@ -150,7 +154,9 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     val item: MediaItem? get() = source?.item ?: entry?.item
     val isEpisode get() = source?.item?.kind == ItemKind.EPISODE
-    val positionMs get() = pending ?: player?.positionMs?.takeIf { ready } ?: startAt
+    /** Only the on-screen clock may look ahead of Media3. */
+    val positionMs get() = player?.takeIf { ready }?.positionMs ?: startAt
+    private val displayMs get() = preview.pending ?: positionMs
     val durationMs get() = player?.durationMs?.takeIf { it > 0 } ?: item?.runtimeMs ?: 0L
     private val now get() = SystemClock.elapsedRealtime()
 
@@ -203,6 +209,11 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         showOsd()
         onBackPressedDispatcher.addCallback(this) { goBack() }
         scope.launch { while (true) { tick(); delay(250) } }
+        savedInstanceState?.getBundle(RESUME)?.let { last ->
+            // A launch position (including explicit restart) only applies to the original start.
+            intent.removeExtra(START)
+            intent.putExtras(last)
+        }
         begin()
         intent.getStringExtra(SHOT)?.takeIf { applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0 }?.let { name ->
             scope.launch { ShotsWalk.player(this@EnginePlayerActivity, File(filesDir, "shots"), name) }
@@ -213,19 +224,26 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     private fun begin() {
         val from = if (intent.hasExtra(START)) intent.getLongExtra(START, 0L) else null
         intent.getStringExtra(DOWNLOAD)?.let { id ->
-            val one = browser.downloads(TvEngine.downloadDir(this)).entries().firstOrNull { it.id == id } ?: return finish()
+            val one = browser.downloadsShown(TvEngine.downloadDir(this)).firstOrNull { it.id == id } ?: return finish()
             entry = one
             startOffline(one)
             return
         }
         val server = intent.getStringExtra(SERVER) ?: return finish()
         val id = intent.getStringExtra(ITEM) ?: return finish()
+        val owner = intent.getStringExtra(OWNER) ?: return fail("无法确认原播放账号，请重新选择影片")
         val version = intent.getStringExtra(SOURCE)
-        handover?.takeIf { it.serverId == server && it.item.id == id && it.source.id == version }?.let { return open(it, from) }
+        handover?.takeIf { it.accountScope == owner && it.serverId == server && it.item.id == id && it.source.id == version }
+            ?.let { return open(it, from) }
         opening = scope.launch {
             try {
-                val all = browser.sourcesOf(server, browser.item(server, id))
-                open(all.firstOrNull { it.source.id == version } ?: all.first(), from)
+                val account = browser.on(server)
+                browser.requireOwner(server, owner, account)
+                val all = browser.sourcesOf(server, account.item(id))
+                browser.requireOwner(server, owner, account)
+                val chosen = all.firstOrNull { version == null || it.source.id == version }
+                    ?: throw FormException("所选版本已不可用，请重新选择版本")
+                open(chosen, from)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -240,23 +258,27 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     fun open(o: PlayerSource, atMs: Long?, same: Boolean = false) {
         stopPlayer(ended = false)
         broken = false
+        val changed = !o.sameItem(source)
         source = o
-        startAt = atMs ?: o.item.userData?.takeUnless { it.played }?.positionMs ?: 0L
-        if (!same) reset(o)
+        startAt = atMs ?: 0L
+        if (!same || changed) reset(o, same)
         osd.title(PlayerRules.title(o.item))
         showButtons()
         showOsd()
         opening?.cancel()
         opening = scope.launch {
             try {
-                val waiting = prepared?.takeIf { it.source.serverId == o.serverId && it.source.item.id == o.item.id && it.source.source.id == o.source.id && now - it.at < PREPARED_MS }
+                startAt = atMs ?: browser.resumePosition(o)
+                val waiting = prepared?.takeIf { it.source.sameItem(o) && it.source.source.id == o.source.id && now - it.at < PREPARED_MS }
                 prepared = null
-                val next = waiting?.playback?.let { if (atMs == null) it else it.copy(startMs = atMs) } ?: browser.playback(o, atMs)
+                val next = waiting?.playback?.copy(startMs = startAt) ?: browser.playback(o, startAt)
+                if (waiting != null) browser.requireOwner(next.serverId, next.accountScope)
                 run(next)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 Log.i(TAG, "open: ${failure.javaClass.simpleName}")
+                if (failure is FormException) return@launch fail(EngineBrowser.describe(failure))
                 another(o, startAt, EngineBrowser.describe(failure))
             }
         }
@@ -272,12 +294,18 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     }
 
     /** What belongs to one title is gone with it. */
-    private fun reset(o: PlayerSource) {
+    private fun reset(o: PlayerSource, same: Boolean) {
         dropExtras()
-        streak = if (goingOn) streak + 1 else 0
-        goingOn = false
+        // Switching servers invalidates episode IDs, but the fallback chain
+        // must remember failed versions to avoid bouncing between servers.
+        if (!same) {
+            streak = if (goingOn) streak + 1 else 0
+            goingOn = false
+            tried.clear()
+        }
+        preparing?.cancel()
+        preloaded = null
         subtitleChosen = false
-        tried.clear()
         found = emptyList()
         segments = emptyList()
         segmentsAsked = false
@@ -308,7 +336,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         startAt = what.startMs
         ready = false
         defaultSubtitle = null
-        val key = source?.let { PlayCache.key(it.serverId, it.source) }
+        val key = source?.let { PlayCache.key(it.accountScope, what.source) }
         val one = TvPlayer(this, options, key, this)
         player = one
         screen.removeAllViews()
@@ -317,45 +345,64 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         one.rate(rate)
         styleSubtitles()
         danmaku.clock = { player?.takeIf { ready }?.positionMs }
-        one.open(what, what.startMs)
+        // A slow server may finish opening after Home was pressed.
+        one.open(what, what.startMs, paused = backgrounded)
         if (danmakuTrack == null && !danmakuLoading) loadDanmaku(announce = false) { browser.danmaku(what) }
         if (browser.pauseWhilePlaying && !what.offline) holdDownloads(true)
     }
 
     /** Ends what plays; the server hears where. */
-    private fun stopPlayer(ended: Boolean) {
+    private fun stopPlayer(ended: Boolean, changingDecoder: Boolean = false) {
         opening?.cancel()
-        commit?.cancel()
-        val old = player ?: return
-        val what = playback
+        cancelPreview()
         val at = if (ended) durationMs else positionMs
-        val told = started
+        // Commit before release. When a decoder is changing, closing the page must still stop the run.
+        if (changingDecoder) tell(ReportKind.PROGRESS, at, true)
+        else tell(ReportKind.STOPPED, at, false, ended)
+        val old = player ?: return
         player = null
-        pending = null
         ready = false
-        started = false
         danmaku.running = false
         danmaku.clock = null
         screen.removeAllViews()
         old.release()
-        if (what != null && told) tell(ReportKind.STOPPED, what, at, false, ended)
     }
 
-    private fun tell(kind: ReportKind, what: EngineBrowser.Playback, at: Long, paused: Boolean, ended: Boolean = false) {
+    /** Persist before returning from the Media3 callback. Only network I/O outlives the page. */
+    private fun tell(kind: ReportKind, at: Long, paused: Boolean, ended: Boolean = false) {
+        val run = progress ?: return
+        val sending = flushes
+        val stop = kind == ReportKind.STOPPED
+        if (stop) progress = null
         reportedAt = now
-        val offline = entry
-        // Must arrive although this page is closing.
-        browser.work.launch {
-            try {
-                if (offline != null) {
-                    if (kind != ReportKind.START) browser.downloads(TvEngine.downloadDir(applicationContext))
-                        .recordProgress(offline.serverId, offline.item.id, offline.account, if (ended) 0L else at, ended)
-                } else browser.report(kind, what, at, paused)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                Log.i(TAG, "report: ${failure.javaClass.simpleName}")
+        reportedPaused = paused
+        val engine = browser
+        val submitted = reportedAt
+        val trace = "operation=playback_report sessionId=$reportId event=$kind engine=${if (entry == null) "server" else "offline"}"
+        fun failed(stage: String, error: Exception) {
+            val line = "$trace stage=$stage outcome=failed errorCode=${error.javaClass.simpleName} elapsedMs=${SystemClock.elapsedRealtime() - submitted}"
+            Log.w(TAG, line)
+            AppLog.write(line)
+            if (stop) engine.playbackWarning(if (stage == "record") "保存播放进度失败，续播位置可能不准确"
+                else "进度已保存到本机，下次连接时会重试同步")
+        }
+        try {
+            if (!run.record(kind, at, paused, ended)) return
+            CoroutineScope(engine.work.coroutineContext + sending).launch {
+                try {
+                    run.flush()
+                    if (kind != ReportKind.PROGRESS) AppLog.write("$trace stage=flush outcome=ok elapsedMs=${SystemClock.elapsedRealtime() - submitted}")
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    failed("flush", failure)
+                }
             }
+        } catch (failure: Exception) {
+            failed("record", failure)
+        } finally {
+            // The handle belongs to all outstanding flushes, including those still queued on IO.
+            if (stop) sending.complete()
         }
     }
 
@@ -373,7 +420,8 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         val early = !ready
         if (o == null) return fail(message)
         if (decoding && !what.transcoded) {
-            stopForAnother()
+            stopPlayer(ended = false, changingDecoder = true)
+            startAt = at
             stage.toast("这个片源放不了，正在改用服务器转码…")
             opening = scope.launch {
                 try {
@@ -414,7 +462,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         }
     }
 
-    private fun key(o: PlayerSource) = "${o.serverId}/${o.item.id}/${o.source.id}"
+    private fun key(o: PlayerSource) = Triple(o.accountScope, o.item.id, o.source.id)
 
     private fun fail(message: String) {
         val at = positionMs
@@ -446,11 +494,20 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     // ---- what the player says ----
 
     override fun ready() {
-        ready = true
+        val one = player ?: return
         val what = playback ?: return
-        if (!started) {
-            started = true
-            tell(ReportKind.START, what, startAt, false)
+        ready = true
+        if (progress == null) {
+            val run = try {
+                browser.openPlayback(what)
+            } catch (failure: Exception) {
+                return fail(EngineBrowser.describe(failure))
+            }
+            progress = run
+            flushes = SupervisorJob(browser.work.coroutineContext[Job])
+            flushes.invokeOnCompletion { run.close() }
+            reportId = newId()
+            tell(ReportKind.START, one.positionMs, one.paused)
             source?.let { browser.rememberServer(it.item, it.serverId) }
         }
         styleSubtitles()
@@ -497,12 +554,18 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     override fun changed() {
         val one = player ?: return
+        if (ready && !backgrounded && reportedPaused != one.paused) tell(ReportKind.PROGRESS, one.positionMs, one.paused)
         osd.playing(!one.paused)
         osd.rate(one.rate)
         val runs = one.exo.isPlaying
         danmaku.running = runs && danmakuOn
         if (runs) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (one.paused && ready) showOsd()
+    }
+
+    override fun seeked(positionMs: Long) {
+        val one = player ?: return
+        if (ready && positionMs >= 0) tell(ReportKind.PROGRESS, positionMs, one.paused)
     }
 
     override fun tracks() {
@@ -590,8 +653,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         val old = player ?: return
         val at = positionMs
         val still = old.paused
-        commit?.cancel()
-        pending = null
+        cancelPreview()
         screen.removeAllViews()
         old.release()
         val chosen = defaultSubtitle
@@ -610,10 +672,11 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     // ---- four times a second ----
 
     private fun tick() {
+        if (backgrounded) return
         val at = now
         val one = player
         ring.visibility = if (!broken && !stage.covered && (one == null || !ready || one.buffering)) View.VISIBLE else View.GONE
-        if (osd.shown) osd.times(positionMs, durationMs, one?.bufferedMs ?: 0)
+        if (osd.shown) osd.times(displayMs, durationMs, one?.bufferedMs ?: 0)
         if (at - slowAt >= 1_000) {
             slowAt = at
             if (one != null) {
@@ -631,8 +694,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             showOsd()
             stage.toast("睡眠定时：时间到，已暂停播放")
         }
-        val what = playback
-        if (one != null && what != null && started && at - reportedAt >= REPORT_MS) tell(ReportKind.PROGRESS, what, positionMs, one.paused)
+        if (ready && one?.exo?.isPlaying == true && at - reportedAt >= RECORD_MS) tell(ReportKind.PROGRESS, one.positionMs, one.paused)
         if (osd.shown && at >= osdUntil && ready && one?.paused == false && osd.panel == null && !stage.covered && !osd.hasFocus()) hideOsd()
         watchSegments()
     }
@@ -641,7 +703,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         osdUntil = now + OSD_MS
         if (osd.shown) return
         osd.show(true)
-        osd.times(positionMs, durationMs, player?.bufferedMs ?: 0)
+        osd.times(displayMs, durationMs, player?.bufferedMs ?: 0)
         afterOsd()
     }
 
@@ -677,7 +739,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             }
         }
         var action = if (countdown != null) null else PlayerRules.skip(segments, positionMs, length, o.item, next != null, options.skips) { key(it) in handled }
-        if (action != null && action.automatic && pending == null) {
+        if (action != null && action.automatic && preview.pending == null) {
             if (action.nextEpisode) {
                 handled += key(action.segment)
                 if (!SleepTimer.afterItem) startCountdown()
@@ -772,15 +834,20 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     // ---- the series ----
 
     fun episodeList(o: PlayerSource): Deferred<List<MediaItem>> {
-        val id = "${o.serverId}/${o.item.seriesId}"
-        episodes?.takeIf { id == series && !(it.isCompleted && it.getCompletionExceptionOrNull() != null) }?.let { return it }
+        val id = "${o.accountScope}/${o.item.seriesId}"
+        episodes?.takeIf { id == series && !it.isCancelled }?.let { return it }
         series = id
-        return scope.async { browser.on(o.serverId).episodes(o.item.seriesId ?: throw FormException("服务器没有说这一集属于哪部剧"), null) }.also { episodes = it }
+        return scope.async {
+            val seriesId = o.item.seriesId ?: throw FormException("服务器没有说这一集属于哪部剧")
+            val account = browser.on(o.serverId)
+            browser.requireOwner(o.serverId, o.accountScope, account)
+            account.episodes(seriesId, null).also { browser.requireOwner(o.serverId, o.accountScope, account) }
+        }.also { episodes = it }
     }
 
     private suspend fun neighbours(o: PlayerSource) {
         val all = episodeList(o).await()
-        if (source?.item?.id != o.item.id) return
+        if (!o.sameItem(source)) return
         next = PlayerRules.neighbour(all, o.item.id, 1)
         previous = PlayerRules.neighbour(all, o.item.id, -1)
         showButtons()
@@ -792,7 +859,9 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     /** The episode's versions on the server that plays now, the present resolution first. */
     private suspend fun versionOf(o: PlayerSource, episode: MediaItem): PlayerSource {
+        browser.requireOwner(o.serverId, o.accountScope)
         val all = browser.ranked(browser.sourcesOf(o.serverId, episode), o.serverId)
+        browser.requireOwner(o.serverId, o.accountScope)
         val group = PlayerRules.resolutionGroup(o.source)
         return all.firstOrNull { PlayerRules.resolutionGroup(it.source) == group } ?: all.firstOrNull() ?: throw FormException("服务器上没有这一集的文件")
     }
@@ -805,7 +874,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     private fun play(episode: MediaItem) {
         val o = source ?: return
         stopCountdown()
-        prepared?.takeIf { it.source.item.id == episode.id && it.source.serverId == o.serverId && now - it.at < PREPARED_MS }?.let { return open(it.source, null) }
+        prepared?.takeIf { it.source.item.id == episode.id && it.source.accountScope == o.accountScope && now - it.at < PREPARED_MS }?.let { return open(it.source, null) }
         val on = goingOn
         stopPlayer(ended = false)
         osd.title(PlayerRules.title(episode))
@@ -833,9 +902,10 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         val at = positionMs
         if (preloaded != episode.id && options.preload && (at >= length * 0.85 || at >= credits - 60_000)) {
             preloaded = episode.id
-            scope.launch { quietly { versionOf(o, episode).let { browser.preload(applicationContext, it, it.item.userData?.takeUnless { d -> d.played }?.positionMs ?: 0L) } } }
+            scope.launch { quietly { versionOf(o, episode).let { browser.preload(applicationContext, it, browser.resumePosition(it)) } } }
         }
-        if (at >= credits - 30_000 && (prepared?.source?.item?.id != episode.id || now - prepared!!.at > PREPARED_MS) && preparing?.isActive != true) {
+        val readyNext = prepared?.let { it.source.accountScope == o.accountScope && it.source.item.id == episode.id && now - it.at < PREPARED_MS } == true
+        if (at >= credits - 30_000 && !readyNext && preparing?.isActive != true) {
             preparing = scope.launch {
                 quietly {
                     val version = versionOf(o, episode)
@@ -865,7 +935,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     // ---- 播放资源 / 选集 ----
 
     private fun everywhereFor(o: PlayerSource): Deferred<List<PlayerSource>> {
-        everywhere?.takeIf { !(it.isCompleted && it.getCompletionExceptionOrNull() != null) }?.let { return it }
+        everywhere?.takeUnless { it.isCancelled }?.let { return it }
         // Asked once per title: other servers may need signing in first.
         return scope.async { browser.sourcesEverywhere(ServerItem(o.serverId, o.item)) }.also { everywhere = it }
     }
@@ -929,7 +999,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         mine = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 val result = load()
-                if (source?.item?.id != o.item.id) return@launch
+                if (!o.sameItem(source)) return@launch
                 danmakuError = if (result == null) "未匹配" else null
                 danmakuTrack = result?.first
                 danmaku.shiftMs = result?.second ?: 0
@@ -998,19 +1068,21 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         } else one.pause()
     }
 
-    fun seekTo(ms: Long) {
+    private fun cancelPreview() {
         commit?.cancel()
-        pending = null
+        commit = null
+        preview.take()
         glass.visibility = View.GONE
+    }
+
+    fun seekTo(ms: Long) {
+        cancelPreview()
         player?.seek(ms.coerceIn(0, durationMs.coerceAtLeast(0)))
         danmaku.invalidate()
     }
 
     /** Moves the time shown at once; the player follows when the keys rest. */
-    private fun seekBy(ms: Long) {
-        if (!ready || durationMs <= 0) return
-        val to = (positionMs + ms).coerceIn(0, (durationMs - 1_000).coerceAtLeast(0))
-        pending = to
+    private fun showPreview(to: Long) {
         glassText.text = "${PlayerRules.clock(to)} / ${PlayerRules.clock(durationMs)}"
         glass.visibility = View.VISIBLE
         thumb.show(to)
@@ -1018,25 +1090,21 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         osd.times(to, durationMs, player?.bufferedMs ?: 0)
         commit?.cancel()
         commit = scope.launch {
-            delay(COMMIT_MS)
-            seekTo(to)
+            delay(TvSeekPreview.DEBOUNCE_MS)
+            preview.take()?.let(::seekTo)
         }
     }
 
     private fun seekKey(event: KeyEvent, way: Int) {
-        val at = event.eventTime
-        if (event.repeatCount == 0) {
-            heldSince = at
-            seekBy(way * options.seekSeconds * 1_000L)
-        } else seekBy(way * PlayerRules.holdMs(at - heldSince, at - lastKey))
-        lastKey = at
+        if (!ready || durationMs <= 0) return
+        preview.step(positionMs, durationMs, way, event.repeatCount != 0, event.eventTime)?.let(::showPreview)
     }
 
     private fun goBack() {
         when {
             stage.back() -> Unit
             countdown != null -> stopCountdown()
-            pending != null -> { commit?.cancel(); pending = null; glass.visibility = View.GONE }
+            preview.pending != null -> cancelPreview()
             osd.shown && (ready || osd.panel != null) -> {
                 picture.requestFocus()
                 osd.panel(null)
@@ -1051,6 +1119,10 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         streak = 0
         val down = event.action == KeyEvent.ACTION_DOWN
         val code = event.keyCode
+        if (event.action == KeyEvent.ACTION_UP) when (code) {
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MEDIA_REWIND, KeyEvent.KEYCODE_J -> preview.release(-1)
+            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, KeyEvent.KEYCODE_L -> preview.release(1)
+        }
         // A menu, a dialog or a form has the keys; only the player's own buttons go past it.
         if (stage.covered) return (code in MEDIA && currentFocus !is android.widget.EditText && media(event, down)) || super.dispatchKeyEvent(event)
         if (media(event, down)) return true
@@ -1111,8 +1183,8 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
                 }
             }
             KeyEvent.KEYCODE_MENU -> if (!down) moreMenu(null)
-            in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> if (first) seekBy(durationMs * (event.keyCode - KeyEvent.KEYCODE_0) / 10 - positionMs)
-            in KeyEvent.KEYCODE_NUMPAD_0..KeyEvent.KEYCODE_NUMPAD_9 -> if (first) seekBy(durationMs * (event.keyCode - KeyEvent.KEYCODE_NUMPAD_0) / 10 - positionMs)
+            in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> if (first && ready) preview.tenth(event.keyCode - KeyEvent.KEYCODE_0, durationMs)?.let(::showPreview)
+            in KeyEvent.KEYCODE_NUMPAD_0..KeyEvent.KEYCODE_NUMPAD_9 -> if (first && ready) preview.tenth(event.keyCode - KeyEvent.KEYCODE_NUMPAD_0, durationMs)?.let(::showPreview)
             else -> return false
         }
         return true
@@ -1120,13 +1192,31 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     // ---- coming and going ----
 
+    override fun onStart() {
+        super.onStart()
+        backgrounded = false
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (progress != null) source?.let { current ->
+            outState.putBundle(RESUME, Bundle().apply {
+                putString(SERVER, current.serverId)
+                putString(OWNER, current.accountScope)
+                putString(ITEM, current.item.id)
+                putString(SOURCE, current.source.id)
+            })
+        }
+    }
+
     override fun onStop() {
         super.onStop()
-        val what = playback
+        backgrounded = true
         if (isFinishing) return
+        cancelPreview()
         stopCountdown()
         player?.pause()
-        if (what != null && started) tell(ReportKind.PROGRESS, what, positionMs, true)
+        tell(ReportKind.PROGRESS, positionMs, true)
     }
 
     override fun finish() {
@@ -1149,16 +1239,17 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         val FITS = listOf("适应", "填满", "拉伸")
         private const val TAG = "VioraEngine"
         private const val SERVER = "server"
+        private const val OWNER = "owner"
         private const val ITEM = "item"
         private const val SOURCE = "source"
         private const val START = "start"
+        private const val RESUME = "resume"
         private const val DOWNLOAD = "download"
         /** Debug only: saves a picture of the controls under this name. */
         const val SHOT = "shot"
         private const val OSD_MS = 5_000L
         private const val SKIP_MS = 3_000L
-        private const val COMMIT_MS = 800L
-        private const val REPORT_MS = 10_000L
+        private const val RECORD_MS = 2_500L
         private const val OTHERS_MS = 15_000L
         private const val PREPARED_MS = 180_000L
         private const val COUNTDOWN = 3
@@ -1168,9 +1259,9 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         /** The version as the detail page knows it; too big for an intent. */
         private var handover: PlayerSource? = null
 
-        /** [startMs]: null goes on where the server says. */
+        /** Null starts at the latest confirmed local or remote position. */
         fun intent(context: Context, o: PlayerSource, startMs: Long?) = Intent(context, EnginePlayerActivity::class.java)
-            .putExtra(SERVER, o.serverId).putExtra(ITEM, o.item.id).putExtra(SOURCE, o.source.id)
+            .putExtra(SERVER, o.serverId).putExtra(OWNER, o.accountScope).putExtra(ITEM, o.item.id).putExtra(SOURCE, o.source.id)
             .apply { if (startMs != null) putExtra(START, startMs) }.also { handover = o }
 
         fun offline(context: Context, entry: DownloadEntry) = Intent(context, EnginePlayerActivity::class.java).putExtra(DOWNLOAD, entry.id)

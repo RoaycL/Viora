@@ -1,6 +1,4 @@
-// Debug-only trial of the Rust engine on Windows; same steps as the TV trial
-// page (native/android-tv/.../EngineBrowser.kt). No WinUI here, so the JVM-like
-// loopback test (tests/EngineTrial) can run it on any OS.
+// Rust engine adapter shared by the Windows shell and the cross-platform loopback test.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -53,8 +51,58 @@ internal sealed record SavedServer(ServerKind Kind, string Address, string Usern
 /// <summary>One stream for the system player plus what the progress reports need.</summary>
 internal sealed record TrialPlayback(
     string Title, string Url, IReadOnlyDictionary<string, string> Headers, long StartMs,
-    MediaSource Source, string? PlaySessionId, MediaItem Item, bool Offline = false, string? SubtitlePath = null,
-    IReadOnlyList<ServerSubtitle>? Subtitles = null);
+    MediaSource Source, string? PlaySessionId, MediaItem Item, PlaybackSession? Session, DownloadEntry? Download = null,
+    IReadOnlyList<ServerSubtitle>? Subtitles = null)
+{
+    public bool Offline => Session is null;
+}
+
+/// <summary>One version selection. Switching the shell's server cannot redirect its requests
+/// or let an old window's stop callback shut down the next stream.</summary>
+internal sealed class PlaybackSession(string server, ServerAccount account, MediaItem item, PlaybackInfo info, ClientIdentity identity) : IDisposable
+{
+    public string ServerId => server;
+    public ServerAccount Account => account;
+    public MediaItem Item => item;
+    public PlaybackInfo Info => info;
+    public MediaSource[] Sources => info.Sources;
+    private readonly List<LocalStream> _relays = [];
+    private volatile bool _closed;
+
+    public void RequireOpen() => ObjectDisposedException.ThrowIf(_closed, this);
+
+    // Windows can't send token headers itself. Both the video and its external subtitles
+    // keep their relays through a transcode and let go of them together on stop.
+    public async Task<string> Address(string url, IReadOnlyDictionary<string, string> headers)
+    {
+        RequireOpen();
+        if (headers.Keys.All(k => k.Equals("User-Agent", StringComparison.OrdinalIgnoreCase)
+                               || k.Equals("Accept-Language", StringComparison.OrdinalIgnoreCase))) return url;
+        var relay = await VioraEngineMethods.LocalStream(
+            new PlaybackRequest(url, headers.Select(h => new Header(h.Key, h.Value)).ToArray()), identity);
+        lock (_relays)
+        {
+            if (!_closed)
+            {
+                _relays.Add(relay);
+                return relay.Url();
+            }
+        }
+        relay.Dispose();
+        throw new ObjectDisposedException(nameof(PlaybackSession));
+    }
+
+    public void Dispose()
+    {
+        lock (_relays)
+        {
+            _closed = true;
+            // The last UniFFI handle drops LocalStream, which stops the listener.
+            foreach (var relay in _relays) relay.Dispose();
+            _relays.Clear();
+        }
+    }
+}
 
 /// <summary>An external subtitle file on the server that the Windows player can show (SRT / WebVTT / TTML).</summary>
 internal sealed record ServerSubtitle(string Url, IReadOnlyDictionary<string, string> Headers, string? Language, string Label, bool IsDefault);
@@ -179,10 +227,12 @@ internal sealed partial class EngineTrialSession : IDisposable
     public string? ImportStableOnce(string path, IReadOnlyDictionary<string, string>? vault = null)
     {
         if (_store.Setting(StableImportedKey) is not null || !File.Exists(path)) return null;
-        // Done or not, it is not tried at every start: 设置 has it too.
-        _store.SetSetting(StableImportedKey, "1");
         try { return Import(path, vault, out var some) is { } text && some ? text : null; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or EngineException) { return null; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or EngineException)
+        {
+            AppLog.Write($"operation=stableImport stage=read outcome=failed errorCode={e.GetType().Name}");
+            return "稳定版配置导入失败，请在设置中重试，或重新启动应用";
+        }
     }
 
     /// <summary>
@@ -197,7 +247,6 @@ internal sealed partial class EngineTrialSession : IDisposable
         var prefs = File.ReadAllText(path);
         vault ??= StableVault.Read(Path.Combine(Path.GetDirectoryName(path)!, StableVault.FileName));
         var summary = _store.ImportFlutterPrefs(prefs, new Dictionary<string, string>(vault));
-        _store.SetSetting(StableImportedKey, "1");
         ImportPins(prefs);
         var moved = 0;
         HashSet<string> signedIn = [], wanting = [];
@@ -246,6 +295,7 @@ internal sealed partial class EngineTrialSession : IDisposable
         // Some have no password at all (Plex, or an account without one): being signed in is enough.
         wanting.ExceptWith(signedIn);
         if (wanting.Count > 0) text += $"。{wanting.Count} 台服务器的密码没能读出来，登录时再输一次";
+        _store.SetSetting(StableImportedKey, "1");
         return text;
     }
 
@@ -292,7 +342,7 @@ internal sealed partial class EngineTrialSession : IDisposable
     /// <summary>One playing episode's danmaku and the viewer's time shift; null when off or nothing fits.</summary>
     public async Task<(DanmakuTrack Track, long ShiftMs)?> Danmaku(TrialPlayback playback)
     {
-        if (ServerId is not { } server || !Settings.Danmaku.Enabled || DanmakuSources() is not { } config) return null;
+        if (playback.Session?.ServerId is not { } server || !Settings.Danmaku.Enabled || DanmakuSources() is not { } config) return null;
         var target = VioraEngineMethods.DanmakuTarget(server, playback.Item);
         if (await VioraEngineMethods.DanmakuResolve(_store, config, target) is not { } track) return null;
         return (track, VioraEngineMethods.DanmakuChoice(_store, target.Key)?.ShiftMs ?? 0);
@@ -315,7 +365,7 @@ internal sealed partial class EngineTrialSession : IDisposable
         var title = episode ? null : item;
         if (episode && item.SeriesId is { } series && !playback.Offline)
         {
-            try { title = await Account.Item(series); }
+            try { title = await Owner(playback).Item(series); }
             catch (EngineException e) { System.Diagnostics.Debug.WriteLine($"series: {e.GetType().Name}"); }
         }
         var query = new SubtitleQuery(
@@ -378,71 +428,15 @@ internal sealed partial class EngineTrialSession : IDisposable
         }
     }
 
-    private string Scope(string id)
-    {
-        var record = _store.Server(id) ?? throw new InvalidOperationException("server gone");
-        return VioraEngineMethods.AccountScope(id, record.Kind, record.Username, _userId);
-    }
-
-    /// <summary>Starts (or resumes) downloading one version from the signed-in server.</summary>
-    public async Task<DownloadEntry> Download(MediaItem item, PlaybackInfo info, MediaSource source, string dir)
-    {
-        var account = Account;
-        var id = ServerId ?? throw new InvalidOperationException("Sign in first.");
-        var request = ForPlayback(id, await account.StreamRequest(source, info.PlaySessionId));
-        return await Downloads(dir).Add(id, Scope(id), item, source, request);
-    }
-
-    /// <summary>
-    /// The address to give the Windows player. A URL source can't send request headers, so a
-    /// stream that needs them (fnOS: Authorization) goes through the engine's loopback relay,
-    /// which lives until <see cref="ReleaseRelay"/> or the next playback.
-    /// </summary>
-    public async Task<string> PlayerUrl(TrialPlayback playback)
-    {
-        ReleaseRelay();
-        // User-Agent / Accept-Language are courtesy; only a stream that needs more (a token) is relayed.
-        if (playback.Offline || playback.Headers.Keys.All(k => k.Equals("User-Agent", StringComparison.OrdinalIgnoreCase)
-                                                             || k.Equals("Accept-Language", StringComparison.OrdinalIgnoreCase)))
-            return playback.Url;
-        _relay = await VioraEngineMethods.LocalStream(
-            new PlaybackRequest(playback.Url, playback.Headers.Select(h => new Header(h.Key, h.Value)).ToArray()), _identity);
-        return _relay.Url();
-    }
-
-    private LocalStream? _relay;
-    private readonly List<LocalStream> _subtitleRelays = [];
-
-    public void ReleaseRelay()
-    {
-        _relay?.Stop();
-        _relay?.Dispose();
-        _relay = null;
-        foreach (var r in _subtitleRelays) { r.Stop(); r.Dispose(); }
-        _subtitleRelays.Clear();
-    }
-
     /// <summary>SRT / WebVTT / TTML: what the Windows player draws itself.</summary>
     public static bool WindowsShowsSubtitle(string? codec) =>
         codec?.ToLowerInvariant() is "srt" or "subrip" or "vtt" or "webvtt" or "ttml";
-
-    /// <summary>A server subtitle's address for the player (relayed when it needs a token header, like fnOS).</summary>
-    public async Task<string> PlayerSubtitleUrl(ServerSubtitle subtitle)
-    {
-        if (subtitle.Headers.Keys.All(k => k.Equals("User-Agent", StringComparison.OrdinalIgnoreCase)
-                                           || k.Equals("Accept-Language", StringComparison.OrdinalIgnoreCase)))
-            return subtitle.Url;
-        var relay = await VioraEngineMethods.LocalStream(
-            new PlaybackRequest(subtitle.Url, subtitle.Headers.Select(h => new Header(h.Key, h.Value)).ToArray()), _identity);
-        _subtitleRelays.Add(relay);
-        return relay.Url();
-    }
 
     /// <summary>Intro / recap / credits / preview for what is playing (server markers, intro databases, chapter names).</summary>
     public async Task<SkipSegment[]> Segments(TrialPlayback playback, long durationMs)
     {
         if (playback.Offline) return [];
-        var result = await Account.Segments(_store, playback.Item, playback.Source.Id, durationMs, Settings.SegmentLookup());
+        var result = await Owner(playback).Segments(_store, playback.Item, playback.Source.Id, durationMs, Settings.SegmentLookup());
         return result.Segments;
     }
 
@@ -457,7 +451,7 @@ internal sealed partial class EngineTrialSession : IDisposable
     /// <summary>A finished download as a local playback (nothing reported to the server).</summary>
     public static TrialPlayback Offline(DownloadEntry entry) => new(
         Caption(entry.Item) + " · 已下载", new Uri(entry.Path).AbsoluteUri, new Dictionary<string, string>(),
-        entry.Played ? 0 : entry.PositionMs, entry.Source, null, entry.Item, Offline: true);
+        entry.Played ? 0 : entry.PositionMs, entry.Source, null, entry.Item, Session: null, Download: entry);
 
     public static string DownloadCaption(DownloadEntry entry)
     {
@@ -496,7 +490,10 @@ internal sealed partial class EngineTrialSession : IDisposable
             _userId = session.UserId;
             ServerId = Remember(kind, url, user, password);
             if (ServerId is not null)
+            {
                 _secrets.Put(SessionKey + ServerId, JsonSerializer.Serialize(new { userId = session.UserId, token = session.Token }));
+                _ = ReplayPlayback(ServerId, next);
+            }
             return libraries;
         }
         catch
@@ -537,6 +534,7 @@ internal sealed partial class EngineTrialSession : IDisposable
                 _account = next;
                 ServerId = id;
                 _userId = userId;
+                _ = ReplayPlayback(id, next);
                 return libraries;
             }
             catch (EngineException.AuthRejected)
@@ -700,8 +698,8 @@ internal sealed partial class EngineTrialSession : IDisposable
         if (!scopes.TryGetValue(id, out var scope) || _indexed == scope) return;
         // Every known server stays bound, so the current one's sync keeps the others' indexes.
         _store.BindIndexAccounts(scopes);
-        await VioraEngineMethods.SyncIndex(_store, account, id, scope, false);
-        _indexed = scope;
+        var result = await VioraEngineMethods.SyncIndex(_store, account, id, scope, false);
+        if (result.Written && ReferenceEquals(_account, account) && ServerId == id) _indexed = scope;
     }
 
     /// <summary>Index identity of every saved server whose user is known (signed in now, or a saved session).</summary>
@@ -782,7 +780,8 @@ internal sealed partial class EngineTrialSession : IDisposable
             var at = _store.IndexSyncedAt(record.Id);
             if (at is { } t && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - t < SideIndexMaxAgeMs) return null;
             var sync = VioraEngineMethods.SyncIndex(_store, _others[record.Id].Account, record.Id, scopes[record.Id], false);
-            var done = await Task.WhenAny(sync, Task.Delay(SideTimeout * 4)) == sync && sync.IsCompletedSuccessfully;
+            var done = await Task.WhenAny(sync, Task.Delay(SideTimeout * 4)) == sync
+                && sync.IsCompletedSuccessfully && sync.Result.Written;
             if (!done) _ = sync.ContinueWith(x => _ = x.Exception, TaskScheduler.Default);
             return done || at is not null ? null : (record.Name.Length > 0 ? record.Name : record.Username);
         });
@@ -859,10 +858,12 @@ internal sealed partial class EngineTrialSession : IDisposable
 
     public async Task<MediaLibrary[]> SwitchTo(string id)
     {
-        if (!_others.Remove(id, out var next)) throw new InvalidOperationException("That server is not signed in.");
-        MediaLibrary[] libraries;
-        try { libraries = await next.Account.Libraries(); }
-        catch { next.Account.Dispose(); throw; }
+        if (!_others.TryGetValue(id, out var next)) throw new FormException("这台服务器没有登录");
+        var libraries = await next.Account.Libraries();
+        // A slow library listing cannot restore an account that was signed out or replaced meanwhile.
+        if (!_others.TryGetValue(id, out var current) || !ReferenceEquals(next.Account, current.Account))
+            throw new FormException("服务器登录已变更，请重新选择");
+        _others.Remove(id);
         if (_account is { } previous && ServerId is { } previousId) _others[previousId] = (previous, _userId);
         else _account?.Dispose();
         _account = next.Account;
@@ -876,21 +877,43 @@ internal sealed partial class EngineTrialSession : IDisposable
 
     public Task<MediaItem[]> Episodes(MediaItem series) => Account.Episodes(series.Id, null);
 
-    /// <summary>The versions the server offers; at least one, or an error naming the title.</summary>
-    public async Task<PlaybackInfo> Versions(MediaItem item)
+    /// <summary>Bind the picker and all subsequent requests to the selected server and sign-in.</summary>
+    public async Task<PlaybackSession> Versions(ServerItem selected)
     {
-        var info = await Account.PlaybackInfo(item.Id, true);
-        if (info.Sources.Length == 0)
-            throw new EngineException.ItemUnavailable($"{item.Name}: the server offers no playable version");
-        return info;
+        if (selected.ServerId != ServerId) throw new FormException("请先切换到影片所在的服务器");
+        var account = Account;
+        var info = await account.PlaybackInfo(selected.Item.Id, true);
+        if (info.Sources.Length == 0) throw new FormException("服务器没有可播放的版本");
+        var session = new PlaybackSession(selected.ServerId, account, selected.Item, info, _identity);
+        CheckCurrent(session);
+        return session;
     }
 
-    /// <summary>Opens one version from the saved position.</summary>
-    public async Task<TrialPlayback> Open(MediaItem item, PlaybackInfo info, MediaSource source)
+    private ServerAccount Owner(TrialPlayback playback) =>
+        playback.Session is { } session && ReferenceEquals(session.Account, AccountOf(session.ServerId))
+            ? session.Account : throw new FormException("原播放账号已退出，请重新打开影片");
+
+    /// <summary>Only an unspecified version may default to the first one.</summary>
+    private static MediaSource SelectSource(PlaybackInfo info, string? sourceId) =>
+        info.Sources.FirstOrDefault(s => sourceId is null || s.Id == sourceId)
+        ?? throw new FormException("所选版本已不可用，请重新选择版本");
+
+    public void CheckCurrent(PlaybackSession session)
     {
-        var account = Account;
-        var request = ForPlayback(ServerId, await account.StreamRequest(source, info.PlaySessionId));
-        var resume = item.UserData is { Played: false } data ? Math.Max(0, data.PositionMs) : 0L;
+        session.RequireOpen();
+        if (session.ServerId != ServerId || !ReferenceEquals(session.Account, _account))
+            throw new FormException("播放账号已切换，请重新选择影片");
+    }
+
+    public async Task<TrialPlayback> Open(PlaybackSession session, string? sourceId = null, long? atMs = null)
+    {
+        CheckCurrent(session);
+        var account = session.Account;
+        var item = session.Item;
+        var info = session.Info;
+        var source = SelectSource(info, sourceId);
+        var request = ForPlayback(session.ServerId, await account.StreamRequest(source, info.PlaySessionId));
+        var resume = atMs is { } at ? Math.Max(0, at) : ResumePosition(session.ServerId, item);
         var subtitles = new List<ServerSubtitle>();
         foreach (var stream in source.Streams)
         {
@@ -901,13 +924,14 @@ internal sealed partial class EngineTrialSession : IDisposable
         }
         return new TrialPlayback(
             Caption(item), request.Url, request.Headers.ToDictionary(h => h.Name, h => h.Value), resume,
-            source, info.PlaySessionId, item, Subtitles: subtitles);
+            source, info.PlaySessionId, item, session, Subtitles: subtitles);
     }
 
     /// <summary>The same version transcoded to H.264/AAC (for files Windows can't decode).</summary>
     public async Task<TrialPlayback> Transcoded(TrialPlayback playback, long atMs)
     {
-        var request = ForPlayback(ServerId, await Account.TranscodeRequest(playback.Source, playback.PlaySessionId, null, 0));
+        playback.Session?.RequireOpen();
+        var request = ForPlayback(playback.Session?.ServerId, await Owner(playback).TranscodeRequest(playback.Source, playback.PlaySessionId, null, 0));
         return playback with
         {
             Url = request.Url,
@@ -986,18 +1010,6 @@ internal sealed partial class EngineTrialSession : IDisposable
 
     /// <summary>Marks watched or unwatched on the server.</summary>
     public Task SetPlayed(MediaItem item, bool played) => Account.SetPlayed(item.Id, played);
-
-    public Task Report(ReportKind kind, TrialPlayback playback, long positionMs, bool paused) =>
-        playback.Offline ? Task.CompletedTask
-            : Reported(kind, playback, positionMs, paused);
-
-    private Task Reported(ReportKind kind, TrialPlayback playback, long positionMs, bool paused)
-    {
-        // The server may not say when a title was watched (fnOS): this device's own time fills in.
-        if (kind != ReportKind.Progress && ServerId is { } here)
-            _store.RecordPlayed(Scope(here), playback.Item.Id, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-        return Account.Report(kind, playback.Source, Math.Max(0, positionMs), playback.PlaySessionId, paused);
-    }
 
     public void SignOut()
     {

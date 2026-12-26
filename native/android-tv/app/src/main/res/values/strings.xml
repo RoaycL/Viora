@@ -22,6 +22,7 @@
     <string name="resume_continue">继续播放</string>
     <string name="resume_restart">从头播放</string>
     <string name="resume_unavailable">暂时无法读取本机进度，本次播放不会保存进度。</string>
+    <string name="resume_save_failed">本机进度保存失败，重新打开时可能无法从当前位置继续。请检查设备剩余空间。</string>
     <string name="resume_not_seekable">片源暂不支持跳转，已保留原有进度。</string>
     <string name="confirm_exit">再按一次返回键退出 Viora</string>
     <string name="duration_unknown">片源时长未知，暂时无法按百分比跳转。</string>

@@ -99,7 +99,7 @@ internal sealed partial class MpvPlayerPage : Grid
     private PlayerContext? _context;
     private bool _transcoded, _closed, _switching, _finished;
     private double _positionS, _durationS, _cacheS, _rate = 1;
-    private bool _paused, _buffering, _loaded;
+    private bool _paused, _buffering, _loaded, _clockReady;
     private double? _pendingSeek;
     private double _volume;
     private bool _muted;
@@ -162,7 +162,7 @@ internal sealed partial class MpvPlayerPage : Grid
             return timer;
         }
         _tick = Timer(250, Tick, true);
-        _report = Timer(10_000, Report, true);
+        _report = Timer(2_000, Report, true);
         _toastTimer = Timer(2_000, () => _toast.Visibility = Visibility.Collapsed, false);
         _seekTimer = Timer(800, CommitSeek, false);
         _countdownTimer = Timer(1_000, Countdown, true);
@@ -359,10 +359,10 @@ internal sealed partial class MpvPlayerPage : Grid
     /// <summary>Plays <paramref name="stream"/>: a new title, another version, or the same one transcoded.</summary>
     public async void Open(ServerStream stream, bool transcoded = false)
     {
-        if (!transcoded) StopReporting(ended: false);
+        if (!ReferenceEquals(_stream?.Recorder, stream.Recorder)) StopReporting(ended: false);
         _stream = stream;
         _transcoded = transcoded;
-        _loaded = _switching = _finished = false;
+        _loaded = _clockReady = _switching = _finished = false;
         _defaultSubtitle = null;
         _pendingSeek = null;
         _error.Visibility = Visibility.Collapsed;
@@ -377,11 +377,12 @@ internal sealed partial class MpvPlayerPage : Grid
         }
         catch (Exception e)
         {
+            if (_closed || !ReferenceEquals(_stream, stream)) return;
             MpvTrace.Write($"start failed: {e.GetType().Name} {e.Message}");
             Fail("mpv 播放器没能启动：" + e.Message);
             return;
         }
-        if (!ReferenceEquals(_stream, stream) || _mpv is null) return;
+        if (_closed || !ReferenceEquals(_stream, stream) || _mpv is null) return;
         MpvTrace.Write("loading");
         Buffer(_mpv);
         // As they are when it starts: the system's proxy may have come or gone since.
@@ -465,7 +466,11 @@ internal sealed partial class MpvPlayerPage : Grid
     /// <summary>The window went to the notification area.</summary>
     public void PauseHidden()
     {
-        if (_mpv is { } mpv && _loaded) mpv.Paused = true;
+        if (_mpv is { } mpv && _loaded)
+        {
+            mpv.Paused = true;
+            Report();
+        }
     }
 
     private void Reset(ServerStream stream)
@@ -568,17 +573,30 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private void Hook(MpvPlayer mpv)
     {
-        void Ui(Action a) => DispatcherQueue.TryEnqueue(() => { if (!_closed && ReferenceEquals(_mpv, mpv)) a(); });
+        void Ui(Action a)
+        {
+            var stream = _stream;
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (!_closed && !_switching && ReferenceEquals(_mpv, mpv) && ReferenceEquals(_stream, stream)) a();
+            });
+        }
         mpv.PositionChanged += s => _positionS = s; // read by the danmaku clock and the 250 ms tick
         mpv.DurationChanged += s => Ui(() => { _durationS = s; _durationText.Text = PlayerRules.Clock(s); });
         mpv.CacheChanged += s => _cacheS = s;
-        mpv.PausedChanged += p => Ui(() => { _paused = p; ShowPlaying(); if (p) ShowOsd(); });
+        mpv.PausedChanged += p => Ui(() => { _paused = p; ShowPlaying(); if (p) ShowOsd(); Report(); });
+        mpv.PlaybackRestarted += () => Ui(() => { _clockReady = true; Report(); });
         mpv.BufferingChanged += b => Ui(() => _buffering = b);
         mpv.SpeedChanged += s => Ui(() => { _rate = s; _rateText.Text = Math.Abs(s - 1) < 0.001 ? "倍速" : PlayerRules.Rate(s) + "x"; });
         mpv.FileLoaded += () => Ui(() => { _loaded = true; StyleSubtitles(); PickSubtitle(); if (_sleepStopped) mpv.Paused = true; AskStillWatching(); LoadExtras(); });
         mpv.TracksChanged += () => Ui(PickSubtitle);
         mpv.EndFile += (reason, error) => Ui(() => OnEnd(reason, error));
-        mpv.Finished += () => Ui(() => { _finished = true; _ = OnFinished(); });
+        mpv.Finished += () => Ui(() =>
+        {
+            if (!_loaded || _finished || mpv.Get("eof-reached") != "yes") return;
+            _finished = true;
+            _ = OnFinished();
+        });
         mpv.Log += MpvTrace.Write;
         mpv.FileLoaded += () => MpvTrace.Write("file loaded");
         mpv.EndFile += (reason, error) => MpvTrace.Write($"end file {reason} {error}");
@@ -642,14 +660,16 @@ internal sealed partial class MpvPlayerPage : Grid
     {
         _tried.Clear();
         _error.Visibility = Visibility.Collapsed;
-        if (_stream is { } stream) Open(stream with { StartMs = Math.Max((long)(_positionS * 1000), 0) }, transcoded: _transcoded);
+        if (_stream is not { } stream) return;
+        if (stream.Recorder.Closed) _ = HandOver(() => stream.Replay(0));
+        else Open(stream with { StartMs = RecoveryPosition(stream) }, transcoded: _transcoded);
     }
 
     /// <summary>The original can't be played here: once, ask the server to transcode and go on from the same spot.</summary>
     private bool TryTranscode()
     {
         if (_stream is not { Transcode: { } transcode } stream || _transcoded) return false;
-        var at = Math.Max((long)(_positionS * 1000), stream.StartMs);
+        var at = RecoveryPosition(stream);
         _loaded = false;
         Toast("这个片源放不了，正在改用服务器转码…", 5);
         _ = Switch();
@@ -678,7 +698,7 @@ internal sealed partial class MpvPlayerPage : Grid
     {
         if (_stream is not { } stream || _context is not { } context) { Fail(message); return; }
         _tried.Add(VersionKey(context.ServerId, context.Source.Id));
-        var at = Math.Max((long)(_positionS * 1000), stream.StartMs);
+        var at = RecoveryPosition(stream);
         Toast("当前版本无法播放，正在尝试其他版本…", 5);
         while (true)
         {
@@ -716,7 +736,7 @@ internal sealed partial class MpvPlayerPage : Grid
         }
         if (Sleeping()) return;
         if (context is not null && IsEpisode) await FindNeighbours(context);
-        if (_closed || !ReferenceEquals(_context, context) || Sleeping()) return;
+        if (_closed || _switching || !_finished || !ReferenceEquals(_context, context) || Sleeping()) return;
         if (_next is { } next) { _goingOn = true; await GoTo(next); }
         else Close();
     }
@@ -1137,11 +1157,14 @@ internal sealed partial class MpvPlayerPage : Grid
     {
         if (_mpv is null || !_loaded) return;
         if (_durationS > 0) seconds = Math.Clamp(seconds, 0, Math.Max(0, _durationS - 1));
-        _positionS = seconds;
-        _finished = false;
+        if (_finished && _stream is { } stream)
+        {
+            _ = HandOver(() => stream.Replay((long)(seconds * 1000)));
+            return;
+        }
+        _clockReady = false;
         _mpv.Seek(seconds);
         ShowTimes();
-        Report();
     }
 
     /// <summary>Keys move a target first; the picture follows 0.8 s after the last press.</summary>
@@ -1177,12 +1200,10 @@ internal sealed partial class MpvPlayerPage : Grid
     private void TogglePause()
     {
         if (_mpv is null || !_loaded) return;
-        if (_finished)
+        if (_finished && _stream is { } stream)
         {
-            // Watching it again is a new viewing: progress is reported once more.
-            _reported = null;
-            _report.Start();
-            SeekTo(0);
+            _ = HandOver(() => stream.Replay(0));
+            return;
         }
         _mpv.Paused = !_paused;
         ShowOsd();
@@ -1307,22 +1328,29 @@ internal sealed partial class MpvPlayerPage : Grid
 
     // ---- reports and closing ----
 
-    private void Report()
+    private long RecoveryPosition(ServerStream stream) => ActualPosition() ?? stream.Recorder.LastPosition ?? stream.StartMs;
+
+    // Only mpv's clock is authoritative. Neither the 800 ms keyboard preview nor
+    // the position requested by seek is a checkpoint before playback restarts.
+    private long? ActualPosition()
     {
-        if (_stream is not { } stream || !_loaded) return;
-        _ = stream.Progress((long)(_positionS * 1000), _paused);
+        if (!_loaded || !_clockReady || _mpv is not { } mpv || mpv.Get("seeking") == "yes") return null;
+        return mpv.GetDouble("time-pos") is >= 0 and var at && double.IsFinite(at) ? (long)(at * 1000) : null;
+    }
+
+    public void Report()
+    {
+        if (!_closed && !_switching && !_finished && _stream is { } stream && ActualPosition() is long at)
+            _ = stream.Recorder.Sample(at, _paused);
     }
 
     private void StopReporting(bool ended)
     {
         _report.Stop();
-        if (_stream is not { } stream || _reported == stream) return;
-        _reported = stream;
-        var at = ended && _durationS > 0 ? _durationS : _positionS;
-        _ = stream.Stopped((long)(at * 1000));
+        if (_stream is not { } stream || stream.Recorder.Closed) return;
+        var at = ended && _durationS > 0 ? (long)(_durationS * 1000) : ActualPosition();
+        _ = stream.Recorder.Stop(at, ended);
     }
-
-    private ServerStream? _reported;
 
     /// <summary>Leaves the player: the window goes back to how it was, and the page is taken off.</summary>
     public void Close()

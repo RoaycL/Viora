@@ -71,7 +71,48 @@ fn time<T>(label: &str, f: impl FnOnce() -> T) -> T {
     out
 }
 
+// Run the same driver against both revisions. Include normalization, grouping
+// and result construction. Input generation and correctness checks are untimed.
+fn stress() {
+    for (n, repeated, gaps) in [(420, false, true), (420, true, false), (10000, true, false)] {
+        let rows = (0..n)
+            .map(|i| {
+                let mut it = item(i);
+                it.kind = ItemKind::Movie;
+                it.name = if repeated {
+                    "同名".into()
+                } else {
+                    format!("片名{i}")
+                };
+                it.tmdb_id = (!gaps || i % 7 != 0).then(|| i.to_string());
+                ServerItem {
+                    server_id: format!("s{}", i % 16),
+                    item: it,
+                }
+            })
+            .collect();
+        let start = Instant::now();
+        let titles = group_titles(rows);
+        let ns = start.elapsed().as_nanos();
+        assert_eq!(titles.len(), n);
+        for (i, group) in titles.iter().enumerate() {
+            assert_eq!(group.copies.len(), 1);
+            assert_eq!(group.copies[0].item.id, format!("i{i}"));
+        }
+        println!("group_{n}_repeated_{repeated} {ns}");
+    }
+    let long = "長".repeat(20_000);
+    let start = Instant::now();
+    let pinyin = viora_engine::title::title_pinyin(&long);
+    let ns = start.elapsed().as_nanos();
+    assert_eq!(pinyin.split(' ').count(), 16);
+    println!("pinyin_20000 {ns}");
+}
+
 fn main() {
+    if std::env::args().any(|a| a == "--stress") {
+        return stress();
+    }
     let store = Store::in_memory().unwrap();
     let servers: HashMap<String, String> = (0..16)
         .map(|s| (format!("s{s}"), format!("a{s}")))
@@ -88,7 +129,38 @@ fn main() {
             ));
         }
     });
-    for q in ["sg", "时光", "zhongqing", "ironman", "x"] {
+    let queries = ["sg", "时光", "zhongqing", "ironman", "x"];
+    // Emit every sample for paired revision comparisons. Verify the *ordered*
+    // copies after timing each search, including the last item at the limit.
+    if std::env::args().any(|arg| arg == "--search") {
+        for q in queries {
+            let mut reference = None;
+            for _ in 0..11 {
+                let start = Instant::now();
+                let result = store.search_index(q.into(), 1000).unwrap();
+                let elapsed = start.elapsed().as_nanos();
+                let ids: Vec<Vec<_>> = result
+                    .iter()
+                    .map(|group| {
+                        group
+                            .copies
+                            .iter()
+                            .map(|c| format!("{}/{}", c.server_id, c.item.id))
+                            .collect()
+                    })
+                    .collect();
+                if let Some(expected) = &reference {
+                    assert_eq!(expected, &ids);
+                } else {
+                    println!("result {q} {ids:?}");
+                    reference = Some(ids);
+                }
+                println!("search {q} {elapsed}");
+            }
+        }
+        return;
+    }
+    for q in queries {
         let r = time(&format!("search {q:?}"), || {
             store.search_index(q.into(), 1000).unwrap()
         });

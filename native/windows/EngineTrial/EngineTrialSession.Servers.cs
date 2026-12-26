@@ -123,6 +123,7 @@ internal sealed partial class EngineTrialSession
             return AccountOf(record.Id) is not null;
         }
         _others[record.Id] = opened;
+        _ = ReplayPlayback(record.Id, opened.Account);
         return true;
     }
 
@@ -361,10 +362,13 @@ internal sealed partial class EngineTrialSession
             _account?.Dispose();
             (_account, _userId, ServerId, _indexed) = (account, userId, id, null);
             _store.SetSetting(LastServerKey, id);
-            return;
         }
-        if (_others.Remove(id, out var old)) old.Account.Dispose();
-        _others[id] = (account, userId);
+        else
+        {
+            if (_others.Remove(id, out var old)) old.Account.Dispose();
+            _others[id] = (account, userId);
+        }
+        _ = ReplayPlayback(id, account);
     }
 
     /// <summary>Reads the whole server into the local index again.</summary>
@@ -375,7 +379,10 @@ internal sealed partial class EngineTrialSession
         var scopes = IndexScopes();
         if (!scopes.TryGetValue(id, out var scope)) return;
         _store.BindIndexAccounts(scopes);
-        await VioraEngineMethods.SyncIndex(_store, On(id), id, scope, full);
+        var account = On(id);
+        var result = await VioraEngineMethods.SyncIndex(_store, account, id, scope, full);
+        if (!result.Written || !ReferenceEquals(account, AccountOf(id)))
+            throw new FormException("账号已切换或有更新的同步任务，本次结果未采用");
         Count(id);
     }
 
@@ -569,7 +576,11 @@ internal sealed partial class EngineTrialSession
     {
         if (_store.Server(entry.ServerId) is not { } record) throw new FormException("服务器已删除，无法继续下载");
         if (AccountOf(entry.ServerId) is null && !await ReadyFor(record)) throw new FormException("连不上这个下载所在的服务器");
-        await Downloads(dir).Resume(entry.Id, await On(entry.ServerId).StreamRequest(entry.Source, null));
+        if (ScopeOf(entry.ServerId) != entry.Account) throw new FormException("下载账号已切换，请使用原账号继续");
+        var account = On(entry.ServerId);
+        var request = await account.StreamRequest(entry.Source, null);
+        if (!ReferenceEquals(account, AccountOf(entry.ServerId))) throw new FormException("下载账号已切换，请使用原账号继续");
+        await Downloads(dir).Resume(entry.Id, ForPlayback(entry.ServerId, request));
     }
 
     /// <summary>Downloads to list, newest first: of the account now used on each server, and what kids mode allows.</summary>

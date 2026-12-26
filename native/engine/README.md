@@ -8,16 +8,18 @@
 - `plex`：plex.tv 账号密码登录（两步验证码接在密码后面）或 plex.tv/link 授权码、令牌登录；登录后到 plex.tv 换取这台服务器自己的访问令牌（别人共享的服务器需要）。媒体库、整库分页、继续观看（只留看了一半的，老服务器退回 On Deck）、最近添加（集换成所属剧集）、详情、季集、下一集、版本和音视频字幕轨、播放和字幕地址、timeline 进度上报、标记已看。
 - `fnos`：飞牛影视（没有官方接口，按网页端协议自己实现）：每个请求带 Authx 签名（签名错误自动重试两次），令牌过期时用内存里的密码重新登录一次；媒体库、整库分页（按页码，页不满或重复都算不完整）、继续观看、最近添加、详情、季集（集通过季查到所属剧集）、下一集、版本和音视频字幕轨（上次播放的版本排第一）、NAS 文件播放地址、外挂字幕下载请求、play/record 进度上报、标记已看和收藏。飞牛的文件地址只认请求头里的令牌，所以这一家的播放请求头带 Authorization。
 - `store`：本机 SQLite（一台设备一个文件，带版本号迁移；遇到更新版本 Viora 写过的库不动它）：服务器列表和排序、设置、本机播放时间（最多 500 条）、没发出去的停止上报、固定设备 ID。密码和令牌不进数据库，放系统凭据库（Windows 凭据管理器 / Android Keystore）。`import_flutter_prefs` 读稳定版的 shared_preferences 文件（Windows 的 JSON、Android 的 XML 都认），把服务器、设置、播放时间、待补发上报导进来，已有的不覆盖、重复导入不会多出来，旧文件只读不写；旧密码、令牌和 Key 由界面层先从旧凭据库读出来传进来（配置里有明文的以配置为准），再由界面层存进新凭据库。`account_scope` 和稳定版的账号身份算法一致，旧的播放时间能接上。
+- `playback` 统一管理双端的在线与已下载媒体进度。打开播放器时用 `resume_position` 或 `resume_across` 选默认位置。每次实际播放创建一个 `open_playback` 会话，先同步调用 `record` 保存实际位置，返回 true 时另起异步任务执行 `flush`。账号重新连接时调用 `replay_playback`。调用方保留会话到最后一个异步操作结束。详见[进度恢复和回退条件](../../docs/native-review.md)。
 - `index` / `title`：本机索引，和服务器列表在同一个 SQLite 文件里。每台服务器的电影和剧集（不含单集）整库同步进来（`sync_index`：所有媒体库都完整读到才替换旧索引，同步期间换了账号就不写），搜索支持中文、全拼和拼音首字母（多音字的几种读法都收，「漫长的季节」用 mcdjj 和 mzdjj 都能搜到），繁简、全角半角、「第二季」「(2021)」这类后缀都先归一化。跨服务器聚合按 TMDB / IMDb / TVDB 判断同一部片，没有 ID 时看标题和年份（差一年以内）；首页「最近入库」按服务器平均分名额，片多的服务器不会把别的挤掉。规则和稳定版一样。条目多了 `tvdb_id` 和入库时间 `added_ms`。
 - `ffi`：用 [UniFFI](https://mozilla.github.io/uniffi-rs/) 导出统一的 `ServerAccount`（Emby、Jellyfin、Plex、飞牛同一套方法，界面不用区分服务器类型）和 `plex_create_pin` / `plex_check_pin`，生成 Kotlin（官方）和 C#（[uniffi-bindgen-cs](https://github.com/NordSecurity/uniffi-bindgen-cs) v0.12.1，对应 UniFFI 0.32.2，所以 UniFFI 版本固定）。方法都是异步的，Kotlin 里是 `suspend fun`，C# 里是 `Task`。
-- 出错时错误里写明哪一家、哪个调用、哪个请求、HTTP 状态（`emby.item: emby GET /emby/Users/u1/Items/x -> HTTP 404`），不含查询参数和令牌；`set_logger` 接上宿主日志后，每个请求一行（方法、路径、状态、耗时），每个失败的调用一行。参数在发请求前检查，空 ID、负的播放位置、超范围的条数直接报 `InvalidArgument` 并说明原因。
+- `set_logger` 接收 HTTP 方法、服务类型、响应头状态和耗时。失败的账号调用记录操作与错误分类。返回给调用方的错误详情可能带请求路径，勿整段写入日志。按 `syncId` 检查同步结果，只有 `written=true` 才更新页面计数。见[原生排障步骤](../../docs/native-review.md)。
+- `search_index` 接受 1–1000 条，`index_latest` 接受 1–200 条。越界、空账号标识、负播放位置和超出 Emby 时间范围的值会返回 `InvalidArgument`。下载由引擎管理续传，调用方勿传 `Range` 或 `If-Range`。原生库首次打开旧数据库时会自动升到 v9，计划回退时须保留升级前副本。
 - 本机索引：Emby / Jellyfin 平时只取上次同步之后改过的条目（一个请求），30 天或 `force_full` 时整库重建（同时删掉服务器上已删除的）；Plex、飞牛没有按时间过滤的接口，每次整库。
 - 转码：`transcode_request` 让服务器转成 HLS（H.264 视频、AAC 立体声），给设备解不了的文件用。Emby / Jellyfin 走 `master.m3u8`，Plex 走 universal 转码器（按版本在 Media 里的位置选版本）。飞牛暂不支持，返回 `Unsupported`：它的转码接口还没在真实服务器上核实过。
 - `webdav`：WebDAV 配置同步，云端文件和稳定版互通（同一个 JSON 格式；设了口令时 PBKDF2-SHA256 6 万次 + AES-256-GCM，和稳定版的加密一样）。`webdav_sync` 判断哪边改了：只有云端改了就下载，只有本机改了就上传，两边都改了就合并（不删任何一边的服务器）再上传。写入用强 ETag 的 If-Match，没有强 ETag 时上传前再核对一次 rev；被别的设备抢先写了会重新合并，最多三次。缺少的目录自动建。设置内容由宿主通过 `SyncHost` 回调提供和合并，同步状态按文件分别存在本机 SQLite。
 - `tmdb`：TMDB 中文元数据补全（库里已是中文的不覆盖）、首页推荐行（含今日番剧，当天没有时退回最近三天）、详情（演职员、Logo、相似推荐、IMDb 编号）、分季、人物作品、片名搜索、播出平台专区。v4 令牌走 Bearer 头，v3 Key 放查询参数（日志不记查询参数）；列表缓存 6 小时、详情 3 天、分季 12 小时，存在本机 SQLite（最多 2000 条），断网时用过期副本；连接失败、5xx、429 隔 1 秒、3 秒各重试一次；同时最多 8 个请求（电视可调成 4）；儿童模式按分级和类型过滤推荐、相似作品、人物作品，不显示热门人物。内置令牌只在构建时用 `VIORA_TMDB_TOKEN` 注入。
 - `ratings`：外部评分（IMDb、烂番茄、Metacritic、Trakt），来源 OMDb、MDBList、Trakt，规则和稳定版相同：只按编号查、回复编号或类型对不上就拒用、每个来源各自最多 2 个请求、额度用完按服务器给的时间暂停、结果存 SQLite（有分 24 小时、没分 6 小时，最多 512 条，键是哈希、不存 Key）、查询失败时显示旧结果；只允许 HTTPS、不跟随跳转、回复最大 1 MB、每次 8 秒。错误是给界面看的中文短句，不带地址和 Key。内置 Key 只在构建时用 `VIORA_OMDB_KEY` / `VIORA_TRAKT_CLIENT_ID` / `VIORA_MDBLIST_KEY` 注入。
 - `subtitles`：在线字幕。`SubtitleSearch` 同时查射手网（伪）（用户的 token，先按原名再按中文名，剧集带 S01E02）和 OpenSubtitles（内置应用 Key，可选登录账号提高下载次数，令牌 23 小时内复用、被作废时重登一次）；从整季字幕包里挑对应那一集、中文优先简体、只要文本字幕；下载结果统一转成 UTF-8，`subtitle_save` 存成播放器能认的文件名。`ServerAccount.search_subtitles` / `download_subtitle` 让 Emby / Jellyfin 用服务器自己的字幕插件（Plex、飞牛没有）。错误是给播放器看的中文短句；token、密码不进日志。内置 Key 只在构建时用 `VIORA_OPENSUBTITLES_KEY` 注入。
-- `downloads`：离线下载，和稳定版一样：下原始文件（直接播放地址，不转码），一次一个、单连接，暂停后用 HTTP Range 从 `.part` 续传，可限速（0/2/5/10/20 MB/s），打开播放器时让路、关掉后接着下；`playable` 给播放页离线播放用，`record_progress` 记离线进度。下载列表存 SQLite；播放地址可能带令牌，只放内存，应用重启后由界面再传一次才继续。外挂字幕地址不保存。
+- `downloads`：离线下载，和稳定版一样：下原始文件（直接播放地址，不转码），一次一个、单连接，暂停后用 HTTP Range 从 `.part` 续传，可限速（0/2/5/10/20 MB/s），打开播放器时让路、关掉后接着下；`playable` 给播放页离线播放用，`PlaybackRun.record` 按已下载版本记录离线进度。下载列表存 SQLite；播放地址可能带令牌，只放内存，应用重启后由界面再传一次才继续。外挂字幕地址不保存。
 - `parental`：儿童模式。`set_parental` 打开后，引擎返回的所有列表（服务器列表、本地索引搜索和最近添加）只留适合所选年龄的作品；单集没有分级时按所属剧集判断，两者都没有时放行（和稳定版一样）。索引同步不受影响，关掉儿童模式后内容立刻回来。PIN 只存加盐哈希，和稳定版算法相同。
 - `update`：应用内更新。查 GitHub Releases 或自建 latest.json，只在打开「检查测试版」时提示测试版；安卓优先本机架构的拆分包、再用通用包；直连失败且填了反代时改走反代（下载的每次跳转也走反代）；安装包没有 SHA-256 或校验不一致就不交给安装。安装本身由各平台界面做。
 - `ServerAccount.favorites` / `recently_played`：收藏页（必须完整读完，读到一半变化就报错，不拿残缺列表覆盖）和「最近看过」。Plex 服务器没有收藏。
@@ -37,6 +39,8 @@
 ```sh
 cargo test --locked                 # 单元测试 + 回环假服务器测试（含断网、并发、极端输入：tests/stress.rs，最容易悄悄算错的 5 处：tests/corners.rs）
 cargo run --release --example bench # 5 万部片的索引、搜索、分组耗时
+cargo run --release --example bench -- --search # 同一片库每个词查 11 次，输出有序副本与纳秒
+cargo run --release --example bench -- --stress # 同名冲突与超长多音字，输出纳秒
 ./smoke/run-csharp.sh               # C# 程序经绑定调用 Rust，对假服务器跑登录到拉全库
 cargo run --features bindgen --bin uniffi-bindgen -- generate \
   --library target/release/libviora_engine.so --language kotlin --out-dir target/bindings/kotlin

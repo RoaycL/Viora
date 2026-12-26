@@ -325,21 +325,21 @@ impl PlexClient {
         let dirs = c["Directory"]
             .as_array()
             .ok_or(Error::InvalidResponse(String::new()))?;
-        Ok(dirs
-            .iter()
-            .filter_map(|d| {
-                let kind = d["type"].as_str()?;
-                if !matches!(kind, "movie" | "show") {
-                    return None;
-                }
-                Some(Section {
-                    key: json_str(&d["key"])?,
+        dirs.iter()
+            .filter(|d| matches!(d["type"].as_str(), Some("movie" | "show")))
+            .map(|d| {
+                Ok(Section {
+                    key: json_str(&d["key"]).ok_or_else(|| {
+                        Error::InvalidResponse(
+                            "plex library/sections: video library missing key".into(),
+                        )
+                    })?,
                     title: json_str(&d["title"]).unwrap_or_default(),
-                    movies: kind == "movie",
+                    movies: d["type"] == "movie",
                     composite: json_str(&d["composite"]),
                 })
             })
-            .collect::<Vec<_>>())
+            .collect()
     }
 
     pub async fn libraries(&self) -> Result<Vec<MediaLibrary>, Error> {

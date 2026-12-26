@@ -115,7 +115,7 @@ pub fn report_times(position_ms: u64) -> Result<ReportTimes, &'static str> {
     })
 }
 
-pub(crate) fn emby_report_ticks(position_ms: i64) -> Option<i64> {
+pub fn emby_report_ticks(position_ms: i64) -> Option<i64> {
     if position_ms < 0 {
         return None;
     }

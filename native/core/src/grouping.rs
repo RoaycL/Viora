@@ -6,6 +6,9 @@ use std::collections::{HashMap, HashSet};
 pub enum Kind {
     Movie,
     Series,
+    Season,
+    Episode,
+    Other,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -24,19 +27,22 @@ impl<'a> Title<'a> {
     fn keys(self) -> impl Iterator<Item = (Kind, usize, &'a str)> {
         self.ids
             .into_iter()
-            .chain([Some(self.normalized)])
+            .chain([(!self.normalized.is_empty()).then_some(self.normalized)])
             .enumerate()
             .filter_map(move |(i, id)| id.map(|s| (self.kind, i, s)))
     }
 
-    fn matches(&self, other: &Self) -> bool {
-        // Candidate buckets already enforce equal media kind.
+    pub fn matches(&self, other: &Self) -> bool {
+        if self.kind != other.kind {
+            return false;
+        }
         for (left, right) in self.ids.into_iter().zip(other.ids) {
             if let (Some(a), Some(b)) = (left, right) {
                 return a == b;
             }
         }
-        self.normalized == other.normalized
+        !self.normalized.is_empty()
+            && self.normalized == other.normalized
             && self
                 .year
                 .zip(other.year)
@@ -48,7 +54,6 @@ impl<'a> Title<'a> {
 /// mixed snapshots need the full alias search; do not shortcut an incomplete
 /// row, which can link two otherwise conflicting groups via a weaker key.
 pub fn group_titles(rows: &[Title<'_>]) -> Result<Vec<Vec<usize>>, &'static str> {
-    let mut complete = true;
     for row in rows {
         if row.scope.trim().is_empty() || row.item.trim().is_empty() {
             return Err("missing account scope or item ID");
@@ -61,29 +66,40 @@ pub fn group_titles(rows: &[Title<'_>]) -> Result<Vec<Vec<usize>>, &'static str>
         {
             return Err("provider IDs must be trimmed; use None for missing values");
         }
-        complete &= row.ids[0].is_some();
     }
-    if !complete {
-        return Ok(group_by_alias(rows));
+    Ok(group(rows, true))
+}
+
+/// The live feeds can repeat the same server item with conflicting metadata
+/// (local index followed by a network response). Keep its first occurrence
+/// across the snapshot. IDs have already been normalized by the provider.
+pub fn group_server_copies(rows: &[Title<'_>]) -> Vec<Vec<usize>> {
+    group(rows, false)
+}
+
+fn group(rows: &[Title<'_>], per_group: bool) -> Vec<Vec<usize>> {
+    if !rows.iter().all(|r| r.ids[0].is_some()) {
+        return group_by_alias(rows, per_group);
     }
     let mut index = HashMap::with_capacity(rows.len());
     let mut seen = HashSet::with_capacity(rows.len());
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for (i, row) in rows.iter().enumerate() {
-        let group = *index.entry((row.kind, row.ids[0])).or_insert(groups.len());
-        if group == groups.len() {
-            groups.push(Vec::new());
-        }
-        if seen.insert((group, row.scope, row.item)) {
+        let key = (row.kind, row.ids[0]);
+        if seen.insert((per_group.then_some(key), row.scope, row.item)) {
+            let group = *index.entry(key).or_insert(groups.len());
+            if group == groups.len() {
+                groups.push(Vec::new());
+            }
             groups[group].push(i);
         }
     }
-    Ok(groups)
+    groups
 }
 
 // Mirror media_index.dart groupTitles. Do not combine buckets into a union:
 // ID precedence, alias arrival order, and first-matching copy are observable.
-fn group_by_alias(rows: &[Title<'_>]) -> Vec<Vec<usize>> {
+fn group_by_alias(rows: &[Title<'_>], per_group: bool) -> Vec<Vec<usize>> {
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut index: HashMap<_, Vec<usize>> = HashMap::new();
     let mut seen = HashSet::new();
@@ -98,7 +114,7 @@ fn group_by_alias(rows: &[Title<'_>]) -> Vec<Vec<usize>> {
                     .find(|&g| groups[g].iter().any(|&j| row.matches(&rows[j])))
             })
             .unwrap_or(groups.len());
-        if !seen.insert((group, row.scope, row.item)) {
+        if !seen.insert((per_group.then_some(group), row.scope, row.item)) {
             continue;
         }
         if group == groups.len() {

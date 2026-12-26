@@ -13,7 +13,8 @@ import uniffi.viora_engine.PlexPin
 import uniffi.viora_engine.plexCheckPin
 import uniffi.viora_engine.plexCreatePin
 import uniffi.viora_engine.StreamKind
-import uniffi.viora_engine.ReportKind
+import uniffi.viora_engine.PlaybackRun
+import uniffi.viora_engine.ResumeCopy
 import uniffi.viora_engine.ServerAccount
 import uniffi.viora_engine.ServerKind
 import java.util.concurrent.ConcurrentHashMap
@@ -106,6 +107,7 @@ internal class EngineBrowser(
     val deviceName: String,
     /** Passwords, session tokens and WebDAV / danmaku secrets; the Keystore on a device. */
     internal val secrets: SecretVault = MemoryVault(),
+    internal val playbackWarning: (String) -> Unit = {},
 ) : AutoCloseable {
     data class Saved(val kind: ServerKind, val address: String, val username: String)
 
@@ -118,14 +120,15 @@ internal class EngineBrowser(
         val source: MediaSource,
         val playSessionId: String?,
         val subtitles: List<Subtitle>,
-        /** The server it plays from; empty for a downloaded file. */
-        val serverId: String = "",
+        val serverId: String,
+        val accountScope: String,
         /** True once the server transcodes because this device could not decode the file. */
         val transcoded: Boolean = false,
         val item: MediaItem? = null,
-        /** A downloaded file: nothing is reported to the server. */
-        val offline: Boolean = false,
-    )
+        val downloadId: String? = null,
+    ) {
+        val offline get() = downloadId != null
+    }
 
     /** An external subtitle file; embedded ones the player finds in the stream itself. */
     data class Subtitle(val url: String, val mimeType: String, val language: String?, val label: String, val isDefault: Boolean)
@@ -243,7 +246,6 @@ internal class EngineBrowser(
     fun importStableOnce(prefs: java.io.File, vault: () -> Map<String, String> = { emptyMap() }): String? {
         if (store.setting(STABLE_IMPORTED) != null || !prefs.isFile) return null
         val summary = store.importFlutterPrefs(prefs.readText(), vault())
-        store.setSetting(STABLE_IMPORTED, "1")
         var moved = 0
         val signedIn = HashSet<String>()
         val wanting = HashSet<String>()
@@ -255,6 +257,7 @@ internal class EngineBrowser(
                 val user = server?.let(store::server)?.userId
                 if (!value.isNullOrEmpty() && !user.isNullOrEmpty() && savedSession(server) == null) {
                     keepSession(server, user, value)
+                    check(savedSession(server) == (user to value)) { "旧版登录信息保存失败，请重新登录" }
                     signedIn += server
                 }
                 continue
@@ -270,15 +273,19 @@ internal class EngineBrowser(
                 else -> secret.field.takeIf { it.startsWith("segments.") || it.startsWith("ratings.") }
             } ?: continue
             if (!value.isNullOrEmpty()) {
-                if (secrets.get(key).isNullOrEmpty()) secrets.put(key, value)
-                moved++
+                if (secrets.get(key).isNullOrEmpty()) {
+                    secrets.put(key, value)
+                    check(secrets.get(key) == value) { "旧版凭据保存失败，请检查设备密钥库" }
+                    moved++
+                }
             } else if (secret.field == "password" && server != null) {
                 wanting += server
             }
         }
         // The sign-in form opens on an imported server, so only its password may be missing.
         if (store.setting(LAST_SERVER) == null) store.servers().firstOrNull()?.let { store.setSetting(LAST_SERVER, it.id) }
-        if (summary.serversAdded == 0u && summary.settings == 0u && summary.playTimes == 0u) return null
+        store.setSetting(STABLE_IMPORTED, "1")
+        if (summary.serversAdded == 0u && summary.settings == 0u && summary.playTimes == 0u && moved == 0) return null
         val parts = mutableListOf("服务器 ${summary.serversAdded} 台", "设置 ${summary.settings} 项")
         if (summary.playTimes > 0u) parts += "播放时间 ${summary.playTimes} 条"
         if (moved > 0) parts += "$moved 个密码或 Key"
@@ -385,9 +392,32 @@ internal class EngineBrowser(
 
     /** Puts [account] in place as this server's connection and makes it the server opened last. */
     internal fun take(id: String, account: ServerAccount, userId: String?) {
-        synchronized(opening) { opening.remove(id) }
-        opened.put(id, Opened(account, userId))?.account?.close()
+        synchronized(opening) {
+            opening.remove(id)
+            connected(id, Opened(account, userId))
+        }
         use(id)
+    }
+
+    /** Login and session restore share this path. Replaying a failed stop must not delay either. */
+    private fun connected(id: String, next: Opened) {
+        opened.put(id, next)?.account?.close()
+        work.launch {
+            try {
+                val scope = scopeOf(id)
+                if (accountOf(id) !== next.account) return@launch
+                val count = store.replayPlayback(id, scope, next.account)
+                if (count > 0) AppLog.write("operation=playback_replay outcome=ok count=$count")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (accountOf(id) !== next.account) return@launch
+                val line = "operation=playback_replay outcome=failed errorCode=${failure.javaClass.simpleName}"
+                Log.i("VioraEngine", line)
+                AppLog.write(line)
+                playbackWarning("未能向服务器补交播放进度，下次连接时会重试")
+            }
+        }
     }
 
     /** Makes a saved server the one opened last. */
@@ -411,6 +441,7 @@ internal class EngineBrowser(
         accountOf(id)?.let { return it }
         val record = store.server(id) ?: return null
         val asked = synchronized(opening) {
+            accountOf(id)?.let { return it }
             opening[id] ?: work.async { openSaved(record) }.also { opening[id] = it }
         }
         val found = asked.await()
@@ -418,7 +449,7 @@ internal class EngineBrowser(
             val wanted = opening[id] === asked
             if (wanted) opening.remove(id)
             // Edited, removed or opened by another way meanwhile: this account is no longer wanted.
-            if (found != null && wanted) opened.put(id, found)?.account?.close()
+            if (found != null && wanted) connected(id, found)
             else if (found != null && opened[id] !== found) runCatching { found.account.close() }
         }
         return accountOf(id)
@@ -515,15 +546,28 @@ internal class EngineBrowser(
         return accountScope(id, record.kind, record.username, opened[id]?.userId ?: savedSession(id)?.first ?: record.userId)
     }
 
+    /** A suspended operation must still belong to the account that supplied the item. */
+    internal fun requireOwner(id: String, scope: String?, account: ServerAccount? = accountOf(id)) {
+        if (account == null || scope.isNullOrEmpty() || scope != scopeOf(id) || account !== accountOf(id)) {
+            throw FormException("服务器账号已切换，请使用原账号重新选择影片")
+        }
+    }
+
+    internal fun selectedSource(info: PlaybackInfo, sourceId: String): MediaSource =
+        info.sources.firstOrNull { it.id == sourceId } ?: throw FormException("所选版本已不可用，请重新选择版本")
+
     /** Brings one signed-in server's index up to date; at most once a session unless [force]. */
     internal suspend fun ensureIndex(id: String, force: Boolean = false) {
-        val account = accountOf(id) ?: return
+        val account = accountOf(id) ?: throw FormException("服务器已断开，请重新登录后更新索引")
         val scopes = indexScopes()
-        val scope = scopes[id] ?: return
+        val scope = scopes[id] ?: throw FormException("当前服务器没有启用索引")
         if (!force && id in indexed) return
         // Every known server stays bound, so one server's sync keeps the others' indexes.
         store.bindIndexAccounts(scopes)
-        syncIndex(store, account, id, scope, force)
+        val result = syncIndex(store, account, id, scope, force)
+        if (!result.written || account !== accountOf(id) || scope != scopeOf(id)) {
+            throw FormException("账号已变更或已有新的同步请求，本次索引未生效")
+        }
         indexed += id
         count(id)
     }
@@ -649,15 +693,28 @@ internal class EngineBrowser(
         playSessionId = null,
         subtitles = emptyList(),
         item = entry.item,
-        offline = true,
+        serverId = entry.serverId,
+        accountScope = entry.account,
+        downloadId = entry.id,
     )
+
+    internal fun resumePosition(o: PlayerSource): Long =
+        store.resumePosition(o.accountScope, o.item.id, o.item.userData)
+
+    /** Versions of one server item share a bookmark. Let the engine compare the copies. */
+    internal fun resumeAcross(options: List<PlayerSource>, chosen: PlayerSource?): Long =
+        store.resumeAcross(options.distinctBy { it.accountScope to it.item.id }.map {
+            ResumeCopy(it.accountScope, it.item.id, it.item.userData, it.sameItem(chosen))
+        })
 
     /** Opens one version for playback. Every server's file starts where [startMs] says, else at its own place. */
     suspend fun playback(chosen: PlayerSource, startMs: Long? = null): Playback {
+        require(startMs == null || startMs >= 0) { "startMs must be non-negative or null to resume" }
         val account = on(chosen.serverId)
+        requireOwner(chosen.serverId, chosen.accountScope, account)
         // Asked again: the server ties its reports to this play session.
         val info = account.playbackInfo(chosen.item.id, true)
-        val source = info.sources.firstOrNull { it.id == chosen.source.id } ?: chosen.source
+        val source = selectedSource(info, chosen.source.id)
         val request = forPlayback(chosen.serverId, account.streamRequest(source, info.playSessionId))
         val subtitles = source.streams.filter { it.kind == StreamKind.SUBTITLE && it.isExternal }.mapNotNull { stream ->
             val mime = subtitleMime(stream.codec) ?: return@mapNotNull null
@@ -665,16 +722,18 @@ internal class EngineBrowser(
                 Subtitle(it.url, mime, stream.language, stream.title ?: stream.language ?: "外挂字幕 ${stream.index}", stream.isDefault)
             }
         }
+        requireOwner(chosen.serverId, chosen.accountScope, account)
         return Playback(
             title = PlayerRules.title(chosen.item),
             url = request.url,
             headers = request.headers.associate { it.name to it.value },
-            startMs = startMs ?: chosen.item.userData?.takeUnless { it.played }?.positionMs?.coerceAtLeast(0L) ?: 0L,
+            startMs = startMs ?: resumePosition(chosen),
             source = source,
             playSessionId = info.playSessionId,
             subtitles = subtitles,
             serverId = chosen.serverId,
             item = chosen.item,
+            accountScope = chosen.accountScope,
         )
     }
 
@@ -713,21 +772,27 @@ internal class EngineBrowser(
      * the beginning so side-loaded subtitles stay aligned; the player seeks to [atMs].
      */
     suspend fun transcoded(playback: Playback, atMs: Long): Playback {
-        val request = forPlayback(playback.serverId, on(playback.serverId).transcodeRequest(playback.source, playback.playSessionId, null, 0L))
+        require(!playback.offline) { "Downloaded files cannot be transcoded by a server" }
+        require(atMs >= 0) { "atMs must be non-negative" }
+        val account = on(playback.serverId)
+        requireOwner(playback.serverId, playback.accountScope, account)
+        val request = forPlayback(playback.serverId, account.transcodeRequest(playback.source, playback.playSessionId, null, 0L))
+        requireOwner(playback.serverId, playback.accountScope, account)
         return playback.copy(
             url = request.url,
             headers = request.headers.associate { it.name to it.value },
-            startMs = atMs.coerceAtLeast(0L),
+            startMs = atMs,
             transcoded = true,
         )
     }
 
-    /** Start / progress / stop for the server's "continue watching"; a downloaded file reports nothing. */
-    suspend fun report(kind: ReportKind, playback: Playback, positionMs: Long, paused: Boolean) {
-        if (playback.offline) return
-        // The server may not say when a title was watched (fnOS): this device's own time fills in.
-        if (kind != ReportKind.PROGRESS) playback.item?.let { store.recordPlayed(scopeOf(playback.serverId), it.id, System.currentTimeMillis()) }
-        on(playback.serverId).report(kind, playback.source, positionMs.coerceAtLeast(0L), playback.playSessionId, paused)
+    /** Only a player that is ready to show the title owns a run. Preloading never claims one. */
+    internal fun openPlayback(playback: Playback): PlaybackRun {
+        val account = if (playback.offline) null else accountOf(playback.serverId).also {
+            requireOwner(playback.serverId, playback.accountScope, it)
+        }
+        return store.openPlayback(playback.serverId, playback.accountScope, account, playback.source,
+            playback.playSessionId, playback.downloadId)
     }
 
     /** Closes every connection; saved sign-ins stay, and the next use opens them with the settings of then. */

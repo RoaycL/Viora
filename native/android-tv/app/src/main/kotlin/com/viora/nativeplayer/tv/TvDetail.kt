@@ -323,7 +323,6 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
     private val ordered get() = browser.ranked(options, home?.serverId)
     private fun picked(list: List<PlayerSource>) = list.firstOrNull { key(it) == chosen } ?: list.firstOrNull()
     private val loading get() = pending > 0 || !copiesKnown || series && (!episodesKnown || !nextKnown)
-    private fun resumeOf(list: List<PlayerSource>, o: PlayerSource?) = PlayerRules.resumeAt(list, o) { browser.lastPlayedOf(ServerItem(it.serverId, it.item)) }
 
     private var warmed: String? = null
     private var warming: kotlinx.coroutines.Job? = null
@@ -336,11 +335,14 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
         warming?.cancel()
         warming = scope.launch {
             kotlinx.coroutines.delay(1_500)
-            quietly { browser.preload(app.applicationContext, o, resumeOf(options, o)) }
+            quietly { browser.preload(app.applicationContext, o, browser.resumeAcross(options, o)) }
         }
     }
 
-    private fun play(o: PlayerSource, fromStart: Boolean = false) = app.play(o, if (fromStart) 0L else resumeOf(options, o))
+    private fun play(o: PlayerSource, fromStart: Boolean = false) {
+        val at = if (fromStart) 0L else quietly { browser.resumeAcross(options, o) }
+        if (at == null) stage.toast("读取续播位置失败，请重试或选择从头播放") else app.play(o, at)
+    }
 
     // ---- drawing ----
 
@@ -427,12 +429,13 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
         val list = ordered
         val o = picked(list)
         warm()
-        val resume = resumeOf(list, o)
+        val resume = if (o == null) 0L else quietly { browser.resumeAcross(list, o) }
         val code = o?.item?.let(PlayerRules::episodeCode)?.let { " $it" }.orEmpty()
         val label = when {
             o == null && loading -> "正在获取资源"
             o == null && series -> "暂无${target?.ifEmpty { null }?.let { " $it" }.orEmpty()} 资源"
             o == null -> "暂无可播放资源"
+            resume == null -> "重试读取续播位置"
             resume > 0 -> "继续$code · ${PlayerRules.clock(resume)}"
             else -> "播放$code"
         }
@@ -451,7 +454,7 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
         buttons.forget()
         fun put(name: String, v: View, gap: Int = 16) { v.tag = name; buttons.addView(v, if (v is CircleButton) linear(68, 68, end = gap) else linear(end = gap)) }
         put("play", PillButton(app, label, if (o != null || loading) Icon.PLAY_ARROW else Icon.BLOCK, large = true, onPress = o?.let { { play(it) } }), 24)
-        if (o != null && resume > 0) put("restart", PillButton(app, "从头播放", Icon.REPLAY) { play(o, fromStart = true) })
+        if (o != null && resume != 0L) put("restart", PillButton(app, "从头播放", Icon.REPLAY) { play(o, fromStart = true) })
         val h = home
         if (isEpisode && i?.seriesId != null && h != null) put("series", PillButton(app, "选集", Icon.FORMAT_LIST_NUMBERED) { app.cards.openSeries(h) })
         if (words.second.isNotEmpty()) put("overview", PillButton(app, "完整简介", Icon.SUBJECT) { stage.read(words.first, words.second) })

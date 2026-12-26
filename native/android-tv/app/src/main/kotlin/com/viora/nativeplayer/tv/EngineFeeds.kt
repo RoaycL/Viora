@@ -226,7 +226,11 @@ internal suspend fun EngineBrowser.item(server: String, id: String): MediaItem =
 /** The versions of one movie or episode on its server. */
 internal suspend fun EngineBrowser.sourcesOf(server: String, item: MediaItem): List<PlayerSource> {
     val record = store.server(server) ?: return emptyList()
-    return on(server).playbackInfo(item.id, true).sources.map { PlayerSource(server, nameOf(record), record.kind, item, it) }
+    val account = on(server)
+    val scope = scopeOf(server)
+    val sources = account.playbackInfo(item.id, true).sources
+    requireOwner(server, scope, account)
+    return sources.map { PlayerSource(server, nameOf(record), record.kind, item, it, scope) }
 }
 
 /** Every version of this movie or episode on every server; one that fails is left out. */
@@ -333,10 +337,11 @@ internal fun ratingLabel(source: RatingSource) = when (source) {
 
 /** This version's download on its own server's account, if there is one. */
 internal fun EngineBrowser.downloadOf(o: PlayerSource, dir: java.io.File): DownloadEntry? =
-    downloads(dir).find(o.serverId, o.item.id, scopeOf(o.serverId), o.source.id)
+    downloads(dir).find(o.serverId, o.item.id, o.accountScope, o.source.id)?.takeIf { it.source.id == o.source.id }
 
 /** Starts, pauses or goes on with the download of one version; says what it did. */
 internal suspend fun EngineBrowser.toggleDownload(o: PlayerSource, dir: java.io.File): String {
+    requireOwner(o.serverId, o.accountScope)
     val known = downloadOf(o, dir)
     when (known?.state) {
         DownloadState.DOWNLOADING, DownloadState.QUEUED -> {
@@ -352,15 +357,21 @@ internal suspend fun EngineBrowser.toggleDownload(o: PlayerSource, dir: java.io.
     }
     val account = on(o.serverId)
     val info = account.playbackInfo(o.item.id, true)
-    val source = info.sources.firstOrNull { it.id == o.source.id } ?: o.source
-    downloads(dir).add(o.serverId, scopeOf(o.serverId), o.item, source, forPlayback(o.serverId, account.streamRequest(source, info.playSessionId)))
+    val source = selectedSource(info, o.source.id)
+    val request = forPlayback(o.serverId, account.streamRequest(source, info.playSessionId))
+    requireOwner(o.serverId, o.accountScope, account)
+    downloads(dir).add(o.serverId, o.accountScope, o.item, source, request)
     return "已开始下载，可在「下载」页查看进度"
 }
 
 /** Goes on with a stopped download from its own server; it needs a fresh address. */
 internal suspend fun EngineBrowser.resumeDownload(entry: DownloadEntry, dir: java.io.File) {
     if (store.server(entry.serverId) == null) throw FormException("服务器已删除，无法继续下载")
-    downloads(dir).resume(entry.id, forPlayback(entry.serverId, on(entry.serverId).streamRequest(entry.source, null)))
+    val account = on(entry.serverId)
+    requireOwner(entry.serverId, entry.account, account)
+    val request = forPlayback(entry.serverId, account.streamRequest(entry.source, null))
+    requireOwner(entry.serverId, entry.account, account)
+    downloads(dir).resume(entry.id, request)
 }
 
 /** Downloads to list, newest first: of the account now used on each server, and what kids mode allows. */

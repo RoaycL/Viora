@@ -204,9 +204,7 @@ public sealed partial class PlayerWindow
             CancelPreview();
             long target = SeekPosition.TargetMs((long)PlayerTimeline.Value, 0, duration);
             session.Position = TimeSpan.FromMilliseconds(target);
-            _seeking = true;
-            state.Seek(target);
-            Save(state, target);
+            state.SeekTargetMs = target;
         }
         catch (Exception error) when (error is not OutOfMemoryException) { ControlFailed("overlaySeek", error); }
     }

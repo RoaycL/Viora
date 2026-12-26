@@ -42,6 +42,10 @@ internal sealed partial class ShellWindow
         SystemProxy.Apply(Engine.Local(SystemProxy.Key));
         ApplyIcon();
         _system.ColorValuesChanged += (_, _) => DispatcherQueue.TryEnqueue(() => { if (!_exiting) ApplyIcon(); });
+        Activated += (_, e) =>
+        {
+            if (e.WindowActivationState == WindowActivationState.Deactivated) _mpvPage?.Report();
+        };
         AppWindow.Closing += (_, e) =>
         {
             // Without its icon a hidden window could not be found again.

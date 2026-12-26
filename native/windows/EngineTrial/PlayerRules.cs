@@ -195,18 +195,6 @@ internal static class PlayerRules
         return list;
     }
 
-    /// <summary>
-    /// Where to go on, whichever server it was watched on: the copy played last (<paramref name="lastPlayed"/>), else
-    /// the chosen version's own place, else the furthest one. 0 to start over.
-    /// </summary>
-    public static long ResumeAt(IReadOnlyCollection<PlayerSource> options, PlayerSource? chosen, Func<PlayerSource, long>? lastPlayed = null)
-    {
-        static long At(PlayerSource o) => o.Item.UserData is { Played: false, PositionMs: > 0 } d ? d.PositionMs : 0;
-        if (lastPlayed is not null && options.Where(o => At(o) > 0).Select(o => (At: At(o), When: lastPlayed(o))).OrderByDescending(x => x.When).FirstOrDefault() is { When: > 0 } newest)
-            return newest.At;
-        return chosen is not null && At(chosen) is > 0 and var own ? own : options.Select(At).DefaultIfEmpty(0).Max();
-    }
-
     /// <summary>「S1E3」.</summary>
     public static string? EpisodeCode(MediaItem item) =>
         item is { Kind: ItemKind.Episode, EpisodeNumber: { } number } ? $"S{item.SeasonNumber ?? 1}E{number}" : null;

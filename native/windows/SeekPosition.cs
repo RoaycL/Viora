@@ -20,6 +20,10 @@ internal static class SeekPosition
     [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
     private static extern long ResumeMs(long storedMs, long durationMs, int seekable);
 
+    [DllImport(Core, EntryPoint = "viora_bookmark_step_v1", ExactSpelling = true, CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    internal static extern int BookmarkStep(int phase, int signal, long positionMs);
+
     [DllImport(Core, EntryPoint = "viora_preferred_seek_ms_v1", ExactSpelling = true, CallingConvention = CallingConvention.Cdecl)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
     public static extern long PreferredStepMs(int seconds);
@@ -39,7 +43,7 @@ internal static class SeekPosition
     public static void CheckAbi()
     {
         var actual = AbiVersion();
-        if (actual != ExpectedAbi || SeekMs(0, 0, -1) != 0 || ResumeMs(0, -1, 1) != 0)
+        if (actual != ExpectedAbi || SeekMs(0, 0, -1) != 0 || ResumeMs(0, -1, 1) != 0 || BookmarkStep(0, 0, 0) != 1)
             throw new BadImageFormatException($"Viora Core ABI {actual}; expected a compatible ABI {ExpectedAbi}.");
     }
 

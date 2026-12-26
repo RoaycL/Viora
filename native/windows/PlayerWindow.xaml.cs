@@ -26,7 +26,7 @@ public sealed partial class PlayerWindow : Window
     private bool _closed;
     private int _request;
     private Guid _session;
-    private bool _seeking;
+    private bool Seeking => _progress?.SeekTargetMs is not null;
     private Action? _unhook;
     private readonly Stopwatch _elapsed = new();
 
@@ -49,6 +49,10 @@ public sealed partial class PlayerWindow : Window
 #endif
         InitializeComponent();
         InitializePlayerChrome();
+        Activated += (_, e) =>
+        {
+            if (e.WindowActivationState == WindowActivationState.Deactivated) Checkpoint();
+        };
 #if VIORA_CI_LOCAL_PLAYER_STAGES
         LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.XamlInitializeReturn);
 #endif
@@ -262,7 +266,6 @@ public sealed partial class PlayerWindow : Window
         _preview.BeginSource(_getSeekStepMs());
         _progress = new PlaybackProgress(startMs);
         _session = _progress.Id;
-        _seeking = false;
         _bookmark = bookmark;
         _elapsed.Restart();
         try
@@ -335,7 +338,7 @@ public sealed partial class PlayerWindow : Window
         if (resumeSmoke is not null) CatalogSmokeResumeStatus = "waiting for MediaOpened";
 #endif
         var timer = queue.CreateTimer();
-        timer.Interval = TimeSpan.FromSeconds(15);
+        timer.Interval = TimeSpan.FromSeconds(2);
         var seekTimer = _seekTimer = queue.CreateTimer();
         seekTimer.IsRepeating = false;
         void Dispatch(Action action) => queue.TryEnqueue(() =>
@@ -402,7 +405,11 @@ public sealed partial class PlayerWindow : Window
             {
                 long target = SeekPosition.LocalResumeMs(state.PositionMs,
                     session.NaturalDuration.Ticks / TimeSpan.TicksPerMillisecond, session.CanSeek);
-                if (target > 0) session.Position = TimeSpan.FromMilliseconds(target);
+                if (target > 0)
+                {
+                    session.Position = TimeSpan.FromMilliseconds(target);
+                    state.SeekTargetMs = target;
+                }
                 else
                 {
                     _bookmark = null;
@@ -431,6 +438,9 @@ public sealed partial class PlayerWindow : Window
                     _remember?.Invoke(video);
                 }
                 timer.Start();
+#if VIORA_ENGINE
+                ReportServerProgress();
+#endif
             }
             else if (session.PlaybackState == MediaPlaybackState.Paused)
             {
@@ -449,17 +459,26 @@ public sealed partial class PlayerWindow : Window
             }
             long targetAtCallback = Volatile.Read(ref requestedSampleResumeMs);
             long callbackMs = _elapsed.ElapsedMilliseconds;
+#endif
             long actual = -1;
             Exception? readError = null;
-            if (targetAtCallback > 0)
-            {
-                try { actual = sender.Position.Ticks / TimeSpan.TicksPerMillisecond; }
-                catch (Exception error) when (error is not OutOfMemoryException) { readError = error; }
-            }
-#endif
+            try { actual = sender.Position.Ticks / TimeSpan.TicksPerMillisecond; }
+            catch (Exception error) when (error is not OutOfMemoryException) { readError = error; }
             Dispatch(() =>
             {
-                _seeking = false;
+                if (readError is not null) Log("seekPosition", "failed", $"0x{readError.HResult:X8}");
+                if (actual > 0 || actual == 0 && state.SeekTargetMs == 0)
+                {
+                    if (state.SeekTargetMs is not null)
+                    {
+                        state.Seek(actual);
+                        if (state.Started) Save(state, state.PositionMs);
+                    }
+#if VIORA_ENGINE
+                    ReportServerProgress(actual);
+#endif
+                }
+                else state.SeekTargetMs = null;
 #if DEBUG
                 if (targetAtCallback <= 0 || targetAtCallback != requestedSampleResumeMs) return;
                 if (readError is not null)
@@ -529,9 +548,7 @@ public sealed partial class PlayerWindow : Window
                     }
                     ms = SeekPosition.TargetMs(ms, 0, duration);
                     session.Position = TimeSpan.FromTicks(ms * TimeSpan.TicksPerMillisecond);
-                    _seeking = true;
-                    state.Seek(ms);
-                    Save(state, ms);
+                    state.SeekTargetMs = ms;
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException) { ControlFailed("seek", ex); }
             });
@@ -765,7 +782,7 @@ public sealed partial class PlayerWindow : Window
             }
             long now = _elapsed.ElapsedMilliseconds;
             long target = digit >= 0 ? _preview.Jump(duration, digit, now) :
-                _preview.Step(_seeking ? state.PositionMs : session.Position.Ticks / TimeSpan.TicksPerMillisecond,
+                _preview.Step(state.SeekTargetMs ?? session.Position.Ticks / TimeSpan.TicksPerMillisecond,
                     duration, key is VirtualKey.Left or VirtualKey.J ? -1 : 1,
                     arrow && Down(VirtualKey.Shift), repeat, now);
             SeekClock.Text = KeyboardSeek.Clock(target);
@@ -829,6 +846,9 @@ public sealed partial class PlayerWindow : Window
         if (media is not null) Release("revokeFixtureRange", media.Dispose);
 #endif
         var player = _player;
+#if VIORA_ENGINE
+        ServerStopped(player, ended);
+#endif
         if (_progress is { } state)
         {
             Sample();
@@ -840,9 +860,6 @@ public sealed partial class PlayerWindow : Window
         }
         _progress = null;
         _bookmark = null;
-#if VIORA_ENGINE
-        ServerStopped(player, ended);
-#endif
         _unhook?.Invoke();
         _unhook = null;
         _subtitleDefaults = null;

@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use common::{identity, query, serve};
 use serde_json::{json, Value};
 use viora_engine::ffi::ServerAccount;
-use viora_engine::index::{balanced_latest, group_titles, sync_index, ServerItem};
+use viora_engine::index::{
+    balanced_latest, group_titles, replace_for_test, sync_index, ServerItem,
+};
 use viora_engine::models::{ItemKind, MediaItem, ServerKind, UserData};
 use viora_engine::store::Store;
 
@@ -20,36 +22,17 @@ fn item(
     added: i64,
 ) -> MediaItem {
     MediaItem {
-        id: id.into(),
         name: name.into(),
-        original_title: None,
         kind,
         year: Some(year),
-        genres: vec![],
-        overview: None,
         tmdb_id: tmdb.map(Into::into),
-        imdb_id: None,
-        tvdb_id: None,
         added_ms: Some(added),
-        runtime_ms: None,
-        community_rating: None,
-        official_rating: None,
-        primary_image_tag: None,
-        backdrop_image_tag: None,
         user_data: Some(UserData {
             position_ms: 5,
             played: true,
-            favorite: false,
-            last_played_ms: None,
+            ..Default::default()
         }),
-        series_id: None,
-        series_name: None,
-        season_id: None,
-        season_number: None,
-        episode_number: None,
-        child_count: None,
-        premiere_ms: None,
-        logo_image_tag: None,
+        ..common::poster_item(id, None)
     }
 }
 
@@ -98,19 +81,9 @@ fn seeded() -> std::sync::Arc<Store> {
         ),
         item("z", "Iron Man", ItemKind::Movie, 1990, None, 30),
     ];
-    assert!(store.replace_index_for_test("a", "acc-a", &a));
-    assert!(store.replace_index_for_test("b", "acc-b", &b));
+    assert!(replace_for_test(&store, "a", "acc-a", &a));
+    assert!(replace_for_test(&store, "b", "acc-b", &b));
     store
-}
-
-trait TestReplace {
-    fn replace_index_for_test(&self, server: &str, account: &str, items: &[MediaItem]) -> bool;
-}
-
-impl TestReplace for Store {
-    fn replace_index_for_test(&self, server: &str, account: &str, items: &[MediaItem]) -> bool {
-        viora_engine::index::replace_for_test(self, server, account, items)
-    }
 }
 
 #[test]
@@ -196,7 +169,8 @@ fn rebinding_another_account_drops_its_index() {
     assert!(store.index_synced_at("a".into()).unwrap().is_some());
     assert!(store.index_synced_at("b".into()).unwrap().is_none());
     // A sync fetched under the old account is not written.
-    assert!(!store.replace_index_for_test(
+    assert!(!replace_for_test(
+        &store,
         "b",
         "acc-b",
         &[item("x", "X", ItemKind::Movie, 1, None, 1)]
@@ -370,4 +344,203 @@ async fn sync_is_full_first_then_incremental() {
         ),
         (Some("157336"), None, Some(1_704_164_645_000))
     );
+}
+
+#[test]
+fn tmdb_lookup_only_falls_back_to_imdb_when_either_tmdb_is_absent() {
+    let store = seeded();
+    let titles = [Some("1"), Some("2"), None].map(|tmdb| {
+        let mut row = item(tmdb.unwrap_or("3"), "Dune", ItemKind::Movie, 2021, tmdb, 0);
+        row.imdb_id = Some("tt1".into());
+        row
+    });
+    assert!(replace_for_test(&store, "a", "acc-a", &titles));
+    let find = |id: &str| {
+        let mut ids: Vec<_> = store
+            .index_by_tmdb(ItemKind::Movie, id.into(), Some("tt1".into()))
+            .unwrap()
+            .into_iter()
+            .map(|c| c.item.id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(find("1"), ["1", "3"]);
+    assert_eq!(find(""), ["1", "2", "3"]);
+    assert_eq!(find(" 2 "), ["2", "3"]);
+}
+
+#[test]
+fn year_extremes_do_not_wrap_into_neighboring_years() {
+    let rows = [i32::MIN, i32::MAX].map(|y| {
+        copy(
+            "s",
+            item(&y.to_string(), "Dune", ItemKind::Movie, y, None, 0),
+        )
+    });
+    assert!(!viora_engine::index::same_title(
+        rows[0].item.clone(),
+        rows[1].item.clone()
+    ));
+    assert_eq!(group_titles(rows.to_vec()).len(), 2);
+}
+
+#[tokio::test]
+async fn bad_library_listing_must_not_clear_the_last_good_snapshot() {
+    for views in [
+        json!({"Items":[{"Name":"Missing ID", "CollectionType":"movies"}]}),
+        json!({"Items":[], "TotalRecordCount":2}),
+    ] {
+        let store = seeded();
+        let (base, _) = serve(Box::new(move |_| (200, views.to_string())));
+        let account = ServerAccount::new(ServerKind::Emby, base, "me".into(), identity()).unwrap();
+        account.restore("u".into(), "tok".into()).await.unwrap();
+        let result = sync_index(store.clone(), account, "a".into(), "acc-a".into(), true).await;
+        assert_eq!(store.index_count("a".into()).unwrap(), 3);
+        assert!(matches!(
+            result,
+            Err(viora_engine::Error::InvalidResponse(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn slower_full_sync_cannot_replace_a_newer_snapshot() {
+    // Hold a real HTTP response until another sync has committed. No clock sleeps.
+    let store = seeded();
+    let (arrived, ready) = tokio::sync::oneshot::channel();
+    let arrived = std::sync::Mutex::new(Some(arrived));
+    let (resume, release) = std::sync::mpsc::channel();
+    let release = std::sync::Mutex::new(release);
+    let (slow, _) = serve(Box::new(move |s| {
+        if s.target.ends_with("/Views") {
+            arrived.lock().unwrap().take().unwrap().send(()).unwrap();
+            release
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+        }
+        (200, json!({"Items":[]}).to_string())
+    }));
+    let (fast, _) = serve(Box::new(|s| {
+        let body = if s.target.ends_with("/Views") {
+            json!({"Items":[{"Id":"lib","CollectionType":"movies"}]})
+        } else {
+            json!({"Items":[{"Id":"1","Type":"Movie","Name":"Fresh"}],"TotalRecordCount":1})
+        };
+        (200, body.to_string())
+    }));
+    let start = |base| {
+        let store = store.clone();
+        tokio::spawn(async move {
+            let account =
+                ServerAccount::new(ServerKind::Emby, base, "me".into(), identity()).unwrap();
+            account.restore("u".into(), "tok".into()).await.unwrap();
+            sync_index(store, account, "a".into(), "acc-a".into(), true)
+                .await
+                .unwrap()
+                .written
+        })
+    };
+    let first = start(slow);
+    tokio::time::timeout(std::time::Duration::from_secs(10), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(start(fast).await.unwrap());
+    resume.send(()).unwrap();
+    assert!(!first.await.unwrap());
+    assert_eq!(
+        ids(&store.search_index("fresh".into(), 10).unwrap()),
+        [["a/1"]]
+    );
+}
+
+#[test]
+fn invalid_limits_and_blank_bindings_fail_without_touching_the_index() {
+    let store = seeded();
+    for bad in [
+        store.bind_index_accounts(HashMap::from([("a".into(), " ".into())])),
+        store.search_index("x".into(), 0).map(drop),
+        store.index_latest(201).map(drop),
+        store
+            .index_by_tmdb(ItemKind::Movie, " ".into(), None)
+            .map(drop),
+    ] {
+        assert!(matches!(bad, Err(viora_engine::Error::InvalidArgument(_))));
+    }
+    assert_eq!(store.index_count("a".into()).unwrap(), 3);
+}
+
+#[test]
+fn first_server_copy_wins_even_if_the_live_response_changed_ids() {
+    let a = item("42", "Dune", ItemKind::Movie, 2021, Some("1"), 0);
+    let b = item("42", "Dune", ItemKind::Movie, 2021, Some("2"), 0);
+    let c = item("43", "Dune", ItemKind::Movie, 2021, Some("3"), 0);
+    for gaps in [false, true] {
+        let mut rows = vec![
+            copy("s", a.clone()),
+            copy("s", b.clone()),
+            copy("s", c.clone()),
+            copy("t", b.clone()),
+        ];
+        if gaps {
+            rows.push(copy(
+                "s",
+                item("44", "Other", ItemKind::Series, 2020, None, 0),
+            ));
+        }
+        let groups = group_titles(rows);
+        assert_eq!(
+            ids(&groups[..3]),
+            [vec!["s/42"], vec!["s/43"], vec!["t/42"]]
+        );
+        assert_eq!(groups[0].copies[0].item.tmdb_id.as_deref(), Some("1"));
+    }
+}
+
+#[test]
+fn broad_search_orders_exact_names_then_initials_then_substrings_before_limiting() {
+    let store = Store::in_memory().unwrap();
+    store
+        .bind_index_accounts(HashMap::from([("s".into(), "a".into())]))
+        .unwrap();
+    let mut rows: Vec<_> = [
+        ("literal", "X", 1),
+        ("initial", "星", 2),
+        ("middle", "火星球", 50),
+        ("last", "Max", 50),
+        ("prefix", "星球", 60),
+        ("other", "重庆", 80),
+        ("unknown", "Xtra", 100),
+        ("fullwidth", "Ｘ", 10),
+    ]
+    .into_iter()
+    .map(|(id, name, added)| item(id, name, ItemKind::Movie, 2021, Some(id), added))
+    .collect();
+    rows[6].added_ms = None;
+    assert!(replace_for_test(&store, "s", "a", &rows));
+    let find = |q: &str, k| ids(&store.search_index(q.into(), k).unwrap());
+    let expected = [
+        ["s/literal"],
+        ["s/fullwidth"],
+        ["s/initial"],
+        ["s/prefix"],
+        ["s/middle"],
+        ["s/last"],
+        ["s/unknown"],
+    ];
+    assert_eq!(find("Ｘ", 20), expected);
+    assert_eq!(find("x", 5), expected[..5], "stable tie at the limit");
+    assert_eq!(
+        find("xq", 20),
+        [["s/prefix"]],
+        "hxq is not an initials prefix"
+    );
+    assert_eq!(find("oxing", 20), [["s/middle"]], "interior pinyin");
+    for q in ["cq", "zq"] {
+        assert_eq!(find(q, 20), [["s/other"]], "a later reading also matches");
+    }
+    assert!(find(&"x".repeat(50_001), 20).is_empty());
 }

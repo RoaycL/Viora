@@ -1,5 +1,7 @@
 # Viora 双端原生迁移：验收与发布边界
 
+[原生代码审查、压力测试和排障步骤](native-review.md) 记录了基于 `c8d2b89` 的风险、实测范围和数据库回退条件。
+
 对照基线：`a7de4793a8e7e48f73472f21e0f8b6ad7f307ddd`（0.17.9-beta3）。原生分支：`native/windows-android-tv`。原 Flutter 构建只作为功能与性能对照；在原生两端都通过验收前，不从稳定发布线删除。
 
 ## 先跑通一条播放链，再拆 Flutter

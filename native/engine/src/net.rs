@@ -14,7 +14,7 @@ use crate::{ClientIdentity, Error};
 /// and fragment are refused: they would leak into every request and log.
 pub fn base_url(address: &str) -> Result<Url, Error> {
     let trimmed = address.trim();
-    let bad = |why: &str| Error::InvalidAddress(format!("{why}: {trimmed:?}"));
+    let bad = |why: &str| Error::InvalidAddress(why.into());
     let mut base = Url::parse(trimmed).map_err(|e| bad(&e.to_string()))?;
     if !matches!(base.scheme(), "http" | "https") {
         return Err(bad("only http and https are supported"));
@@ -101,8 +101,8 @@ pub fn http_client(identity: &ClientIdentity, timeout: Duration) -> Result<reqwe
         .map_err(|e| Error::Transport(format!("HTTP client: {e}")))
 }
 
-/// Sends, logs `provider METHOD /path -> status (ms)` without the query
-/// (tokens live there), and maps the status. Returns the 2xx response.
+/// Keep request paths out of telemetry (they can contain account IDs).
+/// A successful HTTP status only confirms the headers, not a complete body.
 pub async fn send(
     provider: &str,
     req: reqwest::RequestBuilder,
@@ -110,7 +110,8 @@ pub async fn send(
     let (client, request) = req.build_split();
     let request =
         request.map_err(|e| Error::InvalidArgument(format!("{provider}: bad request: {e}")))?;
-    let what = format!("{provider} {} {}", request.method(), request.url().path());
+    let method = request.method().clone();
+    let what = format!("{provider} {method} {}", request.url().path());
     let started = Instant::now();
     let result = client.execute(request).await;
     let ms = started.elapsed().as_millis();
@@ -124,12 +125,12 @@ pub async fn send(
             } else {
                 Level::Warn
             };
-            log::emit(level, &format!("{what} -> {status} ({ms} ms)"));
+            log::emit(level, &format!("operation=http provider={provider} method={method} stage=headers status={status} elapsedMs={ms}"));
             checked.map(|()| response)
         }
         Err(e) => {
             let err = Error::from(e).context(&what);
-            log::emit(Level::Warn, &format!("{err} ({ms} ms)"));
+            log::emit(Level::Warn, &format!("operation=http provider={provider} method={method} stage=headers elapsedMs={ms} outcome=failed errorCode={}", err.code()));
             Err(err)
         }
     }

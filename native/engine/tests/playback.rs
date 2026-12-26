@@ -1,0 +1,430 @@
+//! Real SQLite files and loopback HTTP. Never rely on a normal player teardown.
+mod common;
+
+use common::{identity, serve};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use viora_engine::ffi::ServerAccount;
+use viora_engine::models::{MediaSource, ReportKind::*, ServerKind, UserData};
+use viora_engine::net::{now_ms, random_hex};
+use viora_engine::playback::{PlaybackRun, ResumeCopy};
+use viora_engine::store::{account_scope, Store};
+use viora_engine::Error;
+
+fn scope() -> String {
+    account_scope(
+        "s".into(),
+        ServerKind::Jellyfin,
+        "me".into(),
+        Some("u".into()),
+    )
+}
+
+async fn account(url: String) -> Arc<ServerAccount> {
+    let a = ServerAccount::new(ServerKind::Jellyfin, url, "me".into(), identity()).unwrap();
+    a.restore("u".into(), "secret-token".into()).await.unwrap();
+    a
+}
+
+fn source() -> MediaSource {
+    MediaSource {
+        id: "edition".into(),
+        item_id: "film".into(),
+        container: "mkv".into(),
+        runtime_ms: Some(80_000),
+        name: None,
+        size: None,
+        bitrate: None,
+        is_remote: false,
+        stream_key: Some("/file?token=do-not-persist".into()),
+        streams: vec![],
+    }
+}
+
+fn open(store: &Arc<Store>, a: &Arc<ServerAccount>) -> Arc<PlaybackRun> {
+    store
+        .clone()
+        .open_playback(
+            "s".into(),
+            scope(),
+            Some(a.clone()),
+            source(),
+            Some("session".into()),
+            None,
+        )
+        .unwrap()
+}
+
+fn remote() -> (u16, String) {
+    (200, r#"{"Id":"film","Name":"Example","Type":"Movie","UserData":{"PlaybackPositionTicks":10000}}"#.into())
+}
+
+#[tokio::test]
+async fn kill_after_throttled_sample_recovers_the_rewind_and_replays_exactly_once() {
+    const CHILD: &str = "VIORA_CHECKPOINT_CHILD";
+    if let Ok(path) = std::env::var(CHILD) {
+        let store = Store::open(path).unwrap();
+        let a = account("http://127.0.0.1:1".into()).await;
+        let run = open(&store, &a);
+        assert!(run.record(Start, 60_000, false, false).unwrap());
+        assert!(!run.record(Progress, 12_345, false, false).unwrap());
+        println!("COMMITTED");
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+        panic!("parent did not kill the player");
+    }
+    let dir = std::env::temp_dir().join(format!("viora-kill-{}", random_hex(1)));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("store.db");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "kill_after_throttled_sample_recovers_the_rewind_and_replays_exactly_once",
+            "--nocapture",
+        ])
+        .env(CHILD, &path)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ready = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .any(|line| line.unwrap().contains("COMMITTED"));
+    if ready {
+        child.kill().unwrap();
+    }
+    let status = child.wait().unwrap();
+    assert!(
+        ready && !status.success(),
+        "player did not reach its durable checkpoint"
+    );
+    let store = Store::open(path.to_string_lossy().into()).unwrap();
+    let other = Store::open(path.to_string_lossy().into()).unwrap();
+    assert_eq!(
+        store.resume_position(scope(), "film".into(), None).unwrap(),
+        12_345
+    );
+    assert_eq!(
+        store
+            .resume_position("other".into(), "film".into(), None)
+            .unwrap(),
+        0
+    );
+    let (base, seen) = serve(Box::new(|r| {
+        if r.method == "GET" {
+            remote()
+        } else {
+            (204, String::new())
+        }
+    }));
+    let a = account(base).await;
+    let (x, y) = tokio::join!(
+        store.replay_playback("s".into(), scope(), a.clone()),
+        other.replay_playback("s".into(), scope(), a)
+    );
+    assert_eq!(x.unwrap() + y.unwrap(), 1);
+    assert!(store.pending_reports().unwrap().is_empty());
+    assert_eq!(
+        store
+            .resume_position(scope(), "film".into(), Some(UserData::default()))
+            .unwrap(),
+        12_345
+    );
+    let log = seen.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[1].target, "/Sessions/Playing/Stopped");
+    let body: serde_json::Value = serde_json::from_str(&log[1].body).unwrap();
+    assert_eq!(body["PositionTicks"], 123_450_000);
+    assert_eq!(body["MediaSourceId"], "edition");
+    assert_eq!(body["PlaySessionId"], "session");
+    drop(other);
+    drop(store);
+    for file in std::fs::read_dir(&dir).unwrap() {
+        let raw = std::fs::read(file.unwrap().path()).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(!text.contains("secret-token") && !text.contains("do-not-persist"));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn an_old_stop_ack_cannot_remove_a_new_session_even_when_rewound() {
+    let (arrived, mut waiting) = tokio::sync::mpsc::channel(1);
+    let (resume, blocked) = std::sync::mpsc::channel();
+    let blocked = Mutex::new(blocked);
+    let (base, _) = serve(Box::new(move |_| {
+        arrived.blocking_send(()).unwrap();
+        blocked
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        (204, String::new())
+    }));
+    let store = Store::in_memory().unwrap();
+    let a = account(base).await;
+    let old = open(&store, &a);
+    old.record(Stopped, 42_000, false, false).unwrap();
+    let send = tokio::spawn({
+        let old = old.clone();
+        async move { old.flush().await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), waiting.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let new = open(&store, &a);
+    new.record(Start, 1_000, false, false).unwrap();
+    assert!(matches!(
+        old.record(Stopped, 79_000, false, false),
+        Err(Error::Cancelled(_))
+    ));
+    resume.send(()).unwrap();
+    send.await.unwrap().unwrap();
+    assert_eq!(store.pending_reports().unwrap()[0].position_ms, 1_000);
+    store.remove_pending_report(scope(), "film".into()).unwrap();
+    assert_eq!(store.pending_reports().unwrap().len(), 1);
+    assert_eq!(
+        store.replay_playback("s".into(), scope(), a).await.unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn newer_remote_completion_beats_a_pending_stop_and_older_cross_server_progress() {
+    let (base, seen) = serve(Box::new(|_| {
+        (200,r#"{"Id":"film","Type":"Movie","UserData":{"Played":true,"LastPlayedDate":"2099-01-02T00:00:00Z"}}"#.into())
+    }));
+    let store = Store::in_memory().unwrap();
+    let a = account(base).await;
+    open(&store, &a)
+        .record(Stopped, 65_000, false, false)
+        .unwrap();
+    let remote = UserData {
+        played: true,
+        last_played_ms: Some(now_ms() + 100_000),
+        ..Default::default()
+    };
+    let old = UserData {
+        position_ms: 78_000,
+        last_played_ms: Some(1000),
+        ..Default::default()
+    };
+    let list = |latest| {
+        vec![
+            ResumeCopy {
+                account_scope: "other".into(),
+                item_id: "film".into(),
+                remote: Some(old.clone()),
+                selected: true,
+            },
+            ResumeCopy {
+                account_scope: scope(),
+                item_id: "film".into(),
+                remote: latest,
+                selected: false,
+            },
+        ]
+    };
+    assert_eq!(store.resume_across(list(None)).unwrap(), 65_000);
+    assert_eq!(store.resume_across(list(Some(remote))).unwrap(), 0);
+    assert_eq!(
+        store.replay_playback("s".into(), scope(), a).await.unwrap(),
+        0
+    );
+    assert!(store.pending_reports().unwrap().is_empty());
+    assert_eq!(
+        store.resume_position(scope(), "film".into(), None).unwrap(),
+        0
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn account_switch_invalidates_live_and_replay_delivery_before_io() {
+    let (base, seen) = serve(Box::new(|_| (204, String::new())));
+    let store = Store::in_memory().unwrap();
+    let a = account(base).await;
+    let run = open(&store, &a);
+    assert!(run.record(Progress, i64::MAX, false, false).is_err());
+    assert!(run.record(Progress, 2, false, true).is_err());
+    assert!(store.pending_reports().unwrap().is_empty());
+    run.record(Stopped, 9_000, false, false).unwrap();
+    a.restore("different".into(), "token".into()).await.unwrap();
+    assert!(run.flush().await.is_err());
+    assert!(store
+        .replay_playback("s".into(), scope(), a.clone())
+        .await
+        .is_err());
+    assert!(store
+        .clone()
+        .open_playback("s".into(), scope(), Some(a), source(), None, None)
+        .is_err());
+    assert!(seen.lock().unwrap().is_empty());
+    assert_eq!(store.pending_reports().unwrap()[0].position_ms, 9_000);
+}
+
+#[tokio::test]
+async fn failures_do_not_suppress_stop_and_end_does_not_resume_at_the_last_frame() {
+    let (base, seen) = serve(Box::new(|r| {
+        if r.target.ends_with("Stopped") {
+            (204, String::new())
+        } else {
+            (503, "{}".into())
+        }
+    }));
+    let store = Store::in_memory().unwrap();
+    let a = account(base).await;
+    let run = open(&store, &a);
+    run.record(Start, 1, false, false).unwrap();
+    assert!(run.record(Start, 1, false, false).is_err());
+    for i in 2..102 {
+        run.record(Progress, i, i % 2 == 0, false).unwrap();
+    }
+    run.record(Stopped, 0, false, true).unwrap();
+    assert_eq!(store.pending_reports().unwrap()[0].position_ms, 80_000);
+    assert_eq!(
+        store.resume_position(scope(), "film".into(), None).unwrap(),
+        0
+    );
+    let (first, second) = tokio::join!(run.flush(), run.flush());
+    first.unwrap();
+    second.unwrap();
+    assert!(store.pending_reports().unwrap().is_empty());
+    let log = seen.lock().unwrap();
+    assert_eq!(log.len(), 3);
+    assert_eq!(log[0].target, "/Sessions/Playing");
+    assert_eq!(log[1].target, "/Sessions/Playing/Progress");
+    assert_eq!(log[2].target, "/Sessions/Playing/Stopped");
+}
+
+#[tokio::test]
+async fn rejected_stop_stays_durable_and_is_retried_on_reconnect() {
+    let (base, seen) = serve(Box::new(|_| (503, "{}".into())));
+    let store = Store::in_memory().unwrap();
+    let run = open(&store, &account(base).await);
+    run.record(Stopped, 5_000, false, false).unwrap();
+    assert!(run.flush().await.is_err());
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_eq!(store.pending_reports().unwrap()[0].position_ms, 5_000);
+    let (base, _) = serve(Box::new(|r| {
+        if r.method == "GET" {
+            remote()
+        } else {
+            (204, String::new())
+        }
+    }));
+    let a = account(base).await;
+    assert_eq!(
+        store
+            .replay_playback("s".into(), scope(), a.clone())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store.replay_playback("s".into(), scope(), a).await.unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn replay_never_races_the_live_stop_waiting_for_its_host_task() {
+    let (base, seen) = serve(Box::new(|_| (204, String::new())));
+    let store = Store::in_memory().unwrap();
+    let a = account(base).await;
+    let run = open(&store, &a);
+    assert!(run.record(Stopped, 12_000, false, false).unwrap());
+    assert_eq!(
+        store.replay_playback("s".into(), scope(), a).await.unwrap(),
+        0
+    );
+    assert!(seen.lock().unwrap().is_empty());
+    run.flush().await.unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn failed_sql_write_rolls_back_the_bookmark_and_leaves_the_run_retryable() {
+    let dir = std::env::temp_dir().join(format!("viora-rollback-{}", random_hex(1)));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("store.db");
+    let (base, seen) = serve(Box::new(|_| (204, String::new())));
+    let a = account(base).await;
+    {
+        let store = Store::open(path.to_string_lossy().into()).unwrap();
+        let run = open(&store, &a);
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE INSERT ON pending_reports
+            BEGIN SELECT RAISE(ABORT,'write unavailable'); END;",
+            )
+            .unwrap();
+        assert!(matches!(
+            run.record(Start, 8_000, false, false),
+            Err(Error::Storage(_))
+        ));
+        assert_eq!(store.last_played(scope(), "film".into()).unwrap(), None);
+        assert_eq!(
+            store.resume_position(scope(), "film".into(), None).unwrap(),
+            0
+        );
+        assert!(store.pending_reports().unwrap().is_empty());
+        run.flush().await.unwrap();
+        assert!(seen.lock().unwrap().is_empty());
+        connection.execute_batch("DROP TRIGGER refuse").unwrap();
+        assert!(run.record(Start, 8_000, false, false).unwrap());
+        assert_eq!(store.pending_reports().unwrap()[0].position_ms, 8_000);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn migration_keeps_v8_pending_stops_and_never_sends_another_accounts_rows() {
+    let dir = std::env::temp_dir().join(format!("viora-upgrade-{}", random_hex(1)));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("store.db");
+    {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection.execute_batch("CREATE TABLE pending_reports(account TEXT,item_id TEXT,server_id TEXT,
+                source_id TEXT,position_ms INTEGER,at_ms INTEGER,play_session_id TEXT,PRIMARY KEY(account,item_id));
+            CREATE TABLE play_history(account TEXT,item_id TEXT,played_at_ms INTEGER,PRIMARY KEY(account,item_id));
+            PRAGMA user_version=8;").unwrap();
+        for account in [scope(), "other".into()] {
+            connection
+                .execute(
+                    "INSERT INTO pending_reports VALUES (?1,'film','s','edition',48000,?2,NULL)",
+                    rusqlite::params![account, now_ms()],
+                )
+                .unwrap();
+        }
+    }
+    {
+        let store = Store::open(path.to_string_lossy().into()).unwrap();
+        assert_eq!(
+            store.resume_position(scope(), "film".into(), None).unwrap(),
+            48_000
+        );
+        let (base, seen) = serve(Box::new(|r| {
+            if r.method == "GET" {
+                remote()
+            } else {
+                (204, String::new())
+            }
+        }));
+        assert_eq!(
+            store
+                .replay_playback("s".into(), scope(), account(base).await)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        let left = store.pending_reports().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].account, "other");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

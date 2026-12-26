@@ -14,52 +14,29 @@ internal fun resumeKey(source: String, size: Long?, modifiedMs: Long?): String {
 internal class ResumeSession(initialMs: Long, private val save: (Long) -> Unit) {
     var positionMs = initialMs.coerceAtLeast(0)
         private set
-    private var started = false
-    private var resetOnPlay = false
-    private var completed = false
-    private var closed = false
+    private var phase = 0
 
     // A provider may temporarily expose a stream without range support. Falling
     // back to zero in this case is not a user request to discard a good bookmark.
     fun forPlayback(seekable: Boolean): ResumeSession =
         if (seekable) this else ResumeSession(0L) {}
 
-    fun playing() {
-        if (closed || completed) return
-        started = true
-        if (resetOnPlay) {
-            resetOnPlay = false
-            record(0L)
+    fun playing() = step(0)
+    fun sample(positionMs: Long) = step(1, positionMs)
+    fun seek(positionMs: Long) = step(2, positionMs)
+    fun ended() = step(3)
+    fun stop(positionMs: Long) = step(4, positionMs)
+
+    private fun step(event: Int, ms: Long = 0L) {
+        val next = RustCore.bookmarkStep(phase, event, ms)
+        check(next >= 0) { "Invalid bookmark transition phase=$phase event=$event" }
+        // viora_bookmark_step_v1 packs the next phase and at most one write action.
+        phase = next and 7
+        val value = when {
+            next and 16 != 0 -> 0L
+            next and 8 != 0 -> ms
+            else -> return
         }
-    }
-
-    fun sample(positionMs: Long) {
-        // A player may transiently report zero during buffering or release.
-        if (started && !closed && !completed && positionMs > 0) record(positionMs)
-    }
-
-    fun seek(positionMs: Long) {
-        if (closed || positionMs < 0) return
-        if (completed) {
-            completed = false // replay after a real seek, never just a late sample
-            started = false
-        }
-        if (started) record(positionMs) else resetOnPlay = positionMs == 0L
-    }
-
-    fun ended() {
-        if (closed || completed || !started) return
-        completed = true
-        record(0L)
-    }
-
-    fun stop(positionMs: Long) {
-        if (closed) return
-        sample(positionMs)
-        closed = true
-    }
-
-    private fun record(value: Long) {
         if (positionMs == value) return
         positionMs = value
         save(value)

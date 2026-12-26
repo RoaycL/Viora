@@ -4,10 +4,21 @@ package com.viora.nativeplayer.tv
  * Flutter PlayerPage._seekBy / _holdDelta. Key times use Android uptime, not wall time.
  * Pending time is a preview, never a bookmark. Only the player can confirm a seek.
  */
-internal class TvSeekPreview(private val incrementMs: Long = 10_000L, private val target: (Long, Long, Long) -> Long) {
+internal class TvSeekPreview(
+    private val incrementMs: Long = 10_000L,
+    private val target: (Long, Long, Long) -> Long = { from, by, duration ->
+        // The server player always leaves the last second. A long duration must not wrap to zero.
+        val base = from.coerceAtLeast(0L)
+        val to = if (by > Long.MAX_VALUE - base) Long.MAX_VALUE else base + by
+        to.coerceIn(0L, duration.coerceAtLeast(1_000L) - 1_000L)
+    },
+) {
     companion object { const val DEBOUNCE_MS = 800L }
 
-    private var pending: Long? = null
+    init { require(incrementMs > 0) { "TV seek step must be positive in milliseconds" } }
+
+    var pending: Long? = null
+        private set
     private var direction = 0
     private var pressedAt = 0L
     private var lastAt = 0L
@@ -37,11 +48,11 @@ internal class TvSeekPreview(private val incrementMs: Long = 10_000L, private va
     }
 
     fun tenth(digit: Int, durationMs: Long): Long? {
-        require(digit in 1..9) { "TV seek digit must be 1..9" }
+        require(digit in 0..9) { "TV seek digit must be 0..9" }
         if (durationMs <= 0L) return null
         direction = 0
         // Avoid overflowing the multiplication with malformed or very long durations.
-        return (durationMs / 10 * digit + durationMs % 10 * digit / 10).also { pending = it }
+        return target(0, durationMs / 10 * digit + durationMs % 10 * digit / 10, durationMs).also { pending = it }
     }
 
     fun take(): Long? = pending.also {

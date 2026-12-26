@@ -9,12 +9,16 @@ import android.os.Looper
 import android.provider.DocumentsContract.Document
 import android.provider.OpenableColumns
 import android.util.Log
+import android.widget.Toast
 import java.io.File
 import java.util.concurrent.Executors
 
 /** Reads just two optional provider fields off the UI thread. No retained URI grant. */
 internal object LocalResume {
+    // A provider may ignore cancellation. Never let a hung query block a pending disk write.
+    private val providers = Executors.newSingleThreadExecutor()
     private val io = Executors.newSingleThreadExecutor()
+    private var writeFailed = false // only touched on io
     private val main = Handler(Looper.getMainLooper())
 
     fun load(context: Context, uri: Uri, ready: (String?, ResumeSession) -> Unit): CancellationSignal {
@@ -30,33 +34,52 @@ internal object LocalResume {
             pending(null, ResumeSession(0) {})
         }
         main.postDelayed(timeout, 3_000L)
-        io.execute {
+        providers.execute {
             if (signal.isCanceled) return@execute
-            val entry = try {
-                val key = identity(app, uri, signal)
-                val prefs = app.getSharedPreferences("local-resume-v1", Context.MODE_PRIVATE)
-                val stored = prefs.getLong(key, 0L)
-                key to ResumeSession(stored) { ms -> save(prefs, key, ms) }
+            val key = try {
+                identity(app, uri, signal)
             } catch (_: RuntimeException) {
                 if (!signal.isCanceled) Log.w("VioraTV", "resume_lookup_failed")
-                null to ResumeSession(0) {}
+                null
             }
-            main.post {
-                main.removeCallbacks(timeout)
-                val pending = callback
-                callback = null
-                pending?.invoke(entry.first, entry.second)
+            // A reopen must wait for all earlier commits, including the previous player's stop.
+            io.execute read@{
+                if (signal.isCanceled) return@read
+                val session = if (key == null) null else try {
+                    val prefs = app.getSharedPreferences("local-resume-v1", Context.MODE_PRIVATE)
+                    ResumeSession(prefs.getLong(key, 0L)) { ms -> io.execute { save(app, prefs, key, ms) } }
+                } catch (failure: RuntimeException) {
+                    Log.w("VioraTV", "operation=local_resume stage=read outcome=failed errorCode=${failure.javaClass.simpleName}")
+                    null
+                }
+                main.post {
+                    main.removeCallbacks(timeout)
+                    val pending = callback
+                    callback = null
+                    if (session == null) pending?.invoke(null, ResumeSession(0) {}) else pending?.invoke(key, session)
+                }
             }
         }
         return signal
     }
 
-    private fun save(prefs: SharedPreferences, key: String, positionMs: Long) {
-        // apply() synchronously publishes the new value to subsequent opens. Android
-        // drains the ordered disk writes on lifecycle transitions, including onStop.
-        val edit = prefs.edit()
-        if (positionMs > 0) edit.putLong(key, positionMs) else edit.remove(key)
-        edit.apply()
+    private fun save(app: Context, prefs: SharedPreferences, key: String, positionMs: Long) {
+        val error = try {
+            val edit = prefs.edit()
+            if (positionMs > 0) edit.putLong(key, positionMs) else edit.remove(key)
+            if (edit.commit()) {
+                writeFailed = false
+                return
+            }
+            "commit_false"
+        } catch (failure: RuntimeException) {
+            failure.javaClass.simpleName
+        }
+        val line = "operation=local_resume stage=commit outcome=failed errorCode=$error"
+        Log.e("VioraTV", line)
+        AppLog.write(line)
+        if (!writeFailed) main.post { Toast.makeText(app, R.string.resume_save_failed, Toast.LENGTH_LONG).show() }
+        writeFailed = true
     }
 
     private fun identity(context: Context, uri: Uri, signal: CancellationSignal): String {

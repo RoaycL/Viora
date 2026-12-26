@@ -104,7 +104,7 @@ internal sealed partial class ShellWindow
                         PopLayer();
                         try
                         {
-                            await PlayOnEngine(item);
+                            await PlayOnEngine(new uniffi.viora_engine.ServerItem(record.Id, item));
                             if (_mpvPage is { } mpv)
                             {
                                 await Task.Delay(TimeSpan.FromSeconds(25));

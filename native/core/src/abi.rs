@@ -24,6 +24,77 @@ pub extern "C" fn viora_local_resume_ms_v1(stored: i64, duration: i64, seekable:
     }
 }
 
+/// Local files use platform-specific opaque file identities and storage. Keep
+/// the transition and the write decision together in one scalar ABI call.
+#[no_mangle]
+pub extern "C" fn viora_bookmark_step_v1(phase: i32, event: i32, ms: i64) -> i32 {
+    const READY: i32 = 0;
+    const PLAYING: i32 = 1;
+    const RESTART: i32 = 2;
+    const ENDED: i32 = 3;
+    const CLOSED: i32 = 4;
+    const STORE: i32 = 8;
+    const CLEAR: i32 = 16;
+    if !(READY..=CLOSED).contains(&phase) || !(0..=4).contains(&event) {
+        return -1;
+    }
+    match (phase, event) {
+        (CLOSED, _) => CLOSED,
+        (RESTART, 0) => PLAYING | CLEAR,
+        (READY, 0) => PLAYING,
+        // Zero can arrive while buffering or releasing. Only an explicit
+        // seek or confirmed completion may erase a nonzero bookmark.
+        (PLAYING, 1) if ms > 0 => PLAYING | STORE,
+        (PLAYING, 2) if ms >= 0 => PLAYING | STORE,
+        (_, 2) if ms == 0 => RESTART,
+        (_, 2) if ms > 0 => READY,
+        (PLAYING, 3) => ENDED | CLEAR,
+        (PLAYING, 4) if ms > 0 => CLOSED | STORE,
+        (_, 4) => CLOSED,
+        _ => phase,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_viora_nativeplayer_tv_RustCore_bookmarkStep(
+    _: *mut c_void,
+    _: *mut c_void,
+    phase: i32,
+    event: i32,
+    ms: i64,
+) -> i32 {
+    viora_bookmark_step_v1(phase, event, ms)
+}
+
+#[cfg(test)]
+mod bookmark_tests {
+    use super::viora_bookmark_step_v1 as step;
+
+    #[test]
+    fn restart_is_not_committed_by_a_failed_open_or_transient_zero() {
+        assert_eq!(step(0, 2, 0), 2);
+        assert_eq!(step(2, 4, 700), 4);
+        assert_eq!(step(2, 0, 0), 1 | 16);
+        assert_eq!(step(1, 1, 0), 1);
+        assert_eq!(step(1, 2, 0), 1 | 8);
+        assert_eq!(step(1, 4, 0), 4);
+        assert_eq!(step(1, 4, 700), 4 | 8);
+    }
+
+    #[test]
+    fn late_callbacks_after_completion_cannot_recreate_a_bookmark() {
+        assert_eq!(step(1, 3, -1), 3 | 16);
+        assert_eq!(step(3, 1, 85_000), 3);
+        assert_eq!(step(3, 4, 85_000), 4);
+        for event in 0..=4 {
+            assert_eq!(step(4, event, 85_000), 4);
+        }
+        assert_eq!(step(3, 2, 45_000), 0);
+        assert_eq!(step(0, 1, 45_000), 0);
+        assert_eq!(step(1, 99, 0), -1);
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn viora_emby_select_v1(
     status: i32,

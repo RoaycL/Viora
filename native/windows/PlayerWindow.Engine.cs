@@ -13,13 +13,12 @@ namespace Viora.WinUI;
 
 /// <summary>
 /// A media-server title in this player (the stable app's player chrome). The engine
-/// side is passed in as callbacks: progress reports every 10 s and on close, and a
-/// transcoded address to fall back to once when Windows can't decode the original.
+/// recorder survives a decoder fallback or a change of subtitle.
 /// </summary>
 internal sealed record ServerStream(
     Uri Url, string Title, long StartMs,
-    Func<long, bool, Task> Progress,
-    Func<long, Task> Stopped,
+    EngineTrialSession.PlaybackRecorder Recorder,
+    Func<long, Task> Replay,
     Func<long, Task<Uri?>>? Transcode)
 {
     /// <summary>External subtitles Windows can show (SRT / WebVTT / TTML), in the captions menu.</summary>
@@ -65,7 +64,6 @@ public sealed partial class PlayerWindow
 {
     private ServerStream? _server;
     private bool _serverTranscoded;
-    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _serverReporter;
 
     private Button? _serverSkip;
     private DanmakuLayer? _serverDanmaku;
@@ -79,20 +77,25 @@ public sealed partial class PlayerWindow
     {
         if (transcoded) _server = null; // the same title goes on: no stop report in between
         else ServerStopped(_player, false);
-        Start(() =>
+        try
         {
-            var media = MediaSource.CreateFromUri(stream.Url);
-            foreach (var subtitle in stream.Subtitles) media.ExternalTimedTextSources.Add(TimedTextSource.CreateFromUri(subtitle));
-            return media;
-        }, null, stream.StartMs, video: null, localSubtitles: true);
+            Start(() =>
+            {
+                var media = MediaSource.CreateFromUri(stream.Url);
+                foreach (var subtitle in stream.Subtitles) media.ExternalTimedTextSources.Add(TimedTextSource.CreateFromUri(subtitle));
+                return media;
+            }, null, stream.StartMs, video: null, localSubtitles: true);
+        }
+        catch
+        {
+            // Start tears down the decoder while the recorder is detached for a fallback.
+            _server = stream;
+            ServerStopped(null, false);
+            throw;
+        }
         _server = stream;
         _serverTranscoded = transcoded;
         PlayerTitle.Text = stream.Title;
-        var reporter = _serverReporter ??= DispatcherQueue.CreateTimer();
-        reporter.Interval = TimeSpan.FromSeconds(10);
-        reporter.Tick -= ReportServerProgress;
-        reporter.Tick += ReportServerProgress;
-        reporter.Start();
         StartServerExtras(stream, transcoded);
     }
 
@@ -189,45 +192,54 @@ public sealed partial class PlayerWindow
         {
             var end = Math.Min(segment.EndMs, (long)player.PlaybackSession.NaturalDuration.TotalMilliseconds);
             player.PlaybackSession.Position = TimeSpan.FromMilliseconds(end);
+            if (_progress is { } state) state.SeekTargetMs = end;
         });
         ShowServerSkip(null);
         Video.Focus(FocusState.Programmatic);
     }
 
-    private void ReportServerProgress(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
+    private void ReportServerProgress(long? confirmedMs = null)
     {
-        if (_server is not { } stream || _player is not { } player) return;
+        if (_server is not { } stream || _player is not { } player || Seeking || _progress is not { Started: true }) return;
         try
         {
             var session = player.PlaybackSession;
             if (session.PlaybackState is not (MediaPlaybackState.Playing or MediaPlaybackState.Paused)) return;
-            _ = stream.Progress((long)session.Position.TotalMilliseconds, session.PlaybackState == MediaPlaybackState.Paused);
+            _ = stream.Recorder.Sample(confirmedMs ?? session.Position.Ticks / TimeSpan.TicksPerMillisecond, session.PlaybackState == MediaPlaybackState.Paused);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException) { Log("serverProgress", "failed", $"0x{ex.HResult:X8}"); }
     }
 
-    /// <summary>Called from Stop with the player still attached: the server hears where playback ended.</summary>
     private void ServerStopped(MediaPlayer? player, bool ended)
     {
         if (_server is not { } stream) return;
         _server = null;
-        _serverReporter?.Stop();
         _serverWatch?.Stop();
         ShowServerSkip(null);
         if (_serverDanmaku is { } layer) { layer.Clock = null; layer.Comments = []; }
-        long position = 0;
-        if (player is not null)
-            Release("serverPosition", () => position = (long)(ended ? player.PlaybackSession.NaturalDuration : player.PlaybackSession.Position).TotalMilliseconds);
-        _ = stream.Stopped(position);
+        long? position = null;
+        if (player is not null && (ended || !Seeking && _progress is { Started: true }))
+            Release("serverPosition", () => position = (ended ? player.PlaybackSession.NaturalDuration : player.PlaybackSession.Position).Ticks / TimeSpan.TicksPerMillisecond);
+        _ = stream.Recorder.Stop(position, ended);
+    }
+
+    private long RecoveryPosition(ServerStream stream)
+    {
+        var at = stream.Recorder.LastPosition ?? stream.StartMs;
+        if (!Seeking && _progress is { Started: true } && _player is { } player)
+            Release("serverPosition", () =>
+            {
+                var actual = player.PlaybackSession.Position.Ticks / TimeSpan.TicksPerMillisecond;
+                if (actual > 0) at = actual;
+            });
+        return at;
     }
 
     /// <summary>Windows can't decode the original: once, ask the server for a transcoded stream and go on from there.</summary>
     private bool TryServerTranscode()
     {
         if (_server is not { Transcode: { } transcode } stream || _serverTranscoded) return false;
-        long at = 0;
-        if (_player is { } player) Release("serverFailurePosition", () => at = (long)player.PlaybackSession.Position.TotalMilliseconds);
-        at = Math.Max(at, stream.StartMs);
+        var at = RecoveryPosition(stream);
         Status.Text = "这个片源 Windows 解不了，正在改用服务器转码…";
         _ = Switch();
         return true;
@@ -237,9 +249,15 @@ public sealed partial class PlayerWindow
             Uri? url = null;
             try { url = await transcode(at); }
             catch (Exception ex) when (ex is not OutOfMemoryException) { Log("serverTranscode", "failed", ex.GetType().Name); }
-            if (_closed) return;
+            if (_closed || !ReferenceEquals(_server, stream)) return;
             if (url is null) { Stop(); Status.Text = "这个片源 Windows 解不了，服务器也没法转码。"; return; }
-            OpenServerStream(stream with { Url = url, StartMs = at }, transcoded: true);
+            try { OpenServerStream(stream with { Url = url, StartMs = at }, transcoded: true); }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Log("serverTranscode", "failed", ex.GetType().Name);
+                Stop();
+                Status.Text = "服务器转码失败：" + EngineTrialSession.Describe(ex);
+            }
         }
     }
 
@@ -279,7 +297,7 @@ public sealed partial class PlayerWindow
             if (await dialog.ShowAsync() != ContentDialogResult.Primary || !ReferenceEquals(_server, stream)) return;
             Status.Text = "正在下载字幕…";
             var path = await found.Download(Math.Max(0, list.SelectedIndex));
-            if (!ReferenceEquals(_server, stream) || _player is not { } player) return;
+            if (!ReferenceEquals(_server, stream) || _player is null) return;
             if (path is null)
             {
                 Status.Text = "字幕已下载到服务器，重新打开播放后可在字幕菜单里选择";
@@ -290,8 +308,7 @@ public sealed partial class PlayerWindow
                 Status.Text = "这条是 ASS 特效字幕，Windows 系统播放器显示不了，换一条 SRT 的试试";
                 return;
             }
-            long at = stream.StartMs;
-            Release("onlineSubtitlePosition", () => at = (long)player.PlaybackSession.Position.TotalMilliseconds);
+            var at = RecoveryPosition(stream);
             var subtitle = new Uri(path);
             var transcoded = _serverTranscoded;
             // Same title, same spot: no stop report, danmaku and 片头片尾 stay (as after a transcode switch).

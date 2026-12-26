@@ -14,7 +14,7 @@ public sealed partial class PlayerWindow
 
     private void ReportSampleClose()
     {
-        if (!_sampleStopAuthorized || _seeking || _sampleStopTicket is not { } ticket ||
+        if (!_sampleStopAuthorized || Seeking || _sampleStopTicket is not { } ticket ||
             _progress is not { Started: true } progress || _player is not { } player) return;
         _sampleStopTicket = null; // Consume the ticket before accessing media or starting the asynchronous request.
         try

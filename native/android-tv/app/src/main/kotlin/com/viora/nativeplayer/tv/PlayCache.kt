@@ -41,7 +41,7 @@ internal object PlayCache {
     }
 
     /** Names a file without its address, which carries a token and changes. */
-    fun key(serverId: String, source: uniffi.viora_engine.MediaSource) = "$serverId|${source.itemId}|${source.id}|${source.size ?: 0}"
+    fun key(accountScope: String, source: uniffi.viora_engine.MediaSource) = "$accountScope|${source.itemId}|${source.id}|${source.size ?: 0}"
 
     fun http(headers: Map<String, String>) = DefaultHttpDataSource.Factory()
         .setDefaultRequestProperties(headers.filterKeys { !it.equals("User-Agent", true) })
@@ -124,7 +124,9 @@ internal object PlayCache {
 internal suspend fun EngineBrowser.preload(context: Context, o: PlayerSource, atMs: Long) {
     val options = options
     if (!options.preload) return
-    PlayCache.warm(context, PlayCache.key(o.serverId, o.source), o.source, atMs, options.warmMb.toLong() shl 20) {
-        forPlayback(o.serverId, on(o.serverId).streamRequest(o.source, null))
+    PlayCache.warm(context, PlayCache.key(o.accountScope, o.source), o.source, atMs, options.warmMb.toLong() shl 20) {
+        val account = on(o.serverId)
+        requireOwner(o.serverId, o.accountScope, account)
+        forPlayback(o.serverId, account.streamRequest(o.source, null)).also { requireOwner(o.serverId, o.accountScope, account) }
     }
 }

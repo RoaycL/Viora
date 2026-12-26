@@ -12,6 +12,32 @@ class RemoteRulesTest {
 
     private val preview = TvSeekPreview(target = RustCore::seekMs)
 
+    @Test fun serverPlayerPreviewNeverWrapsOrCommitsAfterCancellation() {
+        val seek = TvSeekPreview(30_000)
+        assertEquals(Long.MAX_VALUE - 1_000, seek.step(Long.MAX_VALUE - 2, Long.MAX_VALUE, 1, false, 0))
+        assertEquals(8_301_034_833_169_298_226L, seek.tenth(9, Long.MAX_VALUE))
+        assertEquals(0L, seek.tenth(0, 120_000))
+        assertEquals(0L, seek.tenth(9, 600))
+        assertEquals(60_000L, seek.tenth(5, 120_000))
+        assertEquals(60_000L, seek.pending)
+        seek.take() // Home/Stop while the debounce timer is still pending.
+        assertNull(seek.pending)
+        assertNull(seek.take())
+        assertNull(seek.step(500, 120_000, 1, true, 50))
+        assertEquals(30_500L, seek.step(500, 120_000, 1, false, 60))
+    }
+
+    @Test fun serverPlayerAcceleratesFromTheHeldKeyAndIgnoresLateRepeats() {
+        val seek = TvSeekPreview()
+        seek.step(0, 1_000_000, 1, false, 0)
+        assertEquals(listOf(6_000L, 24_000L, 60_000L), listOf(500L, 2_000L, 5_000L).map { at ->
+            val before = seek.step(0, 1_000_000, 1, true, at - 100)!!
+            seek.step(0, 1_000_000, 1, true, at)!! - before
+        })
+        seek.release(1)
+        assertNull(seek.step(0, 1_000_000, 1, true, 5_100))
+    }
+
     @Test fun rapidTapsUsePreviewNotStalePlayerPositionAndCommitOnce() {
         assertEquals(800L, TvSeekPreview.DEBOUNCE_MS)
         assertEquals(11_000L, preview.step(1_000, -1, 1, false, 0))

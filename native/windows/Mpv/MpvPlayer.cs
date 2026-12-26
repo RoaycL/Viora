@@ -56,6 +56,7 @@ internal sealed unsafe class MpvPlayer : IDisposable
     public event Action<double>? SpeedChanged;
     public event Action? TracksChanged;
     public event Action? FileLoaded;
+    public event Action? PlaybackRestarted;
     /// <summary>The last frame is shown (the file stays open and paused).</summary>
     public event Action? Finished;
     /// <summary>reason (MpvNative.EndFile*) and mpv's error code.</summary>
@@ -224,6 +225,9 @@ internal sealed unsafe class MpvPlayer : IDisposable
                     foreach (var sub in _pendingSubtitles) AddSubtitle(sub, false);
                     _pendingSubtitles = [];
                     FileLoaded?.Invoke();
+                    break;
+                case MpvNative.EventPlaybackRestart:
+                    PlaybackRestarted?.Invoke();
                     break;
                 case MpvNative.EventEndFile:
                     var end = (MpvNative.EndFileData*)e->Data;

@@ -21,7 +21,11 @@ import uniffi.viora_engine.VideoRange
 /** One version of a title, on one server. */
 internal data class PlayerSource(
     val serverId: String, val serverName: String, val kind: ServerKind, val item: MediaItem, val source: MediaSource,
-)
+    val accountScope: String,
+) {
+    fun sameItem(other: PlayerSource?) = other != null && serverId == other.serverId &&
+        accountScope == other.accountScope && item.id == other.item.id
+}
 
 /** 资源排序: which of a title's versions comes first. */
 internal enum class SourceOrder(val label: String) { QUALITY("画质优先"), SPEED("速度优先"), SERVER("指定服务器优先") }
@@ -41,7 +45,16 @@ internal data class SkipAction(val segment: SkipSegment, val nextEpisode: Boolea
  */
 internal object PlayerRules {
     /** The day a title came out, else its year's first; what says neither goes last. */
-    fun released(item: MediaItem): Long = item.premiereMs ?: item.year?.let { java.time.LocalDate.of(it, 1, 1).toEpochDay() * 86_400_000 } ?: Long.MIN_VALUE
+    fun released(item: MediaItem): Long {
+        item.premiereMs?.let { return it }
+        val year = item.year?.takeIf { it in 1..9999 } ?: return Long.MIN_VALUE
+        // Gregorian January 1 UTC. API 24/25 have no java.time, and this runs in the sort comparator.
+        fun daysBefore(y: Int): Long {
+            val n = y - 1L
+            return 365 * n + n / 4 - n / 100 + n / 400
+        }
+        return (daysBefore(year) - daysBefore(1970)) * 86_400_000L
+    }
 
     val RATES = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f, 3f)
     private val PLAIN_EPISODE = Regex("^第\\s*\\d+\\s*[集话話]$")
@@ -120,16 +133,20 @@ internal object PlayerRules {
         .ifEmpty { if (card.isTv) "剧集" else "电影" }
 
     /** One card a series in 继续观看: its newest. */
-    fun oncePerTitle(items: List<ServerItem>): List<ServerItem> = items.distinctBy { (_, i) ->
-        if (i.kind == ItemKind.EPISODE) "ep:" + (i.seriesName ?: i.seriesId)
-        else i.tmdbId?.let { "${i.kind}:$it" } ?: "${i.kind}:${i.name}:${i.year}"
+    fun oncePerTitle(items: List<ServerItem>): List<ServerItem> = items.distinctBy { (server, i) ->
+        when {
+            i.kind != ItemKind.EPISODE -> i.tmdbId?.takeIf { it.isNotBlank() }?.let { i.kind to it } ?: Triple(i.kind, i.name, i.year)
+            !i.seriesName.isNullOrBlank() -> ItemKind.EPISODE to i.seriesName
+            !i.seriesId.isNullOrBlank() -> Triple("series", server, i.seriesId)
+            else -> Triple("episode", server, i.id)
+        }
     }
 
     /** Where a series goes on: the last episode begun, or the one after the last one finished. Null when nothing was watched. */
     fun startEpisode(episodes: List<MediaItem>): MediaItem? {
         val last = episodes.filter { e ->
             (e.seasonNumber ?: 0) > 0 && e.episodeNumber != null && e.userData?.let { it.played || it.positionMs > 0 } == true
-        }.maxWithOrNull(compareBy<MediaItem>({ it.userData?.lastPlayedMs ?: 0L }, { it.seasonNumber!! * 10_000 + it.episodeNumber!! })) ?: return null
+        }.maxWithOrNull(compareBy<MediaItem>({ it.userData?.lastPlayedMs ?: 0L }, { it.seasonNumber }, { it.episodeNumber })) ?: return null
         return if (last.userData?.played != true) last else neighbour(episodes, last.id, 1) ?: last
     }
 
@@ -182,17 +199,6 @@ internal object PlayerRules {
             out.add(at, option)
         }
         return out
-    }
-
-    /**
-     * Where to go on, whichever server it was watched on: the copy played last, else the chosen
-     * version's own place, else the furthest one. 0 to start over.
-     */
-    fun resumeAt(options: List<PlayerSource>, chosen: PlayerSource?, lastPlayed: (PlayerSource) -> Long = { 0L }): Long {
-        fun at(o: PlayerSource) = o.item.userData?.takeIf { !it.played && it.positionMs > 0 }?.positionMs ?: 0L
-        options.filter { at(it) > 0 }.maxByOrNull(lastPlayed)?.takeIf { lastPlayed(it) > 0 }?.let { return at(it) }
-        chosen?.let(::at)?.takeIf { it > 0 }?.let { return it }
-        return options.maxOfOrNull(::at) ?: 0L
     }
 
     /** 「S1E3」. */
@@ -264,12 +270,6 @@ internal object PlayerRules {
         val m = aheadMs / 60_000
         val s = aheadMs / 1000 % 60
         return "已缓冲 " + if (m > 0) (if (s == 0L) "$m 分" else "$m 分 $s 秒") else "$s 秒"
-    }
-
-    /** A held arrow key speeds up: about 1, 4, then 16 minutes a second, whatever the key repeat rate. */
-    fun holdMs(heldMs: Long, sinceLastMs: Long): Long {
-        val speed = if (heldMs < 1_500) 60 else if (heldMs < 4_000) 240 else 960
-        return (speed * sinceLastMs.coerceIn(0, 250)).coerceIn(1_000, 60_000)
     }
 
     /** 「推后 1.5 秒」 / 「提前 0.3 秒」 / 「不偏移」. */

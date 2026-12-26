@@ -365,14 +365,17 @@ impl FnosClient {
 
     pub async fn libraries(&self) -> Result<Vec<MediaLibrary>, Error> {
         let list = self.get("/mediadb/list", &[]).await?;
-        Ok(list
-            .as_array()
-            .ok_or(Error::InvalidResponse(String::new()))?
+        list.as_array()
+            .ok_or_else(|| Error::InvalidResponse("fnos mediadb/list: expected list".into()))?
             .iter()
             .filter(|d| matches!(d["category"].as_str(), Some("Movie" | "TV")))
-            .filter_map(|d| {
-                Some(MediaLibrary {
-                    id: json_str(&d["guid"])?,
+            .map(|d| {
+                Ok(MediaLibrary {
+                    id: json_str(&d["guid"]).ok_or_else(|| {
+                        Error::InvalidResponse(
+                            "fnos mediadb/list: video library missing guid".into(),
+                        )
+                    })?,
                     name: json_str(&d["title"]).unwrap_or_default(),
                     collection_type: Some(
                         if d["category"] == "Movie" {
@@ -386,7 +389,7 @@ impl FnosClient {
                         .or_else(|| d["posters"].get(0).and_then(json_str)),
                 })
             })
-            .collect())
+            .collect()
     }
 
     fn list_query(library_id: Option<&str>, page: i32, size: i32) -> Value {
@@ -893,6 +896,47 @@ impl FnosClient {
         _play_session_id: Option<&str>,
         _paused: bool,
     ) -> Result<(), Error> {
+        let link = self.transcode_link.lock().expect("lock").clone();
+        let recorded = self
+            .record_position(source, position_ms, link.as_deref())
+            .await;
+        if kind == ReportKind::Stopped {
+            let running = {
+                let mut running = self.transcode_link.lock().expect("lock");
+                if *running == link {
+                    running.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(link) = running {
+                // Only release the encoder associated with this report.
+                let _ = self
+                    .post(
+                        "/media/p",
+                        json!({"req": "media.quit", "reqid": net::random_hex(8), "playLink": link}),
+                    )
+                    .await;
+            }
+        }
+        recorded
+    }
+
+    /// A stop recovered from disk must not touch a new live transcode.
+    pub(crate) async fn record_saved(
+        &self,
+        source: &MediaSource,
+        position_ms: i64,
+    ) -> Result<(), Error> {
+        self.record_position(source, position_ms, None).await
+    }
+
+    async fn record_position(
+        &self,
+        source: &MediaSource,
+        position_ms: i64,
+        link: Option<&str>,
+    ) -> Result<(), Error> {
         let seconds = u64::try_from(position_ms)
             .ok()
             .and_then(|ms| viora_core::report_times(ms).ok())
@@ -911,36 +955,21 @@ impl FnosClient {
             };
             chosen.and_then(|s| s.guid.clone()).unwrap_or_default()
         };
-        let link = self.transcode_link.lock().expect("lock").clone();
-        let recorded = self
-            .post(
-                "/play/record",
-                json!({
-                    "item_guid": source.item_id,
-                    "media_guid": source.id,
-                    "video_guid": guid(StreamKind::Video, false),
-                    "audio_guid": guid(StreamKind::Audio, true),
-                    "subtitle_guid": "",
-                    "play_link": link.clone().unwrap_or_default(),
-                    "ts": seconds,
-                    "duration": source.runtime_ms.unwrap_or(0) / 1000,
-                }),
-            )
-            .await
-            .map(drop);
-        if kind == ReportKind::Stopped {
-            let running = self.transcode_link.lock().expect("lock").take();
-            if let Some(link) = running {
-                // Frees the server's encoder; the web client does this on leaving the player.
-                let _ = self
-                    .post(
-                        "/media/p",
-                        json!({"req": "media.quit", "reqid": net::random_hex(8), "playLink": link}),
-                    )
-                    .await;
-            }
-        }
-        recorded
+        self.post(
+            "/play/record",
+            json!({
+                "item_guid": source.item_id,
+                "media_guid": source.id,
+                "video_guid": guid(StreamKind::Video, false),
+                "audio_guid": guid(StreamKind::Audio, true),
+                "subtitle_guid": "",
+                "play_link": link.unwrap_or_default(),
+                "ts": seconds,
+                "duration": source.runtime_ms.unwrap_or(0) / 1000,
+            }),
+        )
+        .await
+        .map(drop)
     }
 
     pub async fn set_played(&self, item_id: &str, played: bool) -> Result<(), Error> {

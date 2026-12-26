@@ -32,6 +32,8 @@ import androidx.media3.ui.DefaultTrackNameProvider
 import androidx.media3.ui.PlayerView
 import kotlin.math.roundToInt
 
+private const val CHECKPOINT_MS = 2_000L
+
 @androidx.annotation.OptIn(UnstableApi::class)
 class PlaybackActivity : ComponentActivity() {
     private lateinit var video: PlayerView
@@ -206,7 +208,7 @@ class PlaybackActivity : ComponentActivity() {
                 video.removeCallbacks(checkpoint)
                 if (isPlaying) {
                     resume?.playing()
-                    video.postDelayed(checkpoint, 15_000L)
+                    video.postDelayed(checkpoint, CHECKPOINT_MS)
                 } else if (player.playbackState != Player.STATE_ENDED) {
                     resume?.sample(player.currentPosition)
                 }
@@ -261,7 +263,7 @@ class PlaybackActivity : ComponentActivity() {
             val player = active ?: return
             if (!player.isPlaying) return
             resume?.sample(player.currentPosition)
-            video.postDelayed(this, 15_000L)
+            video.postDelayed(this, CHECKPOINT_MS)
         }
     }
 

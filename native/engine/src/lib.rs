@@ -20,6 +20,7 @@ pub mod log;
 pub mod models;
 pub mod net;
 pub mod parental;
+pub mod playback;
 pub mod plex;
 pub mod previews;
 pub mod qr;

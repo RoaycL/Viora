@@ -73,6 +73,7 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
     interface Events {
         fun ready()
         fun changed()
+        fun seeked(positionMs: Long)
         fun tracks()
         fun ended()
         fun frameRate(fps: Float)
@@ -101,7 +102,6 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
             lowCues = cueGroup.cues
             stack()
         }
-        @Deprecated("Deprecated in Java") override fun onCues(cues: List<Cue>) = Unit
     }) { view.post { baseLayer = true } }
     private val selector = DefaultTrackSelector(activity)
     private val both = TwoSubtitles(selector)
@@ -114,6 +114,8 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
     private var over = false
     private var isReady = false
     private lateinit var source: DataSource.Factory
+    private val listener = Listener()
+    private val watch = Watch()
     val exo: ExoPlayer
 
     var speed = 0L
@@ -156,8 +158,8 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
         ass.init(exo)
         // 自动帧率 switches the display itself; Media3's own request would fight it.
         exo.videoChangeFrameRateStrategy = if (options.autoFrameRate) C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF else C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
-        exo.addListener(Listener())
-        exo.addAnalyticsListener(Watch())
+        exo.addListener(listener)
+        exo.addAnalyticsListener(watch)
         view.player = exo
         renderers.audioDelayUs = options.audioDelayMs * 1000L
     }
@@ -236,6 +238,9 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
 
     fun release() {
         over = true
+        // Release can itself emit events. They no longer belong to the active source.
+        exo.removeListener(listener)
+        exo.removeAnalyticsListener(watch)
         view.player = null
         exo.release()
     }
@@ -410,6 +415,11 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) = events.changed()
+        override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+            if (!over && (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT)) {
+                events.seeked(newPosition.positionMs)
+            }
+        }
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) = events.changed()
         override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) = events.changed()
 

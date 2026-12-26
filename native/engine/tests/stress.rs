@@ -273,6 +273,8 @@ fn hostile_titles_and_queries() {
     assert_eq!(store.search_index("100".into(), 50).unwrap().len(), 1);
     assert_eq!(store.search_index("真实drop".into(), 50).unwrap().len(), 1);
     assert_eq!(store.search_index("長長長".into(), 50).unwrap().len(), 1);
+    // This normalized string is longer than SQLite's LIKE pattern limit (bytes).
+    assert_eq!(store.search_index(long, 50).unwrap().len(), 1);
     assert!(store.search_index("🎬".into(), 50).unwrap().is_empty());
     assert_eq!(store.search_index("evil".into(), 50).unwrap().len(), 1);
     assert_eq!(store.index_count("s".into()).unwrap(), 6);
@@ -295,6 +297,19 @@ async fn reports_refuse_impossible_positions() {
         stream_key: None,
         streams: vec![],
     };
+    for bad in [i64::MAX / 10_000 + 1, i64::MAX, -1] {
+        let err = account
+            .transcode_request(source.clone(), None, None, bad)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(ref why) if why.contains("start_ms")));
+    }
+    let mut missing = source.clone();
+    missing.item_id.clear();
+    assert!(matches!(
+        account.stream_request(missing, None).await,
+        Err(Error::InvalidArgument(_))
+    ));
     for bad in [-1, i64::MIN] {
         let e = account
             .report(ReportKind::Progress, source.clone(), bad, None, false)
@@ -307,7 +322,7 @@ async fn reports_refuse_impossible_positions() {
         .report(ReportKind::Stopped, source, i64::MAX, None, false)
         .await
         .unwrap_err();
-    assert!(!matches!(e, Error::Transport(_)), "{e}");
+    assert!(matches!(e, Error::InvalidArgument(_)), "{e}");
     assert!(
         log.lock().unwrap().is_empty(),
         "nothing sent for impossible positions"
@@ -337,4 +352,19 @@ fn legacy_import_rejects_garbage_without_partial_writes() {
         assert!(r.is_err() || r.unwrap().servers_added == 0, "{junk:?}");
     }
     assert!(store.servers().unwrap().is_empty());
+}
+
+#[test]
+fn invalid_addresses_and_playback_debug_never_echo_credentials() {
+    use viora_engine::models::{Header, PlaybackRequest};
+    let url = "https://name:private-pass@nas/secret?key=private-token";
+    let err = viora_engine::net::base_url(url).unwrap_err();
+    let req = PlaybackRequest {
+        url: url.into(),
+        headers: vec![Header {
+            name: "Authorization".into(),
+            value: "private-header".into(),
+        }],
+    };
+    assert!(!format!("{err:?} {err} {req:?}").contains("private-"));
 }

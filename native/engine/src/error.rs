@@ -29,22 +29,29 @@ pub enum EngineError {
 }
 
 impl EngineError {
-    fn parts(&self) -> (&'static str, &str) {
+    fn parts(&self) -> (&'static str, &'static str, &str) {
         match self {
-            Self::InvalidAddress(d) => ("invalid server address", d),
-            Self::InvalidArgument(d) => ("invalid argument", d),
-            Self::Timeout(d) => ("request timed out", d),
-            Self::Cancelled(d) => ("request cancelled", d),
-            Self::Transport(d) => ("server unreachable", d),
-            Self::AuthRejected(d) => ("server rejected the credentials", d),
-            Self::ItemUnavailable(d) => ("item no longer exists", d),
-            Self::RateLimited(d) => ("server is rate limiting requests", d),
-            Self::ServerError(d) => ("server error", d),
-            Self::InvalidResponse(d) => ("server response was not understood", d),
-            Self::NotSignedIn(d) => ("not signed in", d),
-            Self::Unsupported(d) => ("not supported by this server", d),
-            Self::Storage(d) => ("local database error", d),
+            Self::InvalidAddress(d) => ("InvalidAddress", "invalid server address", d),
+            Self::InvalidArgument(d) => ("InvalidArgument", "invalid argument", d),
+            Self::Timeout(d) => ("Timeout", "request timed out", d),
+            Self::Cancelled(d) => ("Cancelled", "request cancelled", d),
+            Self::Transport(d) => ("Transport", "server unreachable", d),
+            Self::AuthRejected(d) => ("AuthRejected", "server rejected the credentials", d),
+            Self::ItemUnavailable(d) => ("ItemUnavailable", "item no longer exists", d),
+            Self::RateLimited(d) => ("RateLimited", "server is rate limiting requests", d),
+            Self::ServerError(d) => ("ServerError", "server error", d),
+            Self::InvalidResponse(d) => {
+                ("InvalidResponse", "server response was not understood", d)
+            }
+            Self::NotSignedIn(d) => ("NotSignedIn", "not signed in", d),
+            Self::Unsupported(d) => ("Unsupported", "not supported by this server", d),
+            Self::Storage(d) => ("Storage", "local database error", d),
         }
+    }
+
+    /// Stable category only. Details may include a provider-supplied identifier.
+    pub(crate) fn code(&self) -> &'static str {
+        self.parts().0
     }
 
     fn detail_mut(&mut self) -> &mut String {
@@ -85,8 +92,8 @@ impl EngineError {
 impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.parts() {
-            (what, "") => f.write_str(what),
-            (what, detail) => write!(f, "{what}: {detail}"),
+            (_, what, "") => f.write_str(what),
+            (_, what, detail) => write!(f, "{what}: {detail}"),
         }
     }
 }

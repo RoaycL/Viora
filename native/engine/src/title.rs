@@ -20,7 +20,7 @@ pub fn normalize_title(title: &str) -> String {
         .collect();
     let lower = fast2s::convert(&half).to_lowercase();
     let chars: Vec<char> = lower.chars().collect();
-    let mut kept = Vec::with_capacity(chars.len());
+    let mut kept = String::with_capacity(lower.len());
     let mut i = 0;
     while i < chars.len() {
         if let Some(end) = year_in_brackets(&chars, i)
@@ -30,10 +30,12 @@ pub fn normalize_title(title: &str) -> String {
             i = end;
             continue;
         }
-        kept.push(chars[i]);
+        if chars[i].is_alphanumeric() {
+            kept.push(chars[i]);
+        }
         i += 1;
     }
-    kept.into_iter().filter(|c| c.is_alphanumeric()).collect()
+    kept
 }
 
 fn skip_spaces(chars: &[char], mut i: usize) -> usize {
@@ -99,42 +101,61 @@ const MAX_VARIANTS: usize = 16;
 /// Every reading of the title (most common first), space separated, so
 /// `漫长的季节` is found by both `mcdjj` and `mzdjj`.
 fn spelled(title: &str, initials_only: bool) -> String {
-    let mut variants = vec![String::new()];
-    for (c, readings) in title.chars().zip(title.to_pinyin_multi()) {
-        let mut options: Vec<&str> = Vec::new();
-        match readings {
-            Some(multi) => {
-                for p in multi {
-                    let o = if initials_only {
-                        p.first_letter()
-                    } else {
-                        p.plain()
-                    };
-                    if !options.contains(&o) {
-                        options.push(o);
-                    }
-                }
-            }
-            None if c.is_ascii_alphanumeric() => {
+    let reading = if initials_only {
+        pinyin::Pinyin::first_letter
+    } else {
+        pinyin::Pinyin::plain
+    };
+    // In lexicographic product order four branching characters already fill
+    // all 16 slots. Everything before those uses only its first reading.
+    // Count distinct spellings (different tones can have the same initials).
+    let split = title
+        .char_indices()
+        .rev()
+        .filter_map(|(pos, c)| {
+            let multi = c.to_pinyin_multi()?;
+            let first = reading(multi.get(0));
+            multi
+                .into_iter()
+                .skip(1)
+                .any(|p| reading(p) != first)
+                .then_some(pos)
+        })
+        .nth(MAX_VARIANTS.ilog2() as usize - 1)
+        .unwrap_or(0);
+
+    let mut variants = vec![String::with_capacity(title.len())];
+    let mut options = Vec::new();
+    for (pos, c) in title.char_indices() {
+        let Some(multi) = c.to_pinyin_multi() else {
+            if c.is_ascii_alphanumeric() {
                 for v in &mut variants {
                     v.push(c.to_ascii_lowercase());
                 }
-                continue;
             }
-            None => continue,
+            continue;
+        };
+        options.clear();
+        for p in multi {
+            let s = reading(p);
+            if !options.contains(&s) {
+                options.push(s);
+            }
+            if pos < split {
+                break;
+            }
         }
         if let [only] = options[..] {
-            // Most characters have one reading: extend in place.
             for v in &mut variants {
                 v.push_str(only);
             }
-            continue;
+        } else {
+            variants = variants
+                .iter()
+                .flat_map(|v| options.iter().map(move |o| format!("{v}{o}")))
+                .take(MAX_VARIANTS)
+                .collect();
         }
-        variants = variants
-            .iter()
-            .flat_map(|v| options.iter().map(move |o| format!("{v}{o}")))
-            .take(MAX_VARIANTS)
-            .collect();
     }
     variants.join(" ")
 }
@@ -168,6 +189,31 @@ mod tests {
             "spidermannowayhome"
         );
         assert_eq!(normalize_title("  "), "");
+    }
+
+    #[test]
+    fn capped_readings_preserve_the_first_sixteen_in_product_order() {
+        // The early branches cannot displace combinations of the last four.
+        // Tone-only variants and ASCII must not move that boundary.
+        let title = "A长长-长长长长长Z";
+        for convert in [title_pinyin, title_initials] {
+            let syllables = convert("长");
+            let choices: Vec<_> = syllables.split(' ').collect();
+            let mut rows = vec![String::from("a")];
+            for _ in 0..7 {
+                rows = rows
+                    .iter()
+                    .flat_map(|r| choices.iter().map(move |s| format!("{r}{s}")))
+                    .take(16)
+                    .collect();
+            }
+            let expected = rows
+                .into_iter()
+                .map(|r| format!("{r}z"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(convert(title), expected);
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! only a Complete result may replace the last known-good snapshot.
 
 use crate::emby_playback::{classify_status, ResolveError};
-pub(crate) const MAX_ROWS: i32 = 100_000;
+pub const MAX_ROWS: i32 = 100_000;
 pub(crate) const PAGE_LIMIT: i32 = 100;
 /// Largest page a caller may ask for with [`next_page_sized`].
 pub const MAX_PAGE_LIMIT: i32 = 1000;

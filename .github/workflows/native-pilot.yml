@@ -367,7 +367,7 @@ jobs:
       - name: Verify the native Windows seek import and atomic store
         run: dotnet run --file native/windows/tests/VerifySeekImport.cs -- native/core/target/release/viora_core.dll
       - name: Check Windows bookmark handling
-        run: dotnet run --file native/windows/tests/VerifyResume.cs
+        run: dotnet run --file native/windows/tests/VerifyResume.cs -- native/core/target/release/viora_core.dll
       - name: Check Windows shell layout tokens
         run: dotnet run --file native/windows/tests/VerifyShellLayout.cs
       - name: Check Windows player chrome geometry

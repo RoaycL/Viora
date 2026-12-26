@@ -128,8 +128,13 @@ internal sealed partial class EngineTrialSession
     public PlayerPreferences Player => new(Settings);
 
     /// <summary>The versions already known, as the panel shows them.</summary>
-    public IReadOnlyList<PlayerSource> SourcesHere(MediaItem item, PlaybackInfo info) =>
-        ServerId is { } id ? info.Sources.Select(s => new PlayerSource(id, ServerName(id), KindOf(id), item, s)).ToList() : [];
+    public IReadOnlyList<PlayerSource> SourcesHere(PlaybackSession session)
+    {
+        var id = session.ServerId;
+        var name = ServerName(id);
+        var kind = KindOf(id);
+        return session.Sources.Select(s => new PlayerSource(id, name, kind, session.Item, s)).ToList();
+    }
 
     private ServerKind KindOf(string id) => _store.Server(id)?.Kind ?? ServerKind.Emby;
 
@@ -245,7 +250,7 @@ internal sealed partial class EngineTrialSession
     public async Task<PlaybackRequest?> Logo(string server, MediaItem item, uint width) => AccountOf(server) is { } account ? await account.LogoRequest(item, width) : null;
 
     /// <summary>This version's download on its own server's account, if there is one.</summary>
-    public DownloadEntry? DownloadOf(PlayerSource o, string dir) => Downloads(dir).Find(o.ServerId, o.Item.Id, Scope(o.ServerId), o.Source.Id);
+    public DownloadEntry? DownloadOf(PlayerSource o, string dir) => Downloads(dir).Find(o.ServerId, o.Item.Id, ScopeOf(o.ServerId), o.Source.Id);
 
     /// <summary>Starts, pauses or goes on with the download of one version; says what it did.</summary>
     public async Task<string> ToggleDownload(PlayerSource o, string dir)
@@ -257,14 +262,16 @@ internal sealed partial class EngineTrialSession
                 Downloads(dir).Pause(running.Id);
                 return "已暂停下载";
             case { State: DownloadState.Paused or DownloadState.Failed } stopped:
-                await Downloads(dir).Resume(stopped.Id, ForPlayback(o.ServerId, await account.StreamRequest(stopped.Source, null)));
+                await ResumeAnywhere(stopped, dir);
                 return "继续下载";
             case { State: DownloadState.Done }:
                 return "已下载，到「下载」页播放或删除";
         }
         var info = await account.PlaybackInfo(o.Item.Id, true);
-        var source = info.Sources.FirstOrDefault(s => s.Id == o.Source.Id) ?? o.Source;
-        await Downloads(dir).Add(o.ServerId, Scope(o.ServerId), o.Item, source, ForPlayback(o.ServerId, await account.StreamRequest(source, info.PlaySessionId)));
+        var source = SelectSource(info, o.Source.Id);
+        var request = ForPlayback(o.ServerId, await account.StreamRequest(source, info.PlaySessionId));
+        if (!ReferenceEquals(account, AccountOf(o.ServerId))) throw new FormException("下载账号已切换，请重新选择版本");
+        await Downloads(dir).Add(o.ServerId, ScopeOf(o.ServerId), o.Item, source, request);
         return "已开始下载，可在「下载」页查看进度";
     }
 

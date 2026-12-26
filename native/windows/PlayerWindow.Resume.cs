@@ -107,13 +107,16 @@ public sealed partial class PlayerWindow
 
     private void Sample()
     {
-        if (_seeking || _progress is not { Started: true } state || _player is not { } player) return;
+        if (Seeking || _progress is not { Started: true } state || _player is not { } player) return;
         try { state.Sample(player.PlaybackSession.Position.Ticks / TimeSpan.TicksPerMillisecond); }
         catch (Exception ex) { Log("position", "failed", $"0x{ex.HResult:X8}"); }
     }
 
     private void Checkpoint()
     {
+#if VIORA_ENGINE
+        if (_server is not null) { ReportServerProgress(); return; }
+#endif
         if (_progress is not { Started: true } state) return;
         Sample();
         Save(state, state.PositionMs);

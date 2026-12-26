@@ -129,6 +129,42 @@ async fn downloads_plays_offline_and_never_stores_the_address() {
     d.record_progress("srv".into(), "i1".into(), "acc".into(), 61_000, false)
         .unwrap();
     assert_eq!(d.entries().unwrap()[0].position_ms, 61_000);
+    // A native player writes only the selected download. The listener can
+    // re-enter the engine and must see committed data, including completion.
+    struct Observer(std::sync::Weak<Downloads>, Mutex<Vec<(i64, bool)>>);
+    impl viora_engine::downloads::DownloadListener for Observer {
+        fn changed(&self) {
+            let entries = self.0.upgrade().unwrap().entries().unwrap();
+            self.1
+                .lock()
+                .unwrap()
+                .push((entries[0].position_ms, entries[0].played));
+        }
+    }
+    let observer = Arc::new(Observer(Arc::downgrade(&d), Mutex::default()));
+    d.set_listener(Some(observer.clone()));
+    let offline = |account: &str| {
+        store
+            .clone()
+            .open_playback(
+                "srv".into(),
+                account.into(),
+                None,
+                hit.source.clone(),
+                None,
+                Some(hit.id.clone()),
+            )
+            .unwrap()
+    };
+    use viora_engine::models::ReportKind::*;
+    assert!(offline("other").record(Progress, 50, false, false).is_err());
+    let run = offline("acc");
+    assert!(!run.record(Start, 61_000, false, false).unwrap());
+    assert!(!run.record(Progress, 32_000, true, false).unwrap());
+    assert!(!run.record(Stopped, 79_000, false, true).unwrap());
+    assert_eq!(*observer.1.lock().unwrap(), [(32_000, false), (0, true)]);
+    assert!(store.pending_reports().unwrap().is_empty());
+    drop(run);
     // Neither the token header nor the api_key ever reach the database.
     drop(d);
     let raw = std::fs::read(format!("{dir}.db")).unwrap();
@@ -156,7 +192,10 @@ async fn pause_resume_player_hold_and_restart_continue_from_the_part() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(400)).await;
-    d.pause(e.id.clone());
+    let pause = (d.clone(), e.id.clone());
+    std::thread::spawn(move || pause.0.pause(pause.1))
+        .join()
+        .unwrap();
     wait_for(&d, &e.id, DownloadState::Paused).await;
     // Let the worker wind down before the "restart".
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -197,4 +236,216 @@ async fn pause_resume_player_hold_and_restart_continue_from_the_part() {
     assert!(!std::path::Path::new(&e.path).exists());
     assert!(d.entries().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Build a resumable job without racing a real socket to stop after byte 3.
+async fn held_download(
+    dir: &str,
+    base: &str,
+) -> (Arc<Downloads>, viora_engine::downloads::DownloadEntry) {
+    let d = Downloads::new(Store::in_memory().unwrap(), dir.into()).unwrap();
+    d.clone().set_playing(true).await;
+    let mut media = source("test");
+    media.size = Some(6);
+    let e = d
+        .clone()
+        .add(
+            "srv".into(),
+            "acc".into(),
+            item("test"),
+            media,
+            request(base),
+        )
+        .await
+        .unwrap();
+    (d, e)
+}
+
+#[tokio::test]
+async fn bad_responses_never_extend_or_publish_a_prefix() {
+    for (case, response) in [
+        ("offset", "206 Partial\r\nContent-Range: bytes 2-5/6\r\nContent-Length: 4\r\n\r\ncdef"),
+        ("missing", "206 Partial\r\nContent-Length: 3\r\n\r\ndef"),
+        ("conflict", "206 Partial\r\nContent-Range: bytes 3-5/6\r\nContent-Range: bytes 2-4/6\r\nContent-Length: 3\r\n\r\ndef"),
+        ("changed", "206 Partial\r\nContent-Range: bytes 3-6/7\r\nContent-Length: 4\r\n\r\ndefg"),
+        ("overflow", "206 Partial\r\nContent-Range: bytes 3-9223372036854775807/6\r\nContent-Length: 3\r\n\r\ndef"),
+        ("short", "206 Partial\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 2\r\n\r\nde"),
+        ("empty", "204 Empty\r\n\r\n"),
+        ("truncated", "200 OK\r\nContent-Length: 2\r\n\r\nde"),
+    ] {
+        let (base, _) = serve_raw(Box::new(move |_| format!("HTTP/1.1 {response}").into_bytes()));
+        let dir = temp_dir(case);
+        let (d, e) = held_download(&dir, &base).await;
+        let part = format!("{}.part", e.path);
+        std::fs::write(&part, b"abc").unwrap();
+        d.clone().set_playing(false).await;
+        wait_for(&d, &e.id, DownloadState::Failed).await;
+        assert_eq!(std::fs::read(part).unwrap(), b"abc", "{case}");
+        assert!(!std::path::Path::new(&e.path).exists(), "{case}");
+        let error = d.entries().unwrap().remove(0).error.unwrap();
+        assert!(error.contains("HTTP") && !error.contains("hidden"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn equal_length_416_restarts_without_publishing_stale_bytes() {
+    let (base, seen) = serve_raw(Box::new(|s| {
+        if s.header("range").is_some() {
+            b"HTTP/1.1 416 X\r\nConnection: close\r\nContent-Range: bytes */6\r\nContent-Length: 0\r\n\r\n".to_vec()
+        } else {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabcdef".to_vec()
+        }
+    }));
+    let dir = temp_dir("stale");
+    let (d, e) = held_download(&dir, &base).await;
+    std::fs::write(format!("{}.part", e.path), b"OLDOLD").unwrap();
+    // The host polls on its own thread. Use the same Tokio adapter as the
+    // generated UniFFI method; the worker must outlive this caller.
+    let host = d.clone();
+    std::thread::spawn(move || {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let release = uniffi::deps::async_compat::Compat::new(host.set_playing(false));
+        assert!(std::pin::pin!(release)
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready());
+    })
+    .join()
+    .unwrap();
+    wait_for(&d, &e.id, DownloadState::Done).await;
+    assert_eq!(std::fs::read(e.path).unwrap(), b"abcdef");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_stalled_request_cannot_block_or_overwrite_a_replacement() {
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let blocked = Mutex::new(blocked);
+    let connected = Arc::new(tokio::sync::Notify::new());
+    let signal = connected.clone();
+    let (old, _) = serve_raw(Box::new(move |_| {
+        signal.notify_one();
+        let _ = blocked
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10));
+        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nOLDOLD".to_vec()
+    }));
+    let (base, seen) = serve_raw(Box::new(|_| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nNEWNEW".to_vec()
+    }));
+    let dir = temp_dir("replace");
+    let (d, e) = held_download(&dir, &old).await;
+    d.clone().set_playing(false).await;
+    tokio::time::timeout(Duration::from_secs(2), connected.notified())
+        .await
+        .unwrap();
+    d.remove(e.id.clone()).unwrap();
+    let new = d
+        .clone()
+        .add(e.server_id, e.account, e.item, e.source, request(&base))
+        .await
+        .unwrap();
+    wait_for(&d, &new.id, DownloadState::Done).await;
+    release.send(()).unwrap();
+    assert_eq!(std::fs::read(new.path).unwrap(), b"NEWNEW");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_body_never_publishes_and_the_queue_keeps_moving() {
+    let (base, _) = serve_raw(Box::new(|_| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc".to_vec()
+    }));
+    let (complete, _) = serve_raw(Box::new(|_| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabcdef".to_vec()
+    }));
+    let dir = temp_dir("interrupted");
+    let (d, e) = held_download(&dir, &base).await;
+    let next = d
+        .clone()
+        .add(
+            "srv".into(),
+            "other".into(),
+            e.item.clone(),
+            e.source.clone(),
+            request(&complete),
+        )
+        .await
+        .unwrap();
+    assert_ne!(e.path, next.path);
+    d.clone().set_playing(false).await;
+    wait_for(&d, &e.id, DownloadState::Failed).await;
+    wait_for(&d, &next.id, DownloadState::Done).await;
+    assert!(!std::path::Path::new(&e.path).exists());
+    assert_eq!(std::fs::read(&next.path).unwrap(), b"abcdef");
+    std::fs::write(&next.path, b"abc").unwrap();
+    assert!(d
+        .playable("srv".into(), "test".into(), "other".into(), None)
+        .is_none());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn invalid_download_identity_and_range_are_rejected_before_enqueue() {
+    let dir = temp_dir("invalid");
+    let d = Downloads::new(Store::in_memory().unwrap(), dir.clone()).unwrap();
+    let mut req = request("http://127.0.0.1");
+    let error = d
+        .clone()
+        .add(
+            "srv".into(),
+            "acc".into(),
+            item("a"),
+            source("b"),
+            req.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, viora_engine::Error::InvalidArgument(_)));
+    req.headers.push(Header {
+        name: "RANGE".into(),
+        value: "bytes=7-".into(),
+    });
+    let error = d
+        .clone()
+        .add("srv".into(), "acc".into(), item("a"), source("a"), req)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, viora_engine::Error::InvalidArgument(_)));
+    assert!(d.entries().unwrap().is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_adds_claim_one_file_and_send_one_request() {
+    let (base, seen) = serve_raw(Box::new(|_| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabcdef".to_vec()
+    }));
+    let dir = temp_dir("claim");
+    let d = Downloads::new(Store::in_memory().unwrap(), dir.clone()).unwrap();
+    let gate = Arc::new(tokio::sync::Barrier::new(16));
+    let mut jobs = Vec::new();
+    for _ in 0..16 {
+        let (d, gate, req) = (d.clone(), gate.clone(), request(&base));
+        jobs.push(tokio::spawn(async move {
+            let mut media = source("one");
+            media.size = Some(6);
+            gate.wait().await;
+            d.add("srv".into(), "acc".into(), item("one"), media, req)
+                .await
+                .unwrap()
+        }));
+    }
+    for job in jobs {
+        assert_eq!(job.await.unwrap().id, "acc/one/m1");
+    }
+    wait_for(&d, "acc/one/m1", DownloadState::Done).await;
+    assert_eq!(d.entries().unwrap().len(), 1);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

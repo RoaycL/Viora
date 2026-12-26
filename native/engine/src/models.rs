@@ -193,8 +193,7 @@ pub struct Header {
     pub value: String,
 }
 
-/// What the player opens. API credentials are never in `headers`, because
-/// players forward headers when a server redirects to a CDN or cloud drive.
+/// Both the URL and headers may contain credentials (e.g. fnOS Authorization).
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PlaybackRequest {
     pub url: String,
@@ -205,7 +204,7 @@ impl std::fmt::Debug for PlaybackRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The URL may carry api_key.
         f.debug_struct("PlaybackRequest")
-            .field("headers", &self.headers)
+            .field("header_count", &self.headers.len())
             .finish_non_exhaustive()
     }
 }

@@ -21,7 +21,7 @@ uniffi = { version = "=0.32.2", features = ["tokio"] }
 url = "2"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 sha2 = "0.10"
-pinyin = "0.11"
+pinyin = { version = "0.11", default-features = false, features = ["plain", "heteronym"] }
 fast2s = "0.3"
 # WebDAV sync encryption, file-compatible with the stable app (PBKDF2-SHA256 + AES-256-GCM).
 aes-gcm = "0.10"
@@ -38,9 +38,6 @@ bindgen = ["uniffi/cli"]
 name = "uniffi-bindgen"
 path = "src/bin/uniffi-bindgen.rs"
 required-features = ["bindgen"]
-
-[dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 # Smaller and a little faster: one codegen unit with link-time optimization
 # (the TV package carries three copies). Unwinding stays: UniFFI turns panics into errors.

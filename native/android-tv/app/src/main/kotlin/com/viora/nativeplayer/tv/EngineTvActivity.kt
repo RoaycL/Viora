@@ -32,7 +32,11 @@ internal object TvEngine {
 
     @Synchronized fun of(context: Context): EngineBrowser = browser ?: context.applicationContext.let { app ->
         EngineBrowser(File(app.filesDir, "engine.sqlite").absolutePath, app.packageManager.getPackageInfo(app.packageName, 0).versionName ?: "0",
-            android.os.Build.MODEL ?: "Android TV", KeystoreVault(app)).also {
+            android.os.Build.MODEL ?: "Android TV", KeystoreVault(app)) { message ->
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                android.widget.Toast.makeText(app, message, android.widget.Toast.LENGTH_LONG).show()
+            }
+        }.also {
             browser = it
             AppLog.listen(app.filesDir)
             it.webDavSync.start()
@@ -115,8 +119,10 @@ class EngineTvActivity : ComponentActivity() {
         Backdrop.fades = !browser.local(SettingsPage.LITE, true)
         // Installed over the stable app (same package): its settings file is in our data folder.
         val imported = runCatching { browser.importStableOnce(File(dataDir, "shared_prefs/FlutterSharedPreferences.xml")) { StableVault.read(this) } }
-            .onFailure { Log.w("VioraEngine", "stable import: ${it.javaClass.simpleName}") }.getOrNull()
-        Log.i("VioraEngine", "stable import: ${imported ?: "nothing to do"}")
+            .getOrElse {
+                Log.w("VioraEngine", "operation=stable_import outcome=failed errorCode=${it.javaClass.simpleName}")
+                "旧版配置未完整导入，请重启重试。若登录信息缺失，请重新登录"
+            }
         images = PosterLoader(this, scope, { _, _ -> null })
         pool = CardPool(images)
         cards = CardMaker(this)

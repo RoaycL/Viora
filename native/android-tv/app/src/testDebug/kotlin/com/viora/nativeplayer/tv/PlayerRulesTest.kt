@@ -8,6 +8,7 @@ import uniffi.viora_engine.MediaItem
 import uniffi.viora_engine.MediaSource
 import uniffi.viora_engine.MediaStream
 import uniffi.viora_engine.SegmentType
+import uniffi.viora_engine.ServerItem
 import uniffi.viora_engine.ServerKind
 import uniffi.viora_engine.SkipSegment
 import uniffi.viora_engine.StreamKind
@@ -22,7 +23,16 @@ class PlayerRulesTest {
 
     private fun version(server: String, width: Int, bitrate: Long = 0, item: MediaItem = item(ItemKind.MOVIE)) =
         PlayerSource(server, server, ServerKind.JELLYFIN, item, MediaSource("$server$width", item.id, "mkv", null, null, bitrate, null, false, null,
-            listOf(MediaStream(0, null, StreamKind.VIDEO, "hevc", null, null, true, false, width, width * 9 / 16, null, null, null, VideoRange.SDR, null))))
+            listOf(MediaStream(0, null, StreamKind.VIDEO, "hevc", null, null, true, false, width, width * 9 / 16, null, null, null, VideoRange.SDR, null))), "scope-$server")
+
+    @Test
+    fun episodeCallbacksCannotFollowAnItemIdToAnotherServerOrAccount() {
+        val first = version("one", 1920, item = item(ItemKind.EPISODE, 1, 1))
+        assertEquals(true, first.sameItem(version("one", 3840, item = first.item)))
+        assertEquals(false, first.sameItem(version("two", 1920, item = first.item)))
+        assertEquals(false, first.sameItem(first.copy(accountScope = "another")))
+        assertEquals(false, first.sameItem(first.copy(item = item(ItemKind.EPISODE, 1, 2))))
+    }
 
     @Test
     fun episodesGoOnInSeasonOrderAndSpecialsStayAmongThemselves() {
@@ -33,6 +43,29 @@ class PlayerRulesTest {
         assertNull(PlayerRules.neighbour(all, "0-1", 1))
         assertEquals(listOf(1, 2, 0), PlayerRules.seasons(all))
         assertEquals("剧名 第 2 季 第 1 集", PlayerRules.title(all[1]))
+    }
+
+    @Test
+    fun missingSeriesNamesCannotEraseUnrelatedContinueWatchingCards() {
+        val a = item(ItemKind.EPISODE, 1, 1).copy(seriesName = null, seriesId = "same")
+        val b = a.copy(id = "second", seriesName = "", seriesId = null)
+        val cards = listOf(ServerItem("a", a), ServerItem("a", a.copy(id = "next")), ServerItem("b", a),
+            ServerItem("b", b), ServerItem("b", b.copy(id = "third")))
+        assertEquals(listOf(cards[0], cards[2], cards[3], cards[4]), PlayerRules.oncePerTitle(cards))
+        val earlier = item(ItemKind.EPISODE, 1, 10_002, positionMs = 5_000)
+        val later = item(ItemKind.EPISODE, 2, 1, positionMs = 2_000)
+        assertEquals(later, PlayerRules.startEpisode(listOf(earlier, later)))
+    }
+
+    @Test
+    fun releaseSortUsesGregorianYearsAndPutsInvalidYearsLast() {
+        val movie = item(ItemKind.MOVIE)
+        for (year in listOf(1, 1900, 1901, 1970, 2000, 2001, 2101, 9999)) {
+            val first = java.time.LocalDate.of(year, 1, 1).toEpochDay() * 86_400_000L
+            assertEquals(first, PlayerRules.released(movie.copy(year = year)))
+        }
+        assertEquals(Long.MIN_VALUE, PlayerRules.released(movie.copy(year = Int.MAX_VALUE)))
+        assertEquals(42L, PlayerRules.released(movie.copy(year = 0, premiereMs = 42L)))
     }
 
     @Test
@@ -82,6 +115,5 @@ class PlayerRulesTest {
         assertEquals("推后 1.5 秒", PlayerRules.shift(1_500))
         assertEquals("声音提前 100 毫秒", PlayerRules.audioDelay(-100))
         assertEquals("上移 10%", PlayerRules.subtitleLift(90))
-        assertEquals("a held key speeds up", listOf(6_000L, 24_000L, 60_000L), listOf(500L, 2_000L, 5_000L).map { PlayerRules.holdMs(it, 100) })
     }
 }

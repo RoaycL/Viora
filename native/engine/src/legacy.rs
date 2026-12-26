@@ -25,7 +25,9 @@ pub fn read_prefs(contents: &str) -> Option<HashMap<String, String>> {
                 .collect(),
         );
     }
-    if !text.starts_with('<') {
+    if !(text.starts_with("<map") || text.starts_with("<?xml"))
+        || !(text.ends_with("</map>") || text.ends_with("<map />") || text.ends_with("<map/>"))
+    {
         return None;
     }
     let mut out = HashMap::new();

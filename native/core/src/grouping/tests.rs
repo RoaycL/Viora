@@ -60,7 +60,7 @@ fn complete_id_path_matches_alias_path_on_duplicates_across_scopes() {
                 ..sample(&ids[pick(6)], &ids[pick(5)], None)
             })
             .collect();
-        assert_eq!(group_titles(&rows).unwrap(), group_by_alias(&rows));
+        assert_eq!(group_titles(&rows).unwrap(), group_by_alias(&rows, true));
     }
 }
 
@@ -87,13 +87,13 @@ fn benchmark_grouping() {
                 )
             })
             .collect();
-        assert_eq!(group_by_alias(&rows), group_titles(&rows).unwrap());
+        assert_eq!(group_by_alias(&rows, true), group_titles(&rows).unwrap());
         let mut samples = [[0u128; 11]; 2];
         for round in 0..11 {
             for variant in [round % 2, 1 - round % 2] {
                 let now = Instant::now();
                 if variant == 0 {
-                    black_box(group_by_alias(&rows));
+                    black_box(group_by_alias(&rows, true));
                 } else {
                     black_box(group_titles(&rows).unwrap());
                 }

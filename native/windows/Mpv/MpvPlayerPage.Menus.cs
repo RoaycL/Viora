@@ -532,8 +532,9 @@ internal sealed partial class MpvPlayerPage
         OpenPanel(new PlayerSourcesPanel(context.ServerId, context.Source.Id, context.Sources, _elsewhere, option =>
         {
             ClosePanel();
-            if (option.ServerId == context.ServerId && option.Source.Id == context.Source.Id) return;
-            var at = (long)(_positionS * 1000);
+            if (!ReferenceEquals(_context, context) || _stream is not { } stream ||
+                option.ServerId == context.ServerId && option.Source.Id == context.Source.Id) return;
+            var at = RecoveryPosition(stream);
             Toast($"切换到 {PlayerRules.Resolution(option.Source)} {PlayerRules.Range(option.Source)} · {option.ServerName}");
             _ = HandOver(() => context.PlaySource(option, at));
         }));

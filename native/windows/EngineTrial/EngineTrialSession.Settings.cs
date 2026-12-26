@@ -173,8 +173,6 @@ internal sealed partial class EngineTrialSession
         return PlayerRules.Rank(options, home, o.Order, o.PinnedServer, remembered, s => known[s]);
     }
 
-    public long LastPlayedOf(PlayerSource o) => LastPlayedOf(new ServerItem(o.ServerId, o.Item));
-
     // ---- what the servers are told ----
 
     private const string DefaultClient = "Viora";

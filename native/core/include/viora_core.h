@@ -11,6 +11,11 @@ uint32_t viora_abi_version(void);
 int64_t viora_seek_ms_v1(int64_t base_ms, int64_t delta_ms, int64_t duration_ms);
 /* seekable must be 0/1; returns -1 otherwise. Never seek to a negative result. */
 int64_t viora_local_resume_ms_v1(int64_t stored_ms, int64_t duration_ms, int32_t seekable);
+/* Local bookmark phases 0 ready, 1 playing, 2 pending restart, 3 ended, 4 closed.
+ * Events 0 playing, 1 sample, 2 seek, 3 ended, 4 stop. Missing position = -1.
+ * Result -1 rejects bad codes. Otherwise bits 0..2 hold the next phase,
+ * bit 3 stores ms, bit 4 clears the bookmark, neither leaves it unchanged. */
+int32_t viora_bookmark_step_v1(int32_t phase, int32_t event, int64_t ms);
 
 /* One identity-encoded download. Host binds the committed prefix (partial)
  * and known positive expected_total to the same server/account/item/source.

@@ -1,0 +1,666 @@
+//! The native hosts supply confirmed player positions. SQLite is the handoff
+//! between a synchronous player callback and asynchronous, retryable delivery.
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use rusqlite::{params, OptionalExtension};
+
+use crate::ffi::ServerAccount;
+use crate::log::{self, Level};
+use crate::models::{MediaSource, ReportKind, UserData};
+use crate::net::{now_ms, random_hex};
+use crate::store::{storage, Store};
+use crate::Error;
+
+const REPORT_INTERVAL: Duration = Duration::from_secs(10);
+const MAX_REPLAY_AGE: i64 = 3 * 24 * 60 * 60 * 1000;
+
+pub(crate) struct Delivery<'a> {
+    pub server: &'a str,
+    pub scope: &'a str,
+    pub source: &'a MediaSource,
+    pub session: Option<&'a str>,
+    pub kind: ReportKind,
+    pub position_ms: i64,
+    pub paused: bool,
+    pub replay: bool,
+}
+
+struct Event {
+    kind: ReportKind,
+    position: i64,
+    paused: bool,
+    revision: String,
+}
+
+#[derive(Default)]
+struct State {
+    owner: u64,
+    active: bool,
+    last: Option<(i64, bool)>,
+    sent_at: Option<Instant>,
+    queue: VecDeque<Event>,
+    stop_error: Option<Error>,
+}
+
+// Two windows or two handles on the same file must share a delivery lock.
+// A stalled server never holds the SQLite mutex or another title's lock.
+struct Lane {
+    key: (String, String, String, bool),
+    state: Mutex<State>,
+    network: tokio::sync::Mutex<()>,
+}
+
+impl Lane {
+    fn get(store: &Store, scope: &str, item: &str, offline: bool) -> Arc<Self> {
+        static LANES: Mutex<Vec<Weak<Lane>>> = Mutex::new(Vec::new());
+        let path = store
+            .conn()
+            .path()
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("memory:{store:p}"));
+        let key = (path, scope.to_owned(), item.to_owned(), offline);
+        let mut lanes = LANES.lock().unwrap_or_else(|e| e.into_inner());
+        lanes.retain(|lane| lane.strong_count() != 0);
+        if let Some(lane) = lanes
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|lane| lane.key == key)
+        {
+            return lane;
+        }
+        let lane = Arc::new(Self {
+            key,
+            state: Mutex::default(),
+            network: tokio::sync::Mutex::new(()),
+        });
+        lanes.push(Arc::downgrade(&lane));
+        lane
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct PlaybackRun {
+    store: Arc<Store>,
+    lane: Arc<Lane>,
+    order: u64,
+    id: String,
+    server: String,
+    scope: String,
+    account: Option<Arc<ServerAccount>>,
+    source: MediaSource,
+    session: Option<String>,
+    download: Option<String>,
+}
+
+impl Drop for PlaybackRun {
+    fn drop(&mut self) {
+        let mut state = self.lane.state();
+        if state.owner == self.order {
+            state.active = false;
+            state.queue.clear();
+        }
+    }
+}
+
+fn required(field: &str, value: &str) -> Result<(), Error> {
+    if value.trim().is_empty() {
+        return Err(Error::InvalidArgument(format!(
+            "playback: {field} cannot be blank"
+        )));
+    }
+    Ok(())
+}
+
+fn valid_position(ms: i64) -> Result<(), Error> {
+    viora_core::emby_report_ticks(ms).map(drop).ok_or_else(|| {
+        Error::InvalidArgument(format!(
+            "playback: position_ms must be 0..={}",
+            i64::MAX / 10_000
+        ))
+    })
+}
+
+#[derive(uniffi::Record)]
+pub struct ResumeCopy {
+    pub account_scope: String,
+    pub item_id: String,
+    pub remote: Option<UserData>,
+    pub selected: bool,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl Store {
+    /// One real player run. Preparing a stream alone never supersedes the current run.
+    pub fn open_playback(
+        self: Arc<Self>,
+        server_id: String,
+        account_scope: String,
+        account: Option<Arc<ServerAccount>>,
+        source: MediaSource,
+        play_session_id: Option<String>,
+        download_id: Option<String>,
+    ) -> Result<Arc<PlaybackRun>, Error> {
+        required("server_id", &server_id)?;
+        required("account_scope", &account_scope)?;
+        required("source.item_id", &source.item_id)?;
+        required("source.id", &source.id)?;
+        match (&account, &download_id) {
+            (Some(a), None) => a.playback_owner(&server_id, &account_scope)?,
+            (None, Some(id)) => required("download_id", id)?,
+            _ => {
+                return Err(Error::InvalidArgument(
+                    "open_playback: supply either a signed-in account or a download_id".into(),
+                ))
+            }
+        }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let lane = Lane::get(
+            &self,
+            &account_scope,
+            &source.item_id,
+            download_id.is_some(),
+        );
+        Ok(Arc::new(PlaybackRun {
+            store: self,
+            lane,
+            order: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            id: random_hex(1),
+            server: server_id,
+            scope: account_scope,
+            account,
+            source,
+            session: play_session_id,
+            download: download_id,
+        }))
+    }
+
+    /// Explicit seeks bypass this default. A newer remote play wins, including completion.
+    pub fn resume_position(
+        &self,
+        account_scope: String,
+        item_id: String,
+        remote: Option<UserData>,
+    ) -> Result<i64, Error> {
+        self.resume_point(&account_scope, &item_id, remote.as_ref())
+            .map(|p| p.0)
+    }
+
+    /// Across versions use the freshest known viewing, then the selected copy, then the furthest.
+    pub fn resume_across(&self, copies: Vec<ResumeCopy>) -> Result<i64, Error> {
+        let (mut latest, mut own, mut furthest) = (None, None, 0);
+        for copy in copies {
+            let (position, at) =
+                self.resume_point(&copy.account_scope, &copy.item_id, copy.remote.as_ref())?;
+            if at > 0 && latest.is_none_or(|(time, _)| at > time) {
+                latest = Some((at, position));
+            }
+            if copy.selected && position > 0 {
+                own = Some(position);
+            }
+            furthest = furthest.max(position);
+        }
+        Ok(latest.map(|(_, p)| p).or(own).unwrap_or(furthest))
+    }
+
+    /// Retry durable stops for this authenticated account after connection or restart.
+    pub async fn replay_playback(
+        &self,
+        server_id: String,
+        account_scope: String,
+        account: Arc<ServerAccount>,
+    ) -> Result<i32, Error> {
+        required("server_id", &server_id)?;
+        account.playback_owner(&server_id, &account_scope)?;
+        self.replay(&server_id, &account_scope, &account).await
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl PlaybackRun {
+    /// Commit before returning. True asks the host to schedule flush without delaying playback.
+    pub fn record(
+        &self,
+        kind: ReportKind,
+        position_ms: i64,
+        paused: bool,
+        ended: bool,
+    ) -> Result<bool, Error> {
+        valid_position(position_ms)?;
+        let stop = kind == ReportKind::Stopped;
+        if ended && !stop {
+            return Err(Error::InvalidArgument(
+                "playback: ended requires STOPPED".into(),
+            ));
+        }
+        let mut state = self.lane.state();
+        let first = state.owner != self.order;
+        if state.owner > self.order || (!first && !state.active) {
+            return Err(Error::Cancelled(
+                "playback: session has ended or been superseded".into(),
+            ));
+        }
+        if !first && kind == ReportKind::Start {
+            return Err(Error::InvalidArgument("playback: duplicate START".into()));
+        }
+        if !first && !stop && state.last == Some((position_ms, paused)) {
+            return Ok(false);
+        }
+        let revision = random_hex(2);
+        let position = if ended {
+            self.source
+                .runtime_ms
+                .filter(|&ms| ms > 0)
+                .unwrap_or(position_ms)
+        } else {
+            position_ms
+        };
+        valid_position(position)?;
+        self.persist(&revision, position, ended, kind)?;
+        if first {
+            *state = State {
+                owner: self.order,
+                ..State::default()
+            };
+        }
+        state.active = !stop;
+        let pause_changed = state.last.is_some_and(|(_, was)| was != paused);
+        state.last = Some((position_ms, paused));
+        if self.download.is_some() {
+            drop(state);
+            // The host can re-enter the engine to redraw the download list.
+            if kind != ReportKind::Start {
+                let downloads = self
+                    .store
+                    .downloads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .upgrade();
+                if let Some(downloads) = downloads {
+                    downloads.notify();
+                }
+            }
+            return Ok(false);
+        }
+        let progress = kind == ReportKind::Progress;
+        if progress
+            && !pause_changed
+            && state
+                .sent_at
+                .is_some_and(|at| at.elapsed() < REPORT_INTERVAL)
+        {
+            return Ok(false);
+        }
+        if progress
+            && state
+                .queue
+                .back()
+                .is_some_and(|e| e.kind == ReportKind::Progress)
+        {
+            state.queue.pop_back();
+        }
+        state.queue.push_back(Event {
+            kind,
+            position,
+            paused,
+            revision,
+        });
+        state.sent_at = Some(Instant::now());
+        Ok(true)
+    }
+
+    /// Drain in callback order even if host tasks started in reverse order.
+    pub async fn flush(&self) -> Result<(), Error> {
+        let Some(account) = &self.account else {
+            return Ok(());
+        };
+        let _send = self.lane.network.lock().await;
+        let mut failed = None;
+        loop {
+            let event = {
+                let mut state = self.lane.state();
+                if state.owner != self.order {
+                    return Ok(());
+                }
+                if let Some(error) = &state.stop_error {
+                    return Err(error.clone());
+                }
+                state.queue.pop_front()
+            };
+            let Some(event) = event else {
+                return failed.map_or(Ok(()), Err);
+            };
+            let began = Instant::now();
+            let stop = event.kind == ReportKind::Stopped;
+            let result = account
+                .deliver(&Delivery {
+                    server: &self.server,
+                    scope: &self.scope,
+                    source: &self.source,
+                    session: self.session.as_deref(),
+                    kind: event.kind,
+                    position_ms: event.position,
+                    paused: event.paused,
+                    replay: false,
+                })
+                .await
+                .and_then(|()| {
+                    if stop {
+                        self.store.ack(
+                            &self.scope,
+                            &self.source.item_id,
+                            &event.revision,
+                            false,
+                        )?;
+                    }
+                    Ok(())
+                });
+            let stage = event.kind;
+            if let Err(e) = result {
+                log::emit(Level::Warn, &format!("operation=playback sessionId={} stage={stage:?} outcome=failed errorCode={} elapsedMs={}", self.id, e.code(), began.elapsed().as_millis()));
+                if stop {
+                    let mut state = self.lane.state();
+                    if state.owner == self.order {
+                        state.stop_error = Some(e.clone());
+                    }
+                    return Err(e);
+                }
+                failed = Some(e);
+            } else if stop {
+                log::emit(Level::Info, &format!("operation=playback sessionId={} stage=Stopped outcome=confirmed elapsedMs={}", self.id, began.elapsed().as_millis()));
+                return Ok(());
+            }
+        }
+    }
+}
+
+impl PlaybackRun {
+    fn persist(
+        &self,
+        revision: &str,
+        position: i64,
+        ended: bool,
+        kind: ReportKind,
+    ) -> Result<(), Error> {
+        let mut db = self.store.conn();
+        let now = now_ms();
+        let item = &self.source.item_id;
+        let resume = if ended { 0 } else { position };
+        if let Some(id) = &self.download {
+            // Opening a downloaded file alone does not undo a completed viewing.
+            if kind == ReportKind::Start {
+                return Ok(());
+            }
+            let changed = db
+                .execute(
+                    "UPDATE downloads SET position_ms=?1, played=?2, progress_ms=?3
+                 WHERE id=?4 AND account=?5 AND server_id=?6 AND state='done'
+                 AND json_extract(item,'$.id')=?7 AND json_extract(source,'$.id')=?8",
+                    params![
+                        resume,
+                        ended,
+                        now,
+                        id,
+                        self.scope,
+                        self.server,
+                        item,
+                        self.source.id
+                    ],
+                )
+                .map_err(storage)?;
+            return if changed == 1 {
+                Ok(())
+            } else {
+                Err(Error::ItemUnavailable(
+                    "playback: download no longer matches this account, item and version".into(),
+                ))
+            };
+        }
+
+        let tx = db.transaction().map_err(storage)?;
+        tx.execute(
+            "INSERT INTO play_history(account,item_id,played_at_ms,resume_ms) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(account,item_id) DO UPDATE SET played_at_ms=excluded.played_at_ms,resume_ms=excluded.resume_ms",
+            params![self.scope, item, now, resume],
+        ).map_err(storage)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO pending_reports(account,item_id,server_id,source_id,position_ms,at_ms,
+             play_session_id,revision,duration_ms,ended) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![self.scope, item, self.server, self.source.id, position, now, self.session,
+                    revision, self.source.runtime_ms, ended],
+        ).map_err(storage)?;
+        if kind != ReportKind::Progress {
+            Store::trim_history(&tx).map_err(storage)?;
+        }
+        tx.commit().map_err(storage)
+    }
+}
+
+struct Saved {
+    item: String,
+    source: String,
+    session: Option<String>,
+    position: i64,
+    at: i64,
+    duration: Option<i64>,
+    revision: String,
+}
+
+impl Store {
+    fn resume_point(
+        &self,
+        account_scope: &str,
+        item_id: &str,
+        remote: Option<&UserData>,
+    ) -> Result<(i64, i64), Error> {
+        required("account_scope", account_scope)?;
+        required("item_id", item_id)?;
+        let local = self
+            .conn()
+            .query_row(
+                "SELECT CASE WHEN ended THEN 0 ELSE position_ms END, at_ms, 1 FROM pending_reports
+             WHERE account=?1 AND item_id=?2
+             UNION ALL SELECT resume_ms, played_at_ms, 0 FROM play_history
+             WHERE account=?1 AND item_id=?2 AND resume_ms IS NOT NULL LIMIT 1",
+                params![account_scope, item_id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(storage)?;
+        let remote_ms = remote
+            .filter(|r| !r.played)
+            .map_or(0, |r| r.position_ms.max(0));
+        if let Some((ms, at, pending)) = local {
+            let prefer = match remote.and_then(|r| r.last_played_ms) {
+                Some(time) => time <= at,
+                // Servers without a last-played time can return an empty
+                // progress row for a just-restored bookmark.
+                None => {
+                    pending
+                        || remote.is_none_or(|r| !r.played && r.position_ms == 0)
+                        || now_ms().saturating_sub(at) <= 60_000
+                }
+            };
+            if prefer {
+                valid_position(ms)?;
+                return Ok((ms, at));
+            }
+        }
+        valid_position(remote_ms)?;
+        let time = match remote.and_then(|r| r.last_played_ms) {
+            Some(at) => at,
+            None if remote_ms > 0 => self
+                .last_played(account_scope.into(), item_id.into())?
+                .unwrap_or(0),
+            _ => 0,
+        };
+        Ok((remote_ms, time))
+    }
+
+    fn ack(&self, scope: &str, item: &str, revision: &str, superseded: bool) -> Result<(), Error> {
+        let mut db = self.conn();
+        let tx = db.transaction().map_err(storage)?;
+        let removed = tx
+            .execute(
+                "DELETE FROM pending_reports WHERE account=?1 AND item_id=?2 AND revision=?3",
+                params![scope, item, revision],
+            )
+            .map_err(storage)?;
+        if superseded && removed == 1 {
+            tx.execute(
+                "UPDATE play_history SET resume_ms=NULL WHERE account=?1 AND item_id=?2",
+                params![scope, item],
+            )
+            .map_err(storage)?;
+        }
+        tx.commit().map_err(storage)
+    }
+
+    fn saved(&self, server: &str, scope: &str) -> Result<Vec<Saved>, Error> {
+        let db = self.conn();
+        let mut stmt = db
+            .prepare(
+                "SELECT item_id,source_id,play_session_id,position_ms,at_ms,duration_ms,revision
+             FROM pending_reports WHERE server_id=?1 AND account=?2 ORDER BY at_ms DESC",
+            )
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map(params![server, scope], |r| {
+                Ok(Saved {
+                    item: r.get(0)?,
+                    source: r.get(1)?,
+                    session: r.get(2)?,
+                    position: r.get(3)?,
+                    at: r.get(4)?,
+                    duration: r.get(5)?,
+                    revision: r.get(6)?,
+                })
+            })
+            .map_err(storage)?;
+        rows.collect::<Result<_, _>>().map_err(storage)
+    }
+
+    async fn replay(
+        &self,
+        server: &str,
+        scope: &str,
+        account: &ServerAccount,
+    ) -> Result<i32, Error> {
+        let mut sent = 0;
+        let mut failed = None;
+        for saved in self.saved(server, scope)? {
+            let started = Instant::now();
+            let (level, status) = match self.replay_one(server, scope, account, &saved).await {
+                Ok(outcome) => {
+                    if outcome == "confirmed" {
+                        sent += 1;
+                    }
+                    (Level::Info, format!("outcome={outcome}"))
+                }
+                Err(e) => {
+                    let status = format!("outcome=failed errorCode={}", e.code());
+                    failed = Some(e);
+                    (Level::Warn, status)
+                }
+            };
+            log::emit(
+                level,
+                &format!(
+                    "operation=playback stage=replay {status} elapsedMs={}",
+                    started.elapsed().as_millis()
+                ),
+            );
+        }
+        failed.map_or(Ok(sent), Err)
+    }
+
+    async fn replay_one(
+        &self,
+        server: &str,
+        scope: &str,
+        account: &ServerAccount,
+        saved: &Saved,
+    ) -> Result<&'static str, Error> {
+        let lane = Lane::get(self, scope, &saved.item, false);
+        let _send = lane.network.lock().await;
+        let current = || -> Result<bool, Error> {
+            // A scheduled live stop still owns delivery until its flush starts.
+            let state = lane.state();
+            if state.active || !state.queue.is_empty() {
+                return Ok(false);
+            }
+            self.conn().query_row(
+                "SELECT EXISTS(SELECT 1 FROM pending_reports WHERE account=?1 AND item_id=?2 AND revision=?3 AND at_ms=?4)",
+                params![scope, saved.item, saved.revision, saved.at], |r|r.get(0),
+            ).map_err(storage)
+        };
+        if !current()? {
+            return Ok("superseded");
+        }
+        if now_ms().saturating_sub(saved.at) > MAX_REPLAY_AGE {
+            self.ack(scope, &saved.item, &saved.revision, false)?;
+            return Ok("expired");
+        }
+        valid_position(saved.position)?;
+        required("source_id", &saved.source)?;
+        let remote = account.item(saved.item.clone()).await?;
+        if remote.id != saved.item {
+            return Err(Error::InvalidResponse(
+                "replay: item identity changed".into(),
+            ));
+        }
+        // Recheck after the network round trip. A local user may already be watching again.
+        account.playback_owner(server, scope)?;
+        if !current()? {
+            return Ok("superseded");
+        }
+        if remote
+            .user_data
+            .as_ref()
+            .and_then(|u| u.last_played_ms)
+            .is_some_and(|t| t > saved.at)
+        {
+            self.ack(scope, &saved.item, &saved.revision, true)?;
+            return Ok("remote_newer");
+        }
+        // Persist no stream URLs, headers, titles, tokens or track payloads.
+        let source = MediaSource {
+            item_id: saved.item.clone(),
+            id: saved.source.clone(),
+            runtime_ms: saved.duration.or(remote.runtime_ms),
+            container: String::new(),
+            name: None,
+            size: None,
+            bitrate: None,
+            is_remote: false,
+            stream_key: None,
+            streams: vec![],
+        };
+        account
+            .deliver(&Delivery {
+                server,
+                scope,
+                source: &source,
+                session: saved.session.as_deref(),
+                kind: ReportKind::Stopped,
+                position_ms: saved.position,
+                paused: false,
+                replay: true,
+            })
+            .await?;
+        self.ack(scope, &saved.item, &saved.revision, false)?;
+        Ok("confirmed")
+    }
+}

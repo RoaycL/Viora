@@ -154,7 +154,7 @@ impl EmbyClient {
         req
     }
 
-    fn provider(&self) -> &'static str {
+    pub(crate) fn provider(&self) -> &'static str {
         if self.kind == ServerKind::Emby {
             "emby"
         } else {
@@ -287,61 +287,32 @@ impl EmbyClient {
     /// Video libraries only (music, books, live TV are left out).
     pub async fn libraries(&self) -> Result<Vec<MediaLibrary>, Error> {
         let path = format!("/Users/{}/Views", encode(self.user_id()?));
-        let data: RawPage<RawView> = serde_json::from_value(self.get_json(&path, &[]).await?)
-            .map_err(|_| Error::InvalidResponse(String::new()))?;
-        let items = data.items.ok_or(Error::InvalidResponse(String::new()))?;
-        Ok(items
+        let data: RawPage<RawView> = self
+            .call(reqwest::Method::GET, &path, &[], None, true)
+            .await?;
+        let invalid = |why| Error::InvalidResponse(format!("{} Views: {why}", self.provider()));
+        let items = data.items.ok_or_else(|| invalid("missing Items"))?;
+        if data
+            .total_record_count
+            .is_some_and(|n| usize::try_from(n) != Ok(items.len()))
+        {
+            return Err(invalid("TotalRecordCount disagrees with Items"));
+        }
+        items
             .into_iter()
             .filter(|v| LIBRARY_TYPES.contains(&v.collection_type.as_deref()))
-            .filter_map(|v| {
-                Some(MediaLibrary {
-                    id: v.id.filter(|s| !s.is_empty())?,
+            .map(|v| {
+                Ok(MediaLibrary {
+                    id: v
+                        .id
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| invalid("video library missing Id"))?,
                     name: v.name.unwrap_or_default(),
                     collection_type: v.collection_type,
                     primary_image_tag: v.image_tags.and_then(|t| t.primary),
                 })
             })
-            .collect())
-    }
-
-    /// One page of films and series, newest first; under `parent_id` or the
-    /// whole account, optionally only those saved since `since_ms`.
-    async fn items_page(
-        &self,
-        parent_id: Option<&str>,
-        since_ms: Option<i64>,
-        start: i32,
-    ) -> Result<(Vec<RawItem>, i32), Error> {
-        let path = format!("/Users/{}/Items", encode(self.user_id()?));
-        let mut query = vec![
-            ("Recursive", "true".to_owned()),
-            ("IncludeItemTypes", "Movie,Series".to_owned()),
-            ("StartIndex", start.to_string()),
-            ("Limit", PAGE_LIMIT.to_string()),
-            ("SortBy", "DateCreated,SortName".to_owned()),
-            ("SortOrder", "Descending".to_owned()),
-            ("Fields", self.fields()),
-            ("EnableImageTypes", "Primary,Backdrop,Thumb,Logo".to_owned()),
-            ("ImageTypeLimit", "1".to_owned()),
-        ];
-        if let Some(p) = parent_id {
-            query.push(("ParentId", p.to_owned()));
-        }
-        if let Some(ms) = since_ms {
-            query.push(("MinDateLastSaved", crate::time::format_iso_ms(ms)));
-        }
-        let page: RawPage<RawItem> = self
-            .call(reqwest::Method::GET, &path, &query, None, true)
-            .await?;
-        // A missing list or total is never an empty library.
-        let what = |field: &str| {
-            Error::InvalidResponse(format!("{} GET {path}: no {field}", self.provider()))
-        };
-        let items = page.items.ok_or_else(|| what("Items"))?;
-        let total = page
-            .total_record_count
-            .ok_or_else(|| what("TotalRecordCount"))?;
-        Ok((items, total))
+            .collect()
     }
 
     fn image_query() -> [(&'static str, String); 2] {
@@ -416,49 +387,15 @@ impl EmbyClient {
     /// Every favorite film and series, complete or an error: a list cut
     /// short (total changed, a repeated item) must not replace a good one.
     pub async fn favorites(&self) -> Result<Vec<MediaItem>, Error> {
-        let path = format!("/Users/{}/Items", encode(self.user_id()?));
-        let mut out: Vec<MediaItem> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        let mut expected: Option<i32> = None;
-        loop {
-            let mut query = vec![
-                ("Recursive", "true".to_owned()),
-                ("IncludeItemTypes", "Movie,Series".to_owned()),
-                ("Filters", "IsFavorite".to_owned()),
-                ("SortBy", "SortName".to_owned()),
-                ("SortOrder", "Ascending".to_owned()),
-                ("StartIndex", out.len().to_string()),
-                ("Limit", "200".to_owned()),
-                ("Fields", self.fields()),
-            ];
-            query.extend(Self::image_query());
-            let (items, total) = self.item_list(&path, &query).await?;
-            if let Some(t) = total {
-                if expected.is_some_and(|e| e != t) {
-                    return Err(Error::InvalidResponse(
-                        "favorites changed while reading".into(),
-                    ));
-                }
-                expected = Some(t);
-            }
-            if items.is_empty() {
-                return match expected {
-                    Some(t) if t as usize != out.len() => {
-                        Err(Error::InvalidResponse("favorites ended early".into()))
-                    }
-                    _ => Ok(out),
-                };
-            }
-            for it in items {
-                if !seen.insert(it.id.clone()) {
-                    return Err(Error::InvalidResponse("favorites repeated an item".into()));
-                }
-                out.push(it);
-            }
-            if expected.is_some_and(|t| out.len() >= t as usize) {
-                return Ok(out);
-            }
-        }
+        self.all_items(
+            vec![
+                ("Filters", "IsFavorite".into()),
+                ("SortBy", "SortName".into()),
+                ("SortOrder", "Ascending".into()),
+            ],
+            200,
+        )
+        .await
     }
 
     /// Recently added, optionally within one library.
@@ -730,9 +667,9 @@ impl EmbyClient {
                 max_bitrate.unwrap_or(DEFAULT_TRANSCODE_BITRATE).to_string(),
             ),
         ];
-        if start_ms > 0 {
-            // The server starts the encode here, so the player begins at 0.
-            query.push(("StartTimeTicks", (start_ms * 10_000).to_string()));
+        let ticks = emby_ticks("start_ms", start_ms)?;
+        if ticks > 0 {
+            query.push(("StartTimeTicks", ticks.to_string()));
         }
         if let Some(id) = play_session_id {
             query.push(("PlaySessionId", id.to_owned()));
@@ -942,11 +879,7 @@ impl EmbyClient {
         play_session_id: Option<&str>,
         paused: bool,
     ) -> Result<(), Error> {
-        let ticks = u64::try_from(position_ms)
-            .ok()
-            .and_then(|ms| viora_core::report_times(ms).ok())
-            .ok_or(Error::InvalidResponse(String::new()))?
-            .emby_jellyfin_ticks;
+        let ticks = emby_ticks("position_ms", position_ms)?;
         let (path, event) = match kind {
             ReportKind::Start => ("/Sessions/Playing", None),
             ReportKind::Progress => ("/Sessions/Playing/Progress", Some("TimeUpdate")),
@@ -1049,63 +982,89 @@ impl EmbyClient {
             .map(drop)
     }
 
-    /// The whole library, or an error. Only a complete, duplicate-free set
-    /// of pages with a stable total is returned, so a caller may replace its
-    /// last known-good snapshot with it.
-    /// Whole library, complete or an error.
     pub async fn library_items(&self, library_id: &str) -> Result<Vec<MediaItem>, Error> {
-        self.all_items(Some(library_id), None).await
+        self.catalog(vec![("ParentId", library_id.to_owned())])
+            .await
     }
 
     /// Films and series saved since `since_ms`, across the account.
     pub async fn changed_since(&self, since_ms: i64) -> Result<Vec<MediaItem>, Error> {
-        self.all_items(None, Some(since_ms)).await
+        self.catalog(vec![(
+            "MinDateLastSaved",
+            crate::time::format_iso_ms(since_ms),
+        )])
+        .await
     }
 
+    async fn catalog(&self, mut query: Vec<(&str, String)>) -> Result<Vec<MediaItem>, Error> {
+        query.extend([
+            ("SortBy", "DateCreated,SortName".into()),
+            ("SortOrder", "Descending".into()),
+        ]);
+        self.all_items(query, PAGE_LIMIT).await
+    }
+
+    /// The index and favorites both replace complete snapshots. A short page is
+    /// fine, a shifted, truncated or overfull result must never be published.
     async fn all_items(
         &self,
-        parent_id: Option<&str>,
-        since_ms: Option<i64>,
+        mut query: Vec<(&str, String)>,
+        limit: i32,
     ) -> Result<Vec<MediaItem>, Error> {
-        let mut staged = Vec::new();
+        let path = format!("/Users/{}/Items", encode(self.user_id()?));
+        query.extend([
+            ("Recursive", "true".into()),
+            ("IncludeItemTypes", "Movie,Series".into()),
+            ("Limit", limit.to_string()),
+            ("Fields", self.fields()),
+        ]);
+        query.extend(Self::image_query());
+        let mut items = Vec::new();
         let mut seen = HashSet::new();
-        let (mut offset, mut expected_total) = (0, -1);
-        let at = |offset: i32| format!("{} items {parent_id:?} from {offset}", self.provider());
+        let favorites = query
+            .iter()
+            .any(|(k, v)| *k == "Filters" && v == "IsFavorite");
+        let (mut offset, mut expected) = (0, -1);
         loop {
-            let (rows, total) = self.items_page(parent_id, since_ms, offset).await?;
-            let count = i32::try_from(rows.len()).unwrap_or(i32::MAX);
-            let next = viora_core::catalog::next_page_sized(
-                200,
-                offset,
-                expected_total,
-                total,
-                count,
-                PAGE_LIMIT,
-            )
-            .map_err(|e| {
-                Error::from(e).context(&format!(
-                    "{}: page of {count} with total {total} (was {expected_total})",
-                    at(offset)
+            query.push(("StartIndex", offset.to_string()));
+            let page: RawPage<RawItem> = self
+                .call(reqwest::Method::GET, &path, &query, None, true)
+                .await?;
+            query.pop();
+            let invalid = |why: &str| {
+                Error::InvalidResponse(format!(
+                    "{} Items stage=page offset={offset} expected={expected}: {why}",
+                    self.provider()
                 ))
-            })?;
+            };
+            let rows = page.items.ok_or_else(|| invalid("missing Items"))?;
+            let count = i32::try_from(rows.len()).unwrap_or(i32::MAX);
+            let next =
+                match page.total_record_count {
+                    Some(total) => viora_core::catalog::next_page_sized(
+                        200, offset, expected, total, count, limit,
+                    )
+                    .map_err(|_| invalid(&format!("count={count} total={total} limit={limit}")))?,
+                    // Some servers never report a favorites total. Keep following
+                    // short pages until an explicit empty page, with a hard row cap.
+                    None if expected == -1 && favorites => {
+                        if count > limit || count > viora_core::catalog::MAX_ROWS - offset {
+                            return Err(invalid("favorites exceeded page or collection limit"));
+                        }
+                        (count != 0).then_some(offset + count)
+                    }
+                    None => return Err(invalid("missing TotalRecordCount")),
+                };
             for row in rows {
-                let item = parse_item(row).ok_or_else(|| {
-                    Error::InvalidResponse(format!("{}: item without Id", at(offset)))
-                })?;
+                let item = parse_item(row).ok_or_else(|| invalid("missing Id"))?;
                 if !seen.insert(item.id.clone()) {
-                    return Err(Error::InvalidResponse(format!(
-                        "{}: {} listed twice (paging shifted)",
-                        at(offset),
-                        item.id
-                    )));
+                    return Err(invalid("repeated Id (paging shifted)"));
                 }
-                staged.push(item);
+                items.push(item);
             }
-            expected_total = total;
-            match next {
-                Some(n) => offset = n,
-                None => return Ok(staged),
-            }
+            let Some(start) = next else { return Ok(items) };
+            expected = page.total_record_count.unwrap_or(expected);
+            offset = start;
         }
     }
 }
@@ -1119,6 +1078,15 @@ fn device_id(kind: ServerKind, base: &Url, username: &str, install_id: &str) -> 
     let digest = Sha1::digest(input.as_bytes());
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     format!("{install_id}-{}", &hex[..12])
+}
+
+fn emby_ticks(field: &str, ms: i64) -> Result<i64, Error> {
+    viora_core::emby_report_ticks(ms).ok_or_else(|| {
+        Error::InvalidArgument(format!(
+            "{field} must be between 0 and {} ms for Emby/Jellyfin",
+            i64::MAX / TICKS_PER_MS
+        ))
+    })
 }
 
 fn ticks_to_ms(ticks: Option<f64>) -> Option<i64> {
@@ -1196,7 +1164,7 @@ fn parse_source(item_id: &str, raw: RawSource) -> Option<MediaSource> {
 }
 
 fn parse_item(raw: RawItem) -> Option<MediaItem> {
-    let id = raw.id.filter(|s| !s.is_empty())?;
+    let id = raw.id.filter(|s| !s.trim().is_empty())?;
     let kind = match raw.kind.as_deref() {
         Some("Movie") => ItemKind::Movie,
         Some("Series") => ItemKind::Series,

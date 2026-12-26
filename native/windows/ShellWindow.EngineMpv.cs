@@ -18,6 +18,13 @@ internal sealed partial class ShellWindow
 
     private void OpenServerPlayer(ServerStream stream)
     {
+        if (_exiting) { stream.Recorder.Dispose(); return; }
+        try { AttachPlayer(stream); }
+        catch { stream.Recorder.Dispose(); throw; }
+    }
+
+    private void AttachPlayer(ServerStream stream)
+    {
         MpvTrace.Write($"open: mpv available {MpvPlayerPage.Available}");
         if (!MpvPlayerPage.Available)
         {
@@ -26,7 +33,6 @@ internal sealed partial class ShellWindow
             player.OpenServerStream(stream);
             return;
         }
-        if (_exiting) return;
         if (_mpvPage is not { } page)
         {
             var host = new PlayerHost(AppWindow, WinRT.Interop.WindowNative.GetWindowHandle(this), () => Engine.Options.SeekSeconds, FramePlayer, ClosePlayerPage);

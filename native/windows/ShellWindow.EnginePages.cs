@@ -31,11 +31,7 @@ internal sealed partial class ShellWindow
     /// <summary>Plays from the title's own server; that one becomes the current one.</summary>
     private async void PlayOn(ServerItem o)
     {
-        try
-        {
-            if (o.ServerId != Engine.ServerId) await Engine.SwitchTo(o.ServerId);
-            await PlayOnEngine(o.Item);
-        }
+        try { await PlayOnEngine(o); }
         catch (Exception e) { SayOnHome("播放失败：" + EngineTrialSession.Describe(e)); }
     }
 

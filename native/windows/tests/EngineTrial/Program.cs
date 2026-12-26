@@ -26,6 +26,14 @@ var (listener, port) = Listen();
 using var _1 = listener;
 var address = $"http://127.0.0.1:{port}";
 var seen = new List<string>();
+var delayedViews = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+var finishViews = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+var holdViews = false;
+var startReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+var releaseStart = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+var holdStart = false;
+var rejectStop = false;
+var stops = new System.Collections.Concurrent.ConcurrentQueue<long>();
 var fetched = false; // the first server downloaded a subtitle
 string? cloud = null;
 _ = Task.Run(async () =>
@@ -91,7 +99,14 @@ _ = Task.Run(async () =>
         }
         else if (token != "tok-1") status = 401;
         else if (path == "/emby/Users/u1/Views")
+        {
+            if (Volatile.Read(ref holdViews))
+            {
+                delayedViews.TrySetResult();
+                await finishViews.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            }
             reply = new { Items = new[] { new { Id = "lib", Name = "电影", CollectionType = "movies" } }, TotalRecordCount = 1 };
+        }
         else if (path == "/emby/Users/u1/Items/Latest")
             reply = new[] { new { Id = "m1", Name = "Movie", Type = "Movie", ProductionYear = 2020, ImageTags = new { Primary = "t1" },
                 BackdropImageTags = new[] { "b1" }, Overview = "A film." } };
@@ -123,7 +138,22 @@ _ = Task.Run(async () =>
             reply = new[] { new { Id = "srt/7", Name = "Movie.zh", ProviderName = "Open Subtitles", Format = "srt", DownloadCount = 12 } };
         else if (path == "/emby/Items/m1/RemoteSearch/Subtitles/eng") status = 403;
         else if (path.StartsWith("/emby/Items/m1/RemoteSearch/Subtitles/")) { fetched = true; status = 204; }
-        else if (path.StartsWith("/emby/Sessions/Playing")) status = 204;
+        else if (path == "/emby/Users/u1/Items/m1")
+            reply = new { Id = "m1", Name = "Movie", Type = "Movie", UserData = new { PlaybackPositionTicks = 600_000_000L, Played = false } };
+        else if (path.StartsWith("/emby/Sessions/Playing"))
+        {
+            if (path == "/emby/Sessions/Playing" && Volatile.Read(ref holdStart))
+            {
+                startReceived.TrySetResult();
+                await releaseStart.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            status = 204;
+            if (path.EndsWith("/Stopped"))
+            {
+                stops.Enqueue(JsonDocument.Parse(body).RootElement.GetProperty("PositionTicks").GetInt64() / 10_000);
+                if (Volatile.Read(ref rejectStop)) status = 503;
+            }
+        }
         else if (path is "/emby/Users/u1/FavoriteItems/m1" or "/emby/Users/u1/PlayedItems/m1") reply = new { };
         else status = 404;
         ctx.Response.StatusCode = status;
@@ -216,16 +246,15 @@ try
         lock (seen) Check(backdrop is not null && seen.Any(x => x.EndsWith("/Items/m1/Images/Backdrop/0")),
             "backdrop fetched from the server, cached by identity");
         Check(Path.GetFileName(backdrop!) != Path.GetFileName(poster) && !backdrop!.Contains("tag="), "backdrop file is its own, no URL in the name");
-        var info = await trial.Versions(items[0]);
-        var playback = await trial.Open(items[0], info, info.Sources[0]);
+        using var info = await trial.Versions(new ServerItem(trial.ServerId!, items[0]));
+        try { await trial.Open(info, "removed"); Check(false, "an explicit version is never silently replaced"); }
+        catch (FormException e) { Check(e.Message.Contains("版本"), "a removed version requires a new choice"); }
+        var playback = await trial.Open(info, info.Sources[0].Id);
         Check(playback.StartMs == 60_000 && playback.Url.Contains("/emby/Videos/m1/stream.mp4?") && playback.Url.Contains("PlaySessionId=ps"),
             "stream opens at the saved position");
         Check(playback.Subtitles is [{ IsDefault: true, Language: "chi" } sub] && sub.Url.Contains("/Subtitles/2/"),
             "the server's SRT subtitle comes along, ASS is left to the online search");
-        Check(await trial.PlayerSubtitleUrl(playback.Subtitles![0]) == playback.Subtitles[0].Url, "a subtitle with its token in the URL is not relayed");
-        await trial.Report(ReportKind.Start, playback, playback.StartMs, false);
-        await trial.Report(ReportKind.Stopped, playback, 75_000, false);
-        lock (seen) Check(seen.Contains("POST /emby/Sessions/Playing") && seen.Contains("POST /emby/Sessions/Playing/Stopped"), "start and stop reported");
+        Check(await info.Address(playback.Subtitles![0].Url, playback.Subtitles[0].Headers) == playback.Subtitles[0].Url, "a subtitle with its token in the URL is not relayed");
         Check(vault.Get("pw." + trial.ServerId) == "secret-pw", "password in the vault");
         var (detailTitle, detailLines) = await trial.Detail(items[0]);
         Check(detailTitle == "Movie (2020)" && detailLines.Count >= 1 && detailLines[0].StartsWith("2020"), "detail shows the server's facts");
@@ -242,7 +271,9 @@ try
 
         var downloads = Path.Combine(dir.FullName, "downloads");
         Directory.CreateDirectory(downloads);
-        var started = await trial.Download(items[0], info, info.Sources[0], downloads);
+        var choice = trial.SourcesHere(info).Single();
+        await trial.ToggleDownload(choice, downloads);
+        var started = trial.DownloadOf(choice, downloads)!;
         DownloadEntry? done = null;
         for (var i = 0; i < 100 && done is null; i++)
         {
@@ -253,9 +284,20 @@ try
         var offline = EngineTrialSession.Offline(done!);
         Check(offline.Offline && offline.Url.StartsWith("file:"), "downloaded copy plays from disk");
         int before; lock (seen) before = seen.Count;
-        await trial.Report(ReportKind.Start, offline, 0, false);
+        using var disk = trial.BeginPlayback(offline);
+        await disk.Sample(0, false);
+        await disk.Sample(24_000, true);
+        await disk.Stop(null, false); // The new seek target was never confirmed.
+        await disk.Sample(99_000, false);
+        var savedCopy = trial.DownloadOf(choice, downloads)!;
+        Check(EngineTrialSession.Offline(savedCopy).StartMs == 24_000, "offline resume ignores an unconfirmed seek and late callbacks");
+        using var again = trial.BeginPlayback(EngineTrialSession.Offline(savedCopy));
+        await again.Stop(30_000, true);
+        Check(trial.DownloadOf(choice, downloads) is { Played: true, PositionMs: 0 }, "offline completion clears the resume point");
         lock (seen) Check(seen.Count == before, "offline playback reports nothing");
         Check(EngineTrialSession.DownloadCaption(done!).EndsWith("已下载"), "download caption");
+        try { await trial.ResumeAnywhere(done! with { Account = "other-user" }, downloads); Check(false, "cross-account resume"); }
+        catch (FormException e) { Check(e.Message.Contains("账号"), "a stale download row cannot resume with another user's sign-in"); }
         trial.Downloads(downloads).Remove(done!.Id);
         trial.CloseDownloads(); // the process-wide downloader holds the database open (Windows locks it)
 
@@ -269,13 +311,25 @@ try
         var setup = await trial.DownloadUpdate(update!, Path.Combine(dir.FullName, "update"), (_, _) => { });
         Check(File.ReadAllText(setup) == "SETUP", "installer downloaded and its SHA-256 checked");
 
-        Check(await trial.PlayerUrl(playback) == playback.Url, "a URL with its token plays as is");
+        Check(await info.Address(playback.Url, playback.Headers) == playback.Url, "a URL with its token plays as is");
         var withHeader = playback with { Url = address + "/emby/Videos/m1/stream.mp4", Headers = new Dictionary<string, string> { ["X-Emby-Token"] = "tok-1" } };
-        var relayed = await trial.PlayerUrl(withHeader);
+        using var old = await trial.Versions(new ServerItem(trial.ServerId!, items[0]));
+        await old.Address(withHeader.Url, withHeader.Headers);
+        var relayed = await info.Address(withHeader.Url, withHeader.Headers);
+        var closing = Enumerable.Range(0, 8).Select(async _ =>
+        {
+            try { await old.Address(withHeader.Url, withHeader.Headers); }
+            catch (ObjectDisposedException) { } // Cancellation can win or lose the race to register.
+        }).ToArray();
+        old.Dispose();
+        await Task.WhenAll(closing);
+        try { await trial.Open(old); Check(false, "a closed picker cannot issue any stream request"); }
+        catch (ObjectDisposedException) { Check(true, "a cancelled playback cannot reopen"); }
+        try { await old.Address(withHeader.Url, withHeader.Headers); Check(false, "closed streams cannot open a new relay"); }
+        catch (ObjectDisposedException) { Check(true, "a delayed transcode cannot revive a closed stream"); }
         Check(relayed.StartsWith("http://127.0.0.1:") && !relayed.Contains("tok-1"), "a stream with headers goes through the loopback relay");
         using (var http = new HttpClient())
-            Check(await http.GetStringAsync(relayed) == "VIDEO-BYTES-0123456789", "the relay adds the header");
-        trial.ReleaseRelay();
+            Check(await http.GetStringAsync(relayed) == "VIDEO-BYTES-0123456789", "closing the old stream keeps the new relay alive with its header");
 
         // The server's own subtitle plugin, chapters and timeline pictures.
         var plugin = (await trial.FindSubtitles(playback, SubtitleLanguage.Chinese)).Found.FirstOrDefault();
@@ -285,6 +339,30 @@ try
         Check((await trial.FindSubtitles(playback, SubtitleLanguage.English)).Denied, "an account that may not search says so");
         Check((await trial.ChaptersOf(trial.ServerId!, playback.Item)) is [_, { Name: "Second", StartMs: 60_000 }], "the server's chapters");
         Check(await trial.PreviewsOf(trial.ServerId!, playback.Source) is null, "no timeline pictures is no error");
+
+        using var recording = trial.BeginPlayback(playback);
+        Volatile.Write(ref holdStart, true);
+        var start = recording.Sample(playback.StartMs, false);
+        await startReceived.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var pause = recording.Sample(72_000, true);
+        var stop = recording.Stop(75_000, false);
+        try
+        {
+            using var observer = Store.Open(db);
+            Check(observer.PendingReports() is [{ PositionMs: 75_000 }] && !start.IsCompleted,
+                "stop is on disk before a blocked start can return");
+        }
+        finally
+        {
+            Volatile.Write(ref holdStart, false);
+            releaseStart.TrySetResult();
+        }
+        await Task.WhenAll(start, pause, stop).WaitAsync(TimeSpan.FromSeconds(10));
+        await recording.Stop(99_999, false);
+        Check(stops.SequenceEqual([75_000L]), "closing twice emits one stop with the actual position");
+        lock (seen) Check(seen.Where(x => x.StartsWith("POST /emby/Sessions/Playing")).SequenceEqual([
+            "POST /emby/Sessions/Playing", "POST /emby/Sessions/Playing/Progress", "POST /emby/Sessions/Playing/Stopped"]),
+            "a delayed start cannot overtake pause or stop");
 
         trial.Settings.Danmaku = new DanmakuSettings(true, ["https://danmu.example.com/secret-token/ ", "", "https://danmu.example.com/secret-token"], false);
         Check(trial.Settings.Danmaku is { Enabled: true, UseBuiltin: false, Servers: [var only] } && only.Contains("secret-token"),
@@ -362,6 +440,9 @@ try
     var newVault = new MemoryVault();
     using (var fresh = new EngineTrialSession(Path.Combine(dir.FullName, "besides.sqlite"), "0.2.0", "CI", newVault))
     {
+        var incomplete = Path.Combine(dir.FullName, "incomplete.json");
+        File.WriteAllText(incomplete, "{");
+        Check(fresh.ImportStableOnce(incomplete, held)?.Contains("失败") == true, "a truncated settings file is reported and leaves migration retryable");
         var said = fresh.ImportStableOnce(besides, held);
         Check(newVault.Get("pw.a") == "sealed-pw" && newVault.Get("segments.introdb") == "intro-key", "passwords and keys come out of the stable app's vault");
         Check(newVault.Get("session.a")?.Contains("sealed-tok") == true && newVault.Get("session.b")?.Contains("plex-tok") == true, "sign-ins come along");
@@ -389,8 +470,103 @@ try
             "search finds a title on the other saved server");
         Check((await trial.Search("movie")) is [{ Id: "m1" } own] && trial.ServerOf(own) is null, "the current server's titles need no switch");
         await trial.Search("planet");
+        var movie = (await trial.Items("lib")).Single();
+        using var versions = await trial.Versions(new ServerItem(first, movie));
+        var stream = await trial.Open(versions);
+        var selection = trial.SourcesHere(versions).Single();
+        using var recorder = trial.BeginPlayback(stream);
+        using var stale = await trial.Versions(new ServerItem(first, movie));
+        using var replaced = trial.BeginPlayback(await trial.Open(stale));
         Check((await trial.SwitchTo(second)) is [{ Name: "纪录片" }] && trial.ServerId == second, "opening it makes that server current");
+        try { await trial.Open(versions); Check(false, "stale version picker"); }
+        catch (FormException e) { Check(e.Message.Contains("账号"), "a previous server's version dialog cannot open on the current account"); }
+        lock (seen) seen.Clear();
+        await recorder.Stop(75_000, false);
+        lock (seen) Check(seen.Count(s => s == "POST /emby/Sessions/Playing/Stopped") == 1, "a delayed stop goes to the server that opened the stream");
+        Check(trial.LastPlayedOf(new ServerItem(first, movie)) > 0 && trial.LastPlayedOf(new ServerItem(second, movie)) == 0,
+            "local playback time belongs to the same account as the stop");
+        var completed = new UserData(0, true, false, DateTimeOffset.UtcNow.AddMinutes(1).ToUnixTimeMilliseconds());
+        var newer = selection with { ServerId = second, Item = movie with { Id = "b1", UserData = completed } };
+        Check(trial.ResumeAt([selection, selection, newer], selection) == 0,
+            "newer completion on another server supersedes an older local position, even with duplicate versions");
+        var multiDir = Path.Combine(dir.FullName, "multi-downloads");
+        Directory.CreateDirectory(multiDir);
+        await trial.ToggleDownload(selection, multiDir);
+        Check(trial.DownloadsShown(multiDir).Single().Account == VioraEngineMethods.AccountScope(first, ServerKind.Emby, "alice", "u1"),
+            "a download on the other server is visible to its owner");
+        trial.CloseDownloads();
         Check((await trial.Search("movie")) is [{ Id: "m1" } back] && trial.ServerOf(back) == first, "the first server's index is kept");
+        await trial.SignInAgain(first);
+        var warnings = new List<string>();
+        trial.PlaybackWarning += warnings.Add;
+        var posted = stops.Count;
+        await replaced.Stop(90_000, false);
+        Check(warnings.Count == 1 && stops.Count == posted, "a replacement sign-in cannot inherit an old stream's stop");
+
+        Volatile.Write(ref holdViews, true);
+        var switching = trial.SwitchTo(first);
+        try
+        {
+            await delayedViews.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            trial.SignOut();
+        }
+        finally
+        {
+            Volatile.Write(ref holdViews, false);
+            finishViews.TrySetResult();
+        }
+        try { await switching; Check(false, "a switch after sign-out must fail"); }
+        catch (Exception e) when (e is FormException or ObjectDisposedException)
+        {
+            Check(trial.ServerId is null, "a late library reply cannot sign the previous user back in");
+        }
+    }
+
+    var recoveryDb = Path.Combine(dir.FullName, "recovery.sqlite");
+    var recoveryVault = new MemoryVault();
+    stops.Clear();
+    using (var trial = new EngineTrialSession(recoveryDb, "0.2.0", "CI", recoveryVault))
+    {
+        await trial.SignIn(ServerKind.Emby, address, "alice", "secret-pw");
+        var movie = (await trial.Items("lib")).Single();
+        using var versions = await trial.Versions(new ServerItem(trial.ServerId!, movie));
+        using var interrupted = trial.BeginPlayback(await trial.Open(versions));
+        await interrupted.Sample(61_000, false);
+        await interrupted.Sample(62_345, false);
+        // No Stop. Model an interrupted player with the final network update still throttled.
+    }
+    using (var trial = new EngineTrialSession(recoveryDb, "0.2.0", "CI", recoveryVault))
+    {
+        var failed = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        trial.PlaybackWarning += text => failed.TrySetResult(text);
+        Volatile.Write(ref rejectStop, true);
+        try
+        {
+            Check(await trial.Resume() is { Length: 1 }, "a replay failure cannot block sign-in");
+            Check((await failed.Task.WaitAsync(TimeSpan.FromSeconds(10))).Contains("同步") && stops.SequenceEqual([62_345L]),
+                "a rejected recovery report remains visible with the last recorded position");
+            var movie = (await trial.Items("lib")).Single();
+            using var versions = await trial.Versions(new ServerItem(trial.ServerId!, movie));
+            var choice = trial.SourcesHere(versions).Single();
+            Check((await trial.Open(versions)).StartMs == 62_345 && trial.ResumeAt([choice], choice) == 62_345,
+                "the detail page and stream both resume from the interrupted playback");
+            Check((await trial.Open(versions, atMs: 0)).StartMs == 0 && (await trial.Open(versions, atMs: 17_000)).StartMs == 17_000,
+                "restart and explicit seek override recovered progress");
+            var warned = false;
+            trial.PlaybackWarning += text => warned |= text.Contains("未确认");
+            using var recording = trial.BeginPlayback(await trial.Open(versions));
+            await recording.Stop(66_789, false);
+            Check(warned, "an unconfirmed stop is visible");
+        }
+        finally { Volatile.Write(ref rejectStop, false); }
+    }
+    using (var trial = new EngineTrialSession(recoveryDb, "0.2.0", "CI", recoveryVault))
+    {
+        await trial.Resume();
+        using var observer = Store.Open(recoveryDb);
+        for (int i = 0; i < 100 && observer.PendingReports().Length > 0; i++) await Task.Delay(50);
+        Check(observer.PendingReports().Length == 0 && stops.SequenceEqual([62_345L, 66_789L, 66_789L]),
+            "only the newest unconfirmed stop is replayed and acknowledged after restart");
     }
 
     // 资源库 and the pages over every server.
