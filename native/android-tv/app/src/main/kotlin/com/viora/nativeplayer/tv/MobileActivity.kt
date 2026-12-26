@@ -204,7 +204,8 @@ internal class MobileActivity : ComponentActivity() {
                 super.onMeasure(widthMeasureSpec, heightMeasureSpec)
             }
         }.apply {
-            isFillViewport = true
+            // Filling a short page remeasures the artwork with the entire viewport as its
+            // available height. The remaining rows (including Play) then get zero height.
             isVerticalScrollBarEnabled = false
             if (immersive) {
                 val shade = Tv.round(MOBILE_BG, 0f).apply { alpha = 0 }

@@ -48,7 +48,11 @@ internal class MobileHero(private val app: MobileActivity, kind: String) : Frame
             setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec),
                 if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY) MeasureSpec.getSize(heightMeasureSpec) else 0)
         }
-    }.apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+    }.apply {
+        scaleType = ImageView.ScaleType.CENTER_CROP
+        foreground = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(0x0B0A1020, 0x200A1020, 0xB0080C16.toInt(), 0xF8090D18.toInt()))
+    }
     val heading = app.label("", 27, Tv.WHITE, true)
     val original = app.label("", 13, Tv.TEXT2)
     val facts = app.label("", 14, Tv.TEXT2)
@@ -62,10 +66,6 @@ internal class MobileHero(private val app: MobileActivity, kind: String) : Frame
             addView(icon(Icon.MOVIE_FILTER_OUTLINED, dp(58), Tv.GLASS_STRONG),
                 frame(dp(58), dp(58), Gravity.TOP or Gravity.END, right = dp(24), top = dp(24)))
             addView(picture, frame(FILL, FILL))
-            addView(View(app).apply {
-                background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                    intArrayOf(0x0B0A1020, 0x200A1020, 0xB0080C16.toInt(), 0xF8090D18.toInt()))
-            }, frame(FILL, FILL))
             val badges = row {
                 addView(label(kind, 12, Tv.WHITE, true).apply {
                     setPadding(dp(9), dp(4), dp(9), dp(4))
