@@ -101,7 +101,8 @@ jobs:
           [[ $(grep -Fxc 'viora_https_winui_launch_contract=passed' "$log" || true) == 1 ]]
   android-tv:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    # The Rust engine for three ABIs takes about 10 minutes before the two emulators start.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
         with:

@@ -245,6 +245,7 @@ internal object SubtitleShortcutSmoke {
             // Directly pausing Media3 can focus its auto-shown controls. Use the
             // ordinary native pause shortcut, which returns focus to the picture.
             press(KeyEvent.KEYCODE_K)
+            awaitPauseSettled(player)
             val pos = ui {
                 check(!seek && video.player === player && video.isFocused && activity.hasWindowFocus() &&
                     !player.playWhenReady && !player.isPlaying) {
@@ -583,6 +584,27 @@ internal object SubtitleShortcutSmoke {
                 }
             }.getOrDefault("playerSnapshotUnavailable")
             return "$preset $playback"
+        }
+
+        /**
+         * The app thread shows the position from before the pause until the playback thread has answered it, which
+         * on a slow emulator is later than the key's idle sync. A player message is delivered after that answer.
+         */
+        private fun awaitPauseSettled(player: Player) {
+            var answered = false
+            ui {
+                (player as ExoPlayer).createMessage { _, _ -> answered = true }
+                    .setLooper(android.os.Looper.getMainLooper()).send()
+            }
+            await("playback thread answered the pause") { answered }
+            var last = -1L
+            var steady = 0
+            await("paused position came to rest") {
+                val now = player.currentPosition
+                steady = if (now == last) steady + 1 else 0
+                last = now
+                steady >= 5
+            }
         }
 
         private fun await(message: String, condition: () -> Boolean) =
