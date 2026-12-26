@@ -44,7 +44,10 @@ adb shell grep -c VGhpcyBpcyB0aGUgcHJlZml4 $prefs/FlutterSecureStorage.xml
 adb logcat -c
 adb install -r -g "$2"
 adb shell dumpsys package $app | grep -m1 versionCode
-adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$app"
+# Launch exactly the component advertised by the phone launcher. The takeover
+# keeps the old application ID while MainActivity lives in the native namespace.
+adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER \
+    -n "$app/com.viora.nativeplayer.tv.MainActivity"
 sleep 15
 adb logcat -d -s VioraEngine:V AndroidRuntime:E ActivityTaskManager:I | grep -E 'stable|MobileActivity|EngineTvActivity|FATAL' | tee upgrade.txt || true
 # One server, one password (the count of what was sealed), and none that has to be typed again.
