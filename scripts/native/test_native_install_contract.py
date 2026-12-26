@@ -31,13 +31,28 @@ def launcher_categories(android_app):
 
 class NativeInstallContractTests(unittest.TestCase):
     def application_id(self, android_app):
+        """The ID of the default build. Only the TV app may have a second one, behind its opt-in flag."""
         gradle = (android_app / "build.gradle.kts").read_text(encoding="utf-8")
         assignments = re.findall(r"(?m)^\s*applicationId\s*=\s*([^\n]+)", gradle)
         self.assertEqual(len(assignments), 1, "Recheck the package IDs for all variants.")
+        takeover = re.fullmatch(r'if \(stableIdentity\) "com\.viora\.viora" else ("[^"]+")', assignments[0].strip())
+        if takeover:
+            # The package that upgrades the stable app on TVs is only built when asked for by name.
+            self.assertEqual(
+                re.findall(r"(?m)^\s*va[lr] stableIdentity\b.*$", gradle),
+                ['val stableIdentity = providers.gradleProperty("viora.stableIdentity").isPresent'],
+            )
+            self.assertFalse(any("viora.stableIdentity" in line for line in self.gradle_properties()),
+                             "The takeover build must stay opt-in.")
+            assignments = [takeover.group(1)]
         match = re.fullmatch(r'\s*"([A-Za-z][\w]*(?:\.[A-Za-z][\w]*)+)"\s*(?://.*)?',
                              assignments[0], flags=re.ASCII)
         self.assertIsNotNone(match, "The source check requires a literal applicationId.")
         return match.group(1)
+
+    def gradle_properties(self):
+        path = ROOT / "native/android-tv/gradle.properties"
+        return path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
 
     def test_tv_does_not_take_over_the_stable_android_package_or_phone_entry(self):
         stable = ROOT / "android/app"
@@ -46,7 +61,7 @@ class NativeInstallContractTests(unittest.TestCase):
         self.assertEqual(stable_id, "com.viora.viora", "Changing the stable ID breaks updates.")
         native_id = self.application_id(native)
         self.assertNotEqual(native_id, stable_id,
-                            "A TV-only preview must not take the stable Android package ID.")
+                            "A default TV build must not take the stable Android package ID.")
         self.assertEqual(native_id, PREVIEW_APPLICATION_ID,
                          "Changing the preview ID prevents upgrading installed previews.")
 
