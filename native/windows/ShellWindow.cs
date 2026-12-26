@@ -103,8 +103,14 @@ internal sealed partial class ShellWindow : Window
 #endif
             _timer.Stop();
             _playerWindow?.Close();
+#if VIORA_ENGINE
+            _mpvPage?.Shutdown();
+#endif
         };
         Show(ShellPage.Home);
+#if VIORA_ENGINE && DEBUG
+        StartEngineShots();
+#endif
 #if VIORA_CI_LOCAL_PLAYER_STAGES
         LocalPlayerCrashStages.Mark(LocalPlayerCrashStages.Stage.ShellReady);
 #endif
@@ -120,6 +126,10 @@ internal sealed partial class ShellWindow : Window
         // Empty pages must leave a usable target, not focus an empty container.
         if (_pageFocus is null)
         {
+#if VIORA_ENGINE
+            // Engine pages take the focus themselves once they are in the tree.
+            if (TopRows is not null) return;
+#endif
             (page == ShellPage.Search ? _search : SelectedRailButton()).Focus(state);
             return;
         }
@@ -154,6 +164,11 @@ internal sealed partial class ShellWindow : Window
     private bool FocusContent(FocusState state)
     {
         if (_populatedDetail is null && _populatedHome is { } home) return home.FocusFirstPoster(state);
+#if VIORA_ENGINE
+        if (_layers.Count > 0) return _layers[^1].View is EngineRowsPage top ? top.FocusLast(state) : FocusManager.FindFirstFocusableElement(_layers[^1].View) is Control first0 && first0.Focus(state);
+        if (_enginePage is EngineRowsPage page) return page.FocusLast(state);
+        if (_enginePage is null && _engineHome is { } engineHome) return engineHome.FocusLast(state);
+#endif
         if (_fullLibraryDraft is { } first && _libraryChrome?.Add is { IsEnabled: false } add &&
             (_lastContent is null || ReferenceEquals(_lastContent, add)) && IsDescendant(first, _view) &&
             first.Focus(state)) return true;
@@ -171,6 +186,9 @@ internal sealed partial class ShellWindow : Window
         CancelPreview();
 #endif
         ClearPopulatedHome();
+#if VIORA_ENGINE
+        ClearEnginePage();
+#endif
         _selected = page;
         _view.Children.Clear();
         _welcome = null;
@@ -190,12 +208,38 @@ internal sealed partial class ShellWindow : Window
         _pageFocus = null;
         if (page == ShellPage.Home)
         {
+#if VIORA_ENGINE
+            ShowEngineHome();
+#else
             ShowWelcome();
+#endif
         }
         else if (page == ShellPage.Library)
         {
+#if VIORA_ENGINE
+            ShowEngineLibrary();
+#else
             ShowLocalLibrary(openHomeDraft);
+#endif
         }
+#if VIORA_ENGINE
+        else if (page == ShellPage.Search)
+        {
+            ShowEngineSearch();
+        }
+        else if (page == ShellPage.History)
+        {
+            ShowEngineHistory();
+        }
+        else if (page == ShellPage.Favorites)
+        {
+            ShowEngineFavorites();
+        }
+        else if (page == ShellPage.Downloads)
+        {
+            ShowEngineDownloads();
+        }
+#endif
 #if DEBUG
         else if (page == ShellPage.Search)
         {
@@ -216,7 +260,11 @@ internal sealed partial class ShellWindow : Window
         }
         else if (page == ShellPage.Settings)
         {
+#if VIORA_ENGINE
+            ShowEngineSettings();
+#else
             ShowPlaybackPreferences();
+#endif
         }
         else
         {
@@ -226,6 +274,9 @@ internal sealed partial class ShellWindow : Window
                 FontFamily = BodyFont, Foreground = Secondary, FontSize = 19, TextWrapping = TextWrapping.Wrap,
             });
         }
+#if VIORA_ENGINE
+        RefreshPins();
+#endif
         Layout();
     }
 
@@ -247,7 +298,8 @@ internal sealed partial class ShellWindow : Window
 
     private void ShowPlaybackPreferences()
     {
-        PopulatePlaybackSettings(MountSettings());
+        var settings = MountSettings();
+        PopulatePlaybackSettings(settings);
     }
 
     private const string PlaybackPreferenceHint = "仅用于原生预览，下次打开视频时生效。";
@@ -385,42 +437,44 @@ internal sealed partial class ShellWindow : Window
             _view.Children.Add(list);
         }
 
-        add.Click += async (_, _) =>
-        {
+        add.Click += async (_, _) => await ChooseLocalVideo(add);
+    }
+
+    private async System.Threading.Tasks.Task ChooseLocalVideo(Button add)
+    {
 #if DEBUG
-            if (_syntheticLaunch is not null) return; // No local file chooser in the hosted HTTPS proof.
+        if (_syntheticLaunch is not null) return; // No local file chooser in the hosted HTTPS proof.
 #endif
-            if (_choosingLibraryFile) return;
-            _choosingLibraryFile = true;
-            add.IsEnabled = false;
-            try
-            {
-                var picker = new FileOpenPicker(AppWindow.Id);
-                foreach (string suffix in LocalVideoLibrary.Extensions) picker.FileTypeFilter.Add(suffix);
-                var result = await picker.PickSingleFileAsync();
-                if (result is not null)
-                    _libraryFeedback = _library.Add(result.Path) switch
-                    {
-                        AddVideo.Invalid => "无法添加此文件，请选择支持的视频。",
-                        AddVideo.Full => "本次会话最多添加 32 个视频。",
-                        AddVideo.Duplicate => "此视频已经在列表中。",
-                        _ => null
-                    };
-            }
-            catch (Exception failure) when (failure is not OutOfMemoryException)
-            {
-                _libraryFeedback = $"无法添加本地视频。 (0x{failure.HResult:X8})";
-            }
-            finally
-            {
-                _choosingLibraryFile = false;
-                if (!_exiting && _selected == ShellPage.Library)
+        if (_choosingLibraryFile) return;
+        _choosingLibraryFile = true;
+        add.IsEnabled = false;
+        try
+        {
+            var picker = new FileOpenPicker(AppWindow.Id);
+            foreach (string suffix in LocalVideoLibrary.Extensions) picker.FileTypeFilter.Add(suffix);
+            var result = await picker.PickSingleFileAsync();
+            if (result is not null)
+                _libraryFeedback = _library.Add(result.Path) switch
                 {
-                    Show(ShellPage.Library);
-                    _localLibraryAdd?.Focus(FocusState.Programmatic);
-                }
+                    AddVideo.Invalid => "无法添加此文件，请选择支持的视频。",
+                    AddVideo.Full => "本次会话最多添加 32 个视频。",
+                    AddVideo.Duplicate => "此视频已经在列表中。",
+                    _ => null
+                };
+        }
+        catch (Exception failure) when (failure is not OutOfMemoryException)
+        {
+            _libraryFeedback = $"无法添加本地视频。 (0x{failure.HResult:X8})";
+        }
+        finally
+        {
+            _choosingLibraryFile = false;
+            if (!_exiting && _selected == ShellPage.Library)
+            {
+                Show(ShellPage.Library);
+                _localLibraryAdd?.Focus(FocusState.Programmatic);
             }
-        };
+        }
     }
 
 #if DEBUG
@@ -720,6 +774,14 @@ internal sealed partial class ShellWindow : Window
             args.GetCurrentPoint(_root).Properties.PointerUpdateKind != PointerUpdateKind.XButton1Pressed) return;
         _keyboard = false;
         args.Handled = true;
+#if VIORA_ENGINE
+        if (_mpvPage is { } player)
+        {
+            player.Back();
+            return;
+        }
+        if (EngineBack()) return;
+#endif
         NavigateBack(false);
     }
 
@@ -753,6 +815,13 @@ internal sealed partial class ShellWindow : Window
 
         _cancelSettingsPanelEntry?.Invoke();
         if (args.Handled || _exiting || _draftDialogOpen) return;
+#if VIORA_ENGINE
+        if (_mpvPage is { } player)
+        {
+            player.OnKey(args);
+            return;
+        }
+#endif
         var key = args.Key;
         if (key is not (VirtualKey.Escape or VirtualKey.GoBack or
             VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down)) return;
@@ -775,6 +844,15 @@ internal sealed partial class ShellWindow : Window
             Layout();
             return;
         }
+#if VIORA_ENGINE
+        if ((alt ? key == VirtualKey.Left : key is VirtualKey.Escape or VirtualKey.GoBack) &&
+            !args.KeyStatus.WasKeyDown && _populatedDetail is null && EngineBack())
+        {
+            args.Handled = true;
+            _keyboard = true;
+            return;
+        }
+#endif
         if (alt ? key == VirtualKey.Left : key is VirtualKey.Escape or VirtualKey.GoBack)
         {
             args.Handled = true;
@@ -785,6 +863,21 @@ internal sealed partial class ShellWindow : Window
         if (alt) return;
         _keyboard = true;
         var focused = FocusManager.GetFocusedElement(_root.XamlRoot);
+#if VIORA_ENGINE
+        if (key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down && TopRows is { Visibility: Visibility.Visible } rows &&
+            focused is DependencyObject onRows && IsDescendant(onRows, rows))
+        {
+            // In a text box ← → move the caret.
+            if (focused is TextBox or PasswordBox && key is VirtualKey.Left or VirtualKey.Right) return;
+            // At a page's left edge the key goes on to the navigation; a page over another has none beside it.
+            if (rows.Navigate(key) || _layers.Count > 0)
+            {
+                args.Handled = true;
+                Layout();
+                return;
+            }
+        }
+#endif
         // Let the mounted native media rail receive horizontal input after shell preview.
         if (key is VirtualKey.Left or VirtualKey.Right &&
             _populatedHome is { } populated && focused is DependencyObject element &&
@@ -793,17 +886,31 @@ internal sealed partial class ShellWindow : Window
             Layout();
             return;
         }
+#if VIORA_ENGINE
+        if (key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down && _layers.Count > 0 && _layers[^1].View is EngineRowsPage open)
+        {
+            // A 详情 covers the navigation: focus lost under it comes back to the page.
+            open.FocusLast(FocusState.Keyboard);
+            args.Handled = true;
+            return;
+        }
+#endif
         if (OnRail())
         {
             args.Handled = true;
             if (key == VirtualKey.Right) FocusContent(FocusState.Keyboard);
             else if (key is VirtualKey.Up or VirtualKey.Down)
             {
-                int i = _nav.FindIndex(x => ReferenceEquals(x.Button, focused));
+#if VIORA_ENGINE
+                var rail = RailButtons();
+#else
+                var rail = _nav.ConvertAll(x => x.Button);
+#endif
+                int i = rail.FindIndex(x => ReferenceEquals(x, focused));
                 if (i >= 0)
                 {
-                    int j = Math.Clamp(i + (key == VirtualKey.Up ? -1 : 1), 0, _nav.Count - 1);
-                    _nav[j].Button.Focus(FocusState.Keyboard);
+                    int j = Math.Clamp(i + (key == VirtualKey.Up ? -1 : 1), 0, rail.Count - 1);
+                    rail[j].Focus(FocusState.Keyboard);
                 }
             }
         }

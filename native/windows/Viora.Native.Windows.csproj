@@ -20,6 +20,35 @@
   <PropertyGroup Condition="'$(Configuration)' == 'Release' and '$(VioraCiLocalPlayerStages)' == 'true'">
     <DefineConstants>$(DefineConstants);VIORA_CI_LOCAL_PLAYER_STAGES</DefineConstants>
   </PropertyGroup>
+  <!-- Media servers on the Rust engine (EngineTrial/ + ShellWindow.Engine*.cs), in any
+       configuration. Needs the engine DLL and its generated C# bindings:
+       -p:VioraEngine=true -p:VioraEngineBindings=<dir> -p:VioraEngineDll=<viora_engine.dll>.
+       VioraEngineTrial=true is the older name. -->
+  <PropertyGroup Condition="'$(VioraEngineTrial)' == 'true'">
+    <VioraEngine>true</VioraEngine>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(VioraEngine)' == 'true'">
+    <DefineConstants>$(DefineConstants);VIORA_ENGINE</DefineConstants>
+    <NoWarn>$(NoWarn);CS8981;CS0618</NoWarn>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(VioraEngine)' == 'true'">
+    <Compile Include="$(VioraEngineBindings)/*.cs" />
+    <Content Include="$(VioraEngineDll)" Link="viora_engine.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(VioraEngine)' != 'true'">
+    <Compile Remove="EngineTrial/**/*.cs" />
+    <Compile Remove="Mpv/**/*.cs" />
+  </ItemGroup>
+  <!-- libmpv (the stable app's player engine, media_kit's build) draws through ANGLE into a
+       Direct3D 11 swap chain. -p:VioraMpvDir=<dir> with libmpv-2.dll, libEGL.dll, libGLESv2.dll,
+       d3dcompiler_47.dll and libc++.dll ships them next to the app; without them server titles
+       fall back to the Windows system player. -->
+  <ItemGroup Condition="'$(VioraEngine)' == 'true'">
+    <PackageReference Include="Vortice.Direct3D11" Version="3.9.0" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(VioraEngine)' == 'true' and '$(VioraMpvDir)' != ''">
+    <Content Include="$(VioraMpvDir)/*.dll" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
   <ItemGroup>
     <Compile Remove="LocalPlayerCrashStages.cs"
              Condition="'$(Configuration)' != 'Release' or '$(VioraCiLocalPlayerStages)' != 'true'" />
@@ -35,7 +64,8 @@
     <Content Include="../../assets/fonts/MiSans-400.ttf;../../assets/fonts/MiSans-700.ttf;../../assets/fonts/MiSans-LICENSE.txt"
              Link="Assets/Fonts/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest"
              CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="../../assets/images/app_icon.png" Link="Assets/Images/app_icon.png"
+    <Content Include="../../assets/images/app_icon.png;../../assets/images/emby_logo.png;../../assets/images/jellyfin_logo.png;../../assets/images/fnos_logo.png;../../assets/images/app_icon.ico;../../assets/images/app_icon_light.ico;../../assets/images/app_icon_light.png;../../assets/images/tray_icon.ico;../../assets/images/tmdb_logo.png"
+             Link="Assets/Images/%(Filename)%(Extension)"
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="../../assets/icons/MaterialIcons-LICENSE.txt" Link="Assets/Icons/MaterialIcons-LICENSE.txt"
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />

@@ -3,7 +3,9 @@ import unittest
 from pathlib import Path
 from zipfile import ZipFile
 
-from verify_tv_release import ANDROID, DEBUG_JNI, check_manifest, check_zip
+from verify_artifact import check_artifact
+from verify_tv_apks import ELF_ABIS, verify_cores
+from verify_tv_release import ANDROID, DEBUG_JNI, check_engine, check_manifest, check_zip
 
 
 def attr(name, value):
@@ -17,6 +19,9 @@ MANIFEST = (
     '  E: application (line=8)\n'
     '    E: activity (line=9)\n' + attr("name", '".MainActivity"') + attr("exported", "true") +
     '    E: activity (line=10)\n' + attr("name", '".PlaybackActivity"') + attr("exported", "false") +
+    '    E: activity (line=10)\n' + attr("name", '".EnginePlayerActivity"') + attr("exported", "false") +
+    '    E: activity (line=10)\n' + attr("name", '".EngineTvActivity"') + attr("exported", "false") +
+    '    E: provider (line=11)\n' + attr("name", '".UpdateFileProvider"') + attr("exported", "false") +
     '    E: receiver (line=11)\n' + attr("name", '"androidx.profileinstaller.ProfileInstallReceiver"') +
     attr("permission", '"android.permission.DUMP"') + attr("exported", "true")
 )
@@ -28,11 +33,14 @@ class ManifestTests(unittest.TestCase):
 
     def test_merged_debug_network_settings_and_permissions_are_rejected(self):
         for name, value in (("debuggable", "true"), ("testOnly", "true"), ("debuggable", "@0x1234"),
-                            ("networkSecurityConfig", "@0x1234"), ("usesCleartextTraffic", "true")):
+                            ("usesCleartextTraffic", "true")):
             with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, "network settings"):
                 check_manifest(MANIFEST.replace("E: application (line=8)\n", "E: application (line=8)\n" + attr(name, value)))
-        with self.assertRaisesRegex(ValueError, "INTERNET"):
-            check_manifest(MANIFEST.replace("android.permission.WAKE_LOCK", "android.permission.INTERNET"))
+
+    def test_network_access_for_media_servers_is_allowed(self):
+        check_manifest(MANIFEST.replace("android.permission.WAKE_LOCK", "android.permission.INTERNET")
+                       .replace("E: application (line=8)\n", "E: application (line=8)\n" +
+                                attr("networkSecurityConfig", "@0x7f0f0001")))
 
     def test_extra_activity_instrumentation_and_exported_playback_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "export flag"):
@@ -72,6 +80,38 @@ class ZipTests(unittest.TestCase):
             self.check_entries({"lib/arm64-v8a/libviora_core.so": DEBUG_JNI[1]})
         with self.assertRaisesRegex(ValueError, "v1 signing files"):
             self.check_entries({"META-INF/CERT.SF": b"stub"})
+
+
+def elf(abi: str) -> bytes:
+    klass, machine = ELF_ABIS[abi]
+    return b"\x7fELF" + bytes([klass, 1, 1]) + bytes(9) + b"\x03\x00" + machine.to_bytes(2, "little") + bytes(44)
+
+
+class AbiSplitTests(unittest.TestCase):
+    def apk(self, temp: str, abis) -> Path:
+        path = Path(temp) / "split.apk"
+        with ZipFile(path, "w") as archive:
+            archive.writestr("AndroidManifest.xml", b"manifest")
+            archive.writestr("classes.dex", b"dex\n039\x00" + bytes(104))
+            for abi in abis:
+                archive.writestr(f"lib/{abi}/libviora_core.so", elf(abi))
+                archive.writestr(f"lib/{abi}/libviora_engine.so", elf(abi))
+        return path
+
+    def test_a_split_carries_exactly_its_abi(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = self.apk(temp, ["arm64-v8a"])
+            verify_cores(path, ("arm64-v8a",))
+            check_engine(path, ("arm64-v8a",))
+            self.assertEqual(check_artifact(path, "android-tv", "", require_rust=True, tv_abis=("arm64-v8a",)), [])
+            with self.assertRaises(ValueError):
+                verify_cores(path)  # the universal package needs all three
+
+    def test_a_split_with_another_abi_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = self.apk(temp, ["arm64-v8a", "x86_64"])
+            with self.assertRaisesRegex(ValueError, "Unexpected ABI"):
+                verify_cores(path, ("arm64-v8a",))
 
 
 if __name__ == "__main__":

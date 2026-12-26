@@ -32,8 +32,9 @@ internal sealed partial class ShellWindow
 
     private bool ClosePopulatedDetail()
     {
-        if (_populatedHome is not { } current || _populatedDetail is not { } detail ||
-            _returnPosterFocus is not { } poster) return false;
+        FrameworkElement? current = _populatedHome;
+        if (current is null || _populatedDetail is not { } detail) return false;
+        var poster = _returnPosterFocus;
         _populatedDetail = null;
         _returnPosterFocus = null;
 #if DEBUG
@@ -42,6 +43,9 @@ internal sealed partial class ShellWindow
         _root.Children.Remove(detail);
         current.Visibility = Visibility.Visible;
         current.UpdateLayout();
+        // A detail opened by mouse may have had no focused poster to return to.
+        if (poster is null)
+            return current is LegacyPopulatedHomeSurface home ? home.FocusFirstPoster(FocusState.Keyboard) : current.Focus(FocusState.Keyboard);
         poster.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
         return poster.Focus(FocusState.Keyboard);
     }
@@ -74,6 +78,14 @@ internal sealed partial class ShellWindow
             _root.Children.Remove(home);
             _view.Visibility = Visibility.Visible;
         }
+#if VIORA_ENGINE
+        if (_engineHome is { } engineHome)
+        {
+            _root.Children.Remove(engineHome);
+            _engineHome = null;
+            _view.Visibility = Visibility.Visible;
+        }
+#endif
         _populatedDetail = null;
         _populatedHome = null;
         _returnPosterFocus = null;
@@ -399,6 +411,13 @@ internal sealed partial class ShellWindow
         if (_root.XamlRoot is not { } root ||
             FocusManager.GetFocusedElement(root) is not DependencyObject focused) return;
 
+#if VIORA_ENGINE
+        if (_engineHome is { } top)
+        {
+            if (IsDescendant(focused, top)) top.BackToTop(state);
+            return;
+        }
+#endif
         var populated = _populatedHome;
         var welcome = _welcome;
         (ScrollViewer Scroll, FrameworkElement Hero, Button Target) home;

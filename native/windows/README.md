@@ -270,3 +270,25 @@ Schannel、实际媒体服务兼容性或日常 Release 可用性。
 .NET 10 的环境运行状态回归。这里用会延后完成的内存模拟调用验证顺序、所有权和关闭行为，
 不启动 WinUI 窗口，也不证明 Windows TLS、真实登录、物理键盘或片库画面。本窗口未接入现有
 可自带证书的解码验证，也不新增对系统证书或私钥的信任设置。
+
+## 媒体服务器（Rust 引擎）
+
+用 `-p:VioraEngine=true -p:VioraEngineBindings=<C# 绑定目录> -p:VioraEngineDll=<viora_engine.dll>` 构建时（Debug 和 Release 都可以；旧名 `VioraEngineTrial=true` 仍然有效），首页、资源库、收藏、观看记录、搜索、下载、设置和详情页都由 Rust 引擎（`native/engine`）提供数据，版式照稳定版（`ShellWindow.Engine*.cs`、`EngineHomeSurface.cs`、`EngineRowsPage.cs`、`EngineListPage.cs`、`EngineForm.cs`）；再加 `-p:VioraMpvDir=<目录>` 时用 libmpv 播放（`Mpv/`）。CI（native-engine.yml 的 windows-trial）发布带引擎的 Release 并启动 20 秒，产物 `viora-windows-release-with-engine`。不带这些参数构建时界面和以前一样。
+
+### 引擎部分的结构
+
+`EngineTrial/` 是界面和引擎之间不碰 WinUI 的一层：`EngineTrialSession*.cs`（登录、多台服务器、首页、搜索、下载、同步、播放汇报）、`EngineSettings.cs`、`PlayerRules.cs`（选集、资源排序、文字格式等规则）、`DesktopNetwork.cs`（系统代理、播放缓存）。密码和登录会话存在 Windows 凭据管理器，引擎的 SQLite 里没有；重启后先用保存的会话登录。首页每一行各自读取、各自显示：「继续观看」和「最近入库」合并所有服务器，推荐行来自 TMDB。引擎每 10 秒向服务器汇报播放进度，关闭播放时发送停止。检查更新只认 latest.json 地址，GitHub 上的是稳定版的安装包，不会拿来更新这个应用。
+
+默认不编译，主界面和现有测试不受影响。需要引擎 DLL 和 uniffi-bindgen-cs（v0.12.1+v0.32.2）生成的 C# 绑定：
+
+```powershell
+cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+cargo +1.100.1 build --locked --release --manifest-path native/engine/Cargo.toml
+cargo install --locked uniffi-bindgen-cs --git https://github.com/NordSecurity/uniffi-bindgen-cs --tag v0.12.1+v0.32.2
+Push-Location native/engine; uniffi-bindgen-cs --library target/release/viora_engine.dll --out-dir target/bindings/cs; Pop-Location
+dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64 -p:VioraEngineTrial=true `
+  -p:VioraEngineBindings="$PWD/native/engine/target/bindings/cs" -p:VioraEngineDll="$PWD/native/engine/target/release/viora_engine.dll" -o out
+.\out\Viora.Native.Windows.exe
+```
+
+不需要 WinUI 的逻辑部分由 `tests/EngineTrial` 对本机假服务器测试，任何系统都能跑：`native/windows/tests/EngineTrial/run.sh`。CI 的 `windows-trial` 任务编译上面的 Debug 程序、启动确认不崩、逐页截图（`viora-windows-shots`），并上传为 `viora-windows-engine-trial`。

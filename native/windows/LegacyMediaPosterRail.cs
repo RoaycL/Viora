@@ -390,6 +390,17 @@ internal sealed class LegacyMediaPosterRail : Grid
         return palette;
     }
 
+    /// <summary>The picture's stand-in as one brush (the engine's pages): the palette's two dark tones.</summary>
+    internal static Brush NoCover(string itemId)
+    {
+        var (light, deep, _) = NoCoverPalettes[CatalogNoCoverPalette(itemId)];
+        return new LinearGradientBrush
+        {
+            StartPoint = new(0.2, 0), EndPoint = new(0.8, 1),
+            GradientStops = { new GradientStop { Offset = 0, Color = Argb(light) }, new GradientStop { Offset = 1, Color = Argb(deep) } },
+        };
+    }
+
     private static Grid MakeCatalogPlaceholder((uint Base, uint Deep, uint Light) palette)
     {
         var layer = new Grid { IsHitTestVisible = false };

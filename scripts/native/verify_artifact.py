@@ -44,7 +44,7 @@ def check_windows_stage(entries: list[tuple[str, int]], required: tuple[str, ...
 
 
 def check_artifact(path: Path, platform: str, exe_name: str, *, require_rust: bool = False,
-                   require_winui_xbf: bool = False) -> list[str]:
+                   require_winui_xbf: bool = False, tv_abis: tuple[str, ...] = TV_RUST_ABIS) -> list[str]:
     if require_winui_xbf and platform != "windows":
         return ["WinUI XBF checks apply only to Windows artifacts."]
     if not path.exists():
@@ -99,7 +99,7 @@ def check_artifact(path: Path, platform: str, exe_name: str, *, require_rust: bo
     if strict_winui:
         errors.extend(check_windows_stage(entries, required))
     if require_rust and platform == "android-tv":
-        for abi in TV_RUST_ABIS:
+        for abi in tv_abis:
             if f"lib/{abi}/libviora_core.so" not in real_names:
                 errors.append(f"APK missing nonempty Viora Rust core for {abi}.")
     if require_rust and platform == "windows":

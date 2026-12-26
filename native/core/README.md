@@ -12,6 +12,10 @@
 
 - Windows 原生名称与类型草稿通过 `viora_provider_draft_v1` 校验。前端负责去除首尾空白、严格编码和拒绝控制字符；Rust 只接收类型代码和 UTF-8 字节数（1–256），不接收名称正文。有效草稿不等于已连接服务器，也未创建线路。
 
+## 片头片尾跳过规则（Rust 库内，未接入客户端）
+
+[segments](src/segments.rs) 移植稳定版 [SegmentResolver](../../lib/domain/usecases/segment_resolver.dart)、[SegmentSkipController](../../lib/player/segment_skip_controller.dart)、[手动标记](../../lib/player/manual_segments.dart) 和 [服务器标记 / 章节名识别](../../lib/data/segments/server_provider.dart) 的判定：片段校验与置信度、按类型的来源优先级（含可提前发布的已确定类型数）、HTTP 失败分类、缓存有效期、自动跳过 / 按钮 / 关闭、第一集例外、片尾跳下一集、失败后改为按钮、手动标记合并、Jellyfin 媒体片段与 Emby 章节标记。宿主负责并发请求第三方数据库、缓存落盘、设置存储与播放器跳转；不新增 C / JNI 接口，尚未接入两端界面。22 个单元测试对应 Flutter 的 `test/segments/` 用例。
+
 ## Emby / Jellyfin 请求计划（Rust 库内，未接入客户端）
 
 [emby_requests](src/emby_requests.rs) 只产生相对路径、方法、非密数据和认证策略。对应稳定版 [RequestComposer](../../lib/data/net/request_composer.dart)、[EmbyClient](../../lib/data/emby/emby_client.dart) 与 [accountScope](../../lib/data/cache/account_scope.dart)。不新增 C / JNI 接口，不保存账号配置，不发网络请求。

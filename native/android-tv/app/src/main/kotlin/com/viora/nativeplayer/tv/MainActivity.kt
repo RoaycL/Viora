@@ -114,6 +114,8 @@ class MainActivity : ComponentActivity() {
     }, { seconds -> paintImportedSeek?.invoke(seconds) })
     private val library = LocalVideoLibrary<Uri>()
     private lateinit var providerDraftEntry: Button
+    /** Opens the media-server page (Rust engine) for the current tab. */
+    private lateinit var serverEntry: Button
     private val providerDrafts = ProviderDraftsPanel(this) {
         selection == TvShellPage.LIBRARY && !previewCatalogOpen && readOnlyOpener == null
     }
@@ -184,6 +186,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (packageName == STABLE_PACKAGE) {
+            // The package that replaces the stable app opens straight on the media-server pages
+            // (the stable app's TV look); back from there leaves the app.
+            startActivity(Intent(this, EngineTvActivity::class.java))
+            finish()
+            return
+        }
         setContentView(R.layout.home)
         onBackPressedDispatcher.addCallback(this) {
             val accepted = back.system(SystemClock.uptimeMillis(), KeyEvent.KEYCODE_BACK)
@@ -246,10 +255,12 @@ class MainActivity : ComponentActivity() {
         if (page != null && event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
                 (page == TvShellPage.HOME || page == TvShellPage.SETTINGS || page == TvShellPage.LIBRARY ||
-                    (page == TvShellPage.DOWNLOADS && offlineDownloads.available) ||
+                    page == TvShellPage.DOWNLOADS ||
                     (page == TvShellPage.SEARCH && page == selection && previewCatalogEnabled && previewLibrary != null) ||
                     ((page == TvShellPage.HISTORY || page == TvShellPage.FAVORITES) &&
-                        previewCatalogEnabled && previewLibrary != null))) {
+                        previewCatalogEnabled && previewLibrary != null) ||
+                    ((page == TvShellPage.HISTORY || page == TvShellPage.FAVORITES || page == TvShellPage.SEARCH) &&
+                        page == selection && engineMode(page) != null))) {
                 selectTabContent(page)
             }
             return true // no empty page steals focus from the tabs
@@ -379,19 +390,20 @@ class MainActivity : ComponentActivity() {
         val history = previewLibrary?.takeIf { page == TvShellPage.HISTORY && previewCatalogEnabled }
         shelf.visibility = if (page == TvShellPage.LIBRARY || history != null) View.VISIBLE else View.GONE
         syncProviderDraftEntry()
+        syncServerEntry(page)
         when (page) {
             TvShellPage.SETTINGS -> status.setText(settingsStatus)
             TvShellPage.LIBRARY -> status.setText(libraryMessage)
             TvShellPage.FAVORITES -> previewLibrary?.takeIf { previewCatalogEnabled }?.let(::openFavorites)
-                ?: status.setText(R.string.native_unavailable)
-            TvShellPage.HISTORY -> if (history != null) openHistory(history) else status.setText(R.string.native_unavailable)
+                ?: status.setText(R.string.engine_entry_hint)
+            TvShellPage.HISTORY -> if (history != null) openHistory(history) else status.setText(R.string.engine_entry_hint)
             TvShellPage.DOWNLOADS -> if (!offlineDownloads.show(tabs.getValue(page), status)) {
-                status.setText(R.string.native_unavailable)
+                status.setText(R.string.engine_entry_hint)
             }
             TvShellPage.HOME -> status.setText(R.string.instructions)
             TvShellPage.SEARCH -> if (!previewCatalogEnabled || previewLibrary == null ||
                 !catalogSearch.show(tabs.getValue(page), status)) {
-                status.setText(R.string.native_unavailable)
+                status.setText(R.string.engine_entry_hint)
             }
         }
     }
@@ -412,10 +424,10 @@ class MainActivity : ComponentActivity() {
                 readOnlyOpener != null -> readOnlyFocus
                 else -> libraryFocus
             }?.requestFocus()
-            TvShellPage.HISTORY -> previewFocus?.requestFocus()
-            TvShellPage.FAVORITES -> favoriteShelf?.focusContent()
-            TvShellPage.DOWNLOADS -> offlineDownloads.focus()
-            TvShellPage.SEARCH -> catalogSearch.focus()
+            TvShellPage.HISTORY -> (previewFocus ?: serverEntry.takeIf { it.isShown })?.requestFocus()
+            TvShellPage.FAVORITES -> favoriteShelf?.focusContent() ?: serverEntry.takeIf { it.isShown }?.requestFocus()
+            TvShellPage.DOWNLOADS -> if (offlineDownloads.available) offlineDownloads.focus() else serverEntry.requestFocus()
+            TvShellPage.SEARCH -> if (engineMode(page) != null) serverEntry.requestFocus() else catalogSearch.focus()
         }
     }
 
@@ -500,6 +512,52 @@ class MainActivity : ComponentActivity() {
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
         ))
         syncProviderDraftEntry()
+        serverEntry = catalogButton(R.id.engine_entry, getString(R.string.engine_entry_servers)).apply {
+            visibility = View.GONE
+            setOnClickListener { engineMode(selection)?.let(::openServers) }
+        }
+        content.addView(serverEntry, content.indexOfChild(findViewById(R.id.home_actions)) + 1, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+        ))
+    }
+
+    /** What the media-server page does for a tab; null where the tab has no server side (or a fixture owns it). */
+    private fun engineMode(page: TvShellPage): EngineTvActivity.Tab? {
+        if (catalogPortal != null) return null
+        val fixture = previewCatalogEnabled && previewLibrary != null
+        return when (page) {
+            TvShellPage.HOME -> EngineTvActivity.Tab.HOME
+            TvShellPage.LIBRARY -> EngineTvActivity.Tab.LIBRARY
+            TvShellPage.HISTORY -> EngineTvActivity.Tab.HISTORY.takeUnless { fixture }
+            TvShellPage.FAVORITES -> EngineTvActivity.Tab.FAVORITES.takeUnless { fixture }
+            TvShellPage.SEARCH -> EngineTvActivity.Tab.SEARCH.takeUnless { fixture }
+            TvShellPage.SETTINGS -> EngineTvActivity.Tab.SETTINGS
+            // The Debug fixture owns the page when it is there.
+            TvShellPage.DOWNLOADS -> EngineTvActivity.Tab.DOWNLOADS.takeUnless { offlineDownloads.available }
+        }
+    }
+
+    private fun syncServerEntry(page: TvShellPage) {
+        val mode = engineMode(page)
+        serverEntry.visibility = if (mode == null || (page == TvShellPage.LIBRARY && previewCatalogOpen)) View.GONE else View.VISIBLE
+        serverEntry.setText(when (mode) {
+            EngineTvActivity.Tab.HISTORY -> R.string.engine_entry_history
+            EngineTvActivity.Tab.FAVORITES -> R.string.engine_entry_favorites
+            EngineTvActivity.Tab.SEARCH -> R.string.engine_entry_search
+            EngineTvActivity.Tab.SETTINGS -> R.string.engine_entry_settings
+            EngineTvActivity.Tab.HOME -> R.string.engine_entry_home
+            EngineTvActivity.Tab.DOWNLOADS -> R.string.engine_entry_downloads
+            else -> R.string.engine_entry_servers
+        })
+    }
+
+    private fun openServers(mode: EngineTvActivity.Tab) {
+        try {
+            // The media-server pages in the stable TV look; sign-in, forms and playback open from there.
+            startActivity(Intent(this, EngineTvActivity::class.java).putExtra(EngineTvActivity.PAGE, mode.name))
+        } catch (_: RuntimeException) {
+            status.setText(R.string.native_unavailable)
+        }
     }
 
     private fun restoreCatalogOpener() {
@@ -1250,6 +1308,9 @@ class MainActivity : ComponentActivity() {
 }
 
 internal const val VIDEO_URI = "com.viora.nativeplayer.tv.VIDEO_URI"
+
+/** The stable Flutter app's application ID, which the takeover build (-Pviora.stableIdentity) carries. */
+internal const val STABLE_PACKAGE = "com.viora.viora"
 
 internal const val PREVIEW_STOP_POSITION_MS = "viora.debug.preview_stop_position_ms"
 

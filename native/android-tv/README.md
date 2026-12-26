@@ -18,6 +18,20 @@ adb install -r "$apk"
 adb shell am start -n com.viora.nativeplayer.tv/.MainActivity
 ```
 
+## 媒体服务器（Rust 引擎）
+
+主界面的「资源库」页上方有「媒体服务器」按钮（首页也有），「观看记录」「收藏」「搜索」三页各有对应按钮，都打开同一个媒体服务器页，由 `native/engine` 的 Rust 引擎联网：选择 Emby、Jellyfin、飞牛影视或 Plex，填地址、用户名和密码，登录后左侧列出媒体库，右侧列出所选媒体库的全部影片；选剧集进入分集列表，选影片或单集用 Media3 从上次位置播放，引擎每 10 秒向服务器汇报进度，返回键停止。有多个版本时先选版本；外挂文本字幕交给 Media3，播放中用控制栏的字幕按钮切换；电视解不了视频或全部音轨时自动改由服务器转码（H.264/AAC 立体声 HLS；Emby、Jellyfin、Plex，飞牛暂不支持）。Plex 填服务器地址后可用 plex.tv/link 登录码登录，也可填 plex.tv 用户名和密码。「WebDAV 同步」用和稳定版相同的云端文件同步服务器和全部设置（反代、播放 UA、TMDB、弹幕、在线字幕、WebDAV、片头片尾、外部评分；含密码和 Key，设了口令就加密，只报告真正变了的部分）；「已保存的服务器」列出本机和同步过来的服务器，选一个就填好表单。服务器密码、登录会话、WebDAV 密码和口令、弹幕服务器地址（含 token）用 Android Keystore 里不可导出的 AES-256-GCM 密钥加密，密文放在应用私有目录；重启后先用保存的会话登录（不发送密码），会话失效再用保存的密码，「忘记保存的密码」可清除。引擎的 SQLite 里仍然没有任何密码。播放开始后由引擎查片头片尾（服务器标记、TheIntroDB、IntroDB、章节名），进入片头、前情提要、片尾或预告时右下角出现「跳过片头」等按钮，按确定跳过；查询不拖慢起播，结果缓存在本机。「弹幕」里填自己的弹幕服务器（danmu_api，https://域名/token，一行一个，最多 3 个）并可测试；播放时引擎找到这一集的弹幕后叠在画面上（滚动、顶部、底部，半屏、9 秒走完一屏，在控制栏下面），按剧和季记住的时间偏移会生效。正式构建内置弹弹play 时也可勾选使用。弹幕层只经过编译和 JVM 测试里的数据检查，还没在电视上看过效果。网络安全配置允许明文 HTTP（家用服务器常是 http://192.168.x.x）。2026-12 起 Release 也包含引擎和这个页面，申请联网权限；`scripts/native/verify_tv_release.py` 改为要求每个 ABI 都带 `libviora_engine.so`，仍拒绝 Debug 代码、测试入口和 usesCleartextTraffic。
+
+首页 = 继续观看、最新入库，加上 TMDB 本周热门 / 正在热映 / 正在播出的剧（有自己的或内置 TMDB Key 时），每部标出这台服务器上有没有，有就直接播。播放中按遥控器的菜单键（或字幕键）搜在线字幕（OpenSubtitles、射手网，账号在「设置」里填），选一个就下载并切换。「设置」页打开同一个页面的设置：反代、播放 UA、TMDB、在线字幕账号、外部评分 Key、儿童模式（4 位 PIN）、弹幕、WebDAV。观看记录 = 服务器的「继续观看」加最近播放；收藏 = 服务器收藏；搜索走引擎的本地索引（支持拼音和首字母），每次打开后第一次搜索先增量更新索引。
+
+构建前另需执行（与上面的 NDK 路径相同；需要联网下载 crates）：
+
+```sh
+scripts/native/build-tv-engine.sh "$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64"
+```
+
+它为三个 ABI 生成 `libviora_engine.so`、从库里生成 Kotlin 绑定，并构建宿主库供 `EngineBrowserTest`（环回 Jellyfin 服务器）使用。
+
 ## HTTPS 探测的合成验收（仅 Debug，无界面入口）
 
 `HttpsProviderTest` 在 Linux 上随 `:app:testDebugUnitTest` 运行，另需系统 `cc` 和完整 JDK（含 `keytool`、JNI 头文件）。其他宿主跳过这一组，CI 必须完整执行。Gradle 自动将 TV 使用的数组桥接代码与上面的宿主 Rust 库链接；宿主桥不打入 APK。测试只绑定 `127.0.0.1` 的临时端口，运行时生成一次性证书，不修改系统信任、主机名校验或应用权限。

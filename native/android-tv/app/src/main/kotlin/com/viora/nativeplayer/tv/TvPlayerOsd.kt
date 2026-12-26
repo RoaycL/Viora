@@ -1,0 +1,488 @@
+package com.viora.nativeplayer.tv
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Shader
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/** White words straight on the picture. */
+private fun TextView.onPicture(blur: Float = 10f) = apply { setShadowLayer(blur, 0f, 0f, 0x99000000.toInt()) }
+private fun TextView.even() = apply { fontFeatureSettings = "tnum" }
+
+/** 圆形图标按钮: clear, white while focused. */
+internal class OsdIcon(context: Context, icon: Icon?, name: String, size: Int = 64, private val iconSize: Int = 32, onPress: () -> Unit) :
+    FocusBox(context, size / 2f, zoom = 1.06f, ring = false) {
+    private val glyph = if (icon == null) DanmakuGlyph(context) else ImageView(context).apply { setImageDrawable(IconDrawable(icon, Tv.WHITE)) }
+
+    init {
+        glows = false
+        contentDescription = name
+        layoutParams = linear(size, size, start = 4, end = 4)
+        addView(glyph, frame(if (icon == null) 34 else iconSize, if (icon == null) 34 else iconSize, Gravity.CENTER))
+        onOpen = onPress
+        paint = { repaint() }
+    }
+
+    private fun repaint() {
+        background = if (isFocused) Tv.round(Tv.WHITE, radius) else null
+        val ink = if (isFocused) Tv.INK else if (isEnabled) Tv.WHITE else Tv.TEXT3
+        if (glyph is DanmakuGlyph) glyph.ink = ink else (glyph as ImageView).tint(ink)
+    }
+
+    override fun setEnabled(enabled: Boolean) {
+        super.setEnabled(enabled)
+        repaint()
+    }
+
+    fun set(icon: Icon, name: String) {
+        contentDescription = name
+        (glyph as? ImageView)?.setImageDrawable(IconDrawable(icon, if (isFocused) Tv.INK else Tv.WHITE))
+    }
+
+    fun danmaku(on: Boolean) {
+        contentDescription = if (on) "弹幕设置（弹幕：开）" else "弹幕设置（弹幕：关）"
+        (glyph as? DanmakuGlyph)?.on = on
+    }
+}
+
+/** 「弹」 in a ring, crossed out while there is none. */
+private class DanmakuGlyph(context: Context) : View(context) {
+    var on = false
+        set(value) { field = value; invalidate() }
+    var ink = Tv.WHITE
+        set(value) { field = value; invalidate() }
+    private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeWidth = 2f; strokeCap = Paint.Cap.ROUND }
+    private val word = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 14f; textAlign = Paint.Align.CENTER; typeface = Tv.BOLD }
+
+    override fun onDraw(canvas: Canvas) {
+        val x = width / 2f
+        val y = height / 2f
+        line.color = ink
+        line.style = Paint.Style.STROKE
+        line.strokeWidth = 2f
+        canvas.drawCircle(x, y, 12f, line)
+        word.color = ink
+        canvas.drawText("弹", x, y - (word.ascent() + word.descent()) / 2, word)
+        if (on) return
+        line.strokeWidth = 4f
+        line.color = if (ink == Tv.INK) Tv.WHITE else Tv.INK
+        canvas.drawLine(x - 12, y + 12, x + 12, y - 12, line)
+        line.strokeWidth = 2.6f
+        line.color = ink
+        canvas.drawLine(x - 12, y + 12, x + 12, y - 12, line)
+    }
+}
+
+/** 文字按钮: 4K, 选集, 倍速, and the group tabs of a panel. */
+internal class OsdText(context: Context, label: String, private val chosen: Boolean = false, onPress: () -> Unit) : FocusBox(context, 10f, zoom = 1.04f, ring = false) {
+    private val words = context.text(26, face = Tv.MEDIUM, value = label)
+
+    init {
+        glows = false
+        contentDescription = label
+        layoutParams = linear(start = 8)
+        words.setPadding(22, 12, 22, 12)
+        addView(words)
+        onOpen = onPress
+        paint = { focused ->
+            background = if (focused) Tv.round(Tv.WHITE, radius) else if (chosen) Tv.round(0x33FFFFFF, radius) else null
+            words.setTextColor(if (focused) Tv.INK else Tv.WHITE)
+            if (focused) words.setShadowLayer(0f, 0f, 0f, 0) else words.onPicture()
+        }
+    }
+
+    fun label(value: String) {
+        if (words.text.toString() == value) return
+        words.text = value
+        contentDescription = value
+    }
+}
+
+/** ← → go through the buttons in order, however far apart they are, and stop at the ends. */
+internal class OsdRow(context: Context) : LinearLayout(context) {
+    init {
+        gravity = Gravity.CENTER_VERTICAL
+        clipChildren = false
+        clipToPadding = false
+    }
+
+    override fun focusSearch(focused: View, direction: Int): View? {
+        if (direction != FOCUS_LEFT && direction != FOCUS_RIGHT) return super.focusSearch(focused, direction)
+        val all = (0 until childCount).map(::getChildAt).filter { it.isFocusable && it.visibility == VISIBLE }
+        return all.getOrNull(all.indexOf(focused) + if (direction == FOCUS_RIGHT) 1 else -1) ?: focused
+    }
+}
+
+/** 进度条: played, buffered and where 片头 / 片尾 begin and end. Only shows; ← → on the picture seek. */
+private class SeekLine(context: Context) : View(context) {
+    private var at = 0f
+    private var ahead = 0f
+    private var marks = floatArrayOf()
+    private val brush = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rect = RectF()
+
+    fun show(position: Long, duration: Long, buffered: Long) {
+        val to = if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
+        val far = if (duration > 0) (buffered.toFloat() / duration).coerceIn(0f, 1f) else 0f
+        // A film moves the line less than a pixel a second: nothing to draw then.
+        if (kotlin.math.abs(to - at) * width < 0.5f && kotlin.math.abs(far - ahead) * width < 0.5f) return
+        at = to
+        ahead = far
+        invalidate()
+    }
+
+    fun mark(places: FloatArray) {
+        marks = places
+        invalidate()
+    }
+
+    private fun bar(canvas: Canvas, to: Float, color: Int) {
+        rect.set(0f, height / 2f - 3, width * to, height / 2f + 3)
+        brush.color = color
+        canvas.drawRoundRect(rect, 3f, 3f, brush)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        bar(canvas, 1f, 0x33FFFFFF)
+        bar(canvas, ahead, 0x59FFFFFF)
+        bar(canvas, at, Tv.WHITE)
+        brush.color = Tv.INK
+        for (m in marks) canvas.drawRect(width * m - 1.5f, height / 2f - 3, width * m + 1.5f, height / 2f + 3, brush)
+    }
+}
+
+/**
+ * The controls over the picture (lib/features/player/player_osd.dart), on the 1920 × 1080 canvas.
+ * There is no glass under the bottom ones: the user does not want it, it is in the way of the subtitles.
+ */
+@SuppressLint("ViewConstructor")
+internal class PlayerOsd(context: Context, private val on: Actions) : FrameLayout(context) {
+    interface Actions {
+        fun danmakuMenu(from: View)
+        fun danmakuToggle()
+        fun audioMenu(from: View)
+        fun subtitleMenu(from: View)
+        fun moreMenu(from: View?)
+        fun rateMenu(from: View)
+        fun playPause()
+        fun next()
+        fun sources()
+        fun episodes()
+    }
+
+    private val title = context.text(32, face = Tv.MEDIUM).onPicture(12f)
+    private val status = context.text(22, 0xD9FFFFFF.toInt()).onPicture().even()
+    private val clock = context.text(22, 0xD9FFFFFF.toInt()).onPicture().even()
+    private val position = context.text(24, face = Tv.MEDIUM, value = "00:00").onPicture().even()
+    private val duration = context.text(24, face = Tv.MEDIUM, value = "00:00").onPicture().even().apply { gravity = Gravity.END }
+    private val line = SeekLine(context)
+    val danmaku: OsdIcon = OsdIcon(context, null, "弹幕设置") { on.danmakuMenu(danmaku) }.apply { onMenu = { on.danmakuToggle() } }
+    private val audio: OsdIcon = OsdIcon(context, Icon.GRAPHIC_EQ, "音轨", iconSize = 32) { on.audioMenu(audio) }
+    val subtitle: OsdIcon = OsdIcon(context, Icon.SUBTITLES_OUTLINED, "字幕", iconSize = 30) { on.subtitleMenu(subtitle) }
+    private val more: OsdIcon = OsdIcon(context, Icon.MORE_HORIZ, "更多", iconSize = 34) { on.moreMenu(more) }
+    val play = OsdIcon(context, Icon.PAUSE, "暂停", 76, 50) { on.playPause() }
+    private val next = OsdIcon(context, Icon.SKIP_NEXT, "下一集", iconSize = 40) { on.next() }
+    private val quality = OsdText(context, "资源") { on.sources() }
+    private val episodes = OsdText(context, "选集") { on.episodes() }
+    private val rate: OsdText = OsdText(context, "倍速") { on.rateMenu(rate) }
+    private val tools = OsdRow(context)
+    private val buttons = OsdRow(context)
+    private val below = FrameLayout(context).apply { clipChildren = false; clipToPadding = false }
+    private val column = context.column()
+    private val shade = Paint()
+    private val time = SimpleDateFormat("HH:mm", Locale.ROOT)
+    var panel: View? = null
+        private set
+    var shown = true
+        private set
+
+    init {
+        setWillNotDraw(false)
+        clipChildren = false
+        clipToPadding = false
+        for (v in listOf(danmaku, audio, subtitle, more)) tools.addView(v)
+        addView(context.row {
+            addView(title, linear(0, WRAP, weight = 1f))
+            addView(status, linear(start = 24))
+            addView(tools, linear(start = 24))
+            addView(clock, linear(start = 20))
+        }, frame(FILL, WRAP, Gravity.TOP, Tv.SAFE, 54, Tv.SAFE))
+
+        for (v in listOf(play, next)) buttons.addView(v)
+        buttons.addView(View(context), linear(0, 1, weight = 1f))
+        for (v in listOf(quality, episodes, rate)) buttons.addView(v)
+        below.addView(buttons, frame(FILL, 76))
+        column.addView(context.row {
+            addView(position, linear(120))
+            addView(line, linear(0, 44, weight = 1f))
+            addView(duration, linear(120))
+        }, linear(FILL, 44))
+        column.addView(below, linear(FILL, top = 14))
+        addView(column, frame(FILL, WRAP, Gravity.BOTTOM, Tv.SAFE, 0, Tv.SAFE, 42))
+        tick()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) = darken()
+
+    private fun darken() {
+        if (height == 0) return
+        shade.shader = LinearGradient(0f, 0f, 0f, height.toFloat(), intArrayOf(0xB3000000.toInt(), 0, 0, 0x80000000.toInt()),
+            floatArrayOf(0f, 0.2f, if (panel == null) 0.62f else 0.4f, 1f), Shader.TileMode.CLAMP)
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) = canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), shade)
+
+    /** How much of the height the bottom controls cover, with a little air. */
+    val covered: Float
+        get() = if (!shown || height == 0) 0f else ((if (panel == null) 176f else 100f + (panel?.layoutParams?.height ?: 0)) / Tv.H + 0.015f)
+
+    fun show(on: Boolean) {
+        if (shown == on) return
+        shown = on
+        descendantFocusability = if (on) ViewGroup.FOCUS_AFTER_DESCENDANTS else ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        animate().cancel()
+        if (on) {
+            visibility = VISIBLE
+            tick()
+        }
+        if (!FocusBox.animations) {
+            alpha = if (on) 1f else 0f
+            if (!on) visibility = INVISIBLE
+            return
+        }
+        // Hidden controls are not drawn at all: over a playing film every frame counts on a weak box.
+        animate().alpha(if (on) 1f else 0f).setDuration(Tv.SCROLL_MS).withEndAction { if (!shown) visibility = INVISIBLE }.start()
+    }
+
+    fun tick() { clock.text = time.format(Date()) }
+
+    fun title(value: String) { title.text = value }
+
+    fun status(value: String) { if (status.text.toString() != value) status.text = value }
+
+    fun times(at: Long, length: Long, buffered: Long) {
+        val now = PlayerRules.clock(at)
+        if (position.text.toString() != now) position.text = now
+        val whole = PlayerRules.clock(length)
+        if (duration.text.toString() != whole) duration.text = whole
+        line.show(at, length, buffered)
+    }
+
+    fun marks(places: List<Float>) = line.mark(places.toFloatArray())
+
+    fun playing(on: Boolean) = play.set(if (on) Icon.PAUSE else Icon.PLAY_ARROW, if (on) "暂停" else "播放")
+
+    /** What there is to press for this title. */
+    fun title(quality: String?, episode: Boolean, hasNext: Boolean) {
+        this.quality.visibility = if (quality == null) GONE else VISIBLE
+        quality?.let(this.quality::label)
+        next.visibility = if (episode) VISIBLE else GONE
+        episodes.visibility = if (episode) VISIBLE else GONE
+        next.isEnabled = hasNext
+    }
+
+    fun rate(value: Float) = rate.label(if (value == 1f) "倍速" else PlayerRules.rate(value) + "x")
+
+    /** 播放资源 or 选集 in the buttons' place; null brings the buttons back. */
+    fun panel(view: View?, height: Int = 0) {
+        panel?.let(below::removeView)
+        panel = view
+        buttons.visibility = if (view == null) VISIBLE else GONE
+        if (view != null) below.addView(view, frame(FILL, height))
+        darken()
+    }
+}
+
+// ---- what lies on the picture beside the controls ----
+
+/** 「跳过片头」 / 「下一集」: OK presses it wherever the focus is. */
+internal class SkipPill(context: Context, label: String, icon: Icon, private val total: Int = 0) : LinearLayout(context) {
+    private val number = context.text(18, Tv.INK, Tv.BOLD)
+    private var left = total
+
+    init {
+        gravity = Gravity.CENTER_VERTICAL
+        background = Tv.round(Tv.WHITE, 40f)
+        elevation = 12f
+        if (total > 0) {
+            setPadding(18, 12, 24, 12)
+            addView(object : FrameLayout(context) {
+                private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 3f }
+                private val rect = RectF(2f, 2f, 38f, 38f)
+                init { setWillNotDraw(false); addView(number, frame(gravity = Gravity.CENTER)) }
+                override fun onDraw(canvas: Canvas) {
+                    ring.color = 0x260B0C10
+                    canvas.drawOval(rect, ring)
+                    ring.color = Tv.INK
+                    canvas.drawArc(rect, -90f, 360f * left / total, false, ring)
+                }
+            }, linear(40, 40, end = 12))
+        } else setPadding(30, 16, 22, 16)
+        addView(context.text(26, Tv.INK, Tv.BOLD, value = label))
+        addView(context.icon(icon, 30, Tv.INK), linear(30, 30, start = 8))
+        addView(context.text(16, 0xA60B0C10.toInt(), Tv.BOLD, value = "OK").apply {
+            setPadding(10, 2, 10, 2)
+            background = Tv.round(0, 6f, 1, 0x590B0C10)
+        }, linear(start = 14))
+        contentDescription = label
+        count(total)
+    }
+
+    fun count(seconds: Int) {
+        left = seconds
+        number.text = "$seconds"
+        if (childCount > 0) getChildAt(0).invalidate()
+    }
+}
+
+/** 媒体信息: names at the left, what is so at the right. */
+internal class InfoPanel(context: Context) : LinearLayout(context) {
+    private val rows = context.column()
+    private var drawn = emptyList<Pair<String, String>>()
+
+    init {
+        orientation = VERTICAL
+        setPadding(28, 28, 28, 28)
+        background = Tv.round(0xD914161E.toInt(), 24f, 1, Tv.LINE)
+        addView(context.text(28, face = Tv.BOLD, value = "媒体信息"))
+        addView(rows, linear(FILL, top = 16))
+    }
+
+    fun show(list: List<Pair<String, String>>) {
+        if (list.map { it.first } != drawn.map { it.first }) {
+            rows.removeAllViews()
+            for ((name, _) in list) rows.addView(context.row {
+                gravity = Gravity.TOP
+                addView(context.text(18, Tv.TEXT3, value = name), linear(130))
+                addView(context.text(18, lines = 3), linear(0, WRAP, weight = 1f))
+            }, linear(FILL, bottom = 8))
+        }
+        list.forEachIndexed { i, (_, value) -> ((rows.getChildAt(i) as ViewGroup).getChildAt(1) as TextView).let { if (it.text.toString() != value) it.text = value } }
+        drawn = list
+    }
+}
+
+// ---- menus that open beside their button (lib/ui/panels/context_menu.dart, anchored) ----
+
+/** One line; with [items] it opens another menu beside it, and coming back shows the new values. [stay]: to be pressed again and again. */
+internal class PlayItem(
+    val label: String, val icon: Icon, val detail: String? = null, val title: String = "", val stay: Boolean = false,
+    val items: (() -> List<PlayItem>)? = null, val run: () -> Unit = {},
+)
+
+/** Opens menus on [stage]: at the button that was pressed, or from the right edge when the menu key opened it. */
+internal class PlayMenus(private val stage: Stage) {
+    private val app get() = stage.activity
+
+    fun open(title: String, from: View?, start: Int = 0, items: () -> List<PlayItem>) = show(title, items, from, null, 0, start)
+
+    private fun show(title: String, items: () -> List<PlayItem>, button: View?, line: View?, depth: Int, start: Int) {
+        val side = button == null && line == null || depth > 0 && line?.tag == SIDE
+        val list = app.column()
+        val sheet = app.column {
+            isClickable = true
+            if (side) {
+                setPadding(32, 36, 32, 28)
+                background = Tv.round(Tv.PANEL_DARK, 24f, 1, Tv.LINE)
+                addView(app.text(32, face = Tv.BOLD, value = title), linear(FILL, bottom = 12))
+            } else {
+                setPadding(10, 10, 10, 10)
+                background = Tv.round(0xF016181F.toInt(), 16f, 1, 0x1FFFFFFF)
+                if (title.isNotEmpty()) addView(app.text(18, Tv.TEXT3, value = title), linear(FILL, start = 12, top = 8, end = 12, bottom = 6))
+            }
+            addView(LimitedScroll(app, if (side) 880 else 900).apply { if (!side) setPadding(0, 0, 0, 0); addView(list) }, linear(FILL))
+        }
+        lateinit var fill: (Int) -> Unit
+        fill = { focus ->
+            list.removeAllViews()
+            items().forEachIndexed { i, item ->
+                val row = Row(app, item, side)
+                row.tag = if (side) SIDE else null
+                row.onOpen = {
+                    if (item.stay) {
+                        item.run()
+                        fill(i)
+                    } else if (item.items == null) {
+                        stage.close(sheet)
+                        item.run()
+                    } else show(item.title.ifEmpty { item.label }, item.items, null, row, depth + 1, 0)
+                }
+                list.addView(row, linear(FILL, if (side) (if (item.detail == null) 68 else 88) else if (item.detail == null) 50 else 64, top = if (side && i > 0) 10 else 0))
+            }
+            list.getChildAt(focus.coerceIn(0, (list.childCount - 1).coerceAtLeast(0)))?.requestFocus()
+        }
+        fill(0)
+        // Shown again after a menu that was opened from here: with the values as they are now.
+        stage.onUncovered(sheet) { fill(list.indexOfChild(list.focusedChild).coerceAtLeast(0)) }
+        val wide = if (side) 560 else 380
+        sheet.measure(View.MeasureSpec.makeMeasureSpec(wide, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(Tv.H - 32, View.MeasureSpec.AT_MOST))
+        val high = sheet.measuredHeight
+        val at = when {
+            side -> frame(wide, WRAP, Gravity.END or Gravity.CENTER_VERTICAL, right = 32 + depth * 584)
+            line != null -> spot(line).let { r ->
+                val left = if (r.right + 6 + wide > Tv.W - 16) r.left - 16 - wide else r.right + 6
+                frame(wide, WRAP, left = left.coerceIn(16, Tv.W - wide - 16), top = (r.top - 10).coerceIn(16, (Tv.H - high - 16).coerceAtLeast(16)))
+            }
+            else -> spot(button!!).let { r ->
+                val left = if (r.left + wide > Tv.W - 16) r.right - wide else r.left
+                val under = r.bottom + 10
+                val top = if (under + high > Tv.H - 16 && r.top - 10 - high >= 16) r.top - 10 - high else under
+                frame(wide, WRAP, left = left.coerceIn(16, Tv.W - wide - 16), top = top.coerceIn(16, (Tv.H - high - 16).coerceAtLeast(16)))
+            }
+        }
+        stage.open(sheet, at, if (side && depth == 0) 0x6607080B else 0) { list.getChildAt(start.coerceIn(0, (list.childCount - 1).coerceAtLeast(0))) }
+    }
+
+    /** Where a view is on the canvas, without its growth while focused. */
+    private fun spot(view: View): android.graphics.Rect {
+        val r = android.graphics.Rect(0, 0, view.width, view.height)
+        stage.canvas.offsetDescendantRectToMyCoords(view, r)
+        return r
+    }
+
+    private class Row(context: Context, item: PlayItem, big: Boolean) : FocusBox(context, if (big) 14f else 10f, zoom = if (big) 1.02f else 1f, ring = false) {
+        init {
+            glows = false
+            contentDescription = listOfNotNull(item.label, item.detail).joinToString("，")
+            val glyph = context.icon(item.icon, if (big) 26 else 22, if (big) Tv.WHITE else 0xE6FFFFFF.toInt())
+            val name = context.text(if (big) 22 else 20, value = item.label)
+            val detail = item.detail?.let { context.text(if (big) 17 else 15, 0x99FFFFFF.toInt(), value = it) }
+            val more = if (item.items == null) null else context.icon(Icon.CHEVRON_RIGHT, if (big) 28 else 22, 0x80FFFFFF.toInt())
+            addView(context.row {
+                setPadding(if (big) 20 else 12, 0, if (big) 20 else 12, 0)
+                addView(glyph)
+                addView(context.column {
+                    addView(name)
+                    detail?.let { addView(it, linear(top = 2)) }
+                }, linear(0, WRAP, start = if (big) 16 else 12, weight = 1f))
+                more?.let { addView(it) }
+            }, FILL, FILL)
+            paint = { focused ->
+                background = Tv.round(if (big) (if (focused) Tv.WHITE else 0x0DFFFFFF) else if (focused) 0x1FFFFFFF else 0, radius)
+                if (big) {
+                    val ink = if (focused) Tv.INK else Tv.WHITE
+                    name.setTextColor(ink)
+                    glyph.tint(ink)
+                    more?.tint(if (focused) Tv.INK else 0x99FFFFFF.toInt())
+                    detail?.setTextColor(if (focused) 0x990B0C10.toInt() else 0x99FFFFFF.toInt())
+                }
+            }
+        }
+    }
+
+    private companion object { const val SIDE = "side" }
+}

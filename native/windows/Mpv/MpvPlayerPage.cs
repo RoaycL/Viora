@@ -1,0 +1,1429 @@
+#if VIORA_ENGINE
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Input;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
+using uniffi.viora_engine;
+using Viora.WinUI.EngineTrial;
+using Windows.Foundation;
+
+namespace Viora.WinUI.Mpv;
+
+/// <summary>What the page needs from the window it plays in.</summary>
+/// <param name="Frame">(caption buttons shown, small window): the window's own chrome follows the player.</param>
+internal sealed record PlayerHost(AppWindow Window, IntPtr Handle, Func<double> SeekSeconds, Action<bool, bool> Frame, Action Closed);
+
+/// <summary>
+/// A media-server title on libmpv (the stable app's Windows player engine), inside the main
+/// window, with the stable player's controls (lib/features/player): laid out on its 2240-wide
+/// design canvas and scaled with the window. Menus are in MpvPlayerPage.Menus.cs, keys and the
+/// small window in MpvPlayerPage.Input.cs. The engine side comes in as a <see cref="ServerStream"/>.
+/// </summary>
+internal sealed partial class MpvPlayerPage : Grid
+{
+    private const double OsdSeconds = 5, SkipButtonSeconds = 3;
+    private const int CountdownSeconds = 3;
+
+    /// <summary>libmpv and ANGLE ship next to the app (CI copies media_kit's builds there).</summary>
+    public static bool Available =>
+        Environment.GetEnvironmentVariable("VIORA_SYSTEM_PLAYER") != "1" &&
+        new[] { "libmpv-2.dll", "libEGL.dll", "libGLESv2.dll" }.All(f => File.Exists(System.IO.Path.Combine(AppContext.BaseDirectory, f)));
+
+    private readonly PlayerHost _host;
+    private readonly EngineTrialSession _engine;
+    private readonly PlayerPreferences _prefs;
+
+    // The picture fills the window; everything else sits on the design canvas over it.
+    private readonly SwapChainPanel _video = new();
+    private readonly DanmakuLayer _danmaku = new() { IsHitTestVisible = false, DesignWidth = ShellLayout.Width };
+    private readonly Grid _hit = new() { Background = PlayerUi.Brush(0) };
+    private readonly Canvas _stage = new();
+    private readonly Grid _design = new();
+    private readonly ScaleTransform _scale = new();
+
+    private readonly Grid _osd = new() { OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(250) } };
+    private readonly GradientStop _shadeStop = new() { Color = PlayerUi.Argb(0), Offset = 0.62 };
+    private readonly TextBlock _title = PlayerUi.Text(32, bold: true);
+    private readonly TextBlock _download = PlayerUi.Text(22, color: 0xD9FFFFFF, tabular: true);
+    private readonly TextBlock _clock = PlayerUi.Text(22, color: 0xD9FFFFFF, tabular: true);
+    private readonly TextBlock _positionText = PlayerUi.Text(24, bold: true, tabular: true);
+    private readonly TextBlock _durationText = PlayerUi.Text(24, bold: true, tabular: true);
+    private readonly PlayerSeekBar _seekBar = new();
+    private readonly PlayerSlider _volumeSlider = new(120, 40, 5, 14);
+    private readonly TextBlock _qualityText = PlayerUi.ButtonLabel("资源");
+    private readonly TextBlock _rateText = PlayerUi.ButtonLabel("倍速");
+    private readonly PlayerUi.IconButton _danmakuButton, _fullButton, _audioButton, _subtitleButton, _moreButton, _playButton, _nextButton, _muteButton;
+    private readonly Button _qualityButton, _episodesButton, _rateButton;
+    private readonly Grid _row = new() { Height = 76 };
+    private readonly Border _panelHost = new() { Visibility = Visibility.Collapsed };
+    private Border _bar = null!;
+
+    private readonly ProgressRing _ring = new()
+    {
+        Width = 72, Height = 72, Foreground = PlayerUi.Brush(0xFFFFFFFF), IsHitTestVisible = false,
+        HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+    };
+    private readonly TextBlock _seekText = PlayerUi.Text(44, bold: true, tabular: true);
+    private readonly Border _seekGlass;
+    private readonly PreviewThumb _seekThumb = new(400);
+    private PlayerPreview? _preview;
+    /// <summary>What <see cref="LoadExtras"/> last asked for: one file on one server.</summary>
+    private string? _extrasOf;
+    private List<(double Start, string Name)> _chapters = [];
+    private readonly Grid _skipHost = new() { HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom };
+    private readonly Border _info;
+    private readonly StackPanel _infoRows = new() { Spacing = 8, Margin = new Thickness(0, 16, 0, 0) };
+    private readonly Border _error;
+    private readonly TextBlock _errorText = PlayerUi.Text(22, color: 0xFFFF6B6B);
+    private readonly Border _toast;
+    private readonly TextBlock _toastText = PlayerUi.Text(20);
+    private readonly PlayerMenu _menu = new();
+    private PlayerAdjuster? _adjuster;
+
+    private readonly DispatcherQueueTimer _tick, _report, _toastTimer, _seekTimer, _countdownTimer, _volumeTimer;
+
+    private MpvPlayer? _mpv;
+    private MpvRenderer? _renderer;
+    private ServerStream? _stream;
+    private PlayerContext? _context;
+    private bool _transcoded, _closed, _switching, _finished;
+    private double _positionS, _durationS, _cacheS, _rate = 1;
+    private bool _paused, _buffering, _loaded;
+    private double? _pendingSeek;
+    private double _volume;
+    private bool _muted;
+
+    private bool _osdShown = true, _hoverControls;
+    private DateTime _osdUntil = DateTime.UtcNow.AddSeconds(OsdSeconds);
+    private DateTime _slowTick;
+    private PlayerPanel? _panel;
+
+    private DanmakuTrack? _danmakuTrack;
+    private bool _danmakuLoading;
+    private string? _danmakuError;
+
+    private IReadOnlyList<SkipSegment> _found = [], _segments = [];
+    private bool _segmentsAsked;
+    private ManualMark _mark = new();
+    private readonly HashSet<(SegmentType, long, long)> _handled = [];
+    private SkipAction? _skip;
+    private DateTime _skipSince;
+    private int? _countdown;
+    private bool _sleepStopped;
+
+    private Task<MediaItem[]>? _episodes;
+    private string? _episodesOf;
+    private MediaItem? _next, _previous;
+    private Task<IReadOnlyList<PlayerSource>>? _elsewhere;
+
+    public MpvPlayerPage(PlayerHost host, EngineTrialSession engine)
+    {
+        _host = host;
+        _engine = engine;
+        _prefs = engine.Player;
+        (_volume, _muted) = (_prefs.Volume, _prefs.Muted);
+
+        _danmakuButton = new("", "弹幕设置（弹幕：关）", () => OpenDanmakuMenu(), draw: (_, hover) => PlayerUi.DanmakuGlyph(DanmakuOn, hover));
+        _danmakuButton.View.RightTapped += (_, e) => { e.Handled = true; ToggleDanmaku(); };
+        _fullButton = new(PlayerIcons.Fullscreen, "全屏", ToggleFullscreen, 40);
+        _audioButton = new(PlayerIcons.GraphicEq, "音轨", () => OpenAudioMenu());
+        _subtitleButton = new(PlayerIcons.SubtitlesOutlined, "字幕", () => OpenSubtitleMenu(), 30);
+        _moreButton = new(PlayerIcons.MoreHoriz, "更多", () => OpenMoreMenu(RectOf(_moreButton!.View), keyboard: false), 34);
+        _playButton = new(PlayerIcons.Pause, "暂停", TogglePause, 50, 76);
+        _nextButton = new(PlayerIcons.SkipNext, "下一集", () => PlayNeighbour(1), 40);
+        _muteButton = new(PlayerIcons.VolumeUp, "静音", ToggleMute, 34);
+        _qualityButton = PlayerUi.TextButton(_qualityText, OpenSources);
+        _episodesButton = PlayerUi.TextButton(PlayerUi.ButtonLabel("选集"), OpenEpisodes);
+        _rateButton = PlayerUi.TextButton(_rateText, () => OpenRateMenu());
+
+        _seekGlass = PlayerUi.Glass(24, new Thickness(36, 20, 36, 20), new StackPanel { Spacing = 16, Children = { _seekThumb, _seekText } });
+        _seekText.HorizontalAlignment = HorizontalAlignment.Center;
+        _info = BuildInfo();
+        _error = BuildError();
+        _toast = PlayerUi.Glass(30, new Thickness(32, 16, 32, 16), _toastText);
+
+        DispatcherQueueTimer Timer(double ms, Action run, bool repeat)
+        {
+            var timer = DispatcherQueue.CreateTimer();
+            timer.Interval = TimeSpan.FromMilliseconds(ms);
+            timer.IsRepeating = repeat;
+            timer.Tick += (_, _) => { if (!_closed) run(); };
+            return timer;
+        }
+        _tick = Timer(250, Tick, true);
+        _report = Timer(10_000, Report, true);
+        _toastTimer = Timer(2_000, () => _toast.Visibility = Visibility.Collapsed, false);
+        _seekTimer = Timer(800, CommitSeek, false);
+        _countdownTimer = Timer(1_000, Countdown, true);
+        _volumeTimer = Timer(800, SaveVolume, false);
+
+        Build();
+        WireInput();
+        ShowVolume();
+        ApplyDanmakuStyle();
+        Loaded += (_, _) => Focus(FocusState.Programmatic);
+    }
+
+    private bool IsEpisode => _context?.Item.Kind == ItemKind.Episode;
+    private bool DanmakuOn => _danmakuTrack is not null && _danmaku.Visibility == Visibility.Visible;
+
+    // ---- layout ----
+
+    private void Build()
+    {
+        Background = PlayerUi.Brush(0xFF000000);
+        IsTabStop = true;
+        _video.SizeChanged += (_, _) => ResizeVideo();
+        _video.CompositionScaleChanged += (_, _) => ResizeVideo();
+        Children.Add(_video);
+        Children.Add(_danmaku);
+        Children.Add(_hit);
+        Children.Add(_stage);
+        _design.RenderTransform = _scale;
+        _stage.Children.Add(_design);
+        SizeChanged += (_, _) => Rescale();
+
+        BuildOsd();
+        _design.Children.Add(_ring);
+        Middle(_seekGlass);
+        _design.Children.Add(_seekGlass);
+        _design.Children.Add(_osd);
+        _skipHost.Margin = new Thickness(0, 0, PlayerUi.SafeH, 250);
+        _design.Children.Add(_skipHost);
+        _info.HorizontalAlignment = HorizontalAlignment.Right;
+        _info.VerticalAlignment = VerticalAlignment.Top;
+        _info.Margin = new Thickness(0, 150, PlayerUi.SafeH, 0);
+        _info.Visibility = Visibility.Collapsed;
+        _design.Children.Add(_info);
+        Middle(_error);
+        _error.IsHitTestVisible = true;
+        _design.Children.Add(_error);
+        _design.Children.Add(BuildMini());
+        _design.Children.Add(_menu);
+        _toast.HorizontalAlignment = HorizontalAlignment.Center;
+        _toast.VerticalAlignment = VerticalAlignment.Bottom;
+        _toast.IsHitTestVisible = false;
+        _toast.Visibility = Visibility.Collapsed;
+        _design.Children.Add(_toast);
+
+        static void Middle(Border view)
+        {
+            view.HorizontalAlignment = HorizontalAlignment.Center;
+            view.VerticalAlignment = VerticalAlignment.Center;
+            view.IsHitTestVisible = false;
+            view.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void BuildOsd()
+    {
+        _osd.Children.Add(new Rectangle
+        {
+            IsHitTestVisible = false,
+            Fill = new LinearGradientBrush
+            {
+                StartPoint = new Point(0.5, 0), EndPoint = new Point(0.5, 1),
+                GradientStops =
+                {
+                    new GradientStop { Color = PlayerUi.Argb(0xB3000000), Offset = 0 },
+                    new GradientStop { Color = PlayerUi.Argb(0), Offset = 0.2 },
+                    _shadeStop,
+                    new GradientStop { Color = PlayerUi.Argb(0x80000000), Offset = 1 },
+                },
+            },
+        });
+
+        // Top: ✕, title, download, 弹 小窗 全屏 音轨 字幕 更多, clock.
+        var top = new Grid
+        {
+            VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(PlayerUi.SafeH, PlayerUi.SafeV, PlayerUi.SafeH, 0),
+            Background = PlayerUi.Brush(0),
+        };
+        var close = new PlayerUi.IconButton(PlayerIcons.Close, "关闭", Close);
+        var small = new PlayerUi.IconButton(PlayerIcons.PictureInPictureAlt, "小窗播放", ToggleMini, 30);
+        _title.Margin = new Thickness(16, 0, 24, 0);
+        _download.Margin = new Thickness(0, 0, 24, 0);
+        _clock.Margin = new Thickness(20, 0, 0, 0);
+        Line(top, 1, close.View, _title, _download, _danmakuButton.View, small.View, _fullButton.View, _audioButton.View,
+            _subtitleButton.View, _moreButton.View, _clock);
+        HoverKeepsOsd(top);
+        _osd.Children.Add(top);
+
+        // Bottom: the times around the timeline; below it the buttons or a panel. The stable app puts
+        // these on frosted glass; the user had it removed here (2026-12-25) because it covers the subtitles.
+        var time = new Grid();
+        _positionText.Width = _durationText.Width = 120;
+        _positionText.Text = _durationText.Text = "00:00";
+        _durationText.TextAlignment = TextAlignment.Right;
+        Line(time, 1, _positionText, _seekBar, _durationText);
+        _volumeSlider.VerticalAlignment = VerticalAlignment.Center;
+        Line(_row, 4, _playButton.View, _nextButton.View, _muteButton.View, _volumeSlider, new Grid(), _qualityButton, _episodesButton, _rateButton);
+        _panelHost.Margin = _row.Margin = new Thickness(0, 14, 0, 0);
+        var column = new StackPanel { Children = { time, _row, _panelHost } };
+        _bar = new Border { Padding = new Thickness(28, 18, 28, 12), Child = column, Background = PlayerUi.Brush(0) };
+        _bar.VerticalAlignment = VerticalAlignment.Bottom;
+        _bar.Margin = new Thickness(PlayerUi.SafeH - 28, 0, PlayerUi.SafeH - 28, PlayerUi.SafeV - 12 - 12);
+        _bar.SizeChanged += (_, _) => PlaceSubtitles();
+        HoverKeepsOsd(_bar);
+        _osd.Children.Add(_bar);
+
+        _seekBar.Seek += SeekTo;
+        _volumeSlider.Moved += f => SetVolume(f, unmute: true);
+        _volumeSlider.Wheel += way => SetVolume((_muted ? 0 : _volume) + way * 0.05);
+    }
+
+    /// <summary>One row of children; column <paramref name="star"/> takes the free width.</summary>
+    private static void Line(Grid row, int star, params FrameworkElement[] children)
+    {
+        for (int i = 0; i < children.Length; i++)
+        {
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = i == star ? new GridLength(1, GridUnitType.Star) : GridLength.Auto });
+            SetColumn(children[i], i);
+            row.Children.Add(children[i]);
+        }
+    }
+
+    private void HoverKeepsOsd(FrameworkElement controls)
+    {
+        controls.PointerEntered += (_, _) => _hoverControls = true;
+        controls.PointerExited += (_, _) => { _hoverControls = false; KeepOsd(); };
+        // Clicks between the buttons don't pause.
+        controls.Tapped += (_, e) => e.Handled = true;
+        controls.DoubleTapped += (_, e) => e.Handled = true;
+    }
+
+    private Border BuildInfo()
+    {
+        var title = PlayerUi.Text(28, bold: true);
+        title.Text = "媒体信息";
+        var glass = PlayerUi.Glass(24, new Thickness(28), new StackPanel { Children = { title, _infoRows } });
+        glass.Width = 620;
+        glass.IsHitTestVisible = false;
+        return glass;
+    }
+
+    private Border BuildError()
+    {
+        var title = PlayerUi.Text(36, bold: true);
+        title.Text = "无法播放";
+        _errorText.TextWrapping = TextWrapping.Wrap;
+        var advice = PlayerUi.Text(20, color: PlayerUi.TextSecondary);
+        advice.Text = "可能是线路不通或格式不受支持：可以在「播放资源」里换一个版本，或在资源库里对这台服务器测速 / 切换线路后重试。";
+        advice.TextWrapping = TextWrapping.Wrap;
+        var glass = PlayerUi.Glass(24, new Thickness(44), new StackPanel
+        {
+            Spacing = 16,
+            Children =
+            {
+                title, _errorText, advice,
+                new StackPanel
+                {
+                    Orientation = Orientation.Horizontal, Spacing = 24, Margin = new Thickness(0, 12, 0, 0),
+                    Children = { PlayerUi.Pill("重试", true, Retry), PlayerUi.Pill("返回", false, Close) },
+                },
+            },
+        });
+        glass.Width = 900;
+        return glass;
+    }
+
+    /// <summary>The stable app's rule: a 2240-wide canvas, never drawn below 60% (the small window excepted).</summary>
+    private void Rescale()
+    {
+        if (ActualWidth < 1 || ActualHeight < 1) return;
+        var k = _mini ? ActualWidth / ShellLayout.Width : ShellLayout.Scale(ActualWidth);
+        _scale.ScaleX = _scale.ScaleY = k;
+        _design.Width = ActualWidth / k;
+        _design.Height = ActualHeight / k;
+        _toast.Margin = new Thickness(0, 0, 0, Math.Max(0, (_design.Height - 58) * 0.07));
+        _menu.CloseAll();
+        PlaceSubtitles();
+    }
+
+    private Rect RectOf(FrameworkElement view) =>
+        view.TransformToVisual(_design).TransformBounds(new Rect(0, 0, view.ActualWidth, view.ActualHeight));
+
+    // ---- opening ----
+
+    /// <summary>Plays <paramref name="stream"/>: a new title, another version, or the same one transcoded.</summary>
+    public async void Open(ServerStream stream, bool transcoded = false)
+    {
+        if (!transcoded) StopReporting(ended: false);
+        _stream = stream;
+        _transcoded = transcoded;
+        _loaded = _switching = _finished = false;
+        _defaultSubtitle = null;
+        _pendingSeek = null;
+        _error.Visibility = Visibility.Collapsed;
+        _title.Text = stream.Title;
+        if (!transcoded) Reset(stream);
+        ShowOsd();
+        _tick.Start();
+        _report.Start();
+        try
+        {
+            await EnsurePlayer();
+        }
+        catch (Exception e)
+        {
+            MpvTrace.Write($"start failed: {e.GetType().Name} {e.Message}");
+            Fail("mpv 播放器没能启动：" + e.Message);
+            return;
+        }
+        if (!ReferenceEquals(_stream, stream) || _mpv is null) return;
+        MpvTrace.Write("loading");
+        Buffer(_mpv);
+        // As they are when it starts: the system's proxy may have come or gone since.
+        if (_engine.Local(SystemProxy.Key)) SystemProxy.Apply(true);
+        _mpv.Set("http-proxy", SystemProxy.ForPlayer(stream.Url));
+        _mpv.Load(stream.Url.AbsoluteUri, _context?.UserAgent is { Length: > 0 } agent ? new Dictionary<string, string> { ["User-Agent"] = agent } : null, stream.StartMs, stream.Subtitles.Select(u => u.IsFile ? u.LocalPath : u.AbsoluteUri));
+        _danmaku.Clock = () => _mpv is null || !_loaded ? null : (long)(_positionS * 1000);
+    }
+
+    private void Buffer(MpvPlayer mpv)
+    {
+        var megabytes = _engine.Options.BufferMb;
+        string? folder = null;
+        if (megabytes > PlaybackOptions.MemoryLimitMb)
+            try { folder = Directory.CreateDirectory(PlaybackCache.Dir).FullName; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { megabytes = PlaybackOptions.MemoryLimitMb; }
+        mpv.Buffer((long)megabytes << 20, folder);
+    }
+
+    // ---- 默认字幕 ----
+
+    private bool _subtitleChosen;
+    private (bool Change, long? Id)? _defaultSubtitle;
+
+    /// <summary>设置 → 默认字幕, until the viewer picks one. The server's own files arrive after the video's tracks, so this runs again for them.</summary>
+    private void PickSubtitle()
+    {
+        if (_subtitleChosen || !_loaded || _mpv is not { } mpv) return;
+        var pick = SubtitlePick.Pick(mpv.Tracks().Where(t => t.Type == "sub").Select(t => (t.Id, t.Title, t.Language, t.External)), _engine.Options.Subtitle);
+        if (!pick.Change || pick == _defaultSubtitle) return;
+        _defaultSubtitle = pick;
+        mpv.SelectSubtitle(pick.Id);
+    }
+
+    // ---- 「还在观看吗？」 ----
+
+    private const int StreakAsks = 3;
+    private int _streak;
+    private bool _goingOn;
+    private Border? _still;
+
+    /// <summary>A key or a click: somebody is there.</summary>
+    private void SomebodyThere() => _streak = 0;
+
+    /// <summary>Three episodes went by themselves: stop, and ask. Closing the question any other way leaves it paused.</summary>
+    private void AskStillWatching()
+    {
+        if (_streak < StreakAsks || _still is not null || !_engine.Options.AskStillWatching) return;
+        if (_mpv is { } mpv) mpv.Paused = true;
+        var title = PlayerUi.Text(32, bold: true);
+        title.Text = "还在观看吗？";
+        var message = PlayerUi.Text(20, color: PlayerUi.TextSecondary);
+        message.Text = $"已经连续自动播放了 {_streak} 集";
+        message.Margin = new Thickness(0, 12, 0, 32);
+        _still = PlayerUi.Glass(24, new Thickness(40, 36, 40, 32), new StackPanel
+        {
+            Children =
+            {
+                title, message,
+                new StackPanel
+                {
+                    Orientation = Orientation.Horizontal, Spacing = 16, HorizontalAlignment = HorizontalAlignment.Right,
+                    Children = { PlayerUi.Pill("退出播放", false, Close), PlayerUi.Pill("继续观看", true, () => AnswerStill(true)) },
+                },
+            },
+        });
+        (_still.Width, _still.HorizontalAlignment, _still.VerticalAlignment) = (640, HorizontalAlignment.Center, VerticalAlignment.Center);
+        _design.Children.Add(_still);
+        ShowOsd();
+    }
+
+    private void AnswerStill(bool goOn)
+    {
+        if (_still is not { } asked) return;
+        _still = null;
+        _design.Children.Remove(asked);
+        SomebodyThere();
+        if (goOn && _mpv is { } mpv) mpv.Paused = false;
+    }
+
+    /// <summary>The window went to the notification area.</summary>
+    public void PauseHidden()
+    {
+        if (_mpv is { } mpv && _loaded) mpv.Paused = true;
+    }
+
+    private void Reset(ServerStream stream)
+    {
+        _streak = _goingOn ? _streak + 1 : 0;
+        _goingOn = false;
+        if (!_goingRound) _tried.Clear();
+        _goingRound = false;
+        AnswerStill(false);
+        _subtitleChosen = false;
+        ClosePanel();
+        _menu.CloseAll();
+        _context = stream.Context;
+        _positionS = stream.StartMs / 1000.0;
+        _durationS = _cacheS = 0;
+        _found = _segments = [];
+        _segmentsAsked = false;
+        _handled.Clear();
+        _skip = null;
+        StopCountdown();
+        _sleepStopped = false;
+        PlayerSleep.EndOfItem = false;
+        _seekBar.Mark([]);
+        if (_extrasOf is not null && (_context is not { } same || _extrasOf != $"{same.ServerId}|{same.Item.Id}|{same.Source.Id}"))
+        {
+            _extrasOf = null;
+            _chapters = [];
+            DropPreview();
+        }
+        _elsewhere = null;
+        _next = _previous = null;
+        _danmakuTrack = null;
+        _danmakuError = null;
+        _danmaku.Comments = [];
+        _danmakuButton.Draw();
+        _qualityButton.Visibility = _context is null ? Visibility.Collapsed : Visibility.Visible;
+        _nextButton.View.Visibility = _episodesButton.Visibility = IsEpisode ? Visibility.Visible : Visibility.Collapsed;
+        _nextButton.View.IsEnabled = false;
+        if (_context is not { } context) return;
+        _qualityText.Text = PlayerRules.Resolution(context.Source);
+        _mark = _engine.Mark(context.Item);
+        _ = LoadDanmaku(context, context.Danmaku, announce: false);
+        if (IsEpisode) _ = FindNeighbours(context);
+    }
+
+    /// <summary>The whole series, once per series: 选集 opens at once and 下一集 knows where to go.</summary>
+    private Task<MediaItem[]> Episodes(PlayerContext context)
+    {
+        if (_episodes is null || _episodes.IsFaulted || _episodesOf != context.ServerId + context.Item.SeriesId)
+        {
+            _episodesOf = context.ServerId + context.Item.SeriesId;
+            _episodes = _engine.SeriesEpisodes(context.Item);
+        }
+        return _episodes;
+    }
+
+    private async Task FindNeighbours(PlayerContext context)
+    {
+        try
+        {
+            var all = await Episodes(context);
+            if (_closed || !ReferenceEquals(_context, context)) return;
+            _next = PlayerRules.Neighbour(all, context.Item.Id, 1);
+            _previous = PlayerRules.Neighbour(all, context.Item.Id, -1);
+            _nextButton.View.IsEnabled = _next is not null;
+        }
+        catch (EngineException e) { MpvTrace.Write($"episodes: {e.GetType().Name}"); }
+    }
+
+    private async Task EnsurePlayer()
+    {
+        if (_mpv is not null && _renderer is not null) return;
+        // The page may have been added a moment ago: the picture needs its size.
+        if (!IsLoaded)
+        {
+            var ready = new TaskCompletionSource();
+            void OnLoaded(object sender, RoutedEventArgs e) => ready.TrySetResult();
+            Loaded += OnLoaded;
+            await ready.Task;
+            Loaded -= OnLoaded;
+        }
+        if (_closed || _mpv is not null) return;
+        var mpv = new MpvPlayer("Viora");
+        var renderer = new MpvRenderer(mpv.Handle, Math.Max(16, (int)(_video.ActualWidth * _video.CompositionScaleX)),
+            Math.Max(16, (int)(_video.ActualHeight * _video.CompositionScaleY)));
+        _mpv = mpv;
+        _renderer = renderer;
+        SetSwapChain(_video, renderer.SwapChain.NativePointer);
+        MpvTrace.Write("swap chain on the panel");
+        ResizeVideo();
+        Hook(mpv);
+        mpv.Set("hwdec", _prefs.HardwareDecoding ? "auto-safe" : "no");
+        mpv.Set("audio-delay", Number(_prefs.AudioDelayMs / 1000.0));
+        ApplyVolume();
+        StyleSubtitles();
+        await renderer.Ready;
+    }
+
+    private static string Number(double v) => v.ToString("0.###", CultureInfo.InvariantCulture);
+
+    private void Hook(MpvPlayer mpv)
+    {
+        void Ui(Action a) => DispatcherQueue.TryEnqueue(() => { if (!_closed && ReferenceEquals(_mpv, mpv)) a(); });
+        mpv.PositionChanged += s => _positionS = s; // read by the danmaku clock and the 250 ms tick
+        mpv.DurationChanged += s => Ui(() => { _durationS = s; _durationText.Text = PlayerRules.Clock(s); });
+        mpv.CacheChanged += s => _cacheS = s;
+        mpv.PausedChanged += p => Ui(() => { _paused = p; ShowPlaying(); if (p) ShowOsd(); });
+        mpv.BufferingChanged += b => Ui(() => _buffering = b);
+        mpv.SpeedChanged += s => Ui(() => { _rate = s; _rateText.Text = Math.Abs(s - 1) < 0.001 ? "倍速" : PlayerRules.Rate(s) + "x"; });
+        mpv.FileLoaded += () => Ui(() => { _loaded = true; StyleSubtitles(); PickSubtitle(); if (_sleepStopped) mpv.Paused = true; AskStillWatching(); LoadExtras(); });
+        mpv.TracksChanged += () => Ui(PickSubtitle);
+        mpv.EndFile += (reason, error) => Ui(() => OnEnd(reason, error));
+        mpv.Finished += () => Ui(() => { _finished = true; _ = OnFinished(); });
+        mpv.Log += MpvTrace.Write;
+        mpv.FileLoaded += () => MpvTrace.Write("file loaded");
+        mpv.EndFile += (reason, error) => MpvTrace.Write($"end file {reason} {error}");
+    }
+
+    private void DropPreview()
+    {
+        _seekBar.Preview = _seekThumb.Source = null;
+        _preview?.Dispose();
+        _preview = null;
+    }
+
+    /// <summary>The timeline's pictures and the server's chapters, once it plays: neither may hold up the start.</summary>
+    private async void LoadExtras()
+    {
+        if (_context is not { } context) return;
+        var file = $"{context.ServerId}|{context.Item.Id}|{context.Source.Id}";
+        if (_extrasOf == file) return; // the same one, transcoded or opened again
+        _extrasOf = file;
+        bool Same() => !_closed && _extrasOf == file;
+        async Task Pictures()
+        {
+            if (context.Previews is null || await context.Previews() is not { } found) return;
+            if (!Same()) { found.Dispose(); return; }
+            DropPreview();
+            _seekBar.Preview = _seekThumb.Source = _preview = new PlayerPreview(found);
+            MpvTrace.Write("previews: ready");
+        }
+        async Task Names()
+        {
+            if (context.Chapters is null) return;
+            var found = await context.Chapters();
+            if (Same()) _chapters = found.Select(c => (c.StartMs / 1000.0, c.Name)).ToList();
+        }
+        foreach (var part in new[] { Pictures(), Names() })
+        {
+            try { await part; }
+            catch (Exception e) when (e is not OutOfMemoryException) { MpvTrace.Write($"extras: {e.GetType().Name}"); }
+        }
+    }
+
+    private void OnEnd(int reason, int error)
+    {
+        if (reason != MpvNative.EndFileError || _switching) return;
+        var early = !_loaded;
+        if (TryTranscode()) return;
+        var message = "这个片源播放失败：" + MpvNative.Error(error);
+        if (early) _ = Another(message);
+        else Fail(message);
+    }
+
+    private void Fail(string message)
+    {
+        _switching = false;
+        _errorText.Text = message;
+        _error.Visibility = Visibility.Visible;
+        ShowOsd();
+    }
+
+    private void Retry()
+    {
+        _tried.Clear();
+        _error.Visibility = Visibility.Collapsed;
+        if (_stream is { } stream) Open(stream with { StartMs = Math.Max((long)(_positionS * 1000), 0) }, transcoded: _transcoded);
+    }
+
+    /// <summary>The original can't be played here: once, ask the server to transcode and go on from the same spot.</summary>
+    private bool TryTranscode()
+    {
+        if (_stream is not { Transcode: { } transcode } stream || _transcoded) return false;
+        var at = Math.Max((long)(_positionS * 1000), stream.StartMs);
+        _loaded = false;
+        Toast("这个片源放不了，正在改用服务器转码…", 5);
+        _ = Switch();
+        return true;
+
+        async Task Switch()
+        {
+            Uri? url = null;
+            try { url = await transcode(at); }
+            catch (Exception e) when (e is not OutOfMemoryException) { MpvTrace.Write($"transcode: {e.GetType().Name}"); }
+            if (_closed || !ReferenceEquals(_stream, stream)) return;
+            if (url is null) await Another("这个片源放不了，服务器也没法转码。");
+            else Open(stream with { Url = url, StartMs = at }, transcoded: true);
+        }
+    }
+
+    private const int OthersSeconds = 15;
+    /// <summary>The versions of this title that would not open, so that two of them don't take turns.</summary>
+    private readonly HashSet<string> _tried = [];
+    private bool _goingRound;
+
+    private static string VersionKey(string server, string source) => server + "/" + source;
+
+    /// <summary>A version that never started: the best one not tried yet takes over, on whichever server.</summary>
+    private async Task Another(string message)
+    {
+        if (_stream is not { } stream || _context is not { } context) { Fail(message); return; }
+        _tried.Add(VersionKey(context.ServerId, context.Source.Id));
+        var at = Math.Max((long)(_positionS * 1000), stream.StartMs);
+        Toast("当前版本无法播放，正在尝试其他版本…", 5);
+        while (true)
+        {
+            IReadOnlyList<PlayerSource> more = [];
+            if (_elsewhere is null || _elsewhere.IsFaulted) _elsewhere = _engine.SourcesEverywhere(context.Item);
+            try { more = await _elsewhere.WaitAsync(TimeSpan.FromSeconds(OthersSeconds)); }
+            // This server's own versions are known without the others.
+            catch (Exception e) when (e is not OutOfMemoryException) { MpvTrace.Write($"other versions: {e.GetType().Name}"); }
+            if (_closed || _switching || !ReferenceEquals(_stream, stream)) return;
+            var next = _engine.Ranked([.. context.Sources, .. more], context.ServerId).FirstOrDefault(o => !_tried.Contains(VersionKey(o.ServerId, o.Source.Id)));
+            if (next is null) { Fail(message); return; }
+            _tried.Add(VersionKey(next.ServerId, next.Source.Id));
+            Toast($"已切换到 {PlayerRules.Resolution(next.Source)} {PlayerRules.Range(next.Source)} · {next.ServerName}", 5);
+            _goingRound = true;
+            var opened = await HandOver(() => context.PlaySource(next, at), quiet: true);
+            _goingRound = false;
+            if (opened || _closed) return;
+            _switching = false;
+        }
+    }
+
+    /// <summary>The last frame: stop for the sleep timer, else on to the next episode, else back to where the title was opened.</summary>
+    private async Task OnFinished()
+    {
+        if (_stream is null || _switching) return;
+        var context = _context;
+        StopReporting(ended: true);
+        bool Sleeping()
+        {
+            if (!PlayerSleep.EndOfItem && !_sleepStopped) return false;
+            if (PlayerSleep.EndOfItem) Toast("睡眠定时：本集已播完，已停止播放", 5);
+            PlayerSleep.Clear();
+            StopCountdown();
+            return true;
+        }
+        if (Sleeping()) return;
+        if (context is not null && IsEpisode) await FindNeighbours(context);
+        if (_closed || !ReferenceEquals(_context, context) || Sleeping()) return;
+        if (_next is { } next) { _goingOn = true; await GoTo(next); }
+        else Close();
+    }
+
+    /// <summary>Another episode or version takes over in this page; the old one stops first.</summary>
+    /// <returns>False when it could not be opened; <paramref name="quiet"/> leaves saying so to the caller.</returns>
+    private async Task<bool> HandOver(Func<Task> start, bool quiet = false)
+    {
+        if (_switching) return false;
+        ClosePanel();
+        StopCountdown();
+        StopReporting(ended: false);
+        _switching = true;
+        _loaded = false;
+        _mpv?.Command("stop");
+        try
+        {
+            await start();
+            return true;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            MpvTrace.Write($"hand over: {e.GetType().Name}");
+            if (!_closed && !quiet) Fail(EngineTrialSession.Describe(e));
+            return false;
+        }
+    }
+
+    private Task GoTo(MediaItem episode) => _context is { } context ? HandOver(() => context.PlayEpisode(episode)) : Task.CompletedTask;
+
+    private void PlayNeighbour(int step)
+    {
+        if ((step > 0 ? _next : _previous) is { } episode) _ = GoTo(episode);
+        else if (IsEpisode) Toast(step > 0 ? "已经是最后一集" : "已经是第一集");
+    }
+
+    // ---- the picture ----
+
+    private static readonly Guid SwapChainPanelNative = new("63aad0b8-7c24-40ff-85a8-640d944cc325");
+
+    /// <summary>ISwapChainPanelNative::SetSwapChain on the WinUI panel.</summary>
+    private static unsafe void SetSwapChain(SwapChainPanel panel, IntPtr swapChain)
+    {
+        var unknown = ((WinRT.IWinRTObject)panel).NativeObject.ThisPtr;
+        var iid = SwapChainPanelNative;
+        Marshal.ThrowExceptionForHR(Marshal.QueryInterface(unknown, in iid, out var native));
+        try
+        {
+            var vtable = *(IntPtr**)native;
+            var set = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)vtable[3];
+            Marshal.ThrowExceptionForHR(set(native, swapChain));
+        }
+        finally
+        {
+            Marshal.Release(native);
+        }
+    }
+
+    private void ResizeVideo()
+    {
+        if (_renderer is null || _video.ActualWidth < 1 || _video.ActualHeight < 1) return;
+        _renderer.Resize((int)Math.Round(_video.ActualWidth * _video.CompositionScaleX),
+            (int)Math.Round(_video.ActualHeight * _video.CompositionScaleY), _video.CompositionScaleX, _video.CompositionScaleY);
+    }
+
+    private string? _preloaded;
+
+    /// <summary>The next episode's beginning is read when this one is 85 % through. It opens in its first version.</summary>
+    private async void PreloadNext()
+    {
+        if (!_loaded || _durationS <= 0 || _positionS < _durationS * 0.85 || _context is not { } context || _next is not { } next || _preloaded == next.Id) return;
+        _preloaded = next.Id;
+        try
+        {
+            if ((await _engine.SourcesOf(context.ServerId, next)).FirstOrDefault() is { } first)
+                await _engine.Preload(first, next.UserData is { Played: false } seen ? seen.PositionMs : 0);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { MpvTrace.Write($"preload next: {e.GetType().Name}"); }
+    }
+
+    // ---- four times a second: times, status, auto-hide, 片头片尾, sleep ----
+
+    private void Tick()
+    {
+        var now = DateTime.UtcNow;
+        var waiting = _error.Visibility == Visibility.Collapsed && (_buffering || !_loaded);
+        _ring.IsActive = waiting;
+        _ring.Visibility = waiting ? Visibility.Visible : Visibility.Collapsed;
+        if (_osdShown || _mini) ShowTimes();
+        if (now >= _slowTick)
+        {
+            PreloadNext();
+            _slowTick = now.AddSeconds(1);
+            _clock.Text = DateTime.Now.ToString("HH:mm", CultureInfo.InvariantCulture);
+            if (_osdShown) _download.Text = PlayerRules.DownloadStatus(_loaded ? _mpv?.GetDouble("cache-speed") : null, _cacheS - _positionS) ?? "";
+            _download.Visibility = _download.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            if (_info.Visibility == Visibility.Visible) ShowInfo();
+        }
+        if (PlayerSleep.Due) Sleep();
+        // Paused, a panel, a menu or the pointer on the controls keep them on screen.
+        if (_osdShown && now >= _osdUntil && _loaded && !_paused && _panel is null && !_menu.IsOpen && !_hoverControls) HideOsd();
+        WatchSegments();
+    }
+
+    private void ShowTimes()
+    {
+        var at = _pendingSeek ?? _positionS;
+        _positionText.Text = PlayerRules.Clock(at);
+        _seekBar.Show(at, _durationS, _cacheS);
+        ShowMiniProgress();
+    }
+
+    private void ShowPlaying()
+    {
+        _playButton.Set(_paused ? PlayerIcons.PlayArrow : PlayerIcons.Pause, _paused ? "播放" : "暂停");
+        ShowMiniPlaying();
+    }
+
+    /// <summary>Shown for five more seconds.</summary>
+    private void KeepOsd() => _osdUntil = DateTime.UtcNow.AddSeconds(OsdSeconds);
+
+    private void ShowOsd()
+    {
+        // While a slider is open the controls stay away, so the picture can be seen.
+        if (_adjuster is not null) return;
+        KeepOsd();
+        ShowPointer(true);
+        if (_osdShown) return;
+        _osdShown = true;
+        _osd.Opacity = 1;
+        _osd.IsHitTestVisible = true;
+        ShowTimes();
+        AfterOsd();
+    }
+
+    private void HideOsd()
+    {
+        ShowPointer(false);
+        if (!_osdShown) return;
+        _osdShown = _hoverControls = false;
+        _osd.Opacity = 0;
+        _osd.IsHitTestVisible = false;
+        AfterOsd();
+    }
+
+    private void AfterOsd()
+    {
+        _host.Frame(_osdShown || _mini, _mini);
+        PlaceSubtitles();
+        PlaceSkip();
+    }
+
+    // ---- 片头 / 片尾 ----
+
+    private void WatchSegments()
+    {
+        if (_context is not { } context || !_loaded || _durationS <= 0 || _switching) { ShowSkip(null); return; }
+        if (!_segmentsAsked)
+        {
+            _segmentsAsked = true;
+            MergeSegments();
+            _ = Ask();
+        }
+        var action = _countdown is not null || _finished ? null : PlayerRules.Skip(_segments, (long)(_positionS * 1000), (long)(_durationS * 1000),
+            context.Item, _next is not null, _prefs.Skips, s => _handled.Contains(Key(s)));
+        if (action is { Automatic: true } && _pendingSeek is null)
+        {
+            if (action.NextEpisode)
+            {
+                _handled.Add(Key(action.Segment));
+                if (!PlayerSleep.EndOfItem && !_sleepStopped) StartCountdown();
+            }
+            else
+            {
+                DoSkip(action);
+                Toast($"已为您跳过{PlayerRules.SegmentName(action.Segment.Kind)}，如需调整请到「设置 → 片头片尾」");
+            }
+            action = null;
+        }
+        ShowSkip(action);
+
+        async Task Ask()
+        {
+            try
+            {
+                var found = await context.Segments((long)(_durationS * 1000));
+                MpvTrace.Write($"segments: {found.Length}");
+                if (_closed || !ReferenceEquals(_context, context)) return;
+                _found = found;
+                MergeSegments();
+            }
+            catch (Exception e) when (e is not OutOfMemoryException) { MpvTrace.Write($"segments: {e.GetType().Name}"); }
+        }
+    }
+
+    private static (SegmentType, long, long) Key(SkipSegment s) => (s.Kind, s.StartMs, s.EndMs);
+
+    private void MergeSegments()
+    {
+        _segments = _mark.Over(_found, (long)(_durationS * 1000));
+        _seekBar.Mark(_segments.SelectMany(s => new[] { s.StartMs / 1000.0, s.EndMs / 1000.0 }).ToList());
+    }
+
+    private void DoSkip(SkipAction action)
+    {
+        _handled.Add(Key(action.Segment));
+        ShowSkip(null);
+        if (action.NextEpisode) PlayNeighbour(1);
+        else SeekTo(action.Segment.EndMs / 1000.0);
+    }
+
+    private void ShowSkip(SkipAction? action)
+    {
+        if (_countdown is not null) return;
+        if (action?.Segment != _skip?.Segment || action?.NextEpisode != _skip?.NextEpisode || (action is null) != (_skip is null))
+        {
+            _skip = action;
+            _skipSince = DateTime.UtcNow;
+            _skipHost.Children.Clear();
+            if (action is not null)
+                _skipHost.Children.Add(SkipPill(action.NextEpisode ? "下一集" : "跳过" + PlayerRules.SegmentName(action.Segment.Kind),
+                    action.NextEpisode ? PlayerIcons.SkipNext : PlayerIcons.FastForward, null, () => DoSkip(action)));
+        }
+        PlaceSkip();
+    }
+
+    /// <summary>The 「跳过」 pill leaves the picture after three seconds and comes back with the controls.</summary>
+    private bool SkipShown => _countdown is not null || _skip is not null && (_osdShown || (DateTime.UtcNow - _skipSince).TotalSeconds < SkipButtonSeconds);
+
+    private void PlaceSkip()
+    {
+        _skipHost.Visibility = SkipShown && !_mini && _adjuster is null ? Visibility.Visible : Visibility.Collapsed;
+        var bottom = !_osdShown ? 110 : _panel is null ? 250 : 420;
+        if (_skipHost.Margin.Bottom != bottom) _skipHost.Margin = new Thickness(0, 0, PlayerUi.SafeH, bottom);
+    }
+
+    private static Button SkipPill(string text, string icon, FrameworkElement? before, Action click)
+    {
+        var label = PlayerUi.Text(26, bold: true, color: PlayerUi.Ink);
+        label.Text = text;
+        var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        if (before is not null) { before.Margin = new Thickness(0, 0, 6, 0); line.Children.Add(before); }
+        line.Children.Add(label);
+        line.Children.Add(PlayerIcons.Create(icon, 30, PlayerUi.Brush(PlayerUi.Ink)));
+        if (before is null)
+        {
+            var enter = PlayerUi.Text(16, bold: true, color: 0x990B0C10);
+            enter.Text = "Enter";
+            line.Children.Add(new Border
+            {
+                BorderBrush = PlayerUi.Brush(0x590B0C10), BorderThickness = new Thickness(1.5), CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(8, 2, 8, 2), Margin = new Thickness(8, 0, 0, 0), Child = enter, VerticalAlignment = VerticalAlignment.Center,
+            });
+        }
+        var button = new Button
+        {
+            Content = line, IsTabStop = false, AllowFocusOnInteraction = false, CornerRadius = new CornerRadius(33), BorderThickness = new Thickness(0),
+            Padding = before is null ? new Thickness(30, 16, 22, 16) : new Thickness(18, 12, 24, 12),
+        };
+        PlayerUi.Background(button, 0xFFFFFFFF, 0xFFFFFFFF);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, text);
+        button.Click += (_, _) => click();
+        return button;
+    }
+
+    // ---- 「下一集」 after three seconds ----
+
+    private void StartCountdown()
+    {
+        if (_next is null || _countdown is not null) return;
+        _skip = null;
+        _countdown = CountdownSeconds;
+        ShowCountdown();
+        _countdownTimer.Start();
+    }
+
+    private void Countdown()
+    {
+        if (_countdown is not { } left) { _countdownTimer.Stop(); return; }
+        if (left > 1)
+        {
+            _countdown = left - 1;
+            ShowCountdown();
+            return;
+        }
+        StopCountdown();
+        _goingOn = _next is not null;
+        PlayNeighbour(1);
+    }
+
+    private void ShowCountdown()
+    {
+        var number = PlayerUi.Text(18, bold: true, color: PlayerUi.Ink, tabular: true);
+        number.Text = $"{_countdown}";
+        number.HorizontalAlignment = HorizontalAlignment.Center;
+        var ring = new Grid { Width = 34, Height = 34 };
+        ring.Children.Add(new ProgressRing
+        {
+            Width = 34, Height = 34, MinWidth = 0, MinHeight = 0, IsIndeterminate = false, Maximum = CountdownSeconds, Value = _countdown ?? 0,
+            Foreground = PlayerUi.Brush(PlayerUi.Ink), Background = PlayerUi.Brush(0x260B0C10),
+        });
+        ring.Children.Add(number);
+        _skipHost.Children.Clear();
+        _skipHost.Children.Add(SkipPill("下一集", PlayerIcons.SkipNext, ring, () => { StopCountdown(); PlayNeighbour(1); }));
+        PlaceSkip();
+    }
+
+    private void StopCountdown()
+    {
+        _countdownTimer.Stop();
+        if (_countdown is null) return;
+        _countdown = null;
+        _skipHost.Children.Clear();
+        PlaceSkip();
+    }
+
+    // ---- 弹幕 ----
+
+    private async Task LoadDanmaku(PlayerContext context, Func<Task<(DanmakuTrack Track, long ShiftMs)?>> load, bool announce)
+    {
+        _danmakuLoading = true;
+        try
+        {
+            var result = await load();
+            MpvTrace.Write($"danmaku: {(result is { } r ? $"{r.Track.Comments.Length} comments" : "none matched")}");
+            if (_closed || !ReferenceEquals(_context, context)) return;
+            _danmakuError = result is null ? "未匹配" : null;
+            _danmakuTrack = result?.Track;
+            _danmaku.ShiftMs = result?.ShiftMs ?? 0;
+            _danmaku.Comments = result?.Track.Comments ?? [];
+            if (announce) Toast(result is { } found ? $"已加载弹幕：{found.Track.Comments.Length} 条" : "没有匹配到弹幕");
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            if (_closed || !ReferenceEquals(_context, context)) return;
+            _danmakuError = EngineTrialSession.Describe(e);
+            if (announce) Toast("加载弹幕失败：" + _danmakuError);
+        }
+        finally
+        {
+            _danmakuLoading = false;
+            ShowDanmakuState();
+        }
+    }
+
+    private void ShowDanmakuState()
+    {
+        _danmakuButton.Set("", DanmakuOn ? "弹幕设置（弹幕：开）" : "弹幕设置（弹幕：关）");
+        _danmakuButton.Draw();
+    }
+
+    private void ToggleDanmaku()
+    {
+        if (_danmakuTrack is null && !_danmakuLoading) { OpenDanmakuMenu(); return; }
+        ShowDanmaku(_danmaku.Visibility != Visibility.Visible);
+        Toast(_danmaku.Visibility == Visibility.Visible ? "弹幕：开" : "弹幕：关");
+    }
+
+    private void ShowDanmaku(bool on)
+    {
+        _danmaku.Visibility = on && !_mini ? Visibility.Visible : Visibility.Collapsed;
+        _danmakuWanted = on;
+        ShowDanmakuState();
+    }
+
+    private bool _danmakuWanted = true;
+
+    private void ApplyDanmakuStyle()
+    {
+        _danmaku.FontSize = _prefs.DanmakuFont;
+        _danmaku.Opacity = _prefs.DanmakuOpacity;
+        _danmaku.Area = _prefs.DanmakuArea;
+        _danmaku.CrossingMs = (long)(_prefs.DanmakuSpeed * 1000);
+        _danmaku.ShowFixed = _engine.Options.DanmakuFixed;
+    }
+
+    // ---- volume, seeking, rate ----
+
+    private void SetVolume(double wanted, bool unmute = false, bool held = false)
+    {
+        var v = PlayerRules.Volume(_volume, wanted, held);
+        _muted = !unmute && _muted && v <= _volume;
+        _volume = v;
+        ApplyVolume();
+        ShowVolume();
+        Toast(_muted ? "静音" : $"音量 {Math.Round(v * 100)}%{(v > 1 ? "（增强）" : "")}", 1.2);
+        _volumeTimer.Stop();
+        _volumeTimer.Start();
+    }
+
+    private void ToggleMute()
+    {
+        _muted = !_muted;
+        ApplyVolume();
+        ShowVolume();
+        Toast(_muted ? "静音" : $"音量 {Math.Round(_volume * 100)}%", 1.2);
+        _volumeTimer.Stop();
+        _volumeTimer.Start();
+    }
+
+    private void ApplyVolume() => _mpv?.SetVolume(_muted ? 0 : _volume * 100);
+
+    private void ShowVolume()
+    {
+        var v = _muted ? 0 : _volume;
+        var fill = v > 1 ? 0xFFFFB74D : 0xFFFFFFFF;
+        _volumeSlider.Show(v, fill, fill);
+        _muteButton.Set(v == 0 ? PlayerIcons.VolumeOff : v < 0.5 ? PlayerIcons.VolumeDown : PlayerIcons.VolumeUp, _muted ? "取消静音" : "静音");
+    }
+
+    private void SaveVolume()
+    {
+        _prefs.Volume = _volume;
+        _prefs.Muted = _muted;
+    }
+
+    private void SeekTo(double seconds)
+    {
+        if (_mpv is null || !_loaded) return;
+        if (_durationS > 0) seconds = Math.Clamp(seconds, 0, Math.Max(0, _durationS - 1));
+        _positionS = seconds;
+        _finished = false;
+        _mpv.Seek(seconds);
+        ShowTimes();
+        Report();
+    }
+
+    /// <summary>Keys move a target first; the picture follows 0.8 s after the last press.</summary>
+    private void SeekBy(double seconds)
+    {
+        if (!_loaded) return;
+        var target = Math.Max(0, (_pendingSeek ?? _positionS) + seconds);
+        if (_durationS > 0) target = Math.Min(target, Math.Max(0, _durationS - 1));
+        _pendingSeek = target;
+        _seekText.Text = PlayerRules.Clock(target);
+        _seekThumb.Show(target);
+        _seekGlass.Visibility = Visibility.Visible;
+        ShowOsd();
+        ShowTimes();
+        _seekTimer.Stop();
+        _seekTimer.Start();
+    }
+
+    private void CommitSeek()
+    {
+        _seekGlass.Visibility = Visibility.Collapsed;
+        if (_pendingSeek is not { } target) return;
+        _pendingSeek = null;
+        SeekTo(target);
+    }
+
+    private void SetRate(double rate)
+    {
+        _mpv?.SetSpeed(rate);
+        Toast($"倍速 {PlayerRules.Rate(rate)}x", 1.2);
+    }
+
+    private void TogglePause()
+    {
+        if (_mpv is null || !_loaded) return;
+        if (_finished)
+        {
+            // Watching it again is a new viewing: progress is reported once more.
+            _reported = null;
+            _report.Start();
+            SeekTo(0);
+        }
+        _mpv.Paused = !_paused;
+        ShowOsd();
+    }
+
+    private void Sleep()
+    {
+        PlayerSleep.Clear();
+        _sleepStopped = true;
+        StopCountdown();
+        if (_mpv is { } mpv) mpv.Paused = true;
+        Toast("睡眠定时到了，已暂停播放", 5);
+    }
+
+    private void Toast(string message, double seconds = 2)
+    {
+        _toastText.Text = message;
+        _toast.Visibility = Visibility.Visible;
+        _toastTimer.Stop();
+        _toastTimer.Interval = TimeSpan.FromSeconds(seconds);
+        _toastTimer.Start();
+    }
+
+    // ---- subtitles: mpv draws them; size, colours and place follow the stable app's settings ----
+
+    /// <summary>The bar's height as a part of the picture, with a little air above.</summary>
+    private double BarFraction => _osdShown && !_mini && _adjuster is null && _design.Height > 0 && _bar.ActualHeight > 0
+        ? Math.Min(0.9, (_bar.ActualHeight + _bar.Margin.Bottom) / _design.Height + 0.015) : 0;
+
+    /// <summary>
+    /// The chosen height, or just above the controls while those cover it. mpv counts down from
+    /// 100 at the bottom, in percent of the picture; the last line keeps 24/1080 clear.
+    /// </summary>
+    private void PlaceSubtitles()
+    {
+        if (_mpv is not { } mpv) return;
+        const double margin = 24.0 / 1080 * 100;
+        var place = Math.Min(_liftPreview ?? _prefs.SubtitlePosition, 100 - Math.Max(0, BarFraction * 100 - margin));
+        // A second subtitle goes under the first one, which moves up by a line.
+        mpv.Set("secondary-sub-pos", Number(place));
+        mpv.Set("sub-pos", Number(mpv.SecondSubtitle is null ? place : place - 5 * _prefs.SubtitleScale));
+    }
+
+    private int? _liftPreview;
+
+    private void StyleSubtitles()
+    {
+        if (_mpv is not { } mpv) return;
+        var look = _prefs.SubtitleLook;
+        // HDR pictures make plain white glare: dim it there only.
+        var light = _context is { } c && PlayerRules.Range(c.Source) != "SDR" ? _prefs.HdrSubtitleBrightness : 1;
+        uint Dim(int shift) => (uint)Math.Round((look.Color >> shift & 0xFF) * light);
+        // 32 px on a 1080 picture in the stable app; mpv counts on 720 lines and by line height.
+        mpv.Set("sub-fonts-dir", System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "Fonts"));
+        mpv.Set("sub-font", "MiSans");
+        mpv.Set("sub-font-size", "28");
+        mpv.Set("sub-margin-y", "16");
+        mpv.Set("sub-scale", Number(_prefs.SubtitleScale));
+        mpv.Set("sub-color", $"#FF{Dim(16):X2}{Dim(8):X2}{Dim(0):X2}");
+        mpv.Set("sub-border-color", "#E6000000");
+        mpv.Set("sub-back-color", "#99000000");
+        var (style, border, shadow) = look.Edge switch
+        {
+            "box" => ("background-box", 0, 5),
+            "shadow" => ("outline-and-shadow", 0, 1.6 * look.Outline),
+            _ => ("outline-and-shadow", 1.4 * look.Outline, 1.0),
+        };
+        mpv.Set("sub-border-style", style);
+        mpv.Set("sub-border-size", Number(border));
+        mpv.Set("sub-shadow-offset", Number(shadow));
+        PlaceSubtitles();
+    }
+
+    // ---- 媒体信息 ----
+
+    private void ShowInfo()
+    {
+        if (_mpv is not { } mpv) return;
+        var rows = new List<(string, string?)>
+        {
+            ("播放内核", "mpv"),
+            ("解码器", mpv.Get("hwdec-current") is { Length: > 0 } hw and not "no" ? $"硬解 · {hw}" : "软解（CPU）"),
+            ("丢帧", mpv.Get("frame-drop-count") is { } dropped ? $"{dropped} 帧" : null),
+            ("分辨率", mpv.Get("video-params/w") is { } w && mpv.Get("video-params/h") is { } h ? $"{w} × {h}" : null),
+            ("帧率", mpv.GetDouble("container-fps") is { } fps ? $"{fps:0.000} fps" : null),
+            ("动态范围", _context is { } c ? PlayerRules.Range(c.Source) : null),
+            ("视频编码", mpv.Get("video-codec")),
+            ("音轨", mpv.Tracks().FirstOrDefault(t => t.Type == "audio" && t.Selected)?.Label),
+            ("音频输出", mpv.Get("audio-out-params/format") is { } format
+                ? $"{format} · {mpv.Get("audio-out-params/samplerate")} Hz · {mpv.Get("audio-out-params/hr-channels")}" : null),
+            ("码率", _context?.Source.Bitrate is { } bits ? $"{bits / 1_000_000.0:0.00} Mbps" : null),
+            ("缓冲", $"{Math.Max(0, (int)(_cacheS - _positionS))} 秒"),
+            ("播放方式", _transcoded ? "服务器转码" : "直接播放"),
+            ("播放 UA", _context?.UserAgent),
+            ("弹幕", _danmakuTrack is { } d ? $"{d.Comments.Length} 条 · {d.Source}" : _danmakuLoading ? "加载中…" : _danmakuError),
+        };
+        rows.AddRange(_segments.Select(s => (PlayerRules.SegmentName(s.Kind),
+            (string?)$"{PlayerRules.Clock(s.StartMs / 1000.0)} – {PlayerRules.Clock(s.EndMs / 1000.0)} · {PlayerRules.ProviderName(s.Provider)}")));
+        _infoRows.Children.Clear();
+        foreach (var (name, value) in rows)
+        {
+            if (string.IsNullOrEmpty(value)) continue;
+            var key = PlayerUi.Text(18, color: PlayerUi.TextTertiary);
+            key.Text = name;
+            key.Width = 130;
+            key.VerticalAlignment = VerticalAlignment.Top;
+            var text = PlayerUi.Text(18);
+            text.Text = value;
+            text.TextWrapping = TextWrapping.Wrap;
+            var line = new Grid();
+            Line(line, 1, key, text);
+            _infoRows.Children.Add(line);
+        }
+    }
+
+    private void ToggleInfo()
+    {
+        var show = _info.Visibility != Visibility.Visible;
+        if (show) ShowInfo();
+        _info.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    // ---- reports and closing ----
+
+    private void Report()
+    {
+        if (_stream is not { } stream || !_loaded) return;
+        _ = stream.Progress((long)(_positionS * 1000), _paused);
+    }
+
+    private void StopReporting(bool ended)
+    {
+        _report.Stop();
+        if (_stream is not { } stream || _reported == stream) return;
+        _reported = stream;
+        var at = ended && _durationS > 0 ? _durationS : _positionS;
+        _ = stream.Stopped((long)(at * 1000));
+    }
+
+    private ServerStream? _reported;
+
+    /// <summary>Leaves the player: the window goes back to how it was, and the page is taken off.</summary>
+    public void Close()
+    {
+        if (_closed) return;
+        LeaveWindow();
+        Shutdown();
+        _host.Closed();
+    }
+
+    /// <summary>Stops everything; also when the whole app closes.</summary>
+    public void Shutdown()
+    {
+        if (_closed) return;
+        StopReporting(ended: false);
+        if (_volumeTimer.IsRunning) SaveVolume();
+        _closed = true;
+        PlayerSleep.Clear();
+        ShowPointer(true);
+        foreach (var timer in new[] { _tick, _report, _toastTimer, _seekTimer, _countdownTimer, _volumeTimer }) timer.Stop();
+        _danmaku.Clock = null;
+        DropPreview();
+        var renderer = _renderer;
+        var mpv = _mpv;
+        _renderer = null;
+        _mpv = null;
+        var clear = _engine.Options.ClearCacheOnExit;
+        // The renderer goes first (it holds mpv's render context), then mpv.
+        _ = Task.Run(() =>
+        {
+            try { renderer?.Dispose(); } catch (Exception e) { System.Diagnostics.Debug.WriteLine($"mpv renderer: {e.GetType().Name}"); }
+            try { mpv?.Dispose(); } catch (Exception e) { System.Diagnostics.Debug.WriteLine($"mpv: {e.GetType().Name}"); }
+            if (clear) PlaybackCache.Clear();
+        });
+    }
+
+#if DEBUG
+    internal void ShotShowChrome() => ShowOsd();
+
+    /// <summary>Opens one of the player's views for a screenshot: more, subtitles, sources, info, slider, small or none.</summary>
+    internal void ShotOpen(string what)
+    {
+        _menu.CloseAll();
+        ClosePanel();
+        _seekBar.ShotHover(null);
+        _seekGlass.Visibility = Visibility.Collapsed;
+        if (_info.Visibility == Visibility.Visible) ToggleInfo();
+        ShowOsd();
+        switch (what)
+        {
+            case "more": OpenMoreMenu(RectOf(_moreButton.View), keyboard: true); break;
+            case "subtitles": OpenSubtitleMenu(); break;
+            case "sources": OpenSources(); break;
+            case "info": ToggleInfo(); _seekBar.ShotHover(0.4); break;
+            case "seek":
+                _seekText.Text = PlayerRules.Clock(_durationS * 0.6);
+                _seekThumb.Show(_durationS * 0.6);
+                _seekGlass.Visibility = Visibility.Visible;
+                break;
+            case "slider": Adjust(AdjustSpec.SubtitleDelay, 0, _ => { }, _ => { }); break;
+            case "slider-done": _adjuster?.Finish(); break;
+            case "small": ToggleMini(); _miniHover = true; ShowMiniPlaying(); break;
+            case "small-done": LeaveMini(); break;
+        }
+    }
+
+    /// <summary>What the online subtitle search finds for this title (count and failed sources).</summary>
+    internal async Task<string> ShotOnlineSubtitles()
+    {
+        if (_context is not { } context) return "no search";
+        try
+        {
+            var found = await context.Subtitles(SubtitleLanguage.Chinese);
+            return $"{found.Labels.Count} found" + (found.Errors.Count > 0 ? "; " + string.Join("; ", found.Errors) : "");
+        }
+        catch (Exception e) { return $"{e.GetType().Name}: {EngineTrialSession.Describe(e)}"; }
+    }
+
+    /// <summary>Runs the transcode fallback as if the original could not be played.</summary>
+    internal bool ShotTranscode() => TryTranscode();
+
+    internal bool ShotTranscoded => _transcoded;
+    internal string ShotState => $"mpv {(_loaded ? (_paused ? "Paused" : "Playing") : "loading")} at {PlayerRules.Clock(_positionS)} of {PlayerRules.Clock(_durationS)}; " +
+        $"error '{(_error.Visibility == Visibility.Visible ? _errorText.Text : "")}'";
+
+    /// <summary>The colours near the top and bottom of the picture, read back from the GPU (proves mpv draws).</summary>
+    internal Task<(uint Top, uint Bottom)?> ShotProbe(string? saveBmp = null) => _renderer?.Probe(saveBmp) ?? Task.FromResult<(uint, uint)?>(null);
+#endif
+}
+
+/// <summary>睡眠定时: at a time, or after this title. Goes on across episodes, ends with the player.</summary>
+internal static class PlayerSleep
+{
+    public static readonly int[] Presets = [15, 30, 45, 60, 90, 120];
+    public static DateTime? Deadline { get; private set; }
+    public static bool EndOfItem { get; set; }
+    public static bool Active => Deadline is not null || EndOfItem;
+    public static bool Due => Deadline is { } d && DateTime.UtcNow >= d;
+    public static void Clear() => (Deadline, EndOfItem) = (null, false);
+    public static void In(int minutes) => (Deadline, EndOfItem) = (DateTime.UtcNow.AddMinutes(minutes), false);
+    public static void AfterItem() => (Deadline, EndOfItem) = (null, true);
+    public static string Label => EndOfItem ? "本集播完" : Deadline is { } d ? $"剩 {Math.Ceiling(Math.Max(0, (d - DateTime.UtcNow).TotalMinutes))} 分钟" : "关";
+}
+#endif

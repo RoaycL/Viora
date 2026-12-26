@@ -561,6 +561,9 @@ public sealed partial class PlayerWindow : Window
 
     private void OnFailed(MediaPlayerError error, int? code)
     {
+#if VIORA_ENGINE
+        if (error is MediaPlayerError.SourceNotSupported or MediaPlayerError.DecodingError && TryServerTranscode()) return;
+#endif
         string reason = error switch
         {
             MediaPlayerError.SourceNotSupported => "系统不支持此格式或文件已损坏，请换用 H.264 / AAC 的 MP4。",
@@ -784,6 +787,9 @@ public sealed partial class PlayerWindow : Window
     private void CloseCurrentFile()
     {
         ++_request;
+#if VIORA_ENGINE
+        if (CloseServerStream()) return;
+#endif
 #if DEBUG
         if (_httpsFixtureWindow) { Close(); return; }
         if (_searchSample && OpenButton.IsEnabled)
@@ -834,6 +840,9 @@ public sealed partial class PlayerWindow : Window
         }
         _progress = null;
         _bookmark = null;
+#if VIORA_ENGINE
+        ServerStopped(player, ended);
+#endif
         _unhook?.Invoke();
         _unhook = null;
         _subtitleDefaults = null;

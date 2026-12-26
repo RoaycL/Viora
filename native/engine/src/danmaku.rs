@@ -1,0 +1,1500 @@
+//! Danmaku (弹幕): dandanplay-compatible servers (the user's own
+//! danmu_api, up to three) plus the built-in dandanplay open platform when
+//! this build carries its AppId. Same behavior as the stable app
+//! (lib/data/danmaku, lib/features/danmaku/danmaku_service.dart): search
+//! every server at once, auto-match by "Title S01E02", pick the right
+//! season and episode, then fetch, filter and colour one episode's comments.
+//! The host only draws them.
+//!
+//! A user server's address carries its token in the path
+//! (`https://host/token`), so logs and errors name the endpoint only.
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use url::Url;
+
+use crate::error::check_status;
+use crate::log::{emit, Level};
+use crate::models::{ItemKind, MediaItem};
+use crate::store::Store;
+use crate::Error;
+
+const BUILTIN_SERVER: &str = "https://api.dandanplay.net";
+/// Injected at build time from GitHub secrets; never in the source.
+const BUILTIN_APP_ID: Option<&str> = option_env!("VIORA_DANDANPLAY_APP_ID");
+const BUILTIN_APP_SECRET: Option<&str> = option_env!("VIORA_DANDANPLAY_APP_SECRET");
+/// A popular episode has 10–20k comments, a few MB.
+const MAX_BODY: usize = 64 * 1024 * 1024;
+const RAW_CACHE: usize = 4;
+const CHOICES_KEY: &str = "danmaku.choices.v1";
+const CHOICES_MAX: usize = 300;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum DanmakuConvert {
+    None,
+    /// 繁 → 简
+    T2s,
+    /// 简 → 繁
+    S2t,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum DanmakuColorMode {
+    None,
+    White,
+    Partial,
+    All,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum DanmakuMode {
+    Scroll,
+    Top,
+    Bottom,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct DanmakuConfig {
+    /// The user's servers, as typed (see `danmaku_normalize_server`).
+    pub servers: Vec<String>,
+    /// Add the built-in dandanplay last, if this build has it.
+    pub use_builtin: bool,
+    pub convert: DanmakuConvert,
+    pub color_mode: DanmakuColorMode,
+    /// Comma-separated (`,` or `，`) words; comments containing one are dropped.
+    pub block_words: String,
+    /// Same, for search results (e.g. 解说,手语).
+    pub search_block_words: String,
+    /// At most this many per episode, thinned evenly at random; 0 = all.
+    pub max_count: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct DanmakuComment {
+    /// From the start of the video.
+    pub time_ms: i64,
+    pub text: String,
+    pub mode: DanmakuMode,
+    /// 0xRRGGBB.
+    pub color: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct DanmakuAnime {
+    pub server: String,
+    pub anime_id: i64,
+    pub title: String,
+    pub kind: String,
+    pub episode_count: Option<i32>,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct DanmakuEpisode {
+    pub server: String,
+    pub episode_id: i64,
+    pub title: String,
+    pub number: Option<i32>,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct DanmakuTrack {
+    pub comments: Vec<DanmakuComment>,
+    /// e.g. 「作品(2025)【国产剧】 · 第2集」
+    pub source: String,
+    pub server: String,
+    pub episode_id: i64,
+}
+
+/// The episode or movie to find comments for.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct DanmakuTarget {
+    pub title: String,
+    /// Where a manual choice and time shift are remembered: one per series
+    /// season, or per movie.
+    pub key: String,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub movie: bool,
+}
+
+/// A manual pick, remembered per series season.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct DanmakuChoice {
+    pub server: Option<String>,
+    pub anime_id: Option<i64>,
+    pub anime_title: Option<String>,
+    /// Source episode = local episode + offset.
+    pub offset: i32,
+    /// Shift every comment later by this much (negative = earlier).
+    pub shift_ms: i64,
+}
+
+// ---- configuration ------------------------------------------------------
+
+fn builtin_credentials() -> Option<(&'static str, &'static str)> {
+    match (BUILTIN_APP_ID, BUILTIN_APP_SECRET) {
+        (Some(id), Some(secret)) if !id.is_empty() && !secret.is_empty() => Some((id, secret)),
+        _ => None,
+    }
+}
+
+/// Whether this build carries the dandanplay AppId (release builds do).
+#[uniffi::export]
+pub fn danmaku_builtin_available() -> bool {
+    builtin_credentials().is_some()
+}
+
+fn is_builtin(server: &str) -> bool {
+    builtin_credentials().is_some()
+        && (server == BUILTIN_SERVER || server.starts_with(&format!("{BUILTIN_SERVER}/")))
+}
+
+/// Adds a scheme (http for a LAN/IP host, https for a domain) and drops
+/// trailing slashes; blank stays blank.
+#[uniffi::export]
+pub fn danmaku_normalize_server(raw: String) -> String {
+    let s = raw.trim().trim_end_matches('/');
+    if s.is_empty() {
+        return String::new();
+    }
+    if s.contains("://") {
+        return s.to_owned();
+    }
+    let host = s.split([':', '/']).next().unwrap_or_default();
+    let ip = host.split('.').count() == 4
+        && host
+            .split('.')
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    let local = ip || host == "localhost" || !host.contains('.');
+    format!("{}://{s}", if local { "http" } else { "https" })
+}
+
+/// The servers in use: the user's first, the built-in dandanplay last.
+fn servers(config: &DanmakuConfig) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in &config.servers {
+        let s = danmaku_normalize_server(s.clone());
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    if config.use_builtin
+        && builtin_credentials().is_some()
+        && !out.iter().any(|s| s == BUILTIN_SERVER)
+    {
+        out.push(BUILTIN_SERVER.to_owned());
+    }
+    out
+}
+
+pub fn split_keywords(s: &str) -> Vec<String> {
+    s.split([',', '，'])
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+// ---- HTTP -------------------------------------------------------------
+
+static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    crate::net::client_builder()
+        .connect_timeout(Duration::from_secs(8))
+        // The first fetch of an episode makes the server scrape video sites.
+        .timeout(Duration::from_secs(60))
+        .user_agent("Viora")
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("static HTTP client")
+});
+
+/// `server` + `endpoint`; refuses an address with an account, query or fragment.
+fn url_of(server: &str, endpoint: &str) -> Result<Url, Error> {
+    let bad = || {
+        Error::InvalidAddress(
+            "danmaku server: use http(s)://host/token without ?query or account".into(),
+        )
+    };
+    let base = Url::parse(server).map_err(|_| bad())?;
+    if !matches!(base.scheme(), "http" | "https")
+        || base.host_str().is_none_or(str::is_empty)
+        || !base.username().is_empty()
+        || base.password().is_some()
+        || base.query().is_some()
+        || base.fragment().is_some()
+    {
+        return Err(bad());
+    }
+    Url::parse(&format!("{}{endpoint}", server.trim_end_matches('/'))).map_err(|_| bad())
+}
+
+/// X-Signature = base64(sha256(AppId + Timestamp + Path + AppSecret)), path without query.
+pub fn dandanplay_signature(
+    app_id: &str,
+    secret: &str,
+    path: &str,
+    timestamp: i64,
+) -> [(&'static str, String); 3] {
+    let digest = Sha256::digest(format!("{app_id}{timestamp}{path}{secret}").as_bytes());
+    [
+        ("X-AppId", app_id.to_owned()),
+        ("X-Timestamp", timestamp.to_string()),
+        ("X-Signature", B64.encode(digest)),
+    ]
+}
+
+/// One request; `what` names the endpoint (never the server's token path).
+async fn call(
+    server: &str,
+    endpoint: &str,
+    query: &[(&str, &str)],
+    body: Option<Value>,
+) -> Result<Value, Error> {
+    let mut url = url_of(server, endpoint)?;
+    if !query.is_empty() {
+        url.query_pairs_mut().extend_pairs(query);
+    }
+    let what = format!(
+        "danmaku {} {}",
+        if body.is_some() { "POST" } else { "GET" },
+        endpoint.split('?').next().unwrap_or(endpoint)
+    );
+    let mut req = match body {
+        Some(b) => HTTP.post(url.clone()).json(&b),
+        None => HTTP.get(url.clone()),
+    }
+    .header("Accept", "application/json");
+    if is_builtin(server) {
+        if let Some((id, secret)) = builtin_credentials() {
+            let now = crate::net::now_ms() / 1000;
+            for (k, v) in dandanplay_signature(id, secret, url.path(), now) {
+                req = req.header(k, v);
+            }
+        }
+    }
+    let started = Instant::now();
+    let host = url.host_str().unwrap_or_default().to_owned();
+    let result = req.send().await;
+    let ms = started.elapsed().as_millis();
+    let mut response = match result {
+        Ok(r) => r,
+        Err(e) => {
+            let err = Error::from(e).context(&what);
+            emit(Level::Warn, &format!("{err} [{host}] ({ms} ms)"));
+            return Err(err);
+        }
+    };
+    let status = response.status().as_u16();
+    emit(
+        if (200..300).contains(&status) {
+            Level::Debug
+        } else {
+            Level::Warn
+        },
+        &format!("{what} [{host}] -> {status} ({ms} ms)"),
+    );
+    check_status(status).map_err(|e| e.context(&format!("{what} -> HTTP {status}")))?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| Error::from(e).context(&what))?
+    {
+        if bytes.len() + chunk.len() > MAX_BODY {
+            return Err(Error::InvalidResponse(format!(
+                "{what}: response over {MAX_BODY} bytes"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| Error::InvalidResponse(format!("{what}: body is not JSON")))?;
+    if !value.is_object() {
+        return Err(Error::InvalidResponse(format!(
+            "{what}: expected an object"
+        )));
+    }
+    if value["success"] == Value::Bool(false) {
+        let message = value["errorMessage"]
+            .as_str()
+            .unwrap_or("server returned an error");
+        return Err(Error::ServerError(format!("{what}: {message}")));
+    }
+    Ok(value)
+}
+
+fn int(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+fn text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn anime_of(server: &str, j: &Value) -> DanmakuAnime {
+    let kind = j["typeDescription"]
+        .as_str()
+        .or(j["type"].as_str())
+        .unwrap_or_default();
+    DanmakuAnime {
+        server: server.to_owned(),
+        anime_id: int(&j["animeId"]).unwrap_or(0),
+        title: j["animeTitle"].as_str().unwrap_or_default().to_owned(),
+        kind: kind.to_owned(),
+        episode_count: int(&j["episodeCount"]).and_then(|n| i32::try_from(n).ok()),
+    }
+}
+
+fn episode_of(server: &str, j: &Value) -> DanmakuEpisode {
+    let title = j["episodeTitle"].as_str().unwrap_or_default().to_owned();
+    // Some servers send no episodeNumber (or 0): read 第10集 / EP10 from the title.
+    let number = match int(&j["episodeNumber"]).and_then(|n| i32::try_from(n).ok()) {
+        Some(n) if n > 0 => Some(n),
+        _ => episode_number_in(&title),
+    };
+    DanmakuEpisode {
+        server: server.to_owned(),
+        episode_id: int(&j["episodeId"]).unwrap_or(0),
+        title,
+        number,
+    }
+}
+
+// ---- client calls -------------------------------------------------------
+
+/// Checks one server: an empty search answers quickly; a wrong token gives
+/// AuthRejected, a wrong address ItemUnavailable.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn danmaku_test(server: String) -> Result<(), Error> {
+    let server = danmaku_normalize_server(server);
+    call(&server, "/api/v2/search/anime", &[("keyword", "")], None)
+        .await
+        .map(|_| ())
+}
+
+/// Searches every server at once. The user's servers come first; a
+/// built-in result with the same title as one of theirs is dropped; the
+/// wanted season ranks first; blocked titles go.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn danmaku_search(
+    config: DanmakuConfig,
+    keyword: String,
+    season: Option<i32>,
+    movie: bool,
+) -> Vec<DanmakuAnime> {
+    let servers = servers(&config);
+    let mut tasks = tokio::task::JoinSet::new();
+    for (i, server) in servers.iter().cloned().enumerate() {
+        let keyword = keyword.clone();
+        tasks.spawn(async move {
+            let found = match call(
+                &server,
+                "/api/v2/search/anime",
+                &[("keyword", &keyword)],
+                None,
+            )
+            .await
+            {
+                Ok(j) => j["animes"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter(|a| a.is_object())
+                            .map(|a| anime_of(&server, a))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
+            (i, found)
+        });
+    }
+    let mut results: Vec<Vec<DanmakuAnime>> = vec![Vec::new(); servers.len()];
+    while let Some(Ok((i, found))) = tasks.join_next().await {
+        results[i] = found;
+    }
+    let blocked = split_keywords(&config.search_block_words);
+    merge_search(&servers, results, &keyword, season, movie, &blocked)
+}
+
+fn merge_search(
+    servers: &[String],
+    results: Vec<Vec<DanmakuAnime>>,
+    keyword: &str,
+    season: Option<i32>,
+    movie: bool,
+    blocked: &[String],
+) -> Vec<DanmakuAnime> {
+    // A blocked result doesn't count: it must not hide the clean built-in one.
+    let own_titles: std::collections::HashSet<String> = servers
+        .iter()
+        .zip(&results)
+        .filter(|(s, _)| !is_builtin(s))
+        .flat_map(|(_, r)| r.iter())
+        .filter(|a| !blocked.iter().any(|w| a.title.contains(w.as_str())))
+        .map(|a| same_title_key(&a.title))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut merged = Vec::new();
+    for (server, found) in servers.iter().zip(results) {
+        let builtin = is_builtin(server);
+        for a in found {
+            let id = format!("{}#{}", if builtin { "b" } else { "u" }, a.anime_id);
+            if seen.insert(id) && (!builtin || !own_titles.contains(&same_title_key(&a.title))) {
+                merged.push(a);
+            }
+        }
+    }
+    rank_animes(merged, keyword, season, movie, blocked)
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn danmaku_episodes(anime: DanmakuAnime) -> Result<Vec<DanmakuEpisode>, Error> {
+    let j = call(
+        &anime.server,
+        &format!("/api/v2/bangumi/{}", anime.anime_id),
+        &[],
+        None,
+    )
+    .await?;
+    Ok(j["bangumi"]["episodes"]
+        .as_array()
+        .map(|eps| {
+            eps.iter()
+                .filter(|e| e.is_object())
+                .map(|e| episode_of(&anime.server, e))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+struct Matched {
+    server: String,
+    episode_id: i64,
+    anime_title: String,
+    episode_title: String,
+}
+
+/// Auto-match "Title S01E02" on every server; the first server (in order) that matched wins.
+async fn auto_match(servers: &[String], file_name: &str) -> Option<Matched> {
+    let mut tasks = tokio::task::JoinSet::new();
+    for (i, server) in servers.iter().cloned().enumerate() {
+        // dandanplay wants a file hash by default; we only have the name.
+        let mut body = json!({ "fileName": file_name });
+        if is_builtin(&server) {
+            body["matchMode"] = json!("fileNameOnly");
+        }
+        tasks.spawn(async move {
+            let found = call(&server, "/api/v2/match", &[], Some(body))
+                .await
+                .ok()
+                .and_then(|j| {
+                    let m = j["matches"]
+                        .as_array()?
+                        .iter()
+                        .find(|m| m.is_object())?
+                        .clone();
+                    if j["isMatched"] != Value::Bool(true) {
+                        return None;
+                    }
+                    Some(Matched {
+                        episode_id: int(&m["episodeId"])?,
+                        anime_title: text(&m["animeTitle"]),
+                        episode_title: text(&m["episodeTitle"]),
+                        server,
+                    })
+                });
+            (i, found)
+        });
+    }
+    let mut results: Vec<Option<Matched>> = (0..servers.len()).map(|_| None).collect();
+    while let Some(Ok((i, found))) = tasks.join_next().await {
+        results[i] = found;
+    }
+    results.into_iter().flatten().next()
+}
+
+/// Parsed comments before filtering, for the last few episodes: switching
+/// back or changing filters needs no new download.
+type RawCache = VecDeque<(String, Arc<Vec<DanmakuComment>>)>;
+static RAW: LazyLock<Mutex<RawCache>> = LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+/// One episode's comments, filtered and coloured by `config`.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn danmaku_load(
+    config: DanmakuConfig,
+    server: String,
+    episode_id: i64,
+    source: String,
+) -> Result<DanmakuTrack, Error> {
+    let key = format!("{server}#{episode_id}");
+    let cached = {
+        let raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
+        raw.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
+    };
+    let raw = match cached {
+        Some(raw) => raw,
+        None => {
+            let j = call(
+                &server,
+                &format!("/api/v2/comment/{episode_id}"),
+                &[
+                    ("withRelated", "true"),
+                    ("chConvert", "0"),
+                    ("format", "json"),
+                ],
+                None,
+            )
+            .await?;
+            let parsed = Arc::new(
+                tokio::task::spawn_blocking(move || parse_comments(&j))
+                    .await
+                    .unwrap_or_default(),
+            );
+            // A server that failed to scrape answers 0 comments: ask again next time.
+            if !parsed.is_empty() {
+                let mut raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
+                raw.retain(|(k, _)| *k != key);
+                raw.push_back((key, parsed.clone()));
+                while raw.len() > RAW_CACHE {
+                    raw.pop_front();
+                }
+            }
+            parsed
+        }
+    };
+    let comments = tokio::task::spawn_blocking(move || {
+        process_comments(
+            &raw,
+            config.convert,
+            &split_keywords(&config.block_words),
+            config.max_count,
+            config.color_mode,
+            &mut Rng::seeded(),
+        )
+    })
+    .await
+    .unwrap_or_default();
+    Ok(DanmakuTrack {
+        comments,
+        source,
+        server,
+        episode_id,
+    })
+}
+
+// ---- resolving one episode ------------------------------------------------
+
+/// What to look for when playing `item` on server `server_id`.
+#[uniffi::export]
+pub fn danmaku_target(server_id: String, item: MediaItem) -> DanmakuTarget {
+    let episode = item.kind == ItemKind::Episode;
+    DanmakuTarget {
+        title: if episode {
+            item.series_name
+                .clone()
+                .unwrap_or_else(|| item.name.clone())
+        } else {
+            item.name.clone()
+        },
+        key: if episode {
+            format!(
+                "{server_id}/{}/s{}",
+                item.series_id.as_deref().unwrap_or(&item.id),
+                item.season_number.unwrap_or(0)
+            )
+        } else {
+            format!("{server_id}/{}", item.id)
+        },
+        season: if episode { item.season_number } else { None },
+        episode: if episode { item.episode_number } else { None },
+        movie: !episode,
+    }
+}
+
+/// 「Title S01E02」 for auto-match; a movie is its title.
+pub fn file_name(t: &DanmakuTarget) -> String {
+    match (t.movie, t.season, t.episode) {
+        (false, Some(s), Some(e)) => format!("{} S{s:02}E{e:02}", t.title),
+        _ => t.title.clone(),
+    }
+}
+
+fn source_label(anime: &str, episode: &str) -> String {
+    [anime, episode]
+        .iter()
+        .filter(|s| !s.trim().is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// The remembered pick first (while its server is still in use), then the
+/// servers' auto-match (if it really is this title and season), then a
+/// search for the closest title. None when nothing fits.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn danmaku_resolve(
+    store: Arc<Store>,
+    config: DanmakuConfig,
+    target: DanmakuTarget,
+) -> Result<Option<DanmakuTrack>, Error> {
+    let servers = servers(&config);
+    if servers.is_empty() {
+        return Ok(None);
+    }
+    if let Some(choice) = danmaku_choice(store, target.key.clone())? {
+        if let (Some(server), Some(id)) = (&choice.server, choice.anime_id) {
+            if servers.contains(server) {
+                let anime = DanmakuAnime {
+                    server: server.clone(),
+                    anime_id: id,
+                    title: choice.anime_title.clone().unwrap_or_default(),
+                    kind: String::new(),
+                    episode_count: None,
+                };
+                match load_episode_of(&config, &anime, &target, choice.offset).await {
+                    Ok(Some(track)) => return Ok(Some(track)),
+                    Ok(None) => {}
+                    Err(e) => emit(
+                        Level::Info,
+                        &format!("danmaku: remembered pick failed: {e}"),
+                    ),
+                }
+            }
+        }
+    }
+    if target.title.trim().is_empty() {
+        return Ok(None);
+    }
+    let name = file_name(&target);
+    if let Some(m) = auto_match(&servers, &name).await {
+        if match_fits(&m.anime_title, &target.title, target.season) {
+            let source = source_label(&m.anime_title, &m.episode_title);
+            let track = danmaku_load(config.clone(), m.server, m.episode_id, source).await?;
+            emit(
+                Level::Debug,
+                &format!("danmaku: auto-match, {} comments", track.comments.len()),
+            );
+            if !track.comments.is_empty() {
+                return Ok(Some(track));
+            }
+        } else {
+            emit(
+                Level::Debug,
+                "danmaku: auto-match is another title or season, searching instead",
+            );
+        }
+    }
+    let found = danmaku_search(
+        config.clone(),
+        target.title.clone(),
+        target.season,
+        target.movie,
+    )
+    .await;
+    let Some(best) = pick_anime(&found, &target.title, target.season, target.movie) else {
+        emit(
+            Level::Debug,
+            &format!("danmaku: no fitting title among {} results", found.len()),
+        );
+        return Ok(None);
+    };
+    load_episode_of(&config, &best, &target, 0).await
+}
+
+/// With a title chosen: the local episode (plus offset), or a movie's first entry.
+async fn load_episode_of(
+    config: &DanmakuConfig,
+    anime: &DanmakuAnime,
+    target: &DanmakuTarget,
+    offset: i32,
+) -> Result<Option<DanmakuTrack>, Error> {
+    let episodes = danmaku_episodes(anime.clone()).await?;
+    let picked = match (target.movie, target.episode) {
+        (false, Some(n)) => pick_episode(&episodes, n.saturating_add(offset)),
+        _ => episodes.first(),
+    };
+    let Some(ep) = picked else { return Ok(None) };
+    let source = source_label(&anime.title, &ep.title);
+    danmaku_load(config.clone(), anime.server.clone(), ep.episode_id, source)
+        .await
+        .map(Some)
+}
+
+// ---- remembered choices ---------------------------------------------------
+
+fn choices(store: &Store) -> Result<Vec<(String, DanmakuChoice)>, Error> {
+    let Some(raw) = store.setting(CHOICES_KEY.into())? else {
+        return Ok(Vec::new());
+    };
+    let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(Vec::new());
+    };
+    Ok(rows
+        .iter()
+        .filter_map(|r| {
+            Some((
+                r["key"].as_str()?.to_owned(),
+                DanmakuChoice {
+                    server: r["server"].as_str().map(str::to_owned),
+                    anime_id: r["animeId"].as_i64(),
+                    anime_title: r["animeTitle"].as_str().map(str::to_owned),
+                    offset: r["offset"]
+                        .as_i64()
+                        .and_then(|n| i32::try_from(n).ok())
+                        .unwrap_or(0),
+                    shift_ms: r["shiftMs"].as_i64().unwrap_or(0),
+                },
+            ))
+        })
+        .collect())
+}
+
+#[uniffi::export]
+pub fn danmaku_choice(store: Arc<Store>, key: String) -> Result<Option<DanmakuChoice>, Error> {
+    Ok(choices(&store)?
+        .into_iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, c)| c))
+}
+
+/// Remembers a manual pick or time shift; the oldest go past 300.
+#[uniffi::export]
+pub fn danmaku_set_choice(
+    store: Arc<Store>,
+    key: String,
+    choice: DanmakuChoice,
+) -> Result<(), Error> {
+    let mut all = choices(&store)?;
+    all.retain(|(k, _)| *k != key);
+    all.push((key, choice));
+    let start = all.len().saturating_sub(CHOICES_MAX);
+    let rows: Vec<Value> = all[start..]
+        .iter()
+        .map(|(k, c)| {
+            json!({"key": k, "server": c.server, "animeId": c.anime_id, "animeTitle": c.anime_title,
+                   "offset": c.offset, "shiftMs": c.shift_ms})
+        })
+        .collect();
+    store.set_setting(CHOICES_KEY.into(), Some(Value::Array(rows).to_string()))
+}
+
+// ---- comments: parse, filter, colour --------------------------------------
+
+/// `/api/v2/comment` body. `p` is "time,mode,color,…"; with 8+ parts it is
+/// bilibili's "time,mode,size,color,…". Mode 4 = bottom, 5 = top, else scroll.
+pub fn parse_comments(json: &Value) -> Vec<DanmakuComment> {
+    let mut out = Vec::new();
+    for c in json["comments"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        if !c.is_object() {
+            continue;
+        }
+        let message = if c.get("m").is_some_and(|m| !m.is_null()) {
+            &c["m"]
+        } else {
+            &c["message"]
+        };
+        let message = text(message);
+        let message = message.trim();
+        let p = text(&c["p"]);
+        if message.is_empty() || p.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = p.split(',').collect();
+        let Some(time) = parts[0]
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|t| t.is_finite() && *t >= 0.0)
+        else {
+            continue;
+        };
+        let mode = parts
+            .get(1)
+            .and_then(|m| m.trim().parse::<i64>().ok())
+            .unwrap_or(1);
+        let color_at = if parts.len() >= 8 { 3 } else { 2 };
+        let color = parts
+            .get(color_at)
+            .and_then(|c| c.trim().parse::<i64>().ok())
+            .unwrap_or(0xFF_FFFF);
+        out.push(DanmakuComment {
+            time_ms: (time * 1000.0).round() as i64,
+            text: message.split_whitespace().collect::<Vec<_>>().join(" "),
+            mode: match mode {
+                4 => DanmakuMode::Bottom,
+                5 => DanmakuMode::Top,
+                _ => DanmakuMode::Scroll,
+            },
+            color: (color & 0xFF_FFFF) as u32,
+        });
+    }
+    out.sort_by_key(|c| c.time_ms);
+    out
+}
+
+/// Red, yellow, orange, pink, purple, light blue, light green.
+pub const PALETTE: [u32; 7] = [
+    16711680, 16776960, 16752384, 16738740, 13445375, 11730943, 11730790,
+];
+
+/// Small xorshift; colours and thinning need no strong randomness.
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn seeded() -> Self {
+        let mut seed = [0u8; 8];
+        let _ = getrandom::getrandom(&mut seed);
+        Self(u64::from_le_bytes(seed) | 1)
+    }
+
+    pub fn with_seed(seed: u64) -> Self {
+        Self(seed | 1)
+    }
+
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// 简 → 繁, one character at a time (OpenCC's character table, first form).
+static S2T: LazyLock<HashMap<char, char>> = LazyLock::new(|| {
+    include_str!("../data/opencc/STCharacters.txt")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| {
+            let (from, to) = l.split_once('\t')?;
+            let mut from = from.chars();
+            let first = from.next()?;
+            let to = to.split(' ').next()?.chars().next()?;
+            from.next().is_none().then_some((first, to))
+        })
+        .collect()
+});
+
+pub fn simplified_to_traditional(s: &str) -> String {
+    s.chars().map(|c| *S2T.get(&c).unwrap_or(&c)).collect()
+}
+
+/// Conversion, blocked words, the count limit (random, even over the
+/// whole video) and colours, in that order.
+pub fn process_comments(
+    input: &[DanmakuComment],
+    convert: DanmakuConvert,
+    block_words: &[String],
+    max_count: i32,
+    color_mode: DanmakuColorMode,
+    rng: &mut Rng,
+) -> Vec<DanmakuComment> {
+    let mut list: Vec<DanmakuComment> = input
+        .iter()
+        .map(|c| {
+            let text = match convert {
+                DanmakuConvert::None => return c.clone(),
+                DanmakuConvert::T2s => fast2s::convert(&c.text),
+                DanmakuConvert::S2t => simplified_to_traditional(&c.text),
+            };
+            DanmakuComment { text, ..c.clone() }
+        })
+        .filter(|c| !block_words.iter().any(|w| c.text.contains(w.as_str())))
+        .collect();
+    let max = usize::try_from(max_count).unwrap_or(0);
+    if max > 0 && list.len() > max {
+        // Partial Fisher–Yates: the first `max` are a uniform sample.
+        for i in 0..max {
+            let j = i + rng.below(list.len() - i);
+            list.swap(i, j);
+        }
+        list.truncate(max);
+        list.sort_by_key(|c| c.time_ms);
+    }
+    if color_mode != DanmakuColorMode::None {
+        for c in &mut list {
+            c.color = match color_mode {
+                DanmakuColorMode::White => 0xFF_FFFF,
+                DanmakuColorMode::Partial if rng.next() & 1 == 0 => 0xFF_FFFF,
+                _ => PALETTE[rng.below(PALETTE.len())],
+            };
+        }
+    }
+    list
+}
+
+// ---- matching rules -------------------------------------------------------
+
+/// Title without what follows the first (, （ or 【, trimmed.
+fn head(title: &str) -> &str {
+    title
+        .split(['(', '（', '【'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+}
+
+/// Two sources' titles for the same work: no spaces, 【source】/[tags] or (year).
+pub fn same_title_key(title: &str) -> String {
+    let lower = title.to_lowercase();
+    let mut out = String::new();
+    let mut rest = lower.as_str();
+    while let Some(c) = rest.chars().next() {
+        let close = match c {
+            '【' => Some('】'),
+            '[' => Some(']'),
+            _ => None,
+        };
+        if let Some(close) = close {
+            if let Some(end) = rest[c.len_utf8()..].find(close) {
+                rest = &rest[c.len_utf8() + end + close.len_utf8()..];
+                continue;
+            }
+        }
+        if matches!(c, '(' | '（') {
+            let inner = &rest[c.len_utf8()..];
+            let digits: String = inner.chars().take(4).collect();
+            if digits.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit()) {
+                if let Some(next) = inner[4..]
+                    .chars()
+                    .next()
+                    .filter(|n| matches!(n, ')' | '）'))
+                {
+                    rest = &inner[4 + next.len_utf8()..];
+                    continue;
+                }
+            }
+        }
+        if !c.is_whitespace() {
+            out.push(c);
+        }
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+const ZH_DIGITS: &[(char, i64)] = &[
+    ('零', 0),
+    ('一', 1),
+    ('二', 2),
+    ('两', 2),
+    ('三', 3),
+    ('四', 4),
+    ('五', 5),
+    ('六', 6),
+    ('七', 7),
+    ('八', 8),
+    ('九', 9),
+    ('壹', 1),
+    ('贰', 2),
+    ('貳', 2),
+    ('叁', 3),
+    ('參', 3),
+    ('肆', 4),
+    ('伍', 5),
+    ('陆', 6),
+    ('陸', 6),
+    ('柒', 7),
+    ('捌', 8),
+    ('玖', 9),
+];
+const ZH_UNITS: &[(char, i64)] = &[
+    ('十', 10),
+    ('百', 100),
+    ('千', 1000),
+    ('拾', 10),
+    ('佰', 100),
+    ('仟', 1000),
+];
+
+fn zh_digit(c: char) -> Option<i64> {
+    ZH_DIGITS.iter().find(|(d, _)| *d == c).map(|(_, v)| *v)
+}
+
+fn zh_unit(c: char) -> Option<i64> {
+    ZH_UNITS.iter().find(|(d, _)| *d == c).map(|(_, v)| *v)
+}
+
+/// The numerals the season patterns accept (digits plus 十 / 拾).
+fn is_zh_numeral(c: char) -> bool {
+    zh_digit(c).is_some() || matches!(c, '十' | '拾')
+}
+
+/// 十二 → 12, 二十 → 20, 叁 → 3; Arabic digits as they are.
+pub fn chinese_number(s: &str) -> i64 {
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        return s.parse().unwrap_or(0);
+    }
+    let (mut result, mut current, mut last_unit) = (0i64, 0i64, 1i64);
+    for c in s.chars() {
+        if let Some(d) = zh_digit(c) {
+            current = d;
+        } else if let Some(unit) = zh_unit(c) {
+            if current == 0 {
+                current = 1;
+            }
+            if unit >= last_unit {
+                result = (result + current) * unit;
+            } else {
+                result += current * unit;
+            }
+            last_unit = unit;
+            current = 0;
+        }
+    }
+    result + current
+}
+
+/// Season 1 matches 「作品(2025)」; season 2 matches 「作品 第二季」 or 「作品2」.
+pub fn match_season(anime_title: &str, query: &str, season: i32) -> bool {
+    let title = head(anime_title);
+    let Some(after) = title.strip_prefix(query) else {
+        return false;
+    };
+    let after = after.trim();
+    if after.is_empty() {
+        return season == 1;
+    }
+    let digits: String = after
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
+        .collect();
+    if !digits.is_empty() && digits.parse::<i64>().ok() == Some(i64::from(season)) {
+        return true;
+    }
+    let zh: String = after
+        .chars()
+        .skip_while(|c| !is_zh_numeral(*c))
+        .take_while(|c| is_zh_numeral(*c))
+        .collect();
+    !zh.is_empty() && chinese_number(&zh) == i64::from(season)
+}
+
+/// The episode number in 第10集 / 第 10 话 / EP10 / E10 / 10; None otherwise
+/// (a year or other number does not count).
+pub fn episode_number_in(title: &str) -> Option<i32> {
+    let t = title.trim();
+    let positive = |n: Option<i64>| n.filter(|n| *n > 0).and_then(|n| i32::try_from(n).ok());
+    // 第 N 集 / 话 / 話 / 期 / 回
+    for (i, _) in t.match_indices('第') {
+        let rest = t[i + '第'.len_utf8()..].trim_start();
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if digits.is_empty() {
+            continue;
+        }
+        let after = rest[digits.len()..].trim_start();
+        if after.starts_with(['集', '话', '話', '期', '回']) {
+            return positive(digits.parse().ok());
+        }
+    }
+    // EP10 / E10, not inside a word
+    let chars: Vec<char> = t.chars().collect();
+    for i in 0..chars.len() {
+        if !matches!(chars[i], 'e' | 'E') || (i > 0 && chars[i - 1].is_ascii_alphabetic()) {
+            continue;
+        }
+        let mut j = i + 1;
+        if j < chars.len() && matches!(chars[j], 'p' | 'P') {
+            j += 1;
+        }
+        while j < chars.len() && chars[j].is_whitespace() {
+            j += 1;
+        }
+        let run: String = chars[j..]
+            .iter()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if (1..=4).contains(&run.len()) {
+            return positive(run.parse().ok());
+        }
+    }
+    if (1..=4).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit()) {
+        return positive(t.parse().ok());
+    }
+    None
+}
+
+/// Which season a title is after the query: 作品 → 1, 作品 第二季 / 作品2 /
+/// 作品 S2 → 2; None when it doesn't start with the query or the rest is not a season.
+pub fn season_of_title(anime_title: &str, query: &str) -> Option<i32> {
+    let title = head(anime_title);
+    let after = title.strip_prefix(query)?.trim();
+    if after.is_empty() {
+        return Some(1);
+    }
+    let int = |s: &str| s.parse::<i64>().ok().and_then(|n| i32::try_from(n).ok());
+    if let Some(n) = after.strip_prefix(['S', 's']) {
+        if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
+            return int(n);
+        }
+    }
+    let body = after.strip_prefix('第').map_or(after, str::trim_start);
+    let digits: String = body.chars().take_while(char::is_ascii_digit).collect();
+    if !digits.is_empty() {
+        let tail = body[digits.len()..].trim_start();
+        if tail.is_empty() || tail == "季" || tail == "部" {
+            return int(&digits);
+        }
+    }
+    let body = after.strip_prefix('第').unwrap_or(after);
+    let zh: String = body.chars().take_while(|c| is_zh_numeral(*c)).collect();
+    if !zh.is_empty() && matches!(&body[zh.len()..], "季" | "部") {
+        return i32::try_from(chinese_number(&zh)).ok();
+    }
+    None
+}
+
+/// Whether an auto-match is this title (and season): a different name, or
+/// a title that says it is another season, is refused.
+pub fn match_fits(anime_title: &str, query: &str, season: Option<i32>) -> bool {
+    let title = head(anime_title);
+    if title.is_empty() || query.is_empty() {
+        return true;
+    }
+    if !title.contains(query) && !query.contains(title) {
+        return false;
+    }
+    let Some(season) = season else { return true };
+    match season_of_title(anime_title, query) {
+        None => true,
+        Some(s) => s == season || (s == 1 && title == query),
+    }
+}
+
+/// The wanted season first, then exact titles; blocked or untitled results go.
+pub fn rank_animes(
+    animes: Vec<DanmakuAnime>,
+    query: &str,
+    season: Option<i32>,
+    movie: bool,
+    blocked: &[String],
+) -> Vec<DanmakuAnime> {
+    let score = |a: &DanmakuAnime| {
+        let title = head(&a.title);
+        if movie {
+            let is_movie = a.kind.contains("电影") || a.title.contains("电影");
+            return i32::from(title == query) * 2 + i32::from(is_movie);
+        }
+        if season.is_some_and(|s| match_season(&a.title, query, s)) {
+            return 3;
+        }
+        i32::from(title == query)
+    };
+    let mut scored: Vec<(i32, DanmakuAnime)> = animes
+        .into_iter()
+        .filter(|a| !a.title.is_empty() && !blocked.iter().any(|w| a.title.contains(w.as_str())))
+        .map(|a| (score(&a), a))
+        .collect();
+    // Stable: equal scores keep the servers' order.
+    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    scored.into_iter().map(|(_, a)| a).collect()
+}
+
+/// Only this very title (or explicitly this season): 「作品」 never picks
+/// 「作品2外传」, season 2 never picks season 1.
+pub fn pick_anime(
+    ranked: &[DanmakuAnime],
+    query: &str,
+    season: Option<i32>,
+    movie: bool,
+) -> Option<DanmakuAnime> {
+    for a in ranked {
+        if head(&a.title) == query {
+            return Some(a.clone());
+        }
+        if movie {
+            continue;
+        }
+        if season.is_some_and(|s| match_season(&a.title, query, s)) {
+            return Some(a.clone());
+        }
+    }
+    None
+}
+
+/// Same episode number first, else the n-th in order.
+pub fn pick_episode(episodes: &[DanmakuEpisode], number: i32) -> Option<&DanmakuEpisode> {
+    if number <= 0 || episodes.is_empty() {
+        return None;
+    }
+    episodes
+        .iter()
+        .find(|e| e.number == Some(number))
+        .or_else(|| episodes.get(usize::try_from(number - 1).ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn anime(title: &str, kind: &str) -> DanmakuAnime {
+        DanmakuAnime {
+            server: "s".into(),
+            anime_id: 1,
+            title: title.into(),
+            kind: kind.into(),
+            episode_count: None,
+        }
+    }
+
+    #[test]
+    fn numbers_seasons_and_episodes() {
+        assert_eq!(chinese_number("十二"), 12);
+        assert_eq!(chinese_number("二十"), 20);
+        assert_eq!(chinese_number("叁"), 3);
+        assert_eq!(chinese_number("一百零五"), 105);
+        assert!(match_season("凡人修仙传(2025)", "凡人修仙传", 1));
+        assert!(match_season("凡人修仙传 第二季", "凡人修仙传", 2));
+        assert!(match_season("凡人修仙传2", "凡人修仙传", 2));
+        assert!(!match_season("凡人修仙传2", "凡人修仙传", 1));
+        assert_eq!(season_of_title("庆余年", "庆余年"), Some(1));
+        assert_eq!(season_of_title("庆余年 第二季", "庆余年"), Some(2));
+        assert_eq!(season_of_title("庆余年2", "庆余年"), Some(2));
+        assert_eq!(season_of_title("庆余年 S3", "庆余年"), Some(3));
+        assert_eq!(season_of_title("庆余年 第 4 部", "庆余年"), Some(4));
+        assert_eq!(season_of_title("庆余年 解说版", "庆余年"), None);
+        assert_eq!(episode_number_in("第10集"), Some(10));
+        assert_eq!(episode_number_in("第 7 话 出发"), Some(7));
+        assert_eq!(episode_number_in("EP12"), Some(12));
+        assert_eq!(episode_number_in("S01 E3"), Some(3));
+        assert_eq!(
+            episode_number_in("Episode"),
+            None,
+            "the E of a word is not an episode"
+        );
+        assert_eq!(episode_number_in("2024"), Some(2024));
+        assert_eq!(episode_number_in("12345"), None);
+        assert_eq!(episode_number_in("E12345"), None);
+        assert_eq!(episode_number_in("精彩片段"), None);
+    }
+
+    #[test]
+    fn titles_compare_without_tags_year_or_spaces() {
+        assert_eq!(same_title_key("凡人 修仙传(2025)【国产剧】"), "凡人修仙传");
+        assert_eq!(same_title_key("[字幕组] Show （2019）"), "show");
+        assert_eq!(same_title_key("Show (20a9)"), "show(20a9)");
+        assert_eq!(same_title_key("未闭合【标签"), "未闭合【标签");
+    }
+
+    #[test]
+    fn auto_match_must_be_this_title_and_season() {
+        assert!(match_fits("凡人修仙传", "凡人修仙传", Some(1)));
+        assert!(!match_fits("斗罗大陆", "凡人修仙传", Some(1)));
+        assert!(!match_fits("庆余年 第二季", "庆余年", Some(1)));
+        assert!(
+            match_fits("庆余年", "庆余年", Some(2)),
+            "one entry numbering all seasons"
+        );
+        assert!(match_fits("庆余年 解说版", "庆余年", Some(2)));
+    }
+
+    #[test]
+    fn ranking_and_picking() {
+        let found = vec![
+            anime("斗罗大陆2绝世唐门", ""),
+            anime("斗罗大陆 第二季", ""),
+            anime("斗罗大陆(2018)【国创】", ""),
+            anime("斗罗大陆 手语版", ""),
+        ];
+        let blocked = split_keywords("手语，解说");
+        let ranked = rank_animes(found.clone(), "斗罗大陆", Some(2), false, &blocked);
+        assert_eq!(
+            ranked[0].title, "斗罗大陆2绝世唐门",
+            "season-2 entries first, servers' order kept"
+        );
+        assert_eq!(ranked.len(), 3);
+        assert_eq!(
+            pick_anime(&ranked, "斗罗大陆", Some(2), false)
+                .unwrap()
+                .title,
+            "斗罗大陆2绝世唐门"
+        );
+        let first = rank_animes(found, "斗罗大陆", Some(1), false, &blocked);
+        assert_eq!(
+            pick_anime(&first, "斗罗大陆", Some(1), false)
+                .unwrap()
+                .title,
+            "斗罗大陆(2018)【国创】"
+        );
+        let movies = rank_animes(
+            vec![
+                anime("流浪地球 解说", "TV"),
+                anime("流浪地球", "剧场版/电影"),
+            ],
+            "流浪地球",
+            None,
+            true,
+            &[],
+        );
+        assert_eq!(movies[0].kind, "剧场版/电影");
+        let eps = [
+            DanmakuEpisode {
+                server: "s".into(),
+                episode_id: 10,
+                title: "第1集".into(),
+                number: Some(1),
+            },
+            DanmakuEpisode {
+                server: "s".into(),
+                episode_id: 30,
+                title: "特别篇".into(),
+                number: None,
+            },
+            DanmakuEpisode {
+                server: "s".into(),
+                episode_id: 20,
+                title: "第2集".into(),
+                number: Some(2),
+            },
+        ];
+        assert_eq!(pick_episode(&eps, 2).unwrap().episode_id, 20);
+        assert_eq!(
+            pick_episode(&eps, 3).unwrap().episode_id,
+            20,
+            "no number 3: the third in order"
+        );
+        assert!(pick_episode(&eps, 4).is_none() && pick_episode(&eps, 0).is_none());
+    }
+
+    #[test]
+    fn comments_parse_and_filter() {
+        let body = json!({"comments": [
+            {"p": "12.5,1,16777215", "m": "  好  看 "},
+            {"p": "3,5,0,255,1,2,3,4", "m": "顶部 bili"},
+            {"p": "4,4,65280", "message": "底部"},
+            {"p": "-1,1,1", "m": "bad time"},
+            {"p": "", "m": "no p"},
+            {"p": "5,1", "m": ""},
+            {"p": "6,9,notacolor", "m": 42},
+        ]});
+        let parsed = parse_comments(&body);
+        let got: Vec<_> = parsed
+            .iter()
+            .map(|c| (c.time_ms, c.text.as_str(), c.mode, c.color))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (3_000, "顶部 bili", DanmakuMode::Top, 255),
+                (4_000, "底部", DanmakuMode::Bottom, 65280),
+                (6_000, "42", DanmakuMode::Scroll, 0xFF_FFFF),
+                (12_500, "好 看", DanmakuMode::Scroll, 0xFF_FFFF),
+            ]
+        );
+        let mut rng = Rng::with_seed(7);
+        let out = process_comments(
+            &parsed,
+            DanmakuConvert::None,
+            &split_keywords("好"),
+            2,
+            DanmakuColorMode::White,
+            &mut rng,
+        );
+        assert_eq!(out.len(), 2);
+        assert!(out.windows(2).all(|w| w[0].time_ms <= w[1].time_ms));
+        assert!(out
+            .iter()
+            .all(|c| c.color == 0xFF_FFFF && !c.text.contains('好')));
+        let colored = process_comments(
+            &parsed,
+            DanmakuConvert::None,
+            &[],
+            0,
+            DanmakuColorMode::All,
+            &mut rng,
+        );
+        assert!(colored.iter().all(|c| PALETTE.contains(&c.color)));
+    }
+
+    #[test]
+    fn script_conversion_both_ways() {
+        assert_eq!(
+            simplified_to_traditional("发现后面的头发"),
+            "發現後面的頭發"
+        );
+        let c = DanmakuComment {
+            time_ms: 0,
+            text: "這個視頻".into(),
+            mode: DanmakuMode::Scroll,
+            color: 0,
+        };
+        let out = process_comments(
+            &[c],
+            DanmakuConvert::T2s,
+            &[],
+            0,
+            DanmakuColorMode::None,
+            &mut Rng::with_seed(1),
+        );
+        assert_eq!(out[0].text, "这个视频");
+    }
+
+    #[test]
+    fn servers_and_signature() {
+        assert_eq!(
+            danmaku_normalize_server(" danmu.example.com/tok/ ".into()),
+            "https://danmu.example.com/tok"
+        );
+        assert_eq!(
+            danmaku_normalize_server("192.168.1.3:9321/tok".into()),
+            "http://192.168.1.3:9321/tok"
+        );
+        assert_eq!(
+            danmaku_normalize_server("nas:9321".into()),
+            "http://nas:9321"
+        );
+        assert_eq!(danmaku_normalize_server("  ".into()), "");
+        let [id, ts, sig] =
+            dandanplay_signature("app", "secret", "/api/v2/comment/1", 1_700_000_000);
+        assert_eq!((id.1.as_str(), ts.1.as_str()), ("app", "1700000000"));
+        let want = B64.encode(Sha256::digest(b"app1700000000/api/v2/comment/1secret"));
+        assert_eq!(sig.1, want);
+        assert!(url_of("https://u:p@host/tok", "/api").is_err());
+        assert!(url_of("https://host/tok?x=1", "/api").is_err());
+        assert_eq!(
+            url_of("https://host/tok", "/api/v2/x").unwrap().as_str(),
+            "https://host/tok/api/v2/x"
+        );
+    }
+
+    #[test]
+    fn target_and_file_name() {
+        let t = DanmakuTarget {
+            title: "作品".into(),
+            key: "k".into(),
+            season: Some(1),
+            episode: Some(2),
+            movie: false,
+        };
+        assert_eq!(file_name(&t), "作品 S01E02");
+        let m = DanmakuTarget {
+            movie: true,
+            season: None,
+            episode: None,
+            ..t
+        };
+        assert_eq!(file_name(&m), "作品");
+    }
+}

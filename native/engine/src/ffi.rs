@@ -1,0 +1,619 @@
+//! Binding surface for the native apps (Kotlin via UniFFI, C# via
+//! uniffi-bindgen-cs). One `ServerAccount` type for every provider, so the
+//! UI never branches on the server kind. Arguments are checked here, before
+//! any request, and every failure is logged with the operation that failed.
+use std::sync::Arc;
+
+use tokio::sync::RwLock;
+
+use crate::emby::EmbyClient;
+use crate::fnos::FnosClient;
+use crate::log::{self, Level};
+use crate::models::{
+    Chapter, ItemKind, MediaItem, MediaLibrary, MediaSource, MediaStream, PlaybackInfo,
+    PlaybackRequest, PublicInfo, ReportKind, ServerKind, Session,
+};
+use crate::plex::{PlexClient, PlexPin};
+use crate::segments::{self, Lookup, SegmentConfig, SegmentResult};
+use crate::store::Store;
+use crate::{ClientIdentity, Error};
+
+enum Client {
+    Emby(EmbyClient),
+    Plex(PlexClient),
+    Fnos(FnosClient),
+}
+
+impl Client {
+    fn name(&self) -> &'static str {
+        match self {
+            Client::Emby(_) => "emby",
+            Client::Plex(_) => "plex",
+            Client::Fnos(_) => "fnos",
+        }
+    }
+}
+
+/// Calls the same method on whichever client this account holds; a
+/// failure is logged and named `provider.op`.
+macro_rules! dispatch {
+    ($client:expr, $op:expr, $c:ident => $body:expr) => {{
+        let client = $client;
+        let name = client.name();
+        let result = match client {
+            Client::Emby($c) => $body,
+            Client::Plex($c) => $body,
+            Client::Fnos($c) => $body,
+        };
+        traced(name, $op, result)
+    }};
+}
+
+fn traced<T>(provider: &str, op: &str, result: Result<T, Error>) -> Result<T, Error> {
+    result.map_err(|e| {
+        let e = e.context(&format!("{provider}.{op}"));
+        log::emit(Level::Warn, &e.to_string());
+        e
+    })
+}
+
+/// An id the server gave us; blank would address a list instead of an item.
+fn id_arg(name: &str, value: &str) -> Result<(), Error> {
+    if value.trim().is_empty() {
+        return Err(Error::InvalidArgument(format!("{name} is empty")));
+    }
+    Ok(())
+}
+
+fn chapter_menu(all: Vec<segments::ServerChapter>) -> Vec<Chapter> {
+    let mut out: Vec<Chapter> = all
+        .into_iter()
+        .filter(|c| {
+            !matches!(
+                c.marker.as_deref(),
+                Some("IntroStart" | "IntroEnd" | "CreditsStart")
+            )
+        })
+        .map(|c| Chapter {
+            name: c.name.trim().to_owned(),
+            start_ms: c.start_ms.max(0),
+        })
+        .collect();
+    out.sort_by_key(|c| c.start_ms);
+    out.dedup_by_key(|c| c.start_ms);
+    if out.len() < 2 {
+        out.clear();
+    }
+    out
+}
+
+fn limit_arg(limit: i32) -> Result<(), Error> {
+    if !(1..=100).contains(&limit) {
+        return Err(Error::InvalidArgument(format!(
+            "limit {limit} is outside 1..=100"
+        )));
+    }
+    Ok(())
+}
+
+/// One server line and account. Create a new one when the address,
+/// account or identity changes.
+#[derive(uniffi::Object)]
+pub struct ServerAccount {
+    client: RwLock<Client>,
+}
+
+impl ServerAccount {
+    /// Key for kids-mode memory of series ratings (one per account object).
+    fn scope(&self) -> String {
+        format!("{:p}", self)
+    }
+
+    fn kids(&self, items: Vec<MediaItem>) -> Vec<MediaItem> {
+        crate::parental::filter(&self.scope(), items)
+    }
+
+    /// The whole library without kids-mode filtering: the index keeps every
+    /// title and filters when it is read.
+    pub(crate) async fn library_items_unfiltered(
+        &self,
+        library_id: &str,
+    ) -> Result<Vec<MediaItem>, Error> {
+        dispatch!(&*self.client.read().await, "library_items", c => c.library_items(library_id).await)
+    }
+
+    /// Index sync: items saved since `since_ms` across the account, or None
+    /// when the provider can't filter by date (then sync reads every library).
+    pub(crate) async fn changed_since(
+        &self,
+        since_ms: i64,
+    ) -> Result<Option<Vec<MediaItem>>, Error> {
+        match &*self.client.read().await {
+            Client::Emby(c) => traced(
+                "emby",
+                "changed_since",
+                c.changed_since(since_ms).await.map(Some),
+            ),
+            Client::Plex(_) | Client::Fnos(_) => Ok(None),
+        }
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl ServerAccount {
+    /// For Plex, an empty `username` means `login` receives an account token.
+    #[uniffi::constructor]
+    pub fn new(
+        kind: ServerKind,
+        address: String,
+        username: String,
+        identity: ClientIdentity,
+    ) -> Result<Arc<Self>, Error> {
+        if identity.install_id.trim().is_empty() {
+            return Err(Error::InvalidArgument(
+                "identity.install_id is empty: use Store.device_id()".into(),
+            ));
+        }
+        if kind != ServerKind::Plex && username.trim().is_empty() {
+            return Err(Error::InvalidArgument(format!(
+                "{} needs a username",
+                kind.key()
+            )));
+        }
+        let client = match kind {
+            ServerKind::Emby | ServerKind::Jellyfin => {
+                Client::Emby(EmbyClient::new(kind, &address, &username, identity)?)
+            }
+            ServerKind::Plex => Client::Plex(PlexClient::new(&address, &username, identity)?),
+            ServerKind::Fnos => Client::Fnos(FnosClient::new(&address, &username, identity)?),
+        };
+        Ok(Arc::new(Self {
+            client: RwLock::new(client),
+        }))
+    }
+
+    /// Restore a saved session (token from the platform credential store).
+    pub async fn restore(&self, user_id: String, token: String) -> Result<(), Error> {
+        id_arg("user_id", &user_id)?;
+        id_arg("token", &token)?;
+        let mut client = self.client.write().await;
+        match &mut *client {
+            Client::Emby(c) => c.set_session(&user_id, &token),
+            Client::Plex(c) => c.set_session(&user_id, &token),
+            Client::Fnos(c) => c.set_session(&user_id, &token),
+        }
+        Ok(())
+    }
+
+    pub async fn device_id(&self) -> String {
+        match &*self.client.read().await {
+            Client::Emby(c) => c.device_id().to_owned(),
+            Client::Plex(c) => c.device_id().to_owned(),
+            Client::Fnos(c) => c.device_id().to_owned(),
+        }
+    }
+
+    pub async fn public_info(&self) -> Result<PublicInfo, Error> {
+        dispatch!(&*self.client.read().await, "public_info", c => c.public_info().await)
+    }
+
+    /// Holds the account for the length of the sign-in: other calls on it wait.
+    // Emby/Plex lend the session, fnOS returns it owned.
+    #[allow(clippy::map_clone)]
+    pub async fn login(&self, password: String) -> Result<Session, Error> {
+        dispatch!(&mut *self.client.write().await, "login", c => c.login(&password).await.map(|s| s.clone()))
+    }
+
+    pub async fn libraries(&self) -> Result<Vec<MediaLibrary>, Error> {
+        dispatch!(&*self.client.read().await, "libraries", c => c.libraries().await)
+    }
+
+    /// Complete library or an error; never a partial list.
+    pub async fn library_items(&self, library_id: String) -> Result<Vec<MediaItem>, Error> {
+        id_arg("library_id", &library_id)?;
+        dispatch!(&*self.client.read().await, "library_items", c => c.library_items(&library_id).await)
+            .map(|v| self.kids(v))
+    }
+
+    pub async fn resume(&self, limit: i32) -> Result<Vec<MediaItem>, Error> {
+        limit_arg(limit)?;
+        dispatch!(&*self.client.read().await, "resume", c => c.resume(limit).await)
+            .map(|v| self.kids(v))
+    }
+
+    pub async fn latest(
+        &self,
+        library_id: Option<String>,
+        limit: i32,
+    ) -> Result<Vec<MediaItem>, Error> {
+        limit_arg(limit)?;
+        if let Some(id) = &library_id {
+            id_arg("library_id", id)?;
+        }
+        dispatch!(&*self.client.read().await, "latest", c => c.latest(library_id.as_deref(), limit).await)
+            .map(|v| self.kids(v))
+    }
+
+    /// 「最近看过」: watched films and episodes, last played first.
+    pub async fn recently_played(&self, limit: i32) -> Result<Vec<MediaItem>, Error> {
+        limit_arg(limit)?;
+        dispatch!(&*self.client.read().await, "recently_played", c => c.recently_played(limit).await)
+            .map(|v| self.kids(v))
+    }
+
+    /// Every favorite, complete or an error. Plex servers have none (empty).
+    pub async fn favorites(&self) -> Result<Vec<MediaItem>, Error> {
+        let result = match &*self.client.read().await {
+            Client::Emby(c) => c.favorites().await,
+            Client::Plex(_) => Ok(vec![]),
+            Client::Fnos(c) => c.favorites().await,
+        };
+        let name = self.client.read().await.name();
+        traced(name, "favorites", result).map(|v| self.kids(v))
+    }
+
+    /// Films and series the server itself finds by name: for what the local
+    /// index doesn't have (switched off, or not read yet).
+    pub async fn search(&self, query: String, limit: i32) -> Result<Vec<MediaItem>, Error> {
+        limit_arg(limit)?;
+        let term = query.trim();
+        if term.is_empty() {
+            return Ok(vec![]);
+        }
+        dispatch!(&*self.client.read().await, "search", c => c.search(term, limit).await)
+            .map(|v| self.kids(v))
+    }
+
+    pub async fn item(&self, id: String) -> Result<MediaItem, Error> {
+        id_arg("id", &id)?;
+        dispatch!(&*self.client.read().await, "item", c => c.item(&id).await)
+    }
+
+    /// Intro / recap / credits / preview times for one file, from the server's
+    /// markers, the online databases and chapter names (see `segments`).
+    /// Ask after playback starts; it answers within the timeout either way.
+    /// `duration_ms` is the length of the file being played.
+    pub async fn segments(
+        &self,
+        store: Arc<Store>,
+        item: MediaItem,
+        source_id: String,
+        duration_ms: i64,
+        config: SegmentConfig,
+    ) -> Result<SegmentResult, Error> {
+        id_arg("item.id", &item.id)?;
+        if duration_ms < 0 {
+            return Err(Error::InvalidArgument(format!(
+                "duration_ms {duration_ms} < 0"
+            )));
+        }
+        if config.timeout_ms < 0 {
+            return Err(Error::InvalidArgument(format!(
+                "timeout_ms {} < 0",
+                config.timeout_ms
+            )));
+        }
+        let client = self.client.read().await;
+        // The databases know a series by the series' ids, not the episode's.
+        let online = config.providers.iter().any(|p| p.enabled);
+        let title = match (&item.kind, &item.series_id) {
+            (ItemKind::Episode, Some(series)) if online => {
+                let read = dispatch!(&*client, "item", c => c.item(series).await);
+                read.unwrap_or_else(|_| MediaItem {
+                    tmdb_id: None,
+                    imdb_id: None,
+                    ..item.clone()
+                })
+            }
+            (ItemKind::Episode, _) => MediaItem {
+                tmdb_id: None,
+                imdb_id: None,
+                ..item.clone()
+            },
+            _ => item.clone(),
+        };
+        let Some(lookup) = Lookup::new(&item, &title, duration_ms) else {
+            return Ok(SegmentResult {
+                segments: Vec::new(),
+                failures: Vec::new(),
+                from_cache: false,
+            });
+        };
+        let account = match &*client {
+            Client::Emby(c) => c.device_id().to_owned(),
+            Client::Plex(c) => c.device_id().to_owned(),
+            Client::Fnos(c) => c.device_id().to_owned(),
+        };
+        let markers = async { dispatch!(&*client, "markers", c => c.markers(&item.id).await) };
+        segments::resolve(
+            &store,
+            &config,
+            &lookup,
+            &account,
+            &source_id,
+            concat!("Viora/", env!("CARGO_PKG_VERSION")),
+            markers,
+        )
+        .await
+    }
+
+    pub async fn seasons(&self, series_id: String) -> Result<Vec<MediaItem>, Error> {
+        id_arg("series_id", &series_id)?;
+        dispatch!(&*self.client.read().await, "seasons", c => c.seasons(&series_id).await)
+            .map(|v| self.kids(v))
+    }
+
+    pub async fn episodes(
+        &self,
+        series_id: String,
+        season_id: Option<String>,
+    ) -> Result<Vec<MediaItem>, Error> {
+        id_arg("series_id", &series_id)?;
+        if let Some(id) = &season_id {
+            id_arg("season_id", id)?;
+        }
+        dispatch!(&*self.client.read().await, "episodes", c => c.episodes(&series_id, season_id.as_deref()).await)
+            .map(|v| self.kids(v))
+    }
+
+    pub async fn next_up(&self, series_id: String) -> Result<Option<MediaItem>, Error> {
+        id_arg("series_id", &series_id)?;
+        dispatch!(&*self.client.read().await, "next_up", c => c.next_up(&series_id).await)
+            .map(|n| n.filter(|i| crate::parental::keep(&self.scope(), i)))
+    }
+
+    pub async fn playback_info(
+        &self,
+        item_id: String,
+        is_playback: bool,
+    ) -> Result<PlaybackInfo, Error> {
+        id_arg("item_id", &item_id)?;
+        dispatch!(&*self.client.read().await, "playback_info", c => c.playback_info(&item_id, is_playback).await)
+    }
+
+    pub async fn stream_request(
+        &self,
+        source: MediaSource,
+        play_session_id: Option<String>,
+    ) -> Result<PlaybackRequest, Error> {
+        id_arg("source.id", &source.id)?;
+        dispatch!(&*self.client.read().await, "stream_request", c => c.stream_request(&source, play_session_id.as_deref()))
+    }
+
+    /// HLS transcode (H.264/AAC stereo) for a source the device cannot
+    /// decode, starting at `start_ms` (the stream itself then starts at 0).
+    /// Emby, Jellyfin, Plex and fnOS (play/play).
+    pub async fn transcode_request(
+        &self,
+        source: MediaSource,
+        play_session_id: Option<String>,
+        max_bitrate: Option<i64>,
+        start_ms: i64,
+    ) -> Result<PlaybackRequest, Error> {
+        id_arg("source.id", &source.id)?;
+        if start_ms < 0 || max_bitrate.is_some_and(|b| b <= 0) {
+            return Err(Error::InvalidArgument(format!(
+                "start_ms {start_ms} and max_bitrate {max_bitrate:?} must be positive"
+            )));
+        }
+        let client = self.client.read().await;
+        let result = match &*client {
+            Client::Emby(c) => {
+                c.transcode_request(&source, play_session_id.as_deref(), max_bitrate, start_ms)
+            }
+            Client::Plex(c) => {
+                c.transcode_request(&source, play_session_id.as_deref(), max_bitrate, start_ms)
+                    .await
+            }
+            Client::Fnos(c) => c.transcode_request(&source, max_bitrate, start_ms).await,
+        };
+        traced(client.name(), "transcode_request", result)
+    }
+
+    /// The item's poster scaled to about `max_width` pixels; None without one.
+    /// Headers (fnOS: its token) go with the request, like a stream.
+    pub async fn image_request(&self, item: MediaItem, max_width: u32) -> Option<PlaybackRequest> {
+        match &*self.client.read().await {
+            Client::Emby(c) => c.image_request(&item, max_width),
+            Client::Plex(c) => c.image_request(&item, max_width),
+            Client::Fnos(c) => c.image_request(&item, max_width),
+        }
+    }
+
+    /// The title as a transparent picture; None where the server has none.
+    pub async fn logo_request(&self, item: MediaItem, max_width: u32) -> Option<PlaybackRequest> {
+        match &*self.client.read().await {
+            Client::Emby(c) => c.logo_request(&item, max_width),
+            Client::Plex(c) => c.logo_request(&item, max_width),
+            Client::Fnos(_) => None,
+        }
+    }
+
+    /// The signed-in user's picture on this server (it may answer 404 when
+    /// there is none); None on Plex and fnOS.
+    pub async fn avatar_request(&self, max_width: u32) -> Option<PlaybackRequest> {
+        match &*self.client.read().await {
+            Client::Emby(c) => c.avatar_request(max_width),
+            Client::Plex(_) | Client::Fnos(_) => None,
+        }
+    }
+
+    /// The item's wide backdrop (fan art) scaled to about `max_width`; None without one.
+    pub async fn backdrop_request(
+        &self,
+        item: MediaItem,
+        max_width: u32,
+    ) -> Option<PlaybackRequest> {
+        match &*self.client.read().await {
+            Client::Emby(c) => c.backdrop_request(&item, max_width),
+            Client::Plex(c) => c.backdrop_request(&item, max_width),
+            Client::Fnos(c) => c.backdrop_request(&item, max_width),
+        }
+    }
+
+    /// None when the stream is not an external subtitle this server serves.
+    pub async fn subtitle_request(
+        &self,
+        source: MediaSource,
+        stream: MediaStream,
+    ) -> Option<PlaybackRequest> {
+        match &*self.client.read().await {
+            Client::Emby(c) => c.subtitle_request(&source, &stream),
+            Client::Plex(c) => c.subtitle_request(&source, &stream),
+            Client::Fnos(c) => c.subtitle_request(&source, &stream),
+        }
+    }
+
+    /// Err on Stopped means unconfirmed: keep it queued (`Store.save_pending_report`) and resend later.
+    pub async fn report(
+        &self,
+        kind: ReportKind,
+        source: MediaSource,
+        position_ms: i64,
+        play_session_id: Option<String>,
+        paused: bool,
+    ) -> Result<(), Error> {
+        id_arg("source.item_id", &source.item_id)?;
+        if position_ms < 0 {
+            return Err(Error::InvalidArgument(format!(
+                "position_ms {position_ms} is negative"
+            )));
+        }
+        let session = play_session_id.as_deref();
+        dispatch!(&*self.client.read().await, "report", c => c.report(kind, &source, position_ms, session, paused).await)
+    }
+
+    pub async fn set_played(&self, item_id: String, played: bool) -> Result<(), Error> {
+        id_arg("item_id", &item_id)?;
+        dispatch!(&*self.client.read().await, "set_played", c => c.set_played(&item_id, played).await)
+    }
+
+    /// Pictures for the seek bar; None when the server made none (or can't).
+    pub async fn previews(
+        &self,
+        item_id: String,
+        source_id: String,
+    ) -> Result<Option<Arc<crate::previews::Previews>>, Error> {
+        id_arg("item_id", &item_id)?;
+        id_arg("source_id", &source_id)?;
+        dispatch!(&*self.client.read().await, "previews", c => c.previews(&item_id, &source_id).await)
+            .map(|p| p.map(Arc::new))
+    }
+
+    /// A file's chapters in order, one per moment, without Emby's intro and
+    /// credits marks; empty when there are fewer than two.
+    pub async fn chapters(&self, item_id: String) -> Result<Vec<Chapter>, Error> {
+        id_arg("item_id", &item_id)?;
+        let all =
+            dispatch!(&*self.client.read().await, "chapters", c => c.chapters(&item_id).await)?;
+        Ok(chapter_menu(all))
+    }
+
+    /// Subtitles the server's plugins can find; Plex and fnOS have none (empty).
+    pub async fn search_subtitles(
+        &self,
+        item_id: String,
+        language: String,
+    ) -> Result<Vec<crate::models::RemoteSubtitle>, Error> {
+        id_arg("item_id", &item_id)?;
+        if language.len() != 3 || !language.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return Err(Error::InvalidArgument(format!(
+                "language {language:?} is not a three-letter code"
+            )));
+        }
+        let result = match &*self.client.read().await {
+            Client::Emby(c) => c.search_subtitles(&item_id, &language).await,
+            Client::Plex(_) | Client::Fnos(_) => Ok(vec![]),
+        };
+        let name = self.client.read().await.name();
+        traced(name, "search_subtitles", result)
+    }
+
+    /// The server downloads it next to the video; reload playback info to see it.
+    pub async fn download_subtitle(
+        &self,
+        item_id: String,
+        subtitle_id: String,
+    ) -> Result<(), Error> {
+        id_arg("item_id", &item_id)?;
+        id_arg("subtitle_id", &subtitle_id)?;
+        let result = match &*self.client.read().await {
+            Client::Emby(c) => c.download_subtitle(&item_id, &subtitle_id).await,
+            Client::Plex(_) | Client::Fnos(_) => Err(Error::Unsupported(
+                "this server can't fetch subtitles itself".into(),
+            )),
+        };
+        let name = self.client.read().await.name();
+        traced(name, "download_subtitle", result)
+    }
+
+    /// `download_subtitle`, then the new external stream of `source` once the
+    /// server lists it (asked for a few seconds). None when it doesn't yet:
+    /// the file is on the server and shows up the next time this is played.
+    pub async fn fetch_subtitle(
+        &self,
+        source: MediaSource,
+        subtitle_id: String,
+    ) -> Result<Option<MediaStream>, Error> {
+        self.download_subtitle(source.item_id.clone(), subtitle_id)
+            .await?;
+        for attempt in 0..5 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            let info = self.playback_info(source.item_id.clone(), false).await?;
+            let added = info
+                .sources
+                .into_iter()
+                .find(|s| s.id == source.id)
+                .and_then(|now| {
+                    now.streams.into_iter().rfind(|s| {
+                        s.kind == crate::models::StreamKind::Subtitle
+                            && s.is_external
+                            && !source
+                                .streams
+                                .iter()
+                                .any(|old| old.kind == s.kind && old.index == s.index)
+                    })
+                });
+            if added.is_some() {
+                return Ok(added);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Plex servers have no favorites: `Unsupported`.
+    pub async fn set_favorite(&self, item_id: String, favorite: bool) -> Result<(), Error> {
+        id_arg("item_id", &item_id)?;
+        let result = match &*self.client.read().await {
+            Client::Emby(c) => c.set_favorite(&item_id, favorite).await,
+            Client::Plex(_) => Err(Error::Unsupported(
+                "Plex has no favorites; hide the button for Plex".into(),
+            )),
+            Client::Fnos(c) => c.set_favorite(&item_id, favorite).await,
+        };
+        let name = self.client.read().await.name();
+        traced(name, "set_favorite", result)
+    }
+}
+
+/// plex.tv/link: show `code` on screen, then poll `plex_check_pin`.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn plex_create_pin(identity: ClientIdentity) -> Result<PlexPin, Error> {
+    traced(
+        "plex",
+        "create_pin",
+        crate::plex::create_pin(&identity, None).await,
+    )
+}
+
+/// The account token once linked (pass it to `login` with an empty username).
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn plex_check_pin(identity: ClientIdentity, id: i64) -> Result<Option<String>, Error> {
+    traced(
+        "plex",
+        "check_pin",
+        crate::plex::check_pin(&identity, id, None).await,
+    )
+}

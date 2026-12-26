@@ -88,7 +88,9 @@ internal sealed partial class ShellWindow
         {
             Text = "灰色分类尚未接入", FontFamily = BodyFont, Foreground = SettingsMuted,
         };
+#if !VIORA_ENGINE
         rail.Children.Add(availability);
+#endif
         var railScroll = SettingsScroll(rail);
         Grid.SetRow(railScroll, 2);
         left.Children.Add(railScroll);
@@ -447,7 +449,7 @@ internal sealed partial class ShellWindow
             AutomationProperties.SetItemStatus(category.Button, active ? "当前分类" : "");
         }
         if (index == 0) PopulatePlaybackSettings(settings);
-        else PopulateAppearanceSettings(settings);
+        else if (settings.Categories[index].SearchKey == SearchCategory.Appearance) PopulateAppearanceSettings(settings);
         Layout();
     }
 }

@@ -290,7 +290,8 @@ fn named_age(r: &str) -> Option<u8> {
         _ => return None,
     })
 }
-fn rating_age(input: &str) -> Option<u8> {
+/// Minimum age for a rating label (G → 0, PG-13 → 13, FSK-16 → 16, ...); None when unknown.
+pub fn rating_age(input: &str) -> Option<u8> {
     let text = normalized(input);
     let r = without_region(&text);
     named_age(r).or_else(|| {

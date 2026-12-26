@@ -1,0 +1,49 @@
+[package]
+name = "viora-engine"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Viora shared engine: media-server clients, aggregation and storage for the native Windows and Android TV apps"
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+viora-core = { path = "../core" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+md-5 = "0.10"
+sha1 = "0.10"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "io-util"] }
+# Pinned to the version uniffi-bindgen-cs v0.12.1 targets (C# for WinUI).
+uniffi = { version = "=0.32.2", features = ["tokio"] }
+url = "2"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+sha2 = "0.10"
+pinyin = "0.11"
+fast2s = "0.3"
+# WebDAV sync encryption, file-compatible with the stable app (PBKDF2-SHA256 + AES-256-GCM).
+aes-gcm = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+base64 = "0.22"
+getrandom = "0.2"
+qrcodegen = "1.8"
+
+[features]
+# Builds the `uniffi-bindgen` binary used to generate Kotlin bindings.
+bindgen = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+# Smaller and a little faster: one codegen unit with link-time optimization
+# (the TV package carries three copies). Unwinding stays: UniFFI turns panics into errors.
+[profile.release]
+lto = "fat"
+codegen-units = 1
