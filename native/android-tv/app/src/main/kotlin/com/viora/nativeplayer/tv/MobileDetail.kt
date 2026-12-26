@@ -1,12 +1,9 @@
 package com.viora.nativeplayer.tv
 
 import android.app.AlertDialog
-import android.graphics.drawable.GradientDrawable
 import android.util.Log
 import android.view.Gravity
 import android.view.View
-import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -21,7 +18,6 @@ import uniffi.viora_engine.ServerItem
 import uniffi.viora_engine.ServerKind
 import uniffi.viora_engine.TmdbCard
 import uniffi.viora_engine.TmdbDetail
-import uniffi.viora_engine.TmdbPerson
 
 internal fun MobileActivity.detail(item: ServerItem) {
     val selection = MobileDetailSelection(item)
@@ -44,13 +40,18 @@ private class MobileDetail(
 ) {
     private val browser = app.browser
     private val series = home?.item?.kind == ItemKind.SERIES || card?.isTv == true
-    private val heading = app.label("", 24, bold = true)
-    private val meta = app.label("", 14, Tv.TEXT2)
-    private val ratings = app.label("", 14, Tv.RATING)
-    private val overview = app.label("", 15, Tv.TEXT2)
+    private val hero = MobileHero(app, if (series || home?.item?.kind == ItemKind.EPISODE) "剧集" else "电影")
+    private val ratings = app.label("", 14, Tv.RATING, true).apply { visibility = View.GONE }
+    private val overview = app.column()
+    private var summary: String? = null
+    private var tmdb: TmdbDetail? = null
     private val picker = app.column()
     private val controls = app.column()
-    private val actions = app.column()
+    private val actions = app.row()
+    private val account = app.label("", 12, Tv.TEXT3)
+    private val versions = app.column()
+    private val divider = View(app).apply { setBackgroundColor(Tv.LINE) }
+    private var downloadButton: View? = null
     private val episodes = linkedMapOf<MobileEpisode, MutableList<ServerItem>>()
     private var ordered = emptyList<MobileEpisode>()
     private val sourceJobs = mutableListOf<Job>()
@@ -63,38 +64,30 @@ private class MobileDetail(
     private var rendering: Job? = null
 
     fun show() = with(app) {
-        val hero = FrameLayout(app).apply {
-            background = Tv.round(Tv.PANEL, dp(16).toFloat())
-            clipToOutline = true
+        val playback = column {
+            addView(controls, linear(FILL))
+            addView(actions, linear(FILL))
+            addView(account, linear(FILL))
+            addView(column {
+                background = surface()
+                addView(picker, linear(FILL))
+                addView(divider, linear(FILL, dp(1), start = dp(16), end = dp(16)))
+                addView(versions, linear(FILL))
+            }, linear(FILL, top = dp(6)))
         }
-        val image = object : ImageView(app) {
-            override fun onMeasure(widthSpec: Int, heightSpec: Int) {
-                val width = MeasureSpec.getSize(widthSpec)
-                setMeasuredDimension(width, (width * 9 / 16).coerceAtMost(dp(320)))
-            }
-        }.apply { scaleType = ImageView.ScaleType.CENTER_CROP }
-        hero.addView(image, frame(FILL))
-        hero.addView(column {
-            background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0, Tv.INK))
-            setPadding(dp(16), dp(42), dp(16), dp(16))
-            addView(heading)
-            addView(meta, linear(FILL, top = dp(4)))
-        }, frame(FILL, WRAP, Gravity.BOTTOM))
-        body.addView(hero, linear(FILL))
-        body.addView(picker, linear(FILL))
-        body.addView(controls, linear(FILL, top = dp(10)))
-        body.addView(actions, linear(FILL))
-        body.addView(ratings, linear(FILL, top = dp(14)))
-        overview.setLineSpacing(dp(4).toFloat(), 1f)
-        body.addView(overview, linear(FILL, top = dp(6)))
+        account.visibility = View.GONE
+        divider.visibility = View.GONE
+        body.addView(detailLayout(hero, playback), linear(FILL))
+        body.addView(ratings, linear(FILL, top = dp(16)))
+        body.addView(overview, linear(FILL))
         describe()
-        artwork(image) {
+        artwork(hero.picture) {
             val path = card?.backdropPath ?: card?.posterPath
             if (path != null) PlaybackRequest(browser.tmdbImage(path, "w780"), emptyList())
             else home?.let { browser.picture(it, 960, true) ?: browser.picture(it, 960) }
         }
 
-        controls.addView(label("正在获取资源…", color = Tv.TEXT2))
+        loading()
         val tmdbId = card?.id ?: home?.item?.takeIf { it.kind != ItemKind.EPISODE }?.tmdbId?.toLongOrNull()
         work {
             val detail = tmdbId?.let { quietly { browser.tmdbTitle(series, it) } }
@@ -103,7 +96,7 @@ private class MobileDetail(
                 if (detail != null) browser.ratingsOf(detail) else home?.let { browser.ratingsOf(it.item) }.orEmpty()
             }.orEmpty()
             ratings.text = scores.joinToString("   ") { "${ratingLabel(it.source)} ${it.short}" }
-            if (scores.isEmpty()) ratings.visibility = View.GONE
+            ratings.visibility = if (scores.isEmpty()) View.GONE else View.VISIBLE
         }
         request {
             val first = home ?: card?.let { withContext(Dispatchers.IO) { browser.knownCopy(it) } }
@@ -112,7 +105,7 @@ private class MobileDetail(
             val parent = if (episode) {
                 val seriesId = first.item.seriesId ?: return@request
                 ServerItem(first.serverId, browser.item(first.serverId, seriesId)).also {
-                    picker.addView(row("查看全剧", it.item.name) { detail(it) })
+                    picker.addView(row("查看全剧", it.item.name, Icon.FORMAT_LIST_NUMBERED) { detail(it) })
                 }
             } else first
             val visible = browser.visibleServers().map { it.id }.toSet()
@@ -136,14 +129,27 @@ private class MobileDetail(
         val i = home?.item
         fun preferred(value: String?, translated: String?) =
             if (value.isNullOrBlank() || !PlayerRules.chinese(value) && PlayerRules.chinese(translated)) translated ?: value else value
-        heading.text = if (i?.kind == ItemKind.EPISODE) PlayerRules.title(i) else preferred(i?.name, card?.title)
-        overview.text = preferred(i?.overview, card?.overview)
-        meta.text = listOfNotNull(i?.year ?: card?.year, PlayerRules.score(i?.communityRating ?: card?.rating),
-            i?.runtimeMs?.takeIf { it > 0 }?.let(PlayerRules::duration),
-            (i?.genres ?: card?.genres).orEmpty().take(3).joinToString(" / ").ifBlank { null }).joinToString(" · ")
+        hero.heading.text = if (i?.kind == ItemKind.EPISODE) PlayerRules.title(i) else preferred(i?.name, card?.title)
+        val original = (card?.originalTitle ?: i?.originalTitle)?.takeUnless { it.isBlank() || it == hero.heading.text.toString() }
+        hero.original.text = original
+        hero.original.visibility = if (original == null) View.GONE else View.VISIBLE
+        hero.score.text = PlayerRules.score(i?.communityRating ?: card?.rating)
+        val length = if (series) (tmdb?.seasons ?: i?.childCount)?.let { "$it 季" }
+            else i?.runtimeMs?.takeIf { it > 0 }?.let(PlayerRules::duration) ?: tmdb?.runtimeMinutes?.let { "$it 分钟" }
+        val genres = i?.genres?.takeIf { it.isNotEmpty() } ?: card?.genres.orEmpty()
+        hero.facts.text = listOfNotNull(i?.year ?: card?.year, length,
+            genres.take(3).joinToString(" / ").ifBlank { null }).joinToString("  ·  ")
+        hero.facts.visibility = if (hero.facts.text.isEmpty()) View.GONE else View.VISIBLE
+        val description = preferred(i?.overview, card?.overview)
+        if (summary != description) {
+            summary = description
+            overview.removeAllViews()
+            if (!description.isNullOrBlank()) overview.addView(app.description("剧情简介", description), linear(FILL))
+        }
     }
 
     private fun enrich(detail: TmdbDetail) {
+        tmdb = detail
         card = detail.card
         describe()
         app.shelf(body, "演职员", detail.cast.map(app::card))
@@ -219,22 +225,32 @@ private class MobileDetail(
             episodes.getValue(key).forEach(::loadSource)
             render()
         }
-        if (seasons.size > 1) picker.addView(row("选季", at?.let { PlayerRules.seasonLabel(it.season) }.orEmpty()) {
-            select("选季", seasons.map(PlayerRules::seasonLabel), seasons.indexOf(at?.season)) { index ->
-                val season = seasons[index]
-                if (season != at?.season) choose(keys.first { it.season == season })
-            }
-        })
         val current = keys.filter { it.season == at?.season }.ifEmpty { keys.filter { it.season == seasons.first() } }
         fun label(key: MobileEpisode): String {
             val i = episodes.getValue(key).first().item
             val mark = if (i.userData?.played == true) " ✓" else ""
             return PlayerRules.episodeLabel(key.number, i.name).ifBlank { i.name } + mark
         }
-        val season = if (seasons.size == 1) PlayerRules.seasonLabel(seasons.first()) + " · " else ""
-        picker.addView(row("${season}选集 · 共 ${current.size} 集", at?.takeIf { it in episodes }?.let(::label) ?: "请重新选集") {
-            select("选集", current.map(::label), current.indexOf(at)) { choose(current[it]) }
-        })
+        fun pickEpisode() = select("选集", current.map(::label), current.indexOf(at)) { choose(current[it]) }
+        val currentLabel = at?.takeIf { it in episodes }?.let(::label) ?: "请重新选集"
+        val season = PlayerRules.seasonLabel(current.first().season)
+        if (seasons.size == 1) {
+            picker.addView(row("$season · 共 ${current.size} 集", currentLabel, Icon.FORMAT_LIST_NUMBERED, action = ::pickEpisode))
+        } else {
+            picker.addView(row {
+                val change = button(season) {
+                    select("选季", seasons.map(PlayerRules::seasonLabel), seasons.indexOf(at?.season)) { index ->
+                        if (seasons[index] != at?.season) choose(keys.first { it.season == seasons[index] })
+                    }
+                }.apply {
+                    setPadding(dp(10), dp(6), dp(6), dp(6))
+                    setCompoundDrawablesWithIntrinsicBounds(null, null, IconDrawable(Icon.EXPAND_MORE, Tv.ACCENT, dp(18)), null)
+                    textSize = 14f
+                }
+                addView(change, linear(dp(94), start = dp(10)))
+                addView(row("选集 · 共 ${current.size} 集", currentLabel, ::pickEpisode), linear(0, weight = 1f))
+            }, linear(FILL))
+        }
     }
 
     private fun loadSource(copy: ServerItem) {
@@ -262,8 +278,22 @@ private class MobileDetail(
 
     private fun downloadable(o: PlayerSource) = !o.source.isRemote && (o.item.kind == ItemKind.MOVIE || o.item.kind == ItemKind.EPISODE)
 
+    private fun loading() = with(app) {
+        controls.addView(row {
+            gravity = Gravity.CENTER
+            background = surface()
+            minimumHeight = dp(52)
+            addView(spinner(dp(18), Tv.ACCENT))
+            addView(label("正在获取资源…", 14, Tv.TEXT2), linear(start = dp(10)))
+        }, linear(FILL))
+    }
+
     private fun draw(ranked: List<PlayerSource>, chosen: PlayerSource?, position: Long?, state: DownloadState?): Unit = with(app) {
         controls.removeAllViews()
+        versions.removeAllViews()
+        downloadButton?.let(actions::removeView)
+        downloadButton = null
+        account.visibility = if (account.text.isNotEmpty() && chosen?.serverId != home?.serverId) View.VISIBLE else View.GONE
         if (chosen != null) {
             val label = when {
                 position == null -> "重试读取续播位置"
@@ -278,40 +308,46 @@ private class MobileDetail(
                     play(EnginePlayerActivity.intent(app, chosen, start))
                 }
             }
-            controls.addView(button(label) { start(position) }.apply {
-                setTextColor(Tv.INK)
-                background = Tv.round(Tv.ACCENT, dp(14).toFloat())
+            controls.addView(row {
+                val play = primary(label) { start(position) }.apply { minHeight = dp(52) }
+                addView(leadingIcon(play, if (position == null) Icon.REFRESH else Icon.PLAY_ARROW, 22), linear(0, weight = 1f))
+                if (position != 0L) addView(detailAction(Icon.REPLAY, "从头播放", Tv.TEXT2) { start(0L) }.apply {
+                    minHeight = dp(52)
+                    setPadding(dp(2), dp(4), dp(2), dp(4))
+                    background = surface(14)
+                }, linear(dp(68), start = dp(10)))
             }, linear(FILL))
-            val line = row()
-            if (position != 0L) line.addView(button("从头播放") { start(0L) }, linear(0, weight = 1f))
             if (downloadable(chosen)) {
-                line.addView(download(chosen, state), linear(0, start = if (line.childCount > 0) dp(8) else 0, weight = 1f))
+                val action = download(chosen, state)
+                downloadButton = action
+                actions.addView(action, linear(0, weight = 1f))
             }
-            if (line.childCount > 0) controls.addView(line, linear(FILL, top = dp(8)))
         }
         if (ranked.isNotEmpty()) {
             fun caption(o: PlayerSource) = "${o.serverName} · ${EngineBrowser.versionCaption(o.source)}"
-            controls.addView(row("切换版本 · ${ranked.size}", chosen?.let(::caption) ?: "上次选择的版本不可用，请重新选择") {
+            val title = if (ranked.size == 1) "播放版本" else "切换版本 · ${ranked.size} 个"
+            versions.addView(row(title, chosen?.let(::caption) ?: "上次选择的版本不可用，请重新选择", Icon.SWAP_HORIZ) {
                 select("切换播放版本", ranked.map(::caption), ranked.indexOf(chosen)) { index ->
                     selection.choose(ranked[index])
                     render()
                 }
             })
-        } else if (pending + fetching > 0) controls.addView(label("正在获取资源…", color = Tv.TEXT2))
+        } else if (pending + fetching > 0) loading()
         val failure = sourceError ?: loadError
-        if (failure != null) controls.addView(row("部分资源加载失败，点按重试", failure, app::refresh))
-        else if (ranked.isEmpty() && pending + fetching == 0) controls.addView(row("暂无可播放资源", "点按重新查找", app::refresh))
+        if (failure != null) versions.addView(row("部分资源加载失败，点按重试", failure, Icon.REFRESH, Tv.WARN, app::refresh))
+        else if (ranked.isEmpty() && pending + fetching == 0) versions.addView(row("暂无可播放资源", "点按重新查找", Icon.SEARCH_OFF, action = app::refresh))
+        divider.visibility = if (picker.childCount > 0 && versions.childCount > 0) View.VISIBLE else View.GONE
     }
 
     private fun download(o: PlayerSource, state: DownloadState?): View = with(app) {
-        val label = when (state) {
-            DownloadState.DONE -> "离线播放"
-            DownloadState.DOWNLOADING, DownloadState.QUEUED -> "暂停下载"
-            DownloadState.PAUSED -> "继续下载"
-            DownloadState.FAILED -> "重试下载"
-            null -> "下载此版本"
+        val (icon, label) = when (state) {
+            DownloadState.DONE -> Icon.DOWNLOAD_DONE to "离线播放"
+            DownloadState.DOWNLOADING, DownloadState.QUEUED -> Icon.PAUSE_CIRCLE_OUTLINE to "暂停下载"
+            DownloadState.PAUSED -> Icon.DOWNLOADING to "继续下载"
+            DownloadState.FAILED -> Icon.REFRESH to "重试下载"
+            null -> Icon.DOWNLOAD to "下载此版本"
         }
-        button(label) {
+        detailAction(icon, label, if (state == DownloadState.DONE) Tv.OK else Tv.TEXT2) {
             if (!updatingDownload) work {
                 updatingDownload = true
                 try {
@@ -336,29 +372,32 @@ private class MobileDetail(
     private fun marks(target: ServerItem) = with(app) {
         val owner = browser.scopeOf(target.serverId)
         val data = target.item.userData
-        val line = row()
-        fun mark(title: String, update: suspend () -> Unit) {
-            line.addView(button(title) {
+        var index = 0
+        fun mark(title: String, symbol: Icon, active: Boolean, update: suspend () -> Unit) {
+            actions.addView(detailAction(symbol, title, if (active) Tv.ACCENT else Tv.TEXT2) {
                 work {
-                    for (i in 0 until line.childCount) line.getChildAt(i).isEnabled = false
+                    for (i in 0 until index) actions.getChildAt(i).isEnabled = false
                     try {
                         browser.requireOwner(target.serverId, owner)
                         update()
                         refresh()
                     } finally {
-                        for (i in 0 until line.childCount) line.getChildAt(i).isEnabled = true
+                        for (i in 0 until index) actions.getChildAt(i).isEnabled = true
                     }
                 }
-            }, linear(0, start = if (line.childCount > 0) dp(8) else 0, weight = 1f))
+            }, index++, linear(0, weight = 1f))
         }
         val favorite = data?.favorite == true
         val played = data?.played == true
         if (browser.record(target.serverId)?.kind != ServerKind.PLEX) {
-            mark(if (favorite) "取消收藏" else "收藏") { browser.setFavorite(target, !favorite) }
+            mark(if (favorite) "取消收藏" else "收藏", if (favorite) Icon.FAVORITE else Icon.FAVORITE_BORDER, favorite) {
+                browser.setFavorite(target, !favorite)
+            }
         }
-        mark(if (played) "标记未看" else "标记已看") { browser.setPlayed(target, !played) }
-        actions.addView(label(browser.serverName(target.serverId), 13, Tv.TEXT2))
-        actions.addView(line, linear(FILL, top = dp(6)))
+        mark(if (played) "标记未看" else "标记已看", if (played) Icon.CHECK_CIRCLE else Icon.VISIBILITY, played) {
+            browser.setPlayed(target, !played)
+        }
+        account.text = "观看标记同步至 ${browser.serverName(target.serverId)}"
     }
 
     private fun select(title: String, labels: List<String>, selected: Int, pick: (Int) -> Unit) {
@@ -366,32 +405,5 @@ private class MobileDetail(
             dialog.dismiss()
             if (body.isAttachedToWindow) pick(index)
         }.setNegativeButton("取消", null).show()
-    }
-}
-
-internal fun MobileActivity.card(person: TmdbPerson): MobileCard {
-    val pic = person.profilePath?.let { path ->
-        Pic("tmdb|$path|w185") { PlaybackRequest(browser.tmdbImage(path, "w185"), emptyList()) }
-    }
-    return MobileCard(person.name, person.role.orEmpty(), pic) {
-        page(person.name) { body ->
-            val loading = label("正在加载作品…", color = Tv.TEXT2)
-            body.addView(loading)
-            work {
-                try {
-                    val result = browser.person(person.id)
-                    val bio = result.person?.biography ?: person.biography
-                    if (!bio.isNullOrBlank()) body.addView(label(bio, color = Tv.TEXT2))
-                    if (result.credits.isEmpty()) body.addView(label("暂无作品", color = Tv.TEXT3))
-                    else shelf(body, "参与作品", result.credits.map(::card))
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    body.addView(row("作品加载失败，点按重试", EngineBrowser.describe(failure), ::refresh))
-                } finally {
-                    body.removeView(loading)
-                }
-            }
-        }
     }
 }

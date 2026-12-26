@@ -2,8 +2,8 @@ package com.viora.nativeplayer.tv
 
 import android.graphics.Bitmap
 import android.view.Gravity
+import android.view.View
 import android.widget.ImageView
-import android.widget.LinearLayout
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.awaitCancellation
 import uniffi.viora_engine.LanReceiver
@@ -18,15 +18,16 @@ internal fun MobileForm.mobileSync() {
     val runner = browser.webDavSync
     val config = browser.webDav()
     section("WebDAV")
-    open("连接设置", hostOf(config.url) ?: "未配置") {
+    open("连接设置", hostOf(config.url) ?: "未配置", Icon.LINK, SKY) {
         val current = browser.webDav()
         val url = field("WebDAV 地址", current.url, "https://dav.example.com/dav/")
-        val user = field("用户名", current.username)
-        val password = field("应用密码", hint = if (current.password.isNotEmpty()) "留空沿用当前密码" else "", secret = true)
+        val user = field("用户名", current.username, "输入 WebDAV 账号")
+        val password = field("应用密码", hint = if (current.password.isNotEmpty()) "留空沿用当前密码" else "输入应用密码", secret = true)
         val clear = if (current.password.isNotEmpty()) toggle("改用空密码", false) else null
+        section("同步选项")
         val path = field("文件路径", current.path)
-        val phrase = field("加密口令，可选", current.passphrase, secret = true)
-        note("同步文件包含服务器密码和密钥。建议所有设备填写相同的加密口令。")
+        val phrase = field("加密口令（可选）", current.passphrase, "各设备使用同一口令", secret = true)
+        note("同步文件含服务器密码和密钥，建议设置加密口令。")
         val auto = toggle("启动及修改配置后自动同步", runner.auto)
         submit("测试并保存", "正在测试连接…") {
             val address = mobileUrl(url.typed)
@@ -38,7 +39,8 @@ internal fun MobileForm.mobileSync() {
         }
     }
     if (config.url.isNotEmpty()) {
-        entry(if (runner.enabled) "暂停 WebDAV 同步" else "启用 WebDAV 同步") {
+        entry(if (runner.enabled) "暂停 WebDAV 同步" else "启用 WebDAV 同步", "",
+            if (runner.enabled) Icon.PAUSE_CIRCLE_OUTLINE else Icon.PLAY_CIRCLE_OUTLINED, MINT) {
             runner.enabled = !runner.enabled
             app.refresh()
         }
@@ -47,6 +49,7 @@ internal fun MobileForm.mobileSync() {
             val changed: () -> Unit = {
                 app.runOnUiThread {
                     val state = runner.state
+                    status.setTextColor(if (state.failed && !state.running) Tv.ADULT else Tv.TEXT2)
                     status.text = if (state.running) "正在同步…" else state.message ?: "已启用同步"
                 }
             }
@@ -54,26 +57,26 @@ internal fun MobileForm.mobileSync() {
                 runner.listeners.add(changed)
                 try { changed(); awaitCancellation() } finally { runner.listeners.remove(changed) }
             }
-            action("立即合并同步", "正在同步…") { app.toast(runner.sync()); app.refresh() }
-            fun overwrite(label: String, mode: SyncMode) = entry(label) {
+            action("立即合并同步", "正在同步…", primary = true) { app.toast(runner.sync()); app.refresh() }
+            fun overwrite(label: String, mode: SyncMode, icon: Icon) = entry(label, "", icon) {
                 confirm("$label？", "这会替换目标设备或云端的现有配置。", "确认覆盖") {
                     app.work { app.toast(runner.sync(mode)); app.refresh() }
                 }
             }
-            overwrite("用本机配置覆盖云端", SyncMode.UPLOAD)
-            overwrite("用云端配置覆盖本机", SyncMode.DOWNLOAD)
+            overwrite("用本机配置覆盖云端", SyncMode.UPLOAD, Icon.CLOUD_UPLOAD_OUTLINED)
+            overwrite("用云端配置覆盖本机", SyncMode.DOWNLOAD, Icon.CLOUD_DOWNLOAD_OUTLINED)
         }
     }
     section("局域网")
-    note("配置中含服务器账号、密码和密钥。局域网传输未加密，请仅在可信的家庭网络使用。")
-    open("发送到电视或电脑", "在目标设备打开「接收配置」") { send() }
-    open("接收配置", "显示配对码和二维码，离开此页停止接收") { receive() }
+    open("发送到电视或电脑", "在对方设备打开「接收配置」", Icon.FILE_UPLOAD_OUTLINED, MINT) { send() }
+    open("接收配置", "显示配对码和二维码", Icon.QR_CODE2, SKY) { receive() }
+    note("账号、密码与密钥通过局域网明文传输，请仅在可信的家庭网络使用。")
 }
 
 private fun MobileForm.send() {
     val address = field("接收端地址", hint = "192.168.1.20:8090")
     val pin = field("接收端显示的配对码", pin = true)
-    action("发送配置") {
+    action("发送配置", primary = true) {
         val target = lanParseAddress(address.typed) ?: throw FormException("请填写接收端地址")
         if (hostOf("http://$target")?.let(::isLanHost) != true) throw FormException("请使用接收端显示的局域网 IP 地址")
         val code = mobilePin(pin.typed)
@@ -86,27 +89,39 @@ private fun MobileForm.send() {
         }
     }
     section("发现设备")
-    val targets = LinearLayout(app).apply { orientation = LinearLayout.VERTICAL }
+    val targets = app.column()
     action("查找附近设备", "正在查找…") {
         targets.removeAllViews()
         val found = browser.lanDiscover()
         if (found.isEmpty()) app.toast("没有发现接收端，可手动输入上方地址")
+        val list = MobileForm(app, targets)
         for (device in found) {
             val target = "${device.host}:${device.port}"
-            targets.addView(app.row(device.name, target) { address.setText(target); pin.requestFocus() })
+            list.entry(device.name, target, Icon.DNS_OUTLINED, SKY) { address.setText(target); pin.requestFocus() }
         }
     }
-    body.addView(targets)
+    body.addView(targets, linear(FILL, top = app.dp(10)))
 }
 
 private fun MobileForm.receive() {
-    val status = note("正在开启接收…")
-    val code = app.label("", 36, Tv.ACCENT, true).apply { gravity = Gravity.CENTER; letterSpacing = 0.16f }
-    body.addView(code)
-    val qr = ImageView(app).apply { contentDescription = "接收配置二维码" }
-    body.addView(qr, LinearLayout.LayoutParams(app.dp(208), app.dp(208)).apply { gravity = Gravity.CENTER_HORIZONTAL })
-    val result = note("")
-    note("仅在可信网络使用。请在发送设备输入上方配对码。关闭页面或闲置 5 分钟后停止接收。")
+    val status = note("正在开启接收…").apply { gravity = Gravity.CENTER }
+    val code = app.label("", 36, Tv.ACCENT, true).apply {
+        gravity = Gravity.CENTER
+        letterSpacing = 0.16f
+        visibility = View.GONE
+    }
+    group().addView(code, linear(FILL))
+    val qr = ImageView(app).apply {
+        contentDescription = "接收配置二维码"
+        visibility = View.GONE
+        background = Tv.round(Tv.WHITE, app.dp(14).toFloat())
+        scaleType = ImageView.ScaleType.CENTER
+    }
+    group().addView(qr, linear(app.dp(208), app.dp(208), top = app.dp(12), bottom = app.dp(8)).apply {
+        gravity = Gravity.CENTER_HORIZONTAL
+    })
+    val result = note("").apply { gravity = Gravity.CENTER; visibility = View.GONE }
+    note("请在发送设备输入配对码。离开本页或闲置 5 分钟后停止接收。")
     action("重新开始接收") { app.refresh() }
     var current: LanReceiver? = null
     fun draw() {
@@ -121,20 +136,25 @@ private fun MobileForm.receive() {
             else -> "地址 ${hosts.first()}:${receiver.port()}  ·  配对码"
         }
         code.text = if (running) receiver.code() else ""
-        if (!running || url == null) { qr.setImageDrawable(null); return }
+        code.visibility = if (running) View.VISIBLE else View.GONE
+        if (!running || url == null) { qr.visibility = View.GONE; return }
         val matrix = qrMatrix(url)
         val n = matrix.size
         val dots = IntArray(n * n) { if (matrix.dark[it]) android.graphics.Color.BLACK else Tv.WHITE }
         // qrMatrix excludes the four-module quiet zone on each side.
         val side = n * (app.dp(208) / (n + 8)).coerceAtLeast(1)
-        qr.setBackgroundColor(Tv.WHITE)
-        qr.scaleType = ImageView.ScaleType.CENTER
+        qr.visibility = View.VISIBLE
         qr.setImageBitmap(Bitmap.createScaledBitmap(Bitmap.createBitmap(dots, n, n, Bitmap.Config.ARGB_8888), side, side, false))
     }
     app.work {
         val receiver = try {
             browser.lanReceive({ app.runOnUiThread { draw() } }) { imported ->
-                app.runOnUiThread { if (current != null) result.text = imported }
+                app.runOnUiThread {
+                    if (current != null) {
+                        result.text = imported
+                        result.visibility = View.VISIBLE
+                    }
+                }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled

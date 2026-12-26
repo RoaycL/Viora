@@ -13,6 +13,7 @@ import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.widget.FrameLayout
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -36,10 +37,20 @@ internal class TouchPlayer(private val app: EnginePlayerActivity) : GestureDetec
     private var lastVolume = -1
     private var maxVolume = 0
     private var tracking = false
-    private val notice = app.text(34, face = Tv.MEDIUM).apply {
+    private val label = app.text(30, face = Tv.MEDIUM).apply { fontFeatureSettings = "tnum" }
+    private val symbol = app.icon(Icon.SPEED, 40, Tv.ACCENT)
+    private val fill = View(app).apply { background = Tv.round(Tv.ACCENT, 4f) }
+    private val meter = FrameLayout(app).apply {
+        background = Tv.round(0x33FFFFFF, 4f)
+        addView(fill, frame(0, 8))
+    }
+    private val notice = app.row {
         visibility = View.GONE
-        setPadding(36, 20, 36, 20)
-        background = Tv.round(0xD014161E.toInt(), 24f, 1, Tv.LINE)
+        setPadding(28, 18, 28, 18)
+        background = Tv.round(0xEB101B2D.toInt(), 56f, 1, 0x30FFFFFF)
+        addView(symbol, linear(40, 40))
+        addView(meter, linear(160, 8, start = 16))
+        addView(label, linear(start = 16))
     }
     private val hide = Runnable { notice.visibility = View.GONE }
 
@@ -126,7 +137,7 @@ internal class TouchPlayer(private val app: EnginePlayerActivity) : GestureDetec
         drag = Drag.SPEED
         previousRate = player.rate
         player.rate(2f)
-        show("2 倍速播放中")
+        show("2 倍速播放中", Icon.FAST_FORWARD)
     }
 
     override fun onScroll(e1: MotionEvent?, e2: MotionEvent, distanceX: Float, distanceY: Float): Boolean {
@@ -169,7 +180,7 @@ internal class TouchPlayer(private val app: EnginePlayerActivity) : GestureDetec
         if (drag == Drag.BRIGHTNESS) {
             val value = level.coerceAtLeast(0.01f)
             app.window.attributes = app.window.attributes.apply { screenBrightness = value }
-            show("亮度   ${(value * 100).roundToInt()}%")
+            show("亮度  ${(value * 100).roundToInt()}%", Icon.BRIGHTNESS6, value)
             return
         }
         if (maxVolume <= 0) return show("当前设备不支持调节音量")
@@ -178,19 +189,35 @@ internal class TouchPlayer(private val app: EnginePlayerActivity) : GestureDetec
             audio.setStreamVolume(AudioManager.STREAM_MUSIC, volume, 0)
             lastVolume = volume
         }
-        show("音量   ${(100f * volume / maxVolume).roundToInt()}%")
+        show("音量  ${(100f * volume / maxVolume).roundToInt()}%",
+            if (volume == 0) Icon.VOLUME_OFF else Icon.VOLUME_UP, volume.toFloat() / maxVolume)
     }
 
     private fun beginSeek() {
+        hide.run()
         app.cancelPreview()
         val duration = app.durationMs.takeIf { owner?.exo?.isCurrentMediaItemSeekable == true } ?: 0L
         seek.begin(app.positionMs, duration)
+        app.osd.seekBar.isPressed = duration > 0L
         if (duration <= 0L) show("当前片源暂不支持跳转")
     }
 
-    private fun show(message: String) {
+    fun jumped(side: Int, seconds: Int) {
+        if (side < 0) show("快退 $seconds 秒", Icon.REPLAY) else show("快进 $seconds 秒", Icon.FAST_FORWARD)
+    }
+
+    private fun show(message: String, icon: Icon = Icon.INFO_OUTLINED, level: Float? = null) {
         notice.removeCallbacks(hide)
-        if (notice.text != message) notice.text = message
+        if (symbol.tag != icon) {
+            symbol.tag = icon
+            symbol.setImageDrawable(IconDrawable(icon, Tv.ACCENT, 40))
+        }
+        if (label.text != message) label.text = message
+        meter.visibility = if (level == null) View.GONE else View.VISIBLE
+        if (level != null) {
+            val width = (160 * level).roundToInt()
+            if (fill.layoutParams.width != width) fill.layoutParams = fill.layoutParams.apply { this.width = width }
+        }
         notice.visibility = View.VISIBLE
     }
 
@@ -199,6 +226,7 @@ internal class TouchPlayer(private val app: EnginePlayerActivity) : GestureDetec
         drag = null
         when (action) {
             Drag.SEEK, Drag.BAR -> {
+                app.osd.seekBar.isPressed = false
                 val to = seek.finish(commit)
                 app.cancelPreview()
                 if (to != null && owner === app.player && owner?.exo?.isCurrentMediaItemSeekable == true) app.seekTo(to)

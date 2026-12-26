@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">Viora TV · Native</string>
+    <string name="app_name">Viora · Native</string>
     <string name="title">本地播放</string>
     <string name="brand">VIORA    /    ANDROID TV</string>
     <string name="open_video">选择本地视频</string>

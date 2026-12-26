@@ -2,14 +2,18 @@ package com.viora.nativeplayer.tv
 
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.graphics.drawable.StateListDrawable
 import android.content.res.ColorStateList
 import android.os.Bundle
 import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -33,7 +37,7 @@ import kotlin.math.roundToInt
 /** Handheld shell. Only the visible page owns work. The player shares the TV engine and store. */
 internal class MobileActivity : ComponentActivity() {
     private enum class Tab(val title: String, val icon: Icon) {
-        HOME("首页", Icon.MOVIE_FILTER_OUTLINED), LIBRARY("资源库", Icon.VIDEO_LIBRARY_OUTLINED),
+        HOME("首页", Icon.HOME), LIBRARY("资源库", Icon.VIDEO_LIBRARY_OUTLINED),
         HISTORY("观看记录", Icon.HISTORY), SETTINGS("设置", Icon.TUNE)
     }
 
@@ -66,18 +70,24 @@ internal class MobileActivity : ComponentActivity() {
         val imported = TvEngine.importStable(this)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val root = column()
-        root.setBackgroundColor(Tv.BG)
+        root.setBackgroundColor(MOBILE_BG)
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
             v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            nav.visibility = if (insets.isVisible(WindowInsetsCompat.Type.ime())) View.GONE else View.VISIBLE
             insets
         }
-        header = row { setPadding(dp(4), 0, dp(4), 0) }
-        nav = row { setBackgroundColor(Tv.INK) }
+        header = row { setPadding(dp(6), 0, dp(6), 0) }
+        nav = row {
+            background = surface(28)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
         content = FrameLayout(this)
-        root.addView(header, linear(FILL, dp(54)))
-        root.addView(content, linear(FILL, 0, weight = 1f))
-        root.addView(nav, linear(FILL))
+        root.addView(FrameLayout(this).apply {
+            addView(content, frame(FILL, FILL))
+            addView(header, frame(FILL, dp(56)))
+        }, linear(FILL, 0, weight = 1f))
+        root.addView(nav, linear(FILL, start = dp(10), end = dp(10), bottom = dp(6)))
         setContentView(root)
         onBackPressedDispatcher.addCallback(this) { back() }
         select(Tab.entries.find { it.name == savedInstanceState?.getString("tab") } ?: Tab.HOME)
@@ -154,22 +164,46 @@ internal class MobileActivity : ComponentActivity() {
         pageJob = SupervisorJob(scope.coroutineContext[Job])
         currentFocus?.let { getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(it.windowToken, 0) }
         val top = stack.last()
+        val home = stack.size == 1 && tab == Tab.HOME
+        val immersive = home && browser.tmdbOn
+        val backdrop = header.parent as FrameLayout
+        backdrop.background = if (immersive) null else GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(0xFF151C31.toInt(), MOBILE_BG, MOBILE_BG))
+        content.setPadding(0, if (immersive) 0 else dp(56), 0, 0)
         header.removeAllViews()
+        header.background = null
         if (stack.size > 1) header.addView(tool(Icon.ARROW_BACK, "返回", ::back))
-        else if (tab == Tab.HOME) header.addView(tool(Icon.PERSON, "我的", ::mine))
-        header.addView(label(if (stack.size == 1 && tab == Tab.HOME) "Viora" else top.title, 22, bold = true).apply {
+        if (home) header.addView(ImageView(this).apply {
+            setImageResource(R.mipmap.ic_launcher)
+        }, linear(dp(34), dp(34), start = dp(10)))
+        header.addView(label(if (home) "Viora" else top.title, if (stack.size > 1) 20 else 23, bold = true).apply {
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
-            setPadding(dp(10), 0, 0, 0)
+            if (home) {
+                typeface = Tv.BLACK
+                letterSpacing = -0.025f
+            }
+            setPadding(dp(if (stack.size > 1) 2 else if (home) 7 else 12), 0, 0, 0)
         }, linear(0, weight = 1f))
-        if (stack.size == 1 && (tab == Tab.HOME || tab == Tab.LIBRARY)) header.addView(tool(Icon.SEARCH, "搜索", ::search))
-        if (tab != Tab.SETTINGS && stack.size == 1) header.addView(tool(Icon.REFRESH, "刷新", ::refresh))
+        if (stack.size == 1 && tab != Tab.SETTINGS) header.addView(tool(Icon.REFRESH, "刷新", ::refresh))
+        if (home || stack.size == 1 && tab == Tab.LIBRARY) header.addView(tool(Icon.SEARCH, "搜索", ::search))
+        if (home) header.addView(tool(Icon.PERSON, "我的", ::mine))
         drawNav()
         content.removeAllViews()
         grid = null
-        scroll = ScrollView(this).apply { isFillViewport = true }
+        scroll = ScrollView(this).apply {
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+            if (immersive) {
+                val shade = Tv.round(MOBILE_BG, 0f).apply { alpha = 0 }
+                header.background = shade
+                setOnScrollChangeListener { _, _, y, _, _ -> shade.alpha = (y * 250 / dp(90)).coerceIn(0, 250) }
+            }
+        }
         content.addView(scroll, FILL, FILL)
-        val body = column { setPadding(dp(16), dp(8), dp(16), dp(28)) }
+        val body = column {
+            setPadding(dp(16), if (home) 0 else dp(6), dp(16), dp(24))
+        }
         scroll.addView(body, FILL, WRAP)
         top.draw(body)
         if (top.offset > 0) {
@@ -202,7 +236,8 @@ internal class MobileActivity : ComponentActivity() {
         }
         grid = null
         if (cards.isEmpty()) {
-            parent.addView(label("暂无内容", 16, Tv.TEXT2).apply { gravity = Gravity.CENTER }, linear(FILL, 0, weight = 1f))
+            parent.addView(emptyState(if (tab == Tab.HISTORY) Icon.HISTORY else Icon.VIDEO_LIBRARY_OUTLINED,
+                if (tab == Tab.HISTORY) "还没有观看记录" else "暂无内容"), linear(FILL, 0, weight = 1f))
         } else {
             val list = posters(cards, horizontal = false)
             grid = list.layoutManager as androidx.recyclerview.widget.GridLayoutManager
@@ -213,18 +248,24 @@ internal class MobileActivity : ComponentActivity() {
 
     private fun drawNav() {
         nav.removeAllViews()
-        val wide = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val wide = resources.configuration.screenWidthDp >= 520
         for (item in Tab.entries) {
             val active = item == tab
-            val tone = if (active) Tv.ACCENT else Tv.TEXT2
-            nav.addView(label(item.title, if (wide) 14 else 12, tone, active).apply {
+            val tone = if (active) Tv.ACCENT else 0xFFA4AABE.toInt()
+            nav.addView(LinearLayout(this).apply {
+                orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
                 isSelected = active
-                val icon = IconDrawable(item.icon, tone, dp(22))
-                setCompoundDrawablesWithIntrinsicBounds(if (wide) icon else null, if (wide) null else icon, null, null)
-                compoundDrawablePadding = dp(if (wide) 6 else 3)
+                if (active) background = Tv.round(0x26A9B6FF, dp(24).toFloat())
+                addView(icon(item.icon, dp(22), tone))
+                addView(label(item.title, if (wide) 14 else 11, tone, active).apply {
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                }, linear(top = if (wide) 0 else dp(2), start = if (wide) dp(7) else 0))
                 touch { select(item) }
-            }, linear(0, dp(if (wide) 48 else 64), weight = 1f))
+                minimumHeight = dp(48)
+                setPadding(0, dp(5), 0, dp(5))
+            }, linear(0, weight = 1f))
         }
     }
 
@@ -245,6 +286,7 @@ internal class MobileActivity : ComponentActivity() {
     fun label(value: String, size: Int = 15, color: Int = Tv.WHITE, bold: Boolean = false) = TextView(this).apply {
         text = value
         textSize = size.toFloat()
+        includeFontPadding = false
         setTextColor(color)
         typeface = if (bold) Tv.BOLD else Tv.REGULAR
     }
@@ -255,29 +297,74 @@ internal class MobileActivity : ComponentActivity() {
         setOnClickListener { action() }
     }
 
-    fun tool(symbol: Icon, title: String, action: () -> Unit) = icon(symbol, dp(24)).apply {
+    fun tool(symbol: Icon, title: String, action: () -> Unit) = FrameLayout(this).apply {
         contentDescription = title
-        setPadding(dp(12), dp(12), dp(12), dp(12))
         layoutParams = linear(dp(48), dp(48))
+        val profile = symbol == Icon.PERSON
+        addView(icon(symbol, dp(21), if (profile) Tv.INK else Tv.WHITE).apply {
+            scaleType = ImageView.ScaleType.CENTER
+            background = Tv.round(if (profile) Tv.ACCENT else 0x65182030, dp(18).toFloat(), 1, Tv.GLASS_STRONG)
+        }, frame(dp(35), dp(35), Gravity.CENTER))
         touch(action)
     }
 
-    fun button(title: String, action: () -> Unit) = label(title, 15, Tv.ACCENT, true).apply {
+    fun surface(radius: Int = 18) = Tv.round(0xDF191F2D.toInt(), dp(radius).toFloat(), 1, Tv.GLASS)
+
+    fun styleInput(input: EditText) = with(input) {
+        minHeight = dp(48)
+        textSize = 15f
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+        setHintTextColor(0xFFA1A9BF.toInt())
+        setTextColor(Tv.WHITE)
+        backgroundTintList = null
+        background = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), Tv.round(0xFF101626.toInt(), dp(12).toFloat(), dp(1), Tv.ACCENT))
+            addState(intArrayOf(), Tv.round(0x70080E1B, dp(12).toFloat(), 1, Tv.LINE))
+        }
+    }
+
+    fun primary(title: String, action: () -> Unit) = button(title, action).apply {
+        setTextColor(Tv.INK)
+        background = Tv.round(Tv.ACCENT, dp(14).toFloat())
+    }
+
+    fun button(title: String, action: () -> Unit) = label(title, 14, Tv.ACCENT, true).apply {
         gravity = Gravity.CENTER
         minHeight = dp(48)
-        setPadding(dp(16), dp(8), dp(16), dp(8))
-        background = Tv.round(Tv.GLASS_STRONG, dp(14).toFloat())
+        setPadding(dp(14), dp(8), dp(14), dp(8))
+        background = Tv.round(0x1AA9B6FF, dp(14).toFloat(), 1, 0x29A9B6FF)
         touch(action)
     }
 
-    fun row(title: String, subtitle: String = "", action: () -> Unit): View = row {
-        minimumHeight = dp(58)
-        setPadding(dp(12), dp(12), dp(12), dp(12))
+    fun emptyState(symbol: Icon, message: String) = column {
+        gravity = Gravity.CENTER
+        setPadding(dp(20), dp(24), dp(20), dp(24))
+        addView(icon(symbol, dp(32), Tv.ACCENT).apply {
+            background = Tv.round(0x18A9B6FF, dp(32).toFloat())
+            scaleType = ImageView.ScaleType.CENTER
+        }, linear(dp(64), dp(64)))
+        addView(label(message, 14, Tv.TEXT2).apply {
+            gravity = Gravity.CENTER
+            setLineSpacing(dp(4).toFloat(), 1f)
+        }, linear(top = dp(14)))
+    }
+
+    fun row(title: String, subtitle: String = "", action: () -> Unit) = row(title, subtitle, null, action = action)
+
+    fun row(title: String, subtitle: String, symbol: Icon?, tone: Int = Tv.ACCENT, action: () -> Unit): View = row {
+        minimumHeight = dp(if (subtitle.isBlank()) 54 else 64)
+        setPadding(dp(12), dp(11), dp(12), dp(11))
+        if (symbol != null) addView(icon(symbol, dp(20), tone).apply {
+            scaleType = ImageView.ScaleType.CENTER
+            background = Tv.round((tone and 0xFFFFFF) or 0x22_000000, dp(11).toFloat())
+        }, linear(dp(34), dp(34), end = dp(10)))
         addView(column {
-            addView(label(title, 16, bold = true))
-            if (subtitle.isNotBlank()) addView(label(subtitle, 13, Tv.TEXT2), linear(FILL, top = dp(4)))
+            addView(label(title, 15, bold = true))
+            if (subtitle.isNotBlank()) addView(label(subtitle, 13, 0xFFACB5CB.toInt()), linear(FILL, top = dp(4)))
         }, linear(0, weight = 1f))
-        addView(icon(Icon.CHEVRON_RIGHT, dp(22), Tv.TEXT3))
+        addView(icon(Icon.CHEVRON_RIGHT, dp(18), Tv.TEXT3))
         touch(action)
     }
 }
+
+internal const val MOBILE_BG = 0xFF080B13.toInt()

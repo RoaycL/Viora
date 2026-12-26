@@ -2,7 +2,11 @@ package com.viora.nativeplayer.tv
 
 import android.content.Intent
 import android.net.Uri
+import android.view.Gravity
 import android.view.View
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.TextView
 import java.lang.ref.WeakReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -52,36 +56,69 @@ internal fun MobileActivity.editServer(id: String? = null) {
     }
 }
 
+private fun MobileForm.providerPicker(current: ServerKind) = RadioGroup(app).apply {
+    id = View.generateViewId()
+    caption("服务器类型").labelFor = id
+    orientation = RadioGroup.HORIZONTAL
+    val inset = app.dp(3)
+    background = Tv.round(0x68080E1B, app.dp(14).toFloat(), 1, Tv.GLASS)
+    setPadding(inset, inset, inset, inset)
+    for (kind in ServerKind.entries) {
+        val option = RadioButton(app).apply {
+            id = View.generateViewId()
+            tag = kind
+            text = kindName(kind)
+            minWidth = 0
+            minHeight = app.dp(48)
+            isAllCaps = false
+            buttonDrawable = null
+            gravity = Gravity.CENTER
+            setPadding(0, app.dp(6), 0, app.dp(6))
+            typeface = Tv.MEDIUM
+            textSize = 13f
+            setTextColor(checkedTint(Tv.INK, Tv.TEXT2))
+            background = Tv.round(Tv.WHITE, app.dp(11).toFloat()).apply {
+                setColor(checkedTint(Tv.ACCENT, 0x00000000))
+            }
+        }
+        addView(option, RadioGroup.LayoutParams(0, WRAP, 1f))
+        if (kind == current) check(option.id)
+    }
+    group().addView(this, linear(FILL, start = app.dp(13), end = app.dp(13)))
+}
+
 private fun MobileForm.edit(draft: ServerDraft) {
     val editing = draft.id != null
     var provider = draft.kind
     var linking: Job? = null
-    var selected: (ServerKind) -> Unit = {}
-    if (editing) section(kindName(provider)) else choice("服务器类型", ServerKind.entries.map { it to kindName(it) }, provider) {
-        if (provider != it) {
-            provider = it
-            selected(it)
-        }
-    }
+    if (editing) section(kindName(provider))
+    val picker = if (editing) null else providerPicker(provider)
     val original = draft.id?.let(browser::record)?.lines.orEmpty()
     val mixed = original.map { ServerDraft.schemeIn(it.url) to it.proxied }.distinct().size > 1
-    val name = field("名称，可选", draft.name, "我的媒体库")
+    val name = field("名称（可选）", draft.name, "我的媒体库")
     val initial = if (mixed) original.map { it.name to it.url } else draft.lines
-    val lines = field("服务器地址，每行一条", initial.joinToString("\n") { (n, url) ->
+    val lines = field("服务器地址", initial.joinToString("\n") { (n, url) ->
         if (n.isBlank()) url else "$n | $url"
     }, multiple = true)
     val explain = note("")
-    val https = toggle("没有填写协议时使用 HTTPS", draft.https)
-    val user = field("用户名", draft.username)
+    val https = toggle("未输入协议时使用 HTTPS", draft.https)
+    section("登录信息")
+    val user = field("用户名", draft.username, "输入服务器账号")
     val password = field("密码或令牌", hint = if (editing) "留空沿用当前密码" else "无密码时留空", secret = true)
     val empty = if (editing) toggle("改用空密码", false) else null
-    val plex = action("使用 Plex 授权登录", "等待 Plex 授权…") {
+    lateinit var plex: TextView
+    plex = action("使用 Plex 授权登录", "等待 Plex 授权…") {
         linking = currentCoroutineContext()[Job]
         val button = app.button("打开 plex.tv/link") {
             app.work { app.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://plex.tv/link"))) }
         }
-        val code = note("正在申请授权码…")
-        body.addView(button)
+        val code = app.label("正在申请授权码…", 15, Tv.ACCENT, true).apply { gravity = Gravity.CENTER }
+        val link = app.column {
+            background = app.surface()
+            addView(code, linear(FILL, top = app.dp(14)))
+            addView(button, linear(FILL, top = app.dp(12), start = app.dp(12), end = app.dp(12), bottom = app.dp(12)))
+        }
+        body.addView(link, body.indexOfChild(plex) + 1, linear(FILL, top = app.dp(10)))
         try {
             val pin = browser.plexPin()
             code.text = "请在 plex.tv/link 输入授权码  ${pin.code}"
@@ -99,11 +136,11 @@ private fun MobileForm.edit(draft: ServerDraft) {
             }
             throw FormException("Plex 授权码已过期，请重新申请")
         } finally {
-            body.removeView(code)
-            body.removeView(button)
+            body.removeView(link)
         }
     }
-    selected = { kind ->
+    fun select(kind: ServerKind) {
+        provider = kind
         linking?.cancel()
         password.text.clear()
         plex.visibility = if (kind == ServerKind.PLEX) View.VISIBLE else View.GONE
@@ -113,12 +150,16 @@ private fun MobileForm.edit(draft: ServerDraft) {
             ServerKind.FNOS -> "5666"
         }
         lines.hint = "192.168.1.10:$port"
-        explain.text = "例如 内网 | 192.168.1.10:$port。支持直接粘贴完整地址。" +
-            if (kind == ServerKind.PLEX) " 使用令牌或授权码时用户名留空。" else ""
+        explain.text = "每行一条，可粘贴完整地址或填写「内网 | 192.168.1.10:$port」。" +
+            if (kind == ServerKind.PLEX) " 使用令牌或授权码时请留空用户名。" else ""
     }
-    selected(provider)
+    select(provider)
+    picker?.setOnCheckedChangeListener { group, id ->
+        val kind = group.findViewById<RadioButton>(id)?.tag as? ServerKind
+        if (kind != null && kind != provider) select(kind)
+    }
     section("连接选项")
-    val agent = field("User-Agent，可选", draft.userAgent, "沿用全局设置")
+    val agent = field("User-Agent（可选）", draft.userAgent, "沿用全局设置")
     val proxy = toggle("通过反向代理连接外网线路", draft.proxied)
     val merge = if (mixed) {
         note("原线路使用不同的协议或代理设置。保存会将协议及代理开关统一应用到全部线路。仅修改单条线路的代理请返回管理页。")
@@ -162,14 +203,14 @@ internal fun MobileActivity.manageServer(id: String) {
         }
         with(MobileForm(this, body)) {
             section(nameOf(server))
-            note(listOf(kindName(server.kind), server.username).filter(String::isNotEmpty).joinToString(" · "))
-            entry("编辑服务器", "账号、地址、密码和 R18 标记") { app.editServer(id) }
-            action("重新登录", "正在登录…") { browser.signInAgain(id); app.toast("登录成功"); app.refresh() }
+            val account = listOf(kindName(server.kind), server.username).filter(String::isNotEmpty).joinToString(" · ")
+            entry("编辑服务器", account, Icon.EDIT) { app.editServer(id) }
+            action("重新登录", "正在登录…", primary = true) { browser.signInAgain(id); app.toast("登录成功"); app.refresh() }
             section("线路")
             val items = listOf("" to "自动选择最快线路") + server.lines.map { line ->
                 line.id to "${line.name} · ${line.latencyMs?.let { "$it ms" } ?: "未测速"}"
             }
-            entry("使用线路", items.label(server.activeLineId.orEmpty())) {
+            entry("使用线路", items.label(server.activeLineId.orEmpty()), Icon.ROUTE, SKY) {
                 android.app.AlertDialog.Builder(app).setTitle("选择线路")
                     .setItems(items.map { it.second }.toTypedArray()) { _, i ->
                         app.work { browser.useLine(id, items[i].first.ifEmpty { null }); app.refresh() }
@@ -190,7 +231,7 @@ internal fun MobileActivity.manageServer(id: String) {
             }
             section("片库")
             toggle("参与跨服资源聚合", server.aggregate) { browser.setAggregate(id, it) }
-            entry(if (server.indexEnabled) "停用索引" else "启用索引", "电影 ${server.movieCount ?: "—"}  ·  剧集 ${server.seriesCount ?: "—"}") {
+            entry(if (server.indexEnabled) "停用索引" else "启用索引", "电影 ${server.movieCount ?: "—"}  ·  剧集 ${server.seriesCount ?: "—"}", Icon.VIDEO_LIBRARY_OUTLINED, MINT) {
                 fun change() = app.work {
                     try { browser.setIndexed(id, !server.indexEnabled) } finally {
                         if (currentCoroutineContext().isActive && body.isAttachedToWindow) app.refresh()
@@ -200,7 +241,7 @@ internal fun MobileActivity.manageServer(id: String) {
                 else change()
             }
             if (server.indexEnabled) action("重新同步索引", "正在同步片库…") { browser.syncAgain(id); app.refresh() }
-            entry("移除服务器", "仅移除本机账号、登录信息和索引") {
+            entry("移除服务器", "仅移除本机账号与索引", Icon.DELETE_OUTLINE, Tv.ADULT) {
                 confirm("移除「${nameOf(server)}」？", "媒体服务器上的文件不受影响。", "移除") {
                     app.work { browser.removeServer(id); app.back() }
                 }

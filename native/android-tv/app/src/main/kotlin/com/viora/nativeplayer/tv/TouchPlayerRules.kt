@@ -2,6 +2,20 @@ package com.viora.nativeplayer.tv
 
 import kotlin.math.roundToLong
 
+/** Two canvas units per dp. Only very small split-screen windows need a smaller scale. */
+internal object TouchPlayerLayout {
+    const val BUTTON = 96
+    const val BOTTOM = 16
+    const val EDGE = 24
+    const val GAP = 16
+
+    fun scale(width: Int, height: Int, density: Float) = minOf(density / 2f, width / 640f, height / 560f)
+
+    /** The timeline has a finger-sized target, but only its thumb needs to clear the subtitles. */
+    fun captionInset(panelHeight: Int?) =
+        BOTTOM + (panelHeight ?: (BUTTON + BUTTON / 2 + 16)) + GAP
+}
+
 /** A finger previews a position. Only the matching release may send it to Media3. */
 internal class TouchPlayerSeek {
     private var base = 0L

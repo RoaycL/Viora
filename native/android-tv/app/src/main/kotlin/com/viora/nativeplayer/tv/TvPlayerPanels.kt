@@ -71,9 +71,9 @@ private fun <T> adapter(items: List<T>, make: () -> ViewGroup, bind: (ViewGroup,
 /** The bottom panels: a heading with tabs, a row of cards under it. */
 internal abstract class PlayPanel(context: Context, private val cell: Int, gap: Int) : LinearLayout(context) {
     protected val tabs = OsdRow(context)
-    protected val heading = context.text(22, face = Tv.MEDIUM).apply { setShadowLayer(10f, 0f, 0f, 0x99000000.toInt()) }
-    private val touch = (context as? EnginePlayerActivity)?.stage?.touchPlayer == true
-    private val edge = if (touch) 36 else Tv.SAFE
+    protected val touch = (context as? EnginePlayerActivity)?.stage?.touchPlayer == true
+    protected val heading = context.text(if (touch) 28 else 22, face = Tv.MEDIUM).apply { setShadowLayer(10f, 0f, 0f, 0x99000000.toInt()) }
+    private val edge = if (touch) TouchPlayerLayout.EDGE else Tv.SAFE
     private val row = CentredRow(context, cell, gap, edge)
     protected var entered = false
     /** The panel is waiting for something to focus; it is the first to get it. */
@@ -86,7 +86,7 @@ internal abstract class PlayPanel(context: Context, private val cell: Int, gap: 
         if (touch) addView(HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
             addView(tabs)
-        }, linear(FILL, 96))
+        }, linear(FILL, TouchPlayerLayout.BUTTON))
         else addView(tabs, linear(FILL, 56))
         addView(row, linear(FILL, WRAP, top = 4, start = -edge, end = -edge))
     }
@@ -103,7 +103,7 @@ internal abstract class PlayPanel(context: Context, private val cell: Int, gap: 
         row.post { row.enter(start.coerceIn(items.indices), focus) }
     }
 
-    protected fun note(value: String, color: Int = Tv.TEXT3) = context.text(18, color, value = value).also { tabs.addView(it, linear(start = 20)) }
+    protected fun note(value: String, color: Int = Tv.TEXT3) = context.text(if (touch) 24 else 18, color, value = value).also { tabs.addView(it, linear(start = 20)) }
 
     /** Tabs drawn anew keep the focus on the chosen one. */
     protected fun tabs(had: Boolean, names: List<String>, chosen: Int, pick: (Int) -> Unit) {
@@ -177,7 +177,8 @@ internal class SourcesPanel(
                 PlayerRules.resolution(s).takeIf { it != "未知" }?.let { addView(formatBadge(context, it, Tv.WHITE), linear(h = 30, end = 10)) }
                 addView(rangeBadge(context, PlayerRules.range(s)), linear(h = 30))
                 addView(View(context), linear(0, 1, weight = 1f))
-                addView(context.icon(if (on) Icon.CHECK_CIRCLE else Icon.RADIO_BUTTON_UNCHECKED, 26, if (on) 0xFF7BE07B.toInt() else 0x66FFFFFF))
+                addView(context.icon(if (on) Icon.CHECK_CIRCLE else Icon.RADIO_BUTTON_UNCHECKED, 26,
+                    if (!on) 0x66FFFFFF else if (touch) Tv.ACCENT else 0xFF7BE07B.toInt()))
             }, linear(FILL, 30))
             addView(View(context), linear(1, 0, weight = 1f))
             addView(context.row {
@@ -188,10 +189,13 @@ internal class SourcesPanel(
             })
             addView(context.row {
                 addView(kindLogo(context, o.kind, 22), linear(22, 22, end = 8))
-                addView(context.text(20, value = o.serverName), linear(0, WRAP, weight = 1f))
+                addView(context.text(if (touch) 24 else 20, value = o.serverName), linear(0, WRAP, weight = 1f))
             }, linear(FILL, top = 10))
         }, FILL, FILL)
-        paint = { focused -> background = Tv.round(if (focused) 0x40FFFFFF else 0x26FFFFFF, 14f, 2, if (on) 0x99FFFFFF.toInt() else 0x1AFFFFFF) }
+        paint = { focused ->
+            background = if (touch) Tv.round(if (on || focused) 0xEE293750.toInt() else 0xE7162032.toInt(), 22f, 2, if (on) Tv.ACCENT else 0x24FFFFFF)
+                else Tv.round(if (focused) 0x40FFFFFF else 0x26FFFFFF, 14f, 2, if (on) 0x99FFFFFF.toInt() else 0x1AFFFFFF)
+        }
         onOpen = { pick(o) }
     }
 }
@@ -263,10 +267,10 @@ internal class EpisodesPanel(
 
     private inner class EpisodeCard : LinearLayout(context) {
         private val still = ImageView(context).apply { scaleType = ImageView.ScaleType.CENTER_CROP; clipRound(14f) }
-        private val done = View(context).apply { setBackgroundColor(Tv.WHITE) }
+        private val done = View(context).apply { setBackgroundColor(if (touch) Tv.ACCENT else Tv.WHITE) }
         private val rest = FrameLayout(context).apply { setBackgroundColor(0x40FFFFFF); addView(done, 0, FILL) }
         private val now = context.tag("正在播放", Tv.INK, Tv.ACCENT, 16)
-        private val name = context.text(22)
+        private val name = context.text(if (touch) 26 else 22)
         private val box = FocusBox(context, 14f, zoom = 1.04f)
         private var job: Job? = null
 
@@ -285,7 +289,7 @@ internal class EpisodesPanel(
             val on = e.id == currentId
             val label = PlayerRules.episodeLabel(e.episodeNumber, e.name)
             name.text = label
-            name.setTextColor(if (on) Tv.WHITE else 0xCCFFFFFF.toInt())
+            name.setTextColor(if (!on) 0xCCFFFFFF.toInt() else if (touch) Tv.ACCENT else Tv.WHITE)
             now.visibility = if (on) VISIBLE else GONE
             val part = e.userData?.let { d -> if (d.played) 1f else e.runtimeMs?.takeIf { it > 0 && d.positionMs > 0 }?.let { d.positionMs.toFloat() / it } }
             rest.visibility = if (part == null) GONE else VISIBLE

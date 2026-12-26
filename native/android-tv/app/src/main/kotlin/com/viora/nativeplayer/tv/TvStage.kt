@@ -28,16 +28,17 @@ internal class MenuItem(
  * (lib/ui/panels). While something lies on top, the page under it can't take the focus.
  */
 internal class Stage(val activity: Activity, val touchPlayer: Boolean = false) {
-    private class Layer(val view: View, val back: View?, val onBack: (() -> Boolean)?, val onClosed: (() -> Unit)?, val barrier: View, val leave: (View) -> Unit)
+    private class Layer(val view: View, val back: View?, val onBack: (() -> Boolean)?, val onClosed: (() -> Unit)?,
+        val barrier: View, val leave: (View) -> Unit, val preferredWidth: Int)
 
     val root = FrameLayout(activity).apply { setBackgroundColor(Tv.BG) }
     val canvas = FrameLayout(activity).apply { clipChildren = false }
     /** The pages. */
     val pages = FrameLayout(activity).apply { clipChildren = false }
     private val over = FrameLayout(activity).apply { clipChildren = false }
-    private val note = activity.text(20, lines = 3).apply {
+    private val note = activity.text(if (touchPlayer) 28 else 20, lines = 3).apply {
         setPadding(32, 16, 32, 16)
-        maxWidth = 1400
+        maxWidth = if (touchPlayer) 600 else 1400
         background = Tv.round(0xF01C1E25.toInt(), 40f, 1, Tv.LINE)
         alpha = 0f
         isSingleLine = false
@@ -54,12 +55,13 @@ internal class Stage(val activity: Activity, val touchPlayer: Boolean = false) {
             val h = v.height - v.paddingTop - v.paddingBottom
             if (w <= 0 || h <= 0) return@addOnLayoutChangeListener
             // Touch controls fill the whole window, including wide phones and portrait tablets.
-            val k = if (touchPlayer) minOf(v.resources.displayMetrics.density / 2f, w / 960f, h / 620f)
+            val k = if (touchPlayer) TouchPlayerLayout.scale(w, h, v.resources.displayMetrics.density)
                 else minOf(w / Tv.W.toFloat(), h / Tv.H.toFloat())
             if (touchPlayer) {
                 val width = (w / k).toInt()
                 val height = (h / k).toInt()
                 if (canvas.layoutParams.width != width || canvas.layoutParams.height != height) canvas.layoutParams = frame(width, height)
+                for (layer in layers) fitTouchSheet(layer, width)
             }
             canvas.pivotX = 0f
             canvas.pivotY = 0f
@@ -70,7 +72,8 @@ internal class Stage(val activity: Activity, val touchPlayer: Boolean = false) {
         }
         canvas.addView(pages, frame(FILL, FILL))
         canvas.addView(over, frame(FILL, FILL))
-        canvas.addView(note, frame(gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, bottom = 72))
+        canvas.addView(note, if (touchPlayer) frame(gravity = Gravity.CENTER)
+            else frame(gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, bottom = 72))
     }
 
     fun toast(message: String) {
@@ -90,11 +93,24 @@ internal class Stage(val activity: Activity, val touchPlayer: Boolean = false) {
         }
         over.addView(shade, FILL, FILL)
         over.addView(view, params)
-        layers += Layer(view, before, onBack, onClosed, shade, leave)
+        val layer = Layer(view, before, onBack, onClosed, shade, leave, params.width)
+        layers += layer
+        if (touchPlayer) fitTouchSheet(layer, canvas.width)
         block()
         enter(view)
         // The new layer has the focus before the next key arrives.
         if (focus()?.requestFocus() != true) view.post { focus()?.requestFocus() }
+    }
+
+    private fun fitTouchSheet(layer: Layer, width: Int) {
+        if (width <= 0 || layer.preferredWidth <= 0) return
+        val params = layer.view.layoutParams as FrameLayout.LayoutParams
+        val available = width - maxOf(16, params.leftMargin) - maxOf(16, params.rightMargin)
+        val target = minOf(layer.preferredWidth, available.coerceAtLeast(1))
+        if (params.width != target) {
+            params.width = target
+            layer.view.requestLayout()
+        }
     }
 
     private fun fadeIn(view: View) {

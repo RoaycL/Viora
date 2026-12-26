@@ -38,12 +38,21 @@ internal fun MobileActivity.downloadsPage(body: LinearLayout) {
             for (update in updates) {
                 val shown = browser.downloadsShown(downloadDir)
                 entries.removeAllViews()
-                if (shown.isEmpty()) entries.addView(label("暂无下载。在影片详情页选择版本后即可下载。", 15, Tv.TEXT2))
+                if (shown.isEmpty()) entries.addView(emptyState(Icon.DOWNLOAD_FOR_OFFLINE,
+                    "暂无下载。在影片详情页选择版本后即可下载。"), linear(FILL, top = dp(40)))
                 for (entry in shown) {
+                    val (symbol, tint) = when (entry.state) {
+                        DownloadState.DONE -> Icon.PLAY_ARROW to 0xFF80D8C5.toInt()
+                        DownloadState.FAILED -> Icon.REFRESH to Tv.WARN
+                        DownloadState.PAUSED -> Icon.DOWNLOAD to Tv.ACCENT
+                        else -> Icon.PAUSE to Tv.ACCENT
+                    }
                     entries.addView(row {
-                        addView(row(PlayerRules.title(entry.item), downloadLabel(entry)) { act(entry.id) }, linear(0, weight = 1f))
+                        background = surface()
+                        addView(row(PlayerRules.title(entry.item), downloadLabel(entry), symbol, tint) { act(entry.id) },
+                            linear(0, weight = 1f))
                         addView(tool(Icon.DELETE_OUTLINE, "删除下载") { remove(entry) })
-                    }, linear(FILL))
+                    }, linear(FILL, bottom = dp(10)))
                 }
                 delay(500)
             }

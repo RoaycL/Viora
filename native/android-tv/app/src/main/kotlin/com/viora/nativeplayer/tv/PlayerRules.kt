@@ -126,7 +126,8 @@ internal object PlayerRules {
     fun score(value: Double?) = value?.takeIf { it > 0 }?.let { "★ " + f("%.1f", it) }
 
     /** Under a poster: 「2020 · ★ 7.8 · 3 季」. */
-    fun posterLine(item: MediaItem) = join(" · ", item.year?.toString(), score(item.communityRating),
+    fun posterLine(item: MediaItem, showScore: Boolean = true) = join(" · ", item.year?.toString(),
+        if (showScore) score(item.communityRating) else null,
         item.childCount?.takeIf { item.kind == ItemKind.SERIES }?.let { "$it 季" })
 
     fun posterLine(card: TmdbCard) = join(" · ", card.year?.toString(), score(card.rating))

@@ -2,11 +2,14 @@ package com.viora.nativeplayer.tv
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Shader
+import android.graphics.drawable.InsetDrawable
+import android.graphics.drawable.RippleDrawable
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -14,6 +17,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.viora.nativeplayer.tv.TouchPlayerLayout.BUTTON
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -22,10 +26,22 @@ import java.util.Locale
 private fun TextView.onPicture(blur: Float = 10f) = apply { setShadowLayer(blur, 0f, 0f, 0x99000000.toInt()) }
 private fun TextView.even() = apply { fontFeatureSettings = "tnum" }
 
+private const val TOUCH_FILL = 0xD41B2333.toInt()
+
+/** Keep the entire 48 dp touch area around the smaller visible capsule. */
+private fun touchCapsule(fill: Int, inset: Int = 12, circle: Boolean = false): RippleDrawable {
+    val x = if (circle) inset else 0
+    val face = Tv.round(fill, 56f, 1, if (fill == TOUCH_FILL) 0x24FFFFFF else 0)
+    return RippleDrawable(ColorStateList.valueOf(0x36FFFFFF), InsetDrawable(face, x, inset, x, inset),
+        InsetDrawable(Tv.round(Tv.WHITE, 56f), x, inset, x, inset))
+}
+
 /** 圆形图标按钮: clear, white while focused. */
 internal class OsdIcon(context: Context, icon: Icon?, name: String, size: Int = 64, private val iconSize: Int = 32, onPress: () -> Unit) :
     FocusBox(context, size / 2f, zoom = 1.06f, ring = false) {
     private val glyph = if (icon == null) DanmakuGlyph(context) else ImageView(context).apply { setImageDrawable(IconDrawable(icon, Tv.WHITE)) }
+    private var touchFill: Int? = null
+    private val ink get() = if (isFocused || touchFill == Tv.ACCENT) Tv.INK else if (isEnabled) Tv.WHITE else Tv.TEXT3
 
     init {
         glows = false
@@ -37,8 +53,11 @@ internal class OsdIcon(context: Context, icon: Icon?, name: String, size: Int = 
     }
 
     private fun repaint() {
-        background = if (isFocused) Tv.round(Tv.WHITE, radius) else null
-        val ink = if (isFocused) Tv.INK else if (isEnabled) Tv.WHITE else Tv.TEXT3
+        val fill = touchFill
+        if (fill != null) {
+            background = touchCapsule(if (isFocused) Tv.WHITE else fill, if (fill == Tv.ACCENT) 4 else 10, circle = true)
+            setPadding(0, 0, 0, 0)
+        } else background = if (isFocused) Tv.round(Tv.WHITE, radius) else null
         if (glyph is DanmakuGlyph) glyph.ink = ink else (glyph as ImageView).tint(ink)
     }
 
@@ -49,7 +68,7 @@ internal class OsdIcon(context: Context, icon: Icon?, name: String, size: Int = 
 
     fun set(icon: Icon, name: String) {
         contentDescription = name
-        (glyph as? ImageView)?.setImageDrawable(IconDrawable(icon, if (isFocused) Tv.INK else Tv.WHITE))
+        (glyph as? ImageView)?.setImageDrawable(IconDrawable(icon, ink))
     }
 
     fun danmaku(on: Boolean) {
@@ -57,10 +76,17 @@ internal class OsdIcon(context: Context, icon: Icon?, name: String, size: Int = 
         (glyph as? DanmakuGlyph)?.on = on
     }
 
-    fun enlarge() {
-        layoutParams = linear(96, 96, start = 2, end = 2)
-        glyph.scaleX = 1.32f
-        glyph.scaleY = 1.32f
+    fun forTouch(fill: Int = TOUCH_FILL) = apply {
+        touchFill = fill
+        layoutParams = linear(BUTTON, BUTTON)
+        val scale = when {
+            fill == Tv.ACCENT -> 1.1f
+            iconSize >= 40 -> 1f
+            else -> 1.36f
+        }
+        glyph.scaleX = scale
+        glyph.scaleY = scale
+        repaint()
     }
 }
 
@@ -94,20 +120,27 @@ private class DanmakuGlyph(context: Context) : View(context) {
 
 /** 文字按钮: 4K, 选集, 倍速, and the group tabs of a panel. */
 internal class OsdText(context: Context, label: String, private val chosen: Boolean = false, touch: Boolean = false, onPress: () -> Unit) : FocusBox(context, 10f, zoom = 1.04f, ring = false) {
-    private val words = context.text(if (touch) 30 else 26, face = Tv.MEDIUM, value = label)
+    private val words = context.text(if (touch) 28 else 26, face = Tv.MEDIUM, value = label)
 
     init {
         glows = false
         contentDescription = label
         layoutParams = linear(start = 8)
-        if (touch) words.apply { gravity = Gravity.CENTER; minimumHeight = 96; minimumWidth = 96 }
-        words.setPadding(22, 12, 22, 12)
+        if (touch) words.apply { gravity = Gravity.CENTER; minimumHeight = BUTTON; minimumWidth = BUTTON }
+        val padding = if (touch) 20 else 22
+        words.setPadding(padding, 12, padding, 12)
         addView(words)
         onOpen = onPress
         paint = { focused ->
-            background = if (focused) Tv.round(Tv.WHITE, radius) else if (chosen) Tv.round(0x33FFFFFF, radius) else null
-            words.setTextColor(if (focused) Tv.INK else Tv.WHITE)
-            if (focused) words.setShadowLayer(0f, 0f, 0f, 0) else words.onPicture()
+            if (touch) {
+                background = touchCapsule(if (focused) Tv.WHITE else if (chosen) Tv.ACCENT else TOUCH_FILL)
+                setPadding(0, 0, 0, 0)
+                words.setTextColor(if (focused || chosen) Tv.INK else Tv.WHITE)
+            } else {
+                background = if (focused) Tv.round(Tv.WHITE, radius) else if (chosen) Tv.round(0x33FFFFFF, radius) else null
+                words.setTextColor(if (focused) Tv.INK else Tv.WHITE)
+                if (focused) words.setShadowLayer(0f, 0f, 0f, 0) else words.onPicture()
+            }
         }
     }
 
@@ -116,6 +149,8 @@ internal class OsdText(context: Context, label: String, private val chosen: Bool
         words.text = value
         contentDescription = value
     }
+
+    fun compact(small: Boolean) { words.maxWidth = if (small) 120 else Int.MAX_VALUE }
 }
 
 /** ← → go through the buttons in order, however far apart they are, and stop at the ends. */
@@ -165,10 +200,16 @@ private class SeekLine(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         bar(canvas, 1f, 0x33FFFFFF)
         bar(canvas, ahead, 0x59FFFFFF)
-        bar(canvas, at, Tv.WHITE)
-        if (isClickable) canvas.drawCircle(width * at, height / 2f, 12f, brush)
+        bar(canvas, at, if (isClickable) Tv.ACCENT else Tv.WHITE)
         brush.color = Tv.INK
         for (m in marks) canvas.drawRect(width * m - 1.5f, height / 2f - 3, width * m + 1.5f, height / 2f + 3, brush)
+        if (isClickable && width >= 32) {
+            val x = (width * at).coerceIn(16f, width - 16f)
+            brush.color = if (isPressed) 0x66A9B6FF else 0x33A9B6FF
+            canvas.drawCircle(x, height / 2f, if (isPressed) 30f else 18f, brush)
+            brush.color = Tv.WHITE
+            canvas.drawCircle(x, height / 2f, if (isPressed) 16f else 11f, brush)
+        }
     }
 }
 
@@ -192,11 +233,11 @@ internal class PlayerOsd(context: Context, private val on: Actions, private val 
         fun backButton()
     }
 
-    private val title = context.text(32, face = Tv.MEDIUM).onPicture(12f)
+    private val title = context.text(if (touch) 34 else 32, face = if (touch) Tv.BOLD else Tv.MEDIUM).onPicture(12f)
     private val status = context.text(22, 0xD9FFFFFF.toInt()).onPicture().even()
     private val clock = context.text(22, 0xD9FFFFFF.toInt()).onPicture().even()
-    private val position = context.text(24, face = Tv.MEDIUM, value = "00:00").onPicture().even()
-    private val duration = context.text(24, face = Tv.MEDIUM, value = "00:00").onPicture().even().apply { gravity = Gravity.END }
+    private val position = context.text(if (touch) 26 else 24, face = Tv.MEDIUM, value = "00:00").onPicture().even()
+    private val duration = context.text(if (touch) 26 else 24, if (touch) Tv.TEXT2 else Tv.WHITE, Tv.MEDIUM, value = "00:00").onPicture().even().apply { gravity = Gravity.END }
     private val line = SeekLine(context)
     val seekBar: View get() = line
     val danmaku: OsdIcon = OsdIcon(context, null, "弹幕设置") { on.danmakuMenu(danmaku) }.apply { onMenu = { on.danmakuToggle() } }
@@ -212,6 +253,7 @@ internal class PlayerOsd(context: Context, private val on: Actions, private val 
     private val buttons = OsdRow(context)
     private val below = FrameLayout(context).apply { clipChildren = false; clipToPadding = false }
     private val column = context.column()
+    private val timeline = context.row()
     private val shade = Paint()
     private val time = SimpleDateFormat("HH:mm", Locale.ROOT)
     var panel: View? = null
@@ -223,18 +265,22 @@ internal class PlayerOsd(context: Context, private val on: Actions, private val 
         setWillNotDraw(false)
         clipChildren = false
         clipToPadding = false
-        val edge = if (touch) 36 else Tv.SAFE
-        val barHeight = if (touch) 92 else 44
-        val buttonHeight = if (touch) 96 else 76
+        val edge = if (touch) TouchPlayerLayout.EDGE else Tv.SAFE
+        val barHeight = if (touch) BUTTON else 44
+        val buttonHeight = if (touch) BUTTON else 76
         if (touch) {
-            for (button in listOf(danmaku, audio, subtitle, more, play, next)) button.enlarge()
+            tools.background = InsetDrawable(Tv.round(TOUCH_FILL, 42f, 1, 0x24FFFFFF), 0, 10, 0, 10)
+            tools.setPadding(0, 0, 0, 0)
+            for (button in listOf(danmaku, audio, subtitle, more)) button.forTouch(0)
+            play.forTouch(Tv.ACCENT)
+            next.forTouch()
             line.isClickable = true
             line.contentDescription = "拖动播放进度"
         }
         for (v in listOf(danmaku, audio, subtitle, more)) tools.addView(v)
         addView(context.row {
-            if (touch) addView(OsdIcon(context, Icon.ARROW_BACK, "返回", 96, 44) { on.backButton() })
-            addView(title, linear(0, WRAP, weight = 1f))
+            if (touch) addView(OsdIcon(context, Icon.ARROW_BACK, "返回", BUTTON, 44) { on.backButton() }.forTouch())
+            addView(title, linear(0, WRAP, start = if (touch) 12 else 0, weight = 1f))
             addView(status, linear(start = 24))
             addView(tools, linear(start = 24))
             addView(clock, linear(start = 20))
@@ -244,13 +290,14 @@ internal class PlayerOsd(context: Context, private val on: Actions, private val 
         buttons.addView(View(context), linear(0, 1, weight = 1f))
         for (v in listOf(quality, episodes, rate)) buttons.addView(v)
         below.addView(buttons, frame(FILL, buttonHeight))
-        column.addView(context.row {
-            addView(position, linear(120))
+        val labelWidth = if (touch) 132 else 120
+        column.addView(timeline.apply {
+            addView(position, linear(labelWidth))
             addView(line, linear(0, barHeight, weight = 1f))
-            addView(duration, linear(120))
+            addView(duration, linear(labelWidth))
         }, linear(FILL, barHeight))
         column.addView(below, linear(FILL, top = if (touch) 0 else 14))
-        addView(column, frame(FILL, WRAP, Gravity.BOTTOM, edge, 0, edge, if (touch) 20 else 42))
+        addView(column, frame(FILL, WRAP, Gravity.BOTTOM, edge, 0, edge, if (touch) TouchPlayerLayout.BOTTOM else 42))
         tick()
     }
 
@@ -258,13 +305,23 @@ internal class PlayerOsd(context: Context, private val on: Actions, private val 
         if (touch) {
             clock.visibility = if (w >= 1_400) VISIBLE else GONE
             status.visibility = if (w >= 1_200) VISIBLE else GONE
+            // Both commands remain available under 更多 in narrower split-screen layouts.
+            audio.visibility = if (w >= 900) VISIBLE else GONE
+            subtitle.visibility = if (w >= 760) VISIBLE else GONE
+            for (button in listOf(quality, episodes, rate)) button.compact(w < 900)
         }
         darken()
     }
 
     private fun darken() {
         if (height == 0) return
-        shade.shader = LinearGradient(0f, 0f, 0f, height.toFloat(), intArrayOf(0xB3000000.toInt(), 0, 0, 0x80000000.toInt()),
+        shade.shader = if (touch) {
+            // Keep the fades close to the controls instead of darkening half a tall tablet.
+            val h = height.toFloat()
+            val start = (1f - (TouchPlayerLayout.captionInset(panel?.layoutParams?.height) + 88f) / h).coerceAtLeast(0.30f)
+            LinearGradient(0f, 0f, 0f, h, intArrayOf(0xBA050A14.toInt(), 0x00050A14, 0x00050A14, 0xD9050A14.toInt()),
+                floatArrayOf(0f, minOf(176f / h, start), start, 1f), Shader.TileMode.CLAMP)
+        } else LinearGradient(0f, 0f, 0f, height.toFloat(), intArrayOf(0xB3000000.toInt(), 0, 0, 0x80000000.toInt()),
             floatArrayOf(0f, 0.2f, if (panel == null) 0.62f else 0.4f, 1f), Shader.TileMode.CLAMP)
         invalidate()
     }
@@ -273,7 +330,7 @@ internal class PlayerOsd(context: Context, private val on: Actions, private val 
 
     /** How much of the height the bottom controls cover, with a little air. */
     val covered: Float
-        get() = if (!shown || height == 0) 0f else if (touch) (112f + (panel?.layoutParams?.height ?: 96)) / height + 0.015f
+        get() = if (!shown || height == 0) 0f else if (touch) TouchPlayerLayout.captionInset(panel?.layoutParams?.height).toFloat() / height
             else ((if (panel == null) 176f else 100f + (panel?.layoutParams?.height ?: 0)) / Tv.H + 0.015f)
 
     fun show(on: Boolean) {
@@ -328,6 +385,7 @@ internal class PlayerOsd(context: Context, private val on: Actions, private val 
         panel?.let(below::removeView)
         panel = view
         buttons.visibility = if (view == null) VISIBLE else GONE
+        if (touch) timeline.visibility = if (view == null) VISIBLE else GONE
         if (view != null) below.addView(view, frame(FILL, height))
         darken()
     }
@@ -341,9 +399,15 @@ internal class SkipPill(context: Context, label: String, icon: Icon, private val
     private var left = total
 
     init {
+        val touch = (context as? EnginePlayerActivity)?.stage?.touchPlayer == true
         gravity = Gravity.CENTER_VERTICAL
-        background = Tv.round(Tv.WHITE, 40f)
-        elevation = 12f
+        if (touch) {
+            minimumHeight = BUTTON
+            background = touchCapsule(Tv.ACCENT, 10)
+        } else {
+            background = Tv.round(Tv.WHITE, 40f)
+            elevation = 12f
+        }
         if (total > 0) {
             setPadding(18, 12, 24, 12)
             addView(object : FrameLayout(context) {
@@ -360,7 +424,7 @@ internal class SkipPill(context: Context, label: String, icon: Icon, private val
         } else setPadding(30, 16, 22, 16)
         addView(context.text(26, Tv.INK, Tv.BOLD, value = label))
         addView(context.icon(icon, 30, Tv.INK), linear(30, 30, start = 8))
-        addView(context.text(16, 0xA60B0C10.toInt(), Tv.BOLD, value = "OK").apply {
+        if (!touch) addView(context.text(16, 0xA60B0C10.toInt(), Tv.BOLD, value = "OK").apply {
             setPadding(10, 2, 10, 2)
             background = Tv.round(0, 6f, 1, 0x590B0C10)
         }, linear(start = 14))
@@ -423,11 +487,12 @@ internal class PlayMenus(private val stage: Stage) {
         val sheet = app.column {
             isClickable = true
             if (side) {
-                setPadding(32, 36, 32, 28)
-                background = Tv.round(Tv.PANEL_DARK, 24f, 1, Tv.LINE)
+                if (touch) setPadding(20, 14, 20, 20) else setPadding(32, 36, 32, 28)
+                background = if (touch) Tv.round(0xF9101725.toInt(), 40f, 1, 0x26FFFFFF)
+                    else Tv.round(Tv.PANEL_DARK, 24f, 1, Tv.LINE)
                 if (touch) addView(app.row {
-                    addView(OsdIcon(app, Icon.ARROW_BACK, "返回", 96, 44) { stage.back() })
-                    addView(app.text(34, face = Tv.BOLD, value = title), linear(0, weight = 1f))
+                    addView(OsdIcon(app, Icon.ARROW_BACK, "返回", BUTTON, 40) { stage.back() }.forTouch())
+                    addView(app.text(34, face = Tv.BOLD, value = title), linear(0, start = 12, weight = 1f))
                 }, linear(FILL, bottom = 12))
                 else addView(app.text(32, face = Tv.BOLD, value = title), linear(FILL, bottom = 12))
             } else {
@@ -453,11 +518,11 @@ internal class PlayMenus(private val stage: Stage) {
                     } else show(item.title.ifEmpty { item.label }, item.items, null, row, depth + 1, 0)
                 }
                 val height = when {
-                    touch -> if (item.detail == null) 96 else 116
+                    touch -> if (item.detail == null) BUTTON else 116
                     side -> if (item.detail == null) 68 else 88
                     else -> if (item.detail == null) 50 else 64
                 }
-                list.addView(row, linear(FILL, height, top = if (side && i > 0) 10 else 0))
+                list.addView(row, linear(FILL, height, top = if (side && i > 0 && !touch) 10 else 0))
             }
             list.getChildAt(focus.coerceIn(0, (list.childCount - 1).coerceAtLeast(0)))?.requestFocus()
         }
@@ -495,7 +560,7 @@ internal class PlayMenus(private val stage: Stage) {
         init {
             glows = false
             contentDescription = listOfNotNull(item.label, item.detail).joinToString("，")
-            val glyph = context.icon(item.icon, if (big) 26 else 22, if (big) Tv.WHITE else 0xE6FFFFFF.toInt())
+            val glyph = context.icon(item.icon, if (touch) 38 else if (big) 26 else 22, if (big) Tv.WHITE else 0xE6FFFFFF.toInt())
             val name = context.text(if (touch) 28 else if (big) 22 else 20, value = item.label)
             val detail = item.detail?.let { context.text(if (touch) 22 else if (big) 17 else 15, 0x99FFFFFF.toInt(), value = it) }
             val more = if (item.items == null) null else context.icon(Icon.CHEVRON_RIGHT, if (big) 28 else 22, 0x80FFFFFF.toInt())
@@ -509,11 +574,13 @@ internal class PlayMenus(private val stage: Stage) {
                 more?.let { addView(it) }
             }, FILL, FILL)
             paint = { focused ->
-                background = Tv.round(if (big) (if (focused) Tv.WHITE else 0x0DFFFFFF) else if (focused) 0x1FFFFFFF else 0, radius)
+                background = if (touch) RippleDrawable(ColorStateList.valueOf(0x339FAEFF),
+                    Tv.round(if (focused) Tv.WHITE else 0, 20f), Tv.round(Tv.WHITE, 20f))
+                    else Tv.round(if (big) (if (focused) Tv.WHITE else 0x0DFFFFFF) else if (focused) 0x1FFFFFFF else 0, radius)
                 if (big) {
                     val ink = if (focused) Tv.INK else Tv.WHITE
                     name.setTextColor(ink)
-                    glyph.tint(ink)
+                    glyph.tint(if (touch && !focused) Tv.ACCENT else ink)
                     more?.tint(if (focused) Tv.INK else 0x99FFFFFF.toInt())
                     detail?.setTextColor(if (focused) 0x990B0C10.toInt() else 0x99FFFFFF.toInt())
                 }

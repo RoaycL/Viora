@@ -2,10 +2,29 @@ package com.viora.nativeplayer.tv
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TouchPlayerRulesTest {
     private val seek = TouchPlayerSeek()
+
+    @Test fun phonesAndTabletsKeepFingerSizedControlsAndSubtitleSpaceWithEpisodesOpen() {
+        for ((width, height, density) in listOf(
+            Triple(640, 1280, 2f), Triple(1280, 640, 2f), Triple(2340, 1080, 3f),
+            Triple(2560, 1600, 2f), Triple(1600, 2560, 2f),
+        )) {
+            val scale = TouchPlayerLayout.scale(width, height, density)
+            val button = TouchPlayerLayout.BUTTON
+            assertEquals(48f, button * scale / density, 0.01f)
+            val controls = 2 * button + 3 * (120 + 8) + 2 * TouchPlayerLayout.EDGE
+            assertTrue(controls * scale <= width)
+            val header = 12 + button
+            val normal = header + TouchPlayerLayout.captionInset(null)
+            val episodes = header + TouchPlayerLayout.captionInset(350)
+            assertTrue((height - normal * scale) / density >= 170f)
+            assertTrue((height - episodes * scale) / density >= 75f)
+        }
+    }
 
     @Test fun rotationOrSecondFingerCancelsEvenIfTheOldReleaseIsDelivered() {
         seek.begin(33_000, 120_000)

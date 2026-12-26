@@ -91,9 +91,12 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
     }
     /** Holds the subtitles and has the picture's own size. */
     private val picture = view.subtitleView!!.parent as ViewGroup
+    private val touch = (activity as? EnginePlayerActivity)?.stage?.touchPlayer == true
     private var words: SubtitleView? = null
     private var cues: List<Cue> = emptyList()
     private val ass = AssHandler(AssRenderType.OVERLAY_OPEN_GL, AssHandlerConfig())
+    private val assView = AssSubtitleView(activity, ass)
+    private var styled = false
     /** 第二字幕: under the first one and smaller. */
     private var lowWords: SubtitleView? = null
     private var lowCues: List<Cue> = emptyList()
@@ -138,7 +141,8 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
 
     init {
         view.subtitleView?.visibility = View.GONE
-        picture.addView(AssSubtitleView(activity, ass), FILL, FILL)
+        picture.addView(assView, FILL, FILL)
+        if (touch) picture.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> dodge() }
         selector.parameters = selector.buildUponParameters()
             .setPreferredAudioLanguages("zh", "chi", "zho", "cmn", "yue")
             .setPreferredTextLanguages("zh", "chi", "zho", "chs", "cht")
@@ -376,7 +380,7 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
         val base = SubtitleView.DEFAULT_BOTTOM_PADDING_FRACTION + lift
         val lines = lowCues.sumOf { cue -> cue.text?.trim()?.lineSequence()?.count() ?: 0 }
         val tall = lines * SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * options.subtitleScale.toFloat() * SECOND_SIZE * LINE
-        val styled = subtitles.firstOrNull { it.selected }?.let { !isPlainText(it.format) } == true
+        styled = subtitles.firstOrNull { it.selected }?.let { !isPlainText(it.format) } == true
         low.setBottomPaddingFraction(if (styled) (1f - SubtitleView.DEFAULT_BOTTOM_PADDING_FRACTION - tall).coerceAtLeast(0f) else base)
         high.setBottomPaddingFraction(base + if (styled) 0f else tall)
         // Its place is ours to choose, whatever the file says.
@@ -391,6 +395,17 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
         if (high <= 0 || v.height <= 0) return
         val below = atBottom(cues) || cues.isEmpty() && lowCues.isNotEmpty()
         val bottom = picture.top + v.height * (1 - SubtitleView.DEFAULT_BOTTOM_PADDING_FRACTION - lift)
+        if (touch) {
+            // A letterboxed movie may already clear the controls. Reserve only their overlap
+            // with the ASS surface, leaving the video and a second track at the top untouched.
+            val limit = high * (1 - covered)
+            val overlap = if (styled && covered > 0) (picture.bottom - limit).roundToInt().coerceIn(0, v.height - 1) else 0
+            if (assView.paddingBottom != overlap) assView.setPadding(0, 0, 0, overlap)
+            val edge = if (cues.any { it.line != Cue.DIMEN_UNSET }) picture.bottom.toFloat() else bottom
+            v.translationY = if (covered > 0 && below) minOf(0f, limit - edge) else 0f
+            lowWords?.translationY = if (covered > 0 && !styled) minOf(0f, limit - bottom) else 0f
+            return
+        }
         val to = if (covered > 0 && below) minOf(0f, high * (1 - covered) - bottom) else 0f
         for (one in listOfNotNull(v, lowWords)) if (one.translationY != to) one.animate().translationY(to).setDuration(if (cues.isEmpty() && lowCues.isEmpty()) 0 else Tv.SCROLL_MS).start()
     }

@@ -2,11 +2,14 @@ package com.viora.nativeplayer.tv
 
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.text.InputFilter
 import android.text.InputType
+import android.text.TextUtils
+import android.view.Gravity
 import android.view.View
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -25,35 +28,73 @@ import uniffi.viora_engine.danmakuNormalizeServer
 import uniffi.viora_engine.downloadSpeedLimits
 import uniffi.viora_engine.tmdbBuiltinAvailable
 
+internal const val MINT = 0xFF76D9BF.toInt()
+internal const val SKY = 0xFF83CBFA.toInt()
+private const val LILAC = 0xFFCAA2FC.toInt()
+private const val PEACH = 0xFFFFB481.toInt()
+
+internal fun checkedTint(checked: Int, normal: Int) = ColorStateList(
+    arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(checked, normal),
+)
+
 /** Ordinary touch controls, using the activity's scrolling page and page-scoped jobs. */
 internal class MobileForm(val app: MobileActivity, val body: LinearLayout) {
     val browser get() = app.browser
     val saved get() = browser.settings
     val options get() = browser.options
+    private var panel: LinearLayout? = null
 
-    fun section(title: String) = body.addView(app.label(title, 15, Tv.ACCENT, true).apply {
-        setPadding(0, app.dp(20), 0, app.dp(6))
-    })
-
-    fun note(message: String) = app.label(message, 14, Tv.TEXT2).apply {
-        setPadding(0, app.dp(6), 0, app.dp(8))
-        body.addView(this)
+    fun section(title: String) {
+        panel = null
+        body.addView(app.label(title, 14, Tv.ACCENT, true).apply {
+            if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
+        }, linear(FILL, start = app.dp(4), top = app.dp(if (body.childCount == 0) 2 else 18)))
     }
 
-    fun entry(title: String, subtitle: String = "", action: () -> Unit) =
-        body.addView(app.row(title, subtitle, action))
+    /** A section shares one surface. A new heading or a full-width action ends it. */
+    fun group(): LinearLayout = panel ?: app.column {
+        background = app.surface()
+        clipToOutline = true
+        setPadding(0, app.dp(2), 0, app.dp(2))
+    }.also {
+        panel = it
+        body.addView(it, linear(FILL, top = app.dp(if (body.childCount == 0) 0 else 8)))
+    }
 
-    fun open(title: String, subtitle: String, build: MobileForm.() -> Unit) = entry(title, subtitle) {
-        app.page(title) { MobileForm(app, it).build() }
+    private fun preference(view: View, inset: Int = 14) {
+        val list = group()
+        if (list.childCount > 0) {
+            list.addView(View(app).apply { setBackgroundColor(0x14FFFFFF) },
+                linear(FILL, 1, start = app.dp(inset), end = app.dp(14)))
+        }
+        list.addView(view, linear(FILL))
+    }
+
+    fun note(message: String) = app.label(message, 13, Tv.TEXT2).apply {
+        setLineSpacing(app.dp(2).toFloat(), 1f)
+        setPadding(app.dp(14), app.dp(8), app.dp(14), app.dp(10))
+        group().addView(this, linear(FILL))
+    }
+
+    fun entry(title: String, subtitle: String, symbol: Icon, tone: Int = Tv.ACCENT, action: () -> Unit) =
+        preference(app.row(title, subtitle, symbol, tone, action), inset = 56)
+
+    fun open(title: String, subtitle: String, symbol: Icon, tone: Int = Tv.ACCENT, build: MobileForm.() -> Unit) =
+        entry(title, subtitle, symbol, tone) {
+            app.page(title) { MobileForm(app, it).build() }
+        }
+
+    fun caption(title: String) = app.label(title, 13, Tv.TEXT2, true).apply {
+        val list = group()
+        val top = if (list.childCount > 0 && list.getChildAt(list.childCount - 1) is EditText) 3 else 11
+        list.addView(this, linear(FILL, start = app.dp(15), end = app.dp(14), top = app.dp(top), bottom = app.dp(6)))
     }
 
     fun field(
         title: String, value: String = "", hint: String = "", secret: Boolean = false,
         pin: Boolean = false, multiple: Boolean = false,
     ): EditText {
-        val caption = app.label(title, 14, Tv.TEXT2)
-        caption.setPadding(0, app.dp(12), 0, 0)
-        body.addView(caption)
+        val caption = caption(title)
         return EditText(app).apply {
             id = View.generateViewId()
             caption.labelFor = id
@@ -65,78 +106,97 @@ internal class MobileForm(val app: MobileActivity, val body: LinearLayout) {
                 multiple -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                 else -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             }
-            if (pin) filters = arrayOf(InputFilter.LengthFilter(4))
+            if (pin) {
+                filters = arrayOf(InputFilter.LengthFilter(4))
+                letterSpacing = 0.3f
+            }
             setSingleLine(!multiple)
+            app.styleInput(this)
             if (multiple) minLines = 2
-            minHeight = app.dp(48)
-            textSize = 16f
-            setTextColor(Tv.WHITE)
-            setHintTextColor(Tv.TEXT3)
+            if (pin) textSize = 20f
+            gravity = Gravity.START or if (multiple) Gravity.TOP else Gravity.CENTER_VERTICAL
+            setOnFocusChangeListener { _, focused -> caption.setTextColor(if (focused) Tv.ACCENT else Tv.TEXT2) }
             this.hint = hint
             setText(value)
-            body.addView(this)
+            group().addView(this, linear(FILL, start = app.dp(13), end = app.dp(13), bottom = app.dp(10)))
         }
     }
 
     fun toggle(title: String, on: Boolean, set: (Boolean) -> Unit = {}) = Switch(app).apply {
         text = title
-        textSize = 16f
+        textSize = 15f
         minHeight = app.dp(52)
+        setPadding(app.dp(14), app.dp(8), app.dp(14), app.dp(8))
         switchPadding = app.dp(12)
+        thumbTintList = checkedTint(Tv.ACCENT, 0xFFB5BDCC.toInt())
+        trackTintList = checkedTint(0xAA818FEB.toInt(), 0x45BDCAE1)
         setTextColor(Tv.WHITE)
         isChecked = on
-        setOnClickListener {
+        setOnCheckedChangeListener { _, checked ->
             try {
-                set(isChecked)
+                set(checked)
             } catch (error: Exception) {
-                isChecked = !isChecked
+                isChecked = !checked
                 app.toast(EngineBrowser.describe(error).substringBefore('\n'))
             }
         }
-        body.addView(this)
+        preference(this)
     }
 
     fun <T> choice(title: String, choices: List<Pair<T, String>>, value: T, set: (T) -> Unit) {
         var current = value
-        val index = body.childCount
-        fun draw() {
-            body.addView(app.row(title, choices.label(current)) {
-                AlertDialog.Builder(app).setTitle(title)
-                    .setSingleChoiceItems(choices.map { it.second }.toTypedArray(), choices.indexOfFirst { it.first == current }) { dialog, i ->
-                        dialog.dismiss()
-                        if (!body.isAttachedToWindow) return@setSingleChoiceItems
-                        app.work {
-                            val selected = choices[i].first
-                            set(selected)
-                            current = selected
-                            body.removeViewAt(index)
-                            draw()
-                        }
-                    }.setNegativeButton("取消", null).show()
-            }, index)
+        val valueLabel = app.label(choices.label(current), 14, Tv.ACCENT).apply {
+            gravity = Gravity.END
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
         }
-        draw()
+        fun showChoices() {
+            val selected = choices.indexOfFirst { it.first == current }
+            AlertDialog.Builder(app).setTitle(title)
+                .setSingleChoiceItems(choices.map { it.second }.toTypedArray(), selected) { dialog, i ->
+                    dialog.dismiss()
+                    if (!body.isAttachedToWindow) return@setSingleChoiceItems
+                    app.work {
+                        val (next, name) = choices[i]
+                        set(next)
+                        current = next
+                        valueLabel.text = name
+                    }
+                }.setNegativeButton("取消", null).show()
+        }
+        preference(app.row {
+            minimumHeight = app.dp(52)
+            setPadding(app.dp(14), app.dp(8), app.dp(12), app.dp(8))
+            addView(app.label(title), linear(0, weight = 1.1f))
+            addView(valueLabel, linear(0, start = app.dp(8), weight = 1f))
+            addView(app.icon(Icon.UNFOLD_MORE, app.dp(18), Tv.TEXT3))
+            with(app) { touch(::showChoices) }
+        })
     }
 
-    fun action(title: String, busy: String = "处理中…", block: suspend () -> Unit): TextView {
+    fun action(title: String, busy: String = "处理中…", primary: Boolean = false, block: suspend () -> Unit): TextView {
+        panel = null
         lateinit var button: TextView
-        button = app.button(title) {
-            if (!button.isEnabled) return@button
+        fun runAction() {
+            if (!button.isEnabled) return
             button.isEnabled = false
+            button.alpha = 0.68f
             button.text = busy
             app.work {
                 try { block() } finally {
                     button.isEnabled = true
+                    button.alpha = 1f
                     button.text = title
                 }
             }
         }
-        body.addView(button, LinearLayout.LayoutParams(-1, -2).apply { topMargin = app.dp(14) })
+        button = if (primary) app.primary(title, ::runAction) else app.button(title, ::runAction)
+        body.addView(button, linear(FILL, top = app.dp(if (body.childCount == 0) 0 else 12)))
         return button
     }
 
     fun submit(title: String = "保存", busy: String = "正在保存…", block: suspend () -> Unit) =
-        action(title, busy) { block(); app.back() }
+        action(title, busy, primary = true) { block(); app.back() }
 
     fun confirm(title: String, message: String, yes: String, action: () -> Unit) {
         AlertDialog.Builder(app).setTitle(title).setMessage(message).setNegativeButton("取消", null)
@@ -155,27 +215,27 @@ internal fun mobilePassword(stored: String, entered: String, clear: Boolean, cha
 
 internal fun MobileActivity.settingsPage(body: LinearLayout) = with(MobileForm(this, body)) {
     val kids = saved.parental()
-    section("偏好")
-    entry("界面模式", "自动选择、手机和平板、电视") { chooseUiMode() }
-    open("播放", "快进、缓冲、选源与下载") { playback() }
-    open("字幕", "语言、字号与样式") { subtitles() }
-    open("片头片尾", "自动跳过与片段来源") { skips() }
-    open("弹幕", "显示方式与屏蔽词") { comments() }
+    section("观看偏好")
+    entry("界面模式", "自动识别、手机与平板、电视", Icon.ASPECT_RATIO) { chooseUiMode() }
+    open("播放", "快进、缓冲、选源与下载", Icon.PLAY_CIRCLE_OUTLINED, SKY) { playback() }
+    open("字幕", "语言、字号与样式", Icon.CLOSED_CAPTION_OUTLINED, MINT) { subtitles() }
+    open("片头片尾", "自动跳过与片段来源", Icon.FAST_FORWARD_OUTLINED, PEACH) { skips() }
+    open("弹幕", "显示方式与屏蔽词", Icon.CHAT_OUTLINED, LILAC) { comments() }
     section("设备与账号")
-    open("家长控制", if (kids.enabled) "儿童模式已开启 · ${kids.maxAge} 岁" else "儿童模式已关闭") { parental() }
+    open("家长控制", if (kids.enabled) "儿童模式已开启 · ${kids.maxAge} 岁" else "儿童模式已关闭", Icon.SHIELD_OUTLINED, MINT) { parental() }
     if (!kids.enabled) {
-        open("媒体服务器", "添加、登录、编辑线路与索引") {
-            action("添加服务器") { app.editServer() }
+        open("媒体服务器", "账号、线路与片库索引", Icon.DNS_OUTLINED, SKY) {
+            action("添加服务器", primary = true) { app.editServer() }
             for (server in browser.visibleServers()) {
-                entry(nameOf(server), kindName(server.kind) + " · ${server.lines.size} 条线路") { app.manageServer(server.id) }
+                entry(nameOf(server), kindName(server.kind) + " · ${server.lines.size} 条线路", Icon.DNS_OUTLINED) { app.manageServer(server.id) }
             }
         }
-        open("接口与网络", "反向代理、元数据、字幕与弹幕来源") { network() }
-        open("同步配置", "WebDAV、局域网发送与接收") { mobileSync() }
+        open("接口与网络", "代理、元数据与内容来源", Icon.HUB_OUTLINED, LILAC) { network() }
+        open("同步配置", "WebDAV 与局域网互传", Icon.SYNC, PEACH) { mobileSync() }
     } else {
         note("退出儿童模式后可管理服务器、接口、配置同步和应用更新。")
     }
-    open("关于与更新", "Viora ${browser.identity.appVersion}") { about() }
+    open("关于与更新", "Viora ${browser.identity.appVersion}", Icon.INFO_OUTLINED) { about() }
 }
 
 private fun MobileForm.playback() {
@@ -204,7 +264,7 @@ private fun MobileForm.playback() {
     choice("下载限速", downloadSpeedLimits().map { it to if (it == 0u) "不限速" else "$it MB/s" }, limit) {
         browser.setSpeedLimit(it, app.downloadDir)
     }
-    entry("播放时暂停下载", if (browser.pauseWhilePlaying) "已开启" else "已关闭") {
+    entry("播放时暂停下载", if (browser.pauseWhilePlaying) "已开启" else "已关闭", Icon.PAUSE_CIRCLE_OUTLINE) {
         app.work { browser.setPauseWhilePlaying(!browser.pauseWhilePlaying, app.downloadDir); app.refresh() }
     }
 }
@@ -232,7 +292,7 @@ private fun MobileForm.skips() {
     toggle("按章节名称识别", saved.segments().chapterNames) { saved.saveSegments(saved.segments().copy(chapterNames = it)) }
     if (saved.parental().enabled) return
     for (source in saved.segments().sources) {
-        open(source.label, if (source.enabled) "已启用" else "未启用") {
+        open(source.label, if (source.enabled) "已启用" else "未启用", Icon.FAST_FORWARD_OUTLINED, PEACH) {
             val enabled = toggle("启用", source.enabled)
             val base = field("服务地址", source.baseUrl)
             val key = field("个人 Key", source.apiKey, secret = true)
@@ -258,7 +318,7 @@ private fun MobileForm.comments() {
     toggle("显示顶部和底部弹幕", p.danmakuFixed) { p.danmakuFixed = it }
     choice("繁简转换", listOf(DanmakuConvert.NONE to "原样", DanmakuConvert.T2S to "转简体", DanmakuConvert.S2T to "转繁体"), p.convert) { p.convert = it }
     choice("颜色", listOf(DanmakuColorMode.NONE to "原样", DanmakuColorMode.WHITE to "纯白", DanmakuColorMode.PARTIAL to "部分彩色", DanmakuColorMode.ALL to "全部彩色"), p.colors) { p.colors = it }
-    open("屏蔽词", "已设置 ${p.blockedCount} 个") {
+    open("屏蔽词", "已设置 ${p.blockedCount} 个", Icon.SPEAKER_NOTES_OFF_OUTLINED, PEACH) {
         val words = field("弹幕屏蔽词，用逗号分隔", p.blockWords, multiple = true)
         val search = field("搜索结果屏蔽词", p.searchBlockWords, multiple = true)
         submit { p.saveBlockWords(words.typed, search.typed) }
@@ -278,7 +338,7 @@ internal fun mobileUrl(value: String, httpsOnly: Boolean = false): String {
 
 private fun MobileForm.network() {
     if (saved.parental().enabled) return
-    open("媒体服务器请求", "设备名称和 User-Agent") {
+    open("媒体服务器请求", "设备名称和 User-Agent", Icon.DNS_OUTLINED) {
         val client = field("客户端名称", options.clientName, browser.identity.clientName)
         val device = field("设备名称", options.deviceName, browser.deviceName)
         val ua = field("播放 User-Agent", saved.userAgent, browser.identity.userAgent)
@@ -291,7 +351,7 @@ private fun MobileForm.network() {
             browser.reconnect()
         }
     }
-    open("反向代理", hostOf(saved.proxyBase) ?: "未启用") {
+    open("反向代理", hostOf(saved.proxyBase) ?: "未启用", Icon.ALT_ROUTE, SKY) {
         val base = field("代理地址，留空停用", saved.proxyBase, "https://proxy.example.com/")
         val tmdb = toggle("TMDB", saved.tmdb.useProxy)
         val ratings = toggle("外部评分", saved.ratingsProxied)
@@ -310,7 +370,7 @@ private fun MobileForm.network() {
             browser.reconnect()
         }
     }
-    open("TMDB 元数据", if (tmdbBuiltinAvailable()) "支持内置令牌或个人 Key" else "配置个人 Key") {
+    open("TMDB 元数据", if (tmdbBuiltinAvailable()) "内置令牌或个人 Key" else "配置个人 Key", Icon.MOVIE_FILTER_OUTLINED, PEACH) {
         val current = saved.tmdb
         val key = field("API Key 或读取令牌", current.apiKey, secret = true)
         val base = field("自定义 API 地址，可选", current.baseUrl, "https://api.themoviedb.org/3")
@@ -318,14 +378,14 @@ private fun MobileForm.network() {
             saved.tmdb = current.copy(apiKey = key.typed, baseUrl = mobileUrl(base.typed, true))
         }
     }
-    open("在线字幕", "OpenSubtitles 与射手网") {
+    open("在线字幕", "OpenSubtitles 与射手网", Icon.CLOSED_CAPTION_OUTLINED, MINT) {
         val current = saved.subtitles
         val user = field("OpenSubtitles 用户名", current.osUsername)
         val password = field("OpenSubtitles 密码", current.osPassword, secret = true)
         val token = field("射手网 Token", current.assrtToken, secret = true)
         submit { saved.subtitles = EngineSettings.Subtitles(user.typed, password.typed, token.typed) }
     }
-    open("自定义弹幕源", "最多 3 个 danmu_api 地址") {
+    open("自定义弹幕源", "最多 3 个 danmu_api 地址", Icon.CHAT_OUTLINED, LILAC) {
         val sources = saved.danmaku.servers
         val inputs = (0..2).map { field("弹幕服务器 ${it + 1}", sources.getOrNull(it).orEmpty(), "https://example.com/token", secret = true) }
         submit {
@@ -338,7 +398,7 @@ private fun MobileForm.network() {
     }
     section("外部评分")
     for (service in saved.ratings()) {
-        open(service.id.uppercase(), if (service.enabled && service.configured) "已启用" else "未启用") {
+        open(service.id.uppercase(), if (service.enabled && service.configured) "已启用" else "未启用", Icon.STAR, PEACH) {
             val enabled = toggle("启用", service.enabled)
             val key = field("API Key", service.apiKey, secret = true)
             val base = field("自定义服务地址，可选", service.baseUrl)
@@ -393,13 +453,13 @@ private var retryAfter = 0L
 private fun MobileForm.about() {
     section("Viora ${browser.identity.appVersion}")
     if (!saved.parental().enabled) {
-        open("更新地址", hostOf(browser.updateManifest) ?: "未配置，暂不检查更新") {
+        open("更新地址", hostOf(browser.updateManifest) ?: "未配置，暂不检查更新", Icon.LINK, SKY) {
             val url = field("原生版更新清单，留空关闭", browser.updateManifest, "https://example.com/latest.json")
             submit { browser.updateManifest = mobileUrl(url.typed, true) }
         }
         toggle("启动时自动检查更新", browser.local(SettingsPage.AUTO_UPDATE, true)) { browser.setLocal(SettingsPage.AUTO_UPDATE, it) }
         toggle("接收测试版", browser.updateBeta) { browser.updateBeta = it }
-        action("检查更新", "正在检查…") { app.runUpdateCheck(false) }
+        action("检查更新", "正在检查…", primary = true) { app.runUpdateCheck(false) }
     }
     note("音频解码使用 FFmpeg（LGPL 2.1+）。影视元数据、图片与推荐来自 TMDB。")
     note("This product uses the TMDB API but is not endorsed or certified by TMDB.")

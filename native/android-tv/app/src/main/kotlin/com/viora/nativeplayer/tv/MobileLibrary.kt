@@ -1,43 +1,38 @@
 package com.viora.nativeplayer.tv
 
 import android.app.AlertDialog
-import android.graphics.drawable.GradientDrawable
 import android.text.InputType
-import android.view.Gravity
-import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
-import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
-import androidx.recyclerview.widget.LinearLayoutManager
-import androidx.recyclerview.widget.PagerSnapHelper
-import androidx.recyclerview.widget.RecyclerView
+import android.widget.TextView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import uniffi.viora_engine.ItemKind
-import uniffi.viora_engine.PlaybackRequest
 import uniffi.viora_engine.ServerItem
-import uniffi.viora_engine.TmdbCard
-import uniffi.viora_engine.TmdbRow
-import uniffi.viora_engine.tmdbNetworks
 
 /** Keep a failure local to its row so that e.g. a TMDB timeout cannot hide the user's library. */
-private fun MobileActivity.load(body: LinearLayout, title: String, fetch: suspend (LinearLayout) -> Unit) {
+internal fun MobileActivity.load(body: LinearLayout, title: String, fetch: suspend (LinearLayout) -> Unit) {
     val slot = column()
     body.addView(slot, linear(FILL))
     fun retry() {
         slot.removeAllViews()
-        val waiting = label("正在加载$title…", 14, Tv.TEXT3)
-        slot.addView(waiting, linear(FILL, top = dp(10), bottom = dp(10)))
+        val waiting = row {
+            addView(spinner(dp(16), Tv.ACCENT))
+            addView(label(title, 14, Tv.TEXT3), linear(start = dp(10)))
+        }
+        slot.addView(waiting, linear(FILL, top = dp(16), bottom = dp(16)))
         work {
             try {
                 fetch(slot)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                slot.addView(row("$title · 点按重试", EngineBrowser.describe(failure)) { retry() })
+                slot.addView(row("$title · 点按重试", EngineBrowser.describe(failure), Icon.REFRESH, Tv.WARN) {
+                    retry()
+                }.apply { background = surface() }, linear(FILL, top = dp(8)))
             } finally {
                 slot.removeView(waiting)
             }
@@ -46,90 +41,9 @@ private fun MobileActivity.load(body: LinearLayout, title: String, fetch: suspen
     retry()
 }
 
-internal fun MobileActivity.home(body: LinearLayout) {
-    val servers = browser.visibleServers()
-    if (servers.isEmpty()) {
-        body.addView(label("欢迎使用 Viora", 26, bold = true), linear(FILL, top = dp(10)))
-        body.addView(label("连接 Emby、Jellyfin、Plex 或飞牛影视，在这里找到片库和继续观看。", 15, Tv.TEXT2),
-            linear(FILL, top = dp(8), bottom = dp(14)))
-        if (!browser.settings.parental().enabled) body.addView(button("添加服务器") { editServer() }, linear(FILL))
-    }
-    if (browser.tmdbOn) load(body, "今日趋势") { slot ->
-        val cards = browser.tmdb { it.row(TmdbRow.TRENDING_DAY) }.filter { !it.backdropPath.isNullOrEmpty() }.take(8)
-        if (cards.isNotEmpty()) slot.addView(featured(cards), linear(FILL, dp(224), top = dp(12)))
-    }
-    if (servers.isNotEmpty()) {
-        load(body, "继续观看") { slot ->
-            val entries = browser.continueWatching()
-            shelf(slot, "继续观看", entries.map(::card))
-        }
-        load(body, "最近入库") { slot ->
-            fun draw(entries: List<ServerItem>) {
-                slot.removeAllViews()
-                shelf(slot, "最近入库", entries.map(::card))
-            }
-            draw(browser.recentlyAdded { if (it.isNotEmpty()) draw(it) })
-            if (slot.childCount == 0) slot.addView(row("浏览资源库", "暂时没有入库记录") { libraryPage() })
-        }
-    }
-    if (!browser.tmdbOn) return
-    for ((row, title) in listOf(TmdbRow.NOW_PLAYING to "正在热映", TmdbRow.ON_THE_AIR to "正在播出",
-        TmdbRow.TRENDING_WEEK to "本周热门", TmdbRow.ANIME_TODAY to "今日动画", TmdbRow.TOP_RATED_TV to "高分剧集")) {
-        load(body, title) { slot -> shelf(slot, title, browser.tmdb { it.row(row) }.map(::card)) }
-    }
-    load(body, "热门人物") { slot ->
-        shelf(slot, "热门人物", browser.tmdb { it.popularPeople() }.map(::card))
-    }
-    shelf(body, "播出平台", tmdbNetworks().map { network ->
-        MobileCard(network.name, "正在播出", Pic("tmdb|${network.logoPath}|w300") {
-            PlaybackRequest(browser.tmdbImage(network.logoPath, "w300"), emptyList())
-        }) { titles(network.name) { browser.tmdb { it.network(network.id) } } }
-    })
-}
-
-private fun MobileActivity.featured(cards: List<TmdbCard>): View {
-    val list = RecyclerView(this)
-    list.layoutManager = LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false)
-    PagerSnapHelper().attachToRecyclerView(list)
-    class FeatureHolder(val box: FrameLayout) : RecyclerView.ViewHolder(box) {
-        val photo = ImageView(this@featured).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
-        val text = label("", 23, bold = true).apply {
-            setPadding(dp(16), dp(54), dp(16), dp(16))
-            background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0, 0xE6101018.toInt()))
-        }
-        val page = label("", 13, bold = true).apply {
-            background = Tv.round(0x99000000.toInt(), dp(16).toFloat())
-            setPadding(dp(12), dp(5), dp(12), dp(5))
-        }
-        init {
-            box.layoutParams = RecyclerView.LayoutParams(FILL, FILL)
-            box.background = Tv.round(Tv.PANEL, dp(18).toFloat())
-            box.clipToOutline = true
-            box.addView(photo, FILL, FILL)
-            box.addView(text, frame(FILL, WRAP, Gravity.BOTTOM))
-            box.addView(page, frame(gravity = Gravity.TOP or Gravity.END, top = dp(12), right = dp(12)))
-        }
-    }
-    list.adapter = object : RecyclerView.Adapter<FeatureHolder>() {
-        override fun getItemCount() = cards.size
-        override fun onCreateViewHolder(parent: android.view.ViewGroup, type: Int) = FeatureHolder(FrameLayout(this@featured))
-        override fun onBindViewHolder(holder: FeatureHolder, position: Int) {
-            val title = cards[position]
-            holder.text.text = title.title
-            holder.page.text = "今日趋势  ${position + 1} / ${cards.size}"
-            holder.box.touch { detail(title) }
-            artwork(holder.photo) { PlaybackRequest(browser.tmdbImage(title.backdropPath.orEmpty(), "w1280"), emptyList()) }
-        }
-    }
-    return list
-}
-
-private fun MobileActivity.titles(name: String, fetch: suspend () -> List<TmdbCard>) = page(name) { body ->
-    load(body, "作品") { showGrid(body, fetch().map(::card)) }
-}
-
 internal fun MobileActivity.mine() = page("我的") { body ->
-    body.addView(row("收藏", "所有服务器的收藏") {
+    val form = MobileForm(this, body)
+    form.entry("收藏", "所有服务器的收藏", Icon.FAVORITE, 0xFFFF93AD.toInt()) {
         page("收藏") { items ->
             load(items, "收藏") {
                 val (all, missed) = browser.favorites()
@@ -137,12 +51,14 @@ internal fun MobileActivity.mine() = page("我的") { body ->
                 showGrid(items, all.mapNotNull { it.copies.firstOrNull()?.let(::card) })
             }
         }
-    })
-    body.addView(row("下载", "离线播放和下载管理") { page("下载", ::downloadsPage) })
+    }
+    form.entry("下载", "离线播放和下载管理", Icon.DOWNLOAD, 0xFF80D8C5.toInt()) { page("下载", ::downloadsPage) }
+    form.entry("观看记录", "继续观看与最近播放", Icon.HISTORY) { page("观看记录", ::history) }
 }
 
 private fun MobileActivity.unavailable(body: LinearLayout, names: List<String>) {
-    if (names.isNotEmpty()) body.addView(row("部分服务器未响应，点按重试", names.joinToString("、"), ::refresh))
+    if (names.isNotEmpty()) body.addView(row("部分服务器未响应，点按重试", names.joinToString("、"),
+        Icon.CLOUD_OFF, Tv.WARN, ::refresh).apply { background = surface() }, linear(FILL, bottom = dp(6)))
 }
 
 internal fun MobileActivity.history(body: LinearLayout) {
@@ -153,29 +69,45 @@ internal fun MobileActivity.history(body: LinearLayout) {
     }
 }
 
-private fun MobileActivity.libraryPage() = page("资源库", ::library)
-
 internal fun MobileActivity.library(body: LinearLayout) {
     val kids = browser.settings.parental().enabled
-    if (!kids) body.addView(button("添加服务器") { editServer() }, linear(FILL, bottom = dp(10)))
     val servers = browser.visibleServers()
-    if (servers.isEmpty()) body.addView(label("还没有可用的服务器", 15, Tv.TEXT2))
+    if (servers.isEmpty()) body.addView(emptyState(Icon.DNS_OUTLINED, "还没有可用的服务器"), linear(FILL))
+    else body.addView(label("我的服务器", 14, Tv.ACCENT, true), linear(FILL, start = dp(4), top = dp(2)))
     for (record in servers) {
         body.addView(row {
-            addView(row(nameOf(record), kindName(record.kind)) {
-                page(nameOf(record)) { library ->
-                    load(library, "媒体库") { slot ->
-                        val libraries = browser.librariesOf(record.id)
-                        if (libraries.isEmpty()) slot.addView(label("此账号暂无媒体库", 15, Tv.TEXT2))
-                        for (item in libraries) slot.addView(row(item.name) { libraryWall(record.id, item.id, item.name) })
-                    }
-                    load(library, "最近入库") { slot ->
-                        shelf(slot, "最近入库", browser.latestOf(record.id, null, 30).map { card(ServerItem(record.id, it)) })
-                    }
-                }
+            background = surface()
+            setPadding(0, dp(6), dp(6), dp(6))
+            addView(row {
+                addView(kindLogo(this@library, record.kind, dp(36)), linear(dp(36), dp(36), start = dp(14)))
+                addView(column {
+                    addView(label(nameOf(record), 16, bold = true))
+                    addView(label(kindName(record.kind), 13, Tv.TEXT2), linear(top = dp(3)))
+                }, linear(0, start = dp(12), weight = 1f))
+                minimumHeight = dp(64)
+                if (kids) addView(icon(Icon.CHEVRON_RIGHT, dp(18), Tv.TEXT3))
+                touch { serverLibrary(record.id, nameOf(record)) }
             }, linear(0, weight = 1f))
             if (!kids) addView(tool(Icon.TUNE, "管理${nameOf(record)}") { manageServer(record.id) })
-        }, linear(FILL))
+        }, linear(FILL, top = dp(10)))
+    }
+    if (!kids) {
+        val add = if (servers.isEmpty()) primary("添加服务器") { editServer() } else button("添加服务器") { editServer() }
+        body.addView(leadingIcon(add, Icon.ADD), linear(FILL, top = dp(14)))
+    }
+}
+
+private fun MobileActivity.serverLibrary(server: String, name: String) = page(name) { body ->
+    load(body, "媒体库") { slot ->
+        val libraries = browser.librariesOf(server)
+        if (libraries.isEmpty()) slot.addView(emptyState(Icon.VIDEO_LIBRARY_OUTLINED, "此账号暂无媒体库"), linear(FILL))
+        val form = MobileForm(this, slot)
+        for (item in libraries) form.entry(item.name, "", Icon.VIDEO_LIBRARY_OUTLINED) {
+            libraryWall(server, item.id, item.name)
+        }
+    }
+    load(body, "最近入库") { slot ->
+        shelf(slot, "最近入库", browser.latestOf(server, null, 30).map { card(ServerItem(server, it)) })
     }
 }
 
@@ -216,7 +148,7 @@ internal fun MobileActivity.search() {
             inputType = InputType.TYPE_CLASS_TEXT
             isSingleLine = true
             imeOptions = EditorInfo.IME_ACTION_SEARCH
-            minHeight = dp(48)
+            styleInput(this)
         }
         fun submit(raw: String) {
             val value = raw.trim()
@@ -231,14 +163,19 @@ internal fun MobileActivity.search() {
         }
         body.addView(row {
             addView(box, linear(0, weight = 1f))
-            addView(button("搜索") { submit(box.text.toString()) })
+            addView(primary("搜索") { submit(box.text.toString()) }, linear(start = dp(8)))
         })
         if (query.isBlank()) {
             box.requestFocus()
+            box.post { if (box.hasFocus()) getSystemService(InputMethodManager::class.java).showSoftInput(box, 0) }
             val recent = browser.recentSearches()
             if (recent.isNotEmpty()) {
-                body.addView(row("清除搜索记录") { browser.forgetSearches(); refresh() })
-                for (word in recent) body.addView(row(word) { submit(word) })
+                body.addView(row {
+                    addView(label("最近搜索", 16, bold = true), linear(0, weight = 1f))
+                    addView(tool(Icon.DELETE_OUTLINE, "清除搜索记录") { browser.forgetSearches(); refresh() })
+                }, linear(FILL, top = dp(10)))
+                val form = MobileForm(this, body)
+                for (word in recent) form.entry(word, "", Icon.HISTORY) { submit(word) }
             }
         } else load(body, "搜索结果") {
             val (found, missed) = browser.search(query)
@@ -252,14 +189,24 @@ internal fun MobileActivity.search() {
                 showGrid(body, filtered.map(::card))
             }
             body.addView(row {
+                background = surface(16)
+                setPadding(dp(3), dp(3), dp(3), dp(3))
+                fun selectFilter() {
+                    for (i in 0 until childCount) (getChildAt(i) as TextView).apply {
+                        isSelected = filter == i
+                        background = if (isSelected) Tv.round(0x33A9B6FF, dp(12).toFloat()) else null
+                        setTextColor(if (isSelected) Tv.ACCENT else Tv.TEXT2)
+                    }
+                }
                 listOf("全部", "电影", "剧集").forEachIndexed { index, title ->
                     addView(button(title) {
                         filter = index
-                        for (i in 0 until childCount) getChildAt(i).alpha = if (index == i) 1f else .65f
+                        selectFilter()
                         draw()
-                    }.apply { alpha = if (filter == index) 1f else .65f }, linear(0, start = dp(3), end = dp(3), weight = 1f))
+                    }, linear(0, weight = 1f))
                 }
-            })
+                selectFilter()
+            }, linear(FILL, top = dp(10), bottom = dp(8)))
             draw()
         }
     }

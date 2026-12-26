@@ -178,15 +178,23 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             contentDescription = "播放画面"
             if (android.os.Build.VERSION.SDK_INT >= 26) defaultFocusHighlightEnabled = false
         }
-        osd = PlayerOsd(this, this, stage.touchPlayer)
-        ring = spinner(72)
+        val handheld = stage.touchPlayer
+        val edge = if (handheld) TouchPlayerLayout.EDGE else Tv.SAFE
+        val spinnerSize = if (handheld) 48 else 72
+        osd = PlayerOsd(this, this, handheld)
+        ring = spinner(spinnerSize, if (handheld) Tv.ACCENT else Tv.WHITE)
         skipHost = FrameLayout(this).apply { clipChildren = false }
-        glassText = text(44, face = Tv.BOLD).apply { fontFeatureSettings = "tnum" }
-        thumb = FrameThumb(this, scope, 400)
+        glassText = text(if (handheld) 34 else 44, face = Tv.BOLD).apply { fontFeatureSettings = "tnum" }
+        thumb = FrameThumb(this, scope, if (handheld) 288 else 400)
         glass = column {
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(36, 20, 36, 20)
-            background = Tv.round(0xCC14161E.toInt(), 24f, 1, Tv.LINE)
+            if (handheld) {
+                setPadding(20, 14, 20, 14)
+                background = Tv.round(0xEB101B2D.toInt(), 32f, 1, 0x30FFFFFF)
+            } else {
+                setPadding(36, 20, 36, 20)
+                background = Tv.round(0xCC14161E.toInt(), 24f, 1, Tv.LINE)
+            }
             addView(thumb, linear(bottom = 16))
             addView(glassText, linear())
             visibility = View.GONE
@@ -195,10 +203,11 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         stage.pages.apply {
             addView(picture, FILL, FILL)
             addView(osd, FILL, FILL)
-            addView(skipHost, frame(gravity = Gravity.BOTTOM or Gravity.END, right = Tv.SAFE, bottom = 250))
-            addView(ring, frame(72, 72, Gravity.CENTER))
-            addView(glass, frame(gravity = Gravity.CENTER))
-            addView(info, frame(620, WRAP, Gravity.TOP or Gravity.END, top = 150, right = Tv.SAFE))
+            addView(skipHost, if (handheld) frame(gravity = Gravity.TOP or Gravity.END, right = edge)
+                else frame(gravity = Gravity.BOTTOM or Gravity.END, right = edge, bottom = 250))
+            addView(ring, frame(spinnerSize, spinnerSize, Gravity.CENTER))
+            addView(glass, frame(gravity = Gravity.CENTER, bottom = if (handheld) 56 else 0))
+            addView(info, frame(if (handheld) 580 else 620, WRAP, Gravity.TOP or Gravity.END, top = if (handheld) 120 else 150, right = edge))
         }
         stage.onFocusLost = { picture.requestFocus() }
         setContentView(FrameLayout(this).apply {
@@ -207,7 +216,12 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             addView(danmaku, FILL, FILL)
             addView(stage.root, FILL, FILL)
         })
-        if (stage.touchPlayer) touch = TouchPlayer(this)
+        if (handheld) {
+            touch = TouchPlayer(this)
+            osd.addOnLayoutChangeListener { _, _, _, _, bottom, _, _, _, oldBottom ->
+                if (oldBottom != bottom) styleSubtitles()
+            }
+        }
         startMode = window.attributes.preferredDisplayModeId
         applyDanmakuStyle()
         picture.requestFocus()
@@ -645,7 +659,15 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         player?.add(subtitle)
     }
 
-    fun styleSubtitles() { player?.style(osd.covered) }
+    fun styleSubtitles() {
+        val root = stage.root
+        val amount = osd.covered
+        // The video fills the display. Its controls only fill the area outside any display cutout.
+        val inset = if (stage.touchPlayer && amount > 0f && root.height > 0)
+            (root.paddingBottom + amount * (root.height - root.paddingTop - root.paddingBottom)) / root.height
+        else amount
+        player?.style(inset)
+    }
 
     fun rate(value: Float) {
         rate = value
@@ -802,8 +824,14 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     private fun placeSkip() {
         skipHost.visibility = if (skipShown && (touch == null || osd.panel == null)) View.VISIBLE else View.GONE
-        val bottom = if (!osd.shown) 110 else if (osd.panel == null) 250 else 420
         val at = skipHost.layoutParams as FrameLayout.LayoutParams
+        if (touch != null) {
+            // Keep jump actions away from subtitles even when the controls have faded.
+            val top = if (osd.shown) TouchPlayerLayout.BUTTON + 24 else 12
+            if (at.topMargin != top) skipHost.layoutParams = at.apply { topMargin = top }
+            return
+        }
+        val bottom = if (!osd.shown) 110 else if (osd.panel == null) 250 else 420
         if (at.bottomMargin != bottom) skipHost.layoutParams = at.apply { bottomMargin = bottom }
     }
 
@@ -1110,7 +1138,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         }
         preview.step(positionMs, durationMs, side, false, now)?.let(::seekTo)
         showOsd()
-        stage.toast((if (side < 0) "快退" else "快进") + " ${options.seekSeconds} 秒")
+        touch?.jumped(side, options.seekSeconds)
     }
 
     /** Updating a preview never moves the player or changes its bookmark. */
