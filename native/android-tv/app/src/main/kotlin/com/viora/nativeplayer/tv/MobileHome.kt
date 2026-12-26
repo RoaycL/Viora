@@ -88,7 +88,9 @@ private fun MobileActivity.featured(cards: List<TmdbCard>): View {
             val height = if (portrait) width * 91 / 100 else width * 46 / 100
             val reserve = if (portrait) posterWidth() * 3 / 2 + dp(116) else dp(10)
             val minHeight = dp(124) + (dp(96) * resources.configuration.fontScale).toInt()
+            // Enlarged text must not push the action below the navigation bar in landscape.
             val h = maxOf(minHeight, minOf(height, viewportHeight - reserve, dp(424)))
+                .coerceAtMost(maxOf(dp(176), viewportHeight - dp(8)))
             super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY))
         }
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -122,17 +124,34 @@ private fun MobileActivity.featured(cards: List<TmdbCard>): View {
                 background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(
                     0xCA080B13.toInt(), 0x38080B13, 0x14080B13, 0x58080B13, 0xD5080B13.toInt(), MOBILE_BG))
             }, frame(FILL, FILL))
-            box.addView(column {
+            val trend = label("今日趋势", 12, Tv.WHITE, true)
+            val badge = row {
+                addView(icon(Icon.AUTO_AWESOME, dp(15), Tv.ACCENT))
+                addView(trend, linear(start = dp(5)))
+            }
+            val metadata = row {
+                addView(score)
+                addView(facts, linear(0, weight = 1f))
+            }
+            box.addView(object : LinearLayout(this@featured) {
+                override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                    // Keep the title and action. Budget secondary rows with the actual
+                    // font metrics, since Android scales large and small text differently.
+                    val room = MeasureSpec.getSize(heightMeasureSpec) - dp(4 + 14 + 39 + 6)
+                    val withFacts = name.lineHeight + dp(6) + maxOf(score.lineHeight, facts.lineHeight)
+                    val withBadge = withFacts + maxOf(dp(15), trend.lineHeight)
+                    metadata.visibility = if (room >= withFacts) View.VISIBLE else View.GONE
+                    badge.visibility = if (room >= withBadge) View.VISIBLE else View.GONE
+                    val lines = if (room >= withBadge + name.lineHeight) 2 else 1
+                    if (name.maxLines != lines) name.maxLines = lines
+                    super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+                }
+            }.apply {
+                orientation = LinearLayout.VERTICAL
                 setPadding(dp(18), 0, dp(18), dp(6))
-                addView(row {
-                    addView(icon(Icon.AUTO_AWESOME, dp(15), Tv.ACCENT))
-                    addView(label("今日趋势", 12, Tv.WHITE, true), linear(start = dp(5)))
-                })
+                addView(badge)
                 addView(name, linear(FILL, top = dp(4)))
-                addView(row {
-                    addView(score)
-                    addView(facts, linear(0, weight = 1f))
-                }, linear(FILL, top = dp(6)))
+                addView(metadata, linear(FILL, top = dp(6)))
                 addView(row {
                     addView(row {
                         setPadding(dp(16), 0, dp(12), 0)
@@ -142,7 +161,7 @@ private fun MobileActivity.featured(cards: List<TmdbCard>): View {
                     }, linear(h = dp(39)))
                     addView(dots, linear(0, weight = 1f))
                 }, linear(FILL, top = dp(14)))
-            }, frame(FILL, WRAP, Gravity.BOTTOM))
+            }, frame(FILL, WRAP, Gravity.BOTTOM, top = dp(56)))
         }
     }
     list.adapter = object : RecyclerView.Adapter<Feature>() {

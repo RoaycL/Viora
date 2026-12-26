@@ -268,6 +268,7 @@ internal class MobileActivity : ComponentActivity() {
         updateNavVisibility()
         nav.removeAllViews()
         val wide = resources.configuration.screenWidthDp >= 520
+        val labelWidth = dp(resources.configuration.screenWidthDp - 28) / Tab.entries.size - if (wide) dp(29) else 0
         for (item in Tab.entries) {
             val active = item == tab
             val tone = if (active) Tv.ACCENT else 0xFFA4AABE.toInt()
@@ -278,6 +279,10 @@ internal class MobileActivity : ComponentActivity() {
                 if (active) background = Tv.round(0x26A9B6FF, dp(24).toFloat())
                 addView(icon(item.icon, dp(22), tone))
                 addView(label(item.title, if (wide) 14 else 11, tone, active).apply {
+                    if (item == Tab.HISTORY && paint.measureText(item.title) > labelWidth) {
+                        text = "历史"
+                        contentDescription = item.title
+                    }
                     maxLines = 1
                     ellipsize = android.text.TextUtils.TruncateAt.END
                 }, linear(top = if (wide) 0 else dp(2), start = if (wide) dp(7) else 0))

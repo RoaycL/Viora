@@ -56,7 +56,23 @@ internal fun MobileActivity.editServer(id: String? = null) {
     }
 }
 
-private fun MobileForm.providerPicker(current: ServerKind) = RadioGroup(app).apply {
+private fun MobileForm.providerPicker(current: ServerKind) = object : RadioGroup(app) {
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        // Keep the same checked option and form fields when a narrow window rotates.
+        val width = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+        val stack = (0 until childCount).any {
+            val option = getChildAt(it) as RadioButton
+            option.paint.measureText(option.text.toString()) + app.dp(6) > width / childCount
+        }
+        orientation = if (stack) VERTICAL else HORIZONTAL
+        for (i in 0 until childCount) {
+            val params = getChildAt(i).layoutParams as RadioGroup.LayoutParams
+            params.width = if (stack) FILL else 0
+            params.weight = if (stack) 0f else 1f
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
+}.apply {
     id = View.generateViewId()
     caption("服务器类型").labelFor = id
     orientation = RadioGroup.HORIZONTAL
