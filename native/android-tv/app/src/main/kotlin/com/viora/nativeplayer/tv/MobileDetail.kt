@@ -335,7 +335,13 @@ private class MobileDetail(
         } else if (pending + fetching > 0) loading()
         val failure = sourceError ?: loadError
         if (failure != null) versions.addView(row("部分资源加载失败，点按重试", failure, Icon.REFRESH, Tv.WARN, app::refresh))
-        else if (ranked.isEmpty() && pending + fetching == 0) versions.addView(row("暂无可播放资源", "点按重新查找", Icon.SEARCH_OFF, action = app::refresh))
+        else if (ranked.isEmpty() && pending + fetching == 0) {
+            if (browser.visibleServers().isEmpty() && !browser.settings.parental().enabled) {
+                versions.addView(row("添加服务器", "连接片库后查找播放资源", Icon.ADD) { editServer() })
+            } else {
+                versions.addView(row("暂无可播放资源", "点按重新查找", Icon.SEARCH_OFF, action = app::refresh))
+            }
+        }
         divider.visibility = if (picker.childCount > 0 && versions.childCount > 0) View.VISIBLE else View.GONE
     }
 

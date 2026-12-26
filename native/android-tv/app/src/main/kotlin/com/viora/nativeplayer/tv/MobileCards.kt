@@ -76,6 +76,8 @@ internal fun MobileActivity.shelf(body: LinearLayout, title: String, cards: List
 
 internal fun mobileColumns(widthDp: Int) = (widthDp / 116).coerceIn(2, 10)
 
+internal fun MobileActivity.posterWidth() = dp((resources.configuration.screenWidthDp * 32 / 100).coerceIn(102, 135))
+
 internal fun MobileActivity.posters(cards: List<MobileCard>, horizontal: Boolean): RecyclerView {
     val list = RecyclerView(this)
     list.setPadding(dp(10), 0, dp(10), if (horizontal) 0 else dp(20))
@@ -113,12 +115,7 @@ internal fun MobileActivity.posters(cards: List<MobileCard>, horizontal: Boolean
         val title = label("", 14, bold = true)
         val info = label("", 12, 0xFFA4AABE.toInt())
         init {
-            val width = when (shape) {
-                Shape.PERSON -> 94
-                Shape.BRAND -> 140
-                else -> (resources.configuration.screenWidthDp * 32 / 100).coerceIn(102, 135)
-            }
-            box.layoutParams = RecyclerView.LayoutParams(if (horizontal) dp(width + 12) else FILL, WRAP)
+            box.layoutParams = RecyclerView.LayoutParams(if (horizontal) WRAP else FILL, WRAP)
             box.setPadding(dp(6), 0, dp(6), dp(8))
             art.clipRound(dp(if (shape == Shape.PERSON) 200 else 12).toFloat())
             art.addView(icon(if (shape == Shape.PERSON) Icon.PERSON else Icon.MOVIE_FILTER_OUTLINED,
@@ -138,7 +135,21 @@ internal fun MobileActivity.posters(cards: List<MobileCard>, horizontal: Boolean
     }
     list.adapter = object : RecyclerView.Adapter<Holder>() {
         override fun getItemViewType(position: Int) = cards[position].shape.ordinal
-        override fun onCreateViewHolder(parent: ViewGroup, type: Int) = Holder(column(), Shape.entries[type])
+        override fun onCreateViewHolder(parent: ViewGroup, type: Int): Holder {
+            val shape = Shape.entries[type]
+            val box = if (!horizontal) column() else object : LinearLayout(this@posters) {
+                init { orientation = VERTICAL }
+                override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                    val width = when (shape) {
+                        Shape.PERSON -> dp(94)
+                        Shape.BRAND -> dp(140)
+                        else -> posterWidth()
+                    }
+                    super.onMeasure(MeasureSpec.makeMeasureSpec(width + dp(12), MeasureSpec.EXACTLY), heightMeasureSpec)
+                }
+            }
+            return Holder(box, shape)
+        }
         override fun getItemCount() = cards.size
         override fun onBindViewHolder(holder: Holder, position: Int) {
             val card = cards[position]

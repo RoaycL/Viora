@@ -35,7 +35,7 @@ def find(label, *, click=False, rotation=None):
                 continue
             if click:
                 shell("input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
-            return
+            return tree
     raise SystemExit(f"Mobile UI did not show {label!r} in rotation {rotation}.")
 
 
@@ -50,8 +50,21 @@ def main():
         raise SystemExit("This check requires a disposable Android emulator.")
     try:
         shell("wm", "user-rotation", "lock", "0")
-        find("我的", rotation=0)
+        home = find("我的", rotation=0)
         capture("home")
+        # The live catalogue may be disabled. When populated, its main action
+        # must stay on screen without scrolling, even on the shortest display.
+        if any(n.get("package") == APP and n.get("text") == "查看详情" for n in home.iter("node")):
+            shell("wm", "user-rotation", "lock", "1")
+            find("查看详情", rotation=1)
+            capture("home-landscape")
+            find("查看详情", click=True, rotation=1)
+            find("返回", rotation=1)
+            capture("detail-landscape")
+            shell("wm", "user-rotation", "lock", "0")
+            find("返回", rotation=0)
+            capture("detail")
+            find("返回", click=True, rotation=0)
         find("我的", click=True)
         find("收藏")
         capture("profile")

@@ -33,7 +33,7 @@ internal fun MobileActivity.home(body: LinearLayout) {
             }
         }
     }
-    if (servers.isEmpty()) {
+    fun addServer() {
         if (!browser.settings.parental().enabled) {
             body.addView(row("添加服务器", "连接 Emby、Jellyfin、Plex 或飞牛影视", Icon.ADD) {
                 editServer()
@@ -41,7 +41,8 @@ internal fun MobileActivity.home(body: LinearLayout) {
         } else if (!trends) {
             body.addView(emptyState(Icon.LOCK_OPEN, "儿童模式下没有可用的媒体库"), linear(FILL))
         }
-    } else {
+    }
+    if (servers.isNotEmpty()) {
         if (!trends) body.addView(row("浏览资源库", servers.joinToString("、") { nameOf(it) },
             Icon.VIDEO_LIBRARY_OUTLINED) { page("资源库", ::library) }.apply { background = surface() }, linear(FILL, top = dp(8)))
         load(body, "继续观看") { slot -> shelf(slot, "继续观看", browser.continueWatching().map(::card)) }
@@ -53,10 +54,14 @@ internal fun MobileActivity.home(body: LinearLayout) {
             draw(browser.recentlyAdded { if (it.isNotEmpty()) draw(it) })
         }
     }
-    if (!trends) return
+    if (!trends) {
+        if (servers.isEmpty()) addServer()
+        return
+    }
     for ((row, title) in listOf(TmdbRow.NOW_PLAYING to "正在热映", TmdbRow.ON_THE_AIR to "正在播出",
         TmdbRow.TRENDING_WEEK to "本周热门", TmdbRow.ANIME_TODAY to "今日动画", TmdbRow.TOP_RATED_TV to "高分剧集")) {
         load(body, title) { slot -> shelf(slot, title, browser.tmdb { it.row(row) }.map(::card)) }
+        if (servers.isEmpty() && row == TmdbRow.NOW_PLAYING) addServer()
     }
     load(body, "热门人物") { slot ->
         shelf(slot, "热门人物", browser.tmdb { it.popularPeople() }.map(::card))
@@ -79,9 +84,11 @@ private fun MobileActivity.featured(cards: List<TmdbCard>): View {
     val list = object : RecyclerView(this) {
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val width = MeasureSpec.getSize(widthMeasureSpec)
-            val height = if (width < dp(520)) width * 94 / 100 else width * 46 / 100
-            val minHeight = dp(150) + (dp(90) * resources.configuration.fontScale).toInt()
-            val h = maxOf(minHeight, height.coerceAtMost(dp(424)))
+            val portrait = width < dp(520) && viewportHeight > width
+            val height = if (portrait) width * 91 / 100 else width * 46 / 100
+            val reserve = if (portrait) posterWidth() * 3 / 2 + dp(116) else dp(10)
+            val minHeight = dp(124) + (dp(96) * resources.configuration.fontScale).toInt()
+            val h = maxOf(minHeight, minOf(height, viewportHeight - reserve, dp(424)))
             super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY))
         }
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -155,7 +162,10 @@ private fun MobileActivity.featured(cards: List<TmdbCard>): View {
                 }, linear(dp(if (active) 17 else 5), dp(5), start = dp(5)))
             }
             box.background = Tv.placeholder(item.title)
-            box.touch { detail(item) }
+            box.touch {
+                selectedFeature = item.isTv to item.id
+                detail(item)
+            }
             loading?.cancel()
             loading = artwork(photo) { PlaybackRequest(browser.tmdbImage(item.backdropPath.orEmpty(), "w1280"), emptyList()) }
         }
@@ -164,5 +174,7 @@ private fun MobileActivity.featured(cards: List<TmdbCard>): View {
             holder.photo.setImageDrawable(null)
         }
     }
+    val start = cards.indexOfFirst { (it.isTv to it.id) == selectedFeature }
+    if (start > 0) layout.scrollToPositionWithOffset(start, 0)
     return list
 }

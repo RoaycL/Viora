@@ -87,7 +87,8 @@ internal class MobileHero(private val app: MobileActivity, kind: String) : Frame
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val height = (MeasureSpec.getSize(widthMeasureSpec) * 4 / 5).coerceIn(app.dp(230), app.dp(350))
+        val limit = (app.viewportHeight - app.dp(14)).coerceIn(app.dp(210), app.dp(350))
+        val height = (MeasureSpec.getSize(widthMeasureSpec) * 4 / 5).coerceIn(app.dp(210), limit)
         if (minimumHeight != height) minimumHeight = height
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }

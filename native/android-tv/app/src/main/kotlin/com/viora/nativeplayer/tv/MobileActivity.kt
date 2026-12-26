@@ -50,6 +50,10 @@ internal class MobileActivity : ComponentActivity() {
     private lateinit var nav: LinearLayout
     private lateinit var scroll: ScrollView
     private lateinit var content: FrameLayout
+    var viewportHeight = 0
+        private set
+    private var keyboardVisible = false
+    var selectedFeature: Pair<Boolean, Long>? = null
     private var grid: androidx.recyclerview.widget.GridLayoutManager? = null
     lateinit var browser: EngineBrowser
         private set
@@ -74,7 +78,8 @@ internal class MobileActivity : ComponentActivity() {
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
             v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-            nav.visibility = if (insets.isVisible(WindowInsetsCompat.Type.ime())) View.GONE else View.VISIBLE
+            keyboardVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
+            updateNavVisibility()
             insets
         }
         header = row { setPadding(dp(6), 0, dp(6), 0) }
@@ -126,6 +131,7 @@ internal class MobileActivity : ComponentActivity() {
 
     private fun select(next: Tab) {
         tab = next
+        selectedFeature = null
         stack.clear()
         page(next.title) { body ->
             when (next) {
@@ -191,7 +197,13 @@ internal class MobileActivity : ComponentActivity() {
         drawNav()
         content.removeAllViews()
         grid = null
-        scroll = ScrollView(this).apply {
+        scroll = object : ScrollView(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                // The surrounding layout has already taken out system bars, header and navigation.
+                viewportHeight = MeasureSpec.getSize(heightMeasureSpec)
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }.apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
             if (immersive) {
@@ -246,7 +258,13 @@ internal class MobileActivity : ComponentActivity() {
         }
     }
 
+    private fun updateNavVisibility() {
+        val compactPage = stack.size > 1 && resources.configuration.screenHeightDp < 480
+        nav.visibility = if (keyboardVisible || compactPage) View.GONE else View.VISIBLE
+    }
+
     private fun drawNav() {
+        updateNavVisibility()
         nav.removeAllViews()
         val wide = resources.configuration.screenWidthDp >= 520
         for (item in Tab.entries) {
