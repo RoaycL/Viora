@@ -1,0 +1,11 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application>
+        <activity android:name=".HttpsDecodeFixtureActivity" android:exported="false" />
+        <activity android:name=".FixtureCatalogActivity" android:exported="false" />
+        <activity android:name=".FixtureResumeActivity" android:exported="false" />
+        <activity android:name=".PosterProbeActivity" android:exported="false" />
+        <!-- CI screenshots start the server pages from adb (extras shots + demo). -->
+        <activity android:name=".EngineTvActivity" android:exported="true" tools:replace="android:exported" />
+    </application>
+</manifest>

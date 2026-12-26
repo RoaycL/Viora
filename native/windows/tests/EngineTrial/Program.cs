@@ -1,0 +1,576 @@
+using System.Net;
+using System.Text.Json;
+using uniffi.viora_engine;
+using Viora.WinUI.EngineTrial;
+
+static void Check(bool ok, string what)
+{
+    if (!ok) throw new Exception("FAILED: " + what);
+    Console.WriteLine("ok - " + what);
+}
+
+// A port that is free right now; HttpListener can't pick one itself.
+static (HttpListener Listener, int Port) Listen()
+{
+    for (var tries = 0; ; tries++)
+    {
+        var port = Random.Shared.Next(20000, 60000);
+        var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        try { listener.Start(); return (listener, port); }
+        catch (HttpListenerException) when (tries < 20) { listener.Close(); }
+    }
+}
+
+var (listener, port) = Listen();
+using var _1 = listener;
+var address = $"http://127.0.0.1:{port}";
+var seen = new List<string>();
+var fetched = false; // the first server downloaded a subtitle
+string? cloud = null;
+_ = Task.Run(async () =>
+{
+    while (listener.IsListening)
+    {
+        var ctx = await listener.GetContextAsync();
+        var path = ctx.Request.Url!.AbsolutePath;
+        var token = ctx.Request.Headers["X-Emby-Token"] ?? ctx.Request.QueryString["api_key"] ?? "";
+        lock (seen) seen.Add($"{ctx.Request.HttpMethod} {path}");
+        using var reader = new StreamReader(ctx.Request.InputStream);
+        var body = await reader.ReadToEndAsync();
+        object? reply = null;
+        var status = 200;
+        if (path == "/dav/Viora/" && ctx.Request.HttpMethod == "MKCOL") status = 201;
+        else if (path == "/dav/Viora/config.json" && ctx.Request.HttpMethod == "PUT") { cloud = body; status = 201; }
+        else if (path == "/dav/Viora/config.json" && ctx.Request.HttpMethod == "GET")
+        {
+            if (cloud is null) status = 404;
+            else
+            {
+                var bytes = System.Text.Encoding.UTF8.GetBytes(cloud);
+                ctx.Response.ContentType = "application/json";
+                await ctx.Response.OutputStream.WriteAsync(bytes);
+            }
+        }
+        else if (path == "/emby/Users/AuthenticateByName")
+        {
+            var pw = JsonDocument.Parse(body).RootElement.GetProperty("Pw").GetString();
+            if (pw == "secret-pw") reply = new { AccessToken = "tok-1", User = new { Id = "u1" } };
+            else status = 401;
+        }
+        else if (path is "/latest.json" or "/latest-new.json")
+        {
+            var sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData("SETUP"u8.ToArray())).ToLowerInvariant();
+            var version = path == "/latest.json" ? "0.2.0" : "0.3.0";
+            reply = new { version, notes = "fixes", assets = new { windows = new { url = address + "/viora-setup.exe", sha256 = sha } } };
+        }
+        else if (path == "/viora-setup.exe")
+        {
+            var bytes = "SETUP"u8.ToArray();
+            ctx.Response.ContentLength64 = bytes.Length;
+            await ctx.Response.OutputStream.WriteAsync(bytes);
+        }
+        else if (path is "/emby/Items/m1/Images/Primary" or "/emby/Items/m1/Images/Backdrop/0")
+        {
+            var bytes = new byte[] { 0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3 };
+            ctx.Response.ContentType = "image/jpeg";
+            ctx.Response.ContentLength64 = bytes.Length;
+            await ctx.Response.OutputStream.WriteAsync(bytes);
+        }
+        else if (path == "/emby/System/Info/Public") reply = new { ServerName = "loopback", Version = "4.8.0", Id = "srv" };
+        else if (path.StartsWith("/emby/Videos/m1/stream"))
+        {
+            if (token != "tok-1") status = 401;
+            else
+            {
+                var bytes = System.Text.Encoding.UTF8.GetBytes("VIDEO-BYTES-0123456789");
+                ctx.Response.ContentType = "video/mp4";
+                ctx.Response.ContentLength64 = bytes.Length;
+                await ctx.Response.OutputStream.WriteAsync(bytes);
+            }
+        }
+        else if (token != "tok-1") status = 401;
+        else if (path == "/emby/Users/u1/Views")
+            reply = new { Items = new[] { new { Id = "lib", Name = "电影", CollectionType = "movies" } }, TotalRecordCount = 1 };
+        else if (path == "/emby/Users/u1/Items/Latest")
+            reply = new[] { new { Id = "m1", Name = "Movie", Type = "Movie", ProductionYear = 2020, ImageTags = new { Primary = "t1" },
+                BackdropImageTags = new[] { "b1" }, Overview = "A film." } };
+        else if (path == "/emby/Users/u1/Items/Resume")
+            reply = new { Items = new[] { new { Id = "m1", Name = "Movie", Type = "Movie", ProductionYear = 2020, ImageTags = new { Primary = "t1" },
+                BackdropImageTags = new[] { "b1" }, UserData = new { PlaybackPositionTicks = 600_000_000L, Played = false } } }, TotalRecordCount = 1 };
+        else if (path == "/emby/Users/u1/Items" && ctx.Request.QueryString["SearchTerm"] is not null)
+            reply = new { Items = Array.Empty<object>(), TotalRecordCount = 0 };
+        else if (path == "/emby/Users/u1/Items")
+            reply = new
+            {
+                Items = new object[]
+                {
+                    new { Id = "m1", Name = "Movie", Type = "Movie", ProductionYear = 2020, ImageTags = new { Primary = "t1" },
+                          BackdropImageTags = new[] { "b1" }, UserData = new { PlaybackPositionTicks = 600_000_000L, Played = false } },
+                },
+                TotalRecordCount = 1,
+            };
+        else if (path == "/emby/Items/m1/PlaybackInfo")
+            reply = new { PlaySessionId = "ps", MediaSources = new[] { new { Id = "src", Container = "mp4", Protocol = "File", SupportsDirectPlay = true,
+                MediaStreams = new object[]
+                {
+                    new { Type = "Subtitle", Index = 2, Codec = "srt", IsExternal = true, Language = "chi", IsDefault = true },
+                    new { Type = "Subtitle", Index = 3, Codec = "ass", IsExternal = true, Language = "eng", IsDefault = false },
+                }.Concat(fetched ? [new { Type = "Subtitle", Index = 4, Codec = "srt", IsExternal = true, Language = "chi", IsDefault = false }] : []).ToArray() } } };
+        else if (path == "/emby/Users/u1/Items/m1" && ctx.Request.QueryString["Fields"] == "Chapters")
+            reply = new { Id = "m1", Chapters = new object[] { new { Name = "Start", StartPositionTicks = 0L }, new { Name = "Second", StartPositionTicks = 600_000_000L } } };
+        else if (path == "/emby/Items/m1/RemoteSearch/Subtitles/chi")
+            reply = new[] { new { Id = "srt/7", Name = "Movie.zh", ProviderName = "Open Subtitles", Format = "srt", DownloadCount = 12 } };
+        else if (path == "/emby/Items/m1/RemoteSearch/Subtitles/eng") status = 403;
+        else if (path.StartsWith("/emby/Items/m1/RemoteSearch/Subtitles/")) { fetched = true; status = 204; }
+        else if (path.StartsWith("/emby/Sessions/Playing")) status = 204;
+        else if (path is "/emby/Users/u1/FavoriteItems/m1" or "/emby/Users/u1/PlayedItems/m1") reply = new { };
+        else status = 404;
+        ctx.Response.StatusCode = status;
+        if (reply is not null)
+        {
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(reply);
+            ctx.Response.ContentType = "application/json";
+            await ctx.Response.OutputStream.WriteAsync(bytes);
+        }
+        ctx.Response.Close();
+    }
+});
+
+// A second Emby with a title the first server doesn't have.
+var (listener2, port2) = Listen();
+using var _2 = listener2;
+var address2 = $"http://127.0.0.1:{port2}";
+_ = Task.Run(async () =>
+{
+    while (listener2.IsListening)
+    {
+        var ctx = await listener2.GetContextAsync();
+        var path = ctx.Request.Url!.AbsolutePath;
+        var token = ctx.Request.Headers["X-Emby-Token"] ?? "";
+        using var reader = new StreamReader(ctx.Request.InputStream);
+        var body = await reader.ReadToEndAsync();
+        object? reply = null;
+        var status = 200;
+        if (path == "/emby/Users/AuthenticateByName")
+        {
+            if (JsonDocument.Parse(body).RootElement.GetProperty("Pw").GetString() == "other-pw")
+                reply = new { AccessToken = "tok-2", User = new { Id = "u2" } };
+            else status = 401;
+        }
+        else if (token != "tok-2") status = 401;
+        else if (path == "/emby/Users/u2/Views")
+            reply = new { Items = new[] { new { Id = "libB", Name = "纪录片", CollectionType = "movies" } }, TotalRecordCount = 1 };
+        else if (path == "/emby/Users/u2/Items" && ctx.Request.QueryString["SearchTerm"] is { } term)
+            reply = new { Items = "Planet Earth".Contains(term, StringComparison.OrdinalIgnoreCase)
+                ? new object[] { new { Id = "b1", Name = "Planet Earth", Type = "Movie", ProductionYear = 2006 } } : [], TotalRecordCount = 1 };
+        else if (path == "/emby/Users/u2/Items")
+            reply = new { Items = new object[] { new { Id = "b1", Name = "Planet Earth", Type = "Movie", ProductionYear = 2006 } }, TotalRecordCount = 1 };
+        else status = 404;
+        ctx.Response.StatusCode = status;
+        if (reply is not null)
+        {
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(reply);
+            ctx.Response.ContentType = "application/json";
+            await ctx.Response.OutputStream.WriteAsync(bytes);
+        }
+        ctx.Response.Close();
+    }
+});
+
+var dir = Directory.CreateTempSubdirectory("viora-win-trial");
+var db = Path.Combine(dir.FullName, "engine.sqlite");
+var vault = new MemoryVault();
+try
+{
+    using (var trial = new EngineTrialSession(db, "0.2.0", "CI", vault))
+    {
+        try { await trial.SignIn(ServerKind.Emby, address, "alice", "nope"); Check(false, "wrong password"); }
+        catch (EngineException.AuthRejected e) { Check(EngineTrialSession.Describe(e) == "用户名或密码不对", "wrong password says so"); }
+        Check(trial.ServerId is null, "failed sign-in keeps no account");
+        var libs = await trial.SignIn(ServerKind.Emby, address + "/", " alice ", "secret-pw");
+        Check(libs.Length == 1 && libs[0].Name == "电影", "sign in lists libraries");
+        var items = await trial.Items("lib");
+        Check(items.Length == 1 && EngineTrialSession.Caption(items[0]) == "Movie (2020)", "library items");
+        var posterDir = Path.Combine(dir.FullName, "posters");
+        var posters = new PosterCache(posterDir, trial.PosterRequest);
+        var poster = await posters.File(items[0], 320);
+        Check(poster is not null && File.ReadAllBytes(poster)[0] == 0xFF && Path.GetFileName(poster) == PosterCache.Key(items[0], 320),
+            "poster downloaded to the disk cache, named without its URL");
+        lock (seen) seen.Clear();
+        Check(await posters.File(items[0], 320) == poster, "a cached poster needs no request");
+        lock (seen) Check(!seen.Any(x => x.Contains("/Images/")), "no second poster request");
+        Check(await posters.File(items[0] with { PrimaryImageTag = null }, 320) is null, "no poster tag: nothing to load");
+        var early = 0;
+        var watching = await trial.ContinueWatching(p => early = p.Count);
+        Check(watching.Count == 1 && early == 0 && watching.All(o => o.ServerId == trial.ServerId), "home: 继续观看 knows its server; one server has no partial answer");
+        var arrivals = await trial.RecentlyAdded();
+        Check(arrivals.Count == 1 && arrivals[0].ServerId == trial.ServerId, "home: 最近入库 from the local index");
+        Check(trial.HomeScope == trial.HomeScope, "home: what was kept fits while nothing changes");
+        var heroItem = arrivals[0].Item;
+        Check(heroItem is { Id: "m1", BackdropImageTag: "b1" }, "newest arrival carries its backdrop");
+        var titled = heroItem! with { LogoImageTag = "l1", PremiereMs = 86_400_000, Year = 2020 };
+        Check(await trial.Logo(trial.ServerId!, heroItem, 640) is null && (await trial.Logo(trial.ServerId!, titled, 640))?.Url.Contains("/Images/Logo?tag=l1") == true, "a title's own picture");
+        Check(PlayerRules.Released(titled) == 86_400_000 && PlayerRules.Released(titled with { PremiereMs = null }) == 1_577_836_800_000 && PlayerRules.Released(titled with { PremiereMs = null, Year = null }) == long.MinValue, "the day it came out, else the year's first");
+        var backdrop = await posters.File($"m1|backdrop|b1|1920", () => trial.BackdropRequest(heroItem, 1920));
+        lock (seen) Check(backdrop is not null && seen.Any(x => x.EndsWith("/Items/m1/Images/Backdrop/0")),
+            "backdrop fetched from the server, cached by identity");
+        Check(Path.GetFileName(backdrop!) != Path.GetFileName(poster) && !backdrop!.Contains("tag="), "backdrop file is its own, no URL in the name");
+        var info = await trial.Versions(items[0]);
+        var playback = await trial.Open(items[0], info, info.Sources[0]);
+        Check(playback.StartMs == 60_000 && playback.Url.Contains("/emby/Videos/m1/stream.mp4?") && playback.Url.Contains("PlaySessionId=ps"),
+            "stream opens at the saved position");
+        Check(playback.Subtitles is [{ IsDefault: true, Language: "chi" } sub] && sub.Url.Contains("/Subtitles/2/"),
+            "the server's SRT subtitle comes along, ASS is left to the online search");
+        Check(await trial.PlayerSubtitleUrl(playback.Subtitles![0]) == playback.Subtitles[0].Url, "a subtitle with its token in the URL is not relayed");
+        await trial.Report(ReportKind.Start, playback, playback.StartMs, false);
+        await trial.Report(ReportKind.Stopped, playback, 75_000, false);
+        lock (seen) Check(seen.Contains("POST /emby/Sessions/Playing") && seen.Contains("POST /emby/Sessions/Playing/Stopped"), "start and stop reported");
+        Check(vault.Get("pw." + trial.ServerId) == "secret-pw", "password in the vault");
+        var (detailTitle, detailLines) = await trial.Detail(items[0]);
+        Check(detailTitle == "Movie (2020)" && detailLines.Count >= 1 && detailLines[0].StartsWith("2020"), "detail shows the server's facts");
+        await trial.SetFavorite(items[0], true);
+        await trial.SetPlayed(items[0], false);
+        lock (seen) Check(seen.Contains("POST /emby/Users/u1/FavoriteItems/m1") && seen.Contains("DELETE /emby/Users/u1/PlayedItems/m1"),
+            "favorite and watched go to the server");
+
+        var probed = await trial.ProbeServerLines();
+        Check(probed is { Lines: [{ LatencyMs: not null }] }, "the line is measured");
+        trial.ChooseLine(probed!.Value.Lines[0].Id);
+        Check((await trial.ProbeServerLines())!.Value.Record.ActiveLineId == probed.Value.Lines[0].Id, "the picked line is kept");
+        trial.ChooseLine(null);
+
+        var downloads = Path.Combine(dir.FullName, "downloads");
+        Directory.CreateDirectory(downloads);
+        var started = await trial.Download(items[0], info, info.Sources[0], downloads);
+        DownloadEntry? done = null;
+        for (var i = 0; i < 100 && done is null; i++)
+        {
+            await Task.Delay(100);
+            done = trial.Downloads(downloads).Entries().FirstOrDefault(e => e.Id == started.Id && e.State == DownloadState.Done);
+        }
+        Check(done is not null && File.ReadAllText(done.Path) == "VIDEO-BYTES-0123456789", "download finishes");
+        var offline = EngineTrialSession.Offline(done!);
+        Check(offline.Offline && offline.Url.StartsWith("file:"), "downloaded copy plays from disk");
+        int before; lock (seen) before = seen.Count;
+        await trial.Report(ReportKind.Start, offline, 0, false);
+        lock (seen) Check(seen.Count == before, "offline playback reports nothing");
+        Check(EngineTrialSession.DownloadCaption(done!).EndsWith("已下载"), "download caption");
+        trial.Downloads(downloads).Remove(done!.Id);
+        trial.CloseDownloads(); // the process-wide downloader holds the database open (Windows locks it)
+
+        try { await trial.CheckUpdate(); Check(false, "update needs an address"); }
+        catch (InvalidOperationException) { Check(true, "no update address: nothing is checked"); }
+        trial.UpdateManifest = address + "/latest.json";
+        Check(await trial.CheckUpdate() is null, "update: same version is up to date");
+        trial.UpdateManifest = address + "/latest-new.json";
+        var update = await trial.CheckUpdate();
+        Check(update is { Label: var label } && label.Contains("0.3.0"), "update: newer installer found");
+        var setup = await trial.DownloadUpdate(update!, Path.Combine(dir.FullName, "update"), (_, _) => { });
+        Check(File.ReadAllText(setup) == "SETUP", "installer downloaded and its SHA-256 checked");
+
+        Check(await trial.PlayerUrl(playback) == playback.Url, "a URL with its token plays as is");
+        var withHeader = playback with { Url = address + "/emby/Videos/m1/stream.mp4", Headers = new Dictionary<string, string> { ["X-Emby-Token"] = "tok-1" } };
+        var relayed = await trial.PlayerUrl(withHeader);
+        Check(relayed.StartsWith("http://127.0.0.1:") && !relayed.Contains("tok-1"), "a stream with headers goes through the loopback relay");
+        using (var http = new HttpClient())
+            Check(await http.GetStringAsync(relayed) == "VIDEO-BYTES-0123456789", "the relay adds the header");
+        trial.ReleaseRelay();
+
+        // The server's own subtitle plugin, chapters and timeline pictures.
+        var plugin = (await trial.FindSubtitles(playback, SubtitleLanguage.Chinese)).Found.FirstOrDefault();
+        Check(plugin?.Label == "Movie.zh · 服务器 · Open Subtitles · SRT · 12 次下载", "the server's plugin finds subtitles: " + plugin?.Label);
+        var fetchedUrl = await plugin!.Fetch(dir.FullName);
+        Check(fetchedUrl?.Contains("/Subtitles/4/") == true, "a subtitle the server fetched plays from the server");
+        Check((await trial.FindSubtitles(playback, SubtitleLanguage.English)).Denied, "an account that may not search says so");
+        Check((await trial.ChaptersOf(trial.ServerId!, playback.Item)) is [_, { Name: "Second", StartMs: 60_000 }], "the server's chapters");
+        Check(await trial.PreviewsOf(trial.ServerId!, playback.Source) is null, "no timeline pictures is no error");
+
+        trial.Settings.Danmaku = new DanmakuSettings(true, ["https://danmu.example.com/secret-token/ ", "", "https://danmu.example.com/secret-token"], false);
+        Check(trial.Settings.Danmaku is { Enabled: true, UseBuiltin: false, Servers: [var only] } && only.Contains("secret-token"),
+            "danmaku servers kept once, in the vault");
+        Check(vault.Get("danmaku.servers")?.StartsWith("[") == true, "danmaku servers saved as the sync's JSON array");
+        Check(!trial.Settings.Read(SettingsSection.Danmaku).ToJsonString().Contains("secret-token"), "no danmaku token in the database");
+        var stable = Path.Combine(dir.FullName, "shared_preferences.json");
+        var oldConfig = JsonSerializer.Serialize(new
+        {
+            servers = new[] { new { id = "old1", type = "jellyfin", name = "家里", lines = new[] { new { id = "l1", name = "内网", url = "http://10.0.0.9:8096" } }, username = "bob", password = "old-pw" } },
+            tmdb = new { apiKey = "old-tmdb" },
+        });
+        File.WriteAllText(stable, JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            ["flutter.viora.config.v1"] = oldConfig, ["flutter.viora.window.pinnedServers"] = new[] { "gone", "old1" },
+        }));
+        var imported = trial.ImportStable(stable);
+        Check(imported.Contains("服务器 1 台") && vault.Get("pw.old1") == "old-pw" && vault.Get("tmdb.apiKey") == "old-tmdb",
+            "stable app's servers and plain-text secrets come over: " + imported);
+        Check(!imported.Contains("old-pw"), "the summary names no secret");
+        Check(trial.PinnedServers().Select(s => s.Id).SequenceEqual(["old1"]), "the stable app's rail servers come along, those it no longer has don't");
+        Check(trial.ImportStableOnce(stable) is null, "nothing comes over a second time by itself");
+        var first = trial.ServerId!;
+        trial.Pin(first, true);
+        Check(trial.PinnedServers().Select(s => s.Id).SequenceEqual(["old1", first]), "rail servers keep the order they were put there");
+        trial.Pin("old1", false);
+        Check(trial.PinnedServers() is [var pinned] && pinned.Id == first, "a server comes off the rail");
+        trial.Pin(first, false);
+        trial.Settings.Danmaku = new DanmakuSettings(false, [], false);
+        Check(await trial.Danmaku(playback) is null, "danmaku off: nothing is looked up");
+    }
+    var stored = File.ReadAllBytes(db);
+    Check(!System.Text.Encoding.UTF8.GetString(stored).Contains("secret-pw") && !System.Text.Encoding.UTF8.GetString(stored).Contains("tok-1"),
+        "no password or token in the engine store");
+
+    lock (seen) seen.Clear();
+    using (var trial = new EngineTrialSession(db, "0.2.0", "CI", vault))
+    {
+        Check(trial.LastServer() == new SavedServer(ServerKind.Emby, address, "alice"), "form remembers the server");
+        var libs = await trial.Resume();
+        Check(libs?.Length == 1, "restart resumes");
+        lock (seen) Check(!seen.Contains("POST /emby/Users/AuthenticateByName"), "resume sends no password");
+        var id = trial.ServerId!;
+        vault.Put("session." + id, "{\"userId\":\"u1\",\"token\":\"expired\"}");
+    }
+    lock (seen) seen.Clear();
+    using (var trial = new EngineTrialSession(db, "0.2.0", "CI", vault))
+    {
+        Check((await trial.Resume())?.Length == 1, "expired session falls back to the password");
+        lock (seen) Check(seen.Contains("POST /emby/Users/AuthenticateByName"), "password sign-in after expiry");
+        trial.ForgetCurrent();
+        Check(await trial.Resume() is null, "forgotten: nothing to resume");
+    }
+
+    // Search covers every saved server; a title on another one switches over to open it.
+    // The first start beside the stable app, whose passwords are in its sealed credential store.
+    var besides = Path.Combine(dir.FullName, "besides.json");
+    File.WriteAllText(besides, JsonSerializer.Serialize(new Dictionary<string, object>
+    {
+        ["flutter.viora.config.v1"] = JsonSerializer.Serialize(new
+        {
+            servers = new object[]
+            {
+                new { id = "a", type = "emby", name = "A", username = "u", userId = "ua", password = "", lines = new[] { new { id = "l", name = "", url = address } } },
+                new { id = "b", type = "plex", name = "B", username = "", userId = "ub", password = "", lines = Array.Empty<object>() },
+                new { id = "c", type = "emby", name = "C", username = "u", password = "", lines = Array.Empty<object>() },
+            },
+        }),
+        ["flutter.segments.settings.v1"] = "{\"providers\":[{\"id\":\"introdb\",\"base_url\":\"\",\"enabled\":true}],\"defaults_version\":2}",
+    }));
+    var held = new Dictionary<string, string>
+    {
+        ["viora.server.a.password"] = "sealed-pw", ["viora.server.a.token"] = "sealed-tok", ["viora.server.b.token"] = "plex-tok", ["segments.key.introdb"] = "intro-key",
+    };
+    var newVault = new MemoryVault();
+    using (var fresh = new EngineTrialSession(Path.Combine(dir.FullName, "besides.sqlite"), "0.2.0", "CI", newVault))
+    {
+        var said = fresh.ImportStableOnce(besides, held);
+        Check(newVault.Get("pw.a") == "sealed-pw" && newVault.Get("segments.introdb") == "intro-key", "passwords and keys come out of the stable app's vault");
+        Check(newVault.Get("session.a")?.Contains("sealed-tok") == true && newVault.Get("session.b")?.Contains("plex-tok") == true, "sign-ins come along");
+        Check(said?.Contains("服务器 3 台") == true && said.Contains("1 台服务器的密码没能读出来") && !said.Contains("sealed"), "only a server with neither asks again: " + said);
+        Check(fresh.LastServer()?.Address == address, "the app opens on an imported server");
+        Check(fresh.ImportStableOnce(besides, held) is null, "it happens once");
+    }
+    if (OperatingSystem.IsWindows())
+    {
+        var sealedFile = Path.Combine(dir.FullName, StableVault.FileName);
+        File.WriteAllBytes(sealedFile, StableVault.Seal(JsonSerializer.SerializeToUtf8Bytes(held))!);
+        Check(!System.Text.Encoding.UTF8.GetString(File.ReadAllBytes(sealedFile)).Contains("sealed-pw"), "DPAPI sealed the file");
+        Check(StableVault.Read(sealedFile).OrderBy(e => e.Key).SequenceEqual(held.OrderBy(e => e.Key)), "the stable app's sealed file opens for the same user");
+        File.WriteAllBytes(sealedFile, [1, 2, 3]);
+        Check(StableVault.Read(sealedFile).Count == 0, "a file that can't be opened is no error");
+    }
+    using (var trial = new EngineTrialSession(Path.Combine(dir.FullName, "multi.sqlite"), "0.2.0", "CI", new MemoryVault()))
+    {
+        await trial.SignIn(ServerKind.Emby, address2, "bob", "other-pw");
+        var second = trial.ServerId!;
+        await trial.SignIn(ServerKind.Emby, address, "alice", "secret-pw");
+        var first = trial.ServerId!;
+        var found = await trial.Search("planet");
+        Check(found is [{ Id: "b1" }] && trial.ServerOf(found[0]) == second && trial.SearchMissed.Count == 0,
+            "search finds a title on the other saved server");
+        Check((await trial.Search("movie")) is [{ Id: "m1" } own] && trial.ServerOf(own) is null, "the current server's titles need no switch");
+        await trial.Search("planet");
+        Check((await trial.SwitchTo(second)) is [{ Name: "纪录片" }] && trial.ServerId == second, "opening it makes that server current");
+        Check((await trial.Search("movie")) is [{ Id: "m1" } back] && trial.ServerOf(back) == first, "the first server's index is kept");
+    }
+
+    // 资源库 and the pages over every server.
+    var twoVault = new MemoryVault();
+    using (var trial = new EngineTrialSession(Path.Combine(dir.FullName, "servers.sqlite"), "0.2.0", "CI", twoVault))
+    {
+        async Task Refused(ServerDraft draft, string why)
+        {
+            try { await trial.SaveServer(draft); Check(false, why); }
+            catch (FormException e) { Check(EngineTrialSession.Describe(e) == e.Message && trial.Servers().Length == 0, why + ": " + e.Message); }
+        }
+        var blank = trial.Draft(null);
+        await Refused(blank, "a form without an address is not saved");
+        await Refused(blank with { Lines = [("", "127.0.0.1:1")], Username = "alice" }, "an address nobody answers is not saved");
+        await Refused(blank with { Lines = [("", "emby.example.com")], Username = "alice", Proxied = true }, "a proxied line needs the proxy's address");
+        try { await trial.SaveServer(blank with { Lines = [("", $"127.0.0.1:{port}")], Username = "alice", Password = "nope" }); Check(false, "wrong password in the form"); }
+        catch (EngineException.AuthRejected) { Check(trial.Servers().Length == 0, "a wrong password saves nothing"); }
+
+        Check(ServerDraft.Split([("家", "内网 | 10.0.0.2:8096\nhttps://a.example.com; b.example.com"), ("备用", " c.example.com ")])
+            .SequenceEqual([("内网", "10.0.0.2:8096"), ("", "https://a.example.com"), ("", "b.example.com"), ("备用", "c.example.com")]), "pasted lines come apart");
+        Check(ServerDraft.SchemeIn("https://a.example.com") == true && ServerDraft.SchemeIn("内网 | http://nas") == false && ServerDraft.SchemeIn("a.example.com") is null, "a pasted protocol sets the switch");
+        var a = await trial.SaveServer(blank with { Lines = [("内网", $"127.0.0.1:{port}"), ("", "127.0.0.1:1")], Username = "alice", Password = "secret-pw" });
+        Check(a is { Name: "loopback", Lines: [{ Name: "内网", LatencyMs: not null }, { Name: "线路 2", LatencyMs: null }] } && trial.ServerId == a.Id, "the form saves, names the server and signs in");
+        var b = await trial.SaveServer(blank with { Name = "第二台", Lines = [("", $"http://127.0.0.1:{port2}/")], Username = "bob", Password = "other-pw", Adult = true });
+        Check(trial.ServerId == a.Id && (await trial.LibrariesOf(b.Id)) is [{ Name: "纪录片" }], "a second server opens beside the current one");
+        lock (seen) seen.Clear();
+        var edited = await trial.SaveServer(trial.Draft(a.Id) with { Name = "客厅" });
+        lock (seen) Check(edited.Name == "客厅" && edited.Id == a.Id && edited.Lines[0].Id == a.Lines[0].Id && !seen.Contains("POST /emby/Users/AuthenticateByName"), "an edit keeps the server, its lines and the sign-in");
+
+        trial.Move(a.Id, 1);
+        Check(trial.Servers().Select(s => s.Id).SequenceEqual([b.Id, a.Id]), "a card moves back");
+        trial.MoveTo(a.Id, b.Id);
+        Check(trial.Servers().Select(s => s.Id).SequenceEqual([a.Id, b.Id]), "a card dropped on another takes its place");
+        await trial.SyncAgain(a.Id);
+        Check(await trial.Probe(a.Id) is { MovieCount: 1, SeriesCount: 0 } && !trial.Offline(a.Id), "speed test and counts");
+        await trial.UseLine(a.Id, a.Lines[0].Id);
+        Check(trial.Record(a.Id)?.ActiveLineId == a.Lines[0].Id && (await trial.LibrariesOf(a.Id)).Length == 1, "a picked line is used at once");
+        await trial.SignInAgain(b.Id);
+
+        var parts = 0;
+        var (resume, played, missed) = await trial.HistoryEverywhere((_, _) => parts++);
+        Check(resume is [{ Item.Id: "m1" }] && played.Count == 0 && missed is ["第二台"] && parts == 1, "history: one server failing hides nothing and is named");
+        trial.RememberSearch("one"); trial.RememberSearch("two"); trial.RememberSearch("ONE");
+        Check(trial.RecentSearches().SequenceEqual(["ONE", "two"]), "recent searches, each once");
+        var found = await trial.SearchEverywhere("planet");
+        Check(found is [{ Copies: [var copy] }] && copy.ServerId == b.Id, "search names the server of each copy");
+        await trial.SetIndexed(b.Id, false);
+        Check(await trial.SearchEverywhere("earth") is [{ Copies: [{ Item.Id: "b1" }] }] && (await trial.SearchEverywhere("e")).All(t => t.Copies[0].ServerId == a.Id), "a server without an index is asked itself, but not for one letter");
+        await trial.SetIndexed(b.Id, true);
+        var arrivals = await trial.RecentlyAdded();
+        Check(arrivals.Select(o => o.ServerId).ToHashSet().SetEquals([a.Id, b.Id]), "最近入库 comes from every server");
+        Check(await trial.ContinueWatching() is [{ Item.Id: "m1" } going] && going.ServerId == a.Id, "继续观看 goes on without the server that failed");
+        var scope = trial.HomeScope;
+        trial.Settings.EnableParental(12, "1234", false);
+        Check(trial.HomeScope != scope && (await trial.RecentlyAdded()).All(o => o.ServerId == a.Id), "kids mode: nothing kept from before, nothing from the R18 server");
+        Check(trial.VisibleServers().Select(s => s.Id).SequenceEqual([a.Id]) && (await trial.SearchEverywhere("planet")).Count == 0, "kids mode hides an R18 server and its titles");
+        trial.Settings.DisableParental("1234");
+
+        Check((await trial.Avatar(a.Id, 160))?.Url.Contains("/Images/Primary?maxWidth=160") == true, "the account's picture has an address");
+        trial.Pin(a.Id, true);
+        trial.RemoveServer(a.Id);
+        Check(trial.PinnedServers().Length == 0, "a removed server leaves the rail");
+        Check(trial.Servers() is [var left] && left.Id == b.Id && twoVault.Get("pw." + a.Id) is null && twoVault.Get("session." + a.Id) is null && trial.LastServer()?.Username == "bob",
+            "a removed server leaves nothing behind");
+        Check((await trial.SearchEverywhere("planet")).Count == 1, "the server that is left signs in by itself");
+    }
+
+    // 局域网: one device sends its servers to another that has 接收配置 open.
+    using (var sender = new EngineTrialSession(Path.Combine(dir.FullName, "lan-a.sqlite"), "0.2.0", "A", new MemoryVault()))
+    using (var box = new EngineTrialSession(Path.Combine(dir.FullName, "lan-b.sqlite"), "0.2.0", "B", new MemoryVault()))
+    {
+        await sender.SignIn(ServerKind.Emby, address2, "bob", "other-pw");
+        var free = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        free.Start();
+        var lanPort = (ushort)((IPEndPoint)free.LocalEndpoint).Port;
+        free.Stop();
+        var imported = new List<string>();
+        var receiver = await box.LanReceive(() => { }, m => { lock (imported) imported.Add(m); }, [lanPort]);
+        try
+        {
+            var where = $"127.0.0.1:{receiver.Port()}";
+            var wrong = receiver.Code() == "1111" ? "2222" : "1111";
+            try { await sender.LanSend(where, wrong); Check(false, "wrong LAN code"); }
+            catch (EngineException e) { Check(EngineTrialSession.LanMessage(e) == "配对码不对，请看电视屏幕上的 4 位数字", "a wrong pairing code is refused in words"); }
+            Check(await sender.LanSend(where, receiver.Code()) == "新增服务器 1 台", "LAN send: the other device merges the server");
+            lock (imported) Check(imported is [var only] && only.StartsWith("来自Windows · A"), "the receiver is told who sent it");
+            Check(box.SavedServers() is [{ Saved.Username: "bob", Password: "other-pw" }], "the server arrives with its password");
+        }
+        finally { receiver.Stop(); }
+    }
+
+    // Settings live in the engine, keys in the vault; kids mode filters lists.
+    var vaultA = new MemoryVault();
+    var dav = new WebDavConfig($"{address}/dav", "Viora/config.json", "", "", "口令");
+    using (var a = new EngineTrialSession(Path.Combine(dir.FullName, "a.sqlite"), "0.2.0", "A", vaultA))
+    {
+        var o = a.Options;
+        (o.BufferMb, o.SeekSeconds, o.Order, o.Subtitle, o.Convert, o.DanmakuCount) = (512, 30, SourceOrder.Speed, SubtitleDefault.ZhHans, DanmakuConvert.T2s, 0);
+        o.SaveBlockWords("剧透,前方高能", "解说");
+        a.Player.Skips = new SkipModes(SkipMode.Button, SkipMode.Off, SkipMode.Button, false);
+        Check(a.Options is { BufferMb: 512, SeekSeconds: 30, Order: SourceOrder.Speed, Subtitle: SubtitleDefault.ZhHans, Convert: DanmakuConvert.T2s, DanmakuCount: 0, BlockedCount: 3 }, "playback and danmaku choices are kept");
+        Check(a.Settings.Read(SettingsSection.Playback)["subtitlePreference"]!.GetValue<string>() == "zhHans" && a.Settings.Read(SettingsSection.Danmaku)["convert"]!.GetValue<string>() == "t2s", "by the stable app's names");
+        Check(a.Player.Skips == new SkipModes(SkipMode.Button, SkipMode.Off, SkipMode.Button, false), "a chosen 显示按钮 stays");
+        var order = a.Settings.Ratings();
+        a.Settings.SaveRatings([order[2] with { ApiKey = "m-key", Enabled = true }, order[0], order[1] with { Enabled = false }]);
+        Check(a.Settings.Ratings()[0] is { Id: "mdblist", Configured: true } && a.Settings.RatingsConfig().Providers[0].Enabled && !a.Settings.RatingsConfig().Providers[2].Enabled, "评分 order, key and switch");
+        a.Settings.SaveRatings(order);
+        Check(EngineTrialSession.ProxyAddress("emby.a.com/proxy") == "https://emby.a.com/proxy/", "a proxy address is completed");
+        (long, string?, string?, bool)[] tracks = [(1, "English", "eng", false), (2, "繁體中文 CHT", "chi", false), (3, null, "chi", false), (4, "简体", "chi", true)];
+        Check(SubtitlePick.Pick(tracks, SubtitleDefault.ZhHans) == (true, 4) && SubtitlePick.Pick(tracks, SubtitleDefault.ZhHant) == (true, 2)
+            && SubtitlePick.Pick(tracks, SubtitleDefault.En) == (true, 1) && SubtitlePick.Pick(tracks, SubtitleDefault.Off) == (true, null)
+            && SubtitlePick.Pick(tracks[..1], SubtitleDefault.ZhHans) == (false, null), "默认字幕 picks the fitting track");
+        Check(a.Restore(a.Backup()).Length > 0, "a backup goes back in");
+        try { a.Restore("{}"); Check(false, "a file that is no backup is refused"); } catch (FormException) { }
+        a.SetLocal("tray", false);
+        Check(!a.Local("tray", true), "this PC's own switches");
+        Check(SystemProxy.Parse(true, "http=127.0.0.1:7890;https=127.0.0.1:7891", "*.lan;<local>") is { Address: "127.0.0.1:7891", Bypass: ["*.lan", "<local>"] }
+            && SystemProxy.Parse(true, "http://10.0.0.2:8080/", null) is { Address: "10.0.0.2:8080" } && SystemProxy.Parse(false, "a:1", "") is null, "Windows' proxy setting");
+        Check(SystemProxy.Direct("*.lan", "nas.lan") && SystemProxy.Direct("<local>", "nas") && !SystemProxy.Direct("*.lan", "lan.example"), "addresses Windows leaves out");
+        var film = new MediaItem("m", "Film", null, ItemKind.Movie, null, [], null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
+        PlayerSource Copy(string server, int width, long bitrate) => new(server, server, ServerKind.Emby, film,
+            new MediaSource("s", "m", "mkv", null, null, bitrate, null, false, null,
+                [new MediaStream(0, null, StreamKind.Video, null, null, null, true, false, width, null, null, null, null, VideoRange.Sdr, null)]));
+        PlayerSource[] copies = [Copy("near", 1920, 5), Copy("far", 3840, 9), Copy("mid", 3840, 20)];
+        int? Late(string server) => server switch { "near" => 20, "mid" => 60, _ => 400 };
+        string First(SourceOrder order, string? home = null, string? pinned = null, string? used = null) => PlayerRules.Rank(copies, home, order, pinned, used, Late)[0].ServerId;
+        Check(First(SourceOrder.Quality) == "mid" && First(SourceOrder.Quality, home: "near") == "near" && First(SourceOrder.Speed, home: "far") == "mid"
+            && First(SourceOrder.Server, pinned: "near") == "near" && First(SourceOrder.Speed, used: "far") == "far", "资源排序");
+        a.RememberServer(film, "far");
+        Check(a.Ranked(copies, "near")[0].ServerId == "far", "the server a title was last watched on comes first");
+        Check(VioraEngineMethods.QrMatrix("http://192.168.1.2:8090/").Size >= 21, "a QR code");
+        a.Settings.Tmdb = new TmdbSettings(" tmdb-key ", true);
+        a.Settings.SaveRatings(new Dictionary<string, string> { ["omdb"] = "https://www.omdbapi.com/?apikey=abcd1234" }, false);
+        Check(vaultA.Get("tmdb.apiKey") == "tmdb-key" && vaultA.Get("ratings.omdb") == "abcd1234", "keys in the vault, normalized");
+        var seg = a.Settings.Segments();
+        Check(seg.Sources.Select(p => p.Id).SequenceEqual(["theintrodb", "introdb", "publicmetadb"]), "片头片尾: the stable app's default order");
+        a.Settings.ProxyBase = "https://proxy.example";
+        a.Settings.SaveSegments(seg with
+        {
+            Sources = [seg.Sources[2] with { Enabled = true, ApiKey = " pmdb-key " }, seg.Sources[0], seg.Sources[1] with { Enabled = false }],
+            ChapterNames = false, UseProxy = true,
+        });
+        var lookup = a.Settings.SegmentLookup();
+        Check(vaultA.Get("segments.publicmetadb") == "pmdb-key" && lookup.Providers[0] is { Id: "publicmetadb", Enabled: true, ApiKey: "pmdb-key" }
+            && lookup.Providers[0].BaseUrl.StartsWith("https://proxy.example/https/publicmetadb.com") && !lookup.Providers[2].Enabled && !lookup.ChapterNames,
+            "片头片尾: order, switches, key in the vault, through the proxy");
+        a.Settings.ProxyBase = "";
+        await a.SignIn(ServerKind.Emby, address, "alice", "secret-pw");
+        try
+        {
+            a.Settings.EnableParental(12, "1234", blockUnrated: true);
+            Check((await a.Items("lib")).Length == 0, "kids mode hides unrated titles");
+            Check(!a.Settings.DisableParental("0000") && a.Settings.DisableParental("1234"), "kids mode needs the PIN to leave");
+            Check((await a.Items("lib")).Length == 1, "titles back after kids mode");
+        }
+        finally { a.Settings.DisableParental("1234"); }
+        Check((await a.Sync(dav)).Action == SyncAction.Created, "first WebDAV sync uploads");
+    }
+    Check(cloud is not null && !cloud.Contains("tmdb-key") && !cloud.Contains("secret-pw"), "cloud file is encrypted");
+    var vaultB = new MemoryVault();
+    using (var b = new EngineTrialSession(Path.Combine(dir.FullName, "b.sqlite"), "0.2.0", "B", vaultB))
+    {
+        var outcome = await b.Sync(dav);
+        Check(outcome.Action == SyncAction.Merged, "second device merges");
+        Check(b.Settings.Tmdb == new TmdbSettings("tmdb-key", true), "TMDB key and switch arrive");
+        Check(b.LastServer() is null && vaultB.Keys().Any(k => k.StartsWith("pw.") && vaultB.Get(k) == "secret-pw"), "server password arrives in the vault");
+        Check((await b.Sync(dav)).Action == SyncAction.Unchanged, "nothing left to sync");
+    }
+    foreach (var file in dir.EnumerateFiles())
+    {
+        var text = System.Text.Encoding.UTF8.GetString(File.ReadAllBytes(file.FullName));
+        Check(!text.Contains("tmdb-key") && !text.Contains("abcd1234") && !text.Contains("pmdb-key"), $"no key in {file.Name}");
+    }
+    PlayerRulesTest.Run(Check);
+    using (var p = new EngineTrialSession(Path.Combine(dir.FullName, "p.sqlite"), "0.2.0", "P", new MemoryVault()))
+        PlayerRulesTest.Preferences(p, Check);
+    Console.WriteLine("Windows engine trial test passed");
+}
+finally
+{
+    listener.Stop();
+    try { dir.Delete(true); } catch (IOException) { }
+}

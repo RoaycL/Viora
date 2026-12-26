@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The Windows engine trial's logic (EngineTrial/EngineTrialSession.cs) against a
+       loopback Emby, through the generated C# bindings. Any OS; no WinUI.
+       Run: native/windows/tests/EngineTrial/run.sh -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <NoWarn>$(NoWarn);CS8981;CS0618</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(BindingsDir)/*.cs" />
+    <Compile Include="../../EngineTrial/EngineTrialSession.cs" />
+    <Compile Include="../../EngineTrial/EngineTrialSession.Home.cs" />
+    <Compile Include="../../EngineTrial/EngineTrialSession.Player.cs" />
+    <Compile Include="../../EngineTrial/EngineTrialSession.Servers.cs" />
+    <Compile Include="../../EngineTrial/EngineTrialSession.Settings.cs" />
+    <Compile Include="../../EngineTrial/EngineTrialSession.Preload.cs" />
+    <Compile Include="../../EngineTrial/EngineTrialSession.Extras.cs" />
+    <Compile Include="../../EngineTrial/StableVault.cs" />
+    <Compile Include="../../EngineTrial/DesktopNetwork.cs" />
+    <Compile Include="../../EngineTrial/PlayerRules.cs" />
+    <Compile Include="../../EngineTrial/EngineSettings.cs" />
+    <Compile Include="../../EngineTrial/PosterCache.cs" />
+  </ItemGroup>
+</Project>

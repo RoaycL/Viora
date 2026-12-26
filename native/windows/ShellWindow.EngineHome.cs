@@ -1,0 +1,390 @@
+#if VIORA_ENGINE
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
+using uniffi.viora_engine;
+using Viora.WinUI.EngineTrial;
+
+namespace Viora.WinUI;
+
+// 首页 on a media server, in the stable app's look: the big backdrop with title, summary and
+// facts, then the rows. The engine supplies the data; EngineHomeSurface draws it
+// (详情: ShellWindow.EngineDetail.cs).
+internal sealed partial class ShellWindow
+{
+    private const uint HomePosterWidth = 440;   // 220 design px cards at up to 200% scaling
+    private const uint HomeBackdropWidth = 1920;
+    private EngineTrialSession? _engine;
+    private PosterCache? _engineImages;
+
+    private EngineTrialSession Engine
+    {
+        get
+        {
+            if (_engine is null)
+            {
+                _engine = EnginePlaces.NewSession();
+                // The stable app on this PC: its servers, passwords and settings come over at the first start.
+                if (_engine.ImportStableOnce(EngineTrialSession.StablePrefsPath) is { } imported)
+                    DispatcherQueue.TryEnqueue(() => { RefreshPins(); SayOnHome(imported); });
+                Closed += (_, _) => { _engine?.Dispose(); _engine = null; };
+            }
+            return _engine;
+        }
+    }
+
+    private PosterCache EngineImages => _engineImages ??= new PosterCache(
+        System.IO.Path.Combine(EnginePlaces.DataDir, "images"), Engine.PosterRequest);
+
+    private EngineHomeSurface? _engineHome;
+
+    /// <summary>What 首页 showed last: it is there at once the next time and refreshed behind it.</summary>
+    private sealed class HomeKept
+    {
+        public required (string Servers, TmdbConfig Tmdb) Scope { get; init; }
+        public IReadOnlyList<ServerItem> Resume { get; set; } = [];
+        public IReadOnlyList<ServerItem> Recent { get; set; } = [];
+        public Dictionary<TmdbRow, TmdbCard[]> Titles { get; } = [];
+        public TmdbPerson[] People { get; set; } = [];
+    }
+
+    private HomeKept? _homeKept;
+
+    private const string ResumeRow = "resume", RecentRow = "recent", PeopleRow = "people", NetworkRow = "networks";
+    /// <summary>The stable app's rows in its order.</summary>
+    private static readonly string[] HomeOrder =
+        [ResumeRow, RecentRow, nameof(TmdbRow.NowPlaying), nameof(TmdbRow.OnTheAir), nameof(TmdbRow.TrendingWeek), nameof(TmdbRow.AnimeToday), PeopleRow, NetworkRow, nameof(TmdbRow.TopRatedTv)];
+    private static readonly (TmdbRow Row, string Title)[] TmdbHomeRows =
+        [(TmdbRow.NowPlaying, "正在热映"), (TmdbRow.OnTheAir, "正在播出"), (TmdbRow.TrendingWeek, "本周趋势"), (TmdbRow.AnimeToday, "今日动漫"), (TmdbRow.TopRatedTv, "高分剧集")];
+
+    /// <summary>首页: every row has its place at once and fills when its own source answers.</summary>
+    private void ShowEngineHome()
+    {
+        var home = new EngineHomeSurface(HomeOrder, ResumeRow);
+        _view.Visibility = Visibility.Collapsed;
+        _welcomeBackdrop.Visibility = Visibility.Collapsed;
+        _root.Children.Insert(Math.Max(0, _root.Children.IndexOf(_railShade)), home);
+        _engineHome = home;
+        AddAccelerator(home, Windows.System.VirtualKey.O, Windows.System.VirtualKeyModifiers.Control, () => OpenPlayer());
+
+        var scope = Engine.HomeScope;
+        if (_homeKept is not { } kept || kept.Scope != scope) _homeKept = kept = new HomeKept { Scope = scope };
+        bool Alive() => ReferenceEquals(_engineHome, home) && !_exiting;
+        var tmdb = Engine.TmdbOn;
+        var servers = Engine.VisibleServers().Length > 0;
+        void ToSettings() => SelectPage(ShellPage.Settings);
+
+        // ---- the top: 今日趋势, else what came in last, else why there is nothing ----
+        var trendingFailed = false;
+        var trendingAsked = false;
+        void ShowTop()
+        {
+            var trending = kept.Titles.GetValueOrDefault(TmdbRow.TrendingDay) ?? [];
+            var features = trending.Where(c => !string.IsNullOrEmpty(c.BackdropPath)).Take(8).Select(c => TmdbFeature(c, "今日趋势")).ToList();
+            if (features.Count == 0)
+                features = kept.Recent.Where(o => !string.IsNullOrEmpty(o.Item.BackdropImageTag)).Take(8).Select(o => ServerFeature(o, "最近入库", named: false)).ToList();
+            if (features.Count > 0) home.Features(features);
+            else if (!tmdb) home.Welcome(servers ? null : () => { SelectPage(ShellPage.Library); EditServer(null); }, ToSettings);
+            else if (trendingFailed) home.TopNote("今日推荐", "推荐加载失败", "重试", () => _ = FillTrending());
+            else if (trendingAsked) home.TopNote("今日推荐", "暂无今日推荐", "重试", () => _ = FillTrending());
+            else home.TopWaiting();
+        }
+        async Task FillTrending()
+        {
+            trendingFailed = trendingAsked = false;
+            ShowTop();
+            try { kept.Titles[TmdbRow.TrendingDay] = await Engine.TmdbTitles(TmdbRow.TrendingDay); }
+            catch (Exception e) when (Expected(e)) { trendingFailed = true; }
+            trendingAsked = true;
+            if (Alive()) ShowTop();
+        }
+
+        async Task FillRecent()
+        {
+            void Show(IReadOnlyList<ServerItem> items)
+            {
+                if (!Alive()) return;
+                kept.Recent = items;
+                home.Row(RecentRow, new MediaRow("最近入库", MediaCardShape.Poster, items.Select(o => PosterCard(o) with { Feature = ServerFeature(o, "最近入库") }).ToList()));
+                ShowTop();
+            }
+            if (kept.Recent.Count > 0) Show(kept.Recent);
+            try { Show(await Engine.RecentlyAdded(p => { if (p.Count > 0) Show(p); })); }
+            catch (Exception e) when (Expected(e)) { } // the row keeps what it had; 继续观看 says when no server answers
+        }
+
+        async Task FillTitles(TmdbRow row, string title)
+        {
+            var id = row.ToString();
+            void Show(TmdbCard[] cards, string heading) => home.Row(id, new MediaRow(heading, MediaCardShape.Poster, cards.Select(c => TitleCard(c) with { Feature = TmdbFeature(c, title) }).ToList()));
+            var before = kept.Titles.GetValueOrDefault(row) ?? [];
+            if (before.Length > 0) Show(before, title);
+            else home.Waiting(id, title, MediaCardShape.Poster);
+            try
+            {
+                var cards = await Engine.TmdbTitles(row);
+                kept.Titles[row] = cards;
+                if (!Alive()) return;
+                if (cards.Length > 0) Show(cards, title);
+                else home.Missing(id, title, MediaCardShape.Poster, "暂无推荐内容", "重试", () => _ = FillTitles(row, title));
+            }
+            catch (Exception e) when (Expected(e))
+            {
+                if (!Alive()) return;
+                if (before.Length > 0) Show(before, title + " · 暂未刷新");
+                else home.Missing(id, title, MediaCardShape.Poster, "推荐加载失败", "重试", () => _ = FillTitles(row, title));
+            }
+        }
+
+        async Task FillPeople()
+        {
+            void Show() => home.Row(PeopleRow, new MediaRow("热门人物", MediaCardShape.Person, kept.People.Select(PersonCard).ToList()));
+            if (kept.People.Length > 0) Show();
+            else home.Waiting(PeopleRow, "热门人物", MediaCardShape.Person);
+            var failed = false;
+            try { kept.People = await Engine.PopularPeople(); }
+            catch (Exception e) when (Expected(e)) { failed = true; }
+            if (!Alive()) return;
+            if (kept.People.Length > 0) Show();
+            else home.Missing(PeopleRow, "热门人物", MediaCardShape.Person, failed ? "人物加载失败" : "暂无人物推荐", "重试", () => _ = FillPeople());
+        }
+
+        if (servers)
+        {
+            _ = FillResume(home, kept);
+            _ = FillRecent();
+        }
+        if (tmdb)
+        {
+            _ = FillTrending();
+            foreach (var (row, title) in TmdbHomeRows) _ = FillTitles(row, title);
+            _ = FillPeople();
+            home.Row(NetworkRow, new MediaRow("播出平台", MediaCardShape.Brand, VioraEngineMethods.TmdbNetworks().Select(n => new MediaCard($"network-{n.Id}", n.Name,
+                () => ShowEngineCards(n.Name, "正在播出的剧", () => Engine.NetworkTitles(n.Id))) { Picture = () => TmdbArt(n.LogoPath, "w300", 300) }).ToList()));
+        }
+        else
+        {
+            ShowTop();
+            const string note = "配置 TMDB 后显示（设置 → 接口与网络）";
+            foreach (var (row, title) in TmdbHomeRows) home.Missing(row.ToString(), title, MediaCardShape.Poster, note, "设置 TMDB", ToSettings);
+            home.Missing(PeopleRow, "热门人物", MediaCardShape.Person, note, "设置 TMDB", ToSettings);
+        }
+
+        WhenLoaded(home, () =>
+        {
+            if (Alive() && _layers.Count == 0 && _enginePage is null) home.FocusFirst(_keyboard ? FocusState.Keyboard : FocusState.Programmatic);
+        });
+    }
+
+    private static bool Expected(Exception e) => e is EngineException or InvalidOperationException or ObjectDisposedException;
+
+    private async Task FillResume(EngineHomeSurface home, HomeKept kept)
+    {
+        void Show(IReadOnlyList<ServerItem> items, bool syncing)
+        {
+            if (!ReferenceEquals(_engineHome, home) || _exiting) return;
+            kept.Resume = items;
+            home.Row(ResumeRow, new MediaRow(syncing ? "继续观看 · 同步中" : "继续观看", MediaCardShape.Landscape, items.Select(ResumeCard).ToList()));
+        }
+        if (kept.Resume.Count > 0) Show(kept.Resume, true);
+        else home.Waiting(ResumeRow, "继续观看", MediaCardShape.Landscape);
+        try { Show(await Engine.ContinueWatching(p => { if (kept.Resume.Count == 0 && p.Count > 0) Show(p, true); }), false); }
+        catch (Exception e) when (Expected(e))
+        {
+            Show(kept.Resume, false);
+            if (ReferenceEquals(_engineHome, home)) SayOnHome("服务器暂时连不上：" + EngineTrialSession.Describe(e));
+        }
+    }
+
+    /// <summary>After playing: the title moves to the front of 继续观看, once the server has heard where it stopped.</summary>
+    private async void RefreshResume()
+    {
+        if (_engineHome is null) return;
+        await Task.Delay(TimeSpan.FromSeconds(1.5));
+        if (_engineHome is { } home && _homeKept is { } kept && !_exiting) await FillResume(home, kept);
+    }
+
+    /// <summary>观看记录's card, with the title at the top of the page while it is in focus. A finished one opens at what comes next.</summary>
+    private MediaCard ResumeCard(ServerItem o) => WatchedCard(o) with
+    {
+        Open = () => { if (o.Item.UserData?.Played == true) OpenWatched(o.Item, o.ServerId); else PlayOn(o); },
+        Feature = ServerFeature(o, "继续观看"), Rest = o.Item.UserData?.Played == true ? null : () => WarmUp(o),
+    };
+
+    /// <summary>播放预加载: a title somebody stays on is likely the next one to play.</summary>
+    private async void WarmUp(ServerItem o)
+    {
+        try
+        {
+            if (Engine.Options.Preload && (await Engine.SourcesOf(o.ServerId, o.Item)).FirstOrDefault() is { } first)
+                await Engine.Preload(first, o.Item.UserData?.PositionMs ?? 0);
+        }
+        catch (Exception e) when (e is EngineException or InvalidOperationException) { Viora.WinUI.Mpv.MpvTrace.Write($"preload: {e.GetType().Name}"); }
+    }
+
+    private MediaCard PersonCard(TmdbPerson p) => new($"person-{p.Id}", p.Name, () => ShowEngineCards(p.Name, "参与的作品", () => Engine.PersonCredits(p.Id)))
+    {
+        Subtitle = p.Role, Picture = p.ProfilePath is { Length: > 0 } face ? () => TmdbArt(face, "w185", 320) : null,
+    };
+
+    /// <summary>A TMDB title only shows what it is; its page looks for it on the servers.</summary>
+    private MediaCard TitleCard(TmdbCard c) => new($"tmdb-{c.Id}", c.Title, () => Open(new EngineDetail(this, c)))
+    {
+        Subtitle = PlayerRules.PosterLine(c), Picture = c.PosterPath is { Length: > 0 } poster ? () => TmdbArt(poster, "w500", (int)HomePosterWidth) : null,
+    };
+
+    private HomeFeature TmdbFeature(TmdbCard card, string badge) =>
+        new($"tmdb-{card.Id}", card.Title, badge, card.IsTv ? "剧集" : "电影", () => Open(new EngineDetail(this, card)))
+        {
+            LatinTitle = card.OriginalTitle, Year = card.Year, Genres = card.Genres, Rating = card.Rating, Overview = card.Overview,
+            Backdrop = card.BackdropPath is { Length: > 0 } path ? () => TmdbArt(path, "w1280", (int)HomeBackdropWidth) : null,
+            Logo = () => TitleArt(card.IsTv, card.Id),
+        };
+
+    /// <param name="named">Says which server it is on.</param>
+    private HomeFeature ServerFeature(ServerItem o, string badge, bool named = true)
+    {
+        var item = o.Item;
+        var episode = item.Kind == ItemKind.Episode;
+        var kind = item.Kind switch { ItemKind.Series => "剧集", ItemKind.Episode => "单集", _ => "电影" };
+        var server = named ? Engine.ServerName(o.ServerId) : "";
+        return new HomeFeature(KeyOf(o), episode ? item.SeriesName ?? item.Name : item.Name, badge, server.Length > 0 ? $"{kind} · {server}" : kind, () => OpenOn(o))
+        {
+            LatinTitle = episode ? $"{PlayerRules.EpisodeCode(item)}  {item.Name}".Trim() : item.OriginalTitle,
+            Year = item.Year, Genres = item.Genres, Rating = item.CommunityRating is > 0 ? item.CommunityRating : null, Overview = item.Overview ?? "",
+            Play = item.Kind == ItemKind.Series ? () => OpenOn(o) : () => PlayOn(o),
+            Backdrop = () => ServerArt(o.ServerId, item, (int)HomeBackdropWidth, backdrop: true),
+            Logo = episode ? null : async () => await ServerLogo(o) ?? (Engine.TmdbOn && long.TryParse(item.TmdbId, out var tmdb) ? await TitleArt(item.Kind == ItemKind.Series, tmdb) : null),
+        };
+    }
+
+    /// <summary>A line over the home for a few seconds.</summary>
+    private void SayOnHome(string text)
+    {
+        var words = new TextBlock { Text = text, FontFamily = BodyFont, FontSize = 18, Foreground = White, TextWrapping = TextWrapping.Wrap };
+        var note = new Border
+        {
+            Child = words, Background = Brush(0xE61C1E25), CornerRadius = new CornerRadius(20), Padding = new Thickness(24, 12, 24, 12), MaxWidth = 700,
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 60), IsHitTestVisible = false,
+        };
+        Canvas.SetZIndex(note, 40);
+        _root.Children.Add(note);
+        var timer = DispatcherQueue.CreateTimer();
+        timer.Interval = TimeSpan.FromSeconds(5);
+        timer.IsRepeating = false;
+        timer.Tick += (_, _) => _root.Children.Remove(note);
+        timer.Start();
+    }
+
+    private async Task<ImageSource?> TmdbArt(string path, string size, int width) =>
+        await EngineImages.File($"tmdb|{path}|{size}", () => Task.FromResult<PlaybackRequest?>(new PlaybackRequest(Engine.TmdbImage(path, size), []))) is { } file
+            ? Bitmap(file, width) : null;
+
+    private async Task<ImageSource?> TitleArt(bool tv, long id) => await Engine.TmdbLogo(tv, id) is { } path ? await TmdbArt(path, "w500", 620) : null;
+
+    private static BitmapImage Bitmap(string path, int width) => new() { DecodePixelWidth = width, UriSource = new Uri(path) };
+
+    /// <summary>
+    /// Plays a movie or episode in the shell's player window (the stable app's player chrome),
+    /// on the shell's session: the engine opens the stream (fnOS through its local relay),
+    /// hears progress every 10 s and on close, and transcodes once when Windows can't decode.
+    /// </summary>
+    /// <param name="sourceId">This version, without asking; also set when the player goes on by itself.</param>
+    /// <param name="atMs">Goes on from here instead of the saved position (another version of the same title).</param>
+    private async Task PlayOnEngine(MediaItem item, string? sourceId = null, long? atMs = null, bool ask = true)
+    {
+        Viora.WinUI.Mpv.MpvTrace.Write("play: start");
+        var info = await Engine.Versions(item);
+        var source = info.Sources.FirstOrDefault(s => s.Id == sourceId) ?? info.Sources[0];
+        Viora.WinUI.Mpv.MpvTrace.Write($"play: {info.Sources.Length} versions");
+        if (ask && info.Sources.Length > 1 && _root.XamlRoot is { } root && Environment.GetEnvironmentVariable("VIORA_SHOTS_DIR") is not { Length: > 0 })
+        {
+            var list = new ListView { ItemsSource = info.Sources.Select(SourceCaption).ToList(), SelectedIndex = 0 };
+            var dialog = new ContentDialog { Title = "选择版本", Content = list, PrimaryButtonText = "播放", CloseButtonText = "取消", XamlRoot = root };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+            source = info.Sources[Math.Max(0, list.SelectedIndex)];
+        }
+        var playback = await Engine.Open(item, info, source);
+        if (atMs is { } at) playback = playback with { StartMs = Math.Max(0, at) };
+        Viora.WinUI.Mpv.MpvTrace.Write("play: opened");
+        var url = await Engine.PlayerUrl(playback);
+        Viora.WinUI.Mpv.MpvTrace.Write("play: address ready");
+        var subtitles = new List<Uri>();
+        foreach (var subtitle in playback.Subtitles ?? [])
+        {
+            try { subtitles.Add(new Uri(await Engine.PlayerSubtitleUrl(subtitle))); }
+            catch (Exception e) { System.Diagnostics.Debug.WriteLine($"subtitle: {e.GetType().Name}"); }
+        }
+        var current = playback;
+        async Task Report(ReportKind kind, long at, bool paused)
+        {
+            try { await Engine.Report(kind, current, at, paused); }
+            catch (Exception e) { System.Diagnostics.Debug.WriteLine($"report {kind}: {e.GetType().Name}"); }
+        }
+        _ = Report(ReportKind.Start, playback.StartMs, false);
+        if (Engine.ServerId is { } from) Engine.RememberServer(item, from);
+        OpenServerPlayer(new ServerStream(new Uri(url), PlayerRules.Title(item), playback.StartMs,
+            (at, paused) => Report(ReportKind.Progress, at, paused),
+            async at =>
+            {
+                Engine.ReleaseRelay();
+                await Report(ReportKind.Stopped, at, false);
+            },
+            async at =>
+            {
+                current = await Engine.Transcoded(current, at);
+                return new Uri(await Engine.PlayerUrl(current));
+            })
+        {
+            Subtitles = subtitles,
+            Segments = async duration => (await Engine.Segments(current, duration))
+                .Select(s => new ServerSkip(s.StartMs, s.EndMs, EngineTrialSession.SkipLabel(s.Kind))).ToList(),
+            Danmaku = async () => await Engine.Danmaku(current) is { } found ? (found.Track.Comments, found.ShiftMs) : null,
+            OnlineSubtitles = () => OnlineSubtitlesFor(current, SubtitleLanguage.Chinese),
+            Context = Engine.ServerId is not { } server ? null : new PlayerContext(item, server, source)
+            {
+                Sources = Engine.SourcesHere(item, info),
+                PlaySource = async (option, position) =>
+                {
+                    if (option.ServerId != Engine.ServerId) await Engine.SwitchTo(option.ServerId);
+                    await PlayOnEngine(option.Item, option.Source.Id, position, ask: false);
+                },
+                PlayEpisode = episode => PlayOnEngine(episode, ask: false),
+                Picture = episode => EngineImages.File(episode, HomePosterWidth),
+                Danmaku = () => Engine.Danmaku(current),
+                Segments = duration => Engine.Segments(current, duration),
+                Subtitles = language => OnlineSubtitlesFor(current, language),
+                Previews = () => Engine.PreviewsOf(server, source),
+                Chapters = () => Engine.ChaptersOf(server, item),
+                UserAgent = Engine.PlayerUserAgent,
+            },
+        });
+    }
+
+    private async Task<ServerOnlineSubtitles> OnlineSubtitlesFor(TrialPlayback playback, SubtitleLanguage language)
+    {
+        var search = await Engine.FindSubtitles(playback, language);
+        return new ServerOnlineSubtitles(search.Found.Select(f => f.Label).ToList(), search.Errors, index =>
+        {
+            var dir = System.IO.Path.Combine(EnginePlaces.DataDir, "subtitles");
+            System.IO.Directory.CreateDirectory(dir);
+            return search.Found[index].Fetch(dir);
+        }) { Denied = search.Denied };
+    }
+
+    private static string SourceCaption(uniffi.viora_engine.MediaSource source)
+    {
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(source.Name)) parts.Add(source.Name!);
+        parts.Add(source.Container.ToUpperInvariant());
+        if (source.Size is { } size) parts.Add($"{size / 1_000_000_000.0:0.0} GB");
+        return string.Join(" · ", parts);
+    }
+}
+#endif

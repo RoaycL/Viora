@@ -1,0 +1,71 @@
+{
+  "version": 1,
+  "cases": {
+    "sourceOrder": {
+      "input": {
+        "options": [
+          {"server":"A", "latencyMs":30,  "quality":1, "bitrate":1800000},
+          {"server":"B", "latencyMs":110, "quality":2, "bitrate":4200000},
+          {"server":"C", "latencyMs":190, "quality":3, "bitrate":9000000}
+        ],
+        "policies":[
+          {"order":"speed"},
+          {"order":"quality"},
+          {"order":"server", "pinned":"A", "preferred":"B"}
+        ]
+      },
+      "expected":[["B","A","C"],["C","B","A"],["B","A","C"]]
+    },
+    "resumeMs": {
+      "input":[
+        {"resume":false, "startMs":0, "fresh":{"ms":720000,"played":false}},
+        {"resume":false, "startMs":300000, "fresh":{"ms":720000,"played":false}},
+        {"resume":true, "startMs":300000, "fresh":{"ms":720000,"played":false}},
+        {"resume":true, "startMs":300000, "fresh":{"ms":0,"played":false}},
+        {"resume":true, "startMs":300000, "fresh":null},
+        {"resume":true, "startMs":300000, "carriedAtMs":1700000000000, "fresh":{"atMs":1699999999999,"ms":880000,"played":false}},
+        {"resume":true, "startMs":300000, "carriedAtMs":1700000000000, "fresh":{"atMs":1700000000000,"ms":880000,"played":false}},
+        {"resume":true, "startMs":300000, "carriedAtMs":1700000000000, "fresh":{"atMs":1700000000001,"ms":120000,"played":false}},
+        {"resume":true, "startMs":300000, "carriedAtMs":1700000000000, "fresh":{"atMs":1700000000001,"ms":0,"played":true}}
+      ],
+      "expected":[0,300000,720000,300000,300000,300000,300000,120000,0]
+    },
+    "sessionEvents": {
+      "input":[
+        ["open",1,"ep07","a",300000], ["playing",1], ["sample",1,420000], ["sample",1,0],
+        ["open",2,"ep07","b",420000], ["playing",2], ["sample",1,999000], ["ended",1,1200000],
+        ["seek",2,0], ["sample",2,0], ["stop",2], ["stop",2],
+        ["open",3,"ep08","a",0], ["playing",3], ["sample",3,12000],
+        ["ended",2,1200000], ["sample",2,600000], ["stop",3], ["ended",3,1200000],
+        ["open",4,"ep09","a",0], ["playing",4], ["ended",4,1200000], ["ended",4,1200000]
+      ],
+      "expected":{"stops":[[1,"ep07","a",420000],[2,"ep07","b",0],[3,"ep08","a",12000],[4,"ep09","a",1200000]],"advance":[4]}
+    },
+    "seekAndReport": {
+      "input":[
+        {"baseMs":6543200, "deltaMs":19, "durationMs":7200000},
+        {"baseMs":123, "deltaMs":-10000, "durationMs":7200000},
+        {"baseMs":100, "deltaMs":10000, "durationMs":850},
+        {"baseMs":12000, "deltaMs":10000, "durationMs":20000},
+        {"baseMs":1, "deltaMs":998, "durationMs":null}
+      ],
+      "expected":[
+        {"positionMs":6543219, "embyTicks":65432190000, "jellyfinTicks":65432190000, "plexTime":"6543219", "fnosTs":6543},
+        {"positionMs":0, "embyTicks":0, "jellyfinTicks":0, "plexTime":"0", "fnosTs":0},
+        {"positionMs":0, "embyTicks":0, "jellyfinTicks":0, "plexTime":"0", "fnosTs":0},
+        {"positionMs":19000, "embyTicks":190000000, "jellyfinTicks":190000000, "plexTime":"19000", "fnosTs":19},
+        {"positionMs":999, "embyTicks":9990000, "jellyfinTicks":9990000, "plexTime":"999", "fnosTs":0}
+      ]
+    },
+    "pendingStop": {
+      "input":[
+        ["put","scopeA","ep07","first",420000], ["begin","scopeA","ep07","first"],
+        ["put","scopeA","ep07","second",123000], ["put","scopeA","ep08","third",7000],
+        ["put","scopeB","ep07","fourth",68000], ["ack","scopeA","ep07","first"],
+        ["begin","scopeA","ep08","third"], ["ack","scopeA","ep08","third"],
+        ["begin","scopeA","ep07","second"], ["timeout","scopeA","ep07","second"]
+      ],
+      "expected":[["scopeA","ep07","second",123000],["scopeB","ep07","fourth",68000]]
+    }
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "servers": [],
+  "playback": {
+    "seekStepSeconds": 15,
+    "subtitlePreference": "zhHant",
+    "bufferMb": 512,
+    "autoFrameRate": false
+  }
+}

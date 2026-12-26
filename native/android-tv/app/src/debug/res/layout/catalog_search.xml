@@ -1,0 +1,35 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1"
+    android:orientation="vertical">
+    <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginBottom="16dp" android:text="@string/search_scope" android:textColor="#C7FFFFFF" />
+    <LinearLayout android:layout_width="match_parent" android:layout_height="0dp"
+        android:layout_weight="1" android:orientation="horizontal">
+        <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content"
+            android:layout_weight="2" android:layout_marginEnd="24dp" android:orientation="vertical">
+            <EditText android:id="@+id/search_query"
+                android:layout_width="match_parent" android:layout_height="52dp"
+                android:paddingStart="12dp" android:paddingEnd="12dp" android:hint="@string/search_hint"
+                android:textColor="#FFFFFF" android:textColorHint="#C7FFFFFF"
+                android:background="@drawable/home_tab" android:singleLine="true"
+                android:inputType="text|textNoSuggestions" android:imeOptions="actionSearch|flagNoExtractUi"
+                android:saveEnabled="false" android:nextFocusDown="@id/search_submit" />
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="horizontal" android:layout_marginTop="12dp">
+                <Button android:id="@+id/search_submit"
+                    android:layout_width="0dp" android:layout_height="48dp" android:layout_weight="1"
+                    android:text="@string/nav_search" android:textColor="#FFFFFF" android:background="@drawable/home_tab"
+                    android:nextFocusUp="@id/search_query" android:nextFocusRight="@id/search_clear" />
+                <Button android:id="@+id/search_clear"
+                    android:layout_width="0dp" android:layout_height="48dp" android:layout_weight="1"
+                    android:text="@string/search_clear" android:textColor="#FFFFFF" android:background="@drawable/home_tab"
+                    android:nextFocusUp="@id/search_query" android:nextFocusLeft="@id/search_submit" />
+            </LinearLayout>
+        </LinearLayout>
+        <ScrollView android:id="@+id/search_scroll" android:layout_width="0dp" android:layout_height="match_parent"
+            android:layout_weight="3" android:focusable="false">
+            <LinearLayout android:id="@+id/search_results" android:layout_width="match_parent"
+                android:layout_height="wrap_content" android:orientation="vertical" />
+        </ScrollView>
+    </LinearLayout>
+</LinearLayout>

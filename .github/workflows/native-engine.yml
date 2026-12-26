@@ -1,0 +1,438 @@
+name: Native engine
+
+on:
+  pull_request:
+    paths:
+      - 'native/windows/EngineTrial/**'
+      - 'native/windows/tests/EngineTrial/**'
+      - 'native/windows/Viora.Native.Windows.csproj'
+      - 'native/windows/App.xaml.cs'
+      - 'native/android-tv/**'
+      - 'scripts/native/build-tv-*.sh'
+      - 'native/core/**'
+      - 'native/engine/**'
+      - '.github/workflows/native-engine.yml'
+  push:
+    branches: ['claude/**']
+    paths:
+      - 'native/windows/EngineTrial/**'
+      - 'native/windows/tests/EngineTrial/**'
+      - 'native/windows/Viora.Native.Windows.csproj'
+      - 'native/windows/App.xaml.cs'
+      - 'native/android-tv/**'
+      - 'scripts/native/build-tv-*.sh'
+      - 'native/core/**'
+      - 'native/engine/**'
+      - '.github/workflows/native-engine.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-engine-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+      - name: Core tests
+        working-directory: native/core
+        run: |
+          cargo +1.100.1 fmt --all -- --check
+          cargo +1.100.1 test --locked --offline
+      - name: Engine format and tests
+        working-directory: native/engine
+        run: |
+          cargo +1.100.1 fmt --all -- --check
+          cargo +1.100.1 test --locked
+      - name: Generate Kotlin bindings
+        if: runner.os == 'Linux'
+        working-directory: native/engine
+        run: |
+          cargo +1.100.1 build --release --locked
+          cargo +1.100.1 run --locked --features bindgen --bin uniffi-bindgen -- generate \
+            --library target/release/libviora_engine.so --language kotlin --no-format --out-dir target/bindings/kotlin
+          test -s target/bindings/kotlin/uniffi/viora_engine/viora_engine.kt
+      - uses: actions/setup-dotnet@v5
+        if: runner.os == 'Linux'
+        with:
+          dotnet-version: '10.0.405'
+      - name: C# bindings smoke (loopback server)
+        if: runner.os == 'Linux'
+        env:
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          cargo +1.100.1 install --locked uniffi-bindgen-cs \
+            --git https://github.com/NordSecurity/uniffi-bindgen-cs --tag v0.12.1+v0.32.2
+          native/engine/smoke/run-csharp.sh
+      - name: Windows trial logic (loopback, no WinUI)
+        if: runner.os == 'Linux'
+        run: native/windows/tests/EngineTrial/run.sh
+
+  android-tv:
+    # Engine inside the TV app: cross-build, JVM test over a loopback server, Debug APK.
+    runs-on: ubuntu-24.04
+    # Built-in keys, as the stable release builds inject them, so CI screenshots show the
+    # TMDB rows, danmaku and online subtitles. They exist only in GitHub secrets.
+    env:
+      VIORA_TMDB_TOKEN: ${{ secrets.TMDB_TOKEN }}
+      VIORA_OPENSUBTITLES_KEY: ${{ secrets.OPENSUBTITLES_API_KEY }}
+      VIORA_DANDANPLAY_APP_ID: ${{ secrets.DANDANPLAY_APP_ID }}
+      VIORA_DANDANPLAY_APP_SECRET: ${{ secrets.DANDANPLAY_APP_SECRET }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+      - name: Cross-build Rust core and engine for ARM64, ARMv7 and x64 Android
+        run: |
+          set -e
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup target add --toolchain 1.100.1 aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          ndk="$RUNNER_TEMP/viora-ndk"
+          mkdir -p "$ndk"
+          curl --fail --location --retry 3 --connect-timeout 15 --max-time 300 \
+            --output "$ndk/ndk.zip" https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+          printf '%s  %s\n' 59c2f6dc96743b5daf5d1626684640b20a6bd2b1d85b13156b90333741bad5cc "$ndk/ndk.zip" | sha256sum --check
+          unzip -q "$ndk/ndk.zip" 'android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/*' -d "$ndk"
+          scripts/native/build-tv-rust.sh "$ndk/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64"
+          scripts/native/build-tv-engine.sh "$ndk/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64"
+      - name: TV unit tests and Debug APK
+        working-directory: native/android-tv
+        env:
+          VIORA_MAVEN_CENTRAL_MIRROR: google-cloud
+        run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest :app:assembleRelease
+      - name: Check the Release package (engine inside, network allowed, no Debug code)
+        run: |
+          python3 -B -m unittest discover -s scripts/native -p test_verify_tv_release.py
+          python3 -B scripts/native/verify_tv_release.py \
+            native/android-tv/app/build/outputs/apk/release/app-release-unsigned.apk \
+            --build-tools "$ANDROID_HOME/build-tools/36.0.0"
+      - name: Per-ABI Release packages (smaller downloads), each checked
+        working-directory: native/android-tv
+        env:
+          VIORA_MAVEN_CENTRAL_MIRROR: google-cloud
+        run: |
+          set -euo pipefail
+          out=app/build/outputs/apk/release
+          # The split build clears the output folder: keep the universal APK the later steps upload.
+          cp "$out/app-release-unsigned.apk" "$RUNNER_TEMP/universal.apk"
+          gradle --no-daemon :app:assembleRelease -Pviora.abiSplits
+          cp "$RUNNER_TEMP/universal.apk" "$out/app-release-unsigned.apk"
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            apk="app/build/outputs/apk/release/app-$abi-release-unsigned.apk"
+            python3 -B ../../scripts/native/verify_tv_release.py "$apk" --abi "$abi" --build-tools "$ANDROID_HOME/build-tools/36.0.0"
+            printf '%s: %s MB\n' "$abi" "$(( $(stat -c %s "$apk") / 1048576 ))" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          printf 'universal: %s MB\n' "$(( $(stat -c %s app/build/outputs/apk/release/app-release-unsigned.apk) / 1048576 ))" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Confirm the engine page test ran
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          report = Path('native/android-tv/app/build/test-results/testDebugUnitTest/TEST-com.viora.nativeplayer.tv.EngineBrowserTest.xml')
+          suite = ET.parse(report).getroot()
+          if suite.get('tests') != '13' or any(suite.get(k) != '0' for k in ('failures', 'errors', 'skipped')):
+              raise SystemExit(f'EngineBrowserTest did not fully pass: {suite.attrib}')
+          print('Engine page: sign-in, libraries, titles and playback start verified over the loopback server.')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viora-tv-engine-debug-apk
+          path: native/android-tv/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viora-tv-release-unsigned-apk
+          path: native/android-tv/app/build/outputs/apk/release/app-release-unsigned.apk
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viora-tv-release-unsigned-per-abi
+          path: native/android-tv/app/build/outputs/apk/release/app-*-release-unsigned.apk
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viora-tv-android-test-apk
+          path: native/android-tv/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          retention-days: 3
+      - name: Takeover package (stable app's ID and certificate, above its version codes)
+        # Built last: it reuses the release output folder. Not published anywhere.
+        working-directory: native/android-tv
+        env:
+          VIORA_MAVEN_CENTRAL_MIRROR: google-cloud
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gradle --no-daemon :app:assembleRelease -Pviora.stableIdentity
+          mkdir -p "$RUNNER_TEMP/takeover"
+          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/takeover/viora-tv-takeover.apk"
+          tag=$(gh api repos/${{ github.repository }}/releases/latest --jq .tag_name)
+          gh release download "$tag" --repo ${{ github.repository }} --pattern 'Viora-*-android.apk' --dir "$RUNNER_TEMP/stable"
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          badge() { "$bt/aapt2" dump badging "$1" | head -1; }
+          cert() { "$bt/apksigner" verify --print-certs "$1" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p'; }
+          new=$(badge "$RUNNER_TEMP/takeover/viora-tv-takeover.apk"); old=$(badge "$RUNNER_TEMP"/stable/*.apk)
+          echo "takeover: $new"; echo "stable $tag: $old"
+          code() { sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" <<<"$1"; }
+          grep -q "name='com.viora.viora'" <<<"$new"
+          test "$(code "$new")" -gt "$(code "$old")"
+          test -n "$(cert "$RUNNER_TEMP/takeover/viora-tv-takeover.apk")"
+          test "$(cert "$RUNNER_TEMP/takeover/viora-tv-takeover.apk")" = "$(cert "$RUNNER_TEMP"/stable/*.apk)"
+          cp "$RUNNER_TEMP"/stable/*.apk "$RUNNER_TEMP/takeover/stable.apk"
+          echo "Takeover package: same ID and certificate as stable $tag, higher version code." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viora-tv-takeover-apk
+          path: ${{ runner.temp }}/takeover/*.apk
+          retention-days: 7
+
+  tv-scroll:
+    # Poster wall smoothness on an x86_64 Android TV emulator. A report, not a gate:
+    # emulator frame times only compare builds, they are not a real TV box's.
+    needs: android-tv
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: viora-tv-engine-debug-apk
+          path: apk
+      - uses: actions/download-artifact@v4
+        with:
+          name: viora-tv-android-test-apk
+          path: apk
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Hold DPAD keys over 600 posters and report frame times
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          # The image the native pilot's TV emulator uses (API 34 has no x86_64 android-tv image).
+          api-level: 36
+          target: android-tv
+          arch: x86_64
+          profile: tv_1080p
+          disable-animations: false
+          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
+          script: |
+            adb install -r -g apk/app-debug.apk
+            adb install -r -g apk/app-debug-androidTest.apk
+            adb shell am instrument -w -e posterScroll run com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke | tee scroll.txt
+            grep -q 'VIORA_POSTER_SCROLL posters frames=' scroll.txt
+            grep 'VIORA_POSTER_SCROLL' scroll.txt >> "$GITHUB_STEP_SUMMARY"
+            # Screenshots of the server pages against the public Jellyfin demo (debug build only).
+            adb shell am start -n com.viora.nativeplayer.tv/.EngineTvActivity --es shots 1 --es demo https://demo.jellyfin.org/stable || true
+            for i in $(seq 1 60); do sleep 5; adb shell run-as com.viora.nativeplayer.tv cat files/shots/shots.log 2>/dev/null | grep -q -E ' done$' && break; done; true
+            mkdir -p tv-shots && (adb exec-out run-as com.viora.nativeplayer.tv tar -cf - files/shots | tar -xf - -C tv-shots) || true
+            # The player walks through its own controls, menu and panels after that.
+            for i in $(seq 1 36); do sleep 5; adb shell run-as com.viora.nativeplayer.tv cat files/shots/shots.log 2>/dev/null | grep -q -E ' player done$' && break; done; (adb exec-out run-as com.viora.nativeplayer.tv tar -cf - files/shots | tar -xf - -C tv-shots) || true
+            adb logcat -d -s VioraEngine:I AndroidRuntime:E ActivityTaskManager:I | tail -80 || true
+            cat tv-shots/files/shots/shots.log || true
+      - name: Upload TV screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: viora-tv-shots
+          path: tv-shots/files/shots
+          if-no-files-found: ignore
+
+  tv-upgrade:
+    # Upgrade from the latest stable release, with a server and its password in it, to the takeover
+    # package. Failing here means users could not upgrade, or would have to type passwords again.
+    # Not the Android TV image: that one has no root, which putting a server in place needs.
+    needs: android-tv
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: viora-tv-takeover-apk
+          path: takeover
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install stable, let it seal a password, install the takeover package over it
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
+          script: scripts/native/tv-upgrade-check.sh takeover/stable.apk takeover/viora-tv-takeover.apk
+
+  windows-trial:
+    # Media servers on the engine in the WinUI app: engine DLL + C# bindings compiled
+    # into Debug and Release (-p:VioraEngine=true), logic test, and launch checks.
+    runs-on: windows-2025
+    # Built-in keys, as the stable release builds inject them, so CI screenshots show the
+    # TMDB rows, danmaku and online subtitles. They exist only in GitHub secrets.
+    env:
+      VIORA_TMDB_TOKEN: ${{ secrets.TMDB_TOKEN }}
+      VIORA_OPENSUBTITLES_KEY: ${{ secrets.OPENSUBTITLES_API_KEY }}
+      VIORA_DANDANPLAY_APP_ID: ${{ secrets.DANDANPLAY_APP_ID }}
+      VIORA_DANDANPLAY_APP_SECRET: ${{ secrets.DANDANPLAY_APP_SECRET }}
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Select tested .NET SDK
+        run: dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+      - name: Build Rust core and engine
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml
+          cargo +1.100.1 build --locked --release --manifest-path native/engine/Cargo.toml
+      - name: Generate C# bindings
+        shell: pwsh
+        run: |
+          cargo install --locked uniffi-bindgen-cs --git https://github.com/NordSecurity/uniffi-bindgen-cs --tag v0.12.1+v0.32.2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Push-Location native/engine
+          uniffi-bindgen-cs --library target/release/viora_engine.dll --out-dir target/bindings/cs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Pop-Location
+          if (!(Test-Path native/engine/target/bindings/cs/viora_engine.cs)) { throw 'No C# bindings generated' }
+      - name: Windows trial logic over a loopback server
+        shell: pwsh
+        run: |
+          $env:PATH = "$PWD\native\engine\target\release;$env:PATH"
+          dotnet run --project native/windows/tests/EngineTrial/EngineTrialTest.csproj -p:BindingsDir="$PWD/native/engine/target/bindings/cs"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Fetch libmpv and ANGLE (the stable app's media_kit builds, checked by hash)
+        shell: pwsh
+        run: |
+          $dir = "$env:RUNNER_TEMP/mpv-download"
+          New-Item -ItemType Directory -Force $dir, "$env:RUNNER_TEMP/mpv" | Out-Null
+          $files = @(
+            @{ Url = 'https://github.com/media-kit/libmpv-win32-video-cmake/releases/download/20241021/mpv-dev-x86_64-20241021-git-0f78584.7z'; Name = 'mpv.7z'; Sha = 'e23701df0adc1fe57c8ede3ff313513b0b80519870058c2d35ff02754284a007' },
+            @{ Url = 'https://github.com/alexmercerind/flutter-windows-ANGLE-OpenGL-ES/releases/download/v1.0.1/ANGLE.7z'; Name = 'angle.7z'; Sha = 'cc5911bb15d596fd5a2b362613ad35b7093b427117269a7359054a65746a5f9a' }
+          )
+          foreach ($f in $files) {
+            Invoke-WebRequest -Uri $f.Url -OutFile "$dir/$($f.Name)"
+            $hash = (Get-FileHash "$dir/$($f.Name)" -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($hash -ne $f.Sha) { throw "$($f.Name): unexpected SHA-256 $hash" }
+            7z x -y "-o$dir/$($f.Name).d" "$dir/$($f.Name)" | Out-Null
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          Copy-Item "$dir/mpv.7z.d/libmpv-2.dll" "$env:RUNNER_TEMP/mpv/"
+          foreach ($dll in 'libEGL.dll', 'libGLESv2.dll', 'd3dcompiler_47.dll', 'libc++.dll', 'zlib.dll') {
+            Copy-Item "$dir/angle.7z.d/$dll" "$env:RUNNER_TEMP/mpv/"
+          }
+          Get-ChildItem "$env:RUNNER_TEMP/mpv"
+      - name: Build the Debug WinUI app with the engine trial
+        shell: pwsh
+        run: |
+          dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64 -r win-x64 `
+            -p:VioraEngineTrial=true `
+            -p:VioraMpvDir="$env:RUNNER_TEMP/mpv" `
+            -p:VioraEngineBindings="$PWD/native/engine/target/bindings/cs" `
+            -p:VioraEngineDll="$PWD/native/engine/target/release/viora_engine.dll" `
+            -o "$env:RUNNER_TEMP/viora-engine-trial"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Test-Path "$env:RUNNER_TEMP/viora-engine-trial/viora_engine.dll")) { throw 'viora_engine.dll was not copied next to the app' }
+          if (!(Test-Path "$env:RUNNER_TEMP/viora-engine-trial/libmpv-2.dll")) { throw 'libmpv-2.dll was not copied next to the app' }
+      - name: The app starts on a fresh computer and stays up
+        shell: pwsh
+        run: |
+          $exe = "$env:RUNNER_TEMP/viora-engine-trial/Viora.Native.Windows.exe"
+          $p = Start-Process -FilePath $exe -PassThru
+          Start-Sleep -Seconds 20
+          if ($p.HasExited) { throw "The app exited early with code $($p.ExitCode)" }
+          $p.Refresh()
+          Write-Output "App running: '$($p.MainWindowTitle)'"
+          Stop-Process -Id $p.Id -Force
+      - name: Screenshots of the server pages (public Jellyfin demo)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $shots = "$env:RUNNER_TEMP/viora-shots"
+          New-Item -ItemType Directory -Force $shots | Out-Null
+          $env:VIORA_SHOTS_DIR = $shots
+          $env:VIORA_SHOTS_JELLYFIN = 'https://demo.jellyfin.org/stable'
+          $p = Start-Process -FilePath "$env:RUNNER_TEMP/viora-engine-trial/Viora.Native.Windows.exe" -PassThru
+          if (!$p.WaitForExit(420000)) { Stop-Process -Id $p.Id -Force }
+          Get-Content "$shots/shots.log" -ErrorAction SilentlyContinue
+          Get-ChildItem $shots
+          if ($p.HasExited) { Write-Output "app exit code: $($p.ExitCode)" }
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = (Get-Date).AddMinutes(-9) } -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProviderName -in 'Application Error', '.NET Runtime', 'Windows Error Reporting' } |
+            Select-Object -First 6 | ForEach-Object { Write-Output "---- $($_.ProviderName)"; Write-Output ($_.Message -split "`n" | Select-Object -First 25) }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viora-windows-shots
+          path: ${{ runner.temp }}/viora-shots
+          retention-days: 14
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viora-windows-engine-trial
+          path: ${{ runner.temp }}/viora-engine-trial
+          retention-days: 14
+      - name: Publish the Release app with the engine
+        shell: pwsh
+        run: |
+          dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 `
+            -p:VioraEngine=true `
+            -p:VioraMpvDir="$env:RUNNER_TEMP/mpv" `
+            -p:VioraEngineBindings="$PWD/native/engine/target/bindings/cs" `
+            -p:VioraEngineDll="$PWD/native/engine/target/release/viora_engine.dll" `
+            -o "$env:RUNNER_TEMP/viora-windows-release"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($dll in 'viora_engine.dll', 'viora_core.dll', 'libmpv-2.dll', 'libEGL.dll', 'libGLESv2.dll') {
+            if (!(Test-Path "$env:RUNNER_TEMP/viora-windows-release/$dll")) { throw "$dll was not published next to the app" }
+          }
+      - name: The Release shell starts and stays up
+        shell: pwsh
+        run: |
+          # As on a PC that has the stable app: its settings file. The new app takes the server over by itself.
+          $data = "$env:LOCALAPPDATA/Viora/engine-trial"
+          Remove-Item -Recurse -Force $data -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force "$env:APPDATA/Viora/Viora" | Out-Null
+          $config = '{"servers":[{"id":"ci1","type":"jellyfin","name":"ci-from-stable","username":"ci","lines":[{"id":"l1","name":"","url":"http://127.0.0.1:9"}]}]}'
+          @{ 'flutter.viora.config.v1' = $config } | ConvertTo-Json | Set-Content -Encoding utf8 "$env:APPDATA/Viora/Viora/shared_preferences.json"
+          $p = Start-Process -FilePath "$env:RUNNER_TEMP/viora-windows-release/Viora.Native.Windows.exe" -PassThru
+          Start-Sleep -Seconds 20
+          if ($p.HasExited) { throw "The Release shell exited early with code $($p.ExitCode)" }
+          $p.Refresh()
+          Write-Output "Release shell running: '$($p.MainWindowTitle)'"
+          Stop-Process -Id $p.Id -Force
+          $p.WaitForExit()
+          $found = Get-ChildItem "$data/engine.sqlite*" | Where-Object { [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($_.FullName)).Contains('ci-from-stable') }
+          if (!$found) { throw "The stable app's server was not imported at the first start" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viora-windows-release-with-engine
+          path: ${{ runner.temp }}/viora-windows-release
+          retention-days: 14

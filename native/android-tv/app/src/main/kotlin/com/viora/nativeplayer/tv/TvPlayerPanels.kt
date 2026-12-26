@@ -1,0 +1,293 @@
+package com.viora.nativeplayer.tv
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Rect
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import uniffi.viora_engine.MediaItem
+
+/** A row of cards that keeps the focused one in the middle; only the cards near the screen exist. */
+@SuppressLint("ViewConstructor")
+private class CentredRow(context: Context, private val cell: Int, private val gap: Int) : RecyclerView(context) {
+    private val order = object : LinearLayoutManager(context, HORIZONTAL, false) {
+        override fun requestChildRectangleOnScreen(parent: RecyclerView, child: View, rect: Rect, immediate: Boolean, focusedChildVisible: Boolean) = false
+        // Stay inside the row at both ends.
+        override fun onInterceptFocusSearch(focused: View, direction: Int): View? {
+            val item = findContainingItemView(focused) ?: return null
+            val at = getPosition(item)
+            return if (direction == View.FOCUS_LEFT && at == 0 || direction == View.FOCUS_RIGHT && at == itemCount - 1) focused else null
+        }
+    }
+
+    init {
+        layoutManager = order
+        itemAnimator = null
+        clipChildren = false
+        clipToPadding = false
+        isFocusable = false
+        overScrollMode = OVER_SCROLL_NEVER
+        // The cards run on to the edge of the screen.
+        setPadding(Tv.SAFE, 12, Tv.SAFE, 0)
+        addItemDecoration(object : ItemDecoration() {
+            override fun getItemOffsets(outRect: Rect, view: View, parent: RecyclerView, state: State) { outRect.right = gap }
+        })
+    }
+
+    override fun requestChildFocus(child: View?, focused: View?) {
+        super.requestChildFocus(child, focused)
+        val item = child ?: return
+        val by = item.left + cell / 2 - width / 2
+        if (width > 0 && by != 0) if (FocusBox.animations) smoothScrollBy(by, 0, Tv.EASE, Tv.SCROLL_MS.toInt()) else scrollBy(by, 0)
+    }
+
+    /** Shows [at] in the middle and gives it the focus once it is there. */
+    fun enter(at: Int, focus: Boolean) {
+        if (at < 0) return
+        order.scrollToPositionWithOffset(at, (Tv.W - cell) / 2 - Tv.SAFE)
+        if (focus) post { findViewHolderForAdapterPosition(at)?.itemView?.let(::firstFocusable)?.requestFocus() }
+    }
+
+    fun focusAny(): Boolean = (0 until childCount).firstNotNullOfOrNull { firstFocusable(getChildAt(it)) }?.requestFocus() == true
+}
+
+private fun <T> adapter(items: List<T>, make: () -> ViewGroup, bind: (ViewGroup, T) -> Unit) = object : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+    override fun getItemCount() = items.size
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) = object : RecyclerView.ViewHolder(make()) {}
+    override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) = bind(holder.itemView as ViewGroup, items[position])
+}
+
+/** The bottom panels: a heading with tabs, a row of cards under it. */
+internal abstract class PlayPanel(context: Context, private val cell: Int, gap: Int) : LinearLayout(context) {
+    protected val tabs = OsdRow(context)
+    protected val heading = context.text(22, face = Tv.MEDIUM).apply { setShadowLayer(10f, 0f, 0f, 0x99000000.toInt()) }
+    private val row = CentredRow(context, cell, gap)
+    protected var entered = false
+    /** The panel is waiting for something to focus; it is the first to get it. */
+    var wantsFocus: () -> Boolean = { false }
+
+    init {
+        orientation = VERTICAL
+        clipChildren = false
+        clipToPadding = false
+        addView(tabs, linear(FILL, 56))
+        addView(row, linear(FILL, WRAP, top = 4, start = -Tv.SAFE, end = -Tv.SAFE))
+    }
+
+    /** Into the cards, or to the tabs while there are none. */
+    fun focusCards(): Boolean = row.focusAny() || firstFocusable(tabs)?.requestFocus() == true
+
+    protected fun <T> cards(items: List<T>, start: Int, make: () -> ViewGroup, bind: (ViewGroup, T) -> Unit) {
+        val had = row.hasFocus()
+        row.adapter = adapter(items, make, bind)
+        val focus = had || !entered && wantsFocus()
+        if (items.isEmpty()) return
+        if (focus) entered = true
+        row.post { row.enter(start.coerceIn(items.indices), focus) }
+    }
+
+    protected fun note(value: String, color: Int = Tv.TEXT3) = context.text(18, color, value = value).also { tabs.addView(it, linear(start = 20)) }
+
+    /** Tabs drawn anew keep the focus on the chosen one. */
+    protected fun tabs(had: Boolean, names: List<String>, chosen: Int, pick: (Int) -> Unit) {
+        tabs.removeAllViews()
+        tabs.addView(heading)
+        names.forEachIndexed { i, name -> tabs.addView(OsdText(context, name, i == chosen) { pick(i) }) }
+        if (had) tabs.getChildAt(chosen + 1)?.requestFocus()
+    }
+}
+
+/** 「播放资源：」: every version on every server, by resolution. */
+@SuppressLint("ViewConstructor")
+internal class SourcesPanel(
+    context: Context, private val current: PlayerSource, known: List<PlayerSource>, scope: CoroutineScope, all: Deferred<List<PlayerSource>>,
+    private val sort: (List<PlayerSource>) -> List<PlayerSource>, private val pick: (PlayerSource) -> Unit,
+) : PlayPanel(context, 340, 20) {
+    private var options = sort(known.ifEmpty { listOf(current) })
+    private var loading = true
+    private var failed = false
+    private var group = PlayerRules.resolutionGroup(current.source)
+    private val waiting: Job
+
+    init {
+        heading.text = "播放资源："
+        waiting = scope.launch {
+            try {
+                options = sort(all.await().ifEmpty { options })
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                failed = true
+            }
+            loading = false
+            draw()
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        draw()
+    }
+
+    override fun onDetachedFromWindow() {
+        waiting.cancel()
+        super.onDetachedFromWindow()
+    }
+
+    private fun isCurrent(o: PlayerSource) = o.serverId == current.serverId && o.source.id == current.source.id
+
+    private fun draw() {
+        val groups = listOf("4K", "1080P", "其他").filter { g -> options.any { PlayerRules.resolutionGroup(it.source) == g } }
+        if (group !in groups) group = groups.firstOrNull() ?: "其他"
+        tabs(tabs.hasFocus(), groups, groups.indexOf(group)) { group = groups[it]; draw() }
+        if (loading) note("正在查找各服务器上的资源…")
+        if (failed) note("查找资源失败", Tv.BAD)
+        val shown = options.filter { PlayerRules.resolutionGroup(it.source) == group }
+        cards(shown, shown.indexOfFirst(::isCurrent), { FrameLayout(context).apply { clipChildren = false; layoutParams = RecyclerView.LayoutParams(340, 180) } }) { holder, o ->
+            holder.removeAllViews()
+            holder.addView(card(o), frame(340, 160))
+        }
+    }
+
+    private fun card(o: PlayerSource) = FocusBox(context, 14f, zoom = 1.03f).apply {
+        glows = false
+        val s = o.source
+        val on = isCurrent(o)
+        contentDescription = "${PlayerRules.resolution(s)} ${PlayerRules.range(s)} ${o.serverName}${if (on) "，正在播放" else ""}"
+        addView(context.column {
+            setPadding(24, 20, 20, 18)
+            addView(context.row {
+                PlayerRules.resolution(s).takeIf { it != "未知" }?.let { addView(formatBadge(context, it, Tv.WHITE), linear(h = 30, end = 10)) }
+                addView(rangeBadge(context, PlayerRules.range(s)), linear(h = 30))
+                addView(View(context), linear(0, 1, weight = 1f))
+                addView(context.icon(if (on) Icon.CHECK_CIRCLE else Icon.RADIO_BUTTON_UNCHECKED, 26, if (on) 0xFF7BE07B.toInt() else 0x66FFFFFF))
+            }, linear(FILL, 30))
+            addView(View(context), linear(1, 0, weight = 1f))
+            addView(context.row {
+                addView(context.icon(Icon.SD_STORAGE_OUTLINED, 20, 0xB3FFFFFF.toInt()))
+                addView(context.text(20, 0xB3FFFFFF.toInt(), value = s.size?.let { String.format(java.util.Locale.ROOT, "%.2f GB", it / 1073741824.0) } ?: "—"), linear(start = 6))
+                addView(context.icon(Icon.SPEED, 20, 0xB3FFFFFF.toInt()), linear(20, 20, start = 20))
+                addView(context.text(20, 0xB3FFFFFF.toInt(), value = s.bitrate?.let { String.format(java.util.Locale.ROOT, "%.2f Mbps", it / 1e6) } ?: "—"), linear(start = 6))
+            })
+            addView(context.row {
+                addView(kindLogo(context, o.kind, 22), linear(22, 22, end = 8))
+                addView(context.text(20, value = o.serverName), linear(0, WRAP, weight = 1f))
+            }, linear(FILL, top = 10))
+        }, FILL, FILL)
+        paint = { focused -> background = Tv.round(if (focused) 0x40FFFFFF else 0x26FFFFFF, 14f, 2, if (on) 0x99FFFFFF.toInt() else 0x1AFFFFFF) }
+        onOpen = { pick(o) }
+    }
+}
+
+internal fun formatBadge(context: Context, value: String, color: Int) = context.text(17, color, Tv.BLACK, value = value).apply {
+    gravity = Gravity.CENTER
+    setPadding(8, 0, 8, 0)
+    background = Tv.round(0, 5.4f, 2, color)
+}
+
+/** 「杜比视界」 as Dolby writes it, the other kinds in a frame, SDR small and grey. */
+internal fun rangeBadge(context: Context, range: String): View = when (range) {
+    "SDR" -> context.text(17, 0x99FFFFFF.toInt(), Tv.BOLD, value = range).apply { gravity = Gravity.CENTER }
+    "杜比视界" -> context.row {
+        contentDescription = range
+        addView(context.icon(Icon.DOLBY, 24), linear(24, 24, end = 8))
+        addView(context.text(17, face = Tv.BLACK, value = "DOLBY"), linear(end = 6))
+        addView(context.text(17, face = Tv.LIGHT, value = "VISION"))
+    }
+    else -> formatBadge(context, range, Tv.RATING)
+}
+
+/** 「选集」: the season that plays, the other ones as tabs. */
+@SuppressLint("ViewConstructor")
+internal class EpisodesPanel(
+    context: Context, private val currentId: String, private var season: Int?, scope: CoroutineScope, all: Deferred<List<MediaItem>>,
+    private val images: PosterLoader, private val picture: (MediaItem) -> Pic?, private val pick: (MediaItem) -> Unit,
+) : PlayPanel(context, 320, 24) {
+    private var episodes = emptyList<MediaItem>()
+    private val waiting: Job
+
+    init {
+        heading.text = "选集"
+        tabs.addView(heading)
+        // Empty cards hold the place, so nothing jumps when the episodes arrive.
+        cards(List(6) { it }, 0, { context.column { layoutParams = RecyclerView.LayoutParams(320, 230) } }) { holder, _ ->
+            holder.removeAllViews()
+            holder.addView(View(context).apply { background = Tv.round(0x1AFFFFFF, 14f) }, linear(320, 180))
+            holder.addView(View(context).apply { background = Tv.round(0x14FFFFFF, 6f) }, linear(150, 18, top = 14))
+        }
+        entered = false
+        waiting = scope.launch {
+            try {
+                episodes = all.await()
+                season = episodes.firstOrNull { it.id == currentId }?.seasonNumber ?: season ?: PlayerRules.seasons(episodes).firstOrNull()
+                draw()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                heading.text = "获取集列表失败"
+                cards(emptyList<MediaItem>(), 0, { FrameLayout(context) }) { _, _ -> }
+            }
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        waiting.cancel()
+        super.onDetachedFromWindow()
+    }
+
+    private fun draw() {
+        val seasons = PlayerRules.seasons(episodes)
+        val now = season ?: 1
+        val list = episodes.filter { (it.seasonNumber ?: 1) == now }
+        heading.text = if (seasons.size > 1) "选集 · 共 ${list.size} 集：" else "选集 · ${PlayerRules.seasonLabel(now)} · 共 ${list.size} 集"
+        tabs(tabs.hasFocus(), if (seasons.size > 1) seasons.map(PlayerRules::seasonLabel) else emptyList(), seasons.indexOf(now)) { season = seasons[it]; draw() }
+        cards(list, list.indexOfFirst { it.id == currentId }.coerceAtLeast(0), ::EpisodeCard) { holder, e -> (holder as EpisodeCard).show(e) }
+    }
+
+    private inner class EpisodeCard : LinearLayout(context) {
+        private val still = ImageView(context).apply { scaleType = ImageView.ScaleType.CENTER_CROP; clipRound(14f) }
+        private val done = View(context).apply { setBackgroundColor(Tv.WHITE) }
+        private val rest = FrameLayout(context).apply { setBackgroundColor(0x40FFFFFF); addView(done, 0, FILL) }
+        private val now = context.tag("正在播放", Tv.INK, Tv.ACCENT, 16)
+        private val name = context.text(22)
+        private val box = FocusBox(context, 14f, zoom = 1.04f)
+        private var job: Job? = null
+
+        init {
+            orientation = VERTICAL
+            clipChildren = false
+            layoutParams = RecyclerView.LayoutParams(320, 230)
+            box.addView(still, FILL, FILL)
+            box.addView(rest, frame(FILL, 4, Gravity.BOTTOM, 12, 0, 12, 12))
+            box.addView(now, frame(left = 10, top = 10))
+            addView(box, linear(320, 180))
+            addView(name, linear(FILL, top = 10))
+        }
+
+        fun show(e: MediaItem) {
+            val on = e.id == currentId
+            val label = PlayerRules.episodeLabel(e.episodeNumber, e.name)
+            name.text = label
+            name.setTextColor(if (on) Tv.WHITE else 0xCCFFFFFF.toInt())
+            now.visibility = if (on) VISIBLE else GONE
+            val part = e.userData?.let { d -> if (d.played) 1f else e.runtimeMs?.takeIf { it > 0 && d.positionMs > 0 }?.let { d.positionMs.toFloat() / it } }
+            rest.visibility = if (part == null) GONE else VISIBLE
+            done.layoutParams = done.layoutParams.apply { width = (296 * (part ?: 0f)).toInt().coerceIn(0, 296) }
+            box.contentDescription = label
+            box.onOpen = { pick(e) }
+            job?.cancel()
+            still.setImageDrawable(Tv.placeholder(e.id))
+            job = picture(e)?.let { pic -> images.load(pic.identity, 320, 180, pic.source) { bitmap -> bitmap?.let(still::setImageBitmap) } }
+        }
+    }
+}

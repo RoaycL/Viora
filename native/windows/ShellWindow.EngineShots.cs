@@ -1,0 +1,201 @@
+#if VIORA_ENGINE && DEBUG
+using System;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices.WindowsRuntime;
+using System.Threading.Tasks;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media.Imaging;
+using uniffi.viora_engine;
+using Viora.WinUI.EngineTrial;
+using Windows.Graphics.Imaging;
+
+namespace Viora.WinUI;
+
+// CI only (Debug builds): VIORA_SHOTS_DIR=<dir> walks the server pages and saves a PNG of
+// each, to set beside the stable app's. VIORA_SHOTS_JELLYFIN=<address> signs in to a public
+// demo server (user "demo", no password) when nothing is saved. Then the window closes.
+internal sealed partial class ShellWindow
+{
+    private void StartEngineShots()
+    {
+        if (Environment.GetEnvironmentVariable("VIORA_SHOTS_DIR") is not { Length: > 0 } dir) return;
+        AppWindow.Resize(new Windows.Graphics.SizeInt32(1920, 1080));
+        _ = Run();
+
+        async Task Run()
+        {
+            var log = Path.Combine(dir, "shots.log");
+            Directory.CreateDirectory(dir);
+            void Note(string line) => File.AppendAllText(log, $"{DateTime.Now:HH:mm:ss} {line}{Environment.NewLine}");
+            Viora.WinUI.Mpv.MpvTrace.Sink = Note;
+            try
+            {
+                if (Engine.LastServer() is null)
+                {
+                    Show(ShellPage.Home);
+                    await Shot("0-first-run", 8);
+                }
+                if (Engine.LastServer() is null && Environment.GetEnvironmentVariable("VIORA_SHOTS_JELLYFIN") is { Length: > 0 } demo)
+                {
+                    await Engine.SignIn(ServerKind.Jellyfin, demo, "demo", "");
+                    Note("signed in to the demo server");
+                }
+                Show(ShellPage.Home);
+                await Shot("1-home", 15);
+                Note($"home: {_engineHome?.Describe ?? "none"}");
+                if (_engineHome is { } home)
+                {
+                    for (var i = 0; i < 2; i++) home.Navigate(Windows.System.VirtualKey.Down);
+                    await Shot("1b-home-row", 4);
+                    for (var i = 0; i < 9; i++) home.Navigate(Windows.System.VirtualKey.Down);
+                    await Shot("1c-home-end", 4);
+                    home.BackToTop(FocusState.Programmatic);
+                }
+                Note($"tmdb built in: {uniffi.viora_engine.VioraEngineMethods.TmdbBuiltinAvailable()}");
+                SelectPage(ShellPage.Library);
+                await Shot("2-library", 3);
+                var record = Engine.Servers().First();
+                var libraries = await Engine.OpenServer(record.Id) ?? [];
+                if (_enginePage is LibraryPage cards)
+                {
+                    cards.ShotMenu();
+                    await Shot("2b-library-menu", 2);
+                    cards.Dismiss();
+                    cards.ShotAsk();
+                    await Shot("2c-library-remove", 2);
+                    cards.Dismiss();
+                    PinServer(record.Id, "demo");
+                    OpenPinned(record.Id);
+                    await Shot("2f-rail-server", 6);
+                    EditPins(true);
+                    _hover = true;
+                    Layout();
+                    await Shot("2g-rail-editing", 1);
+                    EditPins(false);
+                    _hover = false;
+                    Layout();
+                    SelectPage(ShellPage.Library);
+                }
+                EditServer(null);
+                await Shot("2d-server-add", 3);
+                EngineBack();
+                EditServer(record.Id);
+                await Shot("2e-server-edit", 3);
+                EngineBack();
+                Go(new ServerPage(this, record.Id), deeper: true);
+                await Shot("3-server", 10);
+                var library = libraries.FirstOrDefault(l => l.Name.Length > 0);
+                if (library is not null)
+                {
+                    Go(new WallPage(this, record.Id, library), deeper: true);
+                    await Shot("4-library-grid", 8);
+                    var items = await Engine.Items(library.Id);
+                    if (items.FirstOrDefault() is { } item)
+                    {
+                        OpenOn(new uniffi.viora_engine.ServerItem(record.Id, item));
+                        await Shot("5-detail", 8);
+                        Note($"detail: {TopDetail?.Describe ?? "none"}");
+                        for (var i = 0; i < 2; i++) TopDetail?.View.Navigate(Windows.System.VirtualKey.Down);
+                        await Shot("5a-detail-rows", 4);
+                        for (var i = 0; i < 8; i++) TopDetail?.View.Navigate(Windows.System.VirtualKey.Down);
+                        await Shot("5a-detail-end", 4);
+                        PopLayer();
+                        try
+                        {
+                            await PlayOnEngine(item);
+                            if (_mpvPage is { } mpv)
+                            {
+                                await Task.Delay(TimeSpan.FromSeconds(25));
+                                mpv.ShotShowChrome();
+                                await Shot("5b-player", 1, mpv);
+                                Note($"player state: {mpv.ShotState}");
+                                foreach (var view in new[] { "more", "subtitles", "sources", "info", "seek", "slider" })
+                                {
+                                    mpv.ShotOpen(view);
+                                    await Shot($"5b-player-{view}", 2, mpv);
+                                }
+                                mpv.ShotOpen("slider-done");
+                                var probe = await mpv.ShotProbe(Path.Combine(dir, "5c-mpv-frame.bmp"));
+                                Note($"mpv picture: {(probe is { } p ? $"top 0x{p.Top:X8} bottom 0x{p.Bottom:X8}" : "none")}");
+                                mpv.ShotOpen("small");
+                                await Shot("5b-player-small", 2, mpv);
+                                Note($"small window: {AppWindow.Size.Width}x{AppWindow.Size.Height}");
+                                mpv.ShotOpen("small-done");
+                                Note($"online subtitles: {await mpv.ShotOnlineSubtitles()}");
+                                Note($"transcode fallback started: {mpv.ShotTranscode()}");
+                                await Task.Delay(TimeSpan.FromSeconds(20));
+                                Note($"after transcode: transcoded {mpv.ShotTranscoded}; {mpv.ShotState}");
+                                var again = await mpv.ShotProbe(Path.Combine(dir, "5d-mpv-transcoded.bmp"));
+                                Note($"transcoded picture: {(again is { } t ? $"top 0x{t.Top:X8} bottom 0x{t.Bottom:X8}" : "none")}");
+                                mpv.Close();
+                                Note($"player closed: {_mpvPage is null}; window {AppWindow.Size.Width}x{AppWindow.Size.Height}");
+                            }
+                            else if (_playerWindow is { } player)
+                            {
+                                player.AppWindow.Resize(new Windows.Graphics.SizeInt32(1920, 1080));
+                                await Shot("5b-player", 4, player.ShotRoot);
+                                await Task.Delay(TimeSpan.FromSeconds(8));
+                                Note($"player state: {player.ShotState}");
+                                player.Close();
+                            }
+                        }
+                        catch (Exception e) { Note($"player: {e.GetType().Name}: {EngineTrialSession.Describe(e)}"); }
+                    }
+                }
+                SelectPage(ShellPage.History);
+                await Shot("6-history", 6);
+                SelectPage(ShellPage.Favorites);
+                await Shot("7-favorites", 6);
+                SelectPage(ShellPage.Search);
+                await Shot("8-search-start", 3);
+                (_enginePage as SearchPage)?.Run("the");
+                await Shot("8-search", 8);
+                SelectPage(ShellPage.Downloads);
+                await Shot("8b-downloads", 3);
+                SelectPage(ShellPage.Settings);
+                await Shot("9-settings", 3);
+                if (_enginePage is SettingsPage settings)
+                {
+                    for (var i = 1; i <= SettingsPage.About; i++)
+                    {
+                        settings.Choose(i);
+                        await Shot($"9-settings-{i}", 2);
+                    }
+                    foreach (var form in new[] { "send", "receive", "webdav", "menu" })
+                    {
+                        settings.ShotOpen(form);
+                        await Shot($"9-settings-{form}", 4);
+                        settings.Dismiss();
+                    }
+                }
+                Note("done");
+            }
+            catch (Exception e)
+            {
+                Note($"failed: {e.GetType().Name}: {EngineTrialSession.Describe(e)}");
+                await Shot("failed", 1);
+            }
+            finally
+            {
+                Close();
+            }
+
+            async Task Shot(string name, int settleSeconds, UIElement? what = null)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(settleSeconds));
+                var capture = new RenderTargetBitmap();
+                await capture.RenderAsync(what ?? _root);
+                var pixels = (await capture.GetPixelsAsync()).ToArray();
+                using var stream = File.Create(Path.Combine(dir, name + ".png")).AsRandomAccessStream();
+                var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
+                encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied,
+                    (uint)capture.PixelWidth, (uint)capture.PixelHeight, 96, 96, pixels);
+                await encoder.FlushAsync();
+                Note($"{name}: {capture.PixelWidth}x{capture.PixelHeight}");
+            }
+        }
+    }
+}
+#endif

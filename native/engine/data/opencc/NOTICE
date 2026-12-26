@@ -1,0 +1,3 @@
+STCharacters.txt is from OpenCC (https://github.com/BYVoid/OpenCC, data/dictionary),
+unmodified, under the Apache License 2.0 in LICENSE. Viora uses the first
+traditional form of each simplified character for danmaku 简→繁 conversion.

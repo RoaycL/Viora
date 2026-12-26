@@ -1,0 +1,640 @@
+#if VIORA_ENGINE
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Threading.Tasks;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using uniffi.viora_engine;
+using Viora.WinUI.EngineTrial;
+using Viora.WinUI.Mpv;
+
+namespace Viora.WinUI;
+
+// 详情, over whatever page it was opened from (lib/features/detail/item_detail_page.dart and
+// lib/features/tmdb/tmdb_detail_page.dart). Pages lie on each other: a title, someone in its cast,
+// another title of theirs; Esc and the mouse's back button take the top one away.
+internal sealed partial class ShellWindow
+{
+    private sealed record Layer(FrameworkElement View, FrameworkElement Under, Control? Return, EngineDetail? Detail);
+
+    private readonly List<Layer> _layers = [];
+
+    private EngineDetail? TopDetail => _layers.LastOrDefault()?.Detail;
+
+    private void PushLayer(FrameworkElement view, EngineDetail? detail = null)
+    {
+        var under = _layers.LastOrDefault()?.View ?? _enginePage ?? _engineHome ?? (FrameworkElement)_view;
+        var focused = _root.XamlRoot is { } root && FocusManager.GetFocusedElement(root) is Control c && IsDescendant(c, under) ? c : null;
+        view.TabFocusNavigation = KeyboardNavigationMode.Cycle; // Tab stays on the top page
+        _layers.Add(new Layer(view, under, focused, detail));
+        _root.Children.Add(view);
+        under.Visibility = Visibility.Collapsed;
+    }
+
+    /// <summary>Takes the top page away and goes back to where it was opened from. False when there is none.</summary>
+    private bool PopLayer()
+    {
+        if (_layers.Count == 0) return false;
+        var top = _layers[^1];
+        if (top.Detail?.View.ClosePanel() == true) return true;
+        _layers.RemoveAt(_layers.Count - 1);
+        top.Detail?.Close();
+        top.Under.Visibility = Visibility.Visible;
+        top.Under.UpdateLayout();
+        var state = _keyboard ? FocusState.Keyboard : FocusState.Programmatic;
+        if (top.Return?.Focus(state) != true && !(top.Under is EngineRowsPage page && page.FocusLast(state))) FocusContent(state);
+        _root.Children.Remove(top.View);
+        return true;
+    }
+
+    private void ClearLayers()
+    {
+        foreach (var layer in _layers)
+        {
+            layer.Detail?.Close();
+            _root.Children.Remove(layer.View);
+        }
+        if (_layers.Count > 0) _layers[0].Under.Visibility = Visibility.Visible;
+        _layers.Clear();
+    }
+
+    private void Open(EngineDetail detail)
+    {
+        PushLayer(detail.View, detail);
+        detail.Start();
+    }
+
+    /// <summary>选集, and 继续观看's right click: the series, at this episode.</summary>
+    private async void OpenWatched(MediaItem item, string server)
+    {
+        if (item is not { Kind: ItemKind.Episode, SeriesId: { } series }) { OpenOn(new ServerItem(server, item)); return; }
+        try
+        {
+            var whole = await Engine.Item(server, series);
+            Open(new EngineDetail(this, new ServerItem(server, whole), item.SeasonNumber, item.SeasonNumber is null ? null : item.EpisodeNumber));
+        }
+        catch (Exception e) { SayOnHome(EngineTrialSession.Describe(e)); }
+    }
+
+    private async Task<ImageSource?> ServerArt(string server, MediaItem item, int width, bool backdrop = false)
+    {
+        var tag = backdrop ? item.BackdropImageTag : item.PrimaryImageTag;
+        if (string.IsNullOrEmpty(tag)) return null;
+        var path = await EngineImages.File($"{server}|{item.Id}|{(backdrop ? "backdrop" : "primary")}|{tag}|{width}", () => Engine.Picture(server, item, (uint)width, backdrop));
+        return path is null ? null : Bitmap(path, width);
+    }
+
+    /// <summary>The title as its server has it as a picture.</summary>
+    private async Task<ImageSource?> ServerLogo(ServerItem o)
+    {
+        if (o.Item.LogoImageTag is not { Length: > 0 } tag || o.Item.Kind == ItemKind.Episode) return null;
+        return await EngineImages.File($"{o.ServerId}|{o.Item.Id}|logo|{tag}", () => Engine.Logo(o.ServerId, o.Item, 640)) is { } path ? Bitmap(path, 640) : null;
+    }
+
+    /// <summary>
+    /// One open 详情: it shows what the card already knew, and each answer (the server, TMDB, the other
+    /// servers, the ratings) fills in its own part when it comes. Everything runs on the UI thread.
+    /// </summary>
+    private sealed class EngineDetail
+    {
+        private readonly ShellWindow _shell;
+        private readonly TmdbCard? _card;
+        private readonly bool _series;
+        private ServerItem? _home;
+        private MediaItem? _parent, _nextUp;
+        private TmdbDetail? _tmdb;
+        private ImageSource? _logo;
+        /// <summary>The browsed server's own; only for the name it has there (it is usually in English).</summary>
+        private ImageSource? _ownLogo;
+        private IReadOnlyList<ExternalRating> _ratings = [];
+        private bool _tmdbKnown, _nextKnown, _copiesKnown, _open = true, _busy;
+        private List<ServerItem> _copies = [];
+        /// <summary>Each copy's episodes; null when that server did not answer.</summary>
+        private readonly Dictionary<string, MediaItem[]?> _episodes = [];
+        private readonly Dictionary<int, TmdbEpisode[]?> _seasons = [];
+        private int? _season, _episode;
+        private readonly HashSet<string> _asked = [];
+        private readonly List<PlayerSource> _options = [];
+        private string? _target, _chosen;
+        private int _pending;
+
+        public EngineDetailSurface View { get; }
+
+        private EngineTrialSession Engine => _shell.Engine;
+        private MediaItem? Item => _home?.Item;
+        private bool IsEpisode => Item?.Kind == ItemKind.Episode;
+
+        public EngineDetail(ShellWindow shell, ServerItem home, int? season = null, int? episode = null)
+        {
+            (_shell, _home, _season, _episode) = (shell, home, season, episode);
+            _series = home.Item.Kind == ItemKind.Series;
+            View = new EngineDetailSurface(home.Item.Id) { Latency = shell.Engine.Latency };
+        }
+
+        public EngineDetail(ShellWindow shell, TmdbCard card)
+        {
+            (_shell, _card, _series, _nextKnown) = (shell, card, card.IsTv, true);
+            View = new EngineDetailSurface($"tmdb-{card.Id}") { Latency = shell.Engine.Latency };
+        }
+
+        public void Close() => _open = false;
+
+        public void Start()
+        {
+            ShowTop();
+            ShowSources();
+            View.Loaded += First;
+            void First(object sender, RoutedEventArgs e)
+            {
+                View.Loaded -= First;
+                View.FocusFirst(_shell._keyboard ? FocusState.Keyboard : FocusState.Programmatic);
+            }
+            _ = Load();
+        }
+
+        /// <summary>After playing: the server knows a new position.</summary>
+        public void Refresh()
+        {
+            _ = Run(LoadHome);
+            foreach (var copy in _copies) AskEpisodes(copy);
+            if (_series) return;
+            foreach (var (server, item) in _options.Select(o => (o.ServerId, o.Item)).DistinctBy(o => (o.ServerId, o.Item.Id)).ToList())
+                _ = Run(async () => Renew(server, [await Engine.Item(server, item.Id)]));
+        }
+
+        /// <summary>The versions on the page follow their item's new position.</summary>
+        private void Renew(string server, IReadOnlyList<MediaItem> items)
+        {
+            for (var i = 0; i < _options.Count; i++)
+                if (_options[i].ServerId == server && items.FirstOrDefault(e => e.Id == _options[i].Item.Id) is { } fresh) _options[i] = _options[i] with { Item = fresh };
+        }
+
+        private async Task Load()
+        {
+            var home = _home;
+            await Task.WhenAll(Run(LoadHome), Run(LoadTmdb));
+            // Other servers are asked with TMDB's ids when the library had none.
+            await Run(LoadCopies);
+            if (!_open || !ReferenceEquals(_card, null) && _tmdb is null && home is null) return;
+            await Run(async () =>
+            {
+                _ratings = _tmdb is { } t && (home is null || Item!.ImdbId is null && Item.TmdbId is not null) ? await Engine.RatingsOf(t)
+                    : Item is { } item ? await Engine.RatingsOf(item, _parent) : [];
+                ShowTop();
+            });
+        }
+
+        /// <summary>One source failing leaves the rest of the page as it is.</summary>
+        private async Task Run(Func<Task> step)
+        {
+            try { await step(); }
+            catch (Exception e) when (e is EngineException or InvalidOperationException) { MpvTrace.Write($"detail: {e.GetType().Name}"); }
+            if (_open) ShowBelow();
+        }
+
+        // ---- what the servers and TMDB say ----
+
+        private async Task LoadHome()
+        {
+            if (_home is not { } home) return;
+            _ = Run(LoadBackdrop);
+            if (_series) _ = Run(LoadNext);
+            var fresh = await Engine.Item(home.ServerId, home.Item.Id);
+            if (!_open) return;
+            _home = new ServerItem(home.ServerId, fresh);
+            ShowTop();
+            if (_ownLogo is null) _ = Run(async () =>
+            {
+                _ownLogo = await _shell.ServerLogo(_home);
+                if (_ownLogo is not null) ShowTop();
+            });
+            if (fresh is { Kind: ItemKind.Episode, SeriesId: { } series } && _parent is null) _parent = await Engine.Item(home.ServerId, series);
+        }
+
+        private async Task LoadNext()
+        {
+            try { _nextUp = await Engine.NextUp(_home!.ServerId, _home.Item.Id); }
+            finally { _nextKnown = true; }
+        }
+
+        private async Task LoadBackdrop()
+        {
+            var art = _home is { } home ? await _shell.ServerArt(home.ServerId, home.Item, (int)HomeBackdropWidth, backdrop: true) : null;
+            if (art is null && (_tmdb?.Card.BackdropPath ?? _card?.BackdropPath) is { Length: > 0 } path) art = await _shell.TmdbArt(path, "w1280", (int)HomeBackdropWidth);
+            if (art is null || !_open || _backdrop) return;
+            _backdrop = true;
+            View.Backdrop(art);
+        }
+
+        private bool _backdrop;
+
+        private async Task LoadTmdb()
+        {
+            if (_card is not null) _ = Run(LoadBackdrop);
+            try
+            {
+                var id = _card?.Id ?? (!IsEpisode && long.TryParse(Item?.TmdbId, out var known) ? known : (long?)null);
+                if (id is { } title) _tmdb = await Engine.TmdbTitle(_series, title);
+            }
+            finally { _tmdbKnown = true; }
+            if (!_open || _tmdb is not { } t) return;
+            ShowTop();
+            ShowMore(t);
+            _ = Run(LoadBackdrop);
+            if (t.LogoPath is { Length: > 0 } logo)
+                _ = Run(async () =>
+                {
+                    _logo = await _shell.TmdbArt(logo, "w500", 640);
+                    ShowTop();
+                });
+        }
+
+        private async Task LoadCopies()
+        {
+            // The browsed server answers first; the others join when they are found.
+            if (_home is { } home)
+            {
+                if (_copies.Count == 0) _copies = [IsEpisode && _parent is { } parent ? new ServerItem(home.ServerId, parent) : home];
+                foreach (var copy in _copies) AskEpisodes(copy);
+            }
+            try
+            {
+                var title = IsEpisode ? _parent : Item;
+                var tmdb = title?.TmdbId ?? _tmdb?.Card.Id.ToString(CultureInfo.InvariantCulture) ?? _card?.Id.ToString(CultureInfo.InvariantCulture);
+                if (_home is null || title is not null)
+                    _copies = [.. await Engine.CopiesOf(_home is null ? null : _copies[0].Item, _series || IsEpisode, tmdb, title?.ImdbId ?? _tmdb?.ImdbId)];
+            }
+            finally { _copiesKnown = true; }
+            if (!_open) return;
+            foreach (var copy in _copies) if (!_episodes.ContainsKey(Key(copy))) AskEpisodes(copy);
+            ShowTop();
+        }
+
+        private static string Key(ServerItem copy) => $"{copy.ServerId}/{copy.Item.Id}";
+
+        /// <summary>A series' episodes on one server.</summary>
+        private void AskEpisodes(ServerItem copy)
+        {
+            if (copy.Item.Kind != ItemKind.Series || !_asking.Add(Key(copy))) return;
+            _ = Run(async () =>
+            {
+                MediaItem[]? found = null;
+                try
+                {
+                    found = await Engine.EpisodesOf(copy);
+                    Renew(copy.ServerId, found);
+                }
+                finally
+                {
+                    _episodes[Key(copy)] = found ?? _episodes.GetValueOrDefault(Key(copy));
+                    _asking.Remove(Key(copy));
+                }
+            });
+        }
+
+        private readonly HashSet<string> _asking = [];
+
+        // ---- which episode ----
+
+        private List<MediaItem> Library => _copies.SelectMany(c => _episodes.GetValueOrDefault(Key(c)) ?? []).ToList();
+
+        private bool EpisodesKnown => _copiesKnown && _asking.Count == 0;
+
+        private (int Season, int Episode)? Begin()
+        {
+            if (_nextUp is { SeasonNumber: { } s, EpisodeNumber: { } e }) return (s, e);
+            return PlayerRules.StartEpisode(Library) is { SeasonNumber: { } season, EpisodeNumber: { } episode } ? (season, episode) : null;
+        }
+
+        private IReadOnlyList<(int Number, string Name)> AllSeasons => PlayerRules.SeasonList(_tmdb?.SeasonList ?? [], Library);
+
+        private (int Season, int Episode, IReadOnlyList<TmdbEpisode> List) Place()
+        {
+            var seasons = AllSeasons;
+            var begin = Begin();
+            var season = _season ?? begin?.Season ?? seasons.FirstOrDefault((Number: 1, Name: "")).Number;
+            if (seasons.Count > 0 && !seasons.Any(s => s.Number == season)) season = seasons[0].Number;
+            var list = PlayerRules.SeasonEpisodes(_seasons.GetValueOrDefault(season) ?? [], Library, season);
+            var episode = _episode ?? (begin?.Season == season ? begin?.Episode : null) ?? list.FirstOrDefault()?.Number ?? 1;
+            return (season, episode, list);
+        }
+
+        /// <summary>TMDB's list of the season on the screen.</summary>
+        private void AskSeason(int season)
+        {
+            if (_tmdb is not { } t || !t.SeasonList.Any(s => s.Number == season) || !_seasons.TryAdd(season, null)) return;
+            _ = Run(async () => _seasons[season] = await Engine.TmdbSeason(t.Card.Id, season));
+        }
+
+        // ---- 播放资源 ----
+
+        /// <summary>Asks every copy not asked yet for its versions of what is chosen now.</summary>
+        private void AskSources()
+        {
+            if (_series && !_nextKnown && _episode is null) return; // else the first episode is asked everywhere, then the right one
+            var place = _series ? Place() : default;
+            var target = _series ? $"S{place.Season}E{place.Episode}" : "";
+            if (target != _target)
+            {
+                (_target, _chosen, _pending) = (target, null, 0);
+                _options.Clear();
+                _asked.Clear();
+            }
+            if (IsEpisode) Ask(_home!.ServerId, Item!);
+            foreach (var copy in _copies)
+            {
+                if (copy.Item.Kind == ItemKind.Movie) { Ask(copy.ServerId, copy.Item); continue; }
+                var (season, number) = IsEpisode ? (Item!.SeasonNumber ?? 1, Item.EpisodeNumber) : (place.Season, place.Episode);
+                if (number is null || copy.Item.Kind != ItemKind.Series) continue;
+                foreach (var same in (_episodes.GetValueOrDefault(Key(copy)) ?? []).Where(e => (e.SeasonNumber ?? 1) == season && e.EpisodeNumber == number)) Ask(copy.ServerId, same);
+            }
+
+            void Ask(string server, MediaItem item)
+            {
+                if (!_asked.Add($"{server}/{item.Id}")) return;
+                _pending++;
+                _ = Run(async () =>
+                {
+                    PlayerSource[] found = [];
+                    try
+                    {
+                        // The index does not know how far a movie was watched.
+                        var fresh = item.Kind == ItemKind.Movie && server != _home?.ServerId ? await Engine.Item(server, item.Id) : item;
+                        found = await Engine.SourcesOf(server, fresh);
+                    }
+                    finally
+                    {
+                        if (_target == target)
+                        {
+                            _pending--;
+                            _options.RemoveAll(o => o.ServerId == server && o.Item.Id == item.Id);
+                            _options.AddRange(found);
+                        }
+                    }
+                });
+            }
+        }
+
+        private IReadOnlyList<PlayerSource> Options => Engine.Ranked(_options, _home?.ServerId);
+
+        private static string Key(PlayerSource o) => $"{o.ServerId}/{o.Item.Id}/{o.Source.Id}";
+
+        private PlayerSource? Chosen(IReadOnlyList<PlayerSource> options) => options.FirstOrDefault(o => Key(o) == _chosen) ?? options.FirstOrDefault();
+
+        private bool Loading => _pending > 0 || !_copiesKnown || _series && (!EpisodesKnown || !_nextKnown);
+
+        private async void Play(PlayerSource o, bool fromStart = false)
+        {
+            if (_busy) return;
+            _busy = true;
+            try
+            {
+                var at = fromStart ? 0 : PlayerRules.ResumeAt(_options, o, Engine.LastPlayedOf);
+                if (o.ServerId != Engine.ServerId) await Engine.SwitchTo(o.ServerId);
+                await _shell.PlayOnEngine(o.Item, o.Source.Id, at, ask: false);
+            }
+            catch (Exception e) { _shell.SayOnHome("播放失败：" + EngineTrialSession.Describe(e)); }
+            finally { _busy = false; }
+        }
+
+        private string? _warmed;
+
+        /// <summary>播放预加载: somebody who stays on this page for a moment is likely to press 播放.</summary>
+        private async void Warm(PlayerSource? o, long atMs)
+        {
+            if (o is null || Loading || _warmed == Key(o)) return;
+            var key = _warmed = Key(o);
+            await Task.Delay(1_500);
+            if (_open && !_busy && _warmed == key) await Engine.Preload(o, atMs);
+        }
+
+        // ---- drawing ----
+
+        private void ShowBelow()
+        {
+            if (_series)
+            {
+                var (season, episode, list) = Place();
+                AskSeason(season);
+                ShowEpisodes(season, episode, list);
+            }
+            AskSources();
+            ShowSources();
+            ShowButtons();
+        }
+
+        private void ShowTop()
+        {
+            if (!_open) return;
+            var item = Item;
+            var card = _tmdb?.Card ?? _card;
+            // A library that is not in Chinese shows TMDB's Chinese words.
+            var translate = item is not null && !IsEpisode && card is not null && !PlayerRules.Chinese(item.Name) && PlayerRules.Chinese(card.Title);
+            var title = item is null || translate ? card!.Title : item.Name;
+            var overview = item is null || !PlayerRules.Chinese(item.Overview) && PlayerRules.Chinese(card?.Overview) || string.IsNullOrWhiteSpace(item.Overview)
+                ? card?.Overview ?? item?.Overview ?? "" : item.Overview!;
+            var genres = item is null || translate ? card!.Genres : item.Genres;
+            var seasons = _series ? _tmdb?.Seasons ?? AllSeasons.Count(s => s.Number > 0) : 0;
+            var minutes = item is not null ? item.RuntimeMs : _tmdb?.RuntimeMinutes * 60_000L;
+            (_title, _overview) = (title, overview.Trim());
+            View.Say(new DetailWords(title)
+            {
+                Logo = IsEpisode ? null : title == item?.Name ? _ownLogo ?? _logo : _logo,
+                Under = IsEpisode ? item!.SeriesName is { } series ? $"{series}  {PlayerRules.EpisodeCode(item)}" : null
+                    : item is null && card!.OriginalTitle is { } original && original != title ? original : null,
+                Facts = string.Join("  •  ", new[]
+                {
+                    item is null ? _series ? "剧集" : "电影" : "", (item?.Year ?? (item is null ? card!.Year : null))?.ToString() ?? "", string.Join(" / ", genres.Take(3)),
+                    !_series && minutes is > 0 and var ms ? PlayerRules.Duration(ms) : "", seasons > 0 ? $"{seasons} 季" : "", item?.OfficialRating ?? "",
+                }.Where(s => s.Length > 0)),
+                Tagline = item is null ? _tmdb?.Tagline : null, Overview = _overview, OverviewLines = item is null ? 4 : 3,
+                RatingScope = _series ? "整剧评分" : IsEpisode ? "单集评分" : null,
+                Library = item?.CommunityRating, Tmdb = item is null ? card!.Rating : null, Ratings = _ratings,
+            });
+            ShowButtons();
+        }
+
+        private string _title = "", _overview = "";
+
+        private void ShowButtons()
+        {
+            if (!_open) return;
+            var options = Options;
+            var chosen = Chosen(options);
+            var resume = PlayerRules.ResumeAt(options, chosen, Engine.LastPlayedOf);
+            Warm(chosen, resume);
+            var episode = chosen?.Item is { } playing ? PlayerRules.EpisodeCode(playing) : null;
+            var place = _target is { Length: > 0 } t ? " " + t : "";
+            var label = chosen is null ? Loading ? "正在获取资源" : _series ? $"暂无{place} 资源" : "暂无可播放资源"
+                : resume > 0 ? $"继续{(episode is null ? "" : " " + episode)} · {PlayerRules.Clock(resume / 1000.0)}" : $"播放{(episode is null ? "" : " " + episode)}";
+            var buttons = new List<DetailButton>
+            {
+                new("play", label, chosen is not null || Loading ? PlayerIcons.PlayArrow : PlayerIcons.Block, chosen is null ? null : () => Play(chosen), Large: true),
+            };
+            if (chosen is not null && resume > 0) buttons.Add(new("restart", "从头播放", PlayerIcons.Replay, () => Play(chosen, fromStart: true)));
+            if (IsEpisode && Item!.SeriesId is not null) buttons.Add(new("series", "选集", PlayerIcons.FormatListNumbered, () => _shell.OpenWatched(Item!, _home!.ServerId)));
+            if (_overview.Length > 0) buttons.Add(new("overview", "完整简介", PlayerIcons.Subject, () => View.Overview(_title, _overview)));
+            if (Item is { } item)
+            {
+                bool favorite = item.UserData?.Favorite == true, played = item.UserData?.Played == true;
+                buttons.Add(new("favorite", favorite ? "取消收藏" : "收藏", favorite ? PlayerIcons.Favorite : PlayerIcons.FavoriteBorder,
+                    () => Mark(d => d with { Favorite = !favorite }, () => Engine.SetFavorite(_home!.ServerId, item, !favorite), favorite ? "已取消收藏" : "已收藏"), Round: true));
+                buttons.Add(new("played", played ? "标记未看" : "标记已看", played ? PlayerIcons.CheckCircle : PlayerIcons.Check,
+                    () => Mark(d => d with { Played = !played, PositionMs = 0 }, () => Engine.SetPlayed(_home!.ServerId, item, !played), played ? "已标记为未看" : "已标记为已看"), Round: true));
+            }
+            if (chosen is { Source.IsRemote: false, Item.Kind: ItemKind.Movie or ItemKind.Episode })
+            {
+                var state = Engine.DownloadOf(chosen, EnginePlaces.DownloadDir)?.State;
+                buttons.Add(new("download", state switch
+                {
+                    DownloadState.Done => "已下载（到「下载」页播放或删除）", DownloadState.Downloading => "下载中", DownloadState.Queued => "等待下载",
+                    _ => $"下载这个版本（{PlayerRules.Resolution(chosen.Source)}{(chosen.Source.Size is { } size ? " · " + PlayerRules.Size(size) : "")}）",
+                }, state switch
+                {
+                    DownloadState.Done => PlayerIcons.DownloadDone, DownloadState.Downloading or DownloadState.Queued => PlayerIcons.Downloading, _ => PlayerIcons.Download,
+                }, () => Download(chosen), Round: true));
+            }
+            if (_home is null && _copies.Count > 0)
+            {
+                var copy = _copies.FirstOrDefault(c => c.ServerId == chosen?.ServerId) ?? _copies[0];
+                buttons.Add(new("library", "媒体库详情", PlayerIcons.VideoLibraryOutlined, () => _shell.Open(new EngineDetail(_shell, copy)), Round: true));
+            }
+            // Rebuilt only when something changed: the pointer may be on a button.
+            var said = string.Join("|", buttons.Select(b => $"{b.Key} {b.Name} {b.Icon} {b.Run is null}")) + chosen?.Source.Id;
+            if (said == _said) return;
+            _said = said;
+            View.Actions(buttons);
+        }
+
+        private string? _said;
+
+        private async void Mark(Func<UserData, UserData> change, Func<Task> send, string done)
+        {
+            var before = _home!;
+            _home = before with { Item = before.Item with { UserData = change(before.Item.UserData ?? new UserData(0, false, false)) } };
+            ShowButtons();
+            try
+            {
+                await send();
+                _shell.SayOnHome(done);
+            }
+            catch (Exception e)
+            {
+                _home = before;
+                ShowButtons();
+                _shell.SayOnHome("操作失败：" + EngineTrialSession.Describe(e));
+            }
+        }
+
+        private async void Download(PlayerSource o)
+        {
+            try
+            {
+                System.IO.Directory.CreateDirectory(EnginePlaces.DownloadDir);
+                _shell.SayOnHome(await Engine.ToggleDownload(o, EnginePlaces.DownloadDir));
+            }
+            catch (Exception e) { _shell.SayOnHome("下载失败：" + EngineTrialSession.Describe(e)); }
+            ShowButtons();
+        }
+
+        private void ShowEpisodes(int season, int episode, IReadOnlyList<TmdbEpisode> list)
+        {
+            var seasons = AllSeasons;
+            var shown = $"{season}: {string.Join(", ", seasons)}";
+            if (shown != _drawnSeasons)
+            {
+                _drawnSeasons = shown;
+                View.Seasons(seasons, season, number =>
+                {
+                    (_season, _episode) = (number, null);
+                    ShowBelow();
+                });
+            }
+            if (list.Count == 0)
+            {
+                var waiting = !_tmdbKnown || !EpisodesKnown || _seasons.TryGetValue(season, out var asked) && asked is null;
+                _drawnEpisodes = null;
+                View.Episodes(null, waiting ? "正在加载剧集…" : "没有找到这一季的剧集信息");
+                return;
+            }
+            var library = _copies.SelectMany(c => (_episodes.GetValueOrDefault(Key(c)) ?? []).Select(e => new ServerItem(c.ServerId, e)))
+                .Where(e => e.Item.SeasonNumber == season && e.Item.EpisodeNumber is not null).GroupBy(e => e.Item.EpisodeNumber!.Value).ToDictionary(g => g.Key, g => g.First());
+            // A server that did not answer is not a missing episode.
+            var sure = EpisodesKnown && _copies.Count > 0 && _copies.All(c => _episodes.GetValueOrDefault(Key(c)) is not null);
+            var today = DateTime.Today;
+            var row = new MediaRow(seasons.Count == 1 ? seasons[0].Name : "", MediaCardShape.Landscape, list.Select(e =>
+            {
+                var have = library.GetValueOrDefault(e.Number);
+                DateTime? aired = DateTime.TryParseExact(e.AirDate, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day) ? day : null;
+                var upcoming = aired > today;
+                var status = string.Join(" · ", new[] { upcoming ? "未播出" : "", have is not null ? "已入库" : sure && !upcoming ? "无资源" : "" }.Where(s => s.Length > 0));
+                var on = e.Number == episode;
+                return new MediaCard($"{season}/{e.Number}", $"{e.Number}. {e.Name}", () =>
+                {
+                    if (on && Chosen(Options) is { } play) { Play(play); return; }
+                    (_season, _episode) = (season, e.Number);
+                    ShowBelow();
+                })
+                {
+                    Subtitle = string.Join(" · ", new[]
+                    {
+                        aired is { } date ? $"{(upcoming ? "预计播出 " : "")}{date:yyyy-MM-dd}" : have is null || _tmdb is not null ? "播出日期待定" : "",
+                        e.RuntimeMinutes is > 0 and var minutes ? $"{minutes} 分钟" : "",
+                    }.Where(s => s.Length > 0)),
+                    Tag = status.Length > 0 ? status : on ? "已选择" : null, Chosen = on,
+                    Progress = have?.Item.UserData is { Played: true } ? 1
+                        : have?.Item is { RuntimeMs: > 0 and var length, UserData.PositionMs: > 0 and var at } ? (double)at / length : null,
+                    Picture = () => Still($"{have?.Item.Id}/{season}/{e.Number}", have, e.StillPath),
+                };
+            }).ToList());
+            var drawn = row.Title + string.Join("\n", row.Cards.Select(c => $"{c.Key} {c.Title} {c.Subtitle} {c.Tag} {c.Chosen} {c.Progress} {library.ContainsKey(int.Parse(c.Key.Split('/')[1]))}"));
+            if (drawn == _drawnEpisodes) return;
+            _drawnEpisodes = drawn;
+            View.Episodes(row, show: $"{season}/{episode}");
+        }
+
+        private string? _drawnEpisodes, _drawnSeasons, _drawnSources;
+        private readonly Dictionary<string, Task<ImageSource?>> _stills = [];
+
+        /// <summary>Kept, so choosing another episode does not make the row blink.</summary>
+        private Task<ImageSource?> Still(string key, ServerItem? have, string? path)
+        {
+            if (!_stills.TryGetValue(key, out var still)) _stills[key] = still = Load();
+            return still;
+
+            async Task<ImageSource?> Load() => (have is null ? null : await _shell.ServerArt(have.ServerId, have.Item, 800))
+                ?? (path is { Length: > 0 } ? await _shell.TmdbArt(path, "w500", 800) : null);
+        }
+
+        private void ShowSources()
+        {
+            if (!_open) return;
+            var options = Options;
+            var empty = Engine.LastServer() is null ? "还没有添加服务器"
+                : _series ? _copies.Count == 0 ? "暂未找到资源" : $"暂未找到第 {Place().Season} 季第 {Place().Episode} 集的播放资源" : "暂未找到播放资源";
+            var chosen = Chosen(options);
+            var drawn = $"{Loading} {empty} {_target} {(chosen is null ? "" : Key(chosen))}\n{string.Join("\n", options.Select(Key))}";
+            if (drawn == _drawnSources) return;
+            _drawnSources = drawn;
+            View.Sources(options, chosen, Loading, _series ? _target : IsEpisode ? PlayerRules.EpisodeCode(Item!) : null, Loading ? null : empty, o =>
+            {
+                _chosen = Key(o);
+                ShowSources();
+                ShowButtons();
+            }, o => Play(o));
+        }
+
+        private void ShowMore(TmdbDetail t) => View.More(
+            new MediaRow("演职员", MediaCardShape.Person, t.Cast.Select(_shell.PersonCard).ToList()),
+            new MediaRow("相似推荐", MediaCardShape.Poster, t.Recommendations.Select(_shell.TitleCard).ToList()));
+
+        /// <summary>For the CI pictures.</summary>
+        public string Describe => $"{(_home is null ? "tmdb" : "library")} title, tmdb {_tmdb is not null}, logo {_logo is not null}, copies {_copies.Count}, versions {_options.Count}, loading {Loading}, ratings {_ratings.Count}, cast {_tmdb?.Cast.Length ?? 0}, similar {_tmdb?.Recommendations.Length ?? 0}"
+            + (_series ? $", seasons {AllSeasons.Count}, at {_target}, episodes {Place().List.Count}" : "");
+    }
+}
+#endif
