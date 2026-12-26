@@ -899,7 +899,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             runOnMainSync(() -> owner.bindPreviewLibrary(null));
             fixture.favoriteContinue.countDown();
             awaitTab(owner, R.string.nav_favorites);
-            awaitFavorites(owner, R.string.native_unavailable, 0, -1);
+            awaitFavorites(owner, R.string.engine_entry_hint, 0, -1);
         }
     }
 
@@ -1280,7 +1280,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
                 var status = (TextView) owner.findViewById(R.id.status);
                 var grid = (android.widget.GridView) owner.findViewById(R.id.favorites_grid);
                 if (!owner.getString(message, count).contentEquals(status.getText())) return;
-                if (message == R.string.native_unavailable) {
+                if (message == R.string.engine_entry_hint) {
                     ready.set(grid == null && owner.findViewById(R.id.favorites_refresh) == null);
                     return;
                 }
@@ -1371,7 +1371,7 @@ public final class NativePlaybackSmoke extends Instrumentation {
             awaitShell(owner, R.string.nav_history, R.id.history_first);
             runOnMainSync(() -> owner.bindPreviewLibrary(null));
             awaitTab(owner, R.string.nav_history);
-            awaitHistory(owner, R.string.native_unavailable, 0);
+            awaitHistory(owner, R.string.engine_entry_hint, 0);
         }
     }
 

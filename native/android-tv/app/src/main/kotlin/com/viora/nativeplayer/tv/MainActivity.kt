@@ -519,6 +519,7 @@ class MainActivity : ComponentActivity() {
         content.addView(serverEntry, content.indexOfChild(findViewById(R.id.home_actions)) + 1, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
         ))
+        syncServerEntry(selection)
     }
 
     /** What the media-server page does for a tab; null where the tab has no server side (or a fixture owns it). */
@@ -538,6 +539,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun syncServerEntry(page: TvShellPage) {
+        if (!::serverEntry.isInitialized) return // the first page shows before the entry is there
         val mode = engineMode(page)
         serverEntry.visibility = if (mode == null || (page == TvShellPage.LIBRARY && previewCatalogOpen)) View.GONE else View.VISIBLE
         serverEntry.setText(when (mode) {
