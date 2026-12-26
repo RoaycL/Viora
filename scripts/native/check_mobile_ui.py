@@ -13,6 +13,7 @@ def shell(*args):
 
 
 def find(label, *, click=False, rotation=None):
+    print(f"Checking {label!r} (rotation={rotation}, tap={click})", flush=True)
     deadline = time.monotonic() + 40
     while time.monotonic() < deadline:
         time.sleep(0.7)
@@ -88,8 +89,14 @@ def main():
         capture("form-landscape")
         print("Native mobile UI passed: home, downloads, settings, imported server, touch input and rotation.")
     finally:
-        shell("rm", "-f", "/data/local/tmp/viora-mobile-ui.xml")
-        shell("wm", "user-rotation", "free")
+        # Keep the first failure visible when the emulator disconnects.
+        try:
+            subprocess.run(
+                ["adb", "shell", "rm -f /data/local/tmp/viora-mobile-ui.xml && wm user-rotation free"],
+                timeout=5, check=True,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            print(f"Mobile emulator cleanup failed: {exc}", flush=True)
 
 
 if __name__ == "__main__":

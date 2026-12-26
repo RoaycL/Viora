@@ -5,10 +5,11 @@
 set -euo pipefail
 app=com.viora.viora
 prefs=/data/data/$app/shared_prefs
+trap 'echo "Upgrade check failed at line $LINENO" >&2; timeout 5 adb devices -l >&2 || true' ERR
 open() { adb shell monkey -p $app -c android.intent.category.LEANBACK_LAUNCHER 1 || adb shell monkey -p $app 1; }
 
 adb root
-adb wait-for-device
+timeout 45 adb wait-for-device
 sleep 2
 test "$(adb shell id -u | tr -d '\r')" = 0 || { echo "This emulator image has no root"; exit 1; }
 adb install -r -g "$1"
@@ -43,13 +44,14 @@ adb shell grep -c VGhpcyBpcyB0aGUgcHJlZml4 $prefs/FlutterSecureStorage.xml
 
 adb logcat -c
 adb install -r -g "$2"
-adb shell dumpsys package $app | grep -m1 versionCode
+adb shell dumpsys package $app | grep versionCode
 # Launch exactly the component advertised by the phone launcher. The takeover
 # keeps the old application ID while MainActivity lives in the native namespace.
 adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER \
     -n "$app/com.viora.nativeplayer.tv.MainActivity"
 sleep 15
-adb logcat -d -s VioraEngine:V AndroidRuntime:E ActivityTaskManager:I | grep -E 'stable|MobileActivity|EngineTvActivity|FATAL' | tee upgrade.txt || true
+timeout 45 adb logcat -d -s VioraEngine:V AndroidRuntime:E ActivityTaskManager:I \
+  | grep -E 'stable|MobileActivity|EngineTvActivity|FATAL' | tee upgrade.txt
 # One server, one password (the count of what was sealed), and none that has to be typed again.
 grep -qE 'operation=stable_import outcome=done servers=1 credentials=1 missing=0($|[[:space:]])' upgrade.txt
 if grep -qE '没能读出来|stable vault:|FATAL' upgrade.txt; then exit 1; fi

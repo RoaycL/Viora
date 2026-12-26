@@ -279,7 +279,9 @@ jobs:
           api-level: 34
           target: google_apis
           arch: x86_64
-          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
+          # The headless phone lost its ADB transport during the Flutter-to-native
+          # handoff. Use a cold boot and software GLES only, as in the local smoke test.
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader -feature -Vulkan
           script: scripts/native/tv-upgrade-check.sh takeover/stable.apk takeover/viora-tv-takeover.apk
       - name: Upload mobile upgrade screenshots
         if: always()
