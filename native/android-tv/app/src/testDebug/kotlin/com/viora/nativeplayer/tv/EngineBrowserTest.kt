@@ -553,6 +553,8 @@ class EngineBrowserTest {
                 assertTrue(runCatching { run.flush() }.exceptionOrNull() is EngineException)
             }
             assertEquals(12_345L, browser.resumeAcross(choices, choices.last()))
+            // The provider still advertises 60s. A backwards seek must not be lost on the card.
+            assertEquals(12_345L, browser.continueWatching().single { it.item.id == "m1" }.item.userData?.positionMs)
             assertEquals(0L, browser.playback(choices.first(), 0).startMs)
             assertEquals(12_345L, browser.store.pendingReports().single().positionMs)
         }
@@ -588,6 +590,8 @@ class EngineBrowserTest {
             restored.awaitReplay()
             assertTrue(warnings.single().contains("重试"))
             assertEquals(62_500L, restored.playback(restored.movie().first()).startMs)
+            assertEquals(62_500L, restored.history().resume.single().item.userData?.positionMs)
+            assertEquals(62_500L, restored.continueWatching().single { it.item.id == "m1" }.item.userData?.positionMs)
             assertEquals(62_500L, restored.store.pendingReports().single().positionMs)
         }
     }

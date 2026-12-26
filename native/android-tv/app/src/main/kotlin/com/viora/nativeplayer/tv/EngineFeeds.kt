@@ -35,6 +35,7 @@ import uniffi.viora_engine.TmdbClient
 import uniffi.viora_engine.TmdbDetail
 import uniffi.viora_engine.TmdbEpisode
 import uniffi.viora_engine.TmdbPersonPage
+import uniffi.viora_engine.UserData
 import uniffi.viora_engine.groupTitles
 import uniffi.viora_engine.tmdbEnabled
 
@@ -67,7 +68,7 @@ private const val RECENT_LIMIT = 10
  * show while the slower ones answer.
  */
 private suspend fun EngineBrowser.everywhere(
-    read: suspend (ServerAccount) -> List<MediaItem>, partial: (suspend (ServerFeed) -> Unit)? = null,
+    read: suspend (String, ServerAccount) -> List<MediaItem>, partial: (suspend (ServerFeed) -> Unit)? = null,
 ): ServerFeed = coroutineScope {
     val records = visibleServers().filter { it.aggregate }
     val items = ConcurrentHashMap<String, List<MediaItem>>()
@@ -78,7 +79,7 @@ private suspend fun EngineBrowser.everywhere(
         val account = withTimeoutOrNull(SIDE_TIMEOUT_MS) { open(record.id) }
         val found = account?.let {
             try {
-                withTimeoutOrNull(SIDE_TIMEOUT_MS * 2) { read(it) }
+                withTimeoutOrNull(SIDE_TIMEOUT_MS * 2) { read(record.id, it) }
             } catch (_: EngineException.Unsupported) {
                 emptyList() // Plex has no favorites
             } catch (e: EngineException) {
@@ -101,13 +102,26 @@ private suspend fun EngineBrowser.everywhere(
 /** When a title was last watched: what its server says, else this device's own note. 0 when unknown. */
 internal fun EngineBrowser.lastPlayedOf(o: ServerItem): Long = o.item.userData?.lastPlayedMs ?: store.lastPlayed(scopeOf(o.serverId), o.item.id) ?: 0L
 
-private suspend fun readHistory(account: ServerAccount): List<MediaItem> = coroutineScope {
+private suspend fun EngineBrowser.readHistory(id: String, account: ServerAccount): List<MediaItem> = withContext(Dispatchers.IO) {
+    val scope = scopeOf(id)
     val resume = async { account.resume(HISTORY_LIMIT) }
-    account.recentlyPlayed(HISTORY_LIMIT).let { resume.await() + it }
+    val played = account.recentlyPlayed(HISTORY_LIMIT)
+    val entries = (resume.await() + played).distinctBy { it.id }
+    requireOwner(id, scope, account)
+    // A resume list can lag a stop or an interrupted play. Use the same account-scoped
+    // Rust decision as Play, including backwards seeks and newer remote completions.
+    entries.map { item ->
+        val remote = item.userData
+        val position = store.resumePosition(scope, item.id, remote)
+        val displayed = remote?.takeUnless { it.played }?.positionMs ?: 0L
+        if (position == displayed) return@map item
+        val at = store.lastPlayed(scope, item.id) ?: remote?.lastPlayedMs
+        item.copy(userData = UserData(position, false, remote?.favorite == true, at))
+    }
 }
 
 private suspend fun EngineBrowser.newest(feed: ServerFeed): List<ServerItem> = withContext(Dispatchers.IO) {
-    feed.items.distinctBy { it.serverId to it.item.id }.map { it to lastPlayedOf(it) }.sortedByDescending { it.second }.map { it.first }
+    feed.items.map { it to lastPlayedOf(it) }.sortedByDescending { it.second }.map { it.first }
 }
 
 /** 继续观看: what was begun and what was finished on any server, newest first, one card a series. */
@@ -132,7 +146,7 @@ internal suspend fun EngineBrowser.recentlyAdded(partial: suspend (List<ServerIt
 
 /** Movies and series marked as favorites anywhere; the same title on several servers is one. */
 internal suspend fun EngineBrowser.favorites(partial: (suspend (List<AggregatedTitle>) -> Unit)? = null): Pair<List<AggregatedTitle>, List<String>> {
-    val feed = everywhere({ it.favorites() }, partial?.let { show -> { show(groupTitles(it.items)) } })
+    val feed = everywhere({ _, account -> account.favorites() }, partial?.let { show -> { show(groupTitles(it.items)) } })
     return groupTitles(feed.items) to feed.missed
 }
 
