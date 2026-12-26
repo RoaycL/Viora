@@ -107,6 +107,7 @@ internal class EngineBrowser(
     val deviceName: String,
     /** Passwords, session tokens and WebDAV / danmaku secrets; the Keystore on a device. */
     internal val secrets: SecretVault = MemoryVault(),
+    private val handheld: Boolean = false,
     internal val playbackWarning: (String) -> Unit = {},
 ) : AutoCloseable {
     data class Saved(val kind: ServerKind, val address: String, val username: String)
@@ -135,11 +136,11 @@ internal class EngineBrowser(
 
     internal val store = Store.open(storePath)
     internal val identity = ClientIdentity(
-        clientName = "Viora TV",
+        clientName = if (handheld) "Viora Android" else "Viora TV",
         deviceName = deviceName,
         installId = store.deviceId(),
         appVersion = appVersion,
-        userAgent = "Viora/$appVersion (Android TV)",
+        userAgent = if (handheld) "Viora/$appVersion (Android)" else "Viora/$appVersion (Android TV)",
     )
     /** Proxy, UA, TMDB, subtitles, ratings, kids mode: the stable app's settings, kept in the engine. */
     val settings = EngineSettings(store, secrets, store.deviceId()).also { it.applyParental() }
@@ -292,6 +293,7 @@ internal class EngineBrowser(
         var text = "已从旧版导入：" + parts.joinToString("，")
         // Some have no password at all (Plex, or an account without one): being signed in is enough.
         val missing = (wanting - signedIn).size
+        Log.i("VioraEngine", "operation=stable_import outcome=done servers=${summary.serversAdded} credentials=$moved missing=$missing")
         if (missing > 0) text += "。$missing 台服务器的密码没能读出来，登录时再输一次"
         return text
     }
@@ -301,7 +303,7 @@ internal class EngineBrowser(
 
     /** What this device would send: [sections] with their keys and passwords. */
     internal fun payload(sections: List<SyncSection> = SyncSection.entries): String =
-        syncBuildPayload(store, sections, syncSecrets(), "Android TV · ${options.deviceName.ifEmpty { deviceName }}")
+        syncBuildPayload(store, sections, syncSecrets(), "${if (handheld) "Android" else "Android TV"} · ${options.deviceName.ifEmpty { deviceName }}")
 
     internal val host = object : SyncHost {
         override fun payload(): String = this@EngineBrowser.payload()

@@ -819,6 +819,7 @@ internal class SettingsPage(app: EngineTvActivity) : TvPage(app) {
     // ---- 界面与窗口 ----
 
     private fun display() {
+        entry("界面模式", "自动识别、电视或手机 / 平板", action = "切换") { app.chooseUiMode() }
         val lite = browser.local(LITE, true)
         toggle("流畅优先", lite, if (lite) "已开启：关掉背景淡入淡出，弹幕每秒 30 帧，2GB 内存的电视盒子也流畅"
             else "已关闭：显示完整的动画效果（适合性能好的电视盒子）。卡顿时请重新打开", redraw = true) {

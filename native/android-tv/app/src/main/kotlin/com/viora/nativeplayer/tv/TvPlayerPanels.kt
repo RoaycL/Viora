@@ -7,6 +7,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -19,7 +20,7 @@ import uniffi.viora_engine.MediaItem
 
 /** A row of cards that keeps the focused one in the middle; only the cards near the screen exist. */
 @SuppressLint("ViewConstructor")
-private class CentredRow(context: Context, private val cell: Int, private val gap: Int) : RecyclerView(context) {
+private class CentredRow(context: Context, private val cell: Int, private val gap: Int, margin: Int) : RecyclerView(context) {
     private val order = object : LinearLayoutManager(context, HORIZONTAL, false) {
         override fun requestChildRectangleOnScreen(parent: RecyclerView, child: View, rect: Rect, immediate: Boolean, focusedChildVisible: Boolean) = false
         // Stay inside the row at both ends.
@@ -38,7 +39,7 @@ private class CentredRow(context: Context, private val cell: Int, private val ga
         isFocusable = false
         overScrollMode = OVER_SCROLL_NEVER
         // The cards run on to the edge of the screen.
-        setPadding(Tv.SAFE, 12, Tv.SAFE, 0)
+        setPadding(margin, 12, margin, 0)
         addItemDecoration(object : ItemDecoration() {
             override fun getItemOffsets(outRect: Rect, view: View, parent: RecyclerView, state: State) { outRect.right = gap }
         })
@@ -54,7 +55,7 @@ private class CentredRow(context: Context, private val cell: Int, private val ga
     /** Shows [at] in the middle and gives it the focus once it is there. */
     fun enter(at: Int, focus: Boolean) {
         if (at < 0) return
-        order.scrollToPositionWithOffset(at, (Tv.W - cell) / 2 - Tv.SAFE)
+        order.scrollToPositionWithOffset(at, ((width.takeIf { it > 0 } ?: Tv.W) - cell) / 2 - paddingLeft)
         if (focus) post { findViewHolderForAdapterPosition(at)?.itemView?.let(::firstFocusable)?.requestFocus() }
     }
 
@@ -71,7 +72,9 @@ private fun <T> adapter(items: List<T>, make: () -> ViewGroup, bind: (ViewGroup,
 internal abstract class PlayPanel(context: Context, private val cell: Int, gap: Int) : LinearLayout(context) {
     protected val tabs = OsdRow(context)
     protected val heading = context.text(22, face = Tv.MEDIUM).apply { setShadowLayer(10f, 0f, 0f, 0x99000000.toInt()) }
-    private val row = CentredRow(context, cell, gap)
+    private val touch = (context as? EnginePlayerActivity)?.stage?.touchPlayer == true
+    private val edge = if (touch) 36 else Tv.SAFE
+    private val row = CentredRow(context, cell, gap, edge)
     protected var entered = false
     /** The panel is waiting for something to focus; it is the first to get it. */
     var wantsFocus: () -> Boolean = { false }
@@ -80,8 +83,12 @@ internal abstract class PlayPanel(context: Context, private val cell: Int, gap: 
         orientation = VERTICAL
         clipChildren = false
         clipToPadding = false
-        addView(tabs, linear(FILL, 56))
-        addView(row, linear(FILL, WRAP, top = 4, start = -Tv.SAFE, end = -Tv.SAFE))
+        if (touch) addView(HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(tabs)
+        }, linear(FILL, 96))
+        else addView(tabs, linear(FILL, 56))
+        addView(row, linear(FILL, WRAP, top = 4, start = -edge, end = -edge))
     }
 
     /** Into the cards, or to the tabs while there are none. */
@@ -102,7 +109,7 @@ internal abstract class PlayPanel(context: Context, private val cell: Int, gap: 
     protected fun tabs(had: Boolean, names: List<String>, chosen: Int, pick: (Int) -> Unit) {
         tabs.removeAllViews()
         tabs.addView(heading)
-        names.forEachIndexed { i, name -> tabs.addView(OsdText(context, name, i == chosen) { pick(i) }) }
+        names.forEachIndexed { i, name -> tabs.addView(OsdText(context, name, i == chosen, touch) { pick(i) }) }
         if (had) tabs.getChildAt(chosen + 1)?.requestFocus()
     }
 }

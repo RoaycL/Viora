@@ -281,6 +281,14 @@ jobs:
           arch: x86_64
           emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
           script: scripts/native/tv-upgrade-check.sh takeover/stable.apk takeover/viora-tv-takeover.apk
+      - name: Upload mobile upgrade screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: viora-mobile-shots
+          path: mobile-shots
+          if-no-files-found: ignore
+          retention-days: 7
 
   windows-trial:
     # Media servers on the engine in the WinUI app: engine DLL + C# bindings compiled

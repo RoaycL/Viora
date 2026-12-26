@@ -44,10 +44,11 @@ adb shell grep -c VGhpcyBpcyB0aGUgcHJlZml4 $prefs/FlutterSecureStorage.xml
 adb logcat -c
 adb install -r -g "$2"
 adb shell dumpsys package $app | grep -m1 versionCode
-open
+adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$app"
 sleep 15
-adb logcat -d -s VioraEngine:V AndroidRuntime:E ActivityTaskManager:I | grep -E 'stable|EngineTvActivity|FATAL' | tee upgrade.txt || true
+adb logcat -d -s VioraEngine:V AndroidRuntime:E ActivityTaskManager:I | grep -E 'stable|MobileActivity|EngineTvActivity|FATAL' | tee upgrade.txt || true
 # One server, one password (the count of what was sealed), and none that has to be typed again.
-grep -q 'stable import: .*服务器 1 台.*，1 个密码' upgrade.txt
+grep -qE 'operation=stable_import outcome=done servers=1 credentials=1 missing=0($|[[:space:]])' upgrade.txt
 if grep -qE '没能读出来|stable vault:|FATAL' upgrade.txt; then exit 1; fi
 echo "Upgrade over the stable release: the server and its password came along." | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+python3 -B scripts/native/check_mobile_ui.py

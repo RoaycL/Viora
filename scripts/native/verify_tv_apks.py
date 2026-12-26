@@ -65,7 +65,7 @@ def verify_signature(apk: Path, tools: Path, expected: frozenset[str]) -> tuple[
     return fingerprints, debug_cert
 
 
-def inspect_manifest(apk: Path, tools: Path) -> tuple[int, bool]:
+def inspect_manifest(apk: Path, tools: Path, *, installed: bool = False) -> tuple[int, bool]:
     badging = sdk("aapt2 dump badging", tools / ("aapt2.exe" if os.name == "nt" else "aapt2"),
                   "dump", "badging", apk)
     lines = [line.strip() for line in badging.splitlines()]
@@ -74,11 +74,15 @@ def inspect_manifest(apk: Path, tools: Path) -> tuple[int, bool]:
     if len(packages) != 1 or not package or " split=" in packages[0]:
         raise ValueError("Expected one standalone APK with a package name and version code.")
     version = preview_version(package[1], int(package[2]))
-    if ("uses-feature: name='android.software.leanback'" not in lines
-            or not any(line.startswith(f"leanback-launchable-activity: name='{PREVIEW_APPLICATION_ID}.MainActivity'")
-                       for line in lines)
-            or any(line.startswith("launchable-activity:") for line in lines)):
-        raise ValueError("Expected the preview's Leanback-only TV launcher.")
+    launcher = f"{PREVIEW_APPLICATION_ID}.MainActivity"
+    tv = re.findall(r"^leanback-launchable-activity: name='([^']+)'", badging, re.M)
+    phone = re.findall(r"^launchable-activity: name='([^']+)'", badging, re.M)
+    required = "uses-feature: name='android.software.leanback'" in lines
+    optional = "uses-feature-not-required: name='android.software.leanback'" in lines
+    # Prior previews only exposed Leanback. A new package must serve both device profiles.
+    legacy = installed and required and not optional and not phone
+    if tv != [launcher] or not (legacy or (optional and not required and phone == [launcher])):
+        raise ValueError("Expected MainActivity as both phone and TV launcher with optional Leanback.")
     debuggable = "application-debuggable" in lines
     return version, debuggable
 
@@ -96,7 +100,7 @@ def inspect_apk(path: Path, tools: Path, expected: frozenset[str], *, candidate:
                 copy.write(block)
 
         fingerprints, debug_cert = verify_signature(apk, tools, expected)
-        version, debuggable = inspect_manifest(apk, tools)
+        version, debuggable = inspect_manifest(apk, tools, installed=not candidate)
         if (debuggable or debug_cert) and not allow_debug:
             raise ValueError("Debug APK rejected. Use --allow-debug for local tests only.")
         errors = check_artifact(apk, "android-tv", "", require_rust=candidate)

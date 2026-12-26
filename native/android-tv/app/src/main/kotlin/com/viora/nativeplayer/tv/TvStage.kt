@@ -27,7 +27,7 @@ internal class MenuItem(
  * menus from the right edge, dialogs in the middle and the short notes at the bottom
  * (lib/ui/panels). While something lies on top, the page under it can't take the focus.
  */
-internal class Stage(val activity: Activity) {
+internal class Stage(val activity: Activity, val touchPlayer: Boolean = false) {
     private class Layer(val view: View, val back: View?, val onBack: (() -> Boolean)?, val onClosed: (() -> Unit)?, val barrier: View, val leave: (View) -> Unit)
 
     val root = FrameLayout(activity).apply { setBackgroundColor(Tv.BG) }
@@ -50,16 +50,26 @@ internal class Stage(val activity: Activity) {
     init {
         root.addView(canvas, frame(Tv.W, Tv.H))
         root.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
-            val k = minOf(v.width / Tv.W.toFloat(), v.height / Tv.H.toFloat())
+            val w = v.width - v.paddingLeft - v.paddingRight
+            val h = v.height - v.paddingTop - v.paddingBottom
+            if (w <= 0 || h <= 0) return@addOnLayoutChangeListener
+            // Touch controls fill the whole window, including wide phones and portrait tablets.
+            val k = if (touchPlayer) minOf(v.resources.displayMetrics.density / 2f, w / 960f, h / 620f)
+                else minOf(w / Tv.W.toFloat(), h / Tv.H.toFloat())
+            if (touchPlayer) {
+                val width = (w / k).toInt()
+                val height = (h / k).toInt()
+                if (canvas.layoutParams.width != width || canvas.layoutParams.height != height) canvas.layoutParams = frame(width, height)
+            }
             canvas.pivotX = 0f
             canvas.pivotY = 0f
             canvas.scaleX = k
             canvas.scaleY = k
-            canvas.translationX = (v.width - Tv.W * k) / 2
-            canvas.translationY = (v.height - Tv.H * k) / 2
+            canvas.translationX = (w - canvas.layoutParams.width * k) / 2
+            canvas.translationY = (h - canvas.layoutParams.height * k) / 2
         }
-        canvas.addView(pages, frame(Tv.W, Tv.H))
-        canvas.addView(over, frame(Tv.W, Tv.H))
+        canvas.addView(pages, frame(FILL, FILL))
+        canvas.addView(over, frame(FILL, FILL))
         canvas.addView(note, frame(gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, bottom = 72))
     }
 
@@ -74,7 +84,10 @@ internal class Stage(val activity: Activity) {
     fun open(view: View, params: FrameLayout.LayoutParams, barrier: Int, enter: (View) -> Unit = ::fadeIn, leave: (View) -> Unit = {},
         onBack: (() -> Boolean)? = null, onClosed: (() -> Unit)? = null, focus: () -> View? = { firstFocusable(view) }) {
         val before = activity.currentFocus
-        val shade = View(activity).apply { setBackgroundColor(barrier) }
+        val shade = View(activity).apply {
+            setBackgroundColor(barrier)
+            if (touchPlayer) setOnClickListener { back() }
+        }
         over.addView(shade, FILL, FILL)
         over.addView(view, params)
         layers += Layer(view, before, onBack, onClosed, shade, leave)

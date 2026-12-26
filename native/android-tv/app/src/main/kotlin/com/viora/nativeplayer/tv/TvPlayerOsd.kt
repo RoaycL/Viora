@@ -56,6 +56,12 @@ internal class OsdIcon(context: Context, icon: Icon?, name: String, size: Int = 
         contentDescription = if (on) "弹幕设置（弹幕：开）" else "弹幕设置（弹幕：关）"
         (glyph as? DanmakuGlyph)?.on = on
     }
+
+    fun enlarge() {
+        layoutParams = linear(96, 96, start = 2, end = 2)
+        glyph.scaleX = 1.32f
+        glyph.scaleY = 1.32f
+    }
 }
 
 /** 「弹」 in a ring, crossed out while there is none. */
@@ -87,13 +93,14 @@ private class DanmakuGlyph(context: Context) : View(context) {
 }
 
 /** 文字按钮: 4K, 选集, 倍速, and the group tabs of a panel. */
-internal class OsdText(context: Context, label: String, private val chosen: Boolean = false, onPress: () -> Unit) : FocusBox(context, 10f, zoom = 1.04f, ring = false) {
-    private val words = context.text(26, face = Tv.MEDIUM, value = label)
+internal class OsdText(context: Context, label: String, private val chosen: Boolean = false, touch: Boolean = false, onPress: () -> Unit) : FocusBox(context, 10f, zoom = 1.04f, ring = false) {
+    private val words = context.text(if (touch) 30 else 26, face = Tv.MEDIUM, value = label)
 
     init {
         glows = false
         contentDescription = label
         layoutParams = linear(start = 8)
+        if (touch) words.apply { gravity = Gravity.CENTER; minimumHeight = 96; minimumWidth = 96 }
         words.setPadding(22, 12, 22, 12)
         addView(words)
         onOpen = onPress
@@ -126,7 +133,7 @@ internal class OsdRow(context: Context) : LinearLayout(context) {
     }
 }
 
-/** 进度条: played, buffered and where 片头 / 片尾 begin and end. Only shows; ← → on the picture seek. */
+/** Played, buffered and where 片头 / 片尾 begin and end. Touch devices also allow scrubbing. */
 private class SeekLine(context: Context) : View(context) {
     private var at = 0f
     private var ahead = 0f
@@ -159,6 +166,7 @@ private class SeekLine(context: Context) : View(context) {
         bar(canvas, 1f, 0x33FFFFFF)
         bar(canvas, ahead, 0x59FFFFFF)
         bar(canvas, at, Tv.WHITE)
+        if (isClickable) canvas.drawCircle(width * at, height / 2f, 12f, brush)
         brush.color = Tv.INK
         for (m in marks) canvas.drawRect(width * m - 1.5f, height / 2f - 3, width * m + 1.5f, height / 2f + 3, brush)
     }
@@ -169,7 +177,7 @@ private class SeekLine(context: Context) : View(context) {
  * There is no glass under the bottom ones: the user does not want it, it is in the way of the subtitles.
  */
 @SuppressLint("ViewConstructor")
-internal class PlayerOsd(context: Context, private val on: Actions) : FrameLayout(context) {
+internal class PlayerOsd(context: Context, private val on: Actions, private val touch: Boolean) : FrameLayout(context) {
     interface Actions {
         fun danmakuMenu(from: View)
         fun danmakuToggle()
@@ -181,6 +189,7 @@ internal class PlayerOsd(context: Context, private val on: Actions) : FrameLayou
         fun next()
         fun sources()
         fun episodes()
+        fun backButton()
     }
 
     private val title = context.text(32, face = Tv.MEDIUM).onPicture(12f)
@@ -189,15 +198,16 @@ internal class PlayerOsd(context: Context, private val on: Actions) : FrameLayou
     private val position = context.text(24, face = Tv.MEDIUM, value = "00:00").onPicture().even()
     private val duration = context.text(24, face = Tv.MEDIUM, value = "00:00").onPicture().even().apply { gravity = Gravity.END }
     private val line = SeekLine(context)
+    val seekBar: View get() = line
     val danmaku: OsdIcon = OsdIcon(context, null, "弹幕设置") { on.danmakuMenu(danmaku) }.apply { onMenu = { on.danmakuToggle() } }
     private val audio: OsdIcon = OsdIcon(context, Icon.GRAPHIC_EQ, "音轨", iconSize = 32) { on.audioMenu(audio) }
     val subtitle: OsdIcon = OsdIcon(context, Icon.SUBTITLES_OUTLINED, "字幕", iconSize = 30) { on.subtitleMenu(subtitle) }
     private val more: OsdIcon = OsdIcon(context, Icon.MORE_HORIZ, "更多", iconSize = 34) { on.moreMenu(more) }
     val play = OsdIcon(context, Icon.PAUSE, "暂停", 76, 50) { on.playPause() }
     private val next = OsdIcon(context, Icon.SKIP_NEXT, "下一集", iconSize = 40) { on.next() }
-    private val quality = OsdText(context, "资源") { on.sources() }
-    private val episodes = OsdText(context, "选集") { on.episodes() }
-    private val rate: OsdText = OsdText(context, "倍速") { on.rateMenu(rate) }
+    private val quality = OsdText(context, "资源", touch = touch) { on.sources() }
+    private val episodes = OsdText(context, "选集", touch = touch) { on.episodes() }
+    private val rate: OsdText = OsdText(context, "倍速", touch = touch) { on.rateMenu(rate) }
     private val tools = OsdRow(context)
     private val buttons = OsdRow(context)
     private val below = FrameLayout(context).apply { clipChildren = false; clipToPadding = false }
@@ -213,29 +223,44 @@ internal class PlayerOsd(context: Context, private val on: Actions) : FrameLayou
         setWillNotDraw(false)
         clipChildren = false
         clipToPadding = false
+        val edge = if (touch) 36 else Tv.SAFE
+        val barHeight = if (touch) 92 else 44
+        val buttonHeight = if (touch) 96 else 76
+        if (touch) {
+            for (button in listOf(danmaku, audio, subtitle, more, play, next)) button.enlarge()
+            line.isClickable = true
+            line.contentDescription = "拖动播放进度"
+        }
         for (v in listOf(danmaku, audio, subtitle, more)) tools.addView(v)
         addView(context.row {
+            if (touch) addView(OsdIcon(context, Icon.ARROW_BACK, "返回", 96, 44) { on.backButton() })
             addView(title, linear(0, WRAP, weight = 1f))
             addView(status, linear(start = 24))
             addView(tools, linear(start = 24))
             addView(clock, linear(start = 20))
-        }, frame(FILL, WRAP, Gravity.TOP, Tv.SAFE, 54, Tv.SAFE))
+        }, frame(FILL, WRAP, Gravity.TOP, edge, if (touch) 12 else 54, edge))
 
         for (v in listOf(play, next)) buttons.addView(v)
         buttons.addView(View(context), linear(0, 1, weight = 1f))
         for (v in listOf(quality, episodes, rate)) buttons.addView(v)
-        below.addView(buttons, frame(FILL, 76))
+        below.addView(buttons, frame(FILL, buttonHeight))
         column.addView(context.row {
             addView(position, linear(120))
-            addView(line, linear(0, 44, weight = 1f))
+            addView(line, linear(0, barHeight, weight = 1f))
             addView(duration, linear(120))
-        }, linear(FILL, 44))
-        column.addView(below, linear(FILL, top = 14))
-        addView(column, frame(FILL, WRAP, Gravity.BOTTOM, Tv.SAFE, 0, Tv.SAFE, 42))
+        }, linear(FILL, barHeight))
+        column.addView(below, linear(FILL, top = if (touch) 0 else 14))
+        addView(column, frame(FILL, WRAP, Gravity.BOTTOM, edge, 0, edge, if (touch) 20 else 42))
         tick()
     }
 
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) = darken()
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        if (touch) {
+            clock.visibility = if (w >= 1_400) VISIBLE else GONE
+            status.visibility = if (w >= 1_200) VISIBLE else GONE
+        }
+        darken()
+    }
 
     private fun darken() {
         if (height == 0) return
@@ -248,7 +273,8 @@ internal class PlayerOsd(context: Context, private val on: Actions) : FrameLayou
 
     /** How much of the height the bottom controls cover, with a little air. */
     val covered: Float
-        get() = if (!shown || height == 0) 0f else ((if (panel == null) 176f else 100f + (panel?.layoutParams?.height ?: 0)) / Tv.H + 0.015f)
+        get() = if (!shown || height == 0) 0f else if (touch) (112f + (panel?.layoutParams?.height ?: 96)) / height + 0.015f
+            else ((if (panel == null) 176f else 100f + (panel?.layoutParams?.height ?: 0)) / Tv.H + 0.015f)
 
     fun show(on: Boolean) {
         if (shown == on) return
@@ -391,14 +417,19 @@ internal class PlayMenus(private val stage: Stage) {
     fun open(title: String, from: View?, start: Int = 0, items: () -> List<PlayItem>) = show(title, items, from, null, 0, start)
 
     private fun show(title: String, items: () -> List<PlayItem>, button: View?, line: View?, depth: Int, start: Int) {
-        val side = button == null && line == null || depth > 0 && line?.tag == SIDE
+        val touch = stage.touchPlayer
+        val side = touch || button == null && line == null || depth > 0 && line?.tag == SIDE
         val list = app.column()
         val sheet = app.column {
             isClickable = true
             if (side) {
                 setPadding(32, 36, 32, 28)
                 background = Tv.round(Tv.PANEL_DARK, 24f, 1, Tv.LINE)
-                addView(app.text(32, face = Tv.BOLD, value = title), linear(FILL, bottom = 12))
+                if (touch) addView(app.row {
+                    addView(OsdIcon(app, Icon.ARROW_BACK, "返回", 96, 44) { stage.back() })
+                    addView(app.text(34, face = Tv.BOLD, value = title), linear(0, weight = 1f))
+                }, linear(FILL, bottom = 12))
+                else addView(app.text(32, face = Tv.BOLD, value = title), linear(FILL, bottom = 12))
             } else {
                 setPadding(10, 10, 10, 10)
                 background = Tv.round(0xF016181F.toInt(), 16f, 1, 0x1FFFFFFF)
@@ -410,7 +441,7 @@ internal class PlayMenus(private val stage: Stage) {
         fill = { focus ->
             list.removeAllViews()
             items().forEachIndexed { i, item ->
-                val row = Row(app, item, side)
+                val row = Row(app, item, side, touch)
                 row.tag = if (side) SIDE else null
                 row.onOpen = {
                     if (item.stay) {
@@ -421,7 +452,12 @@ internal class PlayMenus(private val stage: Stage) {
                         item.run()
                     } else show(item.title.ifEmpty { item.label }, item.items, null, row, depth + 1, 0)
                 }
-                list.addView(row, linear(FILL, if (side) (if (item.detail == null) 68 else 88) else if (item.detail == null) 50 else 64, top = if (side && i > 0) 10 else 0))
+                val height = when {
+                    touch -> if (item.detail == null) 96 else 116
+                    side -> if (item.detail == null) 68 else 88
+                    else -> if (item.detail == null) 50 else 64
+                }
+                list.addView(row, linear(FILL, height, top = if (side && i > 0) 10 else 0))
             }
             list.getChildAt(focus.coerceIn(0, (list.childCount - 1).coerceAtLeast(0)))?.requestFocus()
         }
@@ -432,6 +468,7 @@ internal class PlayMenus(private val stage: Stage) {
         sheet.measure(View.MeasureSpec.makeMeasureSpec(wide, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(Tv.H - 32, View.MeasureSpec.AT_MOST))
         val high = sheet.measuredHeight
         val at = when {
+            touch -> frame(720, WRAP, Gravity.END or Gravity.CENTER_VERTICAL, top = 14, right = 20, bottom = 14)
             side -> frame(wide, WRAP, Gravity.END or Gravity.CENTER_VERTICAL, right = 32 + depth * 584)
             line != null -> spot(line).let { r ->
                 val left = if (r.right + 6 + wide > Tv.W - 16) r.left - 16 - wide else r.right + 6
@@ -454,13 +491,13 @@ internal class PlayMenus(private val stage: Stage) {
         return r
     }
 
-    private class Row(context: Context, item: PlayItem, big: Boolean) : FocusBox(context, if (big) 14f else 10f, zoom = if (big) 1.02f else 1f, ring = false) {
+    private class Row(context: Context, item: PlayItem, big: Boolean, touch: Boolean) : FocusBox(context, if (big) 14f else 10f, zoom = if (big) 1.02f else 1f, ring = false) {
         init {
             glows = false
             contentDescription = listOfNotNull(item.label, item.detail).joinToString("，")
             val glyph = context.icon(item.icon, if (big) 26 else 22, if (big) Tv.WHITE else 0xE6FFFFFF.toInt())
-            val name = context.text(if (big) 22 else 20, value = item.label)
-            val detail = item.detail?.let { context.text(if (big) 17 else 15, 0x99FFFFFF.toInt(), value = it) }
+            val name = context.text(if (touch) 28 else if (big) 22 else 20, value = item.label)
+            val detail = item.detail?.let { context.text(if (touch) 22 else if (big) 17 else 15, 0x99FFFFFF.toInt(), value = it) }
             val more = if (item.items == null) null else context.icon(Icon.CHEVRON_RIGHT, if (big) 28 else 22, 0x80FFFFFF.toInt())
             addView(context.row {
                 setPadding(if (big) 20 else 12, 0, if (big) 20 else 12, 0)

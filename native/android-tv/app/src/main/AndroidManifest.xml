@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <uses-feature android:name="android.software.leanback" android:required="true" />
+    <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <!-- Media servers (Emby, Jellyfin, Plex, fnOS), TMDB, danmaku and WebDAV, all through the Rust engine. -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -13,6 +13,10 @@
         android:networkSecurityConfig="@xml/server_network"
         android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
         <activity android:name=".PlaybackActivity" android:exported="false" />
+        <activity android:name=".MobileActivity" android:exported="false"
+            android:theme="@android:style/Theme.Material.NoActionBar"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout" />
         <activity android:name=".EngineTvActivity" android:exported="false"
             android:windowSoftInputMode="adjustPan" />
         <!-- A change of the refresh rate must not start the film anew. -->
@@ -22,6 +26,10 @@
         <provider android:name=".UpdateFileProvider" android:authorities="${applicationId}.update"
             android:exported="false" android:grantUriPermissions="true" />
         <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />

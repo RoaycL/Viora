@@ -14,6 +14,7 @@ import uniffi.viora_engine.ServerAccount
 import uniffi.viora_engine.ServerKind
 import uniffi.viora_engine.ServerLine
 import uniffi.viora_engine.ServerRecord
+import uniffi.viora_engine.bestLine
 import uniffi.viora_engine.isLanHost
 import uniffi.viora_engine.lineUrlValid
 import uniffi.viora_engine.parentalServerVisible
@@ -220,8 +221,12 @@ internal suspend fun EngineBrowser.saveServer(draft: ServerDraft): ServerRecord 
 
     val account = ServerAccount(record.kind, saved(record).address, user, identityFor(record))
     val userId = try {
-        // The same name and password: the saved sign-in goes on, no new device on the server.
-        val same = before?.takeIf { it.username == user && passwordOf(it.id) == draft.password }?.let { savedSession(it.id) }
+        // Only an existing line of this account can continue a saved sign-in.
+        val selected = bestLine(record)
+        val same = before?.takeIf { old ->
+            old.username == user && old.lines.any { it.id == selected?.id && it.proxied == selected.proxied } &&
+                passwordOf(old.id) == draft.password
+        }?.let { savedSession(it.id) }
         val works = same != null && try {
             account.restore(same.first, same.second)
             account.libraries()

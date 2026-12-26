@@ -21,9 +21,11 @@ Signer #1 public key SHA-256 digest: {'b' * 64}
 """
 BADGING = """package: name='com.viora.nativeplayer.tv' versionCode='2' versionName='0.2.0'
 leanback-launchable-activity: name='com.viora.nativeplayer.tv.MainActivity'  label=''
-  uses-feature: name='android.software.leanback'
+launchable-activity: name='com.viora.nativeplayer.tv.MainActivity'  label=''
+  uses-feature-not-required: name='android.software.leanback'
 """
 PREVIOUS = BADGING.replace("versionCode='2'", "versionCode='1'")
+TV_ONLY = BADGING.replace("launchable-activity: name='com.viora.nativeplayer.tv.MainActivity'  label=''\n  uses-feature-not-required:", "  uses-feature:")
 
 
 def elf(bits, machine):
@@ -111,12 +113,15 @@ class ApkUpgradeTests(unittest.TestCase):
         self.assertTrue(report["candidate"]["android_debug_certificate"])
         self.run_gate(certs=debug.replace(PIN, "c" * 64), extra=("--allow-debug",), failure="trusted fingerprints")
 
-    def test_stable_split_phone_and_same_version_are_not_upgrade_candidates(self):
+    def test_stable_split_wrong_launchers_and_same_version_are_not_upgrade_candidates(self):
         self.run_gate(badging=BADGING.replace(gate.PREVIEW_APPLICATION_ID, "com.viora.viora"), failure="preview application ID")
         self.run_gate(badging=BADGING.replace(" versionName", " split='config' versionName"), failure="standalone APK")
-        self.run_gate(badging=BADGING + "launchable-activity: name='Phone'\n", failure="Leanback-only")
-        self.run_gate(badging=BADGING.replace("uses-feature:", "uses-feature-not-required:"), failure="Leanback-only")
+        self.run_gate(badging=BADGING + "launchable-activity: name='Phone'\n", failure="phone and TV launcher")
+        self.run_gate(badging=BADGING.replace("uses-feature-not-required:", "uses-feature:"), failure="phone and TV launcher")
         self.run_gate(badging=PREVIOUS, failure="must be greater")
+        self.run_gate(badging=TV_ONLY, failure="phone and TV launcher")
+        with patch.object(gate, "sdk", return_value=TV_ONLY):
+            self.assertEqual(gate.inspect_manifest(self.old, Path("sdk"), installed=True), (2, False))
 
     def test_wrong_abi_missing_core_or_flutter_payload_is_not_a_preview(self):
         self.files["lib/arm64-v8a/libviora_core.so"] = elf(2, 62)

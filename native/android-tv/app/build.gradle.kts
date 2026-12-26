@@ -19,8 +19,8 @@ android {
         applicationId = if (stableIdentity) "com.viora.viora" else "com.viora.nativeplayer.tv"
         minSdk = 24
         targetSdk = 36
-        versionCode = (if (stableIdentity) stableTakeoverBase else 0) + 2
-        versionName = "0.2.0"
+        versionCode = (if (stableIdentity) stableTakeoverBase else 0) + 3
+        versionName = "0.3.0"
         testInstrumentationRunner = "com.viora.nativeplayer.tv.NativePlaybackSmoke"
         // The Rust libraries exist only for these; JNA would otherwise add x86/mips folders without them.
         // (With per-ABI splits, the split list does this filtering instead.)

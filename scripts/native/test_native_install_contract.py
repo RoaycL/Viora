@@ -54,7 +54,7 @@ class NativeInstallContractTests(unittest.TestCase):
         path = ROOT / "native/android-tv/gradle.properties"
         return path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
 
-    def test_tv_does_not_take_over_the_stable_android_package_or_phone_entry(self):
+    def test_native_android_shares_both_launchers_but_keeps_a_separate_preview_id(self):
         stable = ROOT / "android/app"
         native = ROOT / "native/android-tv/app"
         stable_id = self.application_id(stable)
@@ -70,8 +70,8 @@ class NativeInstallContractTests(unittest.TestCase):
         self.assertEqual(stable_leanback, "false", "Keep the stable app installable without Leanback.")
         native_launchers, native_leanback = launcher_categories(native)
         self.assertIn(TV_LAUNCHER, native_launchers)
-        self.assertNotIn(MOBILE_LAUNCHER, native_launchers)
-        self.assertEqual(native_leanback, "true", "The native preview contract covers TV only.")
+        self.assertIn(MOBILE_LAUNCHER, native_launchers)
+        self.assertEqual(native_leanback, "false", "Phones and tablets do not require Leanback.")
 
     def test_windows_native_exe_is_not_the_stable_installer_target(self):
         cmake = (ROOT / "windows/CMakeLists.txt").read_text(encoding="utf-8")

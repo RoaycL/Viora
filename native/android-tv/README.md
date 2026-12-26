@@ -1,6 +1,12 @@
-# Viora TV · 原生本地播放
+# Viora 原生 Android
 
-独立试验应用，包名 `com.viora.nativeplayer.tv`，可与现有客户端并存。使用 Kotlin、Android Views 和 Media3 ExoPlayer 1.11.1。仅复用原客户端的图标和电视横幅；不加载 Flutter 或 Dart；通过 JNI 调用共享 Rust 核心的跳转、续播、默认字幕与播放缓冲策略。
+手机、平板与 Android TV 使用同一套 Kotlin、Android Views、Media3 和 Rust 引擎。预览包 `com.viora.nativeplayer.tv` 可以和正式版同时安装。0.3.0 开始同时提供普通桌面入口和电视入口，默认根据系统电视模式、Leanback 能力和触摸屏自动选择。可以在设置中切换界面模式。原生客户端无需 Flutter SDK。FFmpeg 音频扩展及签名配置仍引用仓库的 `android/` 目录。
+
+## 手机和平板
+
+- 底栏包括首页、资源库、观看记录、设置。首页左上角的「我的」可查看收藏和下载，右上角可搜索片名、拼音或首字母。资源库可管理服务器和线路，详情页可切换版本、选集、收藏和下载。
+- 播放时轻点显示或隐藏控制栏。双击左侧或右侧快退或快进，双击中间切换播放。横划预览进度，松手确认。左侧上下滑调亮度，右侧上下滑调音量，长按临时使用两倍速。手机播放时请求横屏，平板和分屏跟随系统。
+- 只有显式设置 `-Pviora.stableIdentity` 的覆盖测试包沿用旧应用包名、签名和数据目录。安装前保留旧安装包和数据备份。预览包不会读取另一应用的私有数据。旧下载清单及手动片段标记尚未自动迁移。
 
 ## 构建并检查 APK
 
@@ -10,6 +16,7 @@
 cargo +1.100.1 build --locked --offline --release --manifest-path native/core/Cargo.toml # host JNI for unit tests
 rustup target add --toolchain 1.100.1 aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 scripts/native/build-tv-rust.sh "$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64"
+scripts/native/build-tv-engine.sh "$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64"
 cd native/android-tv
 gradle :app:testDebugUnitTest :app:assembleDebug
 apk=app/build/outputs/apk/debug/app-debug.apk
@@ -24,13 +31,7 @@ adb shell am start -n com.viora.nativeplayer.tv/.MainActivity
 
 首页 = 继续观看、最新入库，加上 TMDB 本周热门 / 正在热映 / 正在播出的剧（有自己的或内置 TMDB Key 时），每部标出这台服务器上有没有，有就直接播。播放中按遥控器的菜单键（或字幕键）搜在线字幕（OpenSubtitles、射手网，账号在「设置」里填），选一个就下载并切换。「设置」页打开同一个页面的设置：反代、播放 UA、TMDB、在线字幕账号、外部评分 Key、儿童模式（4 位 PIN）、弹幕、WebDAV。观看记录 = 服务器的「继续观看」加最近播放；收藏 = 服务器收藏；搜索走引擎的本地索引（支持拼音和首字母），每次打开后第一次搜索先增量更新索引。
 
-构建前另需执行（与上面的 NDK 路径相同；需要联网下载 crates）：
-
-```sh
-scripts/native/build-tv-engine.sh "$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64"
-```
-
-它为三个 ABI 生成 `libviora_engine.so`、从库里生成 Kotlin 绑定，并构建宿主库供 `EngineBrowserTest`（环回 Jellyfin 服务器）使用。
+构建脚本 `build-tv-engine.sh` 为三个 ABI 生成 `libviora_engine.so`、从库里生成 Kotlin 绑定，并构建宿主库供 `EngineBrowserTest`（环回 Jellyfin 服务器）使用。
 
 ## HTTPS 探测的合成验收（仅 Debug，无界面入口）
 
@@ -52,7 +53,7 @@ PlaybackInfo 使用共享 Rust 规划器，明确指定 `IsPlayback=false` 和 `
 
 ## 电视验收
 
-Android TV API 24+。首次建议使用本机或 U 盘上的 H.264/AAC MP4，避免把设备不支持的编码误判成播放器故障。
+Android API 24+。首次建议使用本机或 U 盘上的 H.264/AAC MP4，避免把设备不支持的编码误判成播放器故障。
 
 1. 首屏焦点在「选择本地视频」。按确定打开系统文件选择器；取消应回到首页。选择文件后观察首帧和声音。仅读取本次授权的 `content://`，不申请整盘读取权限。
 2. 没有系统选择器时，焦点会移到「播放测试片」。先按一次以创建并显示应用专用目录，再从当前目录执行以下命令，完成后再按一次「播放测试片」。命令需要 FFmpeg、ADB，且假设使用主用户及默认外部存储；以电视上显示的路径为准。

@@ -48,6 +48,7 @@ APP_COMPONENTS = {
     ("activity", f"{PREVIEW_APPLICATION_ID}.MainActivity"): "true",
     ("activity", f"{PREVIEW_APPLICATION_ID}.PlaybackActivity"): "false",
     ("activity", f"{PREVIEW_APPLICATION_ID}.EnginePlayerActivity"): "false",
+    ("activity", f"{PREVIEW_APPLICATION_ID}.MobileActivity"): "false",
     ("activity", f"{PREVIEW_APPLICATION_ID}.EngineTvActivity"): "false",
     # Hands only the verified update package to the system installer.
     ("provider", f"{PREVIEW_APPLICATION_ID}.UpdateFileProvider"): "false",
@@ -98,7 +99,7 @@ def check_manifest(xmltree: str) -> None:
             raise ValueError("Unexpected app-owned component or export flag in the TV Release manifest.")
         seen.add(key)
     if seen != APP_COMPONENTS.keys():
-        raise ValueError("Expected the native TV launcher and private playback activity.")
+        raise ValueError("Expected a single launcher and private phone, TV and player activities.")
 
 
 def check_zip(apk: Path) -> None:

@@ -2,11 +2,13 @@ package com.viora.nativeplayer.tv
 
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -75,10 +77,12 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     private lateinit var screen: FrameLayout
     /** Has the focus while no control has it. */
     private lateinit var picture: View
+    private var touch: TouchPlayer? = null
     private lateinit var skipHost: FrameLayout
     private lateinit var glass: View
     private lateinit var glassText: android.widget.TextView
     private lateinit var thumb: FrameThumb
+    private var thumbnailAt = 0L
     private var pictures: FramePictures? = null
     /** The file [loadExtras] last asked about, on its server. */
     private var extrasOf: String? = null
@@ -156,7 +160,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     val isEpisode get() = source?.item?.kind == ItemKind.EPISODE
     /** Only the on-screen clock may look ahead of Media3. */
     val positionMs get() = player?.takeIf { ready }?.positionMs ?: startAt
-    private val displayMs get() = preview.pending ?: positionMs
+    private val displayMs get() = touch?.previewMs ?: preview.pending ?: positionMs
     val durationMs get() = player?.durationMs?.takeIf { it > 0 } ?: item?.runtimeMs ?: 0L
     private val now get() = SystemClock.elapsedRealtime()
 
@@ -164,7 +168,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         super.onCreate(savedInstanceState)
         browser = TvEngine.of(this)
         images = PosterLoader(this, scope, { _, _ -> null })
-        stage = Stage(this).apply { root.setBackgroundColor(0) }
+        stage = Stage(this, touchPlayer = isTouchDevice()).apply { root.setBackgroundColor(0) }
         menus = PlayerMenus(this)
         screen = FrameLayout(this)
         danmaku = DanmakuView(this).apply { half = browser.local(SettingsPage.LITE, true) }
@@ -174,7 +178,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             contentDescription = "播放画面"
             if (android.os.Build.VERSION.SDK_INT >= 26) defaultFocusHighlightEnabled = false
         }
-        osd = PlayerOsd(this, this)
+        osd = PlayerOsd(this, this, stage.touchPlayer)
         ring = spinner(72)
         skipHost = FrameLayout(this).apply { clipChildren = false }
         glassText = text(44, face = Tv.BOLD).apply { fontFeatureSettings = "tnum" }
@@ -203,6 +207,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             addView(danmaku, FILL, FILL)
             addView(stage.root, FILL, FILL)
         })
+        if (stage.touchPlayer) touch = TouchPlayer(this)
         startMode = window.attributes.preferredDisplayModeId
         applyDanmakuStyle()
         picture.requestFocus()
@@ -354,6 +359,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     /** Ends what plays; the server hears where. */
     private fun stopPlayer(ended: Boolean, changingDecoder: Boolean = false) {
         opening?.cancel()
+        touch?.cancel()
         cancelPreview()
         val at = if (ended) durationMs else positionMs
         // Commit before release. When a decoder is changing, closing the page must still stop the run.
@@ -653,6 +659,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         val old = player ?: return
         val at = positionMs
         val still = old.paused
+        touch?.cancel()
         cancelPreview()
         screen.removeAllViews()
         old.release()
@@ -695,8 +702,8 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             stage.toast("睡眠定时：时间到，已暂停播放")
         }
         if (ready && one?.exo?.isPlaying == true && at - reportedAt >= RECORD_MS) tell(ReportKind.PROGRESS, one.positionMs, one.paused)
-        if (osd.shown && at >= osdUntil && ready && one?.paused == false && osd.panel == null && !stage.covered && !osd.hasFocus()) hideOsd()
-        watchSegments()
+        if (osd.shown && at >= osdUntil && ready && one?.paused == false && osd.panel == null && !stage.covered && !osd.hasFocus() && touch?.previewMs == null) hideOsd()
+        if (touch?.previewMs == null) watchSegments()
     }
 
     fun showOsd() {
@@ -781,7 +788,10 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
                 if (it.nextEpisode) SkipPill(this, "下一集", Icon.SKIP_NEXT) else SkipPill(this, "跳过" + PlayerRules.segmentName(it.segment.kind), Icon.FAST_FORWARD)
             }
             skipHost.removeAllViews()
-            pill?.let { skipHost.addView(it) }
+            pill?.let { button ->
+                if (touch != null) button.setOnClickListener { skip?.let(::doSkip) }
+                skipHost.addView(button)
+            }
         }
         skip = action
         placeSkip()
@@ -791,7 +801,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     private val skipShown get() = pill != null && (countdown != null || osd.shown || now - skipSince < SKIP_MS)
 
     private fun placeSkip() {
-        skipHost.visibility = if (skipShown) View.VISIBLE else View.GONE
+        skipHost.visibility = if (skipShown && (touch == null || osd.panel == null)) View.VISIBLE else View.GONE
         val bottom = if (!osd.shown) 110 else if (osd.panel == null) 250 else 420
         val at = skipHost.layoutParams as FrameLayout.LayoutParams
         if (at.bottomMargin != bottom) skipHost.layoutParams = at.apply { bottomMargin = bottom }
@@ -802,6 +812,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         if (next == null || countdown != null) return
         skip = null
         val one = SkipPill(this, "下一集", Icon.SKIP_NEXT, COUNTDOWN)
+        if (touch != null) one.setOnClickListener { stopCountdown(); goTo(1) }
         pill = one
         skipHost.removeAllViews()
         skipHost.addView(one)
@@ -945,7 +956,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         showOsd()
         picture.requestFocus()
         view.wantsFocus = { picture.isFocused && osd.panel === view }
-        osd.panel(view, height)
+        osd.panel(view, if (touch == null) height else height + 40)
         afterOsd()
     }
 
@@ -1068,7 +1079,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         } else one.pause()
     }
 
-    private fun cancelPreview() {
+    internal fun cancelPreview() {
         commit?.cancel()
         commit = null
         preview.take()
@@ -1081,13 +1092,44 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         danmaku.invalidate()
     }
 
-    /** Moves the time shown at once; the player follows when the keys rest. */
-    private fun showPreview(to: Long) {
+    internal fun touchTap() {
+        when {
+            osd.panel != null -> closePanel()
+            osd.shown -> hideOsd()
+            else -> showOsd()
+        }
+    }
+
+    override fun backButton() {
+        if (osd.panel != null) closePanel() else finish()
+    }
+
+    internal fun touchStep(side: Int) {
+        if (!ready || durationMs <= 0L || player?.exo?.isCurrentMediaItemSeekable != true) {
+            return stage.toast("当前片源暂不支持跳转")
+        }
+        preview.step(positionMs, durationMs, side, false, now)?.let(::seekTo)
+        showOsd()
+        stage.toast((if (side < 0) "快退" else "快进") + " ${options.seekSeconds} 秒")
+    }
+
+    /** Updating a preview never moves the player or changes its bookmark. */
+    internal fun drawPreview(to: Long) {
         glassText.text = "${PlayerRules.clock(to)} / ${PlayerRules.clock(durationMs)}"
+        // A finger can move at 120 Hz. Avoid restarting a sheet fetch or bitmap decode for every event.
+        val time = now
+        if (touch == null || glass.visibility != View.VISIBLE || time - thumbnailAt >= 120L) {
+            thumb.show(to)
+            thumbnailAt = time
+        }
         glass.visibility = View.VISIBLE
-        thumb.show(to)
         showOsd()
         osd.times(to, durationMs, player?.bufferedMs ?: 0)
+    }
+
+    /** Remote keys commit after a quiet period. A touch drag commits only on release. */
+    private fun showPreview(to: Long) {
+        drawPreview(to)
         commit?.cancel()
         commit = scope.launch {
             delay(TvSeekPreview.DEBOUNCE_MS)
@@ -1102,10 +1144,11 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     private fun goBack() {
         when {
+            touch?.cancel() == true -> Unit
             stage.back() -> Unit
             countdown != null -> stopCountdown()
             preview.pending != null -> cancelPreview()
-            osd.shown && (ready || osd.panel != null) -> {
+            osd.shown && (osd.panel != null || ready && (touch == null || player?.paused == false)) -> {
                 picture.requestFocus()
                 osd.panel(null)
                 hideOsd()
@@ -1113,6 +1156,22 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             info.visibility == View.VISIBLE -> info.visibility = View.GONE
             else -> finish()
         }
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (touch != null) {
+            osdUntil = now + OSD_MS
+            streak = 0
+            if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
+                // Cancel a pressed button as well as any gesture beneath it.
+                touch?.cancel()
+                val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
+                super.dispatchTouchEvent(cancel)
+                cancel.recycle()
+                return true
+            }
+        }
+        return super.dispatchTouchEvent(event)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -1195,6 +1254,22 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     override fun onStart() {
         super.onStart()
         backgrounded = false
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        touch?.cancel()
+        super.onConfigurationChanged(newConfig)
+        if (touch != null) osd.post { styleSubtitles() }
+    }
+
+    override fun onPause() {
+        touch?.cancel()
+        super.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) touch?.cancel()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

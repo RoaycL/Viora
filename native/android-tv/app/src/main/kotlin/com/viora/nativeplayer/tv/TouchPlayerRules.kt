@@ -1,0 +1,38 @@
+package com.viora.nativeplayer.tv
+
+import kotlin.math.roundToLong
+
+/** A finger previews a position. Only the matching release may send it to Media3. */
+internal class TouchPlayerSeek {
+    private var base = 0L
+    private var duration = 0L
+    var target: Long? = null
+        private set
+
+    fun begin(positionMs: Long, durationMs: Long) {
+        duration = durationMs.coerceAtLeast(0)
+        base = positionMs.coerceIn(0, duration)
+        target = null
+    }
+
+    fun slide(fraction: Float): Long? {
+        if (duration == 0L || !fraction.isFinite()) return finish(false)
+        val span = (duration / 4.0).coerceIn(90_000.0, 600_000.0)
+        val delta = (fraction.coerceIn(-1f, 1f) * span).roundToLong()
+        // Overshooting the end shouldn't immediately start the next episode.
+        val at = if (delta > duration - base) (duration - 1_000L).coerceAtLeast(0) else (base + delta).coerceAtLeast(0)
+        return at.also { target = it }
+    }
+
+    fun scrub(fraction: Float): Long? {
+        if (duration == 0L || !fraction.isFinite()) return finish(false)
+        return (fraction.toDouble().coerceIn(0.0, 1.0) * duration).roundToLong().coerceAtMost(duration).also { target = it }
+    }
+
+    fun finish(commit: Boolean): Long? {
+        val at = target
+        duration = 0
+        target = null
+        return if (commit) at else null
+    }
+}

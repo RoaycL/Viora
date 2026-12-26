@@ -186,10 +186,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (packageName == STABLE_PACKAGE) {
-            // The package that replaces the stable app opens straight on the media-server pages
-            // (the stable app's TV look); back from there leaves the app.
-            startActivity(Intent(this, EngineTvActivity::class.java))
+        val touch = isTouchDevice()
+        if (touch || packageName == STABLE_PACKAGE) {
+            startActivity(Intent(this, if (touch) MobileActivity::class.java else EngineTvActivity::class.java))
             finish()
             return
         }

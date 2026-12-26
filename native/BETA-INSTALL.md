@@ -1,6 +1,6 @@
 # Viora 原生预览：并行安装验收
 
-原生预览不是 Flutter 稳定版的原位升级包。Windows 预览从独立目录运行 `Viora.Native.Windows.exe`，不能复用指向 `Viora.exe` 的旧安装器、快捷方式或更新入口。Android TV 预览的包名为 `com.viora.nativeplayer.tv`，只覆盖电视；保留支持手机和电视的 `com.viora.viora`。
+原生预览不是 Flutter 稳定版的原位升级包。Windows 预览从独立目录运行 `Viora.Native.Windows.exe`，不能复用指向 `Viora.exe` 的旧安装器、快捷方式或更新入口。Android TV 预览的包名为 `com.viora.nativeplayer.tv`，从 0.3.0 起同时支持手机、平板和电视。默认预览包保留独立身份，只有覆盖升级测试才使用 `com.viora.viora`。
 
 ## 发布前签收（尚未执行）
 

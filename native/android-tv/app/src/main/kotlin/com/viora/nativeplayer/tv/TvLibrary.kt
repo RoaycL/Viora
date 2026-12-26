@@ -309,6 +309,17 @@ internal class ServerPage(app: EngineTvActivity, private val id: String) : TvPag
     }
 }
 
+internal fun sortLibrary(items: List<MediaItem>, sort: Int): List<MediaItem> {
+    val byName = Collator.getInstance(Locale.CHINA)
+    val name = Comparator<MediaItem> { a, b -> byName.compare(a.name, b.name) }
+    return when (sort) {
+        1 -> items.sortedWith(name)
+        2 -> items.sortedWith(compareByDescending<MediaItem>(PlayerRules::released).then(name))
+        3 -> items.sortedWith(compareByDescending<MediaItem> { it.communityRating ?: 0.0 }.then(name))
+        else -> items.sortedWith(compareByDescending<MediaItem> { it.addedMs ?: 0L }.then(name))
+    }
+}
+
 /** 一个媒体库: all of it as a wall, sorted. */
 internal class WallPage(app: EngineTvActivity, private val server: String, private val library: MediaLibrary) : TvPage(app) {
     private val head = LineBox(app, block = true)
@@ -361,14 +372,7 @@ internal class WallPage(app: EngineTvActivity, private val server: String, priva
     }
 
     private fun show(then: (() -> Unit)? = null) {
-        val byName = Collator.getInstance(Locale.CHINA)
-        val name = Comparator<MediaItem> { a, b -> byName.compare(a.name, b.name) }
-        val sorted = when (sort) {
-            1 -> items.sortedWith(name)
-            2 -> items.sortedWith(compareByDescending<MediaItem>(PlayerRules::released).then(name))
-            3 -> items.sortedWith(compareByDescending<MediaItem> { it.communityRating ?: 0.0 }.then(name))
-            else -> items.sortedWith(compareByDescending<MediaItem> { it.addedMs ?: 0L }.then(name))
-        }
+        val sorted = sortLibrary(items, sort)
         view.cards(sorted.map { app.cards.poster(ServerItem(server, it)) }, then)
     }
 
