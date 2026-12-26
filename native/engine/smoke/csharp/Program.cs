@@ -94,7 +94,13 @@ try { await account.Item(" "); Check(false, "blank id refused"); }
 catch (EngineException.InvalidArgument e) { Check(e.Message.Contains("id is empty"), "blank id refused before any request: " + e.Message); }
 try { await account.Item("missing"); }
 catch (EngineException.ItemUnavailable e) { Check(e.Message.Contains("emby.item") && !e.Message.Contains("tok"), "error names the call, not the token: " + e.Message); }
-Check(logLines.Any(l => l.Contains("emby GET") && !l.Contains("api_key")), "logger gets request lines without query");
+var requests = logLines.Select(line => line.Split(' '))
+    .Where(fields => fields.Contains("operation=http") && fields.Contains("provider=emby")
+        && fields.Contains("method=GET") && fields.Contains("stage=headers")).ToArray();
+Check(requests.Any(fields => fields.Contains("status=200")) && requests.Any(fields => fields.Contains("status=404")),
+    "logger receives structured success and failure statuses");
+Check(logLines.All(line => !line.Contains("/emby/") && !line.Contains('?') && !line.Contains("StartIndex")
+    && !line.Contains("api_key") && !line.Contains("tok")), "logs omit request paths, queries and tokens");
 Console.WriteLine("C# binding smoke passed");
 
 class SmokeLogger(System.Collections.Concurrent.ConcurrentBag<string> lines) : EngineLogger
