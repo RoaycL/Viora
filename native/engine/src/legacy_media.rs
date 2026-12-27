@@ -146,10 +146,12 @@ impl Store {
             .unwrap_or_default();
         let mut skipped = entries.len();
         // Do all external filesystem I/O before acquiring the SQLite writer.
-        let downloads: Vec<_> = entries
-            .iter()
-            .filter_map(|row| download(row, &roots))
-            .collect();
+        let mut downloads = Vec::new();
+        for candidate in entries.iter().filter_map(|row| download(row, &roots)) {
+            if candidate.file_matches()? {
+                downloads.push(candidate);
+            }
+        }
         let mut db = self.conn();
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -269,6 +271,34 @@ struct Offline {
     added: i64,
 }
 
+impl Offline {
+    // Only treat a missing entry as deleted if its parent is accessible. An offline
+    // volume must leave the one-time import uncommitted so the next launch can retry.
+    fn file_matches(&self) -> Result<bool, Error> {
+        let file = Path::new(&self.path);
+        let Some(dir) = file.parent() else {
+            return Ok(false);
+        };
+        let metadata = |path: &Path| match fs::symlink_metadata(path) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && path.parent().is_some_and(Path::is_dir) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(Error::Storage(format!(
+                "legacy media: metadata {:?}",
+                e.kind()
+            ))),
+        };
+        if !metadata(dir)?.is_some_and(|m| m.is_dir()) {
+            return Ok(false);
+        }
+        Ok(metadata(file)?.is_some_and(|m| m.is_file() && m.len() == self.size as u64))
+    }
+}
+
 fn text(s: &Value) -> Option<String> {
     s.as_str()
         .filter(|s| !s.trim().is_empty())
@@ -328,10 +358,7 @@ fn download(row: &Value, roots: &[String]) -> Option<Offline> {
     let path = text(&row["path"])?;
     let file = Path::new(&path);
     let dir = file.parent()?;
-    if !file.is_absolute()
-        || !roots.iter().any(|root| Path::new(root) == dir)
-        || !fs::symlink_metadata(dir).ok()?.is_dir()
-    {
+    if !file.is_absolute() || !roots.iter().any(|root| Path::new(root) == dir) {
         return None;
     }
     let name = file.file_name()?.to_str()?;
@@ -356,13 +383,8 @@ fn download(row: &Value, roots: &[String]) -> Option<Offline> {
     if !base.ends_with(&format!(" [{id}]")) {
         return None;
     }
-    let metadata = fs::symlink_metadata(file).ok()?;
-    let size = i64::try_from(metadata.len()).ok()?;
-    if !metadata.is_file()
-        || size <= 0
-        || row["received"].as_i64() != Some(size)
-        || row["total"].as_i64() != Some(size)
-    {
+    let size = row["received"].as_i64()?;
+    if size <= 0 || row["total"].as_i64() != Some(size) {
         return None;
     }
     let runtime = src["duration"]

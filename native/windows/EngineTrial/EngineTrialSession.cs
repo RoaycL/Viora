@@ -236,19 +236,25 @@ internal sealed partial class EngineTrialSession : IDisposable
         {
             try
             {
-                if (_store.Setting(StableImportedKey) is null) return;
+                if (_store.Setting(StableImportedKey) is null || _store.Setting("stable.localMedia.v1") is not null) return;
                 var prefs = StablePrefsPath;
                 var support = Path.GetDirectoryName(prefs)!;
+                var index = Path.Combine(support, "downloads.json");
                 var roots = new List<string> { Path.Combine(support, "Viora") };
                 var downloads = new Guid("374DE290-123F-4565-9164-39C4925E467B");
-                var result = SHGetKnownFolderPath(in downloads, 0, IntPtr.Zero, out var path);
+                // A redirected volume can be offline. Ask for its configured location without probing it.
+                const uint KF_FLAG_DONT_VERIFY = 0x00004000;
+                var result = SHGetKnownFolderPath(in downloads, KF_FLAG_DONT_VERIFY, IntPtr.Zero, out var path);
                 try
                 {
-                    if (result == 0 && Marshal.PtrToStringUni(path) is { Length: > 0 } folder)
+                    if (result == 0 && Marshal.PtrToStringUni(path) is { Length: > 0 } folder && Path.IsPathFullyQualified(folder))
                         roots.Add(Path.Combine(folder, "Viora"));
+                    else if (File.Exists(index))
+                        // Never let Rust commit the one-time import with only the fallback root.
+                        throw new DriveNotFoundException("The configured Downloads folder could not be resolved.");
                 }
                 finally { Marshal.FreeCoTaskMem(path); }
-                if (_store.ImportLegacyMedia(prefs, Path.Combine(support, "downloads.json"), roots.ToArray()) is { } message)
+                if (_store.ImportLegacyMedia(prefs, index, roots.ToArray()) is { } message)
                     WarnPlayback(message);
             }
             catch (ObjectDisposedException) { /* Closed while the worker was queued. */ }

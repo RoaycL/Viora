@@ -166,6 +166,39 @@ fn untrusted_paths_wrong_accounts_and_incomplete_records_never_become_playable()
 }
 
 #[test]
+fn disconnected_download_volume_retries_but_a_deleted_file_does_not_block_import() {
+    let app = Install::new();
+    let volume = app.base.join("mounted");
+    let root = volume.join("downloads");
+    let removed = app.offline("deleted");
+    fs::remove_file(removed["path"].as_str().unwrap()).unwrap();
+    let mut on_disk = app.offline("1");
+    let file = PathBuf::from(on_disk["path"].as_str().unwrap());
+    on_disk["path"] = json!(root.join(file.file_name().unwrap()));
+    app.write(json!([removed, on_disk]));
+    let import = || {
+        app.store.import_legacy_media(
+            app.base.join("prefs").to_str().unwrap().into(),
+            app.base.join("downloads.json").to_str().unwrap().into(),
+            vec![
+                app.base.join("downloads").to_str().unwrap().into(),
+                root.to_str().unwrap().into(),
+            ],
+        )
+    };
+    assert!(matches!(import(), Err(viora_engine::Error::Storage(_))));
+    assert!(app.queue().entries().unwrap().is_empty());
+
+    fs::create_dir_all(&root).unwrap();
+    fs::rename(&file, root.join(file.file_name().unwrap())).unwrap();
+    assert!(import().unwrap().unwrap().contains("跳过 1 条"));
+    let entries = app.queue().entries().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].position_ms, 34567);
+    assert_eq!(import().unwrap(), None);
+}
+
+#[test]
 fn failed_read_allows_retry_and_cleared_marks_do_not_return() {
     let app = Install::new();
     fs::write(app.base.join("prefs"),r#"<map><string name="flutter.viora.manualSegments.v1">{&quot;tmdb:movie:123&quot;:{&quot;introEnd&quot;:18000,&quot;creditsFromEnd&quot;:42000}}</string></map>"#).unwrap();
