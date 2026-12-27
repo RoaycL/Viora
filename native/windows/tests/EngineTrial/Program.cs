@@ -86,7 +86,8 @@ var firstServer = Serve(listener,
         var body = await reader.ReadToEndAsync();
         object? reply = null;
         var status = 200;
-        if (path == "/dav/Viora/" && ctx.Request.HttpMethod == "MKCOL") status = 201;
+        if (path == "/search/multi") reply = new { results = Array.Empty<object>() };
+        else if (path == "/dav/Viora/" && ctx.Request.HttpMethod == "MKCOL") status = 201;
         else if (path == "/dav/Viora/config.json" && ctx.Request.HttpMethod == "PUT") { cloud = body; status = 201; }
         else if (path == "/dav/Viora/config.json" && ctx.Request.HttpMethod == "GET")
         {
@@ -318,6 +319,7 @@ try
             "a card shown before login opens on the original account and unchanged results are reused");
         lock (seen) Check(seen.Count(r => r == "GET /emby/Users/u1/Views") == 1,
             "both home rows, picture, detail and search share one in-flight restore");
+        lock (seen) Check(seen.Contains("GET /search/multi"), "a signed-in search still checks aliases");
         delayedViews = new(TaskCreationOptions.RunContinuationsAsynchronously);
         finishViews = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
@@ -341,6 +343,10 @@ try
             (await home.RecentlyAdded(homeReady: Task.FromResult(false))).Count == 0,
             "a replacement user inherits neither the home nor local search results");
         lock (seen) Check(seen.Count == 0, "a missing index never triggers remote fallback for one letter");
+        home.ForgetCurrent();
+        try { await home.SearchEverywhere("signed-out"); Check(false, "a signed-out search must ask for login"); }
+        catch (FormException e) { Check(e.Message.Contains("登录"), "a signed-out search asks for login"); }
+        lock (seen) Check(seen.Count == 0, "a signed-out search never sends the query to TMDB");
     }
 
     using (var trial = new EngineTrialSession(db, "0.2.0", "CI", vault))
@@ -703,6 +709,7 @@ try
     var twoVault = new MemoryVault();
     using (var trial = new EngineTrialSession(Path.Combine(dir.FullName, "servers.sqlite"), "0.2.0", "CI", twoVault))
     {
+        trial.Settings.Tmdb = new TmdbSettings("loopback-key", false, address);
         async Task Refused(ServerDraft draft, string why)
         {
             try { await trial.SaveServer(draft); Check(false, why); }

@@ -550,6 +550,7 @@ class EngineBrowserTest {
         val other = secondServer()
         try {
             for (search in listOf(false, true)) browser("overlap-$search").use { browser ->
+                browser.settings.tmdb = EngineSettings.Tmdb("local", false, address)
                 browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
                 val first = browser.serverId!!
                 browser.syncAgain(first)
@@ -633,6 +634,7 @@ class EngineBrowserTest {
     @Test
     fun syncedUserAloneCannotShowTitlesOrReviveARemovedLogin() = runBlocking {
         browser().use { browser ->
+            browser.settings.tmdb = EngineSettings.Tmdb("local", false, address)
             browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
             val id = browser.serverId!!
             browser.syncAgain(id)
@@ -645,7 +647,7 @@ class EngineBrowserTest {
             assertTrue(browser.search("流浪") { fail("signed-out search leaked a local hit") }.first.isEmpty())
             assertTrue(browser.recentlyAdded { fail("signed-out home leaked a local hit") }.isEmpty())
             assertEquals(2u, browser.store.indexCount(id))
-            assertTrue(seen.isEmpty())
+            assertTrue("Requests for signed-out users: $seen", seen.isEmpty())
 
             val started = CompletableDeferred<Unit>()
             val release = CountDownLatch(1)
@@ -676,6 +678,7 @@ class EngineBrowserTest {
         try {
             val otherAddress = "http://127.0.0.1:${other.address.port}"
             browser().use { browser ->
+                browser.settings.tmdb = EngineSettings.Tmdb("local", false, address)
                 browser.signIn(ServerKind.JELLYFIN, otherAddress, "bob", "other-pw")
                 val second = checkNotNull(browser.serverId)
                 browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
@@ -683,6 +686,7 @@ class EngineBrowserTest {
                 fun ids(found: Pair<List<AggregatedTitle>, List<String>>) = found.first.map { t -> t.copies.map { it.serverId to it.item.id }.toSet() }
                 // Found only on the other server: its poster comes from there.
                 val found = browser.search("dqmd")
+                assertTrue("a signed-in search still checks aliases", "GET /search/multi" in seen)
                 assertEquals(listOf(setOf(second to "b1")), ids(found))
                 assertTrue(found.second.isEmpty())
                 assertTrue(browser.picture(found.first.single().copies.single(), 300)!!.url.startsWith(otherAddress))
@@ -779,6 +783,7 @@ class EngineBrowserTest {
     @Test
     fun historyFavoritesAndSearchForTheShellTabs() = runBlocking {
         browser().use { browser ->
+            browser.settings.tmdb = EngineSettings.Tmdb("local", false, address)
             browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
             // What is still being watched, then what was finished.
             val history = browser.history()

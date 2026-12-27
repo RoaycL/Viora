@@ -308,7 +308,8 @@ internal suspend fun EngineBrowser.search(query: String, partial: (suspend (List
                 SearchReply.Index(record, refreshIndex(record.id, fresh[record.id], login.await()))
             })
         }
-        if (visible.isNotEmpty() && tmdbOn) add(async {
+        // Aliases can only resolve into a readable index or one about to sign in.
+        if (tmdbOn && visible.any { it in bound || hasPassword(it) }) add(async {
             val cards = withTimeoutOrNull(LIVE_TIMEOUT_MS) { quietly { tmdb { it.search(query) } } }.orEmpty()
             val items = withContext(Dispatchers.IO) {
                 cards.take(RENAMED_LIMIT).flatMap { store.indexByTmdb(if (it.isTv) ItemKind.SERIES else ItemKind.MOVIE, it.id.toString(), null) }.filter { it.serverId in visible }

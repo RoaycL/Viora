@@ -367,7 +367,10 @@ internal sealed partial class EngineTrialSession
         var pending = new List<Task>(RefreshIndexes(ready, primary));
         if (partial is not null && Merge()) partial(found);
         pending.AddRange(servers.Select(r => ReadServer(r, a => a.Search(query, LiveLimit), LiveTimeout, r.Id == primary ? ready : null)));
-        if (servers.Length > 0 && TmdbOn) pending.Add(Rename());
+        // Aliases can only resolve into a readable index or one about to sign in.
+        if (TmdbOn && servers.Any(r => r.IndexEnabled &&
+            (owners.ContainsKey(r.Id) || (partial is null && LocalUser(r.Id) is { Length: > 0 }) || HasPassword(r.Id))))
+            pending.Add(Rename());
         await foreach (var task in Task.WhenEach(pending))
         {
             try
