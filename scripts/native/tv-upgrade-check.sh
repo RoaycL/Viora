@@ -37,7 +37,9 @@ prepare_emulator() {
   return 1
 }
 prepare_emulator
-adb install -r -g "$1"
+adb shell wm size 800x1680
+adb shell wm density 300
+timeout 180 adb install -r -g "$1"
 start_legacy
 sleep 15
 adb shell am force-stop $app
@@ -91,15 +93,18 @@ adb push offline.mp4 "$files/downloads/CI [731].mp4"
 adb shell "chown -R $owner:$owner '$files/downloads' '$files/downloads.json' && restorecon -R '$files'"
 
 adb logcat -c
-adb install -r -g "$2"
+timeout 180 adb install -r -g "$2"
 adb shell dumpsys package $app | grep versionCode
 # Launch exactly the component advertised by the phone launcher. The takeover
 # keeps the old application ID while MainActivity lives in the native namespace.
-adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER \
+timeout 60 adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER \
     -n "$app/com.viora.nativeplayer.tv.MainActivity"
-sleep 15
-timeout 45 adb logcat -d -s VioraEngine:V AndroidRuntime:E ActivityTaskManager:I \
-  | grep -E 'stable|MobileActivity|EngineTvActivity|FATAL' | tee upgrade.txt
+for attempt in {1..15}; do
+  timeout 10 adb logcat -d -s VioraEngine:V AndroidRuntime:E ActivityTaskManager:I > launch.log
+  if grep -Eq 'operation=stable_import|FATAL' launch.log; then break; fi
+  sleep 2
+done
+grep -E 'stable|MobileActivity|EngineTvActivity|FATAL' launch.log | tee upgrade.txt
 # One server, one password (the count of what was sealed), and none that has to be typed again.
 grep -qE 'operation=stable_import outcome=done servers=1 credentials=1 missing=0($|[[:space:]])' upgrade.txt
 if grep -qE '没能读出来|stable vault:|FATAL' upgrade.txt; then exit 1; fi

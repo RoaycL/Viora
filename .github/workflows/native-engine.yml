@@ -332,10 +332,11 @@ jobs:
           api-level: 36
           target: default
           arch: x86_64
+          profile: pixel_6
           cores: 2
-          # Use ANGLE as on the arm64 upgrade runner. Direct SwiftShader GLES
-          # intermittently lost the entire emulator after the first native frame.
-          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swangle
+          # Use the same phone profile as the local upgrade test. The default
+          # AVD is a 320x640 generic device without a hardware profile.
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader -feature -Vulkan
           script: scripts/native/tv-upgrade-check.sh takeover/stable.apk takeover/viora-tv-takeover.apk
       - name: Diagnose emulator exit on the host
         if: failure()
