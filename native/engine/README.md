@@ -12,7 +12,9 @@
 - `index` / `title`：本机索引，和服务器列表在同一个 SQLite 文件里。每台服务器的电影和剧集（不含单集）整库同步进来（`sync_index`：所有媒体库都完整读到才替换旧索引，同步期间换了账号就不写），搜索支持中文、全拼和拼音首字母（多音字的几种读法都收，「漫长的季节」用 mcdjj 和 mzdjj 都能搜到），繁简、全角半角、「第二季」「(2021)」这类后缀都先归一化。跨服务器聚合按 TMDB / IMDb / TVDB 判断同一部片，没有 ID 时看标题和年份（差一年以内）；首页「最近入库」按服务器平均分名额，片多的服务器不会把别的挤掉。规则和稳定版一样。条目多了 `tvdb_id` 和入库时间 `added_ms`。
 - `ffi`：用 [UniFFI](https://mozilla.github.io/uniffi-rs/) 导出统一的 `ServerAccount`（Emby、Jellyfin、Plex、飞牛同一套方法，界面不用区分服务器类型）和 `plex_create_pin` / `plex_check_pin`，生成 Kotlin（官方）和 C#（[uniffi-bindgen-cs](https://github.com/NordSecurity/uniffi-bindgen-cs) v0.12.1，对应 UniFFI 0.32.2，所以 UniFFI 版本固定）。方法都是异步的，Kotlin 里是 `suspend fun`，C# 里是 `Task`。
 - `set_logger` 接收 HTTP 方法、服务类型、响应头状态和耗时。失败的账号调用记录操作与错误分类。返回给调用方的错误详情可能带请求路径，勿整段写入日志。按 `syncId` 检查同步结果，只有 `written=true` 才更新页面计数。见[原生排障步骤](../../docs/native-review.md)。
-- `search_index` 接受 1–1000 条，`index_latest` 接受 1–200 条。越界、空账号标识、负播放位置和超出 Emby 时间范围的值会返回 `InvalidArgument`。下载由引擎管理续传，调用方勿传 `Range` 或 `If-Range`。原生库首次打开旧数据库时会自动升到 v9，计划回退时须保留升级前副本。
+- `search_index` 接受 1–1000 条，`index_latest` 接受 1–200 条。越界、空账号标识、负播放位置和超出 Emby 时间范围的值会返回 `InvalidArgument`。下载由引擎管理续传，调用方勿传 `Range` 或 `If-Range`。首次打开旧库会自动升级至 v10 并重建搜索索引。旧版无法打开升级后的库，回退需要升级前的备份。
+- 首页和聚合搜索使用 `index_latest_for(limit, servers)`、`search_index_for(query, limit, servers)`。先用 `bind_index_accounts` 绑定所有保留索引的账号，再只传入本机有登录凭据、启用索引且当前可见的服务器 ID。空列表返回空结果。引擎在截取结果、分配首页名额前筛选服务器。单字搜索只读本地索引，界面加载海报仍可能联网。
+- 首页和观看记录使用 `ServerAccount.watch_history(limit)`。每组各取 1–100 条，先过滤儿童模式不可见内容，再按单台服务器的影片 ID 去重，续播优先。飞牛共用一次播放列表读取，其他服务器并发读取两组。只需要一组时仍可单独调用 `resume` 或 `recently_played`。
 - 本机索引：Emby / Jellyfin 平时只取上次同步之后改过的条目（一个请求），30 天或 `force_full` 时整库重建（同时删掉服务器上已删除的）；Plex、飞牛没有按时间过滤的接口，每次整库。
 - 转码：`transcode_request` 让服务器转成 HLS（H.264 视频、AAC 立体声），给设备解不了的文件用。Emby / Jellyfin 走 `master.m3u8`，Plex 走 universal 转码器（按版本在 Media 里的位置选版本）。飞牛暂不支持，返回 `Unsupported`：它的转码接口还没在真实服务器上核实过。
 - `webdav`：WebDAV 配置同步，云端文件和稳定版互通（同一个 JSON 格式；设了口令时 PBKDF2-SHA256 6 万次 + AES-256-GCM，和稳定版的加密一样）。`webdav_sync` 判断哪边改了：只有云端改了就下载，只有本机改了就上传，两边都改了就合并（不删任何一边的服务器）再上传。写入用强 ETag 的 If-Match，没有强 ETag 时上传前再核对一次 rev；被别的设备抢先写了会重新合并，最多三次。缺少的目录自动建。设置内容由宿主通过 `SyncHost` 回调提供和合并，同步状态按文件分别存在本机 SQLite。
@@ -36,10 +38,14 @@
 
 ## 测试
 
+[原生服务性能复测](../../docs/native-service-performance.md)记录了账号绑定耗时、请求次数和测试范围。
+
 ```sh
 cargo test --locked                 # 单元测试 + 回环假服务器测试（含断网、并发、极端输入：tests/stress.rs，最容易悄悄算错的 5 处：tests/corners.rs）
 cargo run --release --example bench # 5 万部片的索引、搜索、分组耗时
+cargo run --release --example bench -- --bind # 5 万部片、16 台服务器，连续 101 次重新绑定账号，输出每次耗时（纳秒）
 cargo run --release --example bench -- --search # 同一片库每个词查 11 次，输出有序副本与纳秒
+cargo run --release --example bench -- --disk-search # 临时磁盘库，每次最多 100 条，另输出建库耗时和文件大小
 cargo run --release --example bench -- --stress # 同名冲突与超长多音字，输出纳秒
 ./smoke/run-csharp.sh               # C# 程序经绑定调用 Rust，对假服务器跑登录到拉全库
 cargo run --features bindgen --bin uniffi-bindgen -- generate \

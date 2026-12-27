@@ -461,17 +461,19 @@ impl Store {
     ) -> Result<(i64, i64), Error> {
         required("account_scope", account_scope)?;
         required("item_id", item_id)?;
+        // A history row may only have a timestamp, especially after an import.
+        // Read it in this snapshot even when the position comes from the server.
         let local = self
             .conn()
             .query_row(
                 "SELECT CASE WHEN ended THEN 0 ELSE position_ms END, at_ms, 1 FROM pending_reports
              WHERE account=?1 AND item_id=?2
              UNION ALL SELECT resume_ms, played_at_ms, 0 FROM play_history
-             WHERE account=?1 AND item_id=?2 AND resume_ms IS NOT NULL LIMIT 1",
+             WHERE account=?1 AND item_id=?2 LIMIT 1",
                 params![account_scope, item_id],
                 |r| {
                     Ok((
-                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<i64>>(0)?,
                         r.get::<_, i64>(1)?,
                         r.get::<_, bool>(2)?,
                     ))
@@ -482,7 +484,7 @@ impl Store {
         let remote_ms = remote
             .filter(|r| !r.played)
             .map_or(0, |r| r.position_ms.max(0));
-        if let Some((ms, at, pending)) = local {
+        if let Some((Some(ms), at, pending)) = local {
             let prefer = match remote.and_then(|r| r.last_played_ms) {
                 Some(time) => time <= at,
                 // Servers without a last-played time can return an empty
@@ -501,9 +503,7 @@ impl Store {
         valid_position(remote_ms)?;
         let time = match remote.and_then(|r| r.last_played_ms) {
             Some(at) => at,
-            None if remote_ms > 0 => self
-                .last_played(account_scope.into(), item_id.into())?
-                .unwrap_or(0),
+            None if remote_ms > 0 => local.map_or(0, |(_, at, _)| at),
             _ => 0,
         };
         Ok((remote_ms, time))

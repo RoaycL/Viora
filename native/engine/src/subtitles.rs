@@ -311,23 +311,23 @@ pub fn pick_file(
 }
 
 /// UTF-8 BOM dropped, UTF-16 (with BOM) converted; anything else unchanged.
-pub fn normalize_subtitle_bytes(bytes: Vec<u8>) -> Vec<u8> {
+pub fn normalize_subtitle_bytes(mut bytes: Vec<u8>) -> Vec<u8> {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return bytes[3..].to_vec();
+        bytes.drain(..3);
+        return bytes;
     }
     let le = bytes.starts_with(&[0xFF, 0xFE]);
     if le || bytes.starts_with(&[0xFE, 0xFF]) {
-        let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| {
-                if le {
-                    u16::from_le_bytes([c[0], c[1]])
-                } else {
-                    u16::from_be_bytes([c[0], c[1]])
-                }
-            })
-            .collect();
-        return String::from_utf16_lossy(&units).into_bytes();
+        let (pairs, _) = bytes[2..].as_chunks::<2>();
+        let read = if le {
+            u16::from_le_bytes
+        } else {
+            u16::from_be_bytes
+        };
+        let units = pairs.iter().copied().map(read);
+        let mut text = String::with_capacity(bytes.len());
+        text.extend(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
+        return text.into_bytes();
     }
     bytes
 }
@@ -1025,6 +1025,11 @@ mod tests {
             "a中".as_bytes()
         );
         assert_eq!(normalize_subtitle_bytes(vec![0xFE, 0xFF, 0, b'b']), b"b");
+        // One valid pair, one unpaired high surrogate and a trailing partial unit.
+        assert_eq!(
+            normalize_subtitle_bytes(vec![0xFE, 0xFF, 0xD8, 0x3C, 0xDF, 0xAC, 0xD8, 0x00, 0]),
+            "🎬�".as_bytes()
+        );
         assert_eq!(normalize_subtitle_bytes(vec![0xC4, 0xE3]), vec![0xC4, 0xE3]);
     }
 

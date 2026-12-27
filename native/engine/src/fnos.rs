@@ -355,6 +355,9 @@ impl FnosClient {
     }
 
     async fn parse_all(&self, rows: &[Value]) -> Result<Vec<MediaItem>, Error> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
         self.learn_seasons(rows).await;
         let genres = self.genre_names().await;
         let seasons = self.season_series.lock().expect("lock").clone();
@@ -415,34 +418,76 @@ impl FnosClient {
         self.all_pages("/favorite/list", None).await
     }
 
+    /// Continue Watching from the play history: partly watched only.
+    pub async fn resume(&self, limit: i32) -> Result<Vec<MediaItem>, Error> {
+        self.history(limit.clamp(1, 100) as usize, 0).await
+    }
+
     /// 「最近看过」: the play history, films and episodes, newest first.
     pub async fn recently_played(&self, limit: i32) -> Result<Vec<MediaItem>, Error> {
-        let list = self.get("/play/list", &[]).await?;
-        let rows: Vec<Value> = list
-            .as_array()
-            .ok_or(Error::InvalidResponse(String::new()))?
-            .iter()
-            .filter(|r| matches!(r["type"].as_str(), Some("Movie" | "Episode")))
-            .take(limit.clamp(1, 200) as usize)
-            .cloned()
-            .collect();
-        self.parse_all(&rows).await
+        self.history(0, limit.clamp(1, 200) as usize).await
+    }
+
+    pub(crate) async fn watch_history(&self, limit: i32) -> Result<Vec<MediaItem>, Error> {
+        let limit = limit.clamp(1, 100) as usize;
+        self.history(limit, limit).await
+    }
+
+    /// Both feeds come from one snapshot. Select their union before looking up
+    /// seasons, but preserve each feed's independent order and row limit.
+    async fn history(
+        &self,
+        resume_limit: usize,
+        recent_limit: usize,
+    ) -> Result<Vec<MediaItem>, Error> {
+        let Value::Array(rows) = self.get("/play/list", &[]).await? else {
+            return Err(Error::InvalidResponse(
+                "fnos play/list: expected list".into(),
+            ));
+        };
+        let mut resume = Vec::new();
+        let mut recent = Vec::new();
+        let mut recent_count = 0;
+        for row in rows {
+            // Resume validates every row, even beyond the limit.
+            if resume_limit > 0 && json_str(&row["guid"]).is_none() {
+                return Err(Error::InvalidResponse(
+                    "fnos play/list: missing guid".into(),
+                ));
+            }
+            // An overlapping row counts toward both limits but is parsed once.
+            let in_recent = recent_count < recent_limit
+                && matches!(row["type"].as_str(), Some("Movie" | "Episode"));
+            recent_count += usize::from(in_recent);
+            if resume.len() < resume_limit && watch_state_seconds(&row).1 > 0 {
+                resume.push(row);
+            } else if in_recent {
+                recent.push(row);
+            }
+            if resume_limit == 0 && recent_count == recent_limit {
+                break;
+            }
+        }
+        resume.extend(recent);
+        self.parse_all(&resume).await
     }
 
     /// Films and series the server finds for `term`.
     pub async fn search(&self, term: &str, limit: i32) -> Result<Vec<MediaItem>, Error> {
         let list = self.get("/search/list", &[("q", term.to_owned())]).await?;
-        let rows: Vec<Value> = match &list {
+        let rows: Vec<Value> = match list {
             // Nothing found.
             Value::Null => Vec::new(),
-            list => list
-                .as_array()
-                .ok_or(Error::InvalidResponse(String::new()))?
-                .iter()
+            Value::Array(rows) => rows
+                .into_iter()
                 .filter(|r| matches!(r["type"].as_str(), Some("Movie" | "TV")))
                 .take(limit.clamp(1, 200) as usize)
-                .cloned()
                 .collect(),
+            _ => {
+                return Err(Error::InvalidResponse(
+                    "fnos search/list: expected list".into(),
+                ))
+            }
         };
         self.parse_all(&rows).await
     }
@@ -456,16 +501,18 @@ impl FnosClient {
         let mut seen = HashSet::new();
         let (mut offset, mut expected_total, mut page) = (0, -1, 1);
         loop {
-            let d = self
+            let mut d = self
                 .post(path, Self::list_query(library_id, page, PAGE_SIZE))
                 .await?;
             let total = d["total"]
                 .as_i64()
                 .and_then(|t| i32::try_from(t).ok())
                 .ok_or(Error::InvalidResponse(String::new()))?;
-            let list = d["list"]
-                .as_array()
-                .ok_or(Error::InvalidResponse(String::new()))?;
+            let Some(Value::Array(list)) = d.get_mut("list").map(Value::take) else {
+                return Err(Error::InvalidResponse(format!(
+                    "fnos {path}: expected list"
+                )));
+            };
             let count =
                 i32::try_from(list.len()).map_err(|_| Error::InvalidResponse(String::new()))?;
             let next = viora_core::catalog::next_page(200, offset, expected_total, total, count)?;
@@ -479,7 +526,7 @@ impl FnosClient {
                 {
                     return Err(Error::InvalidResponse(String::new()));
                 }
-                rows.push(row.clone());
+                rows.push(row);
             }
             expected_total = total;
             match next {
@@ -490,21 +537,6 @@ impl FnosClient {
                 None => return self.parse_all(&rows).await,
             }
         }
-    }
-
-    /// Continue Watching from the play history: partly watched only.
-    pub async fn resume(&self, limit: i32) -> Result<Vec<MediaItem>, Error> {
-        let list = self.get("/play/list", &[]).await?;
-        let rows = list
-            .as_array()
-            .ok_or(Error::InvalidResponse(String::new()))?;
-        Ok(self
-            .parse_all(rows)
-            .await?
-            .into_iter()
-            .filter(|i| i.user_data.as_ref().is_some_and(|u| u.position_ms > 0))
-            .take(limit.clamp(1, 100) as usize)
-            .collect())
     }
 
     pub async fn latest(
@@ -1117,6 +1149,22 @@ fn source(
     }
 }
 
+/// Watched flag and resume position, including the older play/list field names.
+fn watch_state_seconds(j: &Value) -> (bool, i64) {
+    let played = json_flag(if j["watched"].is_null() {
+        &j["is_watched"]
+    } else {
+        &j["watched"]
+    });
+    let ts = if j["ts"].is_null() {
+        &j["watched_ts"]
+    } else {
+        &j["ts"]
+    };
+    let seconds = if played { 0 } else { json_i64(ts).unwrap_or(0) };
+    (played, seconds)
+}
+
 fn parse_item(
     j: &Value,
     genres: &HashMap<i64, String>,
@@ -1137,26 +1185,12 @@ fn parse_item(
         json_i64(&j["duration"]).unwrap_or(0),
         json_i64(&j["runtime"]).unwrap_or(0),
     ) {
-        (s, _) if s > 0 => Some(s * 1000),
-        (_, m) if m > 0 => Some(m * 60_000),
+        (s, _) if s > 0 => Some(s.checked_mul(1000)?),
+        (_, m) if m > 0 => Some(m.checked_mul(60_000)?),
         _ => None,
     };
-    let watched = if j["watched"].is_null() {
-        &j["is_watched"]
-    } else {
-        &j["watched"]
-    };
-    let played = json_flag(watched);
-    let ts = if j["ts"].is_null() {
-        &j["watched_ts"]
-    } else {
-        &j["ts"]
-    };
-    let position_ms = if played {
-        0
-    } else {
-        json_i64(ts).unwrap_or(0) * 1000
-    };
+    let (played, position_seconds) = watch_state_seconds(j);
+    let position_ms = position_seconds.checked_mul(1000)?;
     let parent = json_str(&j["parent_guid"]);
     let number = json_i32(&j["season_number"]);
     let rating = j["vote_average"]

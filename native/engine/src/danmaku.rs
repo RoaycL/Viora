@@ -500,14 +500,10 @@ async fn auto_match(servers: &[String], file_name: &str) -> Option<Matched> {
                 .await
                 .ok()
                 .and_then(|j| {
-                    let m = j["matches"]
-                        .as_array()?
-                        .iter()
-                        .find(|m| m.is_object())?
-                        .clone();
                     if j["isMatched"] != Value::Bool(true) {
                         return None;
                     }
+                    let m = j["matches"].as_array()?.iter().find(|m| m.is_object())?;
                     Some(Matched {
                         episode_id: int(&m["episodeId"])?,
                         anime_title: text(&m["animeTitle"]),
@@ -518,11 +514,20 @@ async fn auto_match(servers: &[String], file_name: &str) -> Option<Matched> {
             (i, found)
         });
     }
-    let mut results: Vec<Option<Matched>> = (0..servers.len()).map(|_| None).collect();
+    // Consume replies in configuration order. Dropping the JoinSet cancels
+    // slower backups as soon as all servers ahead of a match have missed.
+    let mut replies: Vec<_> = (0..servers.len()).map(|_| (false, None)).collect();
+    let mut next = 0;
     while let Some(Ok((i, found))) = tasks.join_next().await {
-        results[i] = found;
+        replies[i] = (true, found);
+        while let Some((true, reply)) = replies.get_mut(next) {
+            if reply.is_some() {
+                return reply.take();
+            }
+            next += 1;
+        }
     }
-    results.into_iter().flatten().next()
+    replies.into_iter().find_map(|(_, found)| found)
 }
 
 /// Parsed comments before filtering, for the last few episodes: switching

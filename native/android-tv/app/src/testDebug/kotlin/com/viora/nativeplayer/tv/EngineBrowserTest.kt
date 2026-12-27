@@ -2,10 +2,14 @@ package com.viora.nativeplayer.tv
 
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -30,11 +34,16 @@ import uniffi.viora_engine.danmakuTarget
 import uniffi.viora_engine.SubtitleLanguage
 import uniffi.viora_engine.segmentConfigDefaults
 import uniffi.viora_engine.WebDavConfig
+import uniffi.viora_engine.ServerAccount
 import uniffi.viora_engine.ServerKind
 import java.io.File
 import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Runs the TV pages' logic over the real engine (host build) and a synthetic
@@ -81,6 +90,7 @@ class EngineBrowserTest {
                 path.startsWith("/Videos/m1/stream") -> 200 to video
                 path == "/Users/u1/FavoriteItems/m1" || path == "/Users/u1/PlayedItems/m1" -> 200 to "{}"
                 path == "/System/Info/Public" -> 200 to """{"ServerName":"loopback","Version":"10.9.0","Id":"srv"}"""
+                path == "/search/multi" -> 200 to """{"results":[]}"""
                 !auth.contains("tok-123") -> 401 to "{}"
                 path == "/Users/u1/Views" ->
                     200 to """{"Items":[{"Id":"lib1","Name":"电影","CollectionType":"movies"}],"TotalRecordCount":1}"""
@@ -95,6 +105,10 @@ class EngineBrowserTest {
                 path == "/Users/u1/Items/Resume" ->
                     200 to """{"Items":[{"Id":"m1","Name":"流浪地球","Type":"Movie",
                         "UserData":{"PlaybackPositionTicks":600000000,"Played":false}}],"TotalRecordCount":1}"""
+                path == "/Users/u1/Items" && exchange.requestURI.query.orEmpty().contains("SearchTerm=地球") ->
+                    200 to """{"Items":[{"Id":"m1","Name":"流浪地球","Type":"Movie","ProductionYear":2019}],"TotalRecordCount":1}"""
+                path == "/Users/u1/Items" && exchange.requestURI.query.orEmpty().contains("SearchTerm=") ->
+                    200 to """{"Items":[],"TotalRecordCount":0}"""
                 path == "/Users/u1/Items" && exchange.requestURI.query.orEmpty().contains("Filters=IsPlayed") ->
                     200 to """{"Items":[{"Id":"m1","Name":"流浪地球","Type":"Movie"},
                         {"Id":"m2","Name":"满江红","Type":"Movie","UserData":{"Played":true}}],"TotalRecordCount":2}"""
@@ -386,11 +400,13 @@ class EngineBrowserTest {
     }
 
     /** A second Jellyfin with one title the first server doesn't have. */
-    private fun secondServer(): HttpServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
+    private fun secondServer(beforeItems: () -> Unit = {}): HttpServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
         createContext("/") { exchange ->
             val path = exchange.requestURI.path
             val auth = exchange.requestHeaders.getFirst("Authorization").orEmpty()
             val body = exchange.requestBody.readBytes().toString(Charsets.UTF_8)
+            val query = exchange.requestURI.query.orEmpty()
+            if (path.startsWith("/Users/u2/Items")) beforeItems()
             val (status, reply) = when {
                 path == "/Users/AuthenticateByName" && body.contains("\"Pw\":\"other-pw\"") ->
                     200 to """{"AccessToken":"tok-b","User":{"Id":"u2"}}"""
@@ -398,8 +414,13 @@ class EngineBrowserTest {
                 !auth.contains("tok-b") -> 401 to "{}"
                 path == "/Users/u2/Views" ->
                     200 to """{"Items":[{"Id":"libB","Name":"纪录片","CollectionType":"movies"}],"TotalRecordCount":1}"""
-                path == "/Users/u2/Items" && exchange.requestURI.query.orEmpty().contains("SearchTerm=") ->
-                    if (exchange.requestURI.query.contains("SearchTerm=脉动")) 200 to """{"Items":[{"Id":"b1","Name":"地球脉动","Type":"Movie","ProductionYear":2006}],"TotalRecordCount":1}"""
+                path == "/Users/u2/Items/Resume" ->
+                    200 to """{"Items":[{"Id":"b1","Name":"地球脉动","Type":"Movie","UserData":{"PlaybackPositionTicks":300000000}}],"TotalRecordCount":1}"""
+                path == "/Users/u2/Items" && query.contains("Filters=IsPlayed") ->
+                    200 to """{"Items":[],"TotalRecordCount":0}"""
+                path == "/Users/u2/Items" && query.contains("SearchTerm=offline") -> 503 to "{}"
+                path == "/Users/u2/Items" && query.contains("SearchTerm=") ->
+                    if (query.contains("SearchTerm=脉动") || query.contains("SearchTerm=地球")) 200 to """{"Items":[{"Id":"b1","Name":"地球脉动","Type":"Movie","ProductionYear":2006}],"TotalRecordCount":1}"""
                     else 200 to """{"Items":[],"TotalRecordCount":0}"""
                 // The library read and the incremental index read get the same two titles.
                 path == "/Users/u2/Items" ->
@@ -416,6 +437,237 @@ class EngineBrowserTest {
             exchange.responseBody.use { it.write(bytes) }
         }
         start()
+    }
+
+    /** Put the blocked server first regardless of which one was last opened. */
+    private suspend fun slowFirst(check: suspend CoroutineScope.(EngineBrowser, CountDownLatch) -> Unit) {
+        val gate = CountDownLatch(1)
+        val other = secondServer { gate.await(10, TimeUnit.SECONDS) }
+        try {
+            browser().use { browser ->
+                browser.settings.tmdb = EngineSettings.Tmdb("local", false, address)
+                browser.signIn(ServerKind.JELLYFIN, "http://127.0.0.1:${other.address.port}", "bob", "other-pw")
+                val slow = browser.serverId!!
+                browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+                browser.move(slow, -1)
+                assertEquals(slow, browser.visibleServers().first().id)
+                coroutineScope { check(browser, gate) }
+            }
+        } finally {
+            gate.countDown()
+            other.stop(0)
+        }
+    }
+
+    @Test
+    fun automaticIndexSyncIsSharedOnlyWhileTheSameAccountIsActive() = runBlocking {
+        val requests = Channel<Unit>(Channel.UNLIMITED)
+        val replies = Semaphore(0)
+        val slow = secondServer {
+            requests.trySend(Unit)
+            replies.tryAcquire(10, TimeUnit.SECONDS)
+        }
+        val freshReads = AtomicInteger()
+        val fresh = secondServer { freshReads.incrementAndGet() }
+        try {
+            browser().use { browser ->
+                browser.signIn(ServerKind.JELLYFIN, "http://127.0.0.1:${slow.address.port}", "bob", "other-pw")
+                val id = browser.serverId!!
+                val home = launch { browser.ensureIndex(id) }
+                withTimeout(3_000) { requests.receive() }
+                val search = async(start = CoroutineStart.UNDISPATCHED) { browser.ensureIndex(id) }
+                home.cancel()
+                replies.release()
+                withTimeout(3_000) { search.await() }
+                assertTrue(home.isCancelled)
+                assertTrue("a duplicate sync reached the server", requests.tryReceive().isFailure)
+                assertEquals(2u, browser.store.indexCount(id))
+
+                // A completed job must not mask an invalidated index. Reconnecting the
+                // same user on a new line must not wait for the old line's response.
+                browser.store.bindIndexAccounts(emptyMap())
+                val stale = async { runCatching { browser.ensureIndex(id) }.exceptionOrNull() }
+                withTimeout(3_000) { requests.receive() }
+                val next = ServerAccount(ServerKind.JELLYFIN, "http://127.0.0.1:${fresh.address.port}", "bob", browser.identity)
+                next.restore("u2", "tok-b")
+                browser.take(id, next, "u2")
+                withTimeout(3_000) { browser.ensureIndex(id) }
+                assertEquals(1, freshReads.get())
+                replies.release()
+                assertTrue(stale.await() is FormException)
+                browser.syncAgain(id)
+                assertEquals(2, freshReads.get())
+            }
+        } finally {
+            replies.release(2)
+            slow.stop(0)
+            fresh.stop(0)
+        }
+    }
+
+    @Test
+    fun historyPublishesFastServerBeforeBlockedFirstServer() = runBlocking {
+        slowFirst { browser, gate ->
+            val early = CompletableDeferred<List<String>>()
+            val result = async { browser.continueWatching { rows -> early.complete(rows.map { it.item.id }) } }
+            val partial = CompletableDeferred<Unit>()
+            val cancelled = launch {
+                browser.history { partial.complete(Unit) }
+                fail("a cancelled page consumed the final feed")
+            }
+            try {
+                assertEquals(listOf("m1", "m2"), withTimeout(3_000) { early.await() })
+                withTimeout(3_000) { partial.await() }
+                assertFalse(result.isCompleted)
+            } finally {
+                cancelled.cancel()
+                gate.countDown()
+            }
+            // Equal timestamps still use configured order, not completion order.
+            assertEquals(listOf("b1", "m1", "m2"), result.await().map { it.item.id })
+            cancelled.join()
+            assertTrue(cancelled.isCancelled)
+        }
+    }
+
+    @Test
+    fun recentlyAddedShowsNewIndexWhileAnotherServerIsBlocked() = runBlocking {
+        slowFirst { browser, gate ->
+            val early = CompletableDeferred<Set<String>>()
+            val result = async { browser.recentlyAdded { rows -> early.complete(rows.map { it.serverId }.toSet()) } }
+            try {
+                assertEquals(setOf(browser.serverId!!), withTimeout(3_000) { early.await() })
+                assertFalse(result.isCompleted)
+            } finally {
+                gate.countDown()
+            }
+            assertEquals(browser.visibleServers().map { it.id }.toSet(), result.await().map { it.serverId }.toSet())
+        }
+    }
+
+    @Test
+    fun aSyncFinishingDuringFirstPaintIsNotLost() = runBlocking {
+        val other = secondServer()
+        try {
+            for (search in listOf(false, true)) browser("overlap-$search").use { browser ->
+                browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+                val first = browser.serverId!!
+                browser.syncAgain(first)
+                browser.signIn(ServerKind.JELLYFIN, "http://127.0.0.1:${other.address.port}", "bob", "other-pw")
+                val second = browser.serverId!!
+                var synced = false
+                suspend fun finishOtherPage(ids: Set<String>) {
+                    if (synced) return
+                    assertEquals(setOf(first), ids)
+                    browser.ensureIndex(second)
+                    synced = true
+                }
+                val final = if (search) {
+                    // Neither live server matches this prefix. Only the new index can add a copy.
+                    browser.search("流浪") { rows -> finishOtherPage(rows.single().copies.map { it.serverId }.toSet()) }
+                        .first.single().copies
+                } else {
+                    browser.recentlyAdded { rows -> finishOtherPage(rows.map { it.serverId }.toSet()) }
+                }
+                assertTrue(synced)
+                assertEquals(setOf(first, second), final.map { it.serverId }.toSet())
+            }
+        } finally {
+            other.stop(0)
+        }
+    }
+
+    @Test
+    fun searchPublishesFastMatchesWithoutDuplicateOrStaleReplies() = runBlocking {
+        slowFirst { browser, gate ->
+            // No index hits, so the only early result must be the faster live search.
+            browser.visibleServers().forEach { browser.setIndexed(it.id, false) }
+            val early = CompletableDeferred<Unit>()
+            val updates = mutableListOf<List<String>>()
+            val result = async {
+                browser.search("地球") { titles ->
+                    updates += titles.map { it.copies.first().item.id }
+                    early.complete(Unit)
+                }
+            }
+            try {
+                withTimeout(3_000) { early.await() }
+                assertFalse(result.isCompleted)
+                // The second search has the same title from the index. Removing the
+                // account while both wait must invalidate both kinds of early answers.
+                val fast = browser.serverId!!
+                browser.setIndexed(fast, true)
+                val local = CompletableDeferred<Unit>()
+                val indexed = async { browser.search("流浪") { local.complete(Unit) } }
+                withTimeout(3_000) { local.await() }
+                browser.removeServer(fast)
+                gate.countDown()
+                assertTrue(indexed.await().first.isEmpty())
+            } finally {
+                gate.countDown()
+            }
+            assertEquals(listOf("b1"), result.await().first.map { it.copies.first().item.id })
+            assertEquals(listOf(listOf("m1")), updates)
+        }
+    }
+
+    @Test
+    fun oneLetterSearchStaysLocalAndRejectsChangedAccounts() = runBlocking {
+        browser().use { browser ->
+            browser.settings.tmdb = EngineSettings.Tmdb("local", false, address)
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            val id = browser.serverId!!
+            browser.syncAgain(id)
+            browser.drop(id)
+            seen.clear()
+            assertEquals("m1", browser.search(" 流 ") { fail("single character returned twice") }.first.single().copies.single().item.id)
+            assertTrue(browser.search("🍿").first.isEmpty())
+            val record = browser.record(id)!!
+            browser.store.saveServer(record.copy(username = "new-user"))
+            assertTrue(browser.search("流").first.isEmpty())
+            assertNull(browser.accountOf(id))
+            assertTrue("unexpected network calls: $seen", seen.isEmpty())
+        }
+    }
+
+    @Test
+    fun syncedUserAloneCannotShowTitlesOrReviveARemovedLogin() = runBlocking {
+        browser().use { browser ->
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            val id = browser.serverId!!
+            browser.syncAgain(id)
+            browser.store.saveServer(browser.record(id)!!.copy(userId = "u1"))
+            browser.drop(id)
+            browser.forgetSession(id)
+            browser.keepPassword(id, null)
+            seen.clear()
+            assertTrue(browser.search("流").first.isEmpty())
+            assertTrue(browser.search("流浪") { fail("signed-out search leaked a local hit") }.first.isEmpty())
+            assertTrue(browser.recentlyAdded { fail("signed-out home leaked a local hit") }.isEmpty())
+            assertEquals(2u, browser.store.indexCount(id))
+            assertTrue(seen.isEmpty())
+
+            val started = CompletableDeferred<Unit>()
+            val release = CountDownLatch(1)
+            server.createContext("/Users/AuthenticateByName") { exchange ->
+                exchange.requestBody.readBytes()
+                started.complete(Unit)
+                release.await(5, TimeUnit.SECONDS)
+                val bytes = """{"AccessToken":"late","User":{"Id":"u1"}}""".toByteArray()
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
+            browser.keepPassword(id, "secret-pw")
+            val login = async { browser.open(id) }
+            try {
+                withTimeout(3_000) { started.await() }
+                browser.removeServer(id)
+            } finally {
+                release.countDown()
+            }
+            assertNull(login.await())
+            assertNull(browser.savedSession(id))
+        }
     }
 
     @Test
@@ -436,10 +688,27 @@ class EngineBrowserTest {
                 assertTrue(browser.picture(found.first.single().copies.single(), 300)!!.url.startsWith(otherAddress))
                 // On both: one title with two copies.
                 assertEquals(listOf(setOf(first to "m1", second to "b2")), ids(browser.search("流浪地球")))
+                // A signed-in server hidden by kids mode keeps its index, but cannot
+                // supply search hits, versions, or history, or receive any more requests.
+                browser.store.saveServer(browser.record(first)!!.copy(adult = true))
+                browser.settings.tmdb = EngineSettings.Tmdb("local", false, otherAddress)
+                browser.settings.enableParental(12, "1234", false)
+                try {
+                    seen.clear()
+                    assertEquals(listOf(setOf(second to "b2")), ids(browser.search("流浪地球")))
+                    assertEquals(listOf(second), browser.copiesOf(null, false, "900001", null).map { it.serverId })
+                    assertEquals(listOf(second), browser.continueWatching().map { it.serverId })
+                    assertTrue("hidden server received requests: $seen", seen.isEmpty())
+                } finally {
+                    browser.settings.disableParental("1234")
+                }
+                assertEquals(setOf(first, second), browser.search("流").first.single().copies.map { it.serverId }.toSet())
                 // Without its index a server is still asked itself.
                 browser.setIndexed(second, false)
                 assertTrue(browser.search("dqmd").first.isEmpty())
                 assertEquals(listOf(setOf(second to "b1")), ids(browser.search("脉动")))
+                assertTrue(browser.search("none").second.isEmpty())
+                assertEquals(listOf(nameOf(browser.record(second)!!)), browser.search("offline").second)
                 browser.setIndexed(second, true)
                 // Every version on every server; the one watched last comes first.
                 val movie = browser.items().first { it.id == "m1" }

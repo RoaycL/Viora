@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -89,6 +89,8 @@ const SCHEMA: &[&str] = &[
      ALTER TABLE pending_reports ADD COLUMN duration_ms INTEGER;
      ALTER TABLE pending_reports ADD COLUMN ended INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE play_history ADD COLUMN resume_ms INTEGER",
+    // 10: skip absent external IDs and scan only search keys, newest first.
+    crate::index::SEARCH_INDEXES,
 ];
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -223,14 +225,15 @@ pub struct Store {
 }
 
 impl Store {
-    fn open_connection(db: Connection) -> Result<Arc<Self>, Error> {
-        db.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=3000;",
-        )
-        .map_err(storage)?;
+    fn schema_version(db: &Connection) -> Result<usize, Error> {
         let version: i64 = db
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(storage)?;
+        if version < 0 {
+            return Err(Error::Storage(format!(
+                "store.open: invalid schema {version}"
+            )));
+        }
         let known = SCHEMA.len() as i64;
         if version > known {
             // Written by a newer Viora: don't touch it.
@@ -238,12 +241,27 @@ impl Store {
                 "store.open: database schema {version} is newer than supported version {known}"
             )));
         }
-        for (i, step) in SCHEMA.iter().enumerate().skip(version as usize) {
-            db.execute_batch(&format!(
-                "BEGIN; {step}; PRAGMA user_version = {}; COMMIT;",
-                i + 1
-            ))
-            .map_err(storage)?;
+        Ok(version as usize)
+    }
+
+    fn open_connection(mut db: Connection) -> Result<Arc<Self>, Error> {
+        db.execute_batch(
+            "PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
+        )
+        .map_err(storage)?;
+        if Self::schema_version(&db)? < SCHEMA.len() {
+            // Another opener may finish the upgrade while we wait for the
+            // writer. Re-read the version under the lock before running DDL.
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage)?;
+            let version = Self::schema_version(&tx)?;
+            for step in &SCHEMA[version..] {
+                tx.execute_batch(step).map_err(storage)?;
+            }
+            tx.pragma_update(None, "user_version", SCHEMA.len() as i64)
+                .map_err(storage)?;
+            tx.commit().map_err(storage)?;
         }
         Ok(Arc::new(Self {
             db: Mutex::new(db),

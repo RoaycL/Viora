@@ -191,6 +191,35 @@ async fn an_old_stop_ack_cannot_remove_a_new_session_even_when_rewound() {
     );
 }
 
+#[test]
+fn timestamp_only_history_orders_remote_copies_without_overriding_their_positions() {
+    let store = Store::in_memory().unwrap();
+    store.record_played("a".into(), "film".into(), 200).unwrap();
+    store.record_played("b".into(), "film".into(), 100).unwrap();
+    let copy = |scope: &str, position_ms| ResumeCopy {
+        account_scope: scope.into(),
+        item_id: "film".into(),
+        remote: Some(UserData {
+            position_ms,
+            ..Default::default()
+        }),
+        selected: scope == "b",
+    };
+    assert_eq!(
+        store
+            .resume_across(vec![copy("b", 80_000), copy("a", 5_000)])
+            .unwrap(),
+        5_000
+    );
+    // No progress on a new copy is not a newer completion.
+    assert_eq!(
+        store
+            .resume_across(vec![copy("b", 80_000), copy("a", 0)])
+            .unwrap(),
+        80_000
+    );
+}
+
 #[tokio::test]
 async fn newer_remote_completion_beats_a_pending_stop_and_older_cross_server_progress() {
     let (base, seen) = serve(Box::new(|_| {
@@ -387,11 +416,9 @@ async fn migration_keeps_v8_pending_stops_and_never_sends_another_accounts_rows(
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("store.db");
     {
+        drop(Store::open(path.to_string_lossy().into()).unwrap());
         let connection = rusqlite::Connection::open(&path).unwrap();
-        connection.execute_batch("CREATE TABLE pending_reports(account TEXT,item_id TEXT,server_id TEXT,
-                source_id TEXT,position_ms INTEGER,at_ms INTEGER,play_session_id TEXT,PRIMARY KEY(account,item_id));
-            CREATE TABLE play_history(account TEXT,item_id TEXT,played_at_ms INTEGER,PRIMARY KEY(account,item_id));
-            PRAGMA user_version=8;").unwrap();
+        common::older_schema(&connection, 8);
         for account in [scope(), "other".into()] {
             connection
                 .execute(

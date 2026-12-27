@@ -266,7 +266,7 @@ internal sealed partial class ShellWindow
                 var title = IsEpisode ? _parent : Item;
                 var tmdb = title?.TmdbId ?? _tmdb?.Card.Id.ToString(CultureInfo.InvariantCulture) ?? _card?.Id.ToString(CultureInfo.InvariantCulture);
                 if (_home is null || title is not null)
-                    _copies = [.. await Engine.CopiesOf(_home is null ? null : _copies[0].Item, _series || IsEpisode, tmdb, title?.ImdbId ?? _tmdb?.ImdbId)];
+                    _copies = [.. await Engine.CopiesOf(_home is null ? null : _copies[0], _series || IsEpisode, tmdb, title?.ImdbId ?? _tmdb?.ImdbId)];
             }
             finally { _copiesKnown = true; }
             if (!_open) return;

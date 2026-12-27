@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 use common::{identity, serve, Seen};
 use serde_json::{json, Value};
+use viora_engine::ffi::ServerAccount;
 use viora_engine::fnos::{self, FnosClient};
-use viora_engine::models::{ItemKind, ReportKind, StreamKind, VideoRange};
+use viora_engine::models::{ItemKind, ReportKind, ServerKind, StreamKind, VideoRange};
 use viora_engine::Error;
 
 fn path(target: &str) -> &str {
@@ -254,6 +255,106 @@ async fn bad_signature_is_retried() {
         ),
         (Some("tv1"), Some("s1"), Some("剧"))
     );
+}
+
+#[tokio::test]
+async fn resume_only_looks_up_seasons_that_make_the_cut() {
+    let (base, log) = server(|seen| match path(&seen.target) {
+        "/v/api/v1/play/list" => {
+            let mut rows = Vec::new();
+            for i in 0..100 {
+                let mut row = json!({
+                    "guid": format!("ep{i}"), "type": "Episode", "parent_guid": format!("s{i}"),
+                    "is_watched": i < 50, "watched_ts": "42"
+                });
+                if i == 50 {
+                    row["ts"] = json!(0);
+                }
+                if i == 51 {
+                    row["watched"] = json!("1");
+                }
+                rows.push(row);
+            }
+            Some(ok(Value::Array(rows)))
+        }
+        p if p.starts_with("/v/api/v1/item/") => Some(ok(json!({"parent_guid":"series"}))),
+        _ => None,
+    });
+    let items = signed_in(&base).resume(1).await.unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, "ep52");
+    assert_eq!(items[0].series_id.as_deref(), Some("series"));
+    assert_eq!(items[0].user_data.as_ref().unwrap().position_ms, 42_000);
+    let requests = log.lock().unwrap();
+    let lookups: Vec<_> = requests
+        .iter()
+        .map(|r| path(&r.target))
+        .filter(|p| p.starts_with("/v/api/v1/item/"))
+        .collect();
+    assert_eq!(lookups.len(), 1);
+    assert_eq!(lookups[0], "/v/api/v1/item/s52");
+}
+
+#[tokio::test]
+async fn watch_history_reads_one_snapshot_with_independent_limits_and_overlapping_episodes() {
+    let (base, log) = server(|seen| match path(&seen.target) {
+        "/v/api/v1/play/list" => Some(ok(json!([
+            {"guid": "show", "type": "TV"},
+            {"guid": "finished", "type": "Movie", "is_watched": "1", "ts": 51},
+            {"guid": "a", "type": "Episode", "parent_guid": "s1", "watched_ts": "12"},
+            {"guid": "past-recent-limit", "type": "Movie", "watched": true},
+            {"guid": "b", "type": "Episode", "parent_guid": "s1", "ts": 14},
+            {"guid": "older", "type": "Episode", "parent_guid": "s2", "ts": 23}
+        ]))),
+        "/v/api/v1/item/s1" => Some(ok(json!({"parent_guid":"series"}))),
+        _ => None,
+    });
+    let account = ServerAccount::new(ServerKind::Fnos, base, "me".into(), identity()).unwrap();
+    account.restore("u".into(), "tok".into()).await.unwrap();
+    for limit in [0, 101] {
+        assert!(matches!(
+            account.watch_history(limit).await,
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+    assert!(log.lock().unwrap().is_empty());
+    let items = account.watch_history(2).await.unwrap();
+    assert_eq!(
+        items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+        ["a", "b", "finished"]
+    );
+    assert_eq!(items[0].user_data.as_ref().unwrap().position_ms, 12_000);
+    assert_eq!(items[1].series_id.as_deref(), Some("series"));
+    let requests = log.lock().unwrap();
+    assert_eq!(
+        requests.iter().map(|r| path(&r.target)).collect::<Vec<_>>(),
+        [
+            "/v/api/v1/play/list",
+            "/v/api/v1/item/s1",
+            "/v/api/v1/tag/genres"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn resume_does_not_hide_a_malformed_row_beyond_the_limit() {
+    let (base, _) = server(|seen| match path(&seen.target) {
+        "/v/api/v1/play/list" => Some(ok(json!([
+            {"guid": "m1", "type": "Movie", "ts": 5},
+            {"guid": "  ", "type": "Episode", "watched": true}
+        ]))),
+        _ => None,
+    });
+    assert!(matches!(
+        signed_in(&base).resume(1).await,
+        Err(Error::InvalidResponse(_))
+    ));
+    let account = ServerAccount::new(ServerKind::Fnos, base, "me".into(), identity()).unwrap();
+    account.restore("u".into(), "tok".into()).await.unwrap();
+    assert!(matches!(
+        account.watch_history(1).await,
+        Err(Error::InvalidResponse(_))
+    ));
 }
 
 #[tokio::test]

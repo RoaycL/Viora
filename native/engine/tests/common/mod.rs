@@ -1,4 +1,4 @@
-//! Synthetic loopback HTTP server shared by the client tests.
+//! Shared fixtures for the native engine tests.
 #![allow(dead_code)]
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -6,6 +6,36 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use viora_engine::ClientIdentity;
+
+/// Recreate the previous on-disk layout without discarding the fixture data.
+pub fn older_schema(db: &rusqlite::Connection, version: u32) {
+    assert!((7..=9).contains(&version));
+    db.execute_batch(
+        "DROP INDEX index_items_search;
+         DROP INDEX index_items_initials;
+         DROP INDEX index_items_tmdb;
+         DROP INDEX index_items_imdb;
+         DROP INDEX index_items_tvdb;
+         CREATE INDEX index_items_tmdb ON index_items (tmdb);
+         CREATE INDEX index_items_imdb ON index_items (imdb);
+         CREATE INDEX index_items_tvdb ON index_items (tvdb);",
+    )
+    .unwrap();
+    if version < 9 {
+        db.execute_batch(
+            "ALTER TABLE pending_reports DROP COLUMN revision;
+             ALTER TABLE pending_reports DROP COLUMN duration_ms;
+             ALTER TABLE pending_reports DROP COLUMN ended;
+             ALTER TABLE play_history DROP COLUMN resume_ms;",
+        )
+        .unwrap();
+    }
+    if version < 8 {
+        db.execute_batch("ALTER TABLE index_accounts DROP COLUMN sync_id")
+            .unwrap();
+    }
+    db.pragma_update(None, "user_version", version).unwrap();
+}
 
 #[derive(Clone, Debug)]
 pub struct Seen {

@@ -49,6 +49,7 @@ internal sealed partial class ShellWindow
     private sealed class HomeKept
     {
         public required (string Servers, TmdbConfig Tmdb) Scope { get; init; }
+        public required Dictionary<string, string> Names { get; init; }
         public IReadOnlyList<ServerItem> Resume { get; set; } = [];
         public IReadOnlyList<ServerItem> Recent { get; set; } = [];
         public Dictionary<TmdbRow, TmdbCard[]> Titles { get; } = [];
@@ -56,6 +57,7 @@ internal sealed partial class ShellWindow
     }
 
     private HomeKept? _homeKept;
+    private int _resumeTurn;
 
     private const string ResumeRow = "resume", RecentRow = "recent", PeopleRow = "people", NetworkRow = "networks";
     /// <summary>The stable app's rows in its order.</summary>
@@ -75,10 +77,15 @@ internal sealed partial class ShellWindow
         AddAccelerator(home, Windows.System.VirtualKey.O, Windows.System.VirtualKeyModifiers.Control, () => OpenPlayer());
 
         var scope = Engine.HomeScope;
-        if (_homeKept is not { } kept || kept.Scope != scope) _homeKept = kept = new HomeKept { Scope = scope };
+        var visible = Engine.VisibleServers();
+        if (_homeKept is not { } kept || kept.Scope != scope) _homeKept = kept = new HomeKept
+        {
+            Scope = scope,
+            Names = visible.ToDictionary(r => r.Id, r => r.Name.Length > 0 ? r.Name : r.Username),
+        };
         bool Alive() => ReferenceEquals(_engineHome, home) && !_exiting;
         var tmdb = Engine.TmdbOn;
-        var servers = Engine.VisibleServers().Length > 0;
+        var servers = visible.Length > 0;
         void ToSettings() => SelectPage(ShellPage.Settings);
 
         // ---- the top: 今日趋势, else what came in last, else why there is nothing ----
@@ -89,7 +96,7 @@ internal sealed partial class ShellWindow
             var trending = kept.Titles.GetValueOrDefault(TmdbRow.TrendingDay) ?? [];
             var features = trending.Where(c => !string.IsNullOrEmpty(c.BackdropPath)).Take(8).Select(c => TmdbFeature(c, "今日趋势")).ToList();
             if (features.Count == 0)
-                features = kept.Recent.Where(o => !string.IsNullOrEmpty(o.Item.BackdropImageTag)).Take(8).Select(o => ServerFeature(o, "最近入库", named: false)).ToList();
+                features = kept.Recent.Where(o => !string.IsNullOrEmpty(o.Item.BackdropImageTag)).Take(8).Select(o => ServerFeature(o, "最近入库")).ToList();
             if (features.Count > 0) home.Features(features);
             else if (!tmdb) home.Welcome(servers ? null : () => { SelectPage(ShellPage.Library); EditServer(null); }, ToSettings);
             else if (trendingFailed) home.TopNote("今日推荐", "推荐加载失败", "重试", () => _ = FillTrending());
@@ -100,23 +107,29 @@ internal sealed partial class ShellWindow
         {
             trendingFailed = trendingAsked = false;
             ShowTop();
-            try { kept.Titles[TmdbRow.TrendingDay] = await Engine.TmdbTitles(TmdbRow.TrendingDay); }
+            try
+            {
+                var titles = await Engine.TmdbTitles(TmdbRow.TrendingDay);
+                if (Alive()) kept.Titles[TmdbRow.TrendingDay] = titles;
+            }
             catch (Exception e) when (Expected(e)) { trendingFailed = true; }
             trendingAsked = true;
             if (Alive()) ShowTop();
         }
 
-        async Task FillRecent()
+        async Task FillRecent(Task<bool> ready)
         {
+            IReadOnlyList<ServerItem>? shown = null;
             void Show(IReadOnlyList<ServerItem> items)
             {
-                if (!Alive()) return;
-                kept.Recent = items;
-                home.Row(RecentRow, new MediaRow("最近入库", MediaCardShape.Poster, items.Select(o => PosterCard(o) with { Feature = ServerFeature(o, "最近入库") }).ToList()));
-                ShowTop();
+                if (!Alive() || shown is not null && shown.SequenceEqual(items)) return;
+                shown = kept.Recent = items;
+                home.Row(RecentRow, new MediaRow("最近入库", MediaCardShape.Poster, items.Select(o => PosterCard(o) with
+                    { Feature = ServerFeature(o, "最近入库", kept.Names.GetValueOrDefault(o.ServerId, "")) }).ToList()));
+                if (kept.Titles.GetValueOrDefault(TmdbRow.TrendingDay)?.Any(c => !string.IsNullOrEmpty(c.BackdropPath)) != true) ShowTop();
             }
             if (kept.Recent.Count > 0) Show(kept.Recent);
-            try { Show(await Engine.RecentlyAdded(p => { if (p.Count > 0) Show(p); })); }
+            try { Show(await Engine.RecentlyAdded(p => { if (p.Count > 0) Show(p); }, ready)); }
             catch (Exception e) when (Expected(e)) { } // the row keeps what it had; 继续观看 says when no server answers
         }
 
@@ -130,8 +143,8 @@ internal sealed partial class ShellWindow
             try
             {
                 var cards = await Engine.TmdbTitles(row);
-                kept.Titles[row] = cards;
                 if (!Alive()) return;
+                kept.Titles[row] = cards;
                 if (cards.Length > 0) Show(cards, title);
                 else home.Missing(id, title, MediaCardShape.Poster, "暂无推荐内容", "重试", () => _ = FillTitles(row, title));
             }
@@ -149,7 +162,11 @@ internal sealed partial class ShellWindow
             if (kept.People.Length > 0) Show();
             else home.Waiting(PeopleRow, "热门人物", MediaCardShape.Person);
             var failed = false;
-            try { kept.People = await Engine.PopularPeople(); }
+            try
+            {
+                var people = await Engine.PopularPeople();
+                if (Alive()) kept.People = people;
+            }
             catch (Exception e) when (Expected(e)) { failed = true; }
             if (!Alive()) return;
             if (kept.People.Length > 0) Show();
@@ -158,8 +175,11 @@ internal sealed partial class ShellWindow
 
         if (servers)
         {
-            _ = FillResume(home, kept);
-            _ = FillRecent();
+            // Both rows start immediately, but only one may restore the account.
+            // A later visit or post-playback refresh checks its own session.
+            var ready = Engine.Ready();
+            _ = FillResume(home, kept, ready);
+            _ = FillRecent(ready);
         }
         if (tmdb)
         {
@@ -185,37 +205,42 @@ internal sealed partial class ShellWindow
 
     private static bool Expected(Exception e) => e is EngineException or InvalidOperationException or ObjectDisposedException;
 
-    private async Task FillResume(EngineHomeSurface home, HomeKept kept)
+    private async Task FillResume(EngineHomeSurface home, HomeKept kept, Task<bool>? ready = null)
     {
+        var turn = ++_resumeTurn;
+        var before = kept.Resume.Count;
+        bool Alive() => turn == _resumeTurn && ReferenceEquals(_engineHome, home) && !_exiting;
         void Show(IReadOnlyList<ServerItem> items, bool syncing)
         {
-            if (!ReferenceEquals(_engineHome, home) || _exiting) return;
+            if (!Alive()) return;
             kept.Resume = items;
-            home.Row(ResumeRow, new MediaRow(syncing ? "继续观看 · 同步中" : "继续观看", MediaCardShape.Landscape, items.Select(ResumeCard).ToList()));
+            home.Row(ResumeRow, new MediaRow(syncing ? "继续观看 · 同步中" : "继续观看", MediaCardShape.Landscape,
+                items.Select(o => ResumeCard(o, kept.Names.GetValueOrDefault(o.ServerId, ""))).ToList()));
         }
         if (kept.Resume.Count > 0) Show(kept.Resume, true);
         else home.Waiting(ResumeRow, "继续观看", MediaCardShape.Landscape);
-        try { Show(await Engine.ContinueWatching(p => { if (kept.Resume.Count == 0 && p.Count > 0) Show(p, true); }), false); }
+        try { Show(await Engine.ContinueWatching(p => { if (p.Count > 0 && p.Count >= before) Show(p, true); }, ready), false); }
         catch (Exception e) when (Expected(e))
         {
             Show(kept.Resume, false);
-            if (ReferenceEquals(_engineHome, home)) SayOnHome("服务器暂时连不上：" + EngineTrialSession.Describe(e));
+            if (Alive()) SayOnHome("服务器暂时连不上：" + EngineTrialSession.Describe(e));
         }
     }
 
     /// <summary>After playing: the title moves to the front of 继续观看, once the server has heard where it stopped.</summary>
     private async void RefreshResume()
     {
-        if (_engineHome is null) return;
+        if (_engineHome is not { } home || _homeKept is not { } kept) return;
+        var turn = ++_resumeTurn;
         await Task.Delay(TimeSpan.FromSeconds(1.5));
-        if (_engineHome is { } home && _homeKept is { } kept && !_exiting) await FillResume(home, kept);
+        if (turn == _resumeTurn && ReferenceEquals(_engineHome, home) && !_exiting) await FillResume(home, kept);
     }
 
     /// <summary>观看记录's card, with the title at the top of the page while it is in focus. A finished one opens at what comes next.</summary>
-    private MediaCard ResumeCard(ServerItem o) => WatchedCard(o) with
+    private MediaCard ResumeCard(ServerItem o, string server) => WatchedCard(o, server) with
     {
         Open = () => { if (o.Item.UserData?.Played == true) OpenWatched(o.Item, o.ServerId); else PlayOn(o); },
-        Feature = ServerFeature(o, "继续观看"), Rest = o.Item.UserData?.Played == true ? null : () => WarmUp(o),
+        Feature = ServerFeature(o, "继续观看", server), Rest = o.Item.UserData?.Played == true ? null : () => WarmUp(o),
     };
 
     /// <summary>播放预加载: a title somebody stays on is likely the next one to play.</summary>
@@ -248,13 +273,11 @@ internal sealed partial class ShellWindow
             Logo = () => TitleArt(card.IsTv, card.Id),
         };
 
-    /// <param name="named">Says which server it is on.</param>
-    private HomeFeature ServerFeature(ServerItem o, string badge, bool named = true)
+    private HomeFeature ServerFeature(ServerItem o, string badge, string server = "")
     {
         var item = o.Item;
         var episode = item.Kind == ItemKind.Episode;
         var kind = item.Kind switch { ItemKind.Series => "剧集", ItemKind.Episode => "单集", _ => "电影" };
-        var server = named ? Engine.ServerName(o.ServerId) : "";
         return new HomeFeature(KeyOf(o), episode ? item.SeriesName ?? item.Name : item.Name, badge, server.Length > 0 ? $"{kind} · {server}" : kind, () => OpenOn(o))
         {
             LatinTitle = episode ? $"{PlayerRules.EpisodeCode(item)}  {item.Name}".Trim() : item.OriginalTitle,

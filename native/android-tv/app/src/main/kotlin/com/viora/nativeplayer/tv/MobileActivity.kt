@@ -24,6 +24,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -231,7 +232,7 @@ internal class MobileActivity : ComponentActivity() {
     }
 
     /** A large library needs one bounded, recycling viewport rather than a grid in a ScrollView. */
-    fun showGrid(body: LinearLayout, cards: List<MobileCard>) {
+    fun showGrid(body: LinearLayout, cards: List<MobileCard>, incremental: Boolean = false) {
         val parent = if (body.parent === scroll) {
             scroll.removeView(body)
             content.removeAllViews()
@@ -243,6 +244,11 @@ internal class MobileActivity : ComponentActivity() {
         } else {
             val panel = body.parent as? LinearLayout ?: return
             if (panel.parent !== content) return
+            val current = panel.getChildAt(1)
+            if (incremental && current is RecyclerView && cards.isNotEmpty()) {
+                current.submitPosters(cards)
+                return
+            }
             panel.removeViewAt(1)
             stack.last().first = 0
             panel

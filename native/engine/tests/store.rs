@@ -1,4 +1,6 @@
 //! Local SQLite store and the one-time import of the stable app's data.
+mod common;
+
 use std::collections::HashMap;
 
 use serde_json::json;
@@ -343,6 +345,31 @@ fn newer_schema_is_left_alone() {
 }
 
 #[test]
+fn simultaneous_openers_do_not_replay_the_same_index_migration() {
+    let path = temp_db("concurrent_upgrade");
+    drop(Store::open(path.clone()).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    common::older_schema(&db, 9);
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let start = std::sync::Barrier::new(5);
+    std::thread::scope(|scope| {
+        let openers: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    Store::open(path.clone())
+                })
+            })
+            .collect();
+        start.wait();
+        db.execute_batch("COMMIT").unwrap();
+        for opener in openers {
+            opener.join().unwrap().unwrap();
+        }
+    });
+}
+
+#[test]
 fn v7_index_survives_upgrade_and_remains_writable() {
     let path = temp_db("index_upgrade");
     let bind = HashMap::from([("s".to_owned(), "a".to_owned())]);
@@ -350,16 +377,9 @@ fn v7_index_survives_upgrade_and_remains_writable() {
     store.bind_index_accounts(bind.clone()).unwrap();
     drop(store);
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch(
-        "ALTER TABLE index_accounts DROP COLUMN sync_id;
-        ALTER TABLE pending_reports DROP COLUMN revision;
-        ALTER TABLE pending_reports DROP COLUMN duration_ms;
-        ALTER TABLE pending_reports DROP COLUMN ended;
-        ALTER TABLE play_history DROP COLUMN resume_ms;
-        UPDATE index_accounts SET full_ms=42,synced_ms=50;
-        PRAGMA user_version=7;",
-    )
-    .unwrap();
+    common::older_schema(&db, 7);
+    db.execute_batch("UPDATE index_accounts SET full_ms=42,synced_ms=50;")
+        .unwrap();
     drop(db);
     let store = Store::open(path.clone()).unwrap();
     store.bind_index_accounts(bind).unwrap();

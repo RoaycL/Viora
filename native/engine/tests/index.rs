@@ -180,6 +180,113 @@ fn rebinding_another_account_drops_its_index() {
 }
 
 #[test]
+fn rebinding_purges_orphan_titles_even_when_the_server_id_is_reused() {
+    let path = std::env::temp_dir().join(format!(
+        "viora-rebind-{}.db",
+        viora_engine::net::random_hex(2)
+    ));
+    {
+        let store = Store::open(path.to_string_lossy().into()).unwrap();
+        let ids = ["s", "s1", "s10", "影视"];
+        store
+            .bind_index_accounts(ids.map(|id| (id.into(), "old".into())).into())
+            .unwrap();
+        for id in ids {
+            assert!(replace_for_test(
+                &store,
+                id,
+                "old",
+                &[common::poster_item("movie", None)]
+            ));
+        }
+        // Simulate missing account rows at both ends of the server index.
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "DELETE FROM index_accounts WHERE server_id IN ('s', '影视')",
+            [],
+        )
+        .unwrap();
+        store
+            .bind_index_accounts([("s".into(), "new".into()), ("s10".into(), "old".into())].into())
+            .unwrap();
+        assert_eq!(
+            ids.map(|id| store.index_count(id.into()).unwrap()),
+            [0, 0, 1, 0]
+        );
+        assert!(replace_for_test(&store, "s", "new", &[]));
+        store.bind_index_accounts(HashMap::new()).unwrap();
+        assert!(!replace_for_test(&store, "s", "new", &[]));
+        assert_eq!(store.index_count("s10".into()).unwrap(), 0);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn invisible_servers_cannot_take_search_slots_or_home_quota() {
+    let store = Store::in_memory().unwrap();
+    let visible = "家里\\\"的 NAS";
+    store
+        .bind_index_accounts([("hidden".into(), "a".into()), (visible.into(), "b".into())].into())
+        .unwrap();
+    let mut hidden: Vec<_> = (0..100)
+        .map(|i| {
+            item(
+                &format!("h{i}"),
+                &format!("pixel{i}"),
+                ItemKind::Movie,
+                2023,
+                None,
+                500 + i,
+            )
+        })
+        .collect();
+    // These old hits would displace two visible rows in the final ranking.
+    hidden.push(item("exact", "P", ItemKind::Movie, 2023, None, 1));
+    hidden.push(item("initial", "片", ItemKind::Movie, 2023, None, 2));
+    let visible_rows: Vec<_> = (0..30)
+        .map(|i| {
+            item(
+                &format!("v{i}"),
+                &format!("planet{i}"),
+                ItemKind::Movie,
+                2023,
+                None,
+                20 + i,
+            )
+        })
+        .collect();
+    assert!(replace_for_test(&store, "hidden", "a", &hidden));
+    assert!(replace_for_test(&store, visible, "b", &visible_rows));
+    let allowed = vec![visible.to_owned()];
+    for rows in [
+        store
+            .search_index_for("p".into(), 24, allowed.clone())
+            .unwrap(),
+        store.index_latest_for(24, allowed.clone()).unwrap(),
+    ] {
+        assert_eq!(rows.len(), 24);
+        for (i, t) in rows.iter().enumerate() {
+            assert_eq!(t.copies.len(), 1);
+            assert_eq!(t.copies[0].server_id, visible);
+            assert_eq!(t.copies[0].item.id, format!("v{}", 29 - i));
+        }
+    }
+    assert!(store
+        .search_index_for("p".into(), 1, vec![])
+        .unwrap()
+        .is_empty());
+    assert!(store.index_latest_for(24, vec![]).unwrap().is_empty());
+    assert_eq!(store.index_count("hidden".into()).unwrap(), 102);
+    assert_eq!(
+        store
+            .search_index_for("p".into(), 100, allowed)
+            .unwrap()
+            .len(),
+        30
+    );
+}
+
+#[test]
 fn latest_is_balanced_between_servers() {
     let mut rows: Vec<ServerItem> = (0..10)
         .map(|i| {
@@ -501,6 +608,60 @@ fn first_server_copy_wins_even_if_the_live_response_changed_ids() {
 }
 
 #[test]
+fn upgrading_v9_keeps_copy_order_and_searchable_ids_after_replacement() {
+    let path = std::env::temp_dir().join(format!(
+        "viora-search-{}.db",
+        viora_engine::net::random_hex(2)
+    ));
+    let open = || Store::open(path.to_string_lossy().into()).unwrap();
+    let mut rows = [
+        item("first", "星球", ItemKind::Movie, 2021, None, 55),
+        item("second", "星球", ItemKind::Movie, 2021, None, 5),
+        item("third", "Planet", ItemKind::Movie, 2021, Some("42"), 10),
+        item("fourth", "World", ItemKind::Movie, 2021, None, 20),
+        item("fifth", "Earth", ItemKind::Movie, 2021, None, 30),
+    ];
+    rows[3].imdb_id = Some("tt42".into());
+    rows[4].tvdb_id = Some("504".into());
+    {
+        let store = open();
+        store
+            .bind_index_accounts([("s".into(), "a".into())].into())
+            .unwrap();
+        assert!(replace_for_test(&store, "s", "a", &rows));
+    }
+    common::older_schema(&rusqlite::Connection::open(&path).unwrap(), 9);
+    {
+        let store = open();
+        let mut probe = item("q", "星球", ItemKind::Movie, 2021, Some("42"), 0);
+        probe.imdb_id = rows[3].imdb_id.clone();
+        probe.tvdb_id = rows[4].tvdb_id.clone();
+        assert_eq!(store.index_synced_at("s".into()).unwrap(), Some(1));
+        assert_eq!(
+            store
+                .index_matches(probe)
+                .unwrap()
+                .into_iter()
+                .map(|c| c.item.id)
+                .collect::<Vec<_>>(),
+            ["third", "fourth", "fifth", "first", "second"]
+        );
+        assert_eq!(
+            ids(&store.search_index("xq".into(), 2).unwrap()),
+            [["s/first", "s/second"]]
+        );
+        assert!(replace_for_test(&store, "s", "a", &rows[3..4]));
+        assert!(store.search_index("星".into(), 1).unwrap().is_empty());
+        let copies = store
+            .index_by_tmdb(ItemKind::Movie, "42".into(), Some("tt42".into()))
+            .unwrap();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].item.id, "fourth");
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn broad_search_orders_exact_names_then_initials_then_substrings_before_limiting() {
     let store = Store::in_memory().unwrap();
     store
@@ -532,6 +693,16 @@ fn broad_search_orders_exact_names_then_initials_then_substrings_before_limiting
         ["s/unknown"],
     ];
     assert_eq!(find("Ｘ", 20), expected);
+    assert_eq!(
+        find("x", 2),
+        expected[..2],
+        "old exact names outrank fresh substrings"
+    );
+    assert_eq!(
+        find("x", 3),
+        expected[..3],
+        "old exact initials also outrank fresh substrings"
+    );
     assert_eq!(find("x", 5), expected[..5], "stable tie at the limit");
     assert_eq!(
         find("xq", 20),

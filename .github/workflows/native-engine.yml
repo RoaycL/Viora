@@ -146,7 +146,19 @@ jobs:
           import xml.etree.ElementTree as ET
           report = Path('native/android-tv/app/build/test-results/testDebugUnitTest/TEST-com.viora.nativeplayer.tv.EngineBrowserTest.xml')
           suite = ET.parse(report).getroot()
-          if suite.get('tests') != '21' or any(suite.get(k) != '0' for k in ('failures', 'errors', 'skipped')):
+          required = {
+              'historyPublishesFastServerBeforeBlockedFirstServer',
+              'recentlyAddedShowsNewIndexWhileAnotherServerIsBlocked',
+              'searchPublishesFastMatchesWithoutDuplicateOrStaleReplies',
+              'oneLetterSearchStaysLocalAndRejectsChangedAccounts',
+              'automaticIndexSyncIsSharedOnlyWhileTheSameAccountIsActive',
+              'syncedUserAloneCannotShowTitlesOrReviveARemovedLogin',
+              'aSyncFinishingDuringFirstPaintIsNotLost',
+          }
+          missing = required - {case.get('name') for case in suite.findall('testcase')}
+          if missing:
+              raise SystemExit(f'Missing engine page checks: {sorted(missing)}')
+          if int(suite.get('tests', '0')) < 28 or any(suite.get(k) != '0' for k in ('failures', 'errors', 'skipped')):
               raise SystemExit(f'EngineBrowserTest did not fully pass: {suite.attrib}')
           print('Engine page: sign-in, libraries, titles and playback start verified over the loopback server.')
           PY

@@ -48,7 +48,7 @@ internal sealed partial class ShellWindow
     }
 
     /// <summary>观看记录's card: how far on the picture, when and where below. Right click opens the series at that episode.</summary>
-    private MediaCard WatchedCard(ServerItem o)
+    private MediaCard WatchedCard(ServerItem o, string? server = null)
     {
         var item = o.Item;
         var at = item.UserData?.PositionMs ?? 0;
@@ -58,7 +58,7 @@ internal sealed partial class ShellWindow
         return new MediaCard(KeyOf(o), item.Kind == ItemKind.Episode ? item.SeriesName ?? item.Name : item.Name, () => PlayOn(o))
         {
             Suffix = item is { Kind: ItemKind.Episode, SeasonNumber: { } season, EpisodeNumber: { } number } ? $"第 {season} 季 · {number} 集" : null,
-            Subtitle = string.Join(" · ", new[] { when.Length > 0 ? when : left > 0 ? "剩 " + PlayerRules.Duration(left) : "", Engine.ServerName(o.ServerId) }.Where(s => s.Length > 0)),
+            Subtitle = string.Join(" · ", new[] { when.Length > 0 ? when : left > 0 ? "剩 " + PlayerRules.Duration(left) : "", server ?? Engine.ServerName(o.ServerId) }.Where(s => s.Length > 0)),
             Caption = played ? "已看完" : at > 0 ? "看到 " + PlayerRules.Clock(at / 1000.0) : null,
             Progress = played ? 1 : item.RuntimeMs is > 0 and var total && at > 0 ? (double)at / total : null,
             Play = () => PlayOn(o), Menu = () => OpenWatched(item, o.ServerId), Picture = () => WideArt(o),
@@ -730,7 +730,7 @@ internal sealed partial class ShellWindow
     {
         protected override async Task Load()
         {
-            IReadOnlyList<MediaCard> Cards(IEnumerable<ServerItem> items) => items.Select(Shell.WatchedCard).ToList();
+            IReadOnlyList<MediaCard> Cards(IEnumerable<ServerItem> items) => items.Select(o => Shell.WatchedCard(o)).ToList();
             static string Note(IReadOnlyList<ServerItem> a, IReadOnlyList<ServerItem> b) => $"继续观看 {a.Count} · 最近看过 {b.Count}";
             var (resume, played, missed) = await Shell.Engine.HistoryEverywhere((a, b) => Show(Note(a, b) + " · 同步中", Cards(a.Concat(b)), null));
             Show(Note(resume, played) + Missing(missed), Cards(resume.Concat(played)),
@@ -898,13 +898,18 @@ internal sealed partial class ShellWindow
             {
                 var found = await shell.Engine.SearchEverywhere(text, part =>
                 {
-                    if (turn != _turn || !shell.Showing(this)) return;
+                    if (turn != _turn || !shell.Showing(this) || ReferenceEquals(part, _found) || part.Count == 0 && _found.Count == 0) return;
                     _found = part;
                     Results();
                 });
                 if (turn != _turn || !shell.Showing(this)) return;
-                (_found, _busy) = (found, false);
-                Results();
+                _busy = false;
+                if (found.Count > 0 && ReferenceEquals(found, _found)) Status();
+                else
+                {
+                    _found = found;
+                    Results();
+                }
                 if (shell.Engine.SearchMissed is { Count: > 0 } missed) _status!.Text = $"没有连上：{string.Join("、", missed)}";
             }
             catch (Exception e) when (e is EngineException or FormException or InvalidOperationException)

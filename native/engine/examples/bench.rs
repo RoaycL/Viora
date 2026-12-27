@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use viora_engine::index::{group_titles, replace_for_test, ServerItem};
 use viora_engine::models::{ItemKind, MediaItem};
+use viora_engine::net::random_hex;
 use viora_engine::store::Store;
 
 const WORDS: &[&str] = &[
@@ -113,11 +114,18 @@ fn main() {
     if std::env::args().any(|a| a == "--stress") {
         return stress();
     }
-    let store = Store::in_memory().unwrap();
+    let disk = std::env::args().any(|arg| arg == "--disk-search");
+    let path = std::env::temp_dir().join(format!("viora-bench-{}.db", random_hex(2)));
+    let open = || Store::open(path.to_str().unwrap().into()).unwrap();
+    let mut store = if disk {
+        open()
+    } else {
+        Store::in_memory().unwrap()
+    };
     let servers: HashMap<String, String> = (0..16)
         .map(|s| (format!("s{s}"), format!("a{s}")))
         .collect();
-    store.bind_index_accounts(servers).unwrap();
+    store.bind_index_accounts(servers.clone()).unwrap();
     let all: Vec<MediaItem> = (0..50_000).map(item).collect();
     time("index 16 servers x 3125 titles", || {
         for (s, chunk) in all.chunks(3125).enumerate() {
@@ -129,15 +137,41 @@ fn main() {
             ));
         }
     });
+    if disk {
+        // Close the last connection to checkpoint the WAL before measuring.
+        drop(store);
+        println!("bytes {}", path.metadata().unwrap().len());
+        store = open();
+    } else if std::env::args().any(|arg| arg == "--bind") {
+        // Preparing servers on Home/Search repeatedly binds the same accounts.
+        for _ in 0..101 {
+            let input = servers.clone();
+            let start = Instant::now();
+            store.bind_index_accounts(input).unwrap();
+            println!("bind {}", start.elapsed().as_nanos());
+        }
+        for id in servers.into_keys() {
+            assert_eq!(store.index_count(id).unwrap(), 3125);
+        }
+        return;
+    }
     let queries = ["sg", "时光", "zhongqing", "ironman", "x"];
     // Emit every sample for paired revision comparisons. Verify the *ordered*
     // copies after timing each search, including the last item at the limit.
-    if std::env::args().any(|arg| arg == "--search") {
-        for q in queries {
+    if disk || std::env::args().any(|arg| arg == "--search") {
+        let limit = if disk { 100 } else { 1000 };
+        let visible = std::env::args()
+            .any(|a| a == "--visible")
+            .then(|| servers.into_keys().collect::<Vec<_>>());
+        for q in queries.into_iter().chain(disk.then_some("nomatch")) {
             let mut reference = None;
             for _ in 0..11 {
                 let start = Instant::now();
-                let result = store.search_index(q.into(), 1000).unwrap();
+                let result = match &visible {
+                    Some(ids) => store.search_index_for(q.into(), limit, ids.clone()),
+                    None => store.search_index(q.into(), limit),
+                }
+                .unwrap();
                 let elapsed = start.elapsed().as_nanos();
                 let ids: Vec<Vec<_>> = result
                     .iter()
@@ -157,6 +191,10 @@ fn main() {
                 }
                 println!("search {q} {elapsed}");
             }
+        }
+        if disk {
+            drop(store);
+            std::fs::remove_file(path).unwrap();
         }
         return;
     }

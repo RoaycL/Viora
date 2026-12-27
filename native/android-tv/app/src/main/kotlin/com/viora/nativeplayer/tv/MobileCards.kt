@@ -9,8 +9,10 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.Job
 import uniffi.viora_engine.PlaybackRequest
@@ -19,7 +21,7 @@ import uniffi.viora_engine.TmdbCard
 
 internal class MobileCard(
     val title: String, val subtitle: String, val pic: Pic?, val shape: Shape = Shape.POSTER,
-    val score: String? = null, val progress: Int? = null, val open: () -> Unit,
+    val score: String? = null, val progress: Int? = null, val source: ServerItem? = null, val open: () -> Unit,
 )
 
 internal fun MobileActivity.card(o: ServerItem): MobileCard {
@@ -38,7 +40,7 @@ internal fun MobileActivity.card(o: ServerItem): MobileCard {
         Pic("${o.serverId}/${item.id}|primary|$tag") { browser.picture(o, 342) }
     }
     return MobileCard(PlayerRules.title(item), subtitle, picture, score = PlayerRules.score(item.communityRating),
-        progress = progress) { detail(o) }
+        progress = progress, source = o) { detail(o) }
 }
 
 internal fun MobileActivity.card(o: TmdbCard): MobileCard {
@@ -60,26 +62,57 @@ internal fun MobileActivity.artwork(target: ImageView, source: suspend () -> Pla
     }
 }
 
+/** Keep the same row and its scroll position as more servers respond. */
 internal fun MobileActivity.shelf(body: LinearLayout, title: String, cards: List<MobileCard>) {
-    if (cards.isEmpty()) return
-    body.addView(row {
+    if (cards.isNotEmpty()) updatingShelf(body, title)(cards)
+}
+
+internal fun MobileActivity.updatingShelf(body: LinearLayout, title: String): (List<MobileCard>) -> Unit {
+    var shown = emptyList<MobileCard>()
+    val more = row {
+        addView(label("全部", 13, Tv.TEXT2))
+        addView(icon(Icon.CHEVRON_RIGHT, dp(17), Tv.TEXT2))
+    }
+    val heading = row {
         addView(label(title, 19, bold = true), linear(0, weight = 1f))
-        if (cards.size > 3) {
-            addView(label("全部", 13, Tv.TEXT2))
-            addView(icon(Icon.CHEVRON_RIGHT, dp(17), Tv.TEXT2))
-            touch { page(title) { showGrid(it, cards) } }
-        }
+        addView(more)
+        touch { page(title) { showGrid(it, shown) } }
         minimumHeight = dp(48)
-    }, linear(FILL, top = dp(6)))
-    body.addView(posters(cards, horizontal = true), linear(FILL, start = -dp(16), end = -dp(16)))
+    }
+    val list = posters(emptyList(), horizontal = true)
+    heading.visibility = View.GONE
+    list.visibility = View.GONE
+    body.addView(heading, linear(FILL, top = dp(6)))
+    body.addView(list, linear(FILL, start = -dp(16), end = -dp(16)))
+    return { cards ->
+        shown = cards
+        heading.visibility = if (cards.isEmpty()) View.GONE else View.VISIBLE
+        list.visibility = heading.visibility
+        heading.isClickable = cards.size > 3
+        heading.isFocusable = heading.isClickable
+        more.visibility = if (heading.isClickable) View.VISIBLE else View.GONE
+        list.submitPosters(cards)
+    }
 }
 
 internal fun mobileColumns(widthDp: Int) = (widthDp / 116).coerceIn(2, 10)
 
 internal fun MobileActivity.posterWidth() = dp((resources.configuration.screenWidthDp * 32 / 100).coerceIn(102, 135))
 
+private object SamePoster : DiffUtil.ItemCallback<MobileCard>() {
+    override fun areItemsTheSame(a: MobileCard, b: MobileCard) = a === b ||
+        (a.source != null && b.source != null && a.source.serverId == b.source.serverId && a.source.item.id == b.source.item.id)
+
+    override fun areContentsTheSame(a: MobileCard, b: MobileCard) = a === b || (a.source != null && a.source == b.source)
+}
+
+private abstract class PosterAdapter<H : RecyclerView.ViewHolder> : ListAdapter<MobileCard, H>(SamePoster)
+
+internal fun RecyclerView.submitPosters(cards: List<MobileCard>) = (adapter as PosterAdapter<*>).submitList(cards)
+
 internal fun MobileActivity.posters(cards: List<MobileCard>, horizontal: Boolean): RecyclerView {
     val list = RecyclerView(this)
+    list.itemAnimator = null
     list.setPadding(dp(10), 0, dp(10), if (horizontal) 0 else dp(20))
     list.clipToPadding = false
     if (horizontal) {
@@ -133,8 +166,8 @@ internal fun MobileActivity.posters(cards: List<MobileCard>, horizontal: Boolean
             if (shape == Shape.BRAND) info.visibility = View.GONE
         }
     }
-    list.adapter = object : RecyclerView.Adapter<Holder>() {
-        override fun getItemViewType(position: Int) = cards[position].shape.ordinal
+    list.adapter = object : PosterAdapter<Holder>() {
+        override fun getItemViewType(position: Int) = getItem(position).shape.ordinal
         override fun onCreateViewHolder(parent: ViewGroup, type: Int): Holder {
             val shape = Shape.entries[type]
             val box = if (!horizontal) column() else object : LinearLayout(this@posters) {
@@ -150,9 +183,8 @@ internal fun MobileActivity.posters(cards: List<MobileCard>, horizontal: Boolean
             }
             return Holder(box, shape)
         }
-        override fun getItemCount() = cards.size
         override fun onBindViewHolder(holder: Holder, position: Int) {
-            val card = cards[position]
+            val card = getItem(position)
             holder.title.text = card.title
             holder.info.text = card.subtitle
             holder.score.text = card.score
@@ -160,7 +192,7 @@ internal fun MobileActivity.posters(cards: List<MobileCard>, horizontal: Boolean
             holder.progress.visibility = if (card.progress == null) View.GONE else View.VISIBLE
             holder.progress.progress = card.progress ?: 0
             holder.art.background = Tv.placeholder(card.title)
-            holder.box.touch(card.open)
+            holder.box.touch { if (holder.bindingAdapterPosition != RecyclerView.NO_POSITION) card.open() }
             holder.loading?.cancel()
             holder.image.setImageDrawable(null)
             holder.loading = card.pic?.let { pic -> work {
@@ -172,5 +204,6 @@ internal fun MobileActivity.posters(cards: List<MobileCard>, horizontal: Boolean
             holder.image.setImageDrawable(null)
         }
     }
+    if (cards.isNotEmpty()) list.submitPosters(cards)
     return list
 }

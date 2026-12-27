@@ -16,35 +16,58 @@ internal sealed partial class EngineTrialSession
 
     /// <summary>
     /// 继续观看: what was begun and what was finished on any server, newest first, one card a series.
-    /// <paramref name="partial"/> gets the current server's while the others answer.
+    /// <paramref name="partial"/> gets whichever server answers first.
     /// </summary>
-    public async Task<IReadOnlyList<ServerItem>> ContinueWatching(Action<IReadOnlyList<ServerItem>>? partial = null)
+    public async Task<IReadOnlyList<ServerItem>> ContinueWatching(Action<IReadOnlyList<ServerItem>>? partial = null,
+        Task<bool>? homeReady = null)
     {
         IReadOnlyList<ServerItem> Sort(ServerFeed feed) => PlayerRules.OncePerTitle(Newest(feed).Take(ContinueLimit));
-        return Sort(await Everywhere(ReadHistory, partial is null ? null : f => partial(Sort(f))));
+        return Sort(await Everywhere(ReadHistory, partial is null ? null : f => partial(Sort(f)), homeReady));
     }
 
     /// <summary>
     /// 最近入库 from the local indexes, the same title on several servers once. <paramref name="partial"/> gets
     /// what is indexed already; the indexes are then brought up to date.
     /// </summary>
-    public async Task<IReadOnlyList<ServerItem>> RecentlyAdded(Action<IReadOnlyList<ServerItem>>? partial = null)
+    public async Task<IReadOnlyList<ServerItem>> RecentlyAdded(Action<IReadOnlyList<ServerItem>>? partial = null,
+        Task<bool>? homeReady = null)
     {
-        IReadOnlyList<ServerItem> Read()
+        ServerItem[] latest = [];
+        Dictionary<string, string>? owners = null;
+        bool Read(bool changed)
         {
-            var visible = VisibleServers().Select(r => r.Id).ToHashSet();
-            return _store.IndexLatest(LatestLimit).Select(t => t.Copies.FirstOrDefault(c => visible.Contains(c.ServerId))).OfType<ServerItem>().ToList();
+            var current = BoundVisibleIndexes();
+            if (!changed && owners is not null && owners.SequenceEqual(current)) return false;
+            owners = current;
+            var rows = _store.IndexLatestFor(LatestLimit, owners.Keys.ToArray()).Select(t => t.Copies[0]).ToArray();
+            if (SameItems(latest, rows)) return false;
+            latest = rows;
+            return true;
         }
-        if (!await Ready()) return Read();
-        partial?.Invoke(Read());
-        await EnsureIndex();
-        partial?.Invoke(Read());
-        await PrepareOtherServers(all: true);
-        return Read();
+
+        // Join refreshes before the first read. Otherwise a concurrent search
+        // can finish in between and report "already current" for a stale row.
+        var ready = homeReady ?? Ready();
+        var pending = RefreshIndexes(ready, _primaryId);
+        if (partial is not null && Read(true) && latest.Length > 0) partial(latest);
+        EngineException? failure = null;
+        var changed = owners is null;
+        await foreach (var task in Task.WhenEach(pending))
+        {
+            try { changed |= (await task).Changed; }
+            catch (EngineException e) { failure ??= e; continue; }
+            if (!changed || partial is null || !pending.Any(t => !t.IsCompleted)) continue;
+            if (Read(true) && latest.Length > 0) partial(latest);
+            changed = false;
+        }
+        Read(changed);
+        if (failure is not null && latest.Length == 0) throw failure;
+        return latest;
     }
 
     /// <summary>Which servers and which TMDB 首页 is drawn from; what it kept is only good for the same.</summary>
-    public (string Servers, TmdbConfig Tmdb) HomeScope => (string.Join(",", VisibleServers().Select(r => $"{r.Id}:{r.Aggregate}")), TmdbSettingsForEngine());
+    public (string Servers, TmdbConfig Tmdb) HomeScope => (string.Join("\n", VisibleServers().Select(r =>
+        $"{VioraEngineMethods.AccountScope(r.Id, r.Kind, r.Username, LocalUser(r.Id))}:{r.Aggregate}:{r.IndexEnabled}:{NameOf(r)}")), TmdbSettingsForEngine());
 
     // ---- TMDB ----
 

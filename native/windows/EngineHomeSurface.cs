@@ -117,7 +117,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         _settle.Tick += (_, _) => _ = Present(_wanted!);
 
         Loaded += (_, _) => Arm();
-        Unloaded += (_, _) => { _rotate.Stop(); _settle.Stop(); _rest.Stop(); _generation++; };
+        Unloaded += (_, _) => { _rotate.Stop(); _settle.Stop(); _rest.Stop(); _wanted = null; _generation++; };
         RegisterPropertyChangedCallback(VisibilityProperty, (_, _) => Arm());
     }
 
@@ -148,7 +148,6 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         if (_preview) return;
         var now = features[_index];
         ShowDots();
-        if (_shown is null) Say(now, null);
         Feature();
         if (_shown?.Key != now.Key || at is null) _ = Present(now);
     }
@@ -400,7 +399,6 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         if (card.Feature is not { } feature) return;
         _preview = true;
         ShowDots();
-        if (_shown is null) Say(feature, null);
         Feature();
         Want(feature);
     }
@@ -447,6 +445,12 @@ internal sealed class EngineHomeSurface : EngineRowsPage
 
     private void Want(HomeFeature feature)
     {
+        if (ReferenceEquals(feature, _wanted)) return;
+        if (_shown is null)
+        {
+            _ = Present(feature);
+            return;
+        }
         _wanted = feature;
         _generation++;
         _settle.Stop();
@@ -454,24 +458,28 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         else Arm();
     }
 
-    /// <summary>The words change with their picture: the old pair stays until the new picture is here (or fails).</summary>
+    /// <summary>Switch title and backdrop together. A slow image can fill its own place later.</summary>
     private async Task Present(HomeFeature feature)
     {
+        _settle.Stop();
+        _wanted = feature;
         var generation = ++_generation;
-        ImageSource? art = null, logo = null;
+        if (_shown is null) Say(feature, null);
         var picture = Try(feature.Backdrop);
         var title = Try(feature.Logo);
-        // A slow picture does not hold the words back for long.
-        await Task.WhenAny(picture, Task.Delay(TimeSpan.FromSeconds(6)));
-        await Task.WhenAny(title, Task.Delay(TimeSpan.FromSeconds(1.5)));
+        if (!picture.IsCompleted) await Task.WhenAny(picture, Task.Delay(_settle.Interval));
         if (generation != _generation) return;
-        if (picture.IsCompleted) art = picture.Result;
-        if (title.IsCompleted) logo = title.Result;
-        Say(feature, logo);
+        var art = picture.IsCompletedSuccessfully ? picture.Result : null;
+        var logo = title.IsCompletedSuccessfully ? title.Result : null;
+        if (!ReferenceEquals(feature, _shown) || logo is not null) Say(feature, logo);
         Paint(art);
         Arm();
-        if (art is null && await picture is { } late && generation == _generation) Paint(late);
-        if (logo is null && await title is { } lateLogo && generation == _generation) Say(feature, lateLogo);
+        await Task.WhenAll(Fill(picture, art, Paint), Fill(title, logo, image => Say(feature, image)));
+
+        async Task Fill(Task<ImageSource?> pending, ImageSource? shown, Action<ImageSource> apply)
+        {
+            if (shown is null && await pending is { } late && generation == _generation) apply(late);
+        }
 
         static async Task<ImageSource?> Try(Func<Task<ImageSource?>>? read)
         {

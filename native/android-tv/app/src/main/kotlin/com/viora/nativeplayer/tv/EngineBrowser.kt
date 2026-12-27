@@ -25,13 +25,11 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import uniffi.viora_engine.LanImportHandler
 import uniffi.viora_engine.LanImportReply
@@ -160,6 +158,8 @@ internal class EngineBrowser(
     private val opened = ConcurrentHashMap<String, Opened>()
     /** Sign-ins under way: whoever asks for a server meanwhile waits for the same one. */
     private val opening = HashMap<String, Deferred<Opened?>>()
+    /** Reconnecting the same user creates a new account even when the scope stays the same. */
+    private val indexing = HashMap<Pair<ServerAccount, String>, Deferred<Unit>>()
     /** Sign-ins and index reads go on when the page that asked for them is gone. */
     internal val work = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -411,6 +411,7 @@ internal class EngineBrowser(
 
     /** Login and session restore share this path. Replaying a failed stop must not delay either. */
     private fun connected(id: String, next: Opened) {
+        indexed.remove(id)
         opened.put(id, next)?.account?.close()
         work.launch {
             try {
@@ -477,6 +478,7 @@ internal class EngineBrowser(
     )
 
     private suspend fun openSaved(record: ServerRecord): Opened? {
+        val attempt = currentCoroutineContext().job
         val address = saved(record).address
         if (address.isEmpty()) return null
         savedSession(record.id)?.let { (user, token) ->
@@ -487,7 +489,10 @@ internal class EngineBrowser(
                 return Opened(next, user)
             } catch (expired: EngineException.AuthRejected) {
                 next.close()
-                secrets.put(SESSION + record.id, null)
+                synchronized(opening) {
+                    if (opening[record.id] !== attempt) return null
+                    forgetSession(record.id)
+                }
             } catch (failure: Exception) {
                 next.close()
                 if (failure is CancellationException) throw failure
@@ -498,8 +503,15 @@ internal class EngineBrowser(
         val next = ServerAccount(record.kind, address, record.username, identityFor(record))
         return try {
             val session = next.login(password)
-            keepSession(record.id, session.userId, session.token)
-            Opened(next, session.userId)
+            synchronized(opening) {
+                // A late automatic login must not overwrite a replacement account.
+                if (opening[record.id] !== attempt) {
+                    next.close()
+                    return null
+                }
+                keepSession(record.id, session.userId, session.token)
+                Opened(next, session.userId)
+            }
         } catch (failure: Exception) {
             next.close()
             if (failure is CancellationException) throw failure
@@ -510,8 +522,9 @@ internal class EngineBrowser(
 
     /** The last server signed in, when none is yet. False when nothing saved works. */
     suspend fun ready(): Boolean {
-        serverId?.let { if (accountOf(it) != null) return true }
-        val order = listOfNotNull(store.setting(LAST_SERVER)) + visibleServers().map { it.id }
+        val visible = visibleServers().map { it.id }
+        serverId?.let { if (it in visible && accountOf(it) != null) return true }
+        val order = listOfNotNull(store.setting(LAST_SERVER)?.takeIf { it in visible }) + visible
         for (id in order.distinct()) if (open(id) != null) {
             use(id)
             return true
@@ -547,11 +560,19 @@ internal class EngineBrowser(
 
     // ---- 本机索引 ----
 
-    /** Index identity of every saved server whose user is known (signed in now, or a saved session). */
-    internal fun indexScopes(): Map<String, String> = store.servers().filter { it.indexEnabled }.mapNotNull { record ->
-        val user = opened[record.id]?.userId ?: savedSession(record.id)?.first ?: record.userId
-        if (accountOf(record.id) == null && user.isNullOrEmpty()) null else record.id to accountScope(record.id, record.kind, record.username, user)
-    }.toMap()
+    /** A synced user id keeps an index bound. Only a local sign-in can put it on screen. */
+    internal fun indexScopes(readable: MutableMap<String, String>? = null): Map<String, String> = buildMap {
+        for (record in store.servers()) {
+            if (!record.indexEnabled) continue
+            val active = opened[record.id]
+            val local = active?.userId ?: savedSession(record.id)?.first
+            val user = local ?: record.userId
+            if (active == null && user.isNullOrEmpty()) continue
+            val scope = accountScope(record.id, record.kind, record.username, user)
+            put(record.id, scope)
+            if (!local.isNullOrEmpty()) readable?.put(record.id, scope)
+        }
+    }
 
     internal fun scopeOf(id: String): String {
         val record = store.server(id) ?: return ""
@@ -571,45 +592,40 @@ internal class EngineBrowser(
     /** Brings one signed-in server's index up to date; at most once a session unless [force]. */
     internal suspend fun ensureIndex(id: String, force: Boolean = false) {
         val account = accountOf(id) ?: throw FormException("服务器已断开，请重新登录后更新索引")
+        val scope = scopeOf(id)
+        if (force) return updateIndex(id, account, scope, true)
+        // The browser owns the sync. Leaving one page only cancels its wait.
+        val key = account to scope
+        val pending = synchronized(indexing) {
+            indexing[key]?.takeUnless { it.isCompleted } ?: work.async {
+                updateIndex(id, account, scope, false)
+            }.also { task ->
+                indexing[key] = task
+                task.invokeOnCompletion { synchronized(indexing) { indexing.remove(key, task) } }
+            }
+        }
+        pending.await()
+        requireOwner(id, scope, account)
+    }
+
+    private suspend fun updateIndex(id: String, account: ServerAccount, scope: String, force: Boolean) {
         val scopes = indexScopes()
-        val scope = scopes[id] ?: throw FormException("当前服务器没有启用索引")
-        if (!force && id in indexed) return
+        if (id !in scopes) throw FormException("当前服务器没有启用索引")
+        requireOwner(id, scope, account)
+        if (!force && id in indexed && store.indexSyncedAt(id) != null) return
         // Every known server stays bound, so one server's sync keeps the others' indexes.
         store.bindIndexAccounts(scopes)
         val result = account.retainForCall().use { held ->
             requireOwner(id, scope, account)
             syncIndex(store, held, id, scope, force)
         }
-        if (!result.written || account !== accountOf(id) || scope != scopeOf(id)) {
-            throw FormException("账号已变更或已有新的同步请求，本次索引未生效")
-        }
-        indexed += id
-        count(id)
-    }
-
-    /**
-     * Signs the shown servers in and brings their indexes up to date when older than
-     * [SIDE_INDEX_MAX_AGE_MS]. Returns the names of those that can't be reached in time.
-     */
-    internal suspend fun prepareServers(all: Boolean = false): List<String> = coroutineScope {
-        val records = visibleServers().filter { it.indexEnabled && (all || it.aggregate) }
-        val missed = signInAll(records).toMutableList()
-        store.bindIndexAccounts(indexScopes())
-        missed + records.filter { accountOf(it.id) != null }.map { record ->
-            async {
-                val at = store.indexSyncedAt(record.id)
-                if (record.id in indexed || at != null && System.currentTimeMillis() - at < SIDE_INDEX_MAX_AGE_MS) return@async null
-                val done = withTimeoutOrNull(SIDE_TIMEOUT_MS * 4) { quietly { ensureIndex(record.id) } != null }
-                nameOf(record).takeIf { done != true && at == null }
+        synchronized(opening) {
+            if (!result.written || account !== accountOf(id) || scope != scopeOf(id)) {
+                throw FormException("账号已变更或已有新的同步请求，本次索引未生效")
             }
-        }.awaitAll().filterNotNull()
-    }
-
-    /** Signs these servers in side by side; the names of those that don't answer in time. A late one still counts for the next time. */
-    internal suspend fun signInAll(records: List<ServerRecord>): List<String> = coroutineScope {
-        records.filter { accountOf(it.id) == null }.map { record ->
-            async { nameOf(record).takeIf { withTimeoutOrNull(SIDE_TIMEOUT_MS) { open(record.id) } == null } }
-        }.awaitAll().filterNotNull()
+            indexed += id
+        }
+        count(id)
     }
 
     // ---- 本机开关（不同步） ----

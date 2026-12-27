@@ -21,6 +21,16 @@ fn emby_item(id: &str, kind: &str, rating: Option<&str>) -> serde_json::Value {
 async fn kids_mode_filters_lists_episodes_and_index_but_not_the_sync() {
     let (base, _) = serve(Box::new(|s| {
         let path = s.target.split('?').next().unwrap();
+        if path.ends_with("/Items/Resume") {
+            return (
+                200,
+                json!({"Items": [
+                    emby_item("m3", "Movie", Some("R")),
+                    emby_item("m1", "Movie", Some("G")),
+                ], "TotalRecordCount": 2})
+                .to_string(),
+            );
+        }
         if path.starts_with("/emby/Shows/s1/Episodes") {
             return (
                 200,
@@ -58,6 +68,16 @@ async fn kids_mode_filters_lists_episodes_and_index_but_not_the_sync() {
         .map(|i| i.id)
         .collect();
     assert_eq!(kids, vec!["m1", "m3"]);
+    // Visible resume wins for m1. A blocked resume must not hide the allowed
+    // copy of m3 in Recently Played, or leak the blocked copy into history.
+    let history = account.watch_history(10).await.unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .map(|i| (i.id.as_str(), i.official_rating.as_deref()))
+            .collect::<Vec<_>>(),
+        [("m1", Some("G")), ("m3", None)]
+    );
     // The unrated episode inherits the series' TV-MA seen in the list above.
     assert!(account
         .episodes("s1".into(), None)

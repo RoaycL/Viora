@@ -9,7 +9,10 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import uniffi.viora_engine.AggregatedTitle
 import uniffi.viora_engine.ItemKind
 import uniffi.viora_engine.ServerItem
 
@@ -177,16 +180,18 @@ internal fun MobileActivity.search() {
                 val form = MobileForm(this, body)
                 for (word in recent) form.entry(word, "", Icon.HISTORY) { submit(word) }
             }
-        } else load(body, "搜索结果") {
-            val (found, missed) = browser.search(query)
-            unavailable(body, missed)
-            val entries = found.mapNotNull { it.copies.firstOrNull() }
+        } else {
+            var entries = emptyList<ServerItem>()
+            var shown: List<ServerItem>? = null
+            var loading = true
             fun draw() {
                 val filtered = entries.filter {
                     val tv = it.item.kind == ItemKind.SERIES || it.item.kind == ItemKind.EPISODE
                     filter == 0 || tv == (filter == 2)
                 }
-                showGrid(body, filtered.map(::card))
+                if (filtered == shown || loading && filtered.isEmpty() && shown == null) return
+                shown = filtered
+                showGrid(body, filtered.map(::card), incremental = true)
             }
             body.addView(row {
                 background = surface(16)
@@ -200,6 +205,7 @@ internal fun MobileActivity.search() {
                 }
                 listOf("全部", "电影", "剧集").forEachIndexed { index, title ->
                     addView(button(title) {
+                        if (filter == index) return@button
                         filter = index
                         selectFilter()
                         draw()
@@ -207,7 +213,18 @@ internal fun MobileActivity.search() {
                 }
                 selectFilter()
             }, linear(FILL, top = dp(10), bottom = dp(8)))
-            draw()
+            load(body, "搜索结果") { slot ->
+                loading = true
+                suspend fun display(groups: List<AggregatedTitle>) {
+                    currentCoroutineContext().ensureActive()
+                    entries = groups.mapNotNull { it.copies.firstOrNull() }
+                    draw()
+                }
+                val (found, missed) = browser.search(query, ::display)
+                loading = false
+                display(found)
+                unavailable(slot, missed)
+            }
         }
     }
 }

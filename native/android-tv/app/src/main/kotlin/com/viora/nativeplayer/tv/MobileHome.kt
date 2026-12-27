@@ -12,6 +12,8 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.PagerSnapHelper
 import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import uniffi.viora_engine.PlaybackRequest
 import uniffi.viora_engine.ServerItem
 import uniffi.viora_engine.TmdbCard
@@ -45,14 +47,8 @@ internal fun MobileActivity.home(body: LinearLayout) {
     if (servers.isNotEmpty()) {
         if (!trends) body.addView(row("浏览资源库", servers.joinToString("、") { nameOf(it) },
             Icon.VIDEO_LIBRARY_OUTLINED) { page("资源库", ::library) }.apply { background = surface() }, linear(FILL, top = dp(8)))
-        load(body, "继续观看") { slot -> shelf(slot, "继续观看", browser.continueWatching().map(::card)) }
-        load(body, "最近入库") { slot ->
-            fun draw(entries: List<ServerItem>) {
-                slot.removeAllViews()
-                shelf(slot, "最近入库", entries.map(::card))
-            }
-            draw(browser.recentlyAdded { if (it.isNotEmpty()) draw(it) })
-        }
+        homeShelf(body, "继续观看") { browser.continueWatching(it) }
+        homeShelf(body, "最近入库") { browser.recentlyAdded(it) }
     }
     if (!trends) {
         if (servers.isEmpty()) addServer()
@@ -75,6 +71,23 @@ internal fun MobileActivity.home(body: LinearLayout) {
             }
         }
     })
+}
+
+private fun MobileActivity.homeShelf(
+    body: LinearLayout, title: String, fetch: suspend (suspend (List<ServerItem>) -> Unit) -> List<ServerItem>,
+) = load(body, title) { slot ->
+    var shown = emptyList<ServerItem>()
+    val update by lazy {
+        slot.removeAllViews() // Replace the loading label once, on the first non-empty reply.
+        updatingShelf(slot, title)
+    }
+    suspend fun draw(entries: List<ServerItem>) {
+        currentCoroutineContext().ensureActive()
+        if (entries == shown) return
+        shown = entries
+        update(entries.map(::card))
+    }
+    draw(fetch(::draw))
 }
 
 /** A single screen-width page. A resize keeps the same title selected. */

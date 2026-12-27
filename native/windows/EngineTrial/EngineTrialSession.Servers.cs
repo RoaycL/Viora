@@ -65,7 +65,7 @@ internal sealed record ServerFeed(IReadOnlyList<ServerItem> Items, IReadOnlyList
 
 internal sealed partial class EngineTrialSession
 {
-    private readonly Dictionary<string, Task<bool>> _opening = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<Task<bool>>> _opening = new();
     private readonly HashSet<string> _offline = [];
 
     public static string NameOf(ServerRecord r) => r.Name.Length > 0 ? r.Name
@@ -95,82 +95,127 @@ internal sealed partial class EngineTrialSession
 
     // ---- signing in on the side ----
 
-    /// <summary>Signs these servers in side by side; the names of those that don't answer in time. A late one still counts for the next time.</summary>
-    private async Task<List<string>> SignInOthers(IEnumerable<ServerRecord> records)
+    // The home rows and live search can ask for the same login. Register the task before
+    // it starts, even without a UI synchronization context. A late login is still useful.
+    private async Task<bool> SignInOther(ServerRecord record)
     {
-        var asked = records.Where(r => r.Id != ServerId && !_others.ContainsKey(r.Id)).ToArray();
-        var missed = await Task.WhenAll(asked.Select(async record =>
-        {
-            if (!_opening.TryGetValue(record.Id, out var opening)) _opening[record.Id] = opening = OpenOther(record);
-            var ok = await Task.WhenAny(opening, Task.Delay(SideTimeout)) == opening && await opening;
-            return ok ? null : NameOf(record);
-        }));
-        return missed.OfType<string>().ToList();
+        if (AccountOf(record.Id) is not null) return true;
+        var opening = _opening.GetOrAdd(record.Id, _ => new(() => OpenOther(record)));
+        try { return await opening.Value.WaitAsync(SideTimeout); }
+        catch (TimeoutException) { return false; }
     }
 
-    private async Task<bool> OpenOther(ServerRecord record)
+    private async Task<bool> OpenOther(ServerRecord record, bool primary = false)
     {
-        await Task.Yield(); // the caller notes this task first
         var opening = _opening.GetValueOrDefault(record.Id);
-        var side = await OpenSide(record);
-        // Signed out, edited or opened as the current server meanwhile: this account is no longer wanted.
-        var wanted = opening is not null && _opening.TryGetValue(record.Id, out var now) && ReferenceEquals(now, opening);
-        if (wanted) _opening.Remove(record.Id);
-        if (side is not { } opened) return false;
-        if (!wanted || record.Id == ServerId || _others.ContainsKey(record.Id))
+        if (opening is null) return false;
+        bool Wanted() => _opening.GetValueOrDefault(record.Id) == opening && (primary ? ServerId is null : record.Id != ServerId);
+        try
         {
-            opened.Account.Dispose();
-            return AccountOf(record.Id) is not null;
+            if (AccountOf(record.Id) is not null) return true;
+            if (await OpenSide(record, Wanted, primary) is not { } opened) return false;
+            // Signed out, edited or opened as the current server meanwhile.
+            if (!Wanted() || (!primary && !_others.TryAdd(record.Id, opened)))
+            {
+                opened.Account.Dispose();
+                return AccountOf(record.Id) is not null;
+            }
+            if (primary) Take(record.Id, opened.Account, opened.UserId);
+            else _ = ReplayPlayback(record.Id, opened.Account);
+            return true;
         }
-        _others[record.Id] = opened;
-        _ = ReplayPlayback(record.Id, opened.Account);
-        return true;
+        finally { _opening.TryRemove(new(record.Id, opening)); }
     }
 
-    /// <summary>The last server signed in, when none is yet. False when nothing saved works.</summary>
-    public async Task<bool> Ready()
+    private readonly object _restoreGate = new();
+    private Task<bool>? _restoring;
+    private string? _primaryId;
+
+    /// <summary>Share only an in-flight restore between rows, searches and artwork requests.</summary>
+    public Task<bool> Ready()
     {
-        if (ServerId is not null) return true;
-        return LastServer() is not null && await Resume() is not null;
+        lock (_restoreGate)
+        {
+            if (_restoring is { IsCompleted: false }) return _restoring;
+            if (ServerId is { } id && Record(id) is { } current && VioraEngineMethods.ParentalServerVisible(current))
+            {
+                _primaryId = id;
+                return Task.FromResult(true);
+            }
+            var last = _store.Setting(LastServerKey);
+            var visible = VisibleServers();
+            var primary = visible.FirstOrDefault(r => r.Id == last) ?? visible.FirstOrDefault();
+            _primaryId = primary?.Id;
+            return _restoring = primary is null ? Task.FromResult(false) : RestoreVisible(primary);
+        }
     }
 
-    /// <summary>
-    /// One list from every server. <paramref name="partial"/> gets what the current server said, so a page
-    /// has something to show while the slower ones answer.
-    /// </summary>
-    private async Task<ServerFeed> Everywhere(Func<ServerAccount, Task<MediaItem[]>> read, Action<ServerFeed>? partial = null)
+    private async Task<bool> RestoreVisible(ServerRecord primary)
     {
-        var missed = new List<string>();
+        if (ServerId is not null || _others.ContainsKey(primary.Id)) return await OpenServer(primary.Id) is not null;
+        // Cold start: an explicit Resume would sign out the side accounts that
+        // have just answered. This opening is invalidated by the same sign-out
+        // and edit paths as any other in-flight login.
+        var opening = _opening.GetOrAdd(primary.Id, _ => new(() => OpenOther(primary, primary: true)));
+        return await opening.Value && ServerId == primary.Id;
+    }
+
+    private sealed record ServerReply(string Id, ServerAccount? Owner, MediaItem[]? Items, EngineException? Error = null);
+
+    private async Task<ServerReply> ReadServer(ServerRecord record, Func<ServerAccount, Task<MediaItem[]>> read, TimeSpan timeout,
+        Task<bool>? primaryReady)
+    {
+        try
+        {
+            if (primaryReady is null) await SignInOther(record);
+            else if (!await primaryReady || ServerId != record.Id) return new(record.Id, null, null);
+        }
+        catch (EngineException e) { return new(record.Id, null, null, e); }
+        if (AccountOf(record.Id) is not { } account) return new(record.Id, null, null);
+        var asking = read(account);
+        try { return new(record.Id, account, await asking.WaitAsync(timeout)); }
+        catch (TimeoutException)
+        {
+            _ = asking.ContinueWith(t => _ = t.Exception, TaskScheduler.Default);
+            return new(record.Id, account, null);
+        }
+        catch (EngineException.Unsupported) { return new(record.Id, account, []); } // Plex has no favorites
+        catch (EngineException e) { return new(record.Id, account, null, e); }
+    }
+
+    private bool Current(ServerReply reply) => reply.Items is not null && ReferenceEquals(reply.Owner, AccountOf(reply.Id));
+
+    /// <summary>Publish successful replies as they arrive, keeping server order for ties.</summary>
+    private async Task<ServerFeed> Everywhere(Func<ServerAccount, Task<MediaItem[]>> read, Action<ServerFeed>? partial = null,
+        Task<bool>? homeReady = null)
+    {
         var records = VisibleServers().Where(r => r.Aggregate).ToArray();
         Exception? failure = null;
-        try { await Ready(); }
-        catch (EngineException e) { failure = e; }
-        var items = new Dictionary<string, MediaItem[]>();
-        async Task Ask(ServerRecord record)
+        var ready = homeReady ?? Ready();
+        var primary = _primaryId;
+        var replies = new Dictionary<string, ServerReply>();
+        ServerFeed Feed()
         {
-            if (AccountOf(record.Id) is not { } account) return;
-            try
+            var items = new List<ServerItem>();
+            var missed = new List<string>();
+            foreach (var record in records)
             {
-                var asking = read(account);
-                if (await Task.WhenAny(asking, Task.Delay(SideTimeout * 2)) == asking) { items[record.Id] = await asking; return; }
-                _ = asking.ContinueWith(t => _ = t.Exception, TaskScheduler.Default);
+                if (!replies.TryGetValue(record.Id, out var reply)) continue;
+                if (Current(reply)) items.AddRange(reply.Items!.Select(i => new ServerItem(record.Id, i)));
+                else missed.Add(NameOf(record));
             }
-            catch (EngineException.Unsupported) { items[record.Id] = []; return; } // Plex has no favorites
-            catch (EngineException e) { failure = e; }
-            missed.Add(NameOf(record));
+            return new(items, missed);
         }
-        ServerFeed Feed() => new(records.Where(r => items.ContainsKey(r.Id)).SelectMany(r => items[r.Id].Select(i => new ServerItem(r.Id, i))).ToList(), missed);
-
-        var here = records.Where(r => r.Id == ServerId).ToArray();
-        await Task.WhenAll(here.Select(Ask));
-        var others = records.Except(here).ToArray();
-        if (others.Length > 0)
+        var pending = records.Select(r => ReadServer(r, read, SideTimeout * 2, r.Id == primary ? ready : null)).ToArray();
+        await foreach (var task in Task.WhenEach(pending))
         {
-            if (items.Count > 0) partial?.Invoke(Feed());
-            missed.AddRange(await SignInOthers(others));
-            await Task.WhenAll(others.Select(Ask));
+            var reply = await task;
+            replies.Add(reply.Id, reply);
+            failure ??= reply.Error;
+            if (partial is not null && reply.Items is { Length: > 0 } && Current(reply) && pending.Any(t => !t.IsCompleted))
+                partial(Feed());
         }
-        if (items.Count == 0 && failure is not null) throw failure;
+        if (failure is not null && !replies.Values.Any(Current)) throw failure;
         return Feed();
     }
 
@@ -196,14 +241,22 @@ internal sealed partial class EngineTrialSession
         return (Group(feed), feed.Missed);
     }
 
-    private static async Task<MediaItem[]> ReadHistory(ServerAccount account)
-    {
-        var asked = await Task.WhenAll(account.Resume(HistoryLimit), account.RecentlyPlayed(HistoryLimit));
-        return asked[0].Concat(asked[1]).ToArray();
-    }
+    private static Task<MediaItem[]> ReadHistory(ServerAccount account) => account.WatchHistory(HistoryLimit);
 
-    private List<ServerItem> Newest(ServerFeed feed) =>
-        feed.Items.DistinctBy(i => (i.ServerId, i.Item.Id)).OrderByDescending(LastPlayedOf).ToList();
+    private List<ServerItem> Newest(ServerFeed feed)
+    {
+        // The scope needs a server read and sometimes a credential lookup. Share it
+        // within this sort only, so a later sign-in always resolves its own scope.
+        var scopes = new Dictionary<string, string>();
+        long Time(ServerItem entry)
+        {
+            if (entry.Item.UserData?.LastPlayedMs is { } at) return at;
+            if (!scopes.TryGetValue(entry.ServerId, out var scope))
+                scopes[entry.ServerId] = scope = ScopeOf(entry.ServerId);
+            return _store.LastPlayed(scope, entry.Item.Id) ?? 0;
+        }
+        return feed.Items.OrderByDescending(Time).ToList();
+    }
 
     /// <summary>没看完的 and 看完的, newest first on each side, one entry per series.</summary>
     public async Task<(IReadOnlyList<ServerItem> Resume, IReadOnlyList<ServerItem> Played, IReadOnlyList<string> Missed)> HistoryEverywhere(
@@ -223,74 +276,135 @@ internal sealed partial class EngineTrialSession
     private const int LiveLimit = 20, RenamedLimit = 10;
     private static readonly TimeSpan LiveTimeout = TimeSpan.FromSeconds(5);
 
-    /// <summary>
-    /// Titles by name, pinyin or initials on every server (lib/features/search/search_page.dart). What the local
-    /// indexes know shows at once through <paramref name="partial"/>; then each server is asked itself, which finds
-    /// what is not indexed, and TMDB for the other names of a title.
-    /// </summary>
+    // UniFFI materializes a fresh Genres array on each read. Compare that field by
+    // content and keep the old result only when all the remaining metadata matches.
+    private static bool SameItems(ServerItem[] before, ServerItem[] after)
+    {
+        if (before.Length != after.Length) return false;
+        for (var n = 0; n < after.Length; n++)
+        {
+            var a = before[n];
+            var b = after[n];
+            if (a == b) continue;
+            if (a.ServerId != b.ServerId || !a.Item.Genres.SequenceEqual(b.Item.Genres)
+                || (a.Item with { Genres = b.Item.Genres }) != b.Item) return false;
+        }
+        return true;
+    }
+
+    private int _searchTurn;
+
+    /// <summary>Local results first, then live matches and TMDB aliases as their sources answer.</summary>
     public async Task<IReadOnlyList<AggregatedTitle>> SearchEverywhere(string query, Action<IReadOnlyList<AggregatedTitle>>? partial = null)
     {
-        if (!await Ready()) throw new FormException("还没有登录媒体服务器，到「资源库」添加一台");
-        var servers = VisibleServers().ToArray();
-        var visible = servers.Select(r => r.Id).ToHashSet();
-        ServerItem[] Indexed() => _store.SearchIndex(query, SearchLimit).SelectMany(t => t.Copies).Where(c => visible.Contains(c.ServerId)).ToArray();
-        var local = Indexed();
-        ServerItem[] renamed = [];
-        var live = new Dictionary<string, MediaItem[]>();
-        EngineException? failure = null;
-        // A server that is not signed in can't show or play what it has.
-        AggregatedTitle[] All() => VioraEngineMethods.GroupTitles(local.Concat(renamed).Concat(servers.Where(r => live.ContainsKey(r.Id)).SelectMany(r => live[r.Id].Select(i => new ServerItem(r.Id, i))))
-            .Where(c => AccountOf(c.ServerId) is not null).ToArray());
-        partial?.Invoke(All());
+        var turn = System.Threading.Interlocked.Increment(ref _searchTurn);
+        query = query.Trim();
+        SearchMissed = [];
+        if (query.Length == 0) return [];
+        // A single text element is strictly local, even on a cold start. The index
+        // already grouped these results; do not flatten and send them back to Rust.
+        if (new System.Globalization.StringInfo(query).LengthInTextElements == 1)
+        {
+            var matches = _store.SearchIndexFor(query, SearchLimit, BoundVisibleIndexes().Keys.ToArray());
+            partial?.Invoke(matches);
+            return matches;
+        }
 
-        async Task<T?> InTime<T>(Task<T> asking) where T : class
+        var servers = VisibleServers();
+        var live = new Dictionary<string, ServerReply>();
+        var missed = new HashSet<string>();
+        var owners = new Dictionary<string, string>();
+        ServerItem[] local = [], renamed = [], previous = [];
+        AggregatedTitle[] indexed = [], found = [];
+        TmdbCard[] aliases = [];
+        EngineException? failure = null;
+        var refresh = true;
+        var lookupAliases = false;
+
+        bool Merge(bool checkAccounts = false)
         {
-            try { if (await Task.WhenAny(asking, Task.Delay(LiveTimeout)) == asking) return await asking; }
-            catch (EngineException) { return null; }
-            _ = asking.ContinueWith(t => _ = t.Exception, TaskScheduler.Default);
-            return null;
-        }
-        async Task Ask(ServerRecord record)
-        {
-            if (AccountOf(record.Id) is { } account && await InTime(account.Search(query, LiveLimit)) is { } found) live[record.Id] = found;
-        }
-        async Task Rename()
-        {
-            var cards = await InTime(Tmdb(t => t.Search(query))) ?? [];
-            renamed = cards.Take(RenamedLimit).SelectMany(c => _store.IndexByTmdb(c.IsTv ? ItemKind.Series : ItemKind.Movie, c.Id.ToString(System.Globalization.CultureInfo.InvariantCulture), null))
-                .Where(c => visible.Contains(c.ServerId)).ToArray();
-        }
-        async Task Refresh()
-        {
-            await EnsureIndex();
-            local = Indexed();
-            partial?.Invoke(All());
-            await PrepareOtherServers(all: true);
-            local = Indexed();
-        }
-        // One letter matches half a library: only the indexes answer that.
-        var worth = new System.Globalization.StringInfo(query.Trim()).LengthInTextElements >= 2;
-        var asked = new List<Task> { Refresh() };
-        if (worth)
-        {
-            if (TmdbOn) asked.Add(Rename());
-            asked.AddRange(servers.Select(async record =>
+            if (refresh || checkAccounts)
             {
-                if (AccountOf(record.Id) is null) await SignInOthers([record]);
-                await Ask(record);
-            }));
+                var current = BoundVisibleIndexes();
+                if (refresh || !owners.SequenceEqual(current))
+                {
+                    owners = current;
+                    indexed = _store.SearchIndexFor(query, SearchLimit, owners.Keys.ToArray());
+                    local = indexed.SelectMany(t => t.Copies).ToArray();
+                    lookupAliases = true;
+                }
+                refresh = false;
+            }
+            if (lookupAliases)
+            {
+                renamed = aliases.Take(RenamedLimit).SelectMany(c => _store.IndexByTmdb(c.IsTv ? ItemKind.Series : ItemKind.Movie,
+                    c.Id.ToString(System.Globalization.CultureInfo.InvariantCulture), null)).Where(c => owners.ContainsKey(c.ServerId)).ToArray();
+                lookupAliases = false;
+            }
+            var remote = servers.Where(r => live.TryGetValue(r.Id, out var reply) && Current(reply))
+                .SelectMany(r => live[r.Id].Items!.Select(i => new ServerItem(r.Id, i)));
+            var rows = local.Concat(renamed).Concat(remote).DistinctBy(c => (c.ServerId, c.Item.Id)).ToArray();
+            if (SameItems(previous, rows)) return false;
+            previous = rows;
+            found = rows.Length == local.Length ? indexed : VioraEngineMethods.GroupTitles(rows);
+            return true;
         }
-        for (var left = asked; left.Count > 0;)
+
+        async Task<TmdbCard[]> Rename()
         {
-            var one = await Task.WhenAny(left);
-            left.Remove(one);
-            try { await one; }
-            catch (EngineException e) { failure = e; }
-            if (left.Count > 0) partial?.Invoke(All());
+            var asking = Tmdb(t => t.Search(query));
+            try { return await asking.WaitAsync(LiveTimeout); }
+            catch (EngineException) { return []; }
+            catch (TimeoutException)
+            {
+                _ = asking.ContinueWith(t => _ = t.Exception, TaskScheduler.Default);
+                return [];
+            }
         }
-        var found = All();
-        if (found.Length == 0 && failure is not null) throw failure;
-        SearchMissed = SearchMissed.Concat(servers.Where(r => AccountOf(r.Id) is null).Select(NameOf)).Distinct().ToArray();
+
+        var ready = Ready();
+        var primary = _primaryId;
+        var pending = new List<Task>(RefreshIndexes(ready, primary));
+        if (partial is not null && Merge()) partial(found);
+        pending.AddRange(servers.Select(r => ReadServer(r, a => a.Search(query, LiveLimit), LiveTimeout, r.Id == primary ? ready : null)));
+        if (servers.Length > 0 && TmdbOn) pending.Add(Rename());
+        await foreach (var task in Task.WhenEach(pending))
+        {
+            try
+            {
+                switch (task)
+                {
+                    case Task<IndexReply> index:
+                        var result = await index;
+                        if (result.Missed is { } name) missed.Add(name);
+                        if (!result.Changed) continue;
+                        refresh = true;
+                        break;
+                    case Task<ServerReply> server:
+                        var reply = await server;
+                        live.Add(reply.Id, reply);
+                        if (reply.Items is not { Length: > 0 }) continue;
+                        break;
+                    case Task<TmdbCard[]> alias:
+                        aliases = await alias;
+                        if (aliases.Length == 0) continue;
+                        lookupAliases = true;
+                        break;
+                }
+            }
+            catch (EngineException e) { failure ??= e; continue; }
+            if (partial is not null && pending.Any(t => !t.IsCompleted) && Merge()) partial(found);
+        }
+
+        Merge(checkAccounts: true);
+        foreach (var server in servers)
+            if (!live.TryGetValue(server.Id, out var reply) || !Current(reply)) missed.Add(NameOf(server));
+        if (turn == _searchTurn) SearchMissed = servers.Select(NameOf).Where(missed.Contains).Distinct().ToArray();
+        if (found.Length == 0 && !live.Values.Any(Current))
+        {
+            if (failure is not null) throw failure;
+            if (!ready.IsCompletedSuccessfully || !ready.Result) throw new FormException("还没有登录媒体服务器，到「资源库」添加一台");
+        }
         return found;
     }
 
@@ -349,14 +463,14 @@ internal sealed partial class EngineTrialSession
     private async Task Reconnect(string id)
     {
         if (_store.Server(id) is not { } record) return;
-        _opening.Remove(id);
+        _opening.TryRemove(id, out _);
         if (await OpenSide(record) is not { } opened) throw new FormException("登录失败：连不上这台服务器，或者用户名、密码不对");
         Take(id, opened.Account, opened.UserId);
     }
 
     private void Take(string id, ServerAccount account, string? userId)
     {
-        _opening.Remove(id);
+        _opening.TryRemove(id, out _);
         if (id == ServerId || ServerId is null)
         {
             _account?.Dispose();
@@ -365,7 +479,7 @@ internal sealed partial class EngineTrialSession
         }
         else
         {
-            if (_others.Remove(id, out var old)) old.Account.Dispose();
+            if (_others.TryRemove(id, out var old)) old.Account.Dispose();
             _others[id] = (account, userId);
         }
         _ = ReplayPlayback(id, account);
@@ -388,8 +502,11 @@ internal sealed partial class EngineTrialSession
 
     private async Task<bool> ReadyFor(ServerRecord record)
     {
+        if (!VioraEngineMethods.ParentalServerVisible(record)) return false;
+        if (AccountOf(record.Id) is not null) return true;
+        if (_restoring is { IsCompleted: false } && _primaryId != record.Id) return await SignInOther(record);
         await Ready();
-        return record.Id == ServerId || (await SignInOthers([record])).Count == 0;
+        return await SignInOther(record);
     }
 
     public void Move(string id, int by)
@@ -417,8 +534,8 @@ internal sealed partial class EngineTrialSession
     /// <summary>Forgets a server: its sign-in, password and index. Nothing changes on the server.</summary>
     public void RemoveServer(string id)
     {
-        _opening.Remove(id);
-        if (_others.Remove(id, out var side)) side.Account.Dispose();
+        _opening.TryRemove(id, out _);
+        if (_others.TryRemove(id, out var side)) side.Account.Dispose();
         if (id == ServerId)
         {
             _account?.Dispose();
@@ -470,7 +587,7 @@ internal sealed partial class EngineTrialSession
     /// <summary>The signed-in user's picture on a server; null when it can't be reached or has none to give.</summary>
     public async Task<PlaybackRequest?> Avatar(string id, uint width)
     {
-        if (AccountOf(id) is null && Record(id) is { } record) await SignInOthers([record]);
+        if (AccountOf(id) is null && Record(id) is { } record) await SignInOther(record);
         return AccountOf(id) is { } account ? await account.AvatarRequest(width) : null;
     }
 

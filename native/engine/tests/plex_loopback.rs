@@ -3,8 +3,11 @@ mod common;
 
 use common::{identity, query, serve};
 use serde_json::{json, Value};
-use viora_engine::models::{ItemKind, ReportKind, StreamKind, VideoRange};
+use viora_engine::ffi::ServerAccount;
+use viora_engine::index::sync_index;
+use viora_engine::models::{ItemKind, ReportKind, ServerKind, StreamKind, VideoRange};
 use viora_engine::plex::{self, PlexClient};
+use viora_engine::store::Store;
 use viora_engine::Error;
 
 fn path(target: &str) -> &str {
@@ -184,6 +187,50 @@ async fn sections_and_complete_paging() {
     assert!(log
         .iter()
         .all(|s| s.header("X-Plex-Token") == Some("srv-token")));
+}
+
+#[tokio::test]
+async fn full_sync_lists_sections_once_and_uses_their_types_on_every_page() {
+    let (base, log) = serve(Box::new(|seen| {
+        if seen.header("X-Plex-Token") != Some("srv-token") {
+            return (401, "{}".into());
+        }
+        match path(&seen.target) {
+            "/library/sections" => container(json!({"Directory": [
+                {"key": "7", "type": "movie"}, {"key": "8", "type": "show"}
+            ]})),
+            "/library/sections/7/all" if query(&seen.target, "type").as_deref() == Some("1") => {
+                let start = query(&seen.target, "X-Plex-Container-Start").unwrap();
+                container(json!({"totalSize": 2, "Metadata": [movie(start.parse().unwrap())]}))
+            }
+            "/library/sections/8/all" if query(&seen.target, "type").as_deref() == Some("2") => {
+                container(json!({"totalSize": 1, "Metadata": [
+                    {"ratingKey": "series", "type": "show", "title": "S"}
+                ]}))
+            }
+            _ => (404, "{}".into()),
+        }
+    }));
+    let account = ServerAccount::new(ServerKind::Plex, base, "".into(), identity()).unwrap();
+    account
+        .restore("u".into(), "srv-token".into())
+        .await
+        .unwrap();
+    let store = Store::in_memory().unwrap();
+    store
+        .bind_index_accounts([("s".into(), "scope".into())].into())
+        .unwrap();
+    let sync = sync_index(store.clone(), account, "s".into(), "scope".into(), true)
+        .await
+        .unwrap();
+    assert!(sync.full && sync.written);
+    let counts = store.index_counts("s".into()).unwrap();
+    assert_eq!((counts.movies, counts.series), (2, 1));
+    assert_eq!(
+        log.lock().unwrap().len(),
+        4,
+        "one directory and three pages"
+    );
 }
 
 #[tokio::test]

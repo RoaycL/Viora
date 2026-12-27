@@ -1,11 +1,14 @@
 package com.viora.nativeplayer.tv
 
 import android.util.Log
-import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
@@ -64,39 +67,76 @@ private const val RECENT = "search.recent"
 private const val RECENT_LIMIT = 10
 
 /**
- * One list from every server. [partial] gets what has come in so far, so a page has something to
- * show while the slower ones answer.
+ * Only the caller merges results or touches the page. A slow first request must not hold back
+ * later ones. Drain replies already waiting together, with the final batch left to the caller.
  */
+private suspend fun <T> List<Deferred<T>>.receiveReplies(
+    merge: (T) -> Boolean,
+    changed: (suspend () -> Unit)?,
+) {
+    if (changed == null || size < 2) {
+        awaitAll().forEach { merge(it) }
+        return
+    }
+    val ready = Channel<Deferred<T>>(size)
+    for (request in this) request.invokeOnCompletion { ready.trySend(request) }
+    var left = size
+    while (left > 0) {
+        var reply = ready.receive()
+        var dirty = false
+        while (true) {
+            if (merge(reply.await())) dirty = true
+            left--
+            reply = ready.tryReceive().getOrNull() ?: break
+        }
+        currentCoroutineContext().ensureActive()
+        if (dirty && left > 0) changed()
+    }
+}
+
+private class ServerReply(
+    val id: String, val account: ServerAccount?, val items: List<MediaItem>?, val failure: EngineException? = null,
+)
+
 private suspend fun EngineBrowser.everywhere(
     read: suspend (String, ServerAccount) -> List<MediaItem>, partial: (suspend (ServerFeed) -> Unit)? = null,
 ): ServerFeed = coroutineScope {
     val records = visibleServers().filter { it.aggregate }
-    val items = ConcurrentHashMap<String, List<MediaItem>>()
-    val missed = ConcurrentHashMap.newKeySet<String>()
-    var failure: Exception? = null
-    fun feed() = ServerFeed(records.flatMap { r -> items[r.id].orEmpty().map { ServerItem(r.id, it) } }, records.filter { it.id in missed }.map(::nameOf))
-    suspend fun ask(record: ServerRecord) {
-        val account = withTimeoutOrNull(SIDE_TIMEOUT_MS) { open(record.id) }
-        val found = account?.let {
+    val replies = mutableMapOf<String, ServerReply>()
+    // Keep configured order for ties. An account can be removed while waiting on another one.
+    fun feed(): ServerFeed {
+        val items = mutableListOf<ServerItem>()
+        val missed = mutableListOf<String>()
+        for (record in records) {
+            val reply = replies[record.id] ?: continue
+            if (reply.items == null || reply.account !== accountOf(record.id)) missed += nameOf(record)
+            else reply.items.mapTo(items) { ServerItem(record.id, it) }
+        }
+        return ServerFeed(items, missed)
+    }
+    val asked = records.map { record ->
+        async {
+            val account = signedIn(record.id)
             try {
-                withTimeoutOrNull(SIDE_TIMEOUT_MS * 2) { read(record.id, it) }
+                val items = account?.let { withTimeoutOrNull(SIDE_TIMEOUT_MS * 2) { read(record.id, it) } }
+                ServerReply(record.id, account, items)
             } catch (_: EngineException.Unsupported) {
-                emptyList() // Plex has no favorites
+                ServerReply(record.id, account, emptyList()) // Plex has no favorites
             } catch (e: EngineException) {
-                failure = e
-                null
+                ServerReply(record.id, account, null, e)
             }
         }
-        if (found == null) missed += record.id else items[record.id] = found
     }
-    val asked = records.map { async { ask(it) } }
-    if (partial != null) for (one in asked.dropLast(1)) {
-        one.await()
-        if (items.isNotEmpty() && asked.any { !it.isCompleted }) partial(feed())
-    }
-    asked.awaitAll()
-    failure?.takeIf { items.isEmpty() }?.let { throw it }
-    feed()
+    asked.receiveReplies({ reply ->
+        replies[reply.id] = reply
+        !reply.items.isNullOrEmpty()
+    }, partial?.let { show -> {
+        val next = feed()
+        if (next.items.isNotEmpty()) show(next)
+    } })
+    val result = feed()
+    if (result.missed.size == records.size) replies.values.firstNotNullOfOrNull { it.failure }?.let { throw it }
+    result
 }
 
 /** When a title was last watched: what its server says, else this device's own note. 0 when unknown. */
@@ -104,9 +144,7 @@ internal fun EngineBrowser.lastPlayedOf(o: ServerItem): Long = o.item.userData?.
 
 private suspend fun EngineBrowser.readHistory(id: String, account: ServerAccount): List<MediaItem> = withContext(Dispatchers.IO) {
     val scope = scopeOf(id)
-    val resume = async { account.resume(HISTORY_LIMIT) }
-    val played = account.recentlyPlayed(HISTORY_LIMIT)
-    val entries = (resume.await() + played).distinctBy { it.id }
+    val entries = account.watchHistory(HISTORY_LIMIT)
     requireOwner(id, scope, account)
     // A resume list can lag a stop or an interrupted play. Use the same account-scoped
     // Rust decision as Play, including backwards seeks and newer remote completions.
@@ -121,7 +159,15 @@ private suspend fun EngineBrowser.readHistory(id: String, account: ServerAccount
 }
 
 private suspend fun EngineBrowser.newest(feed: ServerFeed): List<ServerItem> = withContext(Dispatchers.IO) {
-    feed.items.map { it to lastPlayedOf(it) }.sortedByDescending { it.second }.map { it.first }
+    // Resolving a scope reads the server record and may open the credential store.
+    // Resolve it once per server in this sort, only for entries without a remote time.
+    val scopes = mutableMapOf<String, String>()
+    feed.items.map { item ->
+        val time = item.item.userData?.lastPlayedMs ?: store.lastPlayed(
+            scopes.getOrPut(item.serverId) { scopeOf(item.serverId) }, item.item.id,
+        ) ?: 0L
+        item to time
+    }.sortedByDescending { it.second }.map { it.first }
 }
 
 /** 继续观看: what was begun and what was finished on any server, newest first, one card a series. */
@@ -130,18 +176,65 @@ internal suspend fun EngineBrowser.continueWatching(partial: (suspend (List<Serv
     return sort(everywhere(::readHistory, partial?.let { show -> { show(sort(it)) } }))
 }
 
-/**
- * 最近入库 from the local indexes, the same title on several servers once. [partial] gets what is
- * indexed already; the indexes are then brought up to date.
- */
-internal suspend fun EngineBrowser.recentlyAdded(partial: suspend (List<ServerItem>) -> Unit): List<ServerItem> {
-    suspend fun read() = withContext(Dispatchers.IO) {
-        val visible = visibleServers().map { it.id }.toSet()
-        store.indexLatest(LATEST_LIMIT.toUInt()).mapNotNull { t -> t.copies.firstOrNull { it.serverId in visible } }
+// Bind every saved account, including temporarily hidden servers. Only visible servers are
+// contacted or included in ranked queries. A slow login must not hold up another server's sync.
+private suspend fun EngineBrowser.bindIndexes() = withContext(Dispatchers.IO) {
+    val readable = mutableMapOf<String, String>()
+    store.bindIndexAccounts(indexScopes(readable))
+    readable
+}
+
+private suspend fun EngineBrowser.signedIn(id: String) = withTimeoutOrNull(SIDE_TIMEOUT_MS) { open(id) }
+
+private enum class IndexState { CURRENT, UPDATED, MISSED }
+
+// Decide which indexes can be reused before publishing local rows. Another page
+// can complete a sync while the caller is rendering that first snapshot.
+private suspend fun EngineBrowser.freshIndexes(ids: Collection<String>, bound: Map<String, String>) = withContext(Dispatchers.IO) {
+    val now = System.currentTimeMillis()
+    ids.mapNotNull { id ->
+        val scope = bound[id] ?: return@mapNotNull null
+        val at = store.indexSyncedAt(id) ?: return@mapNotNull null
+        if (id in indexed || now - at in 0 until SIDE_INDEX_MAX_AGE_MS) id to scope else null
+    }.toMap()
+}
+
+private suspend fun EngineBrowser.refreshIndex(id: String, freshScope: String?, account: ServerAccount?): IndexState {
+    if (account == null || account !== accountOf(id)) return IndexState.MISSED
+    if (freshScope != null && freshScope == scopeOf(id)) return IndexState.CURRENT
+    val done = withTimeoutOrNull(SIDE_TIMEOUT_MS * 4) { quietly { ensureIndex(id) } != null }
+    // A failed refresh can still serve an earlier complete index for this account.
+    if (done == true) return IndexState.UPDATED
+    return if (account === accountOf(id) && store.indexSyncedAt(id) != null) IndexState.CURRENT else IndexState.MISSED
+}
+
+/** Recently added from the visible local indexes, then from each completed refresh. */
+internal suspend fun EngineBrowser.recentlyAdded(partial: suspend (List<ServerItem>) -> Unit): List<ServerItem> = coroutineScope {
+    val bound = bindIndexes()
+    val ids = visibleServers().filter { it.indexEnabled }.map { it.id }
+    val fresh = freshIndexes(ids, bound)
+    suspend fun read(owners: Map<String, String>) = withContext(Dispatchers.IO) {
+        store.indexLatestFor(LATEST_LIMIT.toUInt(), ids.filter { it in owners }).mapNotNull { it.copies.firstOrNull() }
     }
-    partial(read())
-    withContext(Dispatchers.IO) { prepareServers(all = true) }
-    return read()
+    var owners = bound
+    var shown = read(owners)
+    if (shown.isNotEmpty()) partial(shown)
+    val asked = ids.map { id -> async(Dispatchers.IO) { refreshIndex(id, fresh[id], signedIn(id)) } }
+    var changed = false
+    asked.receiveReplies({ state ->
+        if (state == IndexState.UPDATED) changed = true
+        changed
+    }) {
+        owners = bindIndexes()
+        val next = read(owners)
+        changed = false
+        if (next != shown) {
+            shown = next
+            partial(next)
+        }
+    }
+    val current = bindIndexes()
+    if (changed || current != owners) read(current) else shown
 }
 
 /** Movies and series marked as favorites anywhere; the same title on several servers is one. */
@@ -161,44 +254,103 @@ internal suspend fun EngineBrowser.history(partial: (suspend (History) -> Unit)?
     return sort(everywhere(::readHistory, partial?.let { show -> { show(sort(it)) } }))
 }
 
-/**
- * Titles by name, pinyin or initials on every server (lib/features/search/search_page.dart). What the
- * local indexes know shows at once through [partial]; then each server is asked itself, which finds
- * what is not indexed, and TMDB for the other names of a title. Also names the servers that can't be reached.
- */
+private sealed interface SearchReply {
+    class Live(val server: ServerRecord, val account: ServerAccount?, val items: List<ServerItem>?) : SearchReply
+    class Aliases(val items: List<ServerItem>) : SearchReply
+    class Index(val server: ServerRecord, val state: IndexState) : SearchReply
+}
+
+/** Local results first, then other names and live copies, always in configured server order. */
 internal suspend fun EngineBrowser.search(query: String, partial: (suspend (List<AggregatedTitle>) -> Unit)? = null): Pair<List<AggregatedTitle>, List<String>> = coroutineScope {
     val servers = visibleServers()
     if (servers.isEmpty()) throw FormException("还没有登录媒体服务器，到「资源库」添加一台")
-    val visible = servers.map { it.id }.toSet()
-    suspend fun indexed() = withContext(Dispatchers.IO) { store.searchIndex(query, SEARCH_LIMIT.toUInt()).flatMap { it.copies }.filter { it.serverId in visible } }
-    var local = indexed()
-    val live = ConcurrentHashMap<String, List<ServerItem>>()
+    val visible = servers.filter { it.indexEnabled }.map { it.id }
+    // Check the owner before the first indexed result, even when a server is unreachable.
+    // A single character never starts a login, sync, TMDB lookup or live search.
+    val bound = bindIndexes()
+    var readable = bound
+    suspend fun indexed() = withContext(Dispatchers.IO) {
+        store.searchIndexFor(query, SEARCH_LIMIT.toUInt(), visible.filter { it in readable })
+    }
+    if (query.trim().let { it.codePointCount(0, it.length) } < 2) return@coroutineScope indexed() to emptyList()
+
+    val fresh = freshIndexes(visible, bound)
+    var local = if (partial == null) emptyList() else indexed()
+    var refreshLocal = partial == null
+    val owners = servers.associate { it.id to accountOf(it.id) }
+    val live = mutableMapOf<String, SearchReply.Live>()
     var renamed = emptyList<ServerItem>()
-    val silent = ConcurrentHashMap.newKeySet<String>()
-    fun all() = groupTitles(local + renamed + servers.flatMap { live[it.id].orEmpty() })
-    partial?.invoke(all())
-    // One letter matches half a library: only the indexes answer that.
-    val worth = query.trim().let { it.codePointCount(0, it.length) } >= 2
-    val asked = buildList {
-        if (worth) for (record in servers) add(async {
-            val account = withTimeoutOrNull(SIDE_TIMEOUT_MS) { open(record.id) }
-            if (account == null) silent += nameOf(record)
-            else live[record.id] = withTimeoutOrNull(LIVE_TIMEOUT_MS) { quietly { account.search(query, LIVE_LIMIT) } }.orEmpty().map { ServerItem(record.id, it) }
-        })
-        if (worth && tmdbOn) add(async {
+    val silent = mutableSetOf<String>()
+    fun all(): List<AggregatedTitle> {
+        // A removed or switched account must also disappear from earlier index and alias hits.
+        val stale = servers.mapNotNullTo(mutableSetOf()) { server ->
+            val owner = owners[server.id] ?: live[server.id]?.account
+            server.id.takeIf { owner != null && owner !== accountOf(it) }
+        }
+        val remote = servers.flatMap { live[it.id]?.items.orEmpty() }
+        if (remote.isEmpty() && renamed.isEmpty() && stale.isEmpty()) return local
+        val items = local.flatMap { it.copies } + renamed.filter { it.serverId in readable } + remote
+        return groupTitles(if (stale.isEmpty()) items else items.filterNot { it.serverId in stale })
+    }
+    var shown = local
+    if (shown.isNotEmpty()) partial?.invoke(shown)
+    val asked = buildList<Deferred<SearchReply>> {
+        for (record in servers) {
+            val login = async { signedIn(record.id) }
+            add(async {
+                val account = login.await()
+                val items = account?.let {
+                    withTimeoutOrNull(LIVE_TIMEOUT_MS) { quietly { it.search(query, LIVE_LIMIT) } }
+                }
+                SearchReply.Live(record, account, items?.map { ServerItem(record.id, it) })
+            })
+            if (record.indexEnabled) add(async(Dispatchers.IO) {
+                SearchReply.Index(record, refreshIndex(record.id, fresh[record.id], login.await()))
+            })
+        }
+        if (visible.isNotEmpty() && tmdbOn) add(async {
             val cards = withTimeoutOrNull(LIVE_TIMEOUT_MS) { quietly { tmdb { it.search(query) } } }.orEmpty()
-            renamed = withContext(Dispatchers.IO) {
+            val items = withContext(Dispatchers.IO) {
                 cards.take(RENAMED_LIMIT).flatMap { store.indexByTmdb(if (it.isTv) ItemKind.SERIES else ItemKind.MOVIE, it.id.toString(), null) }.filter { it.serverId in visible }
             }
-        })
-        add(async {
-            silent += withContext(Dispatchers.IO) { prepareServers(all = true) }
-            local = indexed()
+            SearchReply.Aliases(items)
         })
     }
-    for (one in asked) {
-        one.await()
-        if (partial != null && asked.any { !it.isCompleted }) partial(all())
+    asked.receiveReplies({ reply ->
+        when (reply) {
+            is SearchReply.Live -> {
+                if (reply.items == null) silent += nameOf(reply.server)
+                live[reply.server.id] = reply
+                !reply.items.isNullOrEmpty()
+            }
+            is SearchReply.Aliases -> {
+                renamed = reply.items
+                renamed.isNotEmpty()
+            }
+            is SearchReply.Index -> {
+                if (reply.state == IndexState.MISSED) silent += nameOf(reply.server)
+                if (reply.state == IndexState.UPDATED) refreshLocal = true
+                refreshLocal && shown.isEmpty()
+            }
+        }
+    }, partial?.let { show -> {
+        // Do not scan the whole catalog for every server. A cold start needs a first
+        // result, then the final snapshot picks up any additional changes.
+        if (refreshLocal && shown.isEmpty()) {
+            readable = bindIndexes()
+            local = indexed()
+            refreshLocal = false
+        }
+        val next = all()
+        if (shown != next) {
+            shown = next
+            show(next)
+        }
+    } })
+    val current = bindIndexes()
+    if (refreshLocal || current != readable) {
+        readable = current
+        local = indexed()
     }
     all() to servers.map(::nameOf).filter { it in silent }.distinct()
 }
@@ -217,19 +369,24 @@ internal fun EngineBrowser.forgetSearches() = store.setSetting(RECENT, null)
 
 /** This movie or series on every saved server: by TMDB / IMDb id through the index, [home] itself first. */
 internal suspend fun EngineBrowser.copiesOf(home: ServerItem?, series: Boolean, tmdbId: String?, imdbId: String?): List<ServerItem> = withContext(Dispatchers.IO) {
+    val visible = visibleServers()
     val found = ArrayList<ServerItem>()
-    if (home != null) found += home
+    if (home != null && visible.any { it.id == home.serverId }) found += home
     if (tmdbId == null && imdbId == null) return@withContext found
-    prepareServers()
+    val ids = visible.filter { it.indexEnabled && it.aggregate }.map { it.id }.toSet()
+    val fresh = freshIndexes(ids, bindIndexes())
+    ids.map { id -> async { refreshIndex(id, fresh[id], signedIn(id)) } }.awaitAll()
     for (copy in store.indexByTmdb(if (series) ItemKind.SERIES else ItemKind.MOVIE, tmdbId.orEmpty(), imdbId)) {
-        if (found.none { it.serverId == copy.serverId && it.item.id == copy.item.id } && accountOf(copy.serverId) != null) found += copy
+        if (copy.serverId !in ids || accountOf(copy.serverId) == null) continue
+        if (found.none { it.serverId == copy.serverId && it.item.id == copy.item.id }) found += copy
     }
     found
 }
 
 /** What the indexes know already about a TMDB title: for the 「已有」 marks, without waiting for any server. */
-internal fun EngineBrowser.knownCopy(card: TmdbCard): ServerItem? {
-    val visible = visibleServers().map { it.id }.toSet()
+internal suspend fun EngineBrowser.knownCopy(card: TmdbCard): ServerItem? {
+    val owners = bindIndexes()
+    val visible = visibleServers().filter { it.id in owners && it.aggregate }.map { it.id }.toSet()
     return store.indexByTmdb(if (card.isTv) ItemKind.SERIES else ItemKind.MOVIE, card.id.toString(), null).firstOrNull { it.serverId in visible }
 }
 

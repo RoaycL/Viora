@@ -8,6 +8,7 @@ import android.view.inputmethod.EditorInfo
 import android.widget.LinearLayout
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import uniffi.viora_engine.AggregatedTitle
 import uniffi.viora_engine.DownloadEntry
@@ -173,12 +174,20 @@ internal class SearchPage(app: EngineTvActivity) : TvPage(app) {
         results()
         asked = scope.launch {
             try {
-                val (all, missed) = browser.search(text) { found = it; results() }
-                found = all
+                val (all, missed) = browser.search(text) {
+                    if (isActive && it != found) {
+                        found = it
+                        results()
+                    }
+                }
+                if (!isActive) return@launch
                 busy = false
-                results()
+                if (all.isEmpty() || all != found) {
+                    found = all
+                    results()
+                } else say()
                 if (missed.isNotEmpty()) status.text = "没有连上：${missed.joinToString("、")}"
-                view.post { if (view.count > 0 && box.box.isFocused) view.focusCard() }
+                view.post { if (!busy && box.value.trim() == text && view.count > 0 && box.box.isFocused) view.focusCard() }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -217,7 +226,8 @@ internal class SearchPage(app: EngineTvActivity) : TvPage(app) {
         if (had) chosen?.requestFocus()
         view.cards(found.filter { of(it, kind) }.map { t ->
             val o = t.copies.first()
-            val base = app.cards.poster(t)
+            // Search shows the copy count, so it never needs a server-name lookup.
+            val base = app.cards.poster(o)
             Card(base.key, base.title, listOfNotNull(o.item.year?.toString(), if (o.item.kind == ItemKind.SERIES) "剧集" else "电影").joinToString(" · "), base.pic,
                 resources = t.copies.size, onMenu = base.onMenu, onPlay = base.onPlay, onOpen = base.onOpen)
         })

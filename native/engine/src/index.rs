@@ -45,6 +45,17 @@ pub(crate) const SCHEMA: &str = "
         synced_ms INTEGER
     );";
 
+pub(crate) const SEARCH_INDEXES: &str = "
+    DROP INDEX index_items_tmdb;
+    DROP INDEX index_items_imdb;
+    DROP INDEX index_items_tvdb;
+    CREATE INDEX index_items_tmdb ON index_items (tmdb) WHERE tmdb IS NOT NULL;
+    CREATE INDEX index_items_imdb ON index_items (imdb) WHERE imdb IS NOT NULL;
+    CREATE INDEX index_items_tvdb ON index_items (tvdb) WHERE tvdb IS NOT NULL;
+    CREATE INDEX index_items_initials ON index_items (initials)
+        WHERE initials <> norm AND instr(initials, ' ') = 0;
+    CREATE INDEX index_items_search ON index_items (added_ms, norm, initials, pinyin);";
+
 /// One copy of a title on one server.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct ServerItem {
@@ -223,23 +234,20 @@ impl Store {
         &self,
         server_id: &str,
         sync_id: i64,
-        items: &[MediaItem],
+        items: &mut [MediaItem],
         now_ms: i64,
         full: bool,
     ) -> Result<bool, Error> {
         let rows = items
-            .iter()
+            .iter_mut()
             .filter(|i| matches!(i.kind, ItemKind::Movie | ItemKind::Series))
             .map(|it| {
                 // The index is shared by every viewer: no per-user progress in it.
-                let stored = MediaItem {
-                    user_data: None,
-                    ..it.clone()
-                };
-                let json = serde_json::to_string(&stored)
+                it.user_data = None;
+                let json = serde_json::to_string(it)
                     .map_err(|e| Error::Storage(format!("item {} to JSON: {e}", it.id)))?;
                 Ok((
-                    it,
+                    &*it,
                     normalize_title(&it.name),
                     title_initials(&it.name),
                     title_pinyin(&it.name),
@@ -342,22 +350,31 @@ impl Store {
                 .map_err(storage)?;
             rows.collect::<Result<_, _>>().map_err(storage)?
         };
-        let stale: HashSet<String> = {
+        // Home and Search rebind even when nothing changed. DISTINCT scans
+        // every title. Seek to the next server on the (server_id, ...) index
+        // instead, including orphan rows that have no account to bind to.
+        let known = {
             let mut stmt = tx
-                .prepare("SELECT DISTINCT server_id FROM index_items")
+                .prepare(
+                    "WITH RECURSIVE indexed(id) AS (
+                         SELECT MIN(server_id) FROM index_items
+                         UNION ALL
+                         SELECT (SELECT MIN(server_id) FROM index_items WHERE server_id > indexed.id)
+                         FROM indexed WHERE id IS NOT NULL
+                     )
+                     SELECT id FROM indexed WHERE id IS NOT NULL
+                     UNION SELECT server_id FROM index_accounts",
+                )
                 .map_err(storage)?;
             let rows = stmt
                 .query_map([], |r| r.get::<_, String>(0))
                 .map_err(storage)?;
-            rows.collect::<Result<HashSet<_>, _>>()
-                .map_err(storage)?
-                .into_iter()
-                .chain(previous.keys().cloned())
-                .filter(|id| accounts.get(id) != previous.get(id) || !accounts.contains_key(id))
-                .collect()
+            rows.collect::<Result<Vec<_>, _>>().map_err(storage)?
         };
-        for id in &stale {
-            Self::remove_index(&tx, id).map_err(storage)?;
+        for id in known {
+            if !accounts.contains_key(&id) || accounts.get(&id) != previous.get(&id) {
+                Self::remove_index(&tx, &id).map_err(storage)?;
+            }
         }
         for (server, account) in &accounts {
             if previous.get(server) != Some(account) {
@@ -418,36 +435,17 @@ impl Store {
     /// Chinese: normalized title contains the query. Latin letters: pinyin
     /// initials prefix, full pinyin or title contains it. Grouped by title.
     pub fn search_index(&self, query: String, limit: u32) -> Result<Vec<AggregatedTitle>, Error> {
-        if !(1..=1000).contains(&limit) {
-            return Err(Error::InvalidArgument(format!(
-                "search_index: limit {limit} outside 1..=1000"
-            )));
-        }
-        let norm = normalize_title(&query);
-        if norm.is_empty() {
-            return Ok(Vec::new());
-        }
-        // Keep the ranking narrow, but fetch the payload in the SAME SQLite
-        // snapshot. A concurrent rebuild can reuse any of the selected rowids.
-        // All keys are lowercase. Literal substring search avoids LIKE's pattern
-        // size ceiling for long Unicode queries and skips wildcard processing.
-        // Let SQLite stream ranked IDs into the rowid lookup. Check pinyin
-        // first for broad ASCII matches. An initials miss rules out every
-        // reading, so only scan for a later word boundary after an interior hit.
-        let rows = self.index_query(
-            "WITH top AS (
-                SELECT rowid AS id, norm = ?1 AS exact, (?3 AND initials = ?1) AS prefix, added_ms
-                FROM index_items WHERE (?3 AND (
-                    instr(pinyin, ?1) OR CASE instr(initials, ?1)
-                        WHEN 0 THEN 0 WHEN 1 THEN 1 ELSE instr(initials, ' ' || ?1) END
-                )) OR instr(norm, ?1)
-                ORDER BY exact DESC, prefix DESC, added_ms DESC, rowid LIMIT ?2
-             )
-             SELECT i.server_id, i.norm, i.json FROM top JOIN index_items i ON i.rowid = top.id
-             ORDER BY top.exact DESC, top.prefix DESC, top.added_ms DESC, top.id",
-            &[&norm, &limit, &norm.is_ascii()],
-        )?;
-        Ok(group_keyed(rows))
+        self.ranked_search(query, limit, None)
+    }
+
+    /// Apply the visible server set before both ranking limits. Empty means none.
+    pub fn search_index_for(
+        &self,
+        query: String,
+        limit: u32,
+        servers: Vec<String>,
+    ) -> Result<Vec<AggregatedTitle>, Error> {
+        self.ranked_search(query, limit, Some(servers))
     }
 
     /// Every copy of this title on any server, itself included when indexed.
@@ -496,19 +494,97 @@ impl Store {
 
     /// Home "recently added": every server's newest, one entry per title, balanced.
     pub fn index_latest(&self, limit: u32) -> Result<Vec<AggregatedTitle>, Error> {
+        self.latest_for(limit, None)
+    }
+
+    /// Only visible servers participate in the per-server quota.
+    pub fn index_latest_for(
+        &self,
+        limit: u32,
+        servers: Vec<String>,
+    ) -> Result<Vec<AggregatedTitle>, Error> {
+        self.latest_for(limit, Some(servers))
+    }
+}
+
+fn server_filter(servers: Option<Vec<String>>) -> Result<Option<String>, Error> {
+    servers
+        .map(|ids| serde_json::to_string(&ids))
+        .transpose()
+        .map_err(|e| Error::Storage(format!("index server filter: {e}")))
+}
+
+impl Store {
+    fn ranked_search(
+        &self,
+        query: String,
+        limit: u32,
+        servers: Option<Vec<String>>,
+    ) -> Result<Vec<AggregatedTitle>, Error> {
+        if !(1..=1000).contains(&limit) {
+            return Err(Error::InvalidArgument(format!(
+                "search_index: limit {limit} outside 1..=1000"
+            )));
+        }
+        let norm = normalize_title(&query);
+        if norm.is_empty() || servers.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(Vec::new());
+        }
+        // Only exact names and exact initials can outrank the newest N hits.
+        // Seek those separately, then rank the union in the same snapshot as
+        // the payload lookup. Both limits must break timestamp ties by rowid.
+        // The initials index omits keys covered by norm and multi-readings
+        // separated by spaces, which cannot equal a normalized query.
+        // Check the owner only for actual hits. Keeping server_id off the
+        // substring scan lets SQLite use the covering index even on a miss.
+        let visible = server_filter(servers)?;
+        let latin = norm.is_ascii().then_some(norm.as_str());
+        let rows = self.index_query(
+            "WITH visible AS (SELECT value FROM json_each(?4)), recent AS (
+                SELECT rowid FROM index_items k WHERE ((?3 IS NOT NULL AND (
+                    instr(pinyin, ?3) OR CASE instr(initials, ?3)
+                        WHEN 0 THEN 0 WHEN 1 THEN 1 ELSE instr(initials, ' ' || ?3) END
+                )) OR instr(norm, ?1))
+                AND (?4 IS NULL OR (SELECT server_id FROM index_items o WHERE o.rowid = k.rowid) IN visible)
+                ORDER BY added_ms DESC, rowid LIMIT ?2
+             ), top AS (
+                SELECT rowid AS id, norm = ?1 AS exact, initials = ?3 AS prefix, added_ms
+                FROM index_items WHERE (norm = ?1 OR rowid IN recent
+                    OR (initials = ?3 AND initials <> norm AND instr(initials, ' ') = 0))
+                AND (?4 IS NULL OR server_id IN visible)
+                ORDER BY exact DESC, prefix DESC, added_ms DESC, rowid LIMIT ?2
+             )
+             SELECT i.server_id, i.norm, i.json FROM top JOIN index_items i ON i.rowid = top.id
+             ORDER BY top.exact DESC, top.prefix DESC, top.added_ms DESC, top.id",
+            &[&norm, &limit, &latin, &visible],
+        )?;
+        Ok(group_keyed(rows))
+    }
+
+    fn latest_for(
+        &self,
+        limit: u32,
+        servers: Option<Vec<String>>,
+    ) -> Result<Vec<AggregatedTitle>, Error> {
         if !(1..=200).contains(&limit) {
             return Err(Error::InvalidArgument(format!(
                 "index_latest: limit {limit} outside 1..=200"
             )));
         }
+        if servers.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(Vec::new());
+        }
+        let visible = server_filter(servers)?;
         // Keep one snapshot while fetching just the newest rows per server.
         let rows = self.index_query(
             "SELECT i.server_id, i.norm, i.json FROM index_accounts a
              JOIN index_items i ON i.rowid IN (
                  SELECT rowid FROM index_items WHERE server_id = a.server_id
                  ORDER BY added_ms DESC LIMIT ?1
-             ) ORDER BY COALESCE(i.added_ms, 0) DESC, a.server_id, i.rowid",
-            &[&LATEST_PER_SERVER],
+             )
+             WHERE ?2 IS NULL OR a.server_id IN (SELECT value FROM json_each(?2))
+             ORDER BY COALESCE(i.added_ms, 0) DESC, a.server_id, i.rowid",
+            &[&LATEST_PER_SERVER, &visible],
         )?;
         Ok(balance(group_keyed(rows), limit as usize))
     }
@@ -564,7 +640,7 @@ pub async fn sync_index(
             .inspect_err(|e| failed("changes", e))?,
         _ => None,
     };
-    let (full, items) = match changed {
+    let (full, mut items) = match changed {
         Some(items) => (false, items),
         None => {
             let mut items = Vec::new();
@@ -575,7 +651,7 @@ pub async fn sync_index(
                 .inspect_err(|e| failed("libraries", e))?
             {
                 for it in account
-                    .library_items_unfiltered(&library.id)
+                    .library_items_unfiltered(&library)
                     .await
                     .inspect_err(|e| failed("items", e))?
                 {
@@ -590,7 +666,7 @@ pub async fn sync_index(
         }
     };
     let written = store
-        .write_index(&server_id, sync_id, &items, started, full)
+        .write_index(&server_id, sync_id, &mut items, started, full)
         .inspect_err(|e| failed("commit", e))?;
     crate::log::emit(
         if written { crate::log::Level::Info } else { crate::log::Level::Warn },
@@ -616,6 +692,8 @@ pub fn replace_for_test(
 ) -> bool {
     store
         .begin_sync(server_id, account)
-        .and_then(|(_, _, sync_id)| store.write_index(server_id, sync_id, items, 1, true))
+        .and_then(|(_, _, sync_id)| {
+            store.write_index(server_id, sync_id, &mut items.to_vec(), 1, true)
+        })
         .unwrap_or(false)
 }

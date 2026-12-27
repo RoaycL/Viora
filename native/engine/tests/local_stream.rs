@@ -3,6 +3,10 @@ mod common;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream as Socket};
 
 use viora_engine::local_stream::local_stream;
 use viora_engine::models::{Header, PlaybackRequest};
@@ -73,6 +77,74 @@ async fn relay_adds_headers_and_passes_ranges() {
     assert_eq!(log.lock().unwrap().len(), before);
 
     stream.stop();
+}
+
+#[tokio::test]
+async fn stop_and_drop_cancel_only_their_own_active_transfers() {
+    async fn read_head(socket: &mut Socket) {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(socket.read_u8().await.unwrap());
+        }
+    }
+
+    async fn start(upstream: &TcpListener, url: String) -> (Socket, Socket) {
+        let (host, path) = url
+            .strip_prefix("http://")
+            .unwrap()
+            .split_once('/')
+            .unwrap();
+        let mut player = Socket::connect(host).await.unwrap();
+        let request = format!("GET /{path} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        player.write_all(request.as_bytes()).await.unwrap();
+        let (mut source, _) = upstream.accept().await.unwrap();
+        read_head(&mut source).await;
+        // One byte must reach the player before we stop. Neither peer closes first.
+        source
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\nA")
+            .await
+            .unwrap();
+        read_head(&mut player).await;
+        assert_eq!(player.read_u8().await.unwrap(), b'A');
+        (player, source)
+    }
+
+    async fn closed((player, source): (Socket, Socket)) {
+        for mut socket in [player, source] {
+            match socket.read(&mut [0]).await {
+                Ok(0) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => (),
+                other => panic!("expected closed relay connection, got {other:?}"),
+            }
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let request = PlaybackRequest {
+            url: format!("http://{}/movie.mkv", upstream.local_addr().unwrap()),
+            headers: vec![Header {
+                name: "Authorization".into(),
+                value: "tok".into(),
+            }],
+        };
+        let old = local_stream(request.clone(), common::identity())
+            .await
+            .unwrap();
+        let current = local_stream(request, common::identity()).await.unwrap();
+        let a = start(&upstream, old.url()).await;
+        let b = start(&upstream, old.url()).await;
+        let (mut player, mut source) = start(&upstream, current.url()).await;
+        old.stop();
+        closed(a).await;
+        closed(b).await;
+        source.write_all(b"B").await.unwrap();
+        assert_eq!(player.read_u8().await.unwrap(), b'B');
+        drop(current);
+        closed((player, source)).await;
+    })
+    .await
+    .expect("stopping a stream must release both peers before the upstream timeout");
 }
 
 #[tokio::test]

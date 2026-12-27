@@ -151,7 +151,9 @@ internal sealed partial class EngineTrialSession
         if (titleId is null || string.IsNullOrWhiteSpace(name)) return [];
         await EnsureIndex();
         await PrepareOtherServers();
-        var title = _store.SearchIndex(name, SearchLimit).FirstOrDefault(t => t.Copies.Any(c => c.ServerId == here && c.Item.Id == titleId));
+        var eligible = VisibleServers().Where(r => r.IndexEnabled && (r.Id == here || r.Aggregate))
+            .Select(r => r.Id).ToArray();
+        var title = _store.SearchIndexFor(name, SearchLimit, eligible).FirstOrDefault(t => t.Copies.Any(c => c.ServerId == here && c.Item.Id == titleId));
         if (title is null) return [];
         var lists = await Task.WhenAll(title.Copies.Where(c => c.ServerId != here || c.Item.Id != titleId).Select(async copy =>
         {
@@ -206,15 +208,17 @@ internal sealed partial class EngineTrialSession
     }
 
     /// <summary>This movie or series on every saved server: by TMDB / IMDb id through the index, <paramref name="home"/> itself first.</summary>
-    public async Task<IReadOnlyList<ServerItem>> CopiesOf(MediaItem? home, bool series, string? tmdbId, string? imdbId)
+    public async Task<IReadOnlyList<ServerItem>> CopiesOf(ServerItem? home, bool series, string? tmdbId, string? imdbId)
     {
         var found = new List<ServerItem>();
-        if (home is not null && (ServerOf(home) ?? ServerId) is { } own) found.Add(new ServerItem(own, home));
-        if (tmdbId is null && imdbId is null) return found;
-        await EnsureIndex();
+        if (home is not null && VisibleServers().Any(r => r.Id == home.ServerId)) found.Add(home);
+        if ((tmdbId is null && imdbId is null) || !await Ready()) return found;
+        if (VisibleServers().Any(r => r.Id == ServerId && r.Aggregate)) await EnsureIndex();
         await PrepareOtherServers();
+        var eligible = VisibleServers().Where(r => r.IndexEnabled && r.Aggregate).Select(r => r.Id).ToHashSet();
         foreach (var copy in _store.IndexByTmdb(series ? ItemKind.Series : ItemKind.Movie, tmdbId ?? "", imdbId))
-            if (!found.Any(f => f.ServerId == copy.ServerId && f.Item.Id == copy.Item.Id) && AccountOf(copy.ServerId) is not null) found.Add(copy);
+            if (eligible.Contains(copy.ServerId) && AccountOf(copy.ServerId) is not null &&
+                !found.Any(f => f.ServerId == copy.ServerId && f.Item.Id == copy.Item.Id)) found.Add(copy);
         return found;
     }
 
@@ -235,19 +239,36 @@ internal sealed partial class EngineTrialSession
 
     private ServerAccount On(string server) => AccountOf(server) ?? throw new InvalidOperationException("这台服务器没有登录");
 
-    public Task<MediaItem?> NextUp(string server, string series) => On(server).NextUp(series);
+    // An indexed card may already be on screen while its saved session is
+    // still being restored. Artwork and clicks can join that same operation.
+    private async Task<ServerAccount?> CardAccount(string server)
+    {
+        if (AccountOf(server) is { } active) return active;
+        if (_store.Server(server) is not { } record || !VioraEngineMethods.ParentalServerVisible(record)
+            || LocalUser(server) is not { Length: > 0 } user) return null;
+        var scope = VioraEngineMethods.AccountScope(server, record.Kind, record.Username, user);
+        if (!await ReadyFor(record) || ScopeOf(server) != scope) return null;
+        return AccountOf(server);
+    }
 
-    public Task<MediaItem> Item(string server, string id) => On(server).Item(id);
+    public async Task<MediaItem?> NextUp(string server, string series) =>
+        await CardAccount(server) is { } account ? await account.NextUp(series) : null;
+
+    public async Task<MediaItem> Item(string server, string id)
+    {
+        var account = await CardAccount(server) ?? throw new FormException("服务器已断开或账号已切换，请重新选择影片");
+        return await account.Item(id);
+    }
 
     public Task SetFavorite(string server, MediaItem item, bool favorite) => On(server).SetFavorite(item.Id, favorite);
 
     public Task SetPlayed(string server, MediaItem item, bool played) => On(server).SetPlayed(item.Id, played);
 
-    public async Task<PlaybackRequest?> Picture(string server, MediaItem item, uint width, bool backdrop = false) => AccountOf(server) is not { } account ? null
+    public async Task<PlaybackRequest?> Picture(string server, MediaItem item, uint width, bool backdrop = false) => await CardAccount(server) is not { } account ? null
         : backdrop ? await account.BackdropRequest(item, width) : await account.ImageRequest(item, width);
 
     /// <summary>The title as a picture, from its server.</summary>
-    public async Task<PlaybackRequest?> Logo(string server, MediaItem item, uint width) => AccountOf(server) is { } account ? await account.LogoRequest(item, width) : null;
+    public async Task<PlaybackRequest?> Logo(string server, MediaItem item, uint width) => await CardAccount(server) is { } account ? await account.LogoRequest(item, width) : null;
 
     /// <summary>This version's download on its own server's account, if there is one.</summary>
     public DownloadEntry? DownloadOf(PlayerSource o, string dir) => Downloads(dir).Find(o.ServerId, o.Item.Id, ScopeOf(o.ServerId), o.Source.Id);

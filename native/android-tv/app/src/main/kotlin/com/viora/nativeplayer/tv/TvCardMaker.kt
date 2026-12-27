@@ -116,7 +116,8 @@ internal class CardMaker(private val app: EngineTvActivity) {
     }
 
     /** 观看记录 and 继续观看: how far on the picture, when and where below. */
-    fun watched(o: ServerItem, changed: (() -> Unit)? = null, onFocus: (() -> Unit)? = null): Card {
+    fun watched(o: ServerItem, changed: (() -> Unit)? = null, onFocus: (() -> Unit)? = null,
+                server: String = browser.serverName(o.serverId)): Card {
         val item = o.item
         val at = item.userData?.positionMs ?: 0L
         val played = item.userData?.played == true
@@ -126,7 +127,7 @@ internal class CardMaker(private val app: EngineTvActivity) {
         val whenText = PlayerRules.ago(at0.takeIf { it > 0 })
         return Card(
             key(o), name(o),
-            listOf(whenText.ifEmpty { if (left > 0) "剩 " + PlayerRules.duration(left) else "" }, browser.serverName(o.serverId)).filter(String::isNotEmpty).joinToString(" · "),
+            listOf(whenText.ifEmpty { if (left > 0) "剩 " + PlayerRules.duration(left) else "" }, server).filter(String::isNotEmpty).joinToString(" · "),
             wide(o),
             suffix = if (item.kind == ItemKind.EPISODE && item.seasonNumber != null && item.episodeNumber != null) "第 ${item.seasonNumber} 季 · ${item.episodeNumber} 集" else null,
             caption = if (played) "已看完" else if (at > 0) "看到 " + PlayerRules.clock(at) else null,

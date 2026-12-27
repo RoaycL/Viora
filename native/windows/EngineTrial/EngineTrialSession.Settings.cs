@@ -222,7 +222,7 @@ internal sealed partial class EngineTrialSession
         {
             // Servers left out of the list lose their index.
             _store.BindIndexAccounts(IndexScopes());
-            if (_indexed == id) _indexed = null;
+            if (ServerId == id) _indexed = null;
         }
     }
 
@@ -235,8 +235,8 @@ internal sealed partial class EngineTrialSession
     /// <summary>Forgets the open connection, not the sign-in: the next use opens it again as the server is saved now.</summary>
     private void Drop(string id)
     {
-        _opening.Remove(id);
-        if (_others.Remove(id, out var side)) side.Account.Dispose();
+        _opening.TryRemove(id, out _);
+        if (_others.TryRemove(id, out var side)) side.Account.Dispose();
         if (id != ServerId) return;
         _account?.Dispose();
         (_account, _userId, ServerId, _indexed) = (null, null, null, null);

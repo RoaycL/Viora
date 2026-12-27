@@ -4,6 +4,7 @@
 mod common;
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::{serve, Seen};
 use serde_json::{json, Value};
@@ -200,6 +201,85 @@ async fn auto_match_search_fallback_and_remembered_pick() {
         !messages.contains(TOKEN),
         "the token stays out of the log: {messages}"
     );
+}
+
+#[tokio::test]
+async fn a_confirmed_match_does_not_wait_for_a_stalled_backup() {
+    let (started, wait_for_backup) = std::sync::mpsc::channel();
+    let wait_for_backup = Mutex::new(wait_for_backup);
+    let (release, blocked) = std::sync::mpsc::channel();
+    let blocked = Mutex::new(blocked);
+    let (backup, _) = serve(Box::new(move |_| {
+        started.send(()).unwrap();
+        let _ = blocked
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10));
+        (503, "{}".into())
+    }));
+    let (primary, _) = serve(Box::new(move |request| {
+        if request.target.ends_with("/match") {
+            // Prove the requests overlap before allowing the first reply.
+            wait_for_backup
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        }
+        server(request)
+    }));
+    let mut cfg = config(&primary);
+    cfg.use_builtin = false;
+    cfg.servers.push(backup);
+    let target = danmaku_target("srv".into(), episode("天外", 1, 2));
+    let track = tokio::time::timeout(
+        Duration::from_secs(5),
+        danmaku_resolve(Store::in_memory().unwrap(), cfg, target),
+    )
+    .await
+    .expect("a lower-priority server delayed a confirmed match")
+    .unwrap()
+    .unwrap();
+    release.send(()).unwrap();
+    assert_eq!(track.server, format!("{primary}/{TOKEN}"));
+    assert_eq!(track.episode_id, 1002);
+}
+
+#[tokio::test]
+async fn a_ready_backup_only_wins_if_the_preferred_server_misses() {
+    for preferred_matches in [true, false] {
+        let (ready, wait) = std::sync::mpsc::channel();
+        let wait = Mutex::new(wait);
+        let (backup, _) = serve(Box::new(move |request| {
+            let reply = server(request);
+            if request.target.ends_with("/match") {
+                ready.send(()).unwrap();
+            }
+            reply
+        }));
+        let (primary, _) = serve(Box::new(move |request| {
+            if request.target.ends_with("/match") {
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                if !preferred_matches {
+                    return (503, "{}".into());
+                }
+            }
+            server(request)
+        }));
+        let mut cfg = config(&primary);
+        cfg.use_builtin = false;
+        cfg.servers.push(format!("{backup}/{TOKEN}"));
+        let target = danmaku_target("srv".into(), episode("天外", 1, 2));
+        let track = danmaku_resolve(Store::in_memory().unwrap(), cfg, target)
+            .await
+            .unwrap()
+            .unwrap();
+        let winner = if preferred_matches { primary } else { backup };
+        assert_eq!(track.server, format!("{winner}/{TOKEN}"));
+    }
 }
 
 #[tokio::test]

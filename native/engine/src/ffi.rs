@@ -2,6 +2,7 @@
 //! uniffi-bindgen-cs). One `ServerAccount` type for every provider, so the
 //! UI never branches on the server kind. Arguments are checked here, before
 //! any request, and every failure is logged with the operation that failed.
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use tokio::sync::RwLock;
@@ -24,16 +25,6 @@ enum Client {
     Fnos(FnosClient),
 }
 
-impl Client {
-    fn name(&self) -> &'static str {
-        match self {
-            Client::Emby(c) => c.provider(),
-            Client::Plex(_) => "plex",
-            Client::Fnos(_) => "fnos",
-        }
-    }
-}
-
 /// Calls the same method on whichever client this account holds; a
 /// failure is logged and named `provider.op`.
 macro_rules! dispatch {
@@ -47,6 +38,24 @@ macro_rules! dispatch {
         };
         traced(name, $op, result)
     }};
+}
+
+impl Client {
+    fn name(&self) -> &'static str {
+        match self {
+            Client::Emby(c) => c.provider(),
+            Client::Plex(_) => "plex",
+            Client::Fnos(_) => "fnos",
+        }
+    }
+
+    async fn resume(&self, limit: i32) -> Result<Vec<MediaItem>, Error> {
+        dispatch!(self, "resume", c => c.resume(limit).await)
+    }
+
+    async fn recently_played(&self, limit: i32) -> Result<Vec<MediaItem>, Error> {
+        dispatch!(self, "recently_played", c => c.recently_played(limit).await)
+    }
 }
 
 fn traced<T>(provider: &str, op: &str, result: Result<T, Error>) -> Result<T, Error> {
@@ -171,9 +180,15 @@ impl ServerAccount {
     /// title and filters when it is read.
     pub(crate) async fn library_items_unfiltered(
         &self,
-        library_id: &str,
+        library: &MediaLibrary,
     ) -> Result<Vec<MediaItem>, Error> {
-        dispatch!(&*self.client.read().await, "library_items", c => c.library_items(library_id).await)
+        let client = self.client.read().await;
+        let result = match &*client {
+            Client::Emby(c) => c.library_items(&library.id).await,
+            Client::Plex(c) => c.section_items(library).await,
+            Client::Fnos(c) => c.library_items(&library.id).await,
+        };
+        traced(client.name(), "library_items", result)
     }
 
     /// Index sync: items saved since `since_ms` across the account, or None
@@ -273,8 +288,7 @@ impl ServerAccount {
 
     pub async fn resume(&self, limit: i32) -> Result<Vec<MediaItem>, Error> {
         limit_arg(limit)?;
-        dispatch!(&*self.client.read().await, "resume", c => c.resume(limit).await)
-            .map(|v| self.kids(v))
+        Ok(self.kids(self.client.read().await.resume(limit).await?))
     }
 
     pub async fn latest(
@@ -293,8 +307,26 @@ impl ServerAccount {
     /// 「最近看过」: watched films and episodes, last played first.
     pub async fn recently_played(&self, limit: i32) -> Result<Vec<MediaItem>, Error> {
         limit_arg(limit)?;
-        dispatch!(&*self.client.read().await, "recently_played", c => c.recently_played(limit).await)
-            .map(|v| self.kids(v))
+        Ok(self.kids(self.client.read().await.recently_played(limit).await?))
+    }
+
+    /// Continue Watching followed by Recently Played, up to `limit` each.
+    /// Each visible ID appears once, with the resume entry taking precedence.
+    pub async fn watch_history(&self, limit: i32) -> Result<Vec<MediaItem>, Error> {
+        limit_arg(limit)?;
+        let client = self.client.read().await;
+        let items = if let Client::Fnos(c) = &*client {
+            traced(client.name(), "watch_history", c.watch_history(limit).await)?
+        } else {
+            let (mut resume, recent) =
+                tokio::try_join!(client.resume(limit), client.recently_played(limit))?;
+            resume.extend(recent);
+            resume
+        };
+        let mut visible = self.kids(items);
+        let mut seen = HashSet::with_capacity(visible.len());
+        visible.retain(|item| seen.insert(item.id.clone()));
+        Ok(visible)
     }
 
     /// Every favorite, complete or an error. Plex servers have none (empty).

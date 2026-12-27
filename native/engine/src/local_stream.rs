@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::log::{self, Level};
 use crate::models::PlaybackRequest;
@@ -142,12 +142,17 @@ pub async fn local_stream(
         path,
     });
     let task = tokio::spawn(async move {
+        // Reap completed HLS segments as we go. Dropping this set on stop
+        // also cancels requests still waiting for upstream data or the player.
+        let mut transfers = JoinSet::new();
         loop {
-            let Ok((socket, _)) = listener.accept().await else {
-                return;
+            let accepted = tokio::select! {
+                accepted = listener.accept() => accepted,
+                Some(_) = transfers.join_next() => continue,
             };
+            let Ok((socket, _)) = accepted else { return };
             let relay = shared.clone();
-            tokio::spawn(async move {
+            transfers.spawn(async move {
                 if let Err(e) = relay.serve(socket).await {
                     log::emit(Level::Debug, &format!("local stream: {e}"));
                 }

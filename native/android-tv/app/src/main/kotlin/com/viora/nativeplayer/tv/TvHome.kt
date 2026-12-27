@@ -9,15 +9,18 @@ import android.widget.LinearLayout
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.viora_engine.ItemKind
 import uniffi.viora_engine.ServerItem
 import uniffi.viora_engine.TmdbCard
+import uniffi.viora_engine.TmdbConfig
 import uniffi.viora_engine.TmdbPerson
 import uniffi.viora_engine.TmdbRow
 import uniffi.viora_engine.tmdbNetworks
+import uniffi.viora_engine.tmdbEnabled
 
 /** A picture outside of a card, or null when there is none or it fails. */
 internal suspend fun PosterLoader.get(pic: Pic?, width: Int, height: Int, full: Boolean = false): Bitmap? {
@@ -48,7 +51,13 @@ private class HeroView(private val app: EngineTvActivity, private val turned: ()
     private var last: View? = null
     var feature: Feature? = null
         private set
+    private var shownLogo: Bitmap? = null
     var compact = false
+        set(value) {
+            if (field == value) return
+            field = value
+            feature?.let { say(it, shownLogo) }
+        }
 
     init {
         clipChildren = false
@@ -65,6 +74,16 @@ private class HeroView(private val app: EngineTvActivity, private val turned: ()
     }
 
     private fun CircleButton.mirror() { getChildAt(0).scaleX = -1f }
+
+    fun reset() {
+        feature = null
+        shownLogo = null
+        last = null
+        info.removeAllViews()
+        buttons.removeAllViews()
+        buttons.forget()
+        pager.visibility = View.GONE
+    }
 
     override fun requestChildFocus(child: View, focused: View) {
         super.requestChildFocus(child, focused)
@@ -119,6 +138,7 @@ private class HeroView(private val app: EngineTvActivity, private val turned: ()
         val changed = feature?.key != f.key || (feature?.play == null) != (f.play == null)
         val had = wait.hasFocus()
         feature = f
+        shownLogo = logo
         wait.visibility = View.GONE
         wait.removeAllViews()
         val gap = if (compact) 16 else 22
@@ -188,7 +208,12 @@ internal class HomePage(app: EngineTvActivity) : TvPage(app) {
     private var people: List<TmdbPerson> = emptyList()
     private var trendingFailed = false
     private var trendingAsked = false
-    private var asked: Pair<List<String>, Any>? = null
+    private data class Source(val id: String, val name: String, val username: String, val user: String?,
+                              val aggregate: Boolean, val indexed: Boolean)
+    private lateinit var asked: Pair<List<Source>, TmdbConfig>
+    private var names = emptyMap<String, String>()
+    private var tmdb = false
+    private var resumeJob: Job? = null
     val describe get() = "${features.size} features at $at, rows ${rows.filterValues { it.visibility == View.VISIBLE }.map { "${it.key}${if (it.value.isEmpty) "(none)" else ""}" }}"
 
     override fun start() {
@@ -206,19 +231,31 @@ internal class HomePage(app: EngineTvActivity) : TvPage(app) {
             // The picture belongs to the top; further down it only dims.
             backdrop.alpha = (1f - it / 1600f).coerceIn(0.35f, 1f)
         }
-        load()
+        load(scopeNow())
     }
 
     /** What the rows depend on: other servers or another TMDB key ask again. */
-    private fun scopeNow() = browser.visibleServers().map { it.id } to browser.tmdbConfig()
+    private fun scopeNow() = browser.visibleServers().map {
+        Source(it.id, nameOf(it), it.username, it.userId, it.aggregate, it.indexEnabled)
+    } to browser.tmdbConfig()
 
     override fun returned() {
-        if (asked != scopeNow()) return load()
-        if (browser.visibleServers().isNotEmpty()) scope.launch {
-            // The server has heard where the player stopped by then.
-            delay(1_500)
-            fillResume()
+        val next = scopeNow()
+        if (asked != next) {
+            scope.coroutineContext.cancelChildren()
+            resume = emptyList()
+            recent = emptyList()
+            features = emptyList()
+            wanted = null
+            previewing = false
+            titles.clear()
+            people = emptyList()
+            hero.reset()
+            backdrop.show(null, "home")
+            rows.values.forEach { it.cards(emptyList()); it.visibility = View.GONE }
+            return load(next)
         }
+        if (names.isNotEmpty()) refreshResume(afterPlayback = true)
         arm()
     }
 
@@ -230,17 +267,12 @@ internal class HomePage(app: EngineTvActivity) : TvPage(app) {
         return hero.focusTarget()?.requestFocus() == true
     }
 
-    private fun load() {
-        asked = scopeNow()
-        val servers = browser.visibleServers().isNotEmpty()
-        val tmdb = browser.tmdbOn
-        if (!servers) {
-            resume = emptyList()
-            recent = emptyList()
-            rows.getValue(RESUME).visibility = View.GONE
-            rows.getValue(RECENT).visibility = View.GONE
-        } else {
-            scope.launch { fillResume() }
+    private fun load(next: Pair<List<Source>, TmdbConfig>) {
+        asked = next
+        names = next.first.associate { it.id to it.name }
+        tmdb = tmdbEnabled(next.second)
+        if (names.isNotEmpty()) {
+            refreshResume()
             scope.launch { fillRecent() }
         }
         if (tmdb) {
@@ -272,7 +304,6 @@ internal class HomePage(app: EngineTvActivity) : TvPage(app) {
         if (hero.layoutParams.height == high) return
         hero.layoutParams = hero.layoutParams.apply { height = high }
         hero.compact = high < 740
-        hero.feature?.let { hero.say(it, null); present(it) }
     }
 
     // ---- the top: 今日趋势, else what came in last, else why there is nothing ----
@@ -280,10 +311,9 @@ internal class HomePage(app: EngineTvActivity) : TvPage(app) {
     private fun top() {
         val trending = titles[TmdbRow.TRENDING_DAY].orEmpty().filter { !it.backdropPath.isNullOrEmpty() }.take(8).map { feature(it, "今日趋势") }
         val next = trending.ifEmpty { recent.filter { !it.item.backdropImageTag.isNullOrEmpty() }.take(8).map { feature(it, "最近入库", named = false) } }
-        val servers = browser.visibleServers().isNotEmpty()
         when {
             next.isNotEmpty() -> show(next)
-            !browser.tmdbOn -> hero.welcome(if (servers) null else ({ app.push(ServerFormPage(app, null)) }), ::toTmdb)
+            !tmdb -> hero.welcome(if (names.isNotEmpty()) null else ({ app.push(ServerFormPage(app, null)) }), ::toTmdb)
             trendingFailed -> hero.note("今日推荐", "推荐加载失败", "重试") { scope.launch { fillTrending() } }
             trendingAsked -> hero.note("今日推荐", "暂无今日推荐", "重试") { scope.launch { fillTrending() } }
             else -> hero.waiting()
@@ -340,7 +370,7 @@ internal class HomePage(app: EngineTvActivity) : TvPage(app) {
         settling?.cancel()
         settling = scope.launch {
             delay(350)
-            present(f)
+            if (wanted === f) present(f)
         }
     }
 
@@ -352,12 +382,13 @@ internal class HomePage(app: EngineTvActivity) : TvPage(app) {
         presenting = scope.launch {
             val art = async { app.images.get(f.backdrop, 1280, 720, full = true) }
             val logo = async { quietly { app.images.get(f.logo?.invoke(), 620, 150, full = true) } }
-            // A slow picture does not hold the words back for long.
-            val picture = withTimeoutOrNull(2_500) { art.await() }
-            val title = withTimeoutOrNull(1_000) { logo.await() }
-            hero.say(f, title)
+            // Give a ready backdrop one focus interval to arrive. Neither
+            // image waits for the other once the title is on screen.
+            val picture = withTimeoutOrNull(350) { art.await() }
+            val title = if (logo.isCompleted) logo.await() else null
+            if (hero.feature !== f || title != null) hero.say(f, title)
             backdrop.show(picture, f.key)
-            if (picture == null) art.await()?.let { backdrop.show(it, f.key) }
+            if (picture == null) launch { art.await()?.let { backdrop.show(it, f.key) } }
             if (title == null) logo.await()?.let { hero.say(f, it) }
         }
     }
@@ -391,12 +422,12 @@ internal class HomePage(app: EngineTvActivity) : TvPage(app) {
         val item = o.item
         val episode = item.kind == ItemKind.EPISODE
         val kind = when (item.kind) { ItemKind.SERIES -> "剧集"; ItemKind.EPISODE -> "单集"; else -> "电影" }
-        val tmdb = item.tmdbId?.toLongOrNull()?.takeIf { !episode && browser.tmdbOn }
+        val tmdbId = item.tmdbId?.toLongOrNull()?.takeIf { !episode && tmdb }
         return Feature(app.cards.key(o), if (episode) item.seriesName ?: item.name else item.name, badge,
-            listOfNotNull(kind, browser.serverName(o.serverId).takeIf { named && it.isNotEmpty() }).joinToString(" · "),
+            listOfNotNull(kind, names[o.serverId]?.takeIf { named && it.isNotEmpty() }).joinToString(" · "),
             if (episode) listOfNotNull(PlayerRules.episodeCode(item), item.name).joinToString("  ") else item.originalTitle,
             listOfNotNull(item.year?.toString(), item.genres.take(3).joinToString(" / ").ifEmpty { null }).joinToString("  •  "), item.communityRating, item.overview.orEmpty(),
-            app.cards.wide(o, 1280), app.cards.logoPic(o)?.let { own -> { own } } ?: tmdb?.let { id -> { logo(item.kind == ItemKind.SERIES, id) } },
+            app.cards.wide(o, 1280), app.cards.logoPic(o)?.let { own -> { own } } ?: tmdbId?.let { id -> { logo(item.kind == ItemKind.SERIES, id) } },
             if (item.kind == ItemKind.SERIES) null else ({ app.cards.play(o) })) { app.cards.open(o) }
     }
 
@@ -404,21 +435,30 @@ internal class HomePage(app: EngineTvActivity) : TvPage(app) {
 
     // ---- the rows ----
 
+    private fun refreshResume(afterPlayback: Boolean = false) {
+        resumeJob?.cancel()
+        resumeJob = scope.launch {
+            if (afterPlayback) delay(1_500)
+            fillResume()
+        }
+    }
+
     private suspend fun fillResume() {
+        val before = resume
+        val r = rows.getValue(RESUME)
         fun show(items: List<ServerItem>, syncing: Boolean) {
-            resume = items
-            val r = rows.getValue(RESUME)
             r.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
-            r.cards(items.map { o -> 
+            if (items != resume) r.cards(items.map { o ->
                 val show = preview(feature(o, "继续观看"))
-                app.cards.watched(o, { scope.launch { fillResume() } }, onFocus = { show(); warm(o) })
+                app.cards.watched(o, { refreshResume() }, onFocus = { show(); warm(o) }, server = names[o.serverId].orEmpty())
             })
+            resume = items
             r.title("继续观看", if (syncing) "同步中" else "")
             fit()
         }
         if (resume.isNotEmpty()) show(resume, true) else row(RESUME).also { it.waiting(); fit() }
         try {
-            show(browser.continueWatching { if (resume.isEmpty() && it.isNotEmpty()) show(it, true) }, false)
+            show(browser.continueWatching { if (it.isNotEmpty() && it.size >= before.size) show(it, true) }, false)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -429,6 +469,7 @@ internal class HomePage(app: EngineTvActivity) : TvPage(app) {
 
     private suspend fun fillRecent() {
         fun show(items: List<ServerItem>) {
+            if (recent == items) return
             recent = items
             rows.getValue(RECENT).visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
             rows.getValue(RECENT).cards(items.map { app.cards.poster(it, null, preview(feature(it, "最近入库"))) })

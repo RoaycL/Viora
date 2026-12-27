@@ -358,14 +358,26 @@ impl PlexClient {
 
     /// Whole section, complete or an error (same paging rules as Emby).
     pub async fn library_items(&self, library_id: &str) -> Result<Vec<MediaItem>, Error> {
-        let section = self
-            .sections()
+        let library = self
+            .libraries()
             .await?
             .into_iter()
-            .find(|s| s.key == library_id)
+            .find(|s| s.id == library_id)
             .ok_or(Error::ItemUnavailable(String::new()))?;
-        let path = format!("/library/sections/{}/all", encode(&section.key));
-        let kind = if section.movies { "1" } else { "2" };
+        self.section_items(&library).await
+    }
+
+    /// Sync already has the authenticated section list, including its media types.
+    pub(crate) async fn section_items(
+        &self,
+        library: &MediaLibrary,
+    ) -> Result<Vec<MediaItem>, Error> {
+        let path = format!("/library/sections/{}/all", encode(&library.id));
+        let kind = match library.collection_type.as_deref() {
+            Some("movies") => "1",
+            Some("tvshows") => "2",
+            _ => return Err(Error::InvalidResponse("plex: unknown section type".into())),
+        };
         let mut staged = Vec::new();
         let mut seen = HashSet::new();
         let (mut offset, mut expected_total) = (0, -1);

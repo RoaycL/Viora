@@ -126,7 +126,7 @@ internal sealed partial class EngineTrialSession : IDisposable
     private readonly ClientIdentity _identity;
     private ServerAccount? _account;
     /// <summary>Other saved servers signed in for a search across servers: id to (account, user id).</summary>
-    private readonly Dictionary<string, (ServerAccount Account, string? UserId)> _others = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (ServerAccount Account, string? UserId)> _others = new();
     /// <summary>Search results that live on another server than the current one: item id to server id.</summary>
     private readonly Dictionary<string, string> _itemServer = new();
     private static readonly TimeSpan SideTimeout = TimeSpan.FromSeconds(8);
@@ -690,31 +690,61 @@ internal sealed partial class EngineTrialSession : IDisposable
         return account is null ? null : await account.BackdropRequest(item, width);
     }
 
-    private async Task EnsureIndex()
+    // Home and search may resume together. Share their automatic refresh only
+    // for this exact login; a manual full sync still supersedes it.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(ServerAccount, string), Lazy<Task<IndexSync>>> _refreshing = new();
+
+    private async Task<IndexSync> RefreshIndex(ServerAccount account, string id, string scope)
+    {
+        var key = (account, scope);
+        var refresh = _refreshing.GetOrAdd(key, _ => new(() => VioraEngineMethods.SyncIndex(_store, account, id, scope, false)));
+        try { return await refresh.Value; }
+        finally { _refreshing.TryRemove(new(key, refresh)); }
+    }
+
+    /// <returns>True if a refresh was attempted and local results may have changed.</returns>
+    private async Task<bool> EnsureIndex()
     {
         var account = Account;
         var id = ServerId ?? throw new InvalidOperationException("Sign in first.");
-        var scopes = IndexScopes();
-        if (!scopes.TryGetValue(id, out var scope) || _indexed == scope) return;
+        if (_store.Server(id) is not { IndexEnabled: true } current || !VioraEngineMethods.ParentalServerVisible(current)) return false;
+        var scope = VioraEngineMethods.AccountScope(id, current.Kind, current.Username, _userId);
+        if (_indexed == scope) return false;
         // Every known server stays bound, so the current one's sync keeps the others' indexes.
-        _store.BindIndexAccounts(scopes);
-        var result = await VioraEngineMethods.SyncIndex(_store, account, id, scope, false);
+        _store.BindIndexAccounts(IndexScopes());
+        var result = await RefreshIndex(account, id, scope);
         if (result.Written && ReferenceEquals(_account, account) && ServerId == id) _indexed = scope;
+        return true;
     }
 
+    private string? LocalUser(string id) => id == ServerId ? _userId
+        : _others.TryGetValue(id, out var side) ? side.UserId : SavedSession(id)?.UserId;
+
     /// <summary>Index identity of every saved server whose user is known (signed in now, or a saved session).</summary>
-    private Dictionary<string, string> IndexScopes()
+    private Dictionary<string, string> IndexScopes(Dictionary<string, string>? readable = null)
     {
         var scopes = new Dictionary<string, string>();
         foreach (var record in _store.Servers().Where(r => r.IndexEnabled))
         {
-            var user = record.Id == ServerId ? _userId
-                : _others.TryGetValue(record.Id, out var side) ? side.UserId
-                : SavedSession(record.Id)?.UserId ?? record.UserId;
+            var user = LocalUser(record.Id);
+            // A synced user id alone preserves an index but does not authorize showing it.
+            var signedIn = !string.IsNullOrEmpty(user);
+            if (!signedIn && record.Id != ServerId && !_others.ContainsKey(record.Id)) user ??= record.UserId;
             if (record.Id != ServerId && string.IsNullOrEmpty(user)) continue;
             scopes[record.Id] = VioraEngineMethods.AccountScope(record.Id, record.Kind, record.Username, user);
+            if (signedIn && readable is not null && VioraEngineMethods.ParentalServerVisible(record))
+                readable.Add(record.Id, scopes[record.Id]);
         }
         return scopes;
+    }
+
+    // Check ownership before reading even when restoring a session is still in flight.
+    // Bind all accounts, including hidden ones, to avoid deleting their indexes.
+    private Dictionary<string, string> BoundVisibleIndexes()
+    {
+        var readable = new Dictionary<string, string>();
+        _store.BindIndexAccounts(IndexScopes(readable));
+        return readable;
     }
 
     private (string UserId, string Token)? SavedSession(string id)
@@ -730,7 +760,8 @@ internal sealed partial class EngineTrialSession : IDisposable
     }
 
     /// <summary>Another saved server signed in without asking: saved session, else saved password. Null if neither works.</summary>
-    private async Task<(ServerAccount Account, string? UserId)?> OpenSide(ServerRecord record)
+    private async Task<(ServerAccount Account, string? UserId)?> OpenSide(ServerRecord record, Func<bool>? stillWanted = null,
+        bool primary = false)
     {
         var address = Saved(record).Address;
         if (address.Length == 0) return null;
@@ -743,19 +774,38 @@ internal sealed partial class EngineTrialSession : IDisposable
                 await next.Libraries();
                 return (next, saved.UserId);
             }
-            catch (Exception) { next.Dispose(); }
+            catch (EngineException.AuthRejected) when (primary)
+            {
+                next.Dispose();
+                if (stillWanted?.Invoke() == false || SavedSession(record.Id) != saved) return null;
+                _secrets.Put(SessionKey + record.Id, null);
+            }
+            catch (Exception)
+            {
+                next.Dispose();
+                if (primary) throw; // As in Resume, a temporary outage must not resend the password.
+            }
         }
-        if (_secrets.Get(Pw + record.Id) is not { } password) return null;
+        if (stillWanted?.Invoke() == false || _secrets.Get(Pw + record.Id) is not { } password) return null;
         var fresh = new ServerAccount(record.Kind, address, record.Username, IdentityFor(record));
         try
         {
             var session = await fresh.Login(password);
+            if (primary) await fresh.Libraries();
+            // Removal or a replacement sign-in while Login was pending must not
+            // let an obsolete reply restore its token into the credential vault.
+            if (stillWanted?.Invoke() == false)
+            {
+                fresh.Dispose();
+                return null;
+            }
             _secrets.Put(SessionKey + record.Id, JsonSerializer.Serialize(new { userId = session.UserId, token = session.Token }));
             return (fresh, session.UserId);
         }
         catch (Exception)
         {
             fresh.Dispose();
+            if (primary) throw;
             return null;
         }
     }
@@ -763,30 +813,54 @@ internal sealed partial class EngineTrialSession : IDisposable
     private static async Task<T?> WithTimeout<T>(Task<T?> task, TimeSpan limit) where T : struct =>
         await Task.WhenAny(task, Task.Delay(limit)) == task ? await task : null;
 
-    /// <summary>
-    /// Signs the other saved servers in (once per session) and refreshes their indexes
-    /// when older than six hours. A server that can't be reached in time is left out and
-    /// named in <see cref="SearchMissed"/>; the search still runs.
-    /// </summary>
-    /// <param name="all">Also the servers left out of 聚合搜索: the 搜索 page asks every one.</param>
-    private async Task PrepareOtherServers(bool all = false)
+    private sealed record IndexReply(bool Changed, string? Missed = null);
+
+    // A slow login must not keep another server from refreshing or publishing its index.
+    private Task<IndexReply>[] PrepareOtherServers(bool all, string? primary = null)
     {
-        var records = _store.Servers().Where(r => r.IndexEnabled && (all || r.Aggregate) && r.Id != ServerId).ToArray();
-        var missed = await SignInOthers(records);
+        var records = VisibleServers().Where(r => r.IndexEnabled && (all || r.Aggregate) && r.Id != (primary ?? ServerId)).ToArray();
+        if (records.Length == 0) return [];
         var scopes = IndexScopes();
         _store.BindIndexAccounts(scopes);
-        var syncing = records.Where(r => _others.ContainsKey(r.Id) && scopes.ContainsKey(r.Id)).Select(async record =>
+        async Task<IndexReply> Refresh(ServerRecord record)
         {
+            var opening = !_others.ContainsKey(record.Id);
+            if (!await SignInOther(record) || !_others.TryGetValue(record.Id, out var side))
+                return new(false, NameOf(record));
+            var scope = VioraEngineMethods.AccountScope(record.Id, record.Kind, record.Username, side.UserId);
+            if (scopes.GetValueOrDefault(record.Id) != scope)
+            {
+                // A password login can resolve a different user. Bind the new account first.
+                var current = IndexScopes();
+                _store.BindIndexAccounts(current);
+                if (current.GetValueOrDefault(record.Id) != scope) return new(true, NameOf(record));
+            }
             var at = _store.IndexSyncedAt(record.Id);
-            if (at is { } t && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - t < SideIndexMaxAgeMs) return null;
-            var sync = VioraEngineMethods.SyncIndex(_store, _others[record.Id].Account, record.Id, scopes[record.Id], false);
-            var done = await Task.WhenAny(sync, Task.Delay(SideTimeout * 4)) == sync
-                && sync.IsCompletedSuccessfully && sync.Result.Written;
-            if (!done) _ = sync.ContinueWith(x => _ = x.Exception, TaskScheduler.Default);
-            return done || at is not null ? null : (record.Name.Length > 0 ? record.Name : record.Username);
-        });
-        missed.AddRange((await Task.WhenAll(syncing)).OfType<string>());
-        SearchMissed = missed;
+            if (at is { } t && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - t < SideIndexMaxAgeMs)
+                return new(opening);
+            var sync = RefreshIndex(side.Account, record.Id, scope);
+            try
+            {
+                if ((await sync.WaitAsync(SideTimeout * 4)).Written) return new(true);
+            }
+            catch (TimeoutException) { _ = sync.ContinueWith(t => _ = t.Exception, TaskScheduler.Default); }
+            catch (EngineException) { } // Keep showing a previously complete index.
+            return new(opening, at is null ? NameOf(record) : null);
+        }
+        return records.Select(Refresh).ToArray();
+    }
+
+    private async Task<string[]> PrepareOtherServers() =>
+        (await Task.WhenAll(PrepareOtherServers(all: false))).Select(r => r.Missed).OfType<string>().ToArray();
+
+    private Task<IndexReply>[] RefreshIndexes(Task<bool> ready, string? primary)
+    {
+        async Task<IndexReply> Primary()
+        {
+            if (!await ready || ServerId != primary) return new(false);
+            return new(await EnsureIndex());
+        }
+        return [Primary(), .. PrepareOtherServers(all: true, primary)];
     }
 
     /// <summary>
@@ -795,9 +869,11 @@ internal sealed partial class EngineTrialSession : IDisposable
     /// </summary>
     public async Task<MediaItem[]> Search(string query)
     {
+        var turn = System.Threading.Interlocked.Increment(ref _searchTurn);
         var id = ServerId ?? throw new InvalidOperationException("Sign in first.");
         await EnsureIndex();
-        await PrepareOtherServers();
+        var missed = await PrepareOtherServers();
+        if (turn == _searchTurn) SearchMissed = missed;
         _itemServer.Clear();
         var output = new List<MediaItem>();
         foreach (var title in _store.SearchIndex(query, SearchLimit))
@@ -863,7 +939,7 @@ internal sealed partial class EngineTrialSession : IDisposable
         // A slow library listing cannot restore an account that was signed out or replaced meanwhile.
         if (!_others.TryGetValue(id, out var current) || !ReferenceEquals(next.Account, current.Account))
             throw new FormException("服务器登录已变更，请重新选择");
-        _others.Remove(id);
+        _others.TryRemove(id, out _);
         if (_account is { } previous && ServerId is { } previousId) _others[previousId] = (previous, _userId);
         else _account?.Dispose();
         _account = next.Account;
@@ -1013,6 +1089,8 @@ internal sealed partial class EngineTrialSession : IDisposable
 
     public void SignOut()
     {
+        _restoring = null;
+        _primaryId = null;
         _account?.Dispose();
         _account = null;
         foreach (var side in _others.Values) side.Account.Dispose();
