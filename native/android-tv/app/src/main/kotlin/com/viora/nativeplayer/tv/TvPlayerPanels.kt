@@ -22,10 +22,13 @@ import uniffi.viora_engine.MediaItem
 /** A row of cards that keeps the focused one in the middle; only the cards near the screen exist. */
 @SuppressLint("ViewConstructor")
 private class CentredRow(context: Context, private val cell: Int, private val gap: Int, margin: Int) : RecyclerView(context) {
+    var activeTab: View? = null
     private val order = object : LinearLayoutManager(context, HORIZONTAL, false) {
         override fun requestChildRectangleOnScreen(parent: RecyclerView, child: View, rect: Rect, immediate: Boolean, focusedChildVisible: Boolean) = false
         // Stay inside the row at both ends.
         override fun onInterceptFocusSearch(focused: View, direction: Int): View? {
+            // The fixed heading shifts the centre of the tab strip away from the card centre.
+            if (direction == View.FOCUS_UP) return activeTab
             val item = findContainingItemView(focused) ?: return null
             val at = getPosition(item)
             return if (direction == View.FOCUS_LEFT && at == 0 || direction == View.FOCUS_RIGHT && at == itemCount - 1) focused else null
@@ -134,8 +137,10 @@ internal abstract class PlayPanel(context: Context, private val cell: Int, gap: 
         tabs.removeAllViews()
         if (touch) tabs.addView(heading)
         names.forEachIndexed { i, name -> tabs.addView(OsdText(context, name, i == chosen, touch) { pick(i) }) }
+        row.activeTab = null
         if (chosen !in names.indices) return
         val selected = tabs.getChildAt(if (touch) chosen + 1 else chosen)
+        if (!touch) row.activeTab = selected
         if (had) selected.requestFocus()
         // The initial focus belongs to the episode card, which does not scroll the season row.
         if (!touch) OneShotPreDrawListener.add(selected) {
