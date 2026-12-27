@@ -9,6 +9,8 @@ import android.graphics.PixelFormat
 import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
@@ -66,7 +68,15 @@ private class CornerGlow(from: Int, to: Int) : Drawable() {
 
 /** 资源库 (lib/features/library/library_page.dart): the servers as cards, four a row. */
 internal class LibraryPage(app: EngineTvActivity) : TvPage(app) {
-    override val view = lines(bottom = 160)
+    override val view = lines(bottom = 160).apply {
+        fun light(x: Float, y: Float, radius: Float, color: Int) = GradientDrawable().apply {
+            gradientType = GradientDrawable.RADIAL_GRADIENT
+            setGradientCenter(x, y)
+            gradientRadius = Tv.H * radius
+            colors = intArrayOf(color, color and 0xFFFFFF)
+        }
+        background = LayerDrawable(arrayOf(light(.85f, 0f, .9f, 0x59788CFF), light(.2f, 1f, .8f, 0x2EFF8CBE)))
+    }
     private val head = LineBox(app)
     private val heading = app.pageTitle("资源库", "")
     private val add = PillButton(app, "添加服务器", Icon.ADD) { app.push(ServerFormPage(app, null)) }
@@ -243,7 +253,7 @@ internal class LibraryPage(app: EngineTvActivity) : TvPage(app) {
 
 /** 一台服务器 (lib/features/browse/server_page.dart): 继续观看, its libraries, and what came in last in each. */
 internal class ServerPage(app: EngineTvActivity, private val id: String) : TvPage(app) {
-    override val view = lines(top = 72, bottom = 200)
+    override val view = lines(bottom = 200)
     private val resume = RowView(app, "继续观看", Shape.LANDSCAPE, app.pool)
     private val libraries = RowView(app, "媒体库", Shape.LIBRARY, app.pool)
     private val latest = ArrayList<RowView>()
@@ -331,7 +341,7 @@ internal class WallPage(app: EngineTvActivity, private val server: String, priva
     override val view = wall(Shape.POSTER, head)
 
     override fun start() {
-        head.setPadding(0, 72, 0, 24)
+        head.setPadding(0, Tv.PAGE_TOP, 0, 24)
         head.addView(app.row {
             addView(heading, linear(0, WRAP, weight = 1f))
             addView(chips, linear(end = 24))
@@ -367,7 +377,12 @@ internal class WallPage(app: EngineTvActivity, private val server: String, priva
             }
             heading.noteText("${items.size} 部")
             if (items.isEmpty()) hint = app.hint(Icon.VIDEO_LIBRARY_OUTLINED, "这个媒体库是空的", "服务器扫描到影片以后会显示在这里").also { head.addView(it, linear(FILL, top = 80)) }
-            show { view.post { if (chips.hasFocus() || !view.hasFocus()) view.focusCard() } }
+            show {
+                view.post {
+                    if (app.top === this@WallPage && !stage.covered && (chips.hasFocus() || app.currentFocus == null))
+                        view.focusCard()
+                }
+            }
         }
     }
 
@@ -383,7 +398,7 @@ internal class WallPage(app: EngineTvActivity, private val server: String, priva
 internal class ServerFormPage(app: EngineTvActivity, private val id: String?) : TvPage(app) {
     private class LineBoxes(val row: LineBox, val name: Field, val url: Field)
 
-    override val view = lines(top = 72, bottom = 200)
+    override val view = lines(bottom = 200)
     private val draft = browser.draft(id)
     private var kind = draft.kind
     private var https = draft.https
@@ -405,19 +420,28 @@ internal class ServerFormPage(app: EngineTvActivity, private val id: String?) : 
     private val kinds = LineBox(app)
 
     override fun start() {
-        view.add(app.pageTitle(if (id == null) "添加服务器" else "编辑服务器"))
-        view.add(app.text(20, Tv.TEXT3, value = "服务器类型"), top = 32)
-        for (k in listOf(ServerKind.EMBY, ServerKind.JELLYFIN, ServerKind.PLEX, ServerKind.FNOS)) kinds.addView(kindBox(k), linear(190, 150, end = 20))
-        view.add(kinds, w = WRAP, top = 12)
+        // Paint behind the rows so each remains a direct child for LinesView's D-pad navigation.
+        val titleHeight = 69
+        val inset = 45 // 44 padding and a 1 px border
+        val bottom = view.column.paddingBottom
+        view.column.background = android.graphics.drawable.InsetDrawable(
+            Tv.round(0xFF25262D.toInt(), 24f, 1, Tv.LINE), Tv.SAFE, Tv.PAGE_TOP + titleHeight + 32, Tv.SAFE, bottom,
+        )
+        view.column.setPadding(inset, Tv.PAGE_TOP, inset, bottom + inset)
+        view.column.addView(app.pageTitle(if (id == null) "添加服务器" else "编辑服务器"),
+            linear(FILL, titleHeight, start = Tv.SAFE - inset, end = Tv.SAFE - inset))
+        view.add(app.text(20, Tv.TEXT3, value = "服务器类型"), top = 32 + inset)
+        for (k in listOf(ServerKind.EMBY, ServerKind.JELLYFIN, ServerKind.PLEX, ServerKind.FNOS)) kinds.addView(kindBox(k), linear(end = 14))
+        view.add(kinds, w = WRAP, top = 10)
         view.add(lineList, top = 28)
         for ((n, url) in draft.lines.ifEmpty { listOf("" to "") }) addLine(n, url)
         view.add(LineBox(app).apply {
             gravity = Gravity.CENTER_VERTICAL
             addView(PillButton(app, "添加备用线路", Icon.ADD) { addLine("", "").name.box.requestFocus() })
-            addView(ports, linear(0, WRAP, weight = 1f, start = 24))
-        }, top = 16)
+            addView(ports, linear(0, WRAP, weight = 1f, start = 20))
+        }, top = 12)
         httpsLine = SwitchLine(app, "使用 HTTPS", https) { https = it; explain() }
-        view.add(single(httpsLine), top = 20)
+        view.add(single(httpsLine), top = 16)
         user = Field(app, "用户名", draft.username, plain = true)
         password = Field(app, "密码", draft.password, secret = true,
             helper = if (id != null && !browser.hasPassword(id)) "这台服务器没有保存的密码；有密码的话填上再保存" else null)
@@ -439,7 +463,7 @@ internal class ServerFormPage(app: EngineTvActivity, private val id: String?) : 
         explain()
     }
 
-    override fun focusFirst(): Boolean = (if (id == null) kinds.focusTarget() else user.box)?.requestFocus() == true
+    override fun focusFirst(): Boolean = (if (id == null) rows.first().url.box else user.box).requestFocus()
 
     private fun single(v: View) = LineBox(app).apply { addView(v, linear(0, WRAP, weight = 1f)) }
 
@@ -449,17 +473,29 @@ internal class ServerFormPage(app: EngineTvActivity, private val id: String?) : 
         addView(b, linear(0, WRAP, weight = 1f))
     }
 
-    private fun kindBox(k: ServerKind) = FocusBox(app, 16f, zoom = 1.05f).apply {
+    private fun kindBox(k: ServerKind) = FocusBox(app, 30f, zoom = 1.05f, ring = false).apply {
         contentDescription = kindName(k)
-        addView(app.column {
-            gravity = Gravity.CENTER
-            addView(kindLogo(app, k, 64), linear(64, 64))
-            addView(app.text(20, value = kindName(k)), linear(top = 14))
-        }, FILL, FILL)
+        val words = app.text(22, value = kindName(k))
+        addView(app.row {
+            setPadding(32, 0, 32, 0)
+            addView(kindLogo(app, k, 30), linear(30, 30, end = 12))
+            addView(words)
+        }, frame(h = 60))
         val usable = this@ServerFormPage.id == null || k == kind
         alpha = if (usable) 1f else 0.4f
         isFocusable = usable
-        paint = { focused -> background = Tv.round(if (k == kind) 0xFF34363D.toInt() else if (focused) 0xFF2B2D35.toInt() else 0xFF16181E.toInt(), 16f, if (k == kind) 2 else 1, if (k == kind) 0xB3FFFFFF.toInt() else Tv.LINE) }
+        isEnabled = usable
+        glows = false
+        paint = { focused ->
+            isSelected = k == kind
+            background = when {
+                focused -> Tv.round(Tv.WHITE, radius)
+                isSelected -> Tv.round(0x33FFFFFF, radius, 2, Tv.WHITE)
+                else -> Tv.round(0x0DFFFFFF, radius)
+            }
+            words.setTextColor(if (focused) Tv.INK else Tv.WHITE)
+            words.typeface = if (isSelected) Tv.BOLD else Tv.REGULAR
+        }
         onOpen = {
             if (kind != k) {
                 kind = k
@@ -493,7 +529,7 @@ internal class ServerFormPage(app: EngineTvActivity, private val id: String?) : 
             lineList.removeView(row)
         }, linear(68, 68, start = 20))
         rows += boxes
-        lineList.addView(row, linear(FILL, bottom = 16))
+        lineList.addView(row, linear(FILL, top = if (i == 0) 0 else 16))
         explain()
         return boxes
     }

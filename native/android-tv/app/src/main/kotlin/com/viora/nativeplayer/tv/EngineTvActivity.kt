@@ -134,11 +134,19 @@ class EngineTvActivity : ComponentActivity() {
     private val roots = HashMap<Tab, TvPage>()
     private val stack = ArrayList<Opened>()
     private lateinit var bar: TabBar
+    private var beforeTabs: View? = null
     private var switching: Job? = null
     private val remoteBack = TvBack()
     internal val indexing = HashSet<String>()
     internal val downloadDir get() = TvEngine.downloadDir(this)
     internal val top: TvPage? get() = stack.lastOrNull()?.page ?: roots[tab]
+    // Library routes live under the tabs even when opened by the welcome screen.
+    // Keep the actual root tab intact for Back.
+    internal val visibleTab: Tab? get() = when (stack.lastOrNull()?.page) {
+        null -> tab
+        is ServerPage, is ServerFormPage, is WallPage -> Tab.LIBRARY
+        else -> null
+    }
     internal val debuggable get() = applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
 
     private val speech = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -169,7 +177,8 @@ class EngineTvActivity : ComponentActivity() {
         pool = CardPool(images)
         cards = CardMaker(this)
         stage = Stage(this)
-        bar = TabBar(this)
+        // Do not let Android select Home while the initial page is still being created.
+        bar = TabBar(this).apply { closed(true) }
         stage.canvas.addView(bar, 1, frame(Tv.W, Tv.TOP_BAR))
         stage.onFocusLost = { focusContent() }
         setContentView(stage.root)
@@ -245,7 +254,7 @@ class EngineTvActivity : ComponentActivity() {
     internal fun select(next: Tab) {
         switching?.cancel()
         remoteBack.disarmExit()
-        while (stack.isNotEmpty()) drop()
+        while (stack.isNotEmpty()) drop(restore = false)
         // What had the focus is about to hide: the system must not hand it to the first tab.
         bar.closed(!bar.hasFocus())
         roots[tab]?.view?.visibility = View.GONE
@@ -255,10 +264,7 @@ class EngineTvActivity : ComponentActivity() {
             page.view.visibility = View.VISIBLE
             page.returned()
         } else make(next).also { roots[next] = it; show(it) }
-        bar.closed(false)
-        bar.show(next)
-        bar.visible(true)
-        top?.let { scrolled(it, (it.view.scrollY)) }
+        restoreBar()
     }
 
     /** Another key, another server or kids mode: the other tabs read everything anew when they are next shown. */
@@ -273,7 +279,7 @@ class EngineTvActivity : ComponentActivity() {
     internal fun browse(next: Tab) {
         switching?.cancel()
         // Search owns an editor. Passing over its icon must not open it or the system IME.
-        if (next == tab || next == Tab.SEARCH) return
+        if (next == visibleTab || next == Tab.SEARCH) return
         switching = scope.launch {
             delay(TvShellLayout.focusDelayMs)
             if (bar.hasFocus()) select(next)
@@ -287,28 +293,43 @@ class EngineTvActivity : ComponentActivity() {
 
     /** Opens a page over the present one. */
     internal fun push(page: TvPage) {
+        switching?.cancel()
         remoteBack.disarmExit()
         val under = top
         stack += Opened(page, currentFocus)
         bar.closed(true)
         show(page)
         under?.view?.visibility = View.GONE
-        bar.visible(false)
         if (!page.focusFirst()) page.view.post { if (top === page && !stage.covered && currentFocus == null) page.focusFirst() }
+        restoreBar()
     }
 
-    private fun drop() {
+    private fun drop(restore: Boolean = true) {
         val gone = stack.removeAt(stack.lastIndex)
         gone.page.close()
+        if (!restore) {
+            stage.pages.removeView(gone.page.view)
+            return
+        }
         top?.view?.visibility = View.VISIBLE
         val back = gone.back
         // Transfer focus before detaching the detail. Otherwise Android briefly focuses the
         // first filter on the wall and starts a scroll to the top behind the restored card.
         val restored = back != null && back.isShown && back.isAttachedToWindow && back.requestFocus()
         stage.pages.removeView(gone.page.view)
-        bar.closed(stack.isNotEmpty())
+        restoreBar()
         if (!restored) focusContent()
-        bar.visible(stack.isEmpty())
+    }
+
+    private fun restoreBar() {
+        beforeTabs = null
+        val active = visibleTab
+        bar.closed(active == null)
+        if (active == null) return bar.visible(false)
+        bar.show(active)
+        val view = top?.view
+        val offset = (view as? WallView)?.contentOffset ?: view?.scrollY ?: 0
+        bar.visible(offset <= 40 || bar.hasFocus())
     }
 
     internal fun pop() {
@@ -322,6 +343,7 @@ class EngineTvActivity : ComponentActivity() {
         if (top?.back() == true) return
         if (stack.isNotEmpty()) return pop()
         if (tab != Tab.HOME && !bar.hasFocus()) {
+            beforeTabs = currentFocus
             bar.visible(true)
             bar.target().requestFocus()
             return
@@ -336,20 +358,25 @@ class EngineTvActivity : ComponentActivity() {
     }
 
     /** Into the page: where the focus was, else its first item. False while the page has nothing to focus. */
-    internal fun focusContent(): Boolean = top?.focusFirst() == true || run {
+    internal fun focusContent(): Boolean {
+        val previous = beforeTabs
+        beforeTabs = null
+        if (previous != null && previous.isAttachedToWindow && previous.isShown && previous.requestFocus()) return true
+        if (top?.focusFirst() == true) return true
         if (stack.isEmpty()) bar.target().requestFocus()
-        false
+        return false
     }
 
     /** ↑ on a page's first line. */
     internal fun barTarget(page: TvPage): View? {
-        if (stack.isNotEmpty() || page !== top) return null
+        if (visibleTab == null || page !== top) return null
+        beforeTabs = currentFocus
         bar.visible(true)
         return bar.target()
     }
 
     internal fun scrolled(page: TvPage, y: Int) {
-        if (stack.isEmpty() && page === top) bar.visible(y <= 40 || bar.hasFocus())
+        if (visibleTab != null && page === top) bar.visible(y <= 40 || bar.hasFocus())
     }
 
     /** A page got its content while the focus still waited on the tab: only when the page was chosen, not passed by. */
@@ -453,7 +480,7 @@ private class TabBar(private val app: EngineTvActivity) : FrameLayout(app) {
         tabs[t] = box
         box.onFocus = { if (it) app.browse(t) }
         box.onOpen = {
-            if (t != app.tab) app.select(t)
+            if (t != app.visibleTab) app.select(t)
             app.focusContent()
         }
     }
@@ -481,7 +508,7 @@ private class TabBar(private val app: EngineTvActivity) : FrameLayout(app) {
             View.FOCUS_LEFT -> all.getOrNull(at - 1) ?: focused
             View.FOCUS_RIGHT -> all.getOrNull(at + 1) ?: focused
             // The page takes the focus itself: it knows where it was.
-            View.FOCUS_DOWN -> { app.focusDown(); app.currentFocus ?: focused }
+            View.FOCUS_DOWN -> { app.focusContent(); app.currentFocus ?: focused }
             else -> focused
         }
     }
@@ -495,7 +522,3 @@ private class TabBar(private val app: EngineTvActivity) : FrameLayout(app) {
         dot.background = Tv.round(if (online == servers.size) Tv.OK else if (online == 0) Tv.BAD else Tv.WARN, 5f)
     }
 }
-
-/** ↓ on the tab bar: the page of the tab that has the focus, even when it had no time to show yet. */
-internal fun EngineTvActivity.focusDown() { top?.focusFirst() }
-

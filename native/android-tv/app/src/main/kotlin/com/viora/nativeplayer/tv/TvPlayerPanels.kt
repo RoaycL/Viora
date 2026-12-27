@@ -10,6 +10,7 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import androidx.core.view.OneShotPreDrawListener
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.CoroutineScope
@@ -96,11 +97,25 @@ internal abstract class PlayPanel(context: Context, private val cell: Int, gap: 
 
     protected fun <T> cards(items: List<T>, start: Int, make: () -> ViewGroup, bind: (ViewGroup, T) -> Unit) {
         val had = row.hasFocus()
-        row.adapter = adapter(items, make, bind)
-        val focus = had || !entered && wantsFocus()
+        val next = adapter(items, make, bind)
+        row.adapter = next
         if (items.isEmpty()) return
-        if (focus) entered = true
-        row.post { row.enter(start.coerceIn(items.indices), focus) }
+        val at = start.coerceIn(items.indices)
+        if (touch) {
+            val focus = had || !entered && wantsFocus()
+            if (focus) entered = true
+            row.post { row.enter(at, focus) }
+            return
+        }
+        if (start < 0) return // Loading placeholders have no focus target.
+        row.enter(at, false)
+        // Cached episodes can arrive before the panel is attached and wantsFocus is set.
+        // Check ownership after layout so a newer panel, menu or tab keeps its focus.
+        if (had || !entered) OneShotPreDrawListener.add(row) {
+            if (row.adapter === next && wantsFocus()) {
+                entered = row.findViewHolderForAdapterPosition(at)?.itemView?.let(::firstFocusable)?.requestFocus() == true
+            }
+        }
     }
 
     protected fun note(value: String, color: Int = Tv.TEXT3) = context.text(if (touch) 24 else 18, color, value = value).also { tabs.addView(it, linear(start = 20)) }
@@ -160,7 +175,7 @@ internal class SourcesPanel(
         if (loading) note("正在查找各服务器上的资源…")
         if (failed) note("查找资源失败", Tv.BAD)
         val shown = options.filter { PlayerRules.resolutionGroup(it.source) == group }
-        cards(shown, shown.indexOfFirst(::isCurrent), { FrameLayout(context).apply { clipChildren = false; layoutParams = RecyclerView.LayoutParams(340, 180) } }) { holder, o ->
+        cards(shown, shown.indexOfFirst(::isCurrent).coerceAtLeast(0), { FrameLayout(context).apply { clipChildren = false; layoutParams = RecyclerView.LayoutParams(340, 180) } }) { holder, o ->
             holder.removeAllViews()
             holder.addView(card(o), frame(340, 160))
         }
@@ -231,7 +246,7 @@ internal class EpisodesPanel(
         heading.text = "选集"
         tabs.addView(heading)
         // Empty cards hold the place, so nothing jumps when the episodes arrive.
-        cards(List(6) { it }, 0, { context.column { layoutParams = RecyclerView.LayoutParams(320, 230) } }) { holder, _ ->
+        cards(List(6) { it }, -1, { context.column { layoutParams = RecyclerView.LayoutParams(320, 230) } }) { holder, _ ->
             holder.removeAllViews()
             holder.addView(View(context).apply { background = Tv.round(0x1AFFFFFF, 14f) }, linear(320, 180))
             holder.addView(View(context).apply { background = Tv.round(0x14FFFFFF, 6f) }, linear(150, 18, top = 14))

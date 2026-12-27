@@ -3,10 +3,14 @@ package com.viora.nativeplayer.tv
 import android.graphics.Bitmap
 import android.graphics.Typeface
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -457,7 +461,9 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
         if (o != null && resume != 0L) put("restart", PillButton(app, "从头播放", Icon.REPLAY) { play(o, fromStart = true) })
         val h = home
         if (isEpisode && i?.seriesId != null && h != null) put("series", PillButton(app, "选集", Icon.FORMAT_LIST_NUMBERED) { app.cards.openSeries(h) })
-        if (words.second.isNotEmpty()) put("overview", PillButton(app, "完整简介", Icon.SUBJECT) { stage.read(words.first, words.second) })
+        if (words.second.isNotEmpty()) put("overview", PillButton(app, "完整简介", Icon.SUBJECT) {
+            stage.detailOverview(words.first, words.second) { buttons.findViewWithTag<View>("overview") }
+        })
         if (i != null) {
             put("favorite", CircleButton(app, if (favorite) Icon.FAVORITE else Icon.FAVORITE_BORDER, if (favorite) "取消收藏" else "收藏") {
                 mark({ it.copy(favorite = !favorite) }, if (favorite) "已取消收藏" else "已收藏") { browser.setFavorite(home!!, !favorite) }
@@ -508,6 +514,112 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
     private var drawnSeasons = ""
     private var drawnEpisodes = ""
 
+    private fun seasonButton(all: List<Pair<Int, String>>, selected: Int, pick: (Int) -> Unit): View {
+        val current = all.indexOfFirst { it.first == selected }.coerceAtLeast(0)
+        val label = app.text(22, value = all[current].second).apply { maxWidth = 470 }
+        val arrow = app.icon(Icon.UNFOLD_MORE, 24)
+        return FocusBox(app, 34f, zoom = 1.03f, ring = false).apply {
+            contentDescription = "选择季，${label.text}，共 ${all.size} 季"
+            addView(app.row {
+                setPadding(24, 0, 24, 0)
+                addView(label)
+                addView(arrow, linear(24, 24, start = 18))
+            }, frame(h = 68))
+            paint = { focused ->
+                background = Tv.round(if (focused) Tv.WHITE else 0x33FFFFFF, 34f)
+                label.setTextColor(if (focused) Tv.INK else Tv.WHITE)
+                arrow.tint(if (focused) Tv.INK else Tv.WHITE)
+            }
+            onOpen = {
+                stage.detailPanel("选择季 · 共 ${all.size} 季", seasonStrip::focusTarget) { close, dismiss ->
+                    seasonList(all, current, close) { number ->
+                        dismiss()
+                        if (allSeasons.any { it.first == number }) pick(number)
+                    }
+                }
+            }
+        }
+    }
+
+    /** The list keeps focus while rows recycle, even if a held key outruns layout. */
+    private fun seasonList(all: List<Pair<Int, String>>, current: Int, close: View, pick: (Int) -> Unit): View {
+        var at = current
+        val order = LinearLayoutManager(app)
+        val list = RecyclerView(app).apply {
+            layoutManager = order
+            itemAnimator = null
+            isFocusable = true
+            descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            isVerticalScrollBarEnabled = true
+            overScrollMode = View.OVER_SCROLL_NEVER
+            setPadding(8, 8, 8, 8)
+        }
+        class Row : RecyclerView.ViewHolder(app.row {
+            layoutParams = RecyclerView.LayoutParams(FILL, 72).apply { bottomMargin = 12 }
+            setPadding(24, 0, 24, 0)
+        }) {
+            val label = app.text(22)
+            val check = app.icon(Icon.CHECK, 24)
+            init {
+                (itemView as LinearLayout).apply {
+                    addView(label, linear(0, weight = 1f))
+                    addView(check)
+                }
+            }
+        }
+        val rows = object : RecyclerView.Adapter<Row>() {
+            override fun getItemCount() = all.size
+            override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) = Row()
+            override fun onBindViewHolder(holder: Row, position: Int) {
+                val (number, name) = all[position]
+                val focused = list.isFocused && position == at
+                val ink = if (focused) Tv.INK else Tv.WHITE
+                holder.itemView.background = Tv.round(when { focused -> Tv.WHITE; position == current -> 0x33FFFFFF; else -> 0x0DFFFFFF }, 14f)
+                holder.itemView.isSelected = position == current
+                holder.label.text = name
+                holder.label.setTextColor(ink)
+                holder.check.visibility = if (position == current) View.VISIBLE else View.GONE
+                holder.check.tint(ink)
+                holder.itemView.setOnClickListener { pick(number) }
+            }
+        }
+        list.adapter = rows
+        fun reveal() {
+            list.contentDescription = all[at].second
+            order.scrollToPositionWithOffset(at, (list.height - 16 - 84) / 2)
+        }
+        list.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            if (bottom - top != oldBottom - oldTop) reveal()
+        }
+        list.setOnFocusChangeListener { _, focused ->
+            rows.notifyItemChanged(at)
+            if (focused && list.height > 0) reveal()
+        }
+        list.setOnKeyListener { _, code, event ->
+            when (code) {
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_BUTTON_A ->
+                    if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) pick(all[at].first)
+                in KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_RIGHT -> if (event.action == KeyEvent.ACTION_DOWN) {
+                    val next = when (code) {
+                        KeyEvent.KEYCODE_DPAD_UP -> at - 1
+                        KeyEvent.KEYCODE_DPAD_DOWN -> (at + 1).coerceAtMost(all.lastIndex)
+                        else -> -1
+                    }
+                    if (next < 0) close.requestFocus()
+                    else if (next != at) {
+                        rows.notifyItemChanged(at)
+                        at = next
+                        rows.notifyItemChanged(at)
+                        reveal()
+                    }
+                }
+                else -> return@setOnKeyListener false
+            }
+            true
+        }
+        return list
+    }
+
     private fun showEpisodes(s: Int, e: Int, list: List<TmdbEpisode>) {
         val all = allSeasons
         val shown = "$s: $all"
@@ -519,9 +631,7 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
             seasonStrip.line.forget()
             fun pick(number: Int) { season = number; episode = null; showBelow() }
             if (all.size in 2..6) for ((number, name) in all) seasonStrip.line.addView(Chip(app, name, number == s) { pick(number) }, linear(end = 12))
-            else if (all.size > 6) seasonStrip.line.addView(PillButton(app, all.firstOrNull { it.first == s }?.second.orEmpty(), Icon.UNFOLD_MORE) {
-                stage.choose("选择季", all, s, "共 ${all.size} 季", ::pick)
-            })
+            else if (all.size > 6) seasonStrip.line.addView(seasonButton(all, s, ::pick))
             if (had) (seasonStrip.line.let { l -> (0 until l.childCount).map(l::getChildAt).firstOrNull { (it as? Chip)?.chosen == true } } ?: seasonStrip.focusTarget())?.requestFocus()
         }
         if (list.isEmpty()) {

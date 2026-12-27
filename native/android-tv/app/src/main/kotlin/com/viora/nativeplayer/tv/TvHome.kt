@@ -333,11 +333,12 @@ internal class HomePage(app: EngineTvActivity) : TvPage(app) {
         arm()
     }
 
-    private fun pager() { hero.pager(at, features.size, held) }
+    private fun pager() { hero.pager(at, if (previewing) 0 else features.size, held) }
 
     private fun heroFocused() {
         if (previewing) {
             previewing = false
+            pager()
             features.getOrNull(at)?.let(::want)
         }
         arm()
@@ -411,6 +412,7 @@ internal class HomePage(app: EngineTvActivity) : TvPage(app) {
 
     private fun preview(f: Feature) = {
         previewing = true
+        pager()
         want(f)
     }
 

@@ -284,6 +284,55 @@ internal class Stage(val activity: Activity, val touchPlayer: Boolean = false) {
         ok
     }
 
+    /** Details have a fixed header and a scrollable body. The page can rebuild the opener while covered. */
+    fun detailPanel(title: String, opener: () -> View?, content: (close: View, dismiss: () -> Unit) -> View) {
+        val sheet = activity.column {
+            isClickable = true
+            setPadding(28, 28, 28, 28)
+            background = Tv.round(Tv.PANEL_DARK, 24f, 1, Tv.LINE)
+        }
+        val dismiss = { close(sheet) }
+        val closeButton = CircleButton(activity, Icon.CLOSE, "关闭", dismiss)
+        val body = content(closeButton, dismiss)
+        closeButton.setOnKeyListener { _, code, event ->
+            if (code !in KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_RIGHT) return@setOnKeyListener false
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) body.requestFocus()
+            true
+        }
+        sheet.addView(activity.row {
+            addView(context.text(36, face = Tv.BOLD, lines = 2, value = title), linear(0, end = 24, weight = 1f))
+            addView(closeButton)
+        }, linear(FILL))
+        sheet.addView(body, linear(FILL, top = 24))
+        val inset = maxOf(40, (Tv.H - 900) / 2)
+        open(sheet, frame(1000, WRAP, Gravity.CENTER, top = inset, bottom = inset), 0x6607080B, onClosed = {
+            if (!covered) opener()?.takeIf { it.isShown && !it.hasFocus() }?.requestFocus()
+        }) { body }
+        layers.last().barrier.setOnClickListener { dismiss() }
+    }
+
+    fun detailOverview(title: String, words: String, opener: () -> View?) = detailPanel(title, opener) { close, _ ->
+        LimitedScroll(activity, 752).apply {
+            isFocusable = true
+            isVerticalScrollBarEnabled = true
+            contentDescription = "完整简介"
+            setPadding(0, 0, 0, 0)
+            val text = context.text(24, lines = 0, value = words, height = 1.65f).apply { setPadding(16, 16, 16, 16) }
+            addView(text, frame(FILL))
+            setOnKeyListener { _, code, event ->
+                if (code !in KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_RIGHT) return@setOnKeyListener false
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    val step = (height * .65f).toInt()
+                    val by = when (code) { KeyEvent.KEYCODE_DPAD_UP -> -step; KeyEvent.KEYCODE_DPAD_DOWN -> step; else -> 0 }
+                    val to = (scrollY + by).coerceIn(0, (text.height - height).coerceAtLeast(0))
+                    if (to == scrollY) close.requestFocus()
+                    else if (FocusBox.animations) smoothScrollTo(0, to) else scrollTo(0, to)
+                }
+                true
+            }
+        }
+    }
+
     fun LinearLayout.buttons(vararg list: View) = context.row {
         gravity = Gravity.END
         layoutParams = linear(FILL, top = 32)

@@ -168,7 +168,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         super.onCreate(savedInstanceState)
         browser = TvEngine.of(this)
         images = PosterLoader(this, scope, { _, _ -> null })
-        stage = Stage(this, touchPlayer = isTouchDevice()).apply { root.setBackgroundColor(0) }
+        stage = Stage(this, touchPlayer = !intent.getBooleanExtra(TV_SESSION, false) && isTouchDevice()).apply { root.setBackgroundColor(0) }
         menus = PlayerMenus(this)
         screen = FrameLayout(this)
         danmaku = DanmakuView(this).apply { half = browser.local(SettingsPage.LITE, true) }
@@ -1348,6 +1348,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         private const val START = "start"
         private const val RESUME = "resume"
         private const val DOWNLOAD = "download"
+        private const val TV_SESSION = "tvSession"
         /** Debug only: saves a picture of the controls under this name. */
         const val SHOT = "shot"
         private const val OSD_MS = 5_000L
@@ -1362,11 +1363,15 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         /** The version as the detail page knows it; too big for an intent. */
         private var handover: PlayerSource? = null
 
+        // A mode change in TV settings takes effect at the next launch, including after player recreation.
+        private fun playerIntent(context: Context) = Intent(context, EnginePlayerActivity::class.java)
+            .putExtra(TV_SESSION, context is EngineTvActivity)
+
         /** Null starts at the latest confirmed local or remote position. */
-        fun intent(context: Context, o: PlayerSource, startMs: Long?) = Intent(context, EnginePlayerActivity::class.java)
+        fun intent(context: Context, o: PlayerSource, startMs: Long?) = playerIntent(context)
             .putExtra(SERVER, o.serverId).putExtra(OWNER, o.accountScope).putExtra(ITEM, o.item.id).putExtra(SOURCE, o.source.id)
             .apply { if (startMs != null) putExtra(START, startMs) }.also { handover = o }
 
-        fun offline(context: Context, entry: DownloadEntry) = Intent(context, EnginePlayerActivity::class.java).putExtra(DOWNLOAD, entry.id)
+        fun offline(context: Context, entry: DownloadEntry) = playerIntent(context).putExtra(DOWNLOAD, entry.id)
     }
 }

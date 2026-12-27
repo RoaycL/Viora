@@ -480,7 +480,8 @@ internal class PlayMenus(private val stage: Stage) {
 
     fun open(title: String, from: View?, start: Int = 0, items: () -> List<PlayItem>) = show(title, items, from, null, 0, start)
 
-    private fun show(title: String, items: () -> List<PlayItem>, button: View?, line: View?, depth: Int, start: Int) {
+    private fun show(title: String, items: () -> List<PlayItem>, button: View?, line: View?, depth: Int, start: Int,
+        refreshParent: (() -> Unit)? = null) {
         val touch = stage.touchPlayer
         val side = touch || button == null && line == null || depth > 0 && line?.tag == SIDE
         val list = app.column()
@@ -502,10 +503,11 @@ internal class PlayMenus(private val stage: Stage) {
             }
             addView(LimitedScroll(app, if (side) 880 else 900).apply { if (!side) setPadding(0, 0, 0, 0); addView(list) }, linear(FILL))
         }
-        lateinit var fill: (Int) -> Unit
-        fill = { focus ->
+        var picked: (() -> Unit)? = null
+        fun fill(focus: Int, submenu: String? = null) {
+            val entries = items()
             list.removeAllViews()
-            items().forEachIndexed { i, item ->
+            entries.forEachIndexed { i, item ->
                 val row = Row(app, item, side, touch)
                 row.tag = if (side) SIDE else null
                 row.onOpen = {
@@ -513,9 +515,15 @@ internal class PlayMenus(private val stage: Stage) {
                         item.run()
                         fill(i)
                     } else if (item.items == null) {
+                        if (refreshParent != null) picked = item.run
                         stage.close(sheet)
-                        item.run()
-                    } else show(item.title.ifEmpty { item.label }, item.items, null, row, depth + 1, 0)
+                        if (refreshParent == null) item.run()
+                    } else {
+                        val refresh: (() -> Unit)? = if (touch) null else ({
+                            if (row.isFocused && sheet.isAttachedToWindow) fill(i, item.title)
+                        })
+                        show(item.title.ifEmpty { item.label }, item.items, null, row, depth + 1, 0, refresh)
+                    }
                 }
                 val height = when {
                     touch -> if (item.detail == null) BUTTON else 116
@@ -524,11 +532,12 @@ internal class PlayMenus(private val stage: Stage) {
                 }
                 list.addView(row, linear(FILL, height, top = if (side && i > 0 && !touch) 10 else 0))
             }
-            list.getChildAt(focus.coerceIn(0, (list.childCount - 1).coerceAtLeast(0)))?.requestFocus()
+            // Saving a mark can insert a "clear" row above the submenu that opened it.
+            val index = if (submenu == null) focus else entries.indexOfFirst { it.items != null && it.title == submenu }.takeIf { it >= 0 } ?: focus
+            list.getChildAt(index.coerceIn(0, (list.childCount - 1).coerceAtLeast(0)))?.requestFocus()
         }
         fill(0)
-        // Shown again after a menu that was opened from here: with the values as they are now.
-        stage.onUncovered(sheet) { fill(list.indexOfChild(list.focusedChild).coerceAtLeast(0)) }
+        if (touch) stage.onUncovered(sheet) { fill(list.indexOfChild(list.focusedChild).coerceAtLeast(0)) }
         val wide = if (side) 560 else 380
         sheet.measure(View.MeasureSpec.makeMeasureSpec(wide, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(Tv.H - 32, View.MeasureSpec.AT_MOST))
         val high = sheet.measuredHeight
@@ -546,7 +555,12 @@ internal class PlayMenus(private val stage: Stage) {
                 frame(wide, WRAP, left = left.coerceIn(16, Tv.W - wide - 16), top = top.coerceIn(16, (Tv.H - high - 16).coerceAtLeast(16)))
             }
         }
-        stage.open(sheet, at, if (side && depth == 0) 0x6607080B else 0) { list.getChildAt(start.coerceIn(0, (list.childCount - 1).coerceAtLeast(0))) }
+        // Stage restores the original row before onClosed. Apply the TV choice, then rebuild
+        // its parent synchronously while that row still owns focus. Back has no choice to apply.
+        stage.open(sheet, at, if (side && depth == 0) 0x6607080B else 0, onClosed = {
+            picked?.invoke()
+            refreshParent?.invoke()
+        }) { list.getChildAt(start.coerceIn(0, (list.childCount - 1).coerceAtLeast(0))) }
     }
 
     /** Where a view is on the canvas, without its growth while focused. */

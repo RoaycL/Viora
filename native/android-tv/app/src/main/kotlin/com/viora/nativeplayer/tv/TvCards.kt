@@ -427,6 +427,7 @@ internal class WallView(context: Context, private val shape: Shape, private val 
     var aside: (() -> View?)? = null
     var onScroll: ((Int) -> Unit)? = null
     private var offset = 0
+    val contentOffset get() = offset
 
     private inner class Head : Adapter<ViewHolder>() {
         override fun getItemCount() = 1
