@@ -111,12 +111,12 @@ private fun MobileForm.edit(draft: ServerDraft) {
     val picker = if (editing) null else providerPicker(provider)
     val original = draft.id?.let(browser::record)?.lines.orEmpty()
     val mixed = original.map { ServerDraft.schemeIn(it.url) to it.proxied }.distinct().size > 1
-    val name = field("名称（可选）", draft.name, "我的媒体库")
     val initial = if (mixed) original.map { it.name to it.url } else draft.lines
     val lines = field("服务器地址", initial.joinToString("\n") { (n, url) ->
         if (n.isBlank()) url else "$n | $url"
     }, multiple = true)
     val explain = note("")
+    val name = field("名称（可选）", draft.name, "我的媒体库")
     val https = toggle("未输入协议时使用 HTTPS", draft.https)
     section("登录信息")
     val user = field("用户名", draft.username, "输入服务器账号")

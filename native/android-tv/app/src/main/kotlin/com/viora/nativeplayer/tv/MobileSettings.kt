@@ -15,6 +15,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.Switch
 import android.widget.TextView
+import androidx.core.widget.doAfterTextChanged
 import java.io.File
 import java.net.URI
 import kotlinx.coroutines.CancellationException
@@ -61,7 +62,7 @@ internal class MobileForm(val app: MobileActivity, val body: LinearLayout) {
         body.addView(it, linear(FILL, top = app.dp(if (body.childCount == 0) 0 else 8)))
     }
 
-    private fun preference(view: View, inset: Int = 14) {
+    fun preference(view: View, inset: Int = 14) {
         val list = group()
         if (list.childCount > 0) {
             list.addView(View(app).apply { setBackgroundColor(0x14FFFFFF) },
@@ -217,44 +218,72 @@ internal fun MobileActivity.playbackSettings(body: LinearLayout) = MobileForm(th
 
 /** Both layouts use the same forms and check the current parental restrictions on every visit. */
 internal fun MobileActivity.settingsCategories(
-    phoneList: MobileForm?,
+    phoneMode: (() -> Unit)? = null,
     add: (String, String, Icon, Int, MobileForm.() -> Unit) -> Unit,
 ) {
     val kids = browser.settings.parental()
-    fun parentalCategory() = add("家长控制", if (kids.enabled) "儿童模式已开启 · ${kids.maxAge} 岁" else "儿童模式已关闭",
-        Icon.SHIELD_OUTLINED, MINT) { parental() }
-    phoneList?.section("观看偏好")
-    phoneList?.entry("界面模式", "自动识别、手机与平板、电视", Icon.ASPECT_RATIO) { chooseUiMode() }
-    add("播放", "快进、缓冲、选源与下载", Icon.PLAY_CIRCLE_OUTLINED, SKY) { playback() }
-    add("字幕", "语言、字号与样式", Icon.CLOSED_CAPTION_OUTLINED, MINT) { subtitles() }
-    add("片头片尾", "自动跳过与片段来源", Icon.FAST_FORWARD_OUTLINED, PEACH) { skips() }
-    add("弹幕", "显示方式与屏蔽词", Icon.CHAT_OUTLINED, LILAC) { comments() }
-    phoneList?.section("设备与账号")
-    if (phoneList != null) parentalCategory()
+    add("播放", "快进 快退 缓冲 预加载 清除缓存 选源 资源排序 优先服务器 硬件解码 硬解 连续播放 下载限速 暂停下载", Icon.PLAY_CIRCLE_OUTLINED, 0xFF4C8DFF.toInt()) { playback() }
+    add("片头片尾", "自动跳过 前情提要 章节名称 媒体服务器标记 片段来源", Icon.FAST_FORWARD_OUTLINED, 0xFFFF9F43.toInt()) { skips() }
+    add("弹幕", "弹弹play 数量 字号 不透明度 显示区域 速度 顶部 底部 繁简转换 颜色 屏蔽词", Icon.CHAT_OUTLINED, 0xFFFF6B9A.toInt()) { comments() }
+    add("字幕", "默认 语言 字号 字体 大小 样式 颜色 边缘 描边粗细 位置 HDR 亮度", Icon.CLOSED_CAPTION_OUTLINED, 0xFF328CBA.toInt()) { subtitles() }
     if (!kids.enabled) {
-        add("媒体服务器", "账号、线路与片库索引", Icon.DNS_OUTLINED, SKY) {
+        add("媒体服务器", "添加 账号 线路 地址 片库索引 Emby Jellyfin Plex 飞牛", Icon.DNS_OUTLINED, 0xFF34C77B.toInt()) {
             action("添加服务器", primary = true) { app.editServer() }
             for (server in browser.visibleServers()) {
                 entry(nameOf(server), kindName(server.kind) + " · ${server.lines.size} 条线路", Icon.DNS_OUTLINED) { app.manageServer(server.id) }
             }
         }
-        add("接口与网络", "代理、元数据与内容来源", Icon.HUB_OUTLINED, LILAC) { network() }
-        add("同步配置", "WebDAV 与局域网互传", Icon.SYNC, PEACH) { mobileSync() }
-    } else {
-        phoneList?.note("退出儿童模式后可管理服务器、接口、配置同步和应用更新。")
+        add("接口与网络", "代理 客户端 设备名称 User-Agent UA 元数据 TMDB 外部评分 在线字幕 OpenSubtitles 射手网 弹幕服务器", Icon.HUB_OUTLINED, 0xFF1EB6C9.toInt()) { network() }
+        add("同步配置", "WebDAV 连接设置 局域网互传 发送 接收 配对 备份 二维码", Icon.SYNC, 0xFF6C7CFF.toInt()) { mobileSync() }
     }
-    if (phoneList == null) {
+    if (phoneMode != null) phoneMode() else {
         add("界面与窗口", "", Icon.ASPECT_RATIO, Tv.ACCENT) {
             entry("界面模式", "自动识别、手机与平板、电视", Icon.ASPECT_RATIO) { chooseUiMode() }
         }
-        parentalCategory()
     }
-    add("关于与更新", "Viora ${browser.identity.appVersion}", Icon.INFO_OUTLINED, Tv.ACCENT) { about() }
+    add("家长控制", "儿童模式 年龄分级 PIN 密码", Icon.SHIELD_OUTLINED, 0xFFFF5D5D.toInt()) { parental() }
+    add("关于与更新", "Viora 版本 自动检查 测试版 ${browser.identity.appVersion}", Icon.INFO_OUTLINED, 0xFF8A93A6.toInt()) { about() }
 }
 
 internal fun MobileActivity.settingsPage(body: LinearLayout) {
+    val search = EditText(this).apply {
+        hint = "搜索设置"
+        isSingleLine = true
+        isSaveEnabled = false
+        styleInput(this)
+        setCompoundDrawablesWithIntrinsicBounds(IconDrawable(Icon.SEARCH, Tv.TEXT3, dp(18)), null, null, null)
+        compoundDrawablePadding = dp(6)
+        setText(settingsQuery)
+        setSelection(length())
+    }
+    body.addView(search, linear(FILL, bottom = dp(12)))
+    // Index only visible actions. Searching must never reintroduce a restricted category.
+    val rows = mutableListOf<Pair<String, View>>()
+    fun item(title: String, keywords: String, icon: Icon, tone: Int, click: () -> Unit) {
+        rows += "$title $keywords".lowercase() to row(title, "", icon, tone, click)
+    }
+    settingsCategories(phoneMode = {
+        item("界面模式", "界面与窗口 自动识别 手机 平板 电视 TV", Icon.ASPECT_RATIO, 0xFFA06BFF.toInt()) { chooseUiMode() }
+    }) { title, keywords, icon, tone, build ->
+        item(title, keywords, icon, tone) { page(title) { MobileForm(this, it).build() } }
+    }
     val form = MobileForm(this, body)
-    settingsCategories(form, form::open)
+    val panel = form.group()
+    val spaces = Regex("\\s+")
+    fun filter(query: String) {
+        settingsQuery = query
+        val words = query.trim().lowercase().split(spaces)
+        panel.removeAllViews()
+        for ((terms, view) in rows) {
+            if (!words.all(terms::contains)) continue
+            form.preference(view, inset = 54)
+        }
+        if (panel.childCount == 0) panel.addView(emptyState(Icon.SEARCH, "没有找到相关设置"), linear(FILL))
+    }
+    filter(settingsQuery)
+    search.doAfterTextChanged { filter(it.toString()) }
+    if (browser.settings.parental().enabled) body.addView(label("退出儿童模式后可管理服务器、接口、配置同步和应用更新。", 13, Tv.TEXT2),
+        linear(FILL, top = dp(10)))
 }
 
 private fun MobileForm.playback() {

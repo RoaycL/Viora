@@ -30,7 +30,7 @@ internal class MobileSettingsPane(private val app: MobileActivity) {
             setOnScrollChangeListener { _, _, y, _, _ -> offset = y }
         }
         var selected: View? = null
-        app.settingsCategories(phoneList = null) { title, _, icon, color, build ->
+        app.settingsCategories { title, _, icon, color, build ->
             val active = title == category
             val item = app.row {
                 minimumHeight = app.dp(50)

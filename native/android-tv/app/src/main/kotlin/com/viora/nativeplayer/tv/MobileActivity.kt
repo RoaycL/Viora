@@ -59,6 +59,7 @@ internal class MobileActivity : ComponentActivity() {
     var viewportHeight = 0
         private set
     private var keyboardVisible = false
+    var settingsQuery = ""
     var selectedFeature: Pair<Boolean, Long>? = null
     private var grid: RecyclerView? = null
     lateinit var browser: EngineBrowser
@@ -90,15 +91,14 @@ internal class MobileActivity : ComponentActivity() {
         }
         header = row { setPadding(dp(6), 0, dp(6), 0) }
         nav = row {
-            background = surface(28)
-            setPadding(dp(4), dp(4), dp(4), dp(4))
+            background = Tv.round(0xF20C0E13.toInt(), 0f, 1, Tv.GLASS)
         }
         content = FrameLayout(this)
         root.addView(FrameLayout(this).apply {
             addView(content, frame(FILL, FILL))
             addView(header, frame(FILL, dp(56)))
         }, linear(FILL, 0, weight = 1f))
-        root.addView(nav, linear(FILL, start = dp(10), end = dp(10), bottom = dp(6)))
+        root.addView(nav, linear(FILL))
         setContentView(root)
         onBackPressedDispatcher.addCallback(this) { back() }
         select(Tab.entries.find { it.name == savedInstanceState?.getString("tab") } ?: Tab.HOME)
@@ -141,6 +141,7 @@ internal class MobileActivity : ComponentActivity() {
 
     private fun select(next: Tab) {
         tab = next
+        settingsQuery = ""
         selectedFeature = null
         stack.clear()
         page(next.title) { body ->
@@ -203,6 +204,15 @@ internal class MobileActivity : ComponentActivity() {
         }, linear(0, weight = 1f))
         if (stack.size == 1 && tab != Tab.SETTINGS) header.addView(tool(Icon.REFRESH, "刷新", ::refresh))
         if (home || stack.size == 1 && tab == Tab.LIBRARY) header.addView(tool(Icon.SEARCH, "搜索", ::search))
+        if (stack.size == 1 && tab == Tab.LIBRARY && !browser.settings.parental().enabled) {
+            val config = resources.configuration
+            if (config.screenWidthDp < 365 * config.fontScale) {
+                header.addView(tool(Icon.ADD, "添加服务器") { editServer() })
+            } else {
+                header.addView(leadingIcon(button("添加服务器") { editServer() }, Icon.ADD, 17),
+                    linear(start = dp(4), end = dp(8)))
+            }
+        }
     }
 
     private fun render() {
@@ -216,8 +226,9 @@ internal class MobileActivity : ComponentActivity() {
         val home = stack.size == 1 && tab == Tab.HOME
         val immersive = home && browser.tmdbOn
         val backdrop = header.parent as FrameLayout
-        backdrop.background = if (immersive) null else GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(0xFF151C31.toInt(), MOBILE_BG, MOBILE_BG))
+        backdrop.background = if (tab == Tab.LIBRARY && stack.size == 1)
+            GradientDrawable(GradientDrawable.Orientation.TR_BL, intArrayOf(0xFF2A3153.toInt(), MOBILE_BG, MOBILE_BG, 0xFF261926.toInt()))
+        else null
         content.setPadding(0, if (immersive) 0 else dp(56), 0, 0)
         header.background = null
         drawHeader()
@@ -315,28 +326,30 @@ internal class MobileActivity : ComponentActivity() {
     private fun drawNav() {
         updateNavVisibility()
         nav.removeAllViews()
-        val wide = resources.configuration.screenWidthDp >= 520
-        val labelWidth = dp(resources.configuration.screenWidthDp - 28) / Tab.entries.size - if (wide) dp(29) else 0
+        val wide = resources.configuration.run { screenWidthDp > screenHeightDp }
+        val labelWidth = dp(resources.configuration.screenWidthDp) / Tab.entries.size - if (wide) dp(49) else 0
         for (item in Tab.entries) {
             val active = item == tab
-            val tone = if (active) Tv.ACCENT else 0xFFA4AABE.toInt()
+            val tone = if (active) Tv.WHITE else 0x9EFFFFFF.toInt()
             nav.addView(LinearLayout(this).apply {
                 orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
                 isSelected = active
-                if (active) background = Tv.round(0x26A9B6FF, dp(24).toFloat())
-                addView(icon(item.icon, dp(22), tone))
-                addView(label(item.title, if (wide) 14 else 11, tone, active).apply {
+                addView(icon(item.icon, dp(21), tone).apply {
+                    scaleType = ImageView.ScaleType.CENTER
+                    if (active) background = Tv.round(0x29A9B6FF, dp(13).toFloat())
+                }, linear(dp(44), dp(26)))
+                addView(label(item.title, if (wide) 14 else 13, tone, active).apply {
                     if (item == Tab.HISTORY && paint.measureText(item.title) > labelWidth) {
                         text = "历史"
                         contentDescription = item.title
                     }
                     maxLines = 1
                     ellipsize = android.text.TextUtils.TruncateAt.END
-                }, linear(top = if (wide) 0 else dp(2), start = if (wide) dp(7) else 0))
+                }, linear(top = if (wide) 0 else dp(3), start = if (wide) dp(5) else 0))
                 touch { if (item != tab || !splitRoot) select(item) }
                 minimumHeight = dp(48)
-                setPadding(0, dp(5), 0, dp(5))
+                setPadding(0, dp(7), 0, dp(7))
             }, linear(0, weight = 1f))
         }
     }
@@ -373,14 +386,14 @@ internal class MobileActivity : ComponentActivity() {
         contentDescription = title
         layoutParams = linear(dp(48), dp(48))
         val profile = symbol == Icon.PERSON
-        addView(icon(symbol, dp(21), if (profile) Tv.INK else Tv.WHITE).apply {
+        addView(icon(symbol, dp(21), if (profile) 0xFFC3C6CE.toInt() else Tv.WHITE).apply {
             scaleType = ImageView.ScaleType.CENTER
-            background = Tv.round(if (profile) Tv.ACCENT else 0x65182030, dp(18).toFloat(), 1, Tv.GLASS_STRONG)
+            background = Tv.round(if (profile) 0xFF2A2D38.toInt() else 0x650C0E13, dp(18).toFloat(), 1, Tv.GLASS)
         }, frame(dp(35), dp(35), Gravity.CENTER))
         touch(action)
     }
 
-    fun surface(radius: Int = 18) = Tv.round(0xDF191F2D.toInt(), dp(radius).toFloat(), 1, Tv.GLASS)
+    fun surface(radius: Int = 14) = Tv.round(0xFF1B1C21.toInt(), dp(radius).toFloat(), 1, Tv.GLASS)
 
     fun styleInput(input: EditText) = with(input) {
         minHeight = dp(48)
@@ -390,8 +403,8 @@ internal class MobileActivity : ComponentActivity() {
         setTextColor(Tv.WHITE)
         backgroundTintList = null
         background = StateListDrawable().apply {
-            addState(intArrayOf(android.R.attr.state_focused), Tv.round(0xFF101626.toInt(), dp(12).toFloat(), dp(1), Tv.ACCENT))
-            addState(intArrayOf(), Tv.round(0x70080E1B, dp(12).toFloat(), 1, Tv.LINE))
+            addState(intArrayOf(android.R.attr.state_focused), Tv.round(0x1FFFFFFF, dp(9).toFloat(), dp(1), Tv.ACCENT))
+            addState(intArrayOf(), Tv.round(Tv.GLASS, dp(9).toFloat(), 1, Tv.LINE))
         }
     }
 
@@ -424,14 +437,17 @@ internal class MobileActivity : ComponentActivity() {
     fun row(title: String, subtitle: String = "", action: () -> Unit) = row(title, subtitle, null, action = action)
 
     fun row(title: String, subtitle: String, symbol: Icon?, tone: Int = Tv.ACCENT, action: () -> Unit): View = row {
-        minimumHeight = dp(if (subtitle.isBlank()) 54 else 64)
-        setPadding(dp(12), dp(11), dp(12), dp(11))
-        if (symbol != null) addView(icon(symbol, dp(20), tone).apply {
+        val compact = subtitle.isBlank()
+        val side = dp(if (compact) 28 else 34)
+        minimumHeight = dp(if (compact) 54 else 64)
+        setPadding(dp(14), dp(10), dp(14), dp(10))
+        if (symbol != null) addView(icon(symbol, dp(if (compact) 18 else 20), if (compact) Tv.WHITE else tone).apply {
             scaleType = ImageView.ScaleType.CENTER
-            background = Tv.round((tone and 0xFFFFFF) or 0x22_000000, dp(11).toFloat())
-        }, linear(dp(34), dp(34), end = dp(10)))
+            background = if (compact) Tv.round(tone, dp(7).toFloat())
+                else Tv.round((tone and 0xFFFFFF) or 0x22_000000, dp(11).toFloat())
+        }, linear(side, side, end = dp(12)))
         addView(column {
-            addView(label(title, 15, bold = true))
+            addView(label(title, 15, bold = !compact))
             if (subtitle.isNotBlank()) addView(label(subtitle, 13, 0xFFACB5CB.toInt()), linear(FILL, top = dp(4)))
         }, linear(0, weight = 1f))
         addView(icon(Icon.CHEVRON_RIGHT, dp(18), Tv.TEXT3))
@@ -439,4 +455,4 @@ internal class MobileActivity : ComponentActivity() {
     }
 }
 
-internal const val MOBILE_BG = 0xFF080B13.toInt()
+internal const val MOBILE_BG = Tv.BG

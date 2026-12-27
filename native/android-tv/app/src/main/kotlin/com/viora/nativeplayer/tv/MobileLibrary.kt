@@ -5,6 +5,7 @@ import android.text.InputType
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import kotlinx.coroutines.CancellationException
@@ -44,10 +45,23 @@ internal fun MobileActivity.load(body: LinearLayout, title: String, fetch: suspe
     retry()
 }
 
-internal fun MobileActivity.mine() = page("我的") { body ->
+internal fun MobileActivity.mine() = page("") { body ->
+    val count = browser.visibleServers().size
+    body.addView(row {
+        addView(icon(Icon.PERSON, dp(38), 0xFFC3C6CE.toInt()).apply {
+            scaleType = ImageView.ScaleType.CENTER
+            background = Tv.round(0xFF2A2D38.toInt(), dp(34).toFloat())
+        }, linear(dp(68), dp(68)))
+        addView(column {
+            addView(label("我的", 21, bold = true).apply {
+                if (android.os.Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
+            })
+            addView(label(if (count == 0) "还没有添加服务器" else "已添加 $count 台服务器", 14, Tv.TEXT2), linear(top = dp(4)))
+        }, linear(0, start = dp(16), weight = 1f))
+    }, linear(FILL, top = dp(6), bottom = dp(18)))
     val form = MobileForm(this, body)
-    form.entry("观看记录", "继续观看与最近播放", Icon.HISTORY, action = ::selectHistory)
-    form.entry("收藏", "所有服务器的收藏", Icon.FAVORITE, 0xFFFF93AD.toInt()) {
+    form.entry("观看记录", "", Icon.HISTORY, 0xFFF68937.toInt(), ::selectHistory)
+    form.entry("收藏", "", Icon.FAVORITE, 0xFFFF4668.toInt()) {
         page("收藏") { items ->
             load(items, "收藏") {
                 val (all, missed) = browser.favorites()
@@ -56,7 +70,7 @@ internal fun MobileActivity.mine() = page("我的") { body ->
             }
         }
     }
-    form.entry("下载", "离线播放和下载管理", Icon.DOWNLOAD, 0xFF80D8C5.toInt()) { page("下载", ::downloadsPage) }
+    form.entry("下载", "", Icon.DOWNLOAD, 0xFF21BAAC.toInt()) { page("下载", ::downloadsPage) }
 }
 
 internal fun MobileActivity.unavailable(body: LinearLayout, names: List<String>) {
@@ -75,7 +89,13 @@ internal fun MobileActivity.history(body: LinearLayout) {
 internal fun MobileActivity.library(body: LinearLayout) {
     val kids = browser.settings.parental().enabled
     val servers = browser.visibleServers()
-    if (servers.isEmpty()) body.addView(emptyState(Icon.DNS_OUTLINED, "还没有可用的服务器"), linear(FILL))
+    if (servers.isEmpty()) body.addView(column {
+        background = surface()
+        setPadding(dp(20), dp(24), dp(20), dp(24))
+        addView(label("还没有可用的服务器", 17, bold = true))
+        if (!kids) addView(label("点右上角添加 Emby、Jellyfin、Plex 或飞牛影视服务器。添加后就能在这里浏览媒体库。", 14, Tv.TEXT2)
+            .apply { setLineSpacing(dp(4).toFloat(), 1f) }, linear(FILL, top = dp(10)))
+    }, linear(FILL, top = dp(8)))
     else body.addView(label("我的服务器", 14, Tv.ACCENT, true), linear(FILL, start = dp(4), top = dp(2)))
     for (record in servers) {
         body.addView(row {
@@ -93,10 +113,6 @@ internal fun MobileActivity.library(body: LinearLayout) {
             }, linear(0, weight = 1f))
             if (!kids) addView(tool(Icon.TUNE, "管理${nameOf(record)}") { manageServer(record.id) })
         }, linear(FILL, top = dp(10)))
-    }
-    if (!kids) {
-        val add = if (servers.isEmpty()) primary("添加服务器") { editServer() } else button("添加服务器") { editServer() }
-        body.addView(leadingIcon(add, Icon.ADD), linear(FILL, top = dp(14)))
     }
 }
 

@@ -37,6 +37,9 @@ prepare_emulator() {
   return 1
 }
 prepare_emulator
+adb shell input keyevent KEYCODE_WAKEUP
+adb shell wm dismiss-keyguard
+adb shell wm user-rotation lock 0
 adb shell wm size 800x1680
 adb shell wm density 300
 timeout 180 adb install -r -g "$1"

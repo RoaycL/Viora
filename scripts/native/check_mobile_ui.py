@@ -88,19 +88,39 @@ def main():
         find("设置", click=True)
         find("界面模式")
         capture("settings")
+        find("android.widget.EditText", click=True)
+        shell("input", "text", "WeBdAv")
+        results = find("同步配置")
+        if any(n.get("text") == "播放" for n in results.iter("node")):
+            raise SystemExit("Settings search left unrelated actions visible.")
+        capture("settings-search")
+        find("同步配置", click=True)
+        find("连接设置")
+        find("返回", click=True)
+        find("WeBdAv")
         find("资源库", click=True)
         find("CI")  # The synthetic server imported from the previous application.
         capture("library")
         find("添加服务器", click=True)
         find("服务器类型")
         capture("form")
-        find("android.widget.EditText", click=True)
+        form = find("android.widget.EditText", click=True)
+        address = next(n for n in form.iter("node") if n.get("package") == APP and n.get("class") == "android.widget.EditText")
+        if "192.168.1.10:" not in (address.get("hint") or address.get("text") or ""):
+            raise SystemExit("The first editable field should prompt for the server address.")
         shell("input", "text", "VioraRotation")
         find("VioraRotation")
         shell("wm", "user-rotation", "lock", "1")
         find("VioraRotation", rotation=1)
         capture("form-landscape")
-        print("Native mobile UI passed: home, downloads, settings, imported server, touch input and rotation.")
+        print("Native mobile UI passed: home, downloads, settings search and return, imported server, touch input and rotation.")
+    except (Exception, SystemExit):
+        try:
+            capture("failure")
+            print(shell("dumpsys", "window", "windows", "|", "grep", "-E", "'mCurrentFocus|mFocusedApp'", "||", "true"), flush=True)
+        except (subprocess.SubprocessError, OSError) as exc:
+            print(f"Mobile failure diagnostics unavailable: {exc}", flush=True)
+        raise
     finally:
         # Keep the first failure visible when the emulator disconnects.
         try:
