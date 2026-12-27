@@ -1,4 +1,4 @@
-"""Exercise the phone UI on the disposable Google APIs upgrade emulator."""
+"""Exercise the phone UI on the disposable upgrade emulator."""
 import re
 import subprocess
 import time

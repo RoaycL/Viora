@@ -8,6 +8,11 @@ prefs=/data/data/$app/shared_prefs
 trap 'echo "Upgrade check failed at line $LINENO" >&2; timeout 5 adb devices -l >&2 || true' ERR
 open() { adb shell monkey -p $app -c android.intent.category.LEANBACK_LAUNCHER 1 || adb shell monkey -p $app 1; }
 
+qemu=$(timeout 15 adb shell getprop ro.kernel.qemu | tr -d '\r')
+if [[ "$qemu" != 1 ]]; then
+  echo "Upgrade checks require a disposable Android emulator." >&2
+  exit 1
+fi
 adb root
 timeout 45 adb wait-for-device
 sleep 2

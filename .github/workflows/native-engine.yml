@@ -276,13 +276,20 @@ jobs:
       - name: Install stable, let it seal a password, install the takeover package over it
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 34
-          target: google_apis
+          # Match the API 36 AOSP image used by the local arm64 upgrade check.
+          # On the API 34 Google APIs image the whole emulator intermittently exited.
+          api-level: 36
+          target: default
           arch: x86_64
-          # The headless phone lost its ADB transport during the Flutter-to-native
-          # handoff. Use a cold boot and software GLES only, as in the local smoke test.
+          cores: 2
           emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader -feature -Vulkan
           script: scripts/native/tv-upgrade-check.sh takeover/stable.apk takeover/viora-tv-takeover.apk
+      - name: Diagnose emulator exit on the host
+        if: failure()
+        run: |
+          cat /sys/fs/cgroup/memory.events || true
+          sudo journalctl -k --since '20 minutes ago' --no-pager \
+            | grep -Ei 'out of memory|killed process|qemu.*(segfault|trap)' | tail -20 || true
       - name: Upload mobile upgrade screenshots
         if: always()
         uses: actions/upload-artifact@v4
