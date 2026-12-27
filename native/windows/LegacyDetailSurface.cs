@@ -90,14 +90,14 @@ internal sealed class LegacyDetailSurface : Grid
         Children.Add(_scroll);
         SizeChanged += (_, _) => SetViewport();
         _scroll.ViewChanged += (_, _) =>
-            _scrollShade.Opacity = .5 * Math.Clamp(_scroll.VerticalOffset / (500 * Scale()), 0, 1);
+            _scrollShade.Opacity = .5 * Math.Clamp(_scroll.VerticalOffset / (500 * DetailScale()), 0, 1);
     }
 
-    private double Scale() => ShellLayout.Scale(ActualWidth);
+    private double DetailScale() => ShellLayout.Scale(ActualWidth);
 
     private void SetViewport()
     {
-        var scale = Scale();
+        var scale = DetailScale();
         var textScale = Math.Max(1, _uiSettings.TextScaleFactor);
         double minimum = 600 + (textScale - 1) * 280;
         _hero.MinHeight = Math.Clamp(ActualHeight * .68, minimum * scale, Math.Max(minimum, 1100) * scale);

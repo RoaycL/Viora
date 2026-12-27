@@ -123,15 +123,15 @@ internal sealed class DanmakuLayer : Canvas
             Children.Add(view);
         }
 
-        Drop(_scrolling, l => X(l, now, width) + l.Width < 0);
-        Drop(_top, l => now - l.ShownAt > FixedMs);
-        Drop(_bottom, l => now - l.ShownAt > FixedMs);
+        RemoveExpired(_scrolling, l => X(l, now, width) + l.Width < 0);
+        RemoveExpired(_top, l => now - l.ShownAt > FixedMs);
+        RemoveExpired(_bottom, l => now - l.ShownAt > FixedMs);
         foreach (var l in _scrolling) Place(l.View, X(l, now, width), l.Lane * lineHeight);
         foreach (var l in _top) Place(l.View, (width - l.Width) / 2, l.Lane * lineHeight);
         foreach (var l in _bottom) Place(l.View, (width - l.Width) / 2, height - (l.Lane + 1) * lineHeight);
     }
 
-    private void Drop(List<Live> list, Predicate<Live> gone)
+    private void RemoveExpired(List<Live> list, Predicate<Live> gone)
     {
         for (var i = list.Count - 1; i >= 0; i--)
         {

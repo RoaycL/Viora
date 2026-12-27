@@ -169,7 +169,7 @@ internal sealed partial class ShellWindow
             _cards.Clear();
             if (servers.Length == 0)
             {
-                Drop("servers", _body);
+                RemoveRow("servers", _body);
                 _body.Children.Add(Nothing());
                 return;
             }
@@ -701,7 +701,7 @@ internal sealed partial class ShellWindow
             {
                 if (nothing is null) return;
                 _wall = null;
-                Drop("wall", _body!);
+                RemoveRow("wall", _body!);
                 _body!.Children.Add(nothing);
                 return;
             }
@@ -842,8 +842,8 @@ internal sealed partial class ShellWindow
         private void Idle()
         {
             var recent = shell.Engine.RecentSearches();
-            Drop("filters", _head!);
-            Drop("results", _body!);
+            RemoveRow("filters", _head!);
+            RemoveRow("results", _body!);
             _wall = null;
             if (recent.Count == 0)
             {
@@ -917,7 +917,7 @@ internal sealed partial class ShellWindow
                 if (turn != _turn || !shell.Showing(this)) return;
                 _busy = false;
                 Status();
-                Drop("filters", _head!);
+                RemoveRow("filters", _head!);
                 _wall = null;
                 Set(_body!, Failure("results", EngineTrialSession.Describe(e), () => Run(text)));
             }
@@ -930,8 +930,8 @@ internal sealed partial class ShellWindow
             Status();
             if (_found.Count == 0)
             {
-                Drop("filters", _head!);
-                Drop("results", _body!);
+                RemoveRow("filters", _head!);
+                RemoveRow("results", _body!);
                 _wall = null;
                 _body!.Children.Add(_busy ? Hint(PlayerIcons.TravelExplore, $"正在各服务器上查找「{_searched}」…", "本地索引里没有，稍等服务器返回", 96)
                     : Hint(PlayerIcons.SearchOff, $"没有找到「{_searched}」", "换个关键词试试，或者用拼音首字母（如 sgdlr）", 96));

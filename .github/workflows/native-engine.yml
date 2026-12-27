@@ -467,6 +467,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: The Release shell starts and stays up
         shell: pwsh
+        env:
+          EXPECTED_TITLE: ${{ inputs.release_version != '' && 'Viora' || 'Viora · 原生预览' }}
         run: |
           # As on a PC that has the stable app: its settings file. The new app takes the server over by itself.
           $data = "$env:LOCALAPPDATA/Viora/engine-trial"
@@ -479,6 +481,7 @@ jobs:
           if ($p.HasExited) { throw "The Release shell exited early with code $($p.ExitCode)" }
           $p.Refresh()
           Write-Output "Release shell running: '$($p.MainWindowTitle)'"
+          if ($p.MainWindowTitle -cne $env:EXPECTED_TITLE) { throw "Expected window title '$env:EXPECTED_TITLE'" }
           Stop-Process -Id $p.Id -Force
           $p.WaitForExit()
           $found = Get-ChildItem "$data/engine.sqlite*" | Where-Object { [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($_.FullName)).Contains('ci-from-stable') }

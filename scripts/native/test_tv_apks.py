@@ -54,10 +54,12 @@ class ApkUpgradeTests(unittest.TestCase):
         release = {"build": "86", "display": "0.18.0-beta2"}
         real = BADGING.replace(gate.PREVIEW_APPLICATION_ID, "com.viora.viora", 1)
         real = real.replace("versionCode='2'", "versionCode='100086'").replace("0.2.0", release["display"])
+        real += "\napplication-label:'Viora'\n"
         with patch.object(gate, "release_version", return_value=release), patch.object(gate, "sdk") as sdk:
             sdk.return_value = real
             self.assertEqual(gate.inspect_manifest(self.new, Path("sdk"), production=True), (100086, False))
             for bad in (real.replace("100086", "86"), real.replace("-beta2", ""),
+                        real.replace("label:'Viora'", "label:'Viora · Native'"),
                         real.replace("com.viora.viora", gate.PREVIEW_APPLICATION_ID)):
                 sdk.return_value = bad
                 with self.assertRaisesRegex(ValueError, "production"):

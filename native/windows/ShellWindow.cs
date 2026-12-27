@@ -62,7 +62,11 @@ internal sealed partial class ShellWindow : Window
         _subtitlePreference = new SubtitlePreference(seekPreference.ProfileDirectory);
         _subtitleChoice = _subtitlePreference.Read().Choice;
         _providerDrafts = providerDrafts;
+#if VIORA_RELEASE
+        Title = "Viora";
+#else
         Title = "Viora · 原生预览";
+#endif
         _root.Background = ChromeBackground;
         _root.SizeChanged += (_, _) => Layout();
         _root.Loaded += (_, _) => FocusContent(FocusState.Programmatic);

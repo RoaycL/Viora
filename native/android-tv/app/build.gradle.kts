@@ -37,6 +37,7 @@ android {
 
     defaultConfig {
         applicationId = if (stableIdentity) "com.viora.viora" else "com.viora.nativeplayer.tv"
+        manifestPlaceholders["vioraLabel"] = if (stableIdentity) "@string/app_name" else "@string/preview_app_name"
         minSdk = 24
         targetSdk = 36
         versionCode = appVersion.second

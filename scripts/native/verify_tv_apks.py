@@ -82,6 +82,8 @@ def inspect_manifest(apk: Path, tools: Path, *, installed: bool = False, product
         if (package[1] != STABLE_APPLICATION_ID or version != 100_000 + int(release["build"])
                 or f" versionName='{release['display']}'" not in packages[0]):
             raise ValueError("The production application ID, versionName or versionCode does not match VERSION.")
+        if "application-label:'Viora'" not in lines:
+            raise ValueError("The production Android launcher must display Viora.")
     else:
         version = preview_version(package[1], int(package[2]))
     launcher = f"{PREVIEW_APPLICATION_ID}.MainActivity"

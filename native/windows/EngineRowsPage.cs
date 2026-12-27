@@ -431,7 +431,7 @@ internal abstract class EngineRowsPage : Grid
     };
 
     /// <summary>Takes a line away (nothing to show); focus inside goes to the first line.</summary>
-    protected void Drop(string id, Panel from)
+    protected void RemoveRow(string id, Panel from)
     {
         var old = _lines.FindIndex(l => l.Id == id);
         var inside = old >= 0 && At().Line == old;

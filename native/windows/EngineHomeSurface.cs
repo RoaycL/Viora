@@ -318,7 +318,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     {
         if (!_filled.Remove(id)) return;
         _counts.Remove(id);
-        Drop(id, _places[id]);
+        RemoveRow(id, _places[id]);
         _places[id].Visibility = Visibility.Collapsed;
         Reserve();
     }

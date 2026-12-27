@@ -123,7 +123,7 @@ internal sealed partial class ShellWindow
 
             foreach (var gone in _blocks.Keys.Except(entries.Select(e => e.Id)).ToList())
             {
-                Drop(gone, _blocks[gone].Buttons);
+                RemoveRow(gone, _blocks[gone].Buttons);
                 _list.Children.Remove(_blocks[gone].View);
                 _blocks.Remove(gone);
             }

@@ -83,7 +83,7 @@ internal sealed class EngineDetailSurface : EngineRowsPage
 
     private void Set(string id, Line? line)
     {
-        if (line is null) Drop(id, _slots[id]);
+        if (line is null) RemoveRow(id, _slots[id]);
         else Put(line, _slots[id]);
         Order("buttons", "seasons", "episodes", "groups", "sources", "more", "cast", "similar");
     }

@@ -168,7 +168,7 @@ internal sealed partial class ShellWindow
 
         private void DrawLines()
         {
-            for (var i = 0; i < 64; i++) if (i >= _lines.Count) { if (i < _lineRows!.Children.Count) Drop($"line{i}", (StackPanel)_lineRows.Children[i]); }
+            for (var i = 0; i < 64; i++) if (i >= _lines.Count) { if (i < _lineRows!.Children.Count) RemoveRow($"line{i}", (StackPanel)_lineRows.Children[i]); }
             // A box can stand in one place only: all rows come apart before they are put together again.
             foreach (var place in _lineRows!.Children.OfType<StackPanel>()) foreach (var old in place.Children.OfType<Grid>()) old.Children.Clear();
             while (_lineRows.Children.Count > _lines.Count) _lineRows.Children.RemoveAt(_lineRows.Children.Count - 1);
@@ -268,7 +268,7 @@ internal sealed partial class ShellWindow
         {
             if (_kind != ServerKind.Plex)
             {
-                Drop("plex", _plex!);
+                RemoveRow("plex", _plex!);
                 _plex!.Margin = new Thickness(0);
                 return;
             }
