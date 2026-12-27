@@ -22,14 +22,17 @@ static (HttpListener Listener, int Port) Listen()
     }
 }
 
-static async Task Serve(HttpListener http, Func<HttpListenerContext, Task> respond)
+static async Task Serve(HttpListener http, CancellationToken shutdown, Func<HttpListenerContext, Task> respond)
 {
-    while (http.IsListening)
+    const int ErrorOperationAborted = 995;
+    while (!shutdown.IsCancellationRequested && http.IsListening)
     {
         HttpListenerContext ctx;
         try { ctx = await http.GetContextAsync(); }
-        catch (HttpListenerException) when (!http.IsListening) { break; }
-        catch (ObjectDisposedException) when (!http.IsListening) { break; }
+        // On Windows Stop can abort the pending accept before IsListening changes.
+        catch (HttpListenerException e) when (shutdown.IsCancellationRequested &&
+            (e.ErrorCode == ErrorOperationAborted || !http.IsListening)) { break; }
+        catch (ObjectDisposedException) when (shutdown.IsCancellationRequested) { break; }
 
         var request = $"{ctx.Request.HttpMethod} {ctx.Request.Url?.AbsolutePath}";
         try
@@ -76,7 +79,8 @@ var rejectStop = false;
 var stops = new System.Collections.Concurrent.ConcurrentQueue<long>();
 var fetched = false; // the first server downloaded a subtitle
 string? cloud = null;
-var firstServer = Serve(listener,
+using var shutdown = new CancellationTokenSource();
+var firstServer = Serve(listener, shutdown.Token,
     async ctx =>
     {
         var path = ctx.Request.Url!.AbsolutePath;
@@ -232,7 +236,7 @@ var (listener2, port2) = Listen();
 using var _2 = listener2;
 var address2 = $"http://127.0.0.1:{port2}";
 var secondRequests = 0;
-var secondServer = Serve(listener2,
+var secondServer = Serve(listener2, shutdown.Token,
     async ctx =>
     {
         Interlocked.Increment(ref secondRequests);
@@ -1056,9 +1060,10 @@ try
 }
 finally
 {
+    shutdown.Cancel();
     listener.Stop();
     listener2.Stop();
-    try { dir.Delete(true); } catch (IOException) { }
     await Task.WhenAll(firstServer, secondServer);
+    try { dir.Delete(true); } catch (IOException) { }
 }
 Console.WriteLine("Windows engine trial test passed");
