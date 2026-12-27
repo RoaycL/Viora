@@ -1263,6 +1263,8 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> if (first) {
                 val offered = skip
                 when {
+                    // The TV panel owns OK even while its cards are still loading or empty.
+                    panel != null && touch == null -> panel.focusCards()
                     countdown != null -> { stopCountdown(); goTo(1) }
                     offered != null && skipShown -> doSkip(offered)
                     panel != null -> panel.focusCards()

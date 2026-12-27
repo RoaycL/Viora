@@ -74,6 +74,10 @@ internal abstract class PlayPanel(context: Context, private val cell: Int, gap: 
     protected val tabs = OsdRow(context)
     protected val touch = (context as? EnginePlayerActivity)?.stage?.touchPlayer == true
     protected val heading = context.text(if (touch) 28 else 22, face = Tv.MEDIUM).apply { setShadowLayer(10f, 0f, 0f, 0x99000000.toInt()) }
+    private val tabScroll = HorizontalScrollView(context).apply {
+        isHorizontalScrollBarEnabled = false
+        addView(tabs)
+    }
     private val edge = if (touch) TouchPlayerLayout.EDGE else Tv.SAFE
     private val row = CentredRow(context, cell, gap, edge)
     protected var entered = false
@@ -84,11 +88,16 @@ internal abstract class PlayPanel(context: Context, private val cell: Int, gap: 
         orientation = VERTICAL
         clipChildren = false
         clipToPadding = false
-        if (touch) addView(HorizontalScrollView(context).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(tabs)
-        }, linear(FILL, TouchPlayerLayout.BUTTON))
-        else addView(tabs, linear(FILL, 56))
+        if (touch) addView(tabScroll, linear(FILL, TouchPlayerLayout.BUTTON))
+        else {
+            // Only the TV tabs scroll. Keep the heading visible and focus on the buttons.
+            tabScroll.isFocusable = false
+            tabScroll.overScrollMode = OVER_SCROLL_NEVER
+            addView(context.row {
+                addView(heading)
+                addView(tabScroll, linear(0, FILL, weight = 1f))
+            }, linear(FILL, 56))
+        }
         addView(row, linear(FILL, WRAP, top = 4, start = -edge, end = -edge))
     }
 
@@ -123,9 +132,17 @@ internal abstract class PlayPanel(context: Context, private val cell: Int, gap: 
     /** Tabs drawn anew keep the focus on the chosen one. */
     protected fun tabs(had: Boolean, names: List<String>, chosen: Int, pick: (Int) -> Unit) {
         tabs.removeAllViews()
-        tabs.addView(heading)
+        if (touch) tabs.addView(heading)
         names.forEachIndexed { i, name -> tabs.addView(OsdText(context, name, i == chosen, touch) { pick(i) }) }
-        if (had) tabs.getChildAt(chosen + 1)?.requestFocus()
+        if (chosen !in names.indices) return
+        val selected = tabs.getChildAt(if (touch) chosen + 1 else chosen)
+        if (had) selected.requestFocus()
+        // The initial focus belongs to the episode card, which does not scroll the season row.
+        if (!touch) OneShotPreDrawListener.add(selected) {
+            if (selected.parent === tabs && !tabs.hasFocus()) {
+                tabScroll.scrollTo(selected.left - (tabScroll.width - selected.width) / 2, 0)
+            }
+        }
     }
 }
 
@@ -244,7 +261,7 @@ internal class EpisodesPanel(
 
     init {
         heading.text = "选集"
-        tabs.addView(heading)
+        if (touch) tabs.addView(heading)
         // Empty cards hold the place, so nothing jumps when the episodes arrive.
         cards(List(6) { it }, -1, { context.column { layoutParams = RecyclerView.LayoutParams(320, 230) } }) { holder, _ ->
             holder.removeAllViews()
