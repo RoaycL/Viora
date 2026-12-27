@@ -47,7 +47,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: native-engine-${{ github.workflow }}-${{ github.ref }}
+  group: native-engine-${{ github.workflow }}-${{ github.ref }}-${{ inputs.platform || 'all' }}
   cancel-in-progress: true
 
 jobs:
@@ -359,7 +359,7 @@ jobs:
           retention-days: 7
 
   windows-reference:
-    if: inputs.platform == 'reference' && inputs.upgrade_run_id == ''
+    if: (inputs.platform == 'reference' || inputs.platform == 'windows') && inputs.upgrade_run_id == ''
     runs-on: windows-2025
     timeout-minutes: 6
     steps:
@@ -463,6 +463,17 @@ jobs:
           $p.Refresh()
           Write-Output "App running: '$($p.MainWindowTitle)'"
           Stop-Process -Id $p.Id -Force
+      - name: Capture corresponding windows with the same pointer gestures
+        if: inputs.platform == 'windows'
+        shell: pwsh
+        run: ./scripts/native/windows-reference.ps1 -NativeExe "$env:RUNNER_TEMP/viora-engine-trial/Viora.Native.Windows.exe"
+      - uses: actions/upload-artifact@v4
+        if: inputs.platform == 'windows'
+        with:
+          name: viora-windows-native
+          path: ${{ runner.temp }}/windows-native
+          retention-days: 7
+          if-no-files-found: error
       - name: Screenshots of the server pages (public Jellyfin demo)
         shell: pwsh
         continue-on-error: true
@@ -494,7 +505,7 @@ jobs:
         shell: pwsh
         run: |
           dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 `
-            -p:VioraRelease=${{ inputs.release_version != '' }} `
+            -p:VioraRelease=${{ inputs.release_version != '' || inputs.platform == 'windows' }} `
             -p:VioraEngine=true `
             -p:VioraMpvDir="$env:RUNNER_TEMP/mpv" `
             -p:VioraEngineBindings="$PWD/native/engine/target/bindings/cs" `
@@ -509,7 +520,7 @@ jobs:
       - name: The Release shell starts and stays up
         shell: pwsh
         env:
-          EXPECTED_TITLE: ${{ inputs.release_version != '' && 'Viora' || 'Viora · 原生预览' }}
+          EXPECTED_TITLE: ${{ (inputs.release_version != '' || inputs.platform == 'windows') && 'Viora' || 'Viora · 原生预览' }}
         run: |
           # As on a PC that has the stable app: its settings file. The new app takes the server over by itself.
           $data = "$env:LOCALAPPDATA/Viora/engine-trial"
@@ -560,9 +571,20 @@ jobs:
           python -B scripts/native/verify_artifact.py windows $zip --require-rust
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
-        if: inputs.release_version != ''
+        if: inputs.release_version != '' || inputs.platform == 'windows'
         with:
           name: release-windows
           path: ${{ runner.temp }}/distribution/*
           if-no-files-found: error
           retention-days: 14
+
+      - name: Check the WinUI walkthrough on the verification branch
+        if: inputs.platform == 'windows'
+        shell: pwsh
+        run: |
+          $dir = "$env:RUNNER_TEMP/viora-shots"
+          $trace = Get-Content "$dir/shots.log"
+          if ($trace -match ' failed:' -or !($trace -match ' done$')) { throw 'WinUI walkthrough did not finish' }
+          foreach ($name in '2d-server-add','5a-detail-info','5b-player-subtitle-position','8a-search-cleared','9-settings-8') {
+            if (!(Test-Path "$dir/$name.png")) { throw "Missing WinUI walkthrough evidence for $name" }
+          }

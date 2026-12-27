@@ -1,14 +1,19 @@
 # CI comparison only. Run the published build on a separate disposable Windows runner.
+param([string]$NativeExe)
 $ErrorActionPreference = 'Stop'
-$dir = "$env:RUNNER_TEMP/windows-reference"
+$dir = if ($NativeExe) { "$env:RUNNER_TEMP/windows-native" } else { "$env:RUNNER_TEMP/windows-reference" }
 New-Item -ItemType Directory -Path $dir -Force | Out-Null
-$zip = "$env:RUNNER_TEMP/reference.zip"
-Invoke-WebRequest 'https://github.com/RoaycL/Viora/releases/download/beta-v0.17.9-beta3/Viora-0.17.9-beta3-windows-portable.zip' -OutFile $zip
-if ((Get-FileHash $zip).Hash -ne '61a49ee143079ffbe6a9bdd364895f80fd039d7a470d5abc6c0bdd34d21fa642') {
-    throw 'Unexpected reference build checksum'
+if ($NativeExe) {
+    $exe = Get-Item $NativeExe
+} else {
+    $zip = "$env:RUNNER_TEMP/reference.zip"
+    Invoke-WebRequest 'https://github.com/RoaycL/Viora/releases/download/beta-v0.17.9-beta3/Viora-0.17.9-beta3-windows-portable.zip' -OutFile $zip
+    if ((Get-FileHash $zip).Hash -ne '61a49ee143079ffbe6a9bdd364895f80fd039d7a470d5abc6c0bdd34d21fa642') {
+        throw 'Unexpected reference build checksum'
+    }
+    Expand-Archive $zip "$env:RUNNER_TEMP/reference"
+    $exe = Get-ChildItem -Path "$env:RUNNER_TEMP/reference" -Recurse -Filter Viora.exe | Select-Object -First 1
 }
-Expand-Archive $zip "$env:RUNNER_TEMP/reference"
-$exe = Get-ChildItem -Path "$env:RUNNER_TEMP/reference" -Recurse -Filter Viora.exe | Select-Object -First 1
 Add-Type -AssemblyName System.Drawing
 Add-Type @'
 using System;
@@ -71,6 +76,9 @@ try {
     Save-VioraWindow 8b-downloads 41 280
     Save-VioraWindow 8-search-start 927 48
     Save-VioraWindow 9-settings 41 634
+    foreach ($i in 1..8) { Save-VioraWindow "9-settings-$i" 178 (182 + $i * 35) }
+    Save-VioraWindow 2-library-return 41 154
+    Save-VioraWindow 2d-server-add 879 99
 } finally {
-    if (!$p.HasExited) { Stop-Process -Id $p.Id -Force }
+    if (!$p.HasExited) { Stop-Process -Id $p.Id -Force; $p.WaitForExit() }
 }
