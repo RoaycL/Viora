@@ -12,15 +12,31 @@ start_legacy() {
     -n "$app/.MainActivity"
 }
 
-qemu=$(timeout 15 adb shell getprop ro.kernel.qemu | tr -d '\r')
-if [[ "$qemu" != 1 ]]; then
-  echo "Upgrade checks require a disposable Android emulator." >&2
-  exit 1
-fi
-adb root
-timeout 45 adb wait-for-device
-sleep 2
-test "$(adb shell id -u | tr -d '\r')" = 0 || { echo "This emulator image has no root"; exit 1; }
+# adbd can disconnect during boot or close the socket before 'adb root' returns.
+# Read back the identity after reconnecting, before touching the fixture or app.
+prepare_emulator() {
+  local attempt qemu user
+  for attempt in 1 2 3 4 5; do
+    if timeout 12 adb wait-for-device &&
+       qemu=$(timeout 5 adb shell getprop ro.kernel.qemu | tr -d '\r'); then
+      if [[ "$qemu" != 1 ]]; then
+        echo "Upgrade checks require a disposable Android emulator." >&2
+        return 1
+      fi
+      if user=$(timeout 5 adb shell id -u | tr -d '\r'); then
+        if [[ "$user" == 0 ]]; then return 0; fi
+        if (( attempt < 5 )); then
+          timeout 10 adb root || echo "adb root disconnected; rechecking the emulator." >&2
+        fi
+      fi
+    fi
+    echo "Waiting for emulator root (attempt $attempt/5)" >&2
+    if (( attempt < 5 )); then sleep 2; fi
+  done
+  echo "Disposable emulator unavailable or adbd did not restart as root." >&2
+  return 1
+}
+prepare_emulator
 adb install -r -g "$1"
 start_legacy
 sleep 15
