@@ -68,7 +68,9 @@ internal sealed class PlayerMenu : Grid
             var x = button.Left;
             if (x + size.Width > ActualWidth - Edge) x = button.Right - size.Width;
             var y = button.Bottom + (button.Height > 0 ? gap : 0);
-            if (y + size.Height > ActualHeight - Edge && button.Top - gap - size.Height >= Edge) y = button.Top - gap - size.Height;
+            // Flip only for buttons. A right click stays at the pointer, clamped to the window in Fill.
+            if (button.Height > 0 && y + size.Height > ActualHeight - Edge && button.Top - gap - size.Height >= Edge)
+                y = button.Top - gap - size.Height;
             return new Point(x, y);
         }, keyboard);
     }

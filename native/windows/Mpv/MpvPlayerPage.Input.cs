@@ -112,7 +112,7 @@ internal sealed partial class MpvPlayerPage
             if (!repeat) Back();
             return true;
         }
-        if (_panel is { } panel && panel.Key(key)) return true;
+        if (_panel is { } panel && panel.Key(key, repeat)) return true;
         bool shift = Down(VirtualKey.Shift), control = Down(VirtualKey.Control);
         if (key is VirtualKey.Left or VirtualKey.Right && (control || shift))
         {

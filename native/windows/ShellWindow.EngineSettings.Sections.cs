@@ -24,12 +24,12 @@ internal sealed partial class ShellWindow
         private void BuildPlayback()
         {
             var o = Options;
-            Toggle("播放预加载", o.Preload, v => o.Preload = v, "在详情页停留时提前准备播放信息并预热视频；剧集看到 85% 时预加载下一集。会多用少量流量");
-            if (o.Preload) Pick("起播预热量（按下播放前提前读取的数据：片头、续播位置、片尾索引）", PlaybackOptions.WarmChoices.Select(m => (m, $"{m} MB")).ToList(), o.WarmMb, v => o.WarmMb = v);
+            Toggle("播放预加载", o.Preload, v => o.Preload = v, "在详情页停留时提前准备播放信息并预热视频；剧集看到 85% 时预加载下一集。会多用少量流量", 16);
+            if (o.Preload) Pick("起播预热量（按下播放前提前读取的数据：片头、续播位置、片尾索引）", PlaybackOptions.WarmChoices.Select(m => (m, $"{m} MB")).ToList(), o.WarmMb, v => o.WarmMb = v, 20);
             Pick("播放缓冲上限（边播边预读的最大数据量；超过 256 MB 时写入磁盘缓存，不占内存）",
-                PlaybackOptions.BufferChoices.Select(m => (m, m >= 1024 ? $"{m / 1024} GB" : $"{m} MB")).ToList(), o.BufferMb, v => o.BufferMb = v, 16);
+                PlaybackOptions.BufferChoices.Select(m => (m, m >= 1024 ? $"{m / 1024} GB" : $"{m} MB")).ToList(), o.BufferMb, v => o.BufferMb = v, 20);
             Pick("资源排序（一部片有多个版本时默认选哪个；播放失败自动换源也按这个顺序。这部剧上次用的服务器始终排最前）",
-                [(SourceOrder.Quality, "画质优先"), (SourceOrder.Speed, "速度优先"), (SourceOrder.Server, "指定服务器优先")], o.Order, v => o.Order = v);
+                [(SourceOrder.Quality, "画质优先"), (SourceOrder.Speed, "速度优先"), (SourceOrder.Server, "指定服务器优先")], o.Order, v => o.Order = v, 20);
             if (o.Order == SourceOrder.Server)
             {
                 var servers = Engine.VisibleServers();
@@ -38,10 +38,10 @@ internal sealed partial class ShellWindow
             }
             Pick("默认字幕（片子里有这种语言时起播自动选上，内封字幕优先；没有就沿用片源默认的字幕）",
                 [(SubtitleDefault.Auto, "跟随片源"), (SubtitleDefault.ZhHans, "简体中文"), (SubtitleDefault.ZhHant, "繁体中文"), (SubtitleDefault.En, "英文"), (SubtitleDefault.Off, "不显示")],
-                o.Subtitle, v => o.Subtitle = v);
-            Toggle("连续自动播放 3 集后询问「还在观看吗？」", o.AskStillWatching, v => o.AskStillWatching = v, "中间没有任何按键 / 点击时暂停并询问，避免睡着了一直播下去");
-            Pick("快进 / 快退步长（播放时按左右键跳过的秒数）", PlaybackOptions.SeekChoices.Select(s => (s, $"{s} 秒")).ToList(), o.SeekSeconds, v => o.SeekSeconds = v);
-            Toggle("关闭播放器后清除播放缓存", o.ClearCacheOnExit, v => o.ClearCacheOnExit = v, "退出播放时删除磁盘缓存文件（连播下一集时保留）");
+                o.Subtitle, v => o.Subtitle = v, 20);
+            Toggle("连续自动播放 3 集后询问「还在观看吗？」", o.AskStillWatching, v => o.AskStillWatching = v, "中间没有任何按键 / 点击时暂停并询问，避免睡着了一直播下去", 20);
+            Pick("快进 / 快退步长（播放时每按一次左、右方向键后退或前进的秒数）", PlaybackOptions.SeekChoices.Select(s => (s, $"{s} 秒")).ToList(), o.SeekSeconds, v => o.SeekSeconds = v, 20);
+            Toggle("关闭播放器后清除播放缓存", o.ClearCacheOnExit, v => o.ClearCacheOnExit = v, "退出播放时删除磁盘缓存文件（连播下一集时保留）", 20);
             if (_cacheSize is null) _ = Measure();
             Entry("立即清除播放缓存", _cacheSize is { } size ? $"当前占用 {PlayerRules.FileSize(size)}" : "删除磁盘缓存文件", null, () => Do(async () =>
             {

@@ -17,7 +17,7 @@ namespace Viora.WinUI;
 internal sealed partial class ShellWindow
 {
     private sealed class NavigationRow(ShellPage page, Button button, TextBlock label, StackPanel content,
-        Grid iconSlot, ShapePath icon, Viewbox glyph, ScaleTransform scale)
+        Grid iconSlot, ShapePath icon, ShapePath activeIcon, Viewbox glyph, ScaleTransform scale)
     {
         internal ShellPage Page { get; } = page;
         internal Button Button { get; } = button;
@@ -25,30 +25,24 @@ internal sealed partial class ShellWindow
         internal StackPanel Content { get; } = content;
         internal Grid IconSlot { get; } = iconSlot;
         internal ShapePath Icon { get; } = icon;
+        internal ShapePath ActiveIcon { get; } = activeIcon;
         internal Viewbox Glyph { get; } = glyph;
         internal ScaleTransform Scale { get; } = scale;
     }
 
     private static readonly SolidColorBrush ChromeBackground = Brush(ShellLayout.Background);
     private static readonly SolidColorBrush ChromeGlass = Brush(ShellLayout.Glass);
-    // The Flutter glass has a white highlight within the top 2% of the rail.
-    // Combine that highlight and base tint in a single static, blur-free brush.
-    private static readonly LinearGradientBrush CollapsedRailGlass = new()
+    // Shared in-app acrylic keeps the artwork behind small controls out of focus.
+    // Windows uses the solid fallback when transparency is disabled.
+    private static AcrylicBrush Frosted(uint tint, double opacity, uint fallback) => new()
     {
-        StartPoint = new Windows.Foundation.Point(.5, 0), EndPoint = new Windows.Foundation.Point(.5, 1),
-        GradientStops = new GradientStopCollection
-        {
-            new() { Color = Argb(0x31FFFFFF), Offset = 0 },
-            new() { Color = Argb(ShellLayout.Glass), Offset = .02 },
-            new() { Color = Argb(ShellLayout.Glass), Offset = 1 },
-        },
+        TintColor = Argb(tint), TintOpacity = opacity, TintLuminosityOpacity = 0.2,
+        FallbackColor = Argb(fallback),
     };
+    internal static readonly AcrylicBrush ControlGlass = Frosted(0xFF33363F, 0.24, 0xFF25272E);
+    private static readonly AcrylicBrush SearchActiveGlass = Frosted(0xFF737886, 0.36, 0xFF3A3C42);
+    private static readonly AcrylicBrush RailOpen = Frosted(ShellLayout.RailOpen | 0xFF000000, 0.32, 0xFF1C1E25);
     private static readonly SolidColorBrush ChromeBorder = Brush(ShellLayout.GlassBorder);
-    /// <summary>Frosted: the open rail lies over the page.</summary>
-    private static readonly AcrylicBrush RailOpen = new()
-    {
-        TintColor = Brush(ShellLayout.RailOpen | 0xFF000000).Color, TintOpacity = 0.32, TintLuminosityOpacity = 0.2, FallbackColor = Brush(0xE61C1E25).Color,
-    };
     private static readonly SolidColorBrush RailSelected = Brush(ShellLayout.RailSelected);
     private static readonly SolidColorBrush RailIdleInk = Brush(ShellLayout.RailIdleInk);
     private static readonly SolidColorBrush RailFocusInk = Brush(ShellLayout.RailFocusInk);
@@ -86,7 +80,7 @@ internal sealed partial class ShellWindow
     private readonly Button _search = new();
     private readonly SymbolIcon _searchIcon = new(Symbol.Find);
     private readonly Viewbox _searchGlyph = new();
-    private bool _searchHovered, _railHighlightAllowed;
+    private bool _searchHovered, _glassAllowed;
     private ThemeSettings? _chromeThemeSettings;
 
     private static Color Argb(uint value) => Color.FromArgb((byte)(value >> 24),
@@ -151,8 +145,12 @@ internal sealed partial class ShellWindow
         _clock.FontFamily = BodyFont;
         _clock.FontWeight = new() { Weight = 600 };
         Microsoft.UI.Xaml.Documents.Typography.SetNumeralAlignment(_clock, FontNumeralAlignment.Tabular);
+#if VIORA_ENGINE
+        _clockPill.Child = new StackPanel { Orientation = Orientation.Horizontal, Children = { _statusDot, _clock } };
+        _clockPill.Loaded += WatchServerStatus;
+#else
         _clockPill.Child = _clock;
-        _clockPill.Background = ChromeGlass;
+#endif
         _clockPill.BorderBrush = ChromeBorder;
         _search.Style = style;
         _search.HorizontalContentAlignment = HorizontalAlignment.Center;
@@ -176,9 +174,11 @@ internal sealed partial class ShellWindow
     {
         var label = new TextBlock { Text = ShellLayout.Label(page), VerticalAlignment = VerticalAlignment.Center };
         var row = new StackPanel { Orientation = Orientation.Horizontal };
-        // Released Flutter chooses its glyph by page, not by selection/focus.
-        var template = (DataTemplate)Application.Current.Resources[$"VioraRail{page}"];
-        var icon = (ShapePath)template.LoadContent();
+        // Selection chooses the filled glyph. Keyboard focus only changes its ink.
+        ShapePath LoadIcon(string suffix) =>
+            (ShapePath)((DataTemplate)Application.Current.Resources[$"VioraRail{page}{suffix}"]).LoadContent();
+        var icon = LoadIcon("");
+        var activeIcon = page == ShellPage.History ? icon : LoadIcon("Active");
         var glyph = new Viewbox { Child = icon, HorizontalAlignment = HorizontalAlignment.Center };
         var iconSlot = new Grid();
         iconSlot.Children.Add(glyph);
@@ -192,7 +192,7 @@ internal sealed partial class ShellWindow
             VerticalContentAlignment = VerticalAlignment.Center,
             RenderTransformOrigin = new Windows.Foundation.Point(0, .5), RenderTransform = scale,
         };
-        var nav = new NavigationRow(page, button, label, row, iconSlot, icon, glyph, scale);
+        var nav = new NavigationRow(page, button, label, row, iconSlot, icon, activeIcon, glyph, scale);
         AutomationProperties.SetName(button, label.Text);
         button.Click += (_, _) => SelectPage(page);
         parent.Children.Add(button);
@@ -205,7 +205,7 @@ internal sealed partial class ShellWindow
         try
         {
             var theme = ThemeSettings.CreateForWindowId(AppWindow.Id);
-            _railHighlightAllowed = !theme.HighContrast;
+            _glassAllowed = !theme.HighContrast;
             _chromeThemeSettings = theme;
             theme.Changed += OnRailContrastChanged;
             Closed += (_, _) =>
@@ -217,7 +217,7 @@ internal sealed partial class ShellWindow
         catch (COMException)
         {
             // Do not introduce a decorative effect when contrast cannot be read.
-            _railHighlightAllowed = false;
+            _glassAllowed = false;
         }
         Layout();
     }
@@ -228,8 +228,8 @@ internal sealed partial class ShellWindow
         {
             if (_exiting || _chromeThemeSettings is not { } theme) return;
             bool allowed = !theme.HighContrast;
-            if (_railHighlightAllowed == allowed) return;
-            _railHighlightAllowed = allowed;
+            if (_glassAllowed == allowed) return;
+            _glassAllowed = allowed;
             Layout();
         });
     }
@@ -248,7 +248,7 @@ internal sealed partial class ShellWindow
             ShellLayout.RailHorizontalPadding * s, ShellLayout.RailVerticalPadding * s);
         _rail.CornerRadius = new CornerRadius(ShellLayout.RailRadius * s);
         _rail.BorderThickness = new Thickness(s);
-        _rail.Background = expanded ? RailOpen : _railHighlightAllowed ? CollapsedRailGlass : ChromeGlass;
+        _rail.Background = !_glassAllowed ? ChromeGlass : expanded ? RailOpen : ControlGlass;
         _railShade.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
 
         _pages.Spacing = ShellLayout.RailRowGap * s;
@@ -278,6 +278,11 @@ internal sealed partial class ShellWindow
 
         _top.Margin = new Thickness(0, ShellLayout.SafeTop * s, ShellLayout.SafeRight * s, 0);
         _top.Spacing = ShellLayout.StatusGap * s;
+#if VIORA_ENGINE
+        _statusDot.Width = _statusDot.Height = 10 * s;
+        _statusDot.Margin = new Thickness(0, 0, 12 * s, 0);
+#endif
+        _clockPill.Background = _glassAllowed ? ControlGlass : ChromeGlass;
         _clockPill.Padding = new Thickness(ShellLayout.ClockHorizontalPadding * s, ShellLayout.ClockVerticalPadding * s,
             ShellLayout.ClockHorizontalPadding * s, ShellLayout.ClockVerticalPadding * s);
         _clockPill.CornerRadius = new CornerRadius(ShellLayout.Search * s / 2);
@@ -295,7 +300,9 @@ internal sealed partial class ShellWindow
         bool active = nav.Page == _selected;
         bool focused = nav.Button.FocusState != FocusState.Unfocused;
         nav.Button.Background = focused ? White : active ? RailSelected : Neutral;
-        nav.Label.Foreground = nav.Icon.Fill = focused ? RailFocusInk : active ? White : RailIdleInk;
+        var icon = active ? nav.ActiveIcon : nav.Icon;
+        if (nav.Glyph.Child != icon) nav.Glyph.Child = icon;
+        nav.Label.Foreground = icon.Fill = focused ? RailFocusInk : active ? White : RailIdleInk;
         nav.Label.FontFamily = active ? ChromeBold : BodyFont;
         nav.Scale.ScaleX = nav.Scale.ScaleY = focused ? ShellLayout.RailFocusScale : 1;
     }
@@ -303,7 +310,9 @@ internal sealed partial class ShellWindow
     private void PaintSearch()
     {
         bool active = _selected == ShellPage.Search, lit = _searchHovered || _search.FocusState != FocusState.Unfocused;
-        _search.Background = lit ? White : active ? SearchSelected : SearchIdle;
+        _search.Background = lit ? White : _glassAllowed
+            ? active ? SearchActiveGlass : ControlGlass
+            : active ? SearchSelected : SearchIdle;
         _searchIcon.Foreground = lit ? ChromeBackground : active ? White : SearchIdleInk;
     }
 }

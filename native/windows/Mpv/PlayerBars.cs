@@ -249,15 +249,32 @@ internal sealed class PlayerAdjuster : Grid
     private readonly PlayerSlider _slider;
     private readonly TextBlock _text = PlayerUi.Text(28, bold: true, tabular: true);
     private readonly Border _glass;
+    private readonly Border? _subtitlePreview;
+    private readonly double _subtitleScale;
     private double _value;
 
-    public PlayerAdjuster(AdjustSpec spec, double value, Action<double> changed, Action<double> done)
+    public PlayerAdjuster(AdjustSpec spec, double value, Action<double> changed, Action<double> done, double subtitleScale)
     {
         _spec = spec;
         _changed = changed;
         _done = done;
         _value = spec.Snap(value);
         Background = PlayerUi.Brush(0);
+        if (spec == AdjustSpec.SubtitleLift)
+        {
+            _subtitleScale = subtitleScale;
+            var sample = PlayerUi.Text(32, color: 0xE6FFFFFF);
+            sample.Text = "字幕显示在这里";
+            sample.HorizontalAlignment = HorizontalAlignment.Center;
+            _subtitlePreview = new Border
+            {
+                IsHitTestVisible = false, VerticalAlignment = VerticalAlignment.Bottom, Child = sample,
+                Background = PlayerUi.Brush(0x335B8CFF), BorderBrush = PlayerUi.Brush(0xCC8FB0FF),
+                BorderThickness = new Thickness(2), CornerRadius = new CornerRadius(14),
+            };
+            Children.Add(_subtitlePreview);
+            SizeChanged += (_, _) => PlaceSubtitlePreview();
+        }
         double F(double v) => (v - spec.Min) / (spec.Max - spec.Min);
         _slider = new PlayerSlider(520, 44, 6, 22, spec.Min < 0 ? F(0) : 0);
         _slider.Moved += f => Set(spec.Min + f * (spec.Max - spec.Min));
@@ -304,6 +321,19 @@ internal sealed class PlayerAdjuster : Grid
 
     private void Place() => _glass.Margin = new Thickness(0, Math.Max(0, (ActualHeight - _glass.ActualHeight) * 0.19), 0, 0);
 
+    // Keep two lines visible even between cues or when no subtitle track is selected.
+    private void PlaceSubtitlePreview()
+    {
+        if (_subtitlePreview?.Child is not TextBlock sample || ActualWidth <= 0 || ActualHeight <= 0) return;
+        var scale = Math.Sqrt(Math.Min(1, ActualWidth * ActualHeight / (1920 * 1080)));
+        var font = 32 * scale * _subtitleScale;
+        var height = Math.Min(ActualHeight, font * 3.2);
+        var bottom = Math.Clamp(24 * scale + ActualHeight * _value / 100 - font * 0.3, 0, ActualHeight - height);
+        sample.FontSize = font;
+        _subtitlePreview.Height = height;
+        _subtitlePreview.Margin = new Thickness(ActualWidth * 0.12, 0, ActualWidth * 0.12, bottom);
+    }
+
     private void Set(double v)
     {
         v = _spec.Snap(v);
@@ -317,6 +347,7 @@ internal sealed class PlayerAdjuster : Grid
     {
         _text.Text = _spec.Format(_value);
         _slider.Show((_value - _spec.Min) / (_spec.Max - _spec.Min), 0xFF5B8CFF, 0xFFFFFFFF);
+        PlaceSubtitlePreview();
     }
 
     public void Finish() => _done(_value);

@@ -564,9 +564,12 @@ internal sealed partial class EngineTrialSession
     }
 
     /// <summary>The servers on the rail, in the order they were put there; those kids mode hides are left out.</summary>
-    public ServerRecord[] PinnedServers()
+    public ServerRecord[] PinnedServers() => PinnedServers(out _);
+
+    // The shell's status light and pinned rows share one store read and the same parental filter.
+    public ServerRecord[] PinnedServers(out ServerRecord[] visible)
     {
-        var servers = VisibleServers();
+        var servers = visible = VisibleServers();
         return PinnedIds().Select(id => servers.FirstOrDefault(s => s.Id == id)).OfType<ServerRecord>().ToArray();
     }
 

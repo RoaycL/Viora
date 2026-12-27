@@ -185,7 +185,7 @@ internal sealed partial class ShellWindow
                 SetColumn(url.View, 1);
                 row.Children.Add(name.View);
                 row.Children.Add(url.View);
-                var stops = name.Stops.Concat(url.Stops).Select((s, n) => ($"{n}", s)).ToList();
+                List<(string Key, Control Target)> stops = [("name", name.Input), ("url", url.Input)];
                 if (i > 0)
                 {
                     var mine = _lines[i];
@@ -196,7 +196,9 @@ internal sealed partial class ShellWindow
                     stops.Add(("remove", remove));
                 }
                 if (i >= _lineRows.Children.Count) _lineRows.Children.Add(new StackPanel());
-                Set((StackPanel)_lineRows.Children[i], Placed($"line{i}", row, stops));
+                var line = Placed($"line{i}", row, stops);
+                if (i == 0 && !Editing) line.Remembered = "url";
+                Set((StackPanel)_lineRows.Children[i], line);
             }
             Explain();
         }

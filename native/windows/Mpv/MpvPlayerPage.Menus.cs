@@ -494,7 +494,7 @@ internal sealed partial class MpvPlayerPage
             done(v);
             Focus(FocusState.Programmatic);
             PlaceSkip();
-        });
+        }, _prefs.SubtitleScale);
         _design.Children.Add(_adjuster);
         PlaceSkip();
     }

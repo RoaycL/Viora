@@ -7,11 +7,16 @@ the transparent canvas path was omitted, command spacing normalized, and a
 24×24 WinUI Path viewport specified. No raster image or icon font is bundled.
 
   Icons.home_rounded: src/action/home/materialiconsround/24px.svg
+  Icons.home_outlined: src/action/home/materialiconsoutlined/24px.svg
   Icons.dns_rounded: src/action/dns/materialiconsround/24px.svg
+  Icons.dns_outlined: src/action/dns/materialiconsoutlined/24px.svg
   Icons.favorite_border_rounded: src/action/favorite_border/materialiconsround/24px.svg
+  Icons.favorite_rounded: src/action/favorite/materialiconsround/24px.svg
   Icons.history_rounded: src/action/history/materialiconsround/24px.svg
   Icons.download_rounded: src/file/download/materialiconsround/24px.svg
+  Icons.download_outlined: src/file/download/materialiconsoutlined/24px.svg
   Icons.settings_outlined: src/action/settings/materialiconsoutlined/24px.svg
+  Icons.settings_rounded: src/action/settings/materialiconsround/24px.svg
 
 The unmodified upstream Apache 2.0 license text follows.
 

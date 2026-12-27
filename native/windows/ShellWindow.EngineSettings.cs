@@ -83,10 +83,27 @@ internal sealed partial class ShellWindow
             shell = window;
             Column.Padding = new Thickness(Inset);
             var left = ShellLayout.ContentLeft + CategoryWidth + Gap;
-            Scroll.Margin = new Thickness(left, ShellLayout.PageTop + 1, ShellLayout.SafeRight, PlayerUi.SafeV + 1);
+            Scroll.Margin = new Thickness(left + 1, ShellLayout.PageTop + 1, ShellLayout.SafeRight + 1, PlayerUi.SafeV + 1);
+            // Under inserts at the back. Keep the thin top highlight above the panel, outside the scroller.
+            Under(new Border
+            {
+                Margin = new Thickness(left + 24, ShellLayout.PageTop, ShellLayout.SafeRight + 24, 0),
+                VerticalAlignment = VerticalAlignment.Top, Height = 1, IsHitTestVisible = false,
+                Background = new LinearGradientBrush
+                {
+                    StartPoint = new(0, 0), EndPoint = new(1, 0),
+                    GradientStops =
+                    {
+                        new GradientStop { Offset = 0, Color = PlayerUi.Argb(0x00FFFFFF) },
+                        new GradientStop { Offset = .5, Color = PlayerUi.Argb(0x1FFFFFFF) },
+                        new GradientStop { Offset = 1, Color = PlayerUi.Argb(0x00FFFFFF) },
+                    },
+                },
+            });
             Under(new Border
             {
                 Margin = new Thickness(left, ShellLayout.PageTop, ShellLayout.SafeRight, PlayerUi.SafeV), CornerRadius = new CornerRadius(24),
+                BackgroundSizing = BackgroundSizing.OuterBorderEdge,
                 Background = PlayerUi.Brush(0x0DFFFFFF), BorderBrush = PlayerUi.Brush(0x12FFFFFF), BorderThickness = new Thickness(1),
             });
             var heading = Words("设置", 40, bold: true);
@@ -191,16 +208,11 @@ internal sealed partial class ShellWindow
             var ink = PlayerUi.Brush(chosen ? 0xFFFFFFFF : PlayerUi.TextSecondary);
             var label = Words(name, 19, chosen ? 0xFFFFFFFF : PlayerUi.TextSecondary, bold: chosen);
             label.VerticalAlignment = VerticalAlignment.Center;
-            var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 14, Children = { PlayerIcons.Create(icon, 21, ink), label } };
-            if (chosen) line.Children.Insert(0, new Border { Width = 3, Height = 20, CornerRadius = new CornerRadius(2), Background = PlayerUi.Brush(Accent), VerticalAlignment = VerticalAlignment.Center });
+            var marker = new Border { Width = 3, Height = 20, CornerRadius = new CornerRadius(2), Background = PlayerUi.Brush(Accent), Opacity = chosen ? 1 : 0, VerticalAlignment = VerticalAlignment.Center };
+            var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 14, Children = { marker, PlayerIcons.Create(icon, 21, ink), label } };
             var face = new Border { Height = 48, CornerRadius = new CornerRadius(10), Padding = new Thickness(16, 0, 16, 0), Child = line };
             button.Content = face;
-            Watch(button, on =>
-            {
-                face.Background = PlayerUi.Brush(chosen ? 0x14FFFFFFu : on ? 0x0AFFFFFFu : 0);
-                face.BorderBrush = PlayerUi.Brush(button.FocusState == FocusState.Keyboard ? 0xFFFFFFFFu : 0);
-                face.BorderThickness = new Thickness(button.FocusState == FocusState.Keyboard ? 2 : 0);
-            });
+            Watch(button, on => face.Background = PlayerUi.Brush(chosen ? 0x14FFFFFFu : on ? 0x0AFFFFFFu : 0));
             // The keys show a category as they pass it.
             button.GotFocus += (_, _) => { if (button.FocusState == FocusState.Keyboard && index != _category) Choose(index, FocusState.Keyboard); };
             button.Click += (_, _) => { if (index != _category) Choose(index, FocusState.Programmatic); };

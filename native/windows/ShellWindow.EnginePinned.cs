@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -21,6 +22,7 @@ internal sealed partial class ShellWindow
     private sealed record Pinned(string Id, Button Button, StackPanel Content, Grid Slot, FrameworkElement Logo, Viewbox Glyph, TextBlock Label, Viewbox Remove, ScaleTransform Scale);
 
     private readonly StackPanel _pinColumn = new();
+    private readonly Microsoft.UI.Xaml.Shapes.Ellipse _statusDot = new() { Visibility = Visibility.Collapsed, VerticalAlignment = VerticalAlignment.Center };
     private readonly Border _pinRule = new() { HorizontalAlignment = HorizontalAlignment.Left };
     private readonly List<Pinned> _pins = [];
     private string _pinsShown = "";
@@ -48,10 +50,54 @@ internal sealed partial class ShellWindow
         return all;
     }
 
+    // Probes, server edits and parental controls already signal a change. Imports may
+    // signal from a worker. Coalesce notifications before reading the latest snapshot.
+    private void WatchServerStatus(object sender, RoutedEventArgs args)
+    {
+        _clockPill.Loaded -= WatchServerStatus;
+        var engine = Engine;
+        var queue = DispatcherQueue;
+        int pending = 0;
+        void Refresh()
+        {
+            if (Interlocked.Exchange(ref pending, 1) != 0) return;
+            if (!queue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                Interlocked.Exchange(ref pending, 0);
+                if (_exiting) return;
+                try { PaintServerStatus(engine.VisibleServers()); }
+                catch (EngineException e)
+                {
+                    PaintServerStatus([]);
+                    AppLog.Write($"operation=serverStatus stage=read outcome=failed errorCode={e.GetType().Name}");
+                }
+            })) Interlocked.Exchange(ref pending, 0);
+        }
+        engine.Settings.Changed += Refresh;
+        engine.ServersImported += Refresh;
+        Closed += (_, _) =>
+        {
+            engine.Settings.Changed -= Refresh;
+            engine.ServersImported -= Refresh;
+        };
+    }
+
+    private void PaintServerStatus(ServerRecord[] visible)
+    {
+        var online = visible.Count(server => server.Lines.Any(line => line.LatencyMs is not null));
+        var label = visible.Length == 0 ? "" : $"{online} / {visible.Length} 台服务器在线";
+        if (AutomationProperties.GetName(_clockPill) == label) return;
+        AutomationProperties.SetName(_clockPill, label);
+        ToolTipService.SetToolTip(_clockPill, visible.Length == 0 ? null : label);
+        _statusDot.Visibility = visible.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        _statusDot.Fill = Brush(online == visible.Length ? PlayerUi.Ok : online == 0 ? 0xFFFF6B6Bu : PlayerUi.Warn);
+    }
+
     /// <summary>Reads the list again; the rows are built anew only when something about them changed.</summary>
     private void RefreshPins()
     {
-        var servers = Engine.PinnedServers();
+        var servers = Engine.PinnedServers(out var visible);
+        PaintServerStatus(visible);
         if (servers.Length == 0) _pinEditing = false;
         var shown = $"{_pinEditing}|" + string.Join("|", servers.Select(s => $"{s.Id}/{s.Kind}/{EngineTrialSession.NameOf(s)}"));
         if (shown == _pinsShown) return;

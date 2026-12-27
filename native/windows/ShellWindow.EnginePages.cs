@@ -813,6 +813,12 @@ internal sealed partial class ShellWindow
             void Typed()
             {
                 var text = _box.Text.Trim();
+                if (text.Length == 0 && _searched.Length > 0)
+                {
+                    ++_turn; // Ignore any remaining results from the cleared search.
+                    (_searched, _busy, _kind, _found) = ("", false, 0, []);
+                    Idle();
+                }
                 clear.Visibility = _box.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
                 goFace.Background = PlayerUi.Brush(text.Length > 0 ? 0xE6FFFFFFu : 0x14FFFFFFu);
                 goText.Foreground = PlayerUi.Brush(text.Length > 0 ? PlayerUi.Ink : Muted);

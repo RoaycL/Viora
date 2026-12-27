@@ -556,7 +556,7 @@ internal abstract class EngineRowsPage : Grid
         button.Content = pill;
         Watch(button, on =>
         {
-            pill.Background = PlayerUi.Brush(!on ? 0x1FFFFFFFu : run is null ? 0x33FFFFFFu : 0xFFFFFFFFu);
+            pill.Background = on ? PlayerUi.Brush(run is null ? 0x33FFFFFFu : 0xFFFFFFFFu) : ShellWindow.ControlGlass;
             pill.BorderBrush = PlayerUi.Brush(on ? 0xFFFFFFFFu : 0x2EFFFFFFu);
             var ink = PlayerUi.Brush(run is null ? PlayerUi.TextTertiary : on ? PlayerUi.Ink : 0xFFFFFFFF);
             words.Foreground = ink;
@@ -575,7 +575,7 @@ internal abstract class EngineRowsPage : Grid
         button.Content = disc;
         Watch(button, on =>
         {
-            disc.Background = PlayerUi.Brush(on ? 0xFFFFFFFFu : 0x1FFFFFFFu);
+            disc.Background = on ? PlayerUi.Brush(0xFFFFFFFFu) : ShellWindow.ControlGlass;
             disc.BorderBrush = PlayerUi.Brush(on ? 0xFFFFFFFFu : 0x2EFFFFFFu);
             disc.Child = PlayerIcons.Create(icon, 28, PlayerUi.Brush(on ? PlayerUi.Ink : 0xFFFFFFFF));
         });

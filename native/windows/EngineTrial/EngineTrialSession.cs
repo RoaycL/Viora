@@ -682,6 +682,9 @@ internal sealed partial class EngineTrialSession : IDisposable
         public void Changed() => changed();
     }
 
+    // LAN, file and WebDAV imports bypass local edits. Refresh the shell without queuing another sync.
+    public event Action? ServersImported;
+
     private sealed class Host(EngineTrialSession session) : SyncHost
     {
         public string Payload() => Payload(Enum.GetValues<SyncSection>());
@@ -708,6 +711,7 @@ internal sealed partial class EngineTrialSession : IDisposable
             }
             foreach (var (key, value) in applied.Secrets)
                 session._secrets.Put(key.StartsWith("server.", StringComparison.Ordinal) ? Pw + key["server.".Length..] : key, value);
+            if (applied.Servers is not null) session.ServersImported?.Invoke();
             return applied.Summary.Length > 0 ? applied.Summary : "没有变化";
         }
     }

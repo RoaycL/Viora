@@ -25,6 +25,8 @@ internal abstract class PlayerPanel : Grid
     private readonly ScrollViewer _scroll;
     private readonly List<(FrameworkElement View, Action<bool> Paint, Action Pick)> _items = [];
     private int _selected = -1;
+    private Windows.Foundation.Point? _lastPointer;
+    private bool _hover;
 
     protected PlayerPanel(double height, double cardsHeight)
     {
@@ -62,23 +64,39 @@ internal abstract class PlayerPanel : Grid
         _head.Children.Add(small);
     }
 
-    protected void Cards(IReadOnlyList<(FrameworkElement View, Action<bool> Paint, Action Pick)> cards, int entry)
+    protected void Cards(IReadOnlyList<(FrameworkElement View, Action<bool> Paint, Action Pick)> cards, int entry, bool appended = false)
     {
+        // Other servers only append sources to this group. Keep the user's card and scroll position.
+        var keep = appended && _selected >= 0 && _selected < cards.Count;
+        if (!keep) _selected = entry >= 0 && entry < cards.Count ? entry : -1;
+        _hover = false;
         _cards.Children.Clear();
         _items.Clear();
         _items.AddRange(cards);
-        _selected = -1;
         for (int i = 0; i < cards.Count; i++)
         {
             var index = i;
             var (view, paint, pick) = cards[i];
-            paint(false);
-            view.PointerEntered += (_, _) => Select(index, scroll: false);
-            view.PointerExited += (_, _) => { if (_selected == index) Select(-1); };
+            paint(index == _selected);
+            // Scrolling with the keyboard can move cards under a stationary pointer.
+            view.PointerMoved += (_, e) =>
+            {
+                if (_selected < 0) return;
+                var at = e.GetCurrentPoint(this).Position;
+                if (_lastPointer is { } last && last.X == at.X && last.Y == at.Y) return;
+                _lastPointer = at;
+                if (!_hover || _selected != index) Select(index, hover: true);
+            };
+            view.PointerExited += (_, _) =>
+            {
+                if (!_hover || _selected != index) return;
+                _hover = false;
+                paint(false); // Remember the card for the next arrow key.
+            };
             view.Tapped += (_, e) => { e.Handled = true; pick(); };
             _cards.Children.Add(view);
         }
-        if (entry < 0 || entry >= cards.Count) return;
+        if (keep || _selected < 0) return;
         // Opens at the current one, in the middle.
         void Center()
         {
@@ -88,32 +106,32 @@ internal abstract class PlayerPanel : Grid
         }
         if (_scroll.IsLoaded) Center();
         else _scroll.Loaded += (_, _) => Center();
-        _entry = entry;
     }
 
-    private int _entry;
-
-    private void Select(int index, bool scroll = true)
+    private void Select(int index, bool hover = false)
     {
-        if (_selected >= 0 && _selected < _items.Count) _items[_selected].Paint(false);
-        _selected = index;
         if (index < 0 || index >= _items.Count) return;
+        if (_selected >= 0) _items[_selected].Paint(false);
+        _selected = index;
+        _hover = hover;
         _items[index].Paint(true);
-        if (scroll) _items[index].View.StartBringIntoView(new BringIntoViewOptions { HorizontalAlignmentRatio = 0.5 });
+        if (!hover) _items[index].View.StartBringIntoView(new BringIntoViewOptions { HorizontalAlignmentRatio = 0.5 });
     }
 
     /// <summary>The next group (season, resolution) in this direction.</summary>
     protected abstract void NextGroup(int way);
 
-    public bool Key(VirtualKey key)
+    public bool Key(VirtualKey key, bool repeat)
     {
         switch (key)
         {
-            case VirtualKey.Left: Select(_selected < 0 ? _entry : Math.Max(0, _selected - 1)); return true;
-            case VirtualKey.Right: Select(_selected < 0 ? _entry : Math.Min(_items.Count - 1, _selected + 1)); return true;
+            case VirtualKey.Left: if (_selected >= 0) Select(Math.Max(0, _selected - 1)); return true;
+            case VirtualKey.Right: if (_selected >= 0) Select(Math.Min(_items.Count - 1, _selected + 1)); return true;
             case VirtualKey.Up: NextGroup(-1); return true;
             case VirtualKey.Down: NextGroup(1); return true;
-            case VirtualKey.Enter when _selected >= 0 && _selected < _items.Count: _items[_selected].Pick(); return true;
+            case VirtualKey.Enter:
+                if (!repeat && _selected >= 0) _items[_selected].Pick();
+                return true; // Even an empty or loading panel owns Enter.
             default: return false;
         }
     }
@@ -135,8 +153,8 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
     {
         (_server, _source, _options, _pick) = (server, source, known, pick);
         if (more is { IsCompleted: false }) _note = "正在查找各服务器上的资源…";
+        if (more is null || !more.IsCompleted) Show();
         if (more is not null) _ = Add(more);
-        Show();
     }
 
     private async Task Add(Task<IReadOnlyList<PlayerSource>> more)
@@ -148,7 +166,7 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
             _note = null;
         }
         catch (Exception e) when (e is not OutOfMemoryException) { (_note, _failed) = ("查找资源失败", true); }
-        Show();
+        Show(appended: true);
         MpvTrace.Write($"sources: {before} here, {_options.Count - before} more");
     }
 
@@ -156,14 +174,14 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
 
     private string[] Shown() => Groups.Where(g => _options.Any(o => PlayerRules.ResolutionGroup(o.Source) == g)).ToArray();
 
-    private void Show()
+    private void Show(bool appended = false)
     {
         var groups = Shown();
         var current = _options.FirstOrDefault(Current);
-        var group = _group ?? (current is null ? groups.FirstOrDefault() : PlayerRules.ResolutionGroup(current.Source));
+        var group = _group ??= current is null ? groups.FirstOrDefault() : PlayerRules.ResolutionGroup(current.Source);
         Head("播放资源：", groups.Select(g => (g, g == group, (Action)(() => { _group = g; Show(); }))), _note, _failed);
         var options = _options.Where(o => PlayerRules.ResolutionGroup(o.Source) == group).ToList();
-        Cards(options.Select(o => Card(o, Current(o))).ToList(), Math.Max(0, options.FindIndex(Current)));
+        Cards(options.Select(o => Card(o, Current(o))).ToList(), Math.Max(0, options.FindIndex(Current)), appended);
     }
 
     protected override void NextGroup(int way)

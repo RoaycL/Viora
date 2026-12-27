@@ -299,20 +299,28 @@ internal sealed class EngineDetailSurface : EngineRowsPage
                 Drawn = () => SourceCard(o, on),
             };
         }).ToList())));
-        var more = Pill(_open ? "收起媒体信息" : "展开媒体信息", _open ? PlayerIcons.ExpandLess : PlayerIcons.ExpandMore, () => { _open = !_open; Again(); });
+        var more = Pill(_open ? "收起媒体信息" : "展开媒体信息", _open ? PlayerIcons.ExpandLess : PlayerIcons.ExpandMore, () =>
+        {
+            _open = !_open;
+            Again();
+            // The border is already loaded. Wait for its new height, and scroll only on the user's expansion.
+            _info.LayoutUpdated -= ShowInfo;
+            if (_open) _info.LayoutUpdated += ShowInfo;
+        });
         Set("more", Buttons("more", [("more", more)]));
         _info.Visibility = _open ? Visibility.Visible : Visibility.Collapsed;
         _info.Child = _open ? MediaFacts(chosen) : null;
-        if (_open && !_wasOpen) _info.Loaded += ShowInfo;
-        _wasOpen = _open;
     }
 
-    private bool _wasOpen;
-
-    private void ShowInfo(object sender, RoutedEventArgs e)
+    private void ShowInfo(object? sender, object e)
     {
-        _info.Loaded -= ShowInfo;
-        _info.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = Motion });
+        _info.LayoutUpdated -= ShowInfo;
+        if (!_info.IsLoaded || _info.Visibility != Visibility.Visible || Scroll.ViewportHeight <= 0) return;
+        // Column intentionally blocks automatic BringIntoView from focus changes.
+        var top = _info.TransformToVisual(Column).TransformPoint(new Windows.Foundation.Point()).Y;
+        var target = Math.Min(top, top + _info.ActualHeight - Scroll.ViewportHeight);
+        if (target > Scroll.VerticalOffset)
+            Scroll.ChangeView(null, Math.Min(target, Scroll.ScrollableHeight), null, !Motion);
     }
 
     /// <summary>How far away a server is, in ms, if it was measured.</summary>

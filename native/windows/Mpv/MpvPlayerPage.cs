@@ -1390,7 +1390,7 @@ internal sealed partial class MpvPlayerPage : Grid
 #if DEBUG
     internal void ShotShowChrome() => ShowOsd();
 
-    /// <summary>Opens one of the player's views for a screenshot: more, subtitles, sources, info, slider, small or none.</summary>
+    /// <summary>Opens a player view for a screenshot without changing saved settings.</summary>
     internal void ShotOpen(string what)
     {
         _menu.CloseAll();
@@ -1411,6 +1411,7 @@ internal sealed partial class MpvPlayerPage : Grid
                 _seekGlass.Visibility = Visibility.Visible;
                 break;
             case "slider": Adjust(AdjustSpec.SubtitleDelay, 0, _ => { }, _ => { }); break;
+            case "subtitle-position": Adjust(AdjustSpec.SubtitleLift, 15, _ => { }, _ => { }); break;
             case "slider-done": _adjuster?.Finish(); break;
             case "small": ToggleMini(); _miniHover = true; ShowMiniPlaying(); break;
             case "small-done": LeaveMini(); break;

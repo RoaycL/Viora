@@ -5,7 +5,10 @@ using System.Linq;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using uniffi.viora_engine;
 using Viora.WinUI.EngineTrial;
@@ -29,6 +32,20 @@ internal sealed partial class ShellWindow
             var log = Path.Combine(dir, "shots.log");
             Directory.CreateDirectory(dir);
             void Note(string line) => File.AppendAllText(log, $"{DateTime.Now:HH:mm:ss} {line}{Environment.NewLine}");
+            void CheckFocus(string expected)
+            {
+                var current = FocusManager.GetFocusedElement(_root.XamlRoot) as DependencyObject;
+                var name = current is null ? "(none)" : AutomationProperties.GetName(current);
+                Note($"focus: {name} (expected {expected})");
+                if (name != expected) throw new InvalidOperationException($"Expected focus on {expected}, found {name}");
+            }
+            static T? Find<T>(DependencyObject root, Func<T, bool> match) where T : FrameworkElement
+            {
+                if (root is T element && match(element)) return element;
+                for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+                    if (Find(VisualTreeHelper.GetChild(root, i), match) is { } child) return child;
+                return null;
+            }
             void CheckCaption(bool back)
             {
                 if ((_captionBack?.Visibility == Visibility.Visible) != back ||
@@ -89,11 +106,13 @@ internal sealed partial class ShellWindow
                 EditServer(null);
                 await Shot("2d-server-add", 3);
                 CheckCaption(true);
+                CheckFocus("服务器地址");
                 NavigateBack(false);
                 CheckCaption(false);
                 EditServer(record.Id);
                 await Shot("2e-server-edit", 3);
                 CheckCaption(true);
+                CheckFocus("用户名");
                 NavigateBack(false);
                 CheckCaption(false);
                 Go(new ServerPage(this, record.Id), deeper: true);
@@ -114,6 +133,15 @@ internal sealed partial class ShellWindow
                         Note($"detail: {TopDetail?.Describe ?? "none"}");
                         for (var i = 0; i < 2; i++) TopDetail?.View.Navigate(Windows.System.VirtualKey.Down);
                         await Shot("5a-detail-rows", 4);
+                        if (TopDetail?.View is { } detail && Find<Button>(detail, b => AutomationProperties.GetName(b) == "展开媒体信息") is { } more)
+                        {
+                            Invoke(more);
+                            await Shot("5a-detail-info", 2);
+                            if (Find<Button>(detail, b => AutomationProperties.GetName(b) == "收起媒体信息") is not { } less)
+                                throw new InvalidOperationException("Could not expand media information");
+                            Invoke(less);
+                            await Task.Delay(500);
+                        }
                         for (var i = 0; i < 8; i++) TopDetail?.View.Navigate(Windows.System.VirtualKey.Down);
                         await Shot("5a-detail-end", 4);
                         NavigateBack(false);
@@ -130,7 +158,7 @@ internal sealed partial class ShellWindow
                                 mpv.ShotShowChrome();
                                 await Shot("5b-player", 1, mpv);
                                 Note($"player state: {mpv.ShotState}");
-                                foreach (var view in new[] { "more", "subtitles", "sources", "info", "seek", "slider" })
+                                foreach (var view in new[] { "more", "subtitles", "sources", "info", "seek", "slider", "subtitle-position" })
                                 {
                                     mpv.ShotOpen(view);
                                     await Shot($"5b-player-{view}", 2, mpv);
@@ -173,6 +201,14 @@ internal sealed partial class ShellWindow
                 await Shot("8-search-start", 3);
                 (_enginePage as SearchPage)?.Run("the");
                 await Shot("8-search", 8);
+                if (_enginePage is SearchPage search && Find<TextBox>(search, t => t.PlaceholderText == "搜索电影、剧集") is { } box)
+                {
+                    search.Run("a");
+                    box.Text = "";
+                    await Shot("8a-search-cleared", 3);
+                    if (Find<Button>(search, b => AutomationProperties.GetName(b) == "清除最近搜索") is null)
+                        throw new InvalidOperationException("Clearing search did not restore recent searches");
+                }
                 SelectPage(ShellPage.Downloads);
                 await Shot("8b-downloads", 3);
                 SelectPage(ShellPage.Settings);
