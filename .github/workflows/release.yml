@@ -69,6 +69,9 @@ jobs:
 
   native:
     needs: prepare
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/native-engine.yml
     with:
       release_version: ${{ needs.prepare.outputs.display }}

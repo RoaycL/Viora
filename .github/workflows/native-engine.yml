@@ -27,6 +27,11 @@ on:
       - 'native/engine/**'
       - '.github/workflows/native-engine.yml'
   workflow_dispatch:
+    inputs:
+      upgrade_run_id:
+        description: 'Only repeat the Android upgrade with the takeover APKs from this workflow run ID'
+        type: string
+        required: false
   workflow_call:
     inputs:
       release_version:
@@ -42,6 +47,7 @@ concurrency:
 
 jobs:
   engine:
+    if: inputs.upgrade_run_id == ''
     strategy:
       fail-fast: false
       matrix:
@@ -89,6 +95,7 @@ jobs:
         run: native/windows/tests/EngineTrial/run.sh
 
   android-tv:
+    if: inputs.upgrade_run_id == ''
     # Engine inside the TV app: cross-build, JVM test over a loopback server, Debug APK.
     runs-on: ubuntu-24.04
     # Built-in keys, as the stable release builds inject them, so CI screenshots show the
@@ -296,6 +303,10 @@ jobs:
     # package. Failing here means users could not upgrade, or would have to type passwords again.
     # Not the Android TV image: that one has no root, which putting a server in place needs.
     needs: android-tv
+    if: ${{ !cancelled() && (needs.android-tv.result == 'success' || inputs.upgrade_run_id != '') }}
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -306,6 +317,8 @@ jobs:
         with:
           name: viora-tv-takeover-apk
           path: takeover
+          github-token: ${{ inputs.upgrade_run_id && github.token || '' }}
+          run-id: ${{ inputs.upgrade_run_id || github.run_id }}
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -320,7 +333,9 @@ jobs:
           target: default
           arch: x86_64
           cores: 2
-          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader -feature -Vulkan
+          # Use ANGLE as on the arm64 upgrade runner. Direct SwiftShader GLES
+          # intermittently lost the entire emulator after the first native frame.
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swangle
           script: scripts/native/tv-upgrade-check.sh takeover/stable.apk takeover/viora-tv-takeover.apk
       - name: Diagnose emulator exit on the host
         if: failure()
@@ -338,6 +353,7 @@ jobs:
           retention-days: 7
 
   windows-trial:
+    if: inputs.upgrade_run_id == ''
     # Media servers on the engine in the WinUI app: engine DLL + C# bindings compiled
     # into Debug and Release (-p:VioraEngine=true), logic test, and launch checks.
     runs-on: windows-2025
