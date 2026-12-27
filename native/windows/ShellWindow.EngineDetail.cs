@@ -385,9 +385,7 @@ internal sealed partial class ShellWindow
 
         private IReadOnlyList<PlayerSource> Options => Engine.Ranked(_options, _home?.ServerId);
 
-        private static string Key(PlayerSource o) => $"{o.ServerId}/{o.Item.Id}/{o.Source.Id}";
-
-        private PlayerSource? Chosen(IReadOnlyList<PlayerSource> options) => options.FirstOrDefault(o => Key(o) == _chosen) ?? options.FirstOrDefault();
+        private PlayerSource? Chosen(IReadOnlyList<PlayerSource> options) => options.FirstOrDefault(o => o.VersionKey == _chosen) ?? options.FirstOrDefault();
 
         private bool Loading => _pending > 0 || !_copiesKnown || _series && (!EpisodesKnown || !_nextKnown);
 
@@ -409,8 +407,8 @@ internal sealed partial class ShellWindow
         /// <summary>播放预加载: somebody who stays on this page for a moment is likely to press 播放.</summary>
         private async void Warm(PlayerSource? o, long atMs)
         {
-            if (o is null || Loading || _warmed == Key(o)) return;
-            var key = _warmed = Key(o);
+            if (o is null || Loading || _warmed == o.VersionKey) return;
+            var key = _warmed = o.VersionKey;
             await Task.Delay(1_500);
             if (_open && !_busy && _warmed == key) await Engine.Preload(o, atMs);
         }
@@ -501,19 +499,21 @@ internal sealed partial class ShellWindow
                     DownloadState.Done => PlayerIcons.DownloadDone, DownloadState.Downloading or DownloadState.Queued => PlayerIcons.Downloading, _ => PlayerIcons.Download,
                 }, () => Download(chosen), Round: true));
             }
+            ServerItem? library = null;
             if (_home is null && _copies.Count > 0)
             {
-                var copy = _copies.FirstOrDefault(c => c.ServerId == chosen?.ServerId) ?? _copies[0];
-                buttons.Add(new("library", "媒体库详情", PlayerIcons.VideoLibraryOutlined, () => _shell.Open(new EngineDetail(_shell, copy)), Round: true));
+                library = _copies.FirstOrDefault(c => c.ServerId == chosen?.ServerId) ?? _copies[0];
+                buttons.Add(new("library", "媒体库详情", PlayerIcons.VideoLibraryOutlined, () => _shell.Open(new EngineDetail(_shell, library)), Round: true));
             }
-            // Rebuilt only when something changed: the pointer may be on a button.
-            var said = string.Join("|", buttons.Select(b => $"{b.Key} {b.Name} {b.Icon} {b.Run is null}")) + chosen?.Source.Id;
+            // Keep pointer focus unless the buttons or the targets captured by their handlers changed.
+            var said = (string.Join("|", buttons.Select(b => $"{b.Key} {b.Name} {b.Icon} {b.Run is null}")),
+                chosen?.VersionKey, library?.ServerId, library?.Item.Id);
             if (said == _said) return;
             _said = said;
             View.Actions(buttons);
         }
 
-        private string? _said;
+        private (string Labels, string? Version, string? LibraryServer, string? LibraryItem) _said;
 
         private async void Mark(Func<UserData, UserData> change, Func<Task> send, string done)
         {
@@ -628,12 +628,12 @@ internal sealed partial class ShellWindow
             var empty = Engine.LastServer() is null ? "还没有添加服务器"
                 : _series ? _copies.Count == 0 ? "暂未找到资源" : $"暂未找到第 {Place().Season} 季第 {Place().Episode} 集的播放资源" : "暂未找到播放资源";
             var chosen = Chosen(options);
-            var drawn = $"{Loading} {empty} {_target} {(chosen is null ? "" : Key(chosen))}\n{string.Join("\n", options.Select(Key))}";
+            var drawn = $"{Loading} {empty} {_target} {chosen?.VersionKey}\n{string.Join("\n", options.Select(o => o.VersionKey))}";
             if (drawn == _drawnSources) return;
             _drawnSources = drawn;
             View.Sources(options, chosen, Loading, _series ? _target : IsEpisode ? PlayerRules.EpisodeCode(Item!) : null, Loading ? null : empty, o =>
             {
-                _chosen = Key(o);
+                _chosen = o.VersionKey;
                 ShowSources();
                 ShowButtons();
             }, o => Play(o));

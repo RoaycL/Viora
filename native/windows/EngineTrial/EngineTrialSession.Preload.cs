@@ -26,7 +26,7 @@ internal sealed partial class EngineTrialSession
     {
         var options = Options;
         if (!options.Preload || AccountOf(o.ServerId) is not { } account) return;
-        var key = $"{o.ServerId}/{o.Item.Id}/{o.Source.Id}";
+        var key = o.VersionKey;
         var now = DateTime.UtcNow;
         if (_warmed.TryGetValue(key, out var last) && now - last < WarmAgain) return;
         _warmed[key] = now;

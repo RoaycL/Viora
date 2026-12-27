@@ -261,8 +261,6 @@ internal sealed class EngineDetailSurface : EngineRowsPage
 
     private static readonly string[] Groups = ["4K", "1080P", "其他"];
 
-    private static string KeyOf(PlayerSource o) => $"{o.ServerId}/{o.Item.Id}/{o.Source.Id}";
-
     /// <param name="empty">What to say when nothing was found; null hides the whole part.</param>
     public void Sources(IReadOnlyList<PlayerSource> options, PlayerSource? chosen, bool loading, string? caption, string? empty,
         Action<PlayerSource> choose, Action<PlayerSource> play)
@@ -293,8 +291,8 @@ internal sealed class EngineDetailSurface : EngineRowsPage
             () => { _group = g; Again(); }))), gap: 12));
         Set("sources", Cards("sources", new MediaRow("", MediaCardShape.Source, options.Where(o => PlayerRules.ResolutionGroup(o.Source) == group).Select(o =>
         {
-            var on = KeyOf(o) == KeyOf(chosen);
-            return new MediaCard(KeyOf(o), $"{PlayerRules.Resolution(o.Source)} {PlayerRules.Range(o.Source)} {o.ServerName}", () => { if (on) play(o); else choose(o); })
+            var on = o.VersionKey == chosen.VersionKey;
+            return new MediaCard(o.VersionKey, $"{PlayerRules.Resolution(o.Source)} {PlayerRules.Range(o.Source)} {o.ServerName}", () => { if (on) play(o); else choose(o); })
             {
                 Drawn = () => SourceCard(o, on),
             };

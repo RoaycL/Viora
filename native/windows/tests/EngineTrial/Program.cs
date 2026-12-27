@@ -1005,6 +1005,11 @@ try
             new MediaSource("s", "m", "mkv", null, null, bitrate, null, false, null,
                 [new MediaStream(0, null, StreamKind.Video, null, null, null, true, false, width, null, null, null, null, VideoRange.Sdr, null)]));
         PlayerSource[] copies = [Copy("near", 1920, 5), Copy("far", 3840, 9), Copy("mid", 3840, 20)];
+        var mirror = copies[0] with { ServerId = "other" };
+        var nextItem = copies[0] with { Item = film with { Id = "next" } };
+        Check(new[] { copies[0], mirror, nextItem }.Select(o => o.VersionKey).Distinct().Count() == 3
+            && copies[0].VersionKey == (copies[0] with { ServerName = "Renamed" }).VersionKey,
+            "detail actions follow the selected server and item even when source IDs and labels match");
         int? Late(string server) => server switch { "near" => 20, "mid" => 60, _ => 400 };
         string First(SourceOrder order, string? home = null, string? pinned = null, string? used = null) => PlayerRules.Rank(copies, home, order, pinned, used, Late)[0].ServerId;
         Check(First(SourceOrder.Quality) == "mid" && First(SourceOrder.Quality, home: "near") == "near" && First(SourceOrder.Speed, home: "far") == "mid"

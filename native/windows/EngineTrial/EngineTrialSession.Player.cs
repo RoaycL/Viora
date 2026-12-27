@@ -11,7 +11,11 @@ using uniffi.viora_engine;
 namespace Viora.WinUI.EngineTrial;
 
 /// <summary>One version of what is playing, on one server.</summary>
-internal sealed record PlayerSource(string ServerId, string ServerName, ServerKind Kind, MediaItem Item, MediaSource Source);
+internal sealed record PlayerSource(string ServerId, string ServerName, ServerKind Kind, MediaItem Item, MediaSource Source)
+{
+    // A Plex part ID (or an episode's source ID) is local to the server and item.
+    public string VersionKey => $"{Uri.EscapeDataString(ServerId)}/{Uri.EscapeDataString(Item.Id)}/{Uri.EscapeDataString(Source.Id)}";
+}
 
 internal enum DownloadAction { Started, Paused, Resumed, OpenDownloads }
 
