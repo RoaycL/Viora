@@ -1,8 +1,14 @@
 package com.viora.nativeplayer.tv
 
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.junit.After
@@ -143,6 +149,51 @@ class EngineBrowserTest {
         work.coroutineContext[Job]!!.children.toList().forEach { it.join() }
     }
     private fun EngineBrowser.saved() = visibleServers().map { saved(it) to passwordOf(it.id) }
+
+    @Test
+    fun droppingAccountKeepsAnInFlightArgumentAliveButRejectsNewCalls() = runBlocking {
+        browser().use { browser ->
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            val id = browser.serverId!!
+            val account = browser.on(id)
+            val scope = browser.scopeOf(id)
+            account.retainForCall().use { held ->
+                // Force logout at the exact boundary between acquiring the account and
+                // UniFFI lowering it into a separate native call.
+                browser.drop(id)
+                assertNull(browser.accountOf(id))
+                assertEquals(0, browser.store.replayPlayback(id, scope, held))
+                assertEquals(listOf("lib1"), held.libraries().map { it.id })
+            }
+            assertTrue(runCatching { account.retainForCall().close() }.exceptionOrNull() is IllegalStateException)
+        }
+    }
+
+    @Test
+    fun closeLetsCancelledWorkersFinishUsingStoreBeforeRelease() = runBlocking {
+        val browser = browser()
+        val expected = browser.store.deviceId()
+        val release = CompletableDeferred<Unit>()
+        val read = CompletableDeferred<Result<String>>()
+        val worker = browser.work.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                withContext(NonCancellable) {
+                    release.await()
+                    read.complete(runCatching { browser.store.deviceId() })
+                }
+            }
+        }
+        browser.close()
+        release.complete(Unit)
+        withTimeout(5_000) {
+            assertEquals(expected, read.await().getOrThrow())
+            worker.join()
+            browser.work.coroutineContext[Job]!!.join()
+        }
+        assertTrue(browser.store.uniffiIsDestroyed)
+    }
 
     @Test
     fun restartSignsInWithTheSavedSessionThenThePassword() = runBlocking {

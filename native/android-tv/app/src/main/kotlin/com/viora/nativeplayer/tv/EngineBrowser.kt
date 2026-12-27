@@ -2,6 +2,7 @@ package com.viora.nativeplayer.tv
 
 import uniffi.viora_engine.ClientIdentity
 import uniffi.viora_engine.EngineException
+import uniffi.viora_engine.FfiConverterTypeServerAccount
 import uniffi.viora_engine.ItemKind
 import uniffi.viora_engine.MediaLibrary
 import uniffi.viora_engine.MediaItem
@@ -24,6 +25,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
@@ -92,6 +94,12 @@ import uniffi.viora_engine.danmakuChoice
 import uniffi.viora_engine.danmakuNormalizeServer
 import uniffi.viora_engine.danmakuResolve
 import uniffi.viora_engine.danmakuTarget
+
+// UniFFI guards the receiver against concurrent close(), but lowers object arguments
+// by cloning their raw handles. Own a separate reference before passing an account
+// as an argument so a logout cannot free it between the ownership check and the call.
+internal fun ServerAccount.retainForCall(): ServerAccount =
+    callWithHandle(FfiConverterTypeServerAccount::lift)
 
 /**
  * The TV app's media-server side, on the Rust engine: sign in, browse, play, sync.
@@ -407,8 +415,10 @@ internal class EngineBrowser(
         work.launch {
             try {
                 val scope = scopeOf(id)
-                if (accountOf(id) !== next.account) return@launch
-                val count = store.replayPlayback(id, scope, next.account)
+                val count = next.account.retainForCall().use { held ->
+                    if (accountOf(id) !== next.account) return@launch
+                    store.replayPlayback(id, scope, held)
+                }
                 if (count > 0) AppLog.write("operation=playback_replay outcome=ok count=$count")
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -566,7 +576,10 @@ internal class EngineBrowser(
         if (!force && id in indexed) return
         // Every known server stays bound, so one server's sync keeps the others' indexes.
         store.bindIndexAccounts(scopes)
-        val result = syncIndex(store, account, id, scope, force)
+        val result = account.retainForCall().use { held ->
+            requireOwner(id, scope, account)
+            syncIndex(store, held, id, scope, force)
+        }
         if (!result.written || account !== accountOf(id) || scope != scopeOf(id)) {
             throw FormException("账号已变更或已有新的同步请求，本次索引未生效")
         }
@@ -793,8 +806,10 @@ internal class EngineBrowser(
         val account = if (playback.offline) null else accountOf(playback.serverId).also {
             requireOwner(playback.serverId, playback.accountScope, it)
         }
-        return store.openPlayback(playback.serverId, playback.accountScope, account, playback.source,
-            playback.playSessionId, playback.downloadId)
+        return account?.retainForCall().use { held ->
+            store.openPlayback(playback.serverId, playback.accountScope, held, playback.source,
+                playback.playSessionId, playback.downloadId)
+        }
     }
 
     /** Closes every connection; saved sign-ins stay, and the next use opens them with the settings of then. */
@@ -807,7 +822,8 @@ internal class EngineBrowser(
     override fun close() {
         work.cancel()
         signOut()
-        store.close()
+        // Cancellation is asynchronous. Cleanup in a child can still need the store.
+        work.coroutineContext.job.invokeOnCompletion { store.close() }
     }
 
     /** Adds or updates the server with the sync merge rules, so a synced copy is not duplicated. */
