@@ -17,6 +17,16 @@ class MobileDetailSelectionTest {
             null, null, null, null, null, null, "series", "剧名", null, season, number, null))
 
     @Test
+    fun returningToResultsFindsTheOriginalServerAfterAnotherServerInsertsRows() {
+        fun poster(server: String) = MobileCard("同名", "", null, source = copy(server, 1, 1)) {}
+        val anchor = PosterAnchor(9, -43, "slow", "ep")
+        val early = List(3) { poster("fast") }
+        assertEquals(2, anchor.position(early))
+        assertEquals(3, anchor.position(early + poster("slow")))
+        assertEquals(-1, anchor.position(emptyList()))
+    }
+
+    @Test
     fun specialsAndUnnumberedEpisodesCannotSilentlyPickAnotherServersFile() {
         fun key(server: String, season: Int?, number: Int?) = MobileEpisode.of(copy(server, season, number))
         assertEquals(key("a", null, 2), key("b", 1, 2))

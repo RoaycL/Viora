@@ -1,6 +1,20 @@
-# Viora Windows 本地播放预览
+# Viora Windows 原生版
 
-首条独立链路：WinUI 3 选文件 → Windows MediaPlayer → MediaPlayerElement。它不读写原版配置、不接入稳定版安装或更新，不要求 Flutter。**只验证本地播放，不是原版的功能替代。** 可在重选本地文件时恢复上次进度。尚未接入服务器、跨端播放记录、弹幕、外挂字幕或 mpv 回退。
+完整应用使用 WinUI 3、Rust 引擎和 libmpv。构建方式见下方「媒体服务器（Rust 引擎）」。不加 `-p:VioraEngine=true` 时只构建本地播放验证程序，本文关于预览的步骤适用于该程序。历史界面与测试引用的 Dart 路径可在旧版提交 `a7de479` 中查阅。
+
+## 正式安装与更新
+
+1. 在仓库根目录的 `VERSION` 写入例如 `0.17.9+84`，并将 `release-channel` 设为 `stable` 或 `beta3`。完整应用从这两个文件读取版本。后者示例的“关于”页和更新检查使用 `0.17.9-beta3`，Windows 文件版本为 `0.17.9.84`。
+2. 构建 Rust 库并生成 C# 绑定。使用下文的引擎参数及 `-p:VioraMpvDir=<目录>`，通过 `dotnet publish` 构建到全新目录。只有同时指定 `-c Release -p:VioraEngine=true -p:VioraRelease=true` 的正式分发包才默认从 GitHub Releases 检查更新。显式填写的 `latest.json` 优先，未开启「检查测试版」时只接收正式版。
+3. 用 Inno Setup 6 将完整发布目录打包。以下 PowerShell 命令从已发布的文件读取显示版本，`$out` 和 `$dist` 为原生发布目录和安装器输出目录的绝对路径。
+
+```powershell
+$version = (Get-Item "$out/Viora.Native.Windows.exe").VersionInfo.ProductVersion
+& iscc "/DAppVersion=$version" "/DSourceDir=$out" "/DOutputDir=$dist" native/windows/installer/viora.iss
+if ($LASTEXITCODE) { throw 'Viora installer build failed' }
+```
+
+安装器沿用每用户 AppId 和默认目录 `%LOCALAPPDATA%\Programs\Viora`，更新快捷方式并清理旧启动程序和已知运行库。旧配置从 `%APPDATA%\Viora\Viora\shared_preferences.json` 读取，原生数据库继续保留在 `%LOCALAPPDATA%\Viora\engine-trial`。在 GitHub 托管的临时 Windows 环境中，`installer/Test-Upgrade.ps1` 用模拟旧文件和快捷方式验证覆盖安装。真机升级仍需检查原有账号、历史与下载。
 
 ## 构建与运行
 
@@ -22,7 +36,7 @@ if ($LASTEXITCODE) { throw 'WinUI publish failed' }
 
 ### 独立目录预检（不启动、不安装）
 
-Windows 原生预览只有自包含的 x64 文件夹，没有原生安装器或更新程序，不复用 Flutter 的安装器和更新渠道。每次构建到新的临时目录。为候选构建指定版本，例如向上面的 `dotnet publish` 添加 `-p:Version=0.3.4`，再在仓库根目录运行：
+本地播放验证程序只输出自包含 x64 文件夹。每次构建到新的临时目录。为候选构建指定版本，例如向上面的 `dotnet publish` 添加 `-p:Version=0.3.4`，再在仓库根目录运行：
 
 ```powershell
 dotnet run --file scripts/native/VerifyWindowsStage.cs -- $out 0.3.4.0
@@ -277,7 +291,7 @@ Schannel、实际媒体服务兼容性或日常 Release 可用性。
 
 ### 引擎部分的结构
 
-`EngineTrial/` 是界面和引擎之间不碰 WinUI 的一层：`EngineTrialSession*.cs`（登录、多台服务器、首页、搜索、下载、同步、播放汇报）、`EngineSettings.cs`、`PlayerRules.cs`（选集、资源排序、文字格式等规则）、`DesktopNetwork.cs`（系统代理、播放缓存）。密码和登录会话存在 Windows 凭据管理器，引擎的 SQLite 里没有；重启后先用保存的会话登录。首页每一行各自读取、各自显示：「继续观看」和「最近入库」合并所有服务器，推荐行来自 TMDB。引擎每 10 秒向服务器汇报播放进度，关闭播放时发送停止。检查更新只认 latest.json 地址，GitHub 上的是稳定版的安装包，不会拿来更新这个应用。
+`EngineTrial/` 是界面和引擎之间不碰 WinUI 的一层：`EngineTrialSession*.cs`（登录、多台服务器、首页、搜索、下载、同步、播放汇报）、`EngineSettings.cs`、`PlayerRules.cs`（选集、资源排序、文字格式等规则）、`DesktopNetwork.cs`（系统代理、播放缓存）。密码和登录会话存在 Windows 凭据管理器，引擎的 SQLite 里没有；重启后先用保存的会话登录。首页每一行各自读取、各自显示：「继续观看」和「最近入库」合并所有服务器，推荐行来自 TMDB。引擎每 10 秒向服务器汇报播放进度，关闭播放时发送停止。未指定 VioraRelease=true 的引擎预览包只支持自定义 latest.json 更新地址。
 
 默认不编译，主界面和现有测试不受影响。需要引擎 DLL 和 uniffi-bindgen-cs（v0.12.1+v0.32.2）生成的 C# 绑定：
 

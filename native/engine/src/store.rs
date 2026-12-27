@@ -622,6 +622,7 @@ impl Store {
             }
         }
         let mut sections = crate::legacy::settings(&config, &mut summary.secrets);
+        sections.extend(crate::legacy::update_settings(&prefs));
         sections.extend(crate::legacy::segments(
             &prefs,
             &vault,

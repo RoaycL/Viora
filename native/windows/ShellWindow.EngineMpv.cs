@@ -37,6 +37,7 @@ internal sealed partial class ShellWindow
         {
             var host = new PlayerHost(AppWindow, WinRT.Interop.WindowNative.GetWindowHandle(this), () => Engine.Options.SeekSeconds, FramePlayer, ClosePlayerPage);
             page = _mpvPage = new MpvPlayerPage(host, Engine);
+            UpdateCaption();
             // Over every page, under the strip that drags the window.
             Canvas.SetZIndex(page, 50);
             _root.Children.Add(page);
@@ -63,6 +64,7 @@ internal sealed partial class ShellWindow
         _mpvPage = null;
         _root.Children.Remove(page);
         if (_exiting) return;
+        UpdateCaption();
         HoldDownloads(false);
         (_enginePage as EngineListPage)?.Return();
         FocusContent(FocusState.Programmatic);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static guard for the locally built, unsigned TV Release APK. No install or signing."""
+"""Check the unsigned preview or an explicitly selected signed production APK."""
 from __future__ import annotations
 
 import argparse
@@ -11,7 +11,11 @@ from zipfile import BadZipFile, ZipFile
 from zlib import error as ZipDataError
 
 from verify_artifact import DEX_NAME, TV_RUST_ABIS, check_artifact
-from verify_tv_apks import PREVIEW_APPLICATION_ID, inspect_manifest, sdk, verify_cores
+from verify_tv_apks import (PREVIEW_APPLICATION_ID, STABLE_APPLICATION_ID, inspect_manifest,
+                            sdk, verify_cores, verify_signature)
+
+# Public certificate fingerprint of Viora 0.17.8, shared by its split and universal packages.
+RELEASE_CERTIFICATE = "03faaa3df4ea3819a42a1fad4c9f27343c38fa973a75f020ab81a84d1b450815"
 
 MIB = 1024 * 1024
 MAX_APK_BYTES = 96 * MIB
@@ -55,7 +59,7 @@ APP_COMPONENTS = {
 }
 
 
-def check_manifest(xmltree: str) -> None:
+def check_manifest(xmltree: str, application_id: str = PREVIEW_APPLICATION_ID) -> None:
     elements: list[tuple[str, dict[str, str]]] = []
     for line in xmltree.splitlines():
         if element := ELEMENT.match(line):
@@ -72,7 +76,7 @@ def check_manifest(xmltree: str) -> None:
 
     manifests = [attrs for tag, attrs in elements if tag == "manifest"]
     applications = [attrs for tag, attrs in elements if tag == "application"]
-    if (len(manifests) != 1 or manifests[0].get("package") != PREVIEW_APPLICATION_ID
+    if (len(manifests) != 1 or manifests[0].get("package") != application_id
             or len(applications) != 1):
         raise ValueError("Expected one native TV application in the merged manifest.")
     app = applications[0]
@@ -89,10 +93,10 @@ def check_manifest(xmltree: str) -> None:
             raise ValueError("TV Release must not declare instrumentation.")
         if tag not in {"activity", "activity-alias", "service", "receiver", "provider"}:
             continue
-        qualified = PREVIEW_APPLICATION_ID + name if name.startswith(".") else name
+        qualified = application_id + name if name.startswith(".") else name
         if "." not in qualified:
-            qualified = f"{PREVIEW_APPLICATION_ID}.{qualified}"
-        if not qualified.startswith(PREVIEW_APPLICATION_ID + ".") and tag not in {"activity", "activity-alias"}:
+            qualified = f"{application_id}.{qualified}"
+        if not qualified.startswith((PREVIEW_APPLICATION_ID + ".", application_id + ".")) and tag not in {"activity", "activity-alias"}:
             continue  # AndroidX can add its normal protected non-activity components.
         key = (tag, qualified)
         if key in seen or key not in APP_COMPONENTS or attrs.get("exported") != APP_COMPONENTS[key]:
@@ -102,7 +106,7 @@ def check_manifest(xmltree: str) -> None:
         raise ValueError("Expected a single launcher and private phone, TV and player activities.")
 
 
-def check_zip(apk: Path) -> None:
+def check_zip(apk: Path, *, signed: bool = False) -> None:
     with apk.open("rb") as source, ZipFile(source) as archive:
         entries = archive.infolist()
         if len(entries) > 4096:
@@ -112,15 +116,15 @@ def check_zip(apk: Path) -> None:
         if "AndroidManifest.xml" in archive.namelist() and archive.getinfo("AndroidManifest.xml").file_size > MAX_MANIFEST_BYTES:
             raise ValueError("TV Release manifest budget exceeded.")
         # CPython's parsed central directory position; the APK signing footer, if
-        # present, directly precedes it. Presence is rejected, not cryptographically verified.
+        # present, directly precedes it. Production signatures are verified separately with apksigner.
         source.seek(max(0, archive.start_dir - len(APK_SIGNING_MAGIC)))
-        if source.read(len(APK_SIGNING_MAGIC)) == APK_SIGNING_MAGIC:
+        if not signed and source.read(len(APK_SIGNING_MAGIC)) == APK_SIGNING_MAGIC:
             raise ValueError("Expected an unsigned TV Release APK (APK signing block present).")
 
         dex_bytes = 0
         for entry in entries:
             name = entry.filename
-            if V1_SIGNATURE.fullmatch(name):
+            if not signed and V1_SIGNATURE.fullmatch(name):
                 raise ValueError("Expected an unsigned TV Release APK (v1 signing files present).")
             if PurePosixPath(name).name.casefold() in DEBUG_FILES:
                 raise ValueError("TV Release contains a Debug fixture file.")
@@ -164,6 +168,8 @@ def check_engine(apk: Path, abis: tuple[str, ...] = TV_RUST_ABIS) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("apk", type=Path)
+    parser.add_argument("--production", action="store_true",
+                        help="require the production ID, release version and original signing certificate")
     parser.add_argument("--build-tools", type=Path, required=True, help="trusted Android SDK build-tools directory")
     parser.add_argument("--abi", choices=TV_RUST_ABIS,
                         help="a per-ABI split: exactly this ABI instead of all three")
@@ -178,17 +184,23 @@ def main() -> int:
             raise ValueError(errors[0])
         verify_cores(apk, abis)
         check_engine(apk, abis)
-        check_zip(apk)
-        version, debuggable = inspect_manifest(apk, tools)
+        check_zip(apk, signed=options.production)
+        if options.production:
+            _, debug_cert = verify_signature(apk, tools, frozenset({RELEASE_CERTIFICATE}))
+            if debug_cert:
+                raise ValueError("Production must not use a debug certificate.")
+        version, debuggable = inspect_manifest(apk, tools, production=options.production)
         if debuggable:
             raise ValueError("TV Release cannot be debuggable.")
         aapt2 = tools / ("aapt2.exe" if os.name == "nt" else "aapt2")
-        check_manifest(sdk("aapt2 dump xmltree", aapt2, "dump", "xmltree", apk, "--file", "AndroidManifest.xml"))
+        check_manifest(sdk("aapt2 dump xmltree", aapt2, "dump", "xmltree", apk, "--file", "AndroidManifest.xml"),
+                       STABLE_APPLICATION_ID if options.production else PREVIEW_APPLICATION_ID)
     except (OSError, BadZipFile, ZipDataError, RuntimeError, ValueError) as error:
         print(f"TV Release guard failed: {error}", file=sys.stderr)
         return 1
-    print(f"Unsigned native TV Release APK verified (versionCode {version}; {', '.join(abis)}).")
-    print("Static package check only; no install, signing, upgrade, runtime or real-device evidence.")
+    kind = "Signed production" if options.production else "Unsigned preview"
+    print(f"{kind} native Android Release verified (versionCode {version}; {', '.join(abis)}).")
+    print("Static package check only. Installation and upgrade require a separate device test.")
     return 0
 
 

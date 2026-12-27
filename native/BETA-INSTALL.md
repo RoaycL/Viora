@@ -1,6 +1,6 @@
 # Viora 原生预览：并行安装验收
 
-原生预览不是 Flutter 稳定版的原位升级包。Windows 预览从独立目录运行 `Viora.Native.Windows.exe`，不能复用指向 `Viora.exe` 的旧安装器、快捷方式或更新入口。Android TV 预览的包名为 `com.viora.nativeplayer.tv`，从 0.3.0 起同时支持手机、平板和电视。默认预览包保留独立身份，只有覆盖升级测试才使用 `com.viora.viora`。
+本页用于并行测试。Windows 预览从独立目录运行 `Viora.Native.Windows.exe`。Android 预览的包名为 `com.viora.nativeplayer.tv`，从 0.3.0 起同时支持手机、平板和电视。发布包和覆盖升级演练包使用 `com.viora.viora`，会替换现有安装。需要验证旧版升级时请参考[迁移与发布边界](../docs/22-native-migration.md)。
 
 ## 发布前签收（尚未执行）
 
@@ -9,7 +9,7 @@
 3. **验证使用。** Windows 打开实际原生窗口，TV 用遥控器选片；播放、暂停、快进、关闭、重新进入并续播。TV 验证焦点回到原选中行。
 4. **验证升级和回滚。** 从上一预览版本升级后检查预览配置是否保留，再回退；不要覆盖或卸载稳定版。TV 预览升级须保持包名和签名兼容，且提高 versionCode，降级可能需要先备份预览数据。
 
-本地运行 `python3 -B -m unittest discover -s scripts/native`；CI 的制品检查只能验证文件和已知 Flutter 标记，不能代替实际签名、安装、数据迁移或窗口验收。完全替换 Flutter 仍须通过[迁移与发布边界](../docs/22-native-migration.md)和[界面交互验收](../docs/native-ui-parity.md)。
+本地运行 `python3 -B -m unittest discover -s scripts/native`。CI 的制品检查和隔离环境覆盖安装不能代替真机[界面交互验收](../docs/native-ui-parity.md)。
 
 ### TV 预览升级：直接验证两份 APK（推荐）
 
@@ -21,7 +21,7 @@ python3 -B scripts/native/verify_tv_apks.py installed.apk candidate.apk \
   --signer-sha256 "$TRUSTED_PREVIEW_CERT_SHA256"
 ```
 
-工具对每个 APK 的同一份临时快照计算 SHA-256、调用 `apksigner verify` 验签并匹配证书集合、用 `aapt2` 核对预览包名、TV 独占入口和版本号。两包都检查 Flutter 标记；早期预览没有 Rust，只有候选包强制检查三种 ABI 的 Rust 动态库及 ELF 头。候选版本号必须严格递增。默认拒绝可调试包及常见 Android Debug 证书；仅本地演练可加 `--allow-debug`，仍须匹配指定指纹。
+工具对每个 APK 的同一份临时快照计算 SHA-256，调用 `apksigner verify` 验签并匹配证书集合，用 `aapt2` 核对预览包名、启动入口和版本号。旧包可以仅支持 TV，新包须同时提供手机和 TV 入口。两包都检查 Flutter 标记，只有候选包强制检查三种 ABI 的 Rust 动态库及 ELF 头。候选版本号必须严格递增。默认拒绝可调试包及常见 Android Debug 证书。仅本地演练可加 `--allow-debug`，仍须匹配指定指纹。
 
 成功才向标准输出写一份 JSON，保留它与对应提交，安装前核对摘要。失败时检查退出码和标准错误。预检不连接设备，不证明正式证书归属、设备实际安装版本、可运行性或升级回滚成功。不支持拆分 APK 和换证书。
 

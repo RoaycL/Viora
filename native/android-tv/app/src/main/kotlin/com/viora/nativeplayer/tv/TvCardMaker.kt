@@ -52,12 +52,13 @@ internal class CardMaker(private val app: EngineTvActivity) {
     }
 
     /** 选集: the series at this episode; a movie's own page. */
-    fun openSeries(o: ServerItem) {
+    fun openSeries(o: ServerItem, next: Boolean = false) {
         val series = o.item.seriesId.takeIf { o.item.kind == ItemKind.EPISODE } ?: return open(o)
         app.scope.launch {
             try {
                 val whole = browser.item(o.serverId, series)
-                app.push(DetailPage(app, ServerItem(o.serverId, whole), o.item.seasonNumber, o.item.episodeNumber.takeIf { o.item.seasonNumber != null }))
+                val season = o.item.seasonNumber.takeUnless { next }
+                app.push(DetailPage(app, ServerItem(o.serverId, whole), season, o.item.episodeNumber.takeIf { season != null }))
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -117,7 +118,7 @@ internal class CardMaker(private val app: EngineTvActivity) {
 
     /** 观看记录 and 继续观看: how far on the picture, when and where below. */
     fun watched(o: ServerItem, changed: (() -> Unit)? = null, onFocus: (() -> Unit)? = null,
-                server: String = browser.serverName(o.serverId)): Card {
+                server: String = browser.serverName(o.serverId), continueWatching: Boolean = false): Card {
         val item = o.item
         val at = item.userData?.positionMs ?: 0L
         val played = item.userData?.played == true
@@ -133,8 +134,7 @@ internal class CardMaker(private val app: EngineTvActivity) {
             caption = if (played) "已看完" else if (at > 0) "看到 " + PlayerRules.clock(at) else null,
             progress = if (played) 1f else if (length > 0 && at > 0) at.toFloat() / length else null,
             onMenu = { menu(o, changed) }, onPlay = { play(o) }, onFocus = onFocus,
-            // A finished one opens at what comes next.
-        ) { if (played) openSeries(o) else play(o) }
+        ) { if (played && continueWatching) openSeries(o, next = true) else play(o) }
     }
 
     fun title(c: TmdbCard, onFocus: (() -> Unit)? = null): Card = Card("tmdb-${if (c.isTv) "tv" else "movie"}-${c.id}", c.title, PlayerRules.posterLine(c),

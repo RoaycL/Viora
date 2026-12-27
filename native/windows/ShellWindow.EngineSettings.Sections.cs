@@ -170,7 +170,7 @@ internal sealed partial class ShellWindow
             BuildDanmakuServers();
             Subtitle("应用更新");
             Field("manifest", Typed("manifest", "自定义更新地址（latest.json）", Engine.UpdateManifest, "https://example.com/viora/latest.json", v => Engine.UpdateManifest = v,
-                "原生版还没有发布渠道，留空就不检查更新"), 14);
+                EngineTrialSession.OfficialBuild ? "留空使用 GitHub Releases" : "预览版留空不检查更新"), 14);
         }
 
         private void BuildProxy()
@@ -546,9 +546,11 @@ internal sealed partial class ShellWindow
             var manifest = Engine.UpdateManifest;
             Fact("当前版本", Engine.AppVersion, 16);
             Fact("界面字体", "MiSans（小米）");
-            Fact("更新来源", Uri.TryCreate(manifest, UriKind.Absolute, out var from) ? from.Host : "原生版还没有发布渠道");
+            Fact("更新来源", manifest.Length > 0
+                ? (Uri.TryCreate(manifest, UriKind.Absolute, out var from) ? from.Host : "请检查自定义地址")
+                : EngineTrialSession.OfficialBuild ? "GitHub · RoaycL/Viora" : "预览版未配置更新地址");
             var check = Pill(_checking ? "检查中…" : "检查更新", PlayerIcons.Refresh, _checking ? null : CheckNow);
-            var says = Words(_updateSays ?? (manifest.Length == 0 ? "有自己的 latest.json 时，填在「接口与网络 → 应用更新」里就能检查" : ""), 20, _updateFailed ? Bad : PlayerUi.TextSecondary, wrap: true);
+            var says = Words(_updateSays ?? (Engine.HasUpdateSource ? "" : "请先在「接口与网络 → 应用更新」里填写 latest.json 地址"), 20, _updateFailed ? Bad : PlayerUi.TextSecondary, wrap: true);
             says.VerticalAlignment = VerticalAlignment.Center;
             var line = new Grid { ColumnSpacing = 24 };
             line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -595,13 +597,17 @@ internal sealed partial class ShellWindow
                         _updateSays = next;
                         if (_category == About && shell.Showing(this)) Draw();
                     }));
-                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true });
+                    using var installer = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path)
+                    {
+                        UseShellExecute = false,
+                        Arguments = "/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS",
+                    }) ?? throw new InvalidOperationException("未能启动更新安装包，请重试");
                     shell.Quit();
                 }
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
-                (_updateFailed, _updateSays) = (true, e is InvalidOperationException ? "还没有填更新地址，没有检查" : EngineTrialSession.Describe(e));
+                (_updateFailed, _updateSays) = (true, e is InvalidOperationException ? e.Message : EngineTrialSession.Describe(e));
             }
             finally { _checking = false; }
         });

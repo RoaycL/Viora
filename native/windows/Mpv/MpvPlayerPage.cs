@@ -511,7 +511,7 @@ internal sealed partial class MpvPlayerPage : Grid
         _nextButton.View.IsEnabled = false;
         if (_context is not { } context) return;
         _qualityText.Text = PlayerRules.Resolution(context.Source);
-        _mark = _engine.Mark(context.Item);
+        _mark = _engine.Mark(context.ServerId, context.Item);
         _ = LoadDanmaku(context, context.Danmaku, announce: false);
         if (IsEpisode) _ = FindNeighbours(context);
     }

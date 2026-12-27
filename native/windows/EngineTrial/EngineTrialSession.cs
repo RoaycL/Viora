@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading.Tasks;
 using System.Text.Json.Nodes;
@@ -140,7 +141,7 @@ internal sealed partial class EngineTrialSession : IDisposable
     /// <summary>Proxy, UA, TMDB, subtitles, ratings, kids mode: the stable app's settings, in the engine.</summary>
     public EngineSettings Settings { get; }
 
-    /// <summary>This app's version as the engine reads it (major.minor.patch).</summary>
+    /// <summary>The display version, including the beta suffix used to compare release tags.</summary>
     public string AppVersion => _identity.AppVersion;
     private readonly string _deviceName;
 
@@ -223,6 +224,42 @@ internal sealed partial class EngineTrialSession : IDisposable
 
     private const string StableImportedKey = "stable.imported";
 
+    [DllImport("shell32.dll", ExactSpelling = true)]
+    private static extern int SHGetKnownFolderPath(in Guid folder, uint flags, IntPtr token, out IntPtr path);
+
+    /// <summary>Only the replacement app takes ownership of the stable app's offline files.
+    /// Resolve Downloads through the shell because it can be relocated to a different drive.</summary>
+    public void ImportStableMedia()
+    {
+        if (!OfficialBuild || !OperatingSystem.IsWindows()) return;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                if (_store.Setting(StableImportedKey) is null) return;
+                var prefs = StablePrefsPath;
+                var support = Path.GetDirectoryName(prefs)!;
+                var roots = new List<string> { Path.Combine(support, "Viora") };
+                var downloads = new Guid("374DE290-123F-4565-9164-39C4925E467B");
+                var result = SHGetKnownFolderPath(in downloads, 0, IntPtr.Zero, out var path);
+                try
+                {
+                    if (result == 0 && Marshal.PtrToStringUni(path) is { Length: > 0 } folder)
+                        roots.Add(Path.Combine(folder, "Viora"));
+                }
+                finally { Marshal.FreeCoTaskMem(path); }
+                if (_store.ImportLegacyMedia(prefs, Path.Combine(support, "downloads.json"), roots.ToArray()) is { } message)
+                    WarnPlayback(message);
+            }
+            catch (ObjectDisposedException) { /* Closed while the worker was queued. */ }
+            catch (Exception e)
+            {
+                AppLog.Write($"operation=stableMediaImport outcome=failed errorCode={e.GetType().Name}");
+                WarnPlayback("旧版标记和离线下载导入失败，原文件保留，下次启动重试");
+            }
+        });
+    }
+
     /// <summary>The first start on a PC with the stable app: everything comes over by itself, once. Null when there is nothing to say.</summary>
     public string? ImportStableOnce(string path, IReadOnlyDictionary<string, string>? vault = null)
     {
@@ -299,15 +336,20 @@ internal sealed partial class EngineTrialSession : IDisposable
         return text;
     }
 
-    // ---- 检查更新: a latest.json address only. The GitHub releases hold the stable (Flutter)
-    // app, whose installers and version numbers are not this app's, so they are never offered.
+    // Only official packages may offer GitHub installers. A preview with no manifest stays offline.
+#if VIORA_RELEASE
+    public static bool OfficialBuild => true;
+#else
+    public static bool OfficialBuild => false;
+#endif
+    public bool HasUpdateSource => OfficialBuild || UpdateManifest.Length > 0;
 
     private const string UpdateManifestKey = "update.manifest_url";
     private const string UpdateBetaKey = "update.include_beta";
 
     public string UpdateManifest
     {
-        get => _store.Setting(UpdateManifestKey) ?? "";
+        get => _store.Setting(UpdateManifestKey)?.Trim() ?? "";
         set => _store.SetSetting(UpdateManifestKey, string.IsNullOrWhiteSpace(value) ? null : value.Trim());
     }
 
@@ -321,11 +363,11 @@ internal sealed partial class EngineTrialSession : IDisposable
     public async Task<UpdateInfo?> CheckUpdate()
     {
         var manifest = UpdateManifest;
-        if (manifest.Length == 0) throw new InvalidOperationException("还没有填更新地址");
+        if (manifest.Length == 0 && !OfficialBuild) throw new InvalidOperationException("预览版需要先在「接口与网络」填写更新地址");
         var current = VioraEngineMethods.AppVersionParse(_identity.AppVersion)
                       ?? throw new InvalidOperationException($"读不出这个版本号：{_identity.AppVersion}");
         return await VioraEngineMethods.UpdateCheck(_identity,
-            new UpdateConfig("", "", manifest, UpdateBeta, Settings.ProxyBase, UpdateProxied), UpdatePlatform.Windows, null, current);
+            new UpdateConfig("RoaycL", "Viora", manifest, UpdateBeta, Settings.ProxyBase, UpdateProxied), UpdatePlatform.Windows, null, current);
     }
 
     private sealed class UpdateProgressSink(Action<long, long?> report) : UpdateProgress

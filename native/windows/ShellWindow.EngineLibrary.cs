@@ -17,6 +17,7 @@ internal sealed partial class ShellWindow
 {
     private Grid? _enginePage;
     private readonly Stack<Action> _engineBack = new();
+    private bool InEngineChild => _engineBack.Count > 0 || _layers.Count > 0;
     private int _enginePageGeneration;
 
     /// <summary>
@@ -75,6 +76,7 @@ internal sealed partial class ShellWindow
         int railIndex = _root.Children.IndexOf(_railShade);
         _root.Children.Insert(Math.Max(0, railIndex), page);
         _enginePage = page;
+        UpdateCaption();
         PaintPins();
         return page;
     }

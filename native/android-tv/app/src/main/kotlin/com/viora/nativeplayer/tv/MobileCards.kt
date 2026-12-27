@@ -67,7 +67,9 @@ internal fun MobileActivity.shelf(body: LinearLayout, title: String, cards: List
     if (cards.isNotEmpty()) updatingShelf(body, title)(cards)
 }
 
-internal fun MobileActivity.updatingShelf(body: LinearLayout, title: String): (List<MobileCard>) -> Unit {
+internal fun MobileActivity.updatingShelf(
+    body: LinearLayout, title: String, openAll: ((LinearLayout) -> Unit)? = null,
+): (List<MobileCard>) -> Unit {
     var shown = emptyList<MobileCard>()
     val more = row {
         addView(label("全部", 13, Tv.TEXT2))
@@ -76,7 +78,7 @@ internal fun MobileActivity.updatingShelf(body: LinearLayout, title: String): (L
     val heading = row {
         addView(label(title, 19, bold = true), linear(0, weight = 1f))
         addView(more)
-        touch { page(title) { showGrid(it, shown) } }
+        touch { page(title, openAll ?: { showGrid(it, shown) }) }
         minimumHeight = dp(48)
     }
     val list = posters(emptyList(), horizontal = true)
@@ -108,7 +110,33 @@ private object SamePoster : DiffUtil.ItemCallback<MobileCard>() {
 
 private abstract class PosterAdapter<H : RecyclerView.ViewHolder> : ListAdapter<MobileCard, H>(SamePoster)
 
-internal fun RecyclerView.submitPosters(cards: List<MobileCard>) = (adapter as PosterAdapter<*>).submitList(cards)
+internal fun RecyclerView.submitPosters(cards: List<MobileCard>, committed: Runnable? = null) =
+    (adapter as PosterAdapter<*>).submitList(cards, committed)
+
+// A late server can insert rows before the visible title. Keep its identity and the partially
+// scrolled row offset, with the old index as a fallback for a removed title or a static shelf.
+internal class PosterAnchor(val index: Int, val top: Int, val server: String?, val id: String?) {
+    fun position(cards: List<MobileCard>): Int {
+        if (id != null) {
+            val found = cards.indexOfFirst { it.source?.serverId == server && it.source?.item?.id == id }
+            if (found >= 0) return found
+        }
+        return index.coerceAtMost(cards.lastIndex)
+    }
+}
+
+internal fun RecyclerView.posterAnchor(): PosterAnchor? {
+    val layout = layoutManager as GridLayoutManager
+    val index = layout.findFirstVisibleItemPosition()
+    val first = layout.findViewByPosition(index) ?: return null
+    val source = (adapter as PosterAdapter<*>).currentList.getOrNull(index)?.source
+    return PosterAnchor(index, layout.getDecoratedTop(first) - paddingTop, source?.serverId, source?.item?.id)
+}
+
+internal fun RecyclerView.restorePosters(anchor: PosterAnchor) {
+    val index = anchor.position((adapter as PosterAdapter<*>).currentList)
+    if (index >= 0) (layoutManager as GridLayoutManager).scrollToPositionWithOffset(index, anchor.top)
+}
 
 internal fun MobileActivity.posters(cards: List<MobileCard>, horizontal: Boolean): RecyclerView {
     val list = RecyclerView(this)

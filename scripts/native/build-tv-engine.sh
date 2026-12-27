@@ -15,6 +15,7 @@ toolchain="${VIORA_RUST_TOOLCHAIN:-1.100.1}"
 root=$(cd "$(dirname "$0")/../.." && pwd)
 llvm=$(cd "$1" && pwd)
 engine="$root/native/engine"
+export CARGO_TARGET_DIR="$engine/target"
 out="$root/native/android-tv/app/build/viora-rust"
 stage=$(mktemp -d "${TMPDIR:-/tmp}/viora-tv-engine.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -26,8 +27,8 @@ build() {
     echo "Missing NDK API 24 clang for $abi: $driver" >&2
     return 2
   fi
-  local key=${target^^}
-  key=${key//-/_}
+  local key
+  key=$(printf '%s' "$target" | tr '[:lower:]-' '[:upper:]_')
   # The C compiler and archiver are needed by the bundled SQLite and ring.
   env "CARGO_TARGET_${key}_LINKER=$driver" \
     "CC_${target//-/_}=$driver" "AR_${target//-/_}=$llvm/bin/llvm-ar" \
@@ -58,7 +59,8 @@ cargo "+$toolchain" build --locked --release --lib --manifest-path "$engine/Carg
 
 # A failed build must not update an earlier complete set.
 for abi in arm64-v8a armeabi-v7a x86_64; do
-  install -D -m 644 "$stage/$abi.so" "$out/engineJniLibs/$abi/libviora_engine.so"
+  mkdir -p "$out/engineJniLibs/$abi"
+  install -m 644 "$stage/$abi.so" "$out/engineJniLibs/$abi/libviora_engine.so"
 done
 rm -rf "$out/kotlin"
 mkdir -p "$out"

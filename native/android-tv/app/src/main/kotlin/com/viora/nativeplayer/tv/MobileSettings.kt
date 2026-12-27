@@ -213,29 +213,48 @@ internal fun mobilePassword(stored: String, entered: String, clear: Boolean, cha
     else -> stored
 }
 
-internal fun MobileActivity.settingsPage(body: LinearLayout) = with(MobileForm(this, body)) {
-    val kids = saved.parental()
-    section("观看偏好")
-    entry("界面模式", "自动识别、手机与平板、电视", Icon.ASPECT_RATIO) { chooseUiMode() }
-    open("播放", "快进、缓冲、选源与下载", Icon.PLAY_CIRCLE_OUTLINED, SKY) { playback() }
-    open("字幕", "语言、字号与样式", Icon.CLOSED_CAPTION_OUTLINED, MINT) { subtitles() }
-    open("片头片尾", "自动跳过与片段来源", Icon.FAST_FORWARD_OUTLINED, PEACH) { skips() }
-    open("弹幕", "显示方式与屏蔽词", Icon.CHAT_OUTLINED, LILAC) { comments() }
-    section("设备与账号")
-    open("家长控制", if (kids.enabled) "儿童模式已开启 · ${kids.maxAge} 岁" else "儿童模式已关闭", Icon.SHIELD_OUTLINED, MINT) { parental() }
+internal fun MobileActivity.playbackSettings(body: LinearLayout) = MobileForm(this, body).playback()
+
+/** Both layouts use the same forms and check the current parental restrictions on every visit. */
+internal fun MobileActivity.settingsCategories(
+    phoneList: MobileForm?,
+    add: (String, String, Icon, Int, MobileForm.() -> Unit) -> Unit,
+) {
+    val kids = browser.settings.parental()
+    fun parentalCategory() = add("家长控制", if (kids.enabled) "儿童模式已开启 · ${kids.maxAge} 岁" else "儿童模式已关闭",
+        Icon.SHIELD_OUTLINED, MINT) { parental() }
+    phoneList?.section("观看偏好")
+    phoneList?.entry("界面模式", "自动识别、手机与平板、电视", Icon.ASPECT_RATIO) { chooseUiMode() }
+    add("播放", "快进、缓冲、选源与下载", Icon.PLAY_CIRCLE_OUTLINED, SKY) { playback() }
+    add("字幕", "语言、字号与样式", Icon.CLOSED_CAPTION_OUTLINED, MINT) { subtitles() }
+    add("片头片尾", "自动跳过与片段来源", Icon.FAST_FORWARD_OUTLINED, PEACH) { skips() }
+    add("弹幕", "显示方式与屏蔽词", Icon.CHAT_OUTLINED, LILAC) { comments() }
+    phoneList?.section("设备与账号")
+    if (phoneList != null) parentalCategory()
     if (!kids.enabled) {
-        open("媒体服务器", "账号、线路与片库索引", Icon.DNS_OUTLINED, SKY) {
+        add("媒体服务器", "账号、线路与片库索引", Icon.DNS_OUTLINED, SKY) {
             action("添加服务器", primary = true) { app.editServer() }
             for (server in browser.visibleServers()) {
                 entry(nameOf(server), kindName(server.kind) + " · ${server.lines.size} 条线路", Icon.DNS_OUTLINED) { app.manageServer(server.id) }
             }
         }
-        open("接口与网络", "代理、元数据与内容来源", Icon.HUB_OUTLINED, LILAC) { network() }
-        open("同步配置", "WebDAV 与局域网互传", Icon.SYNC, PEACH) { mobileSync() }
+        add("接口与网络", "代理、元数据与内容来源", Icon.HUB_OUTLINED, LILAC) { network() }
+        add("同步配置", "WebDAV 与局域网互传", Icon.SYNC, PEACH) { mobileSync() }
     } else {
-        note("退出儿童模式后可管理服务器、接口、配置同步和应用更新。")
+        phoneList?.note("退出儿童模式后可管理服务器、接口、配置同步和应用更新。")
     }
-    open("关于与更新", "Viora ${browser.identity.appVersion}", Icon.INFO_OUTLINED) { about() }
+    if (phoneList == null) {
+        add("界面与窗口", "", Icon.ASPECT_RATIO, Tv.ACCENT) {
+            entry("界面模式", "自动识别、手机与平板、电视", Icon.ASPECT_RATIO) { chooseUiMode() }
+        }
+        parentalCategory()
+    }
+    add("关于与更新", "Viora ${browser.identity.appVersion}", Icon.INFO_OUTLINED, Tv.ACCENT) { about() }
+}
+
+internal fun MobileActivity.settingsPage(body: LinearLayout) {
+    val form = MobileForm(this, body)
+    settingsCategories(form, form::open)
 }
 
 private fun MobileForm.playback() {
@@ -260,6 +279,10 @@ private fun MobileForm.playback() {
         app.toast("播放缓存已清除")
     }
     section("下载")
+    downloadControls()
+}
+
+internal fun MobileForm.downloadControls() {
     val limit = browser.downloads(app.downloadDir).speedLimit()
     choice("下载限速", downloadSpeedLimits().map { it to if (it == 0u) "不限速" else "$it MB/s" }, limit) {
         browser.setSpeedLimit(it, app.downloadDir)
@@ -415,11 +438,17 @@ internal fun mobilePin(value: String): String = value.takeIf { it.length == 4 &&
 
 private fun MobileForm.parental() {
     val current = saved.parental()
+    fun save(title: String, busy: String = "正在保存…", change: () -> Unit) = action(title, busy, primary = true) {
+        change()
+        browser.reconnect()
+        // This category is already the root in two-pane mode. Rebuild the rail with the new restrictions.
+        if (app.hasSettingsRail) app.refresh() else app.back()
+    }
     note("儿童模式会隐藏标为 R18 的服务器，按年龄筛选影片并限制配置变更。")
     if (current.enabled) {
         note("当前年龄限制为 ${current.maxAge} 岁")
         val pin = field("家长 PIN", pin = true)
-        submit("退出儿童模式", "正在验证…") {
+        save("退出儿童模式", "正在验证…") {
             val remaining = retryAfter - android.os.SystemClock.elapsedRealtime()
             if (remaining > 0) throw FormException("请在 ${remaining / 1000 + 1} 秒后再试")
             if (!saved.disableParental(mobilePin(pin.typed))) {
@@ -428,7 +457,6 @@ private fun MobileForm.parental() {
                 throw FormException("PIN 不正确")
             }
             failures = 0
-            browser.reconnect()
         }
     } else {
         var age = current.maxAge
@@ -437,11 +465,10 @@ private fun MobileForm.parental() {
         val pin = field("设置 4 位家长 PIN", pin = true)
         val repeat = field("再次输入 PIN", pin = true)
         note("请记住 PIN，退出儿童模式时需要验证。")
-        submit("开启儿童模式") {
+        save("开启儿童模式") {
             val value = mobilePin(pin.typed)
             if (value != repeat.typed) throw FormException("两次输入的 PIN 不一致")
             saved.enableParental(age, value, hide.isChecked)
-            browser.reconnect()
         }
     }
 }
@@ -453,8 +480,8 @@ private var retryAfter = 0L
 private fun MobileForm.about() {
     section("Viora ${browser.identity.appVersion}")
     if (!saved.parental().enabled) {
-        open("更新地址", hostOf(browser.updateManifest) ?: "未配置，暂不检查更新", Icon.LINK, SKY) {
-            val url = field("原生版更新清单，留空关闭", browser.updateManifest, "https://example.com/latest.json")
+        open("更新地址", browser.updateSourceLabel, Icon.LINK, SKY) {
+            val url = field("更新清单，${browser.updateManifestHint}", browser.updateManifest, "https://example.com/latest.json")
             submit { browser.updateManifest = mobileUrl(url.typed, true) }
         }
         toggle("启动时自动检查更新", browser.local(SettingsPage.AUTO_UPDATE, true)) { browser.setLocal(SettingsPage.AUTO_UPDATE, it) }
@@ -471,7 +498,7 @@ internal fun MobileActivity.checkMobileUpdate(automatic: Boolean = false) {
 
 private suspend fun MobileActivity.runUpdateCheck(automatic: Boolean) {
     if (browser.settings.parental().enabled || automatic && !browser.local(SettingsPage.AUTO_UPDATE, true)) return
-    if (browser.updateManifest.isBlank()) {
+    if (!browser.hasUpdateSource) {
         if (!automatic) toast("请先填写原生版更新清单地址")
         return
     }

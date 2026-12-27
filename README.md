@@ -1,6 +1,6 @@
 # Viora
 
-为大屏打造的家庭影音播放器，支持 **Android TV** 和 **Windows**。
+家庭影音播放器，支持 **Windows、Android 手机、平板和 Android TV**。
 
 把你的 Emby / Jellyfin / Plex / 飞牛影视服务器（可以多台）连起来，所有片子合成一个片库：首页有 TMDB 的热门推荐，详情页能看到每台服务器上的不同版本，播放时可以跳过片头片尾、开弹幕，用遥控器或键鼠都顺手。
 
@@ -9,6 +9,8 @@
 ![首页](docs/screenshots/home.jpg)
 
 ## 界面预览
+
+以下为旧版界面参考。原生页面和返回路径见[逐端复测记录](docs/ui-audit.md)。
 
 <table>
   <tr>
@@ -29,7 +31,7 @@
 
 ## 下载安装
 
-到 [Releases](../../releases) 下载最新版本（目前是测试版）：
+从 [Releases](../../releases) 下载已发布版本。原生迁移期间，已发布版本可能仍使用旧客户端。
 
 | 文件 | 适用 |
 | --- | --- |
@@ -150,28 +152,23 @@
 
 ## 开发者
 
-技术设计与开发说明见 [docs/](docs/)：
+当前源码采用 Kotlin / Android Views、WinUI 3 和共享 Rust 引擎。构建不需要 Flutter SDK。旧版用户升级时请保留原安装和用户数据。
 
-| 文档 | 内容 |
+| 入口 | 内容 |
 | --- | --- |
-| [01-overview](docs/01-overview.md) | 产品定位、功能范围、技术选型 |
-| [02-architecture](docs/02-architecture.md) | 工程结构与数据模型 |
-| [03-media-servers](docs/03-media-servers.md) | 媒体服务器适配、多线路、反向代理、UA |
-| [04-aggregation](docs/04-aggregation.md) | 聚合索引、聚合搜索、多版本选择 |
-| [05-metadata-and-segments](docs/05-metadata-and-segments.md) | 元数据、TMDB、片头片尾 |
-| [06-ui-design](docs/06-ui-design.md) | 大屏设计规范 |
-| [07-input-control](docs/07-input-control.md) | 遥控器与键鼠、焦点系统 |
-| [08-player](docs/08-player.md) | 播放内核与播放界面 |
-| [09-roadmap](docs/09-roadmap.md) | 里程碑 |
-| [10-danmaku](docs/10-danmaku.md) | 弹幕 |
-| [11-sync](docs/11-sync.md) | 局域网同步配置 |
+| [工程结构](docs/02-architecture.md) | 模块边界、平台入口、持久化与升级 |
+| [Android](native/android-tv/README.md) | 手机、平板、电视，签名和按架构拆包 |
+| [Windows](native/windows/README.md) | WinUI、libmpv、安装器与快捷方式 |
+| [构建和升级验收](docs/22-native-migration.md) | 预览隔离、正式升级、发布前检查 |
+| [原生 CI](.github/workflows/native-engine.yml) | 固定工具版本、完整编译和模拟器验证 |
 
-```bash
-flutter pub get
-flutter run -d windows   # Windows
-flutter run              # Android TV（adb connect <电视IP>:5555 后可见）
-flutter test
-flutter analyze
+在仓库根目录检查版本、发布规则和业务逻辑。
+
+```sh
+python3 -B scripts/native/release_version.py
+python3 -B -m unittest discover -s scripts/native
+cargo test --manifest-path native/core/Cargo.toml --offline --locked
+cargo test --manifest-path native/engine/Cargo.toml --locked
 ```
 
-把 `pubspec.yaml` 的 `version` 改大后合并到 main，CI（`.github/workflows/release.yml`，只在 main 上运行）会自动构建 APK 与 Windows 安装包并发布预发布版本。
+发布前更新根目录 `VERSION`（如 `0.18.0+85`，每次发布的构建号必须递增）和 `release-channel`（`stable` 或 `betaN`）。[发布工作流](.github/workflows/release.yml) 只在 main 上发布新标签。已发布的版本不会被替换。测试版和正式版共用应用身份，手机和电视也可以选择独立预览包。

@@ -454,7 +454,7 @@ internal class SettingsPage(app: EngineTvActivity) : TvPage(app) {
         databases()
         danmakuServers()
         heading("应用更新")
-        put("manifest", 14, typed("manifest", "自定义更新地址（latest.json）", browser.updateManifest, "https://example.com/viora/latest.json", "原生版还没有发布渠道，留空就不检查更新") { browser.updateManifest = it })
+        put("manifest", 14, typed("manifest", "自定义更新地址（latest.json）", browser.updateManifest, "https://example.com/viora/latest.json", browser.updateManifestHint) { browser.updateManifest = it })
     }
 
     private fun proxy() {
@@ -898,12 +898,11 @@ internal class SettingsPage(app: EngineTvActivity) : TvPage(app) {
     }, top = top)
 
     private fun about() {
-        val manifest = browser.updateManifest
         fact("当前版本", browser.identity.appVersion, 20)
         fact("音频解码", "FFmpeg 6.0（LGPL 2.1+，ffmpeg.org）")
-        fact("更新来源", hostOf(manifest) ?: "原生版还没有发布渠道")
+        fact("更新来源", browser.updateSourceLabel)
         pill("check", 20, PillButton(app, if (checking) "检查中…" else "检查更新", Icon.REFRESH) { if (!checking) check() },
-            app.text(20, if (sayFailed) Tv.BAD else Tv.TEXT2, lines = 2, value = says ?: if (manifest.isEmpty()) "有自己的 latest.json 时，填在「接口与网络 → 应用更新」里就能检查" else ""))
+            app.text(20, if (sayFailed) Tv.BAD else Tv.TEXT2, lines = 2, value = says ?: if (!browser.hasUpdateSource) "有自己的 latest.json 时，填在「接口与网络 → 应用更新」里就能检查" else ""))
         toggle("启动时自动检查更新", browser.local(AUTO_UPDATE, true)) { browser.setLocal(AUTO_UPDATE, it) }
         toggle("检查测试版", browser.updateBeta, "打开：测试版和正式版都检查，有更新的就提示；关闭：只检查正式版（测试版可能不稳定）") { browser.updateBeta = it }
         entry("导出日志", "出问题时导出最近的运行日志：手机扫码查看 / 保存", top = 24, action = "导出", icon = Icon.SAVE_ALT, open = ::shareLog)

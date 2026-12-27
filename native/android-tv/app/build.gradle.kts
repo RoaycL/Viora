@@ -3,13 +3,33 @@ plugins {
     id("com.android.application") version "9.1.0"
 }
 
-// `-Pviora.stableIdentity`: the package that takes over from the stable Flutter app on TV boxes.
-// Same application ID and the same certificate as the stable app (android/app/build.gradle.kts,
-// keystore/viora-test.jks unless CI injects one), and a versionCode above every stable code
-// (stable uses build numbers plus Flutter's per-ABI 1000/2000 offsets), so installing it is an
-// ordinary upgrade that keeps the stable app's data. The default build stays the preview package.
-val stableIdentity = providers.gradleProperty("viora.stableIdentity").isPresent
-val stableTakeoverBase = 100_000
+// The upgrade rehearsal and the release share the installed identity. Only an explicitly
+// requested production Release can offer GitHub updates. Keep preview installs independent.
+val releaseBuild = when (providers.gradleProperty("viora.release").orNull) {
+    "true" -> true
+    null, "false" -> false
+    else -> error("Use -Pviora.release=true for a signed production build.")
+}
+val stableIdentity = releaseBuild || providers.gradleProperty("viora.stableIdentity").isPresent
+val stableTakeoverBase = 100_000 // Above the legacy per-ABI version codes and offsets.
+
+fun releaseVersion(): Pair<String, Int> {
+    val version = rootProject.file("../../VERSION").readText().trim()
+    val channel = rootProject.file("../../release-channel").readText().trim()
+    require(version.matches(Regex("""[0-9]+\.[0-9]+\.[0-9]+\+[1-9][0-9]*"""))) {
+        "VERSION must be MAJOR.MINOR.PATCH+BUILD"
+    }
+    require(channel == "stable" || channel.matches(Regex("beta[1-9][0-9]*"))) {
+        "release-channel must be stable or betaN"
+    }
+    val build = version.substringAfter('+').toIntOrNull()
+    require(build != null && build <= 2_100_000_000 - stableTakeoverBase) {
+        "VERSION build number exceeds the Android versionCode limit"
+    }
+    val name = version.substringBefore('+') + if (channel == "stable") "" else "-$channel"
+    return name to stableTakeoverBase + build
+}
+val appVersion = if (stableIdentity) releaseVersion() else "0.3.0" to 3
 
 android {
     namespace = "com.viora.nativeplayer.tv"
@@ -19,8 +39,9 @@ android {
         applicationId = if (stableIdentity) "com.viora.viora" else "com.viora.nativeplayer.tv"
         minSdk = 24
         targetSdk = 36
-        versionCode = (if (stableIdentity) stableTakeoverBase else 0) + 3
-        versionName = "0.3.0"
+        versionCode = appVersion.second
+        versionName = appVersion.first
+        buildConfigField("boolean", "GITHUB_UPDATES", "false")
         testInstrumentationRunner = "com.viora.nativeplayer.tv.NativePlaybackSmoke"
         // The Rust libraries exist only for these; JNA would otherwise add x86/mips folders without them.
         // (With per-ABI splits, the split list does this filtering instead.)
@@ -29,11 +50,16 @@ android {
         }
     }
 
+    buildFeatures.buildConfig = true
+    buildTypes.getByName("release") {
+        buildConfigField("boolean", "GITHUB_UPDATES", releaseBuild.toString())
+        proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+    }
     if (stableIdentity) {
         signingConfigs {
             create("stable") {
                 val envStore = System.getenv("VIORA_KEYSTORE_PATH")
-                storeFile = if (envStore.isNullOrBlank()) rootProject.file("../../android/keystore/viora-test.jks") else File(envStore)
+                storeFile = if (envStore.isNullOrBlank()) rootProject.file("keystore/viora-test.jks") else File(envStore)
                 storePassword = System.getenv("VIORA_KEYSTORE_PASSWORD") ?: "viora-test"
                 keyAlias = System.getenv("VIORA_KEY_ALIAS") ?: "viora"
                 keyPassword = System.getenv("VIORA_KEY_PASSWORD") ?: "viora-test"
@@ -68,15 +94,6 @@ android {
         layout.buildDirectory.dir("viora-rust/kotlin").get().asFile.absolutePath
     )
 
-    // FFmpeg sound decoding (DTS, TrueHD ...): the stable app's own LGPL build and its Media3 glue
-    // (android/ffmpeg/build.sh, android/app/src/main/java/androidx/media3/decoder/ffmpeg).
-    sourceSets.getByName("main").jniLibs.directories.add(
-        layout.projectDirectory.dir("../../../android/app/src/main/jniLibs").asFile.absolutePath
-    )
-    sourceSets.getByName("main").java.directories.add(
-        layout.projectDirectory.dir("../../../android/app/src/main/java").asFile.absolutePath
-    )
-
     sourceSets.getByName("androidTest").assets.directories.add(
         layout.projectDirectory.dir("../../fixtures/media").asFile.absolutePath
     )
@@ -103,7 +120,7 @@ dependencies {
     implementation("androidx.recyclerview:recyclerview:1.4.0")
     implementation("androidx.media3:media3-exoplayer:1.11.1")
     implementation("androidx.media3:media3-ui:1.11.1")
-    // libass for ASS/SSA subtitles with their styling and effects (the stable app gets this from mpv).
+    // libass for ASS/SSA subtitles with their styling and effects.
     // MIT wrapper around libass (ISC); its Media3 version must match ours when upgrading.
     implementation("io.github.peerless2012:ass-media:0.6.0-rc01")
     // Engine bindings (UniFFI): JNA loads libviora_engine.so; suspend calls need coroutines.
@@ -118,6 +135,10 @@ dependencies {
 val verifyVioraRustCore by tasks.registering {
     doLast {
         for (abi in listOf("arm64-v8a", "armeabi-v7a", "x86_64")) {
+            val ffmpeg = layout.projectDirectory.file("src/main/jniLibs/$abi/libffmpegJNI.so").asFile
+            check(ffmpeg.isFile && ffmpeg.length() > 0) {
+                "Missing FFmpeg audio decoder for $abi. Restore $ffmpeg or run native/android-tv/ffmpeg/build.sh."
+            }
             val library = layout.buildDirectory.file("viora-rust/jniLibs/$abi/libviora_core.so").get().asFile
             check(library.isFile && library.length() > 0) {
                 "Missing Viora Rust core for $abi. Run scripts/native/build-tv-rust.sh before Gradle."
@@ -171,6 +192,11 @@ val buildProviderTestBridge by tasks.registering(Exec::class) {
     )
 }
 tasks.withType<Test>().matching { it.name == "testDebugUnitTest" }.configureEach {
+    val engine = layout.projectDirectory.dir("../../engine/target/release")
+    if (System.getProperty("os.name").startsWith("Mac", ignoreCase = true)) {
+        systemProperty("jna.library.path", engine.asFile.absolutePath)
+        systemProperty("viora.engine.host", engine.file("libviora_engine.dylib").asFile.absolutePath)
+    }
     if (System.getProperty("os.name").startsWith("Linux", ignoreCase = true)) {
         dependsOn(buildProviderTestBridge)
         val rangeFixture = layout.projectDirectory.file("../../fixtures/https-range-sample.mp4.gz.b64")
@@ -179,8 +205,8 @@ tasks.withType<Test>().matching { it.name == "testDebugUnitTest" }.configureEach
         // Downloaded files keep their Chinese titles; the JVM must read UTF-8 file names as Android does.
         environment("LC_ALL", "C.UTF-8")
         // EngineBrowserTest loads the host build of the engine (build-tv-engine.sh makes it).
-        systemProperty("jna.library.path", layout.projectDirectory.dir("../../engine/target/release").asFile.absolutePath)
-        systemProperty("viora.engine.host", layout.projectDirectory.file("../../engine/target/release/libviora_engine.so").asFile.absolutePath)
+        systemProperty("jna.library.path", engine.asFile.absolutePath)
+        systemProperty("viora.engine.host", engine.file("libviora_engine.so").asFile.absolutePath)
         systemProperty("viora.paths.bridge", layout.buildDirectory.file("viora-rust/host/libviora_paths.so").get().asFile.absolutePath)
     }
 }

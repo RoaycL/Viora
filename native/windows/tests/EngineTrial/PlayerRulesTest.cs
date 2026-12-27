@@ -78,10 +78,13 @@ internal static class PlayerRulesTest
         check(again.SubtitleLook.Label == "黄 · 阴影 · 粗", "subtitle look is saved");
 
         var episode = Item("e1", ItemKind.Episode, season: 1, episode: 1);
-        session.SaveMark(episode, new ManualMark(null, 90_000, null));
-        check(session.Mark(Item("e2", ItemKind.Episode, season: 1, episode: 2)).IntroEndMs == 90_000, "a mark serves the whole season");
-        check(session.Mark(Item("e3", ItemKind.Episode, season: 2, episode: 1)).IsEmpty, "another season has its own");
-        session.SaveMark(episode, new ManualMark());
-        check(session.Mark(episode).IsEmpty, "a mark can be cleared");
+        session.SaveMark("A", episode, new ManualMark(null, 90_000, null));
+        check(session.Mark("A", Item("e2", ItemKind.Episode, season: 1, episode: 2)).IntroEndMs == 90_000, "a mark serves the whole season");
+        check(session.Mark("A", Item("e3", ItemKind.Episode, season: 2, episode: 1)).IsEmpty, "another season has its own");
+        check(session.Mark("B", episode).IsEmpty, "same series ID on another server does not reuse a local mark");
+        session.SaveMark("B", episode, new ManualMark(null, 30_000, null));
+        session.SaveMark("A", episode, new ManualMark());
+        check(session.Mark("A", episode).IsEmpty && session.Mark("B", episode).IntroEndMs == 30_000, "clearing a mark is scoped to the playback server");
+        session.SaveMark("B", episode, new ManualMark());
     }
 }

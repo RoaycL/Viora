@@ -59,7 +59,7 @@ internal sealed partial class ShellWindow
         ShowTray();
         if (Engine.Local(FullscreenOnLaunch)) AppWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
         Engine.StartAutoSync();
-        if (Engine.Local(AutoUpdate, true) && Engine.UpdateManifest.Length > 0) _ = LookForUpdate();
+        if (Engine.Local(AutoUpdate, true) && Engine.HasUpdateSource) _ = LookForUpdate();
     }
 
     private void ShowTray()

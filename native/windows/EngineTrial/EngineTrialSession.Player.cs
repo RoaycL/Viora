@@ -13,6 +13,8 @@ namespace Viora.WinUI.EngineTrial;
 /// <summary>One version of what is playing, on one server.</summary>
 internal sealed record PlayerSource(string ServerId, string ServerName, ServerKind Kind, MediaItem Item, MediaSource Source);
 
+internal enum DownloadAction { Started, Paused, Resumed, OpenDownloads }
+
 /// <summary>字幕样式, as the stable app saves it.</summary>
 internal sealed record SubtitleLook(uint Color, string Edge, double Outline)
 {
@@ -273,27 +275,27 @@ internal sealed partial class EngineTrialSession
     /// <summary>This version's download on its own server's account, if there is one.</summary>
     public DownloadEntry? DownloadOf(PlayerSource o, string dir) => Downloads(dir).Find(o.ServerId, o.Item.Id, ScopeOf(o.ServerId), o.Source.Id);
 
-    /// <summary>Starts, pauses or goes on with the download of one version; says what it did.</summary>
-    public async Task<string> ToggleDownload(PlayerSource o, string dir)
+    /// <summary>Resolve a completed copy locally, even when its server is offline.</summary>
+    public async Task<DownloadAction> ToggleDownload(PlayerSource o, string dir)
     {
-        var account = On(o.ServerId);
         switch (DownloadOf(o, dir))
         {
             case { State: DownloadState.Downloading or DownloadState.Queued } running:
                 Downloads(dir).Pause(running.Id);
-                return "已暂停下载";
+                return DownloadAction.Paused;
             case { State: DownloadState.Paused or DownloadState.Failed } stopped:
                 await ResumeAnywhere(stopped, dir);
-                return "继续下载";
+                return DownloadAction.Resumed;
             case { State: DownloadState.Done }:
-                return "已下载，到「下载」页播放或删除";
+                return DownloadAction.OpenDownloads;
         }
+        var account = On(o.ServerId);
         var info = await account.PlaybackInfo(o.Item.Id, true);
         var source = SelectSource(info, o.Source.Id);
         var request = ForPlayback(o.ServerId, await account.StreamRequest(source, info.PlaySessionId));
         if (!ReferenceEquals(account, AccountOf(o.ServerId))) throw new FormException("下载账号已切换，请重新选择版本");
         await Downloads(dir).Add(o.ServerId, ScopeOf(o.ServerId), o.Item, source, request);
-        return "已开始下载，可在「下载」页查看进度";
+        return DownloadAction.Started;
     }
 
     public Task<IReadOnlyList<ExternalRating>> RatingsOf(MediaItem item, MediaItem? series = null) => Rate(RatingQueryOf(item, series));
@@ -359,8 +361,13 @@ internal sealed partial class EngineTrialSession
 
     // ---- 片头片尾标记 (one per season or movie, on this device like the stable app). ----
 
-    private string MarkKey(MediaItem item) => item.Kind == ItemKind.Episode
-        ? $"{ServerId}/{item.SeriesId ?? item.Id}#s{item.SeasonNumber ?? 0}" : $"{ServerId}/{item.Id}";
+    private string MarkKey(string serverId, MediaItem item, JsonObject all)
+    {
+        var local = item.Kind == ItemKind.Episode
+            ? $"{serverId}/{item.SeriesId ?? item.Id}#s{item.SeasonNumber ?? 0}" : $"{serverId}/{item.Id}";
+        if (all.Count == 0 || all.ContainsKey(local)) return local;
+        return _store.LegacyMarkKey(serverId, item) is { } key && all.ContainsKey(key) ? key : local;
+    }
 
     private JsonObject Marks()
     {
@@ -368,18 +375,20 @@ internal sealed partial class EngineTrialSession
         catch (System.Text.Json.JsonException) { return new JsonObject(); }
     }
 
-    public ManualMark Mark(MediaItem item)
+    public ManualMark Mark(string serverId, MediaItem item)
     {
-        if (Marks()[MarkKey(item)] is not JsonObject o) return new ManualMark();
+        var all = Marks();
+        if (all[MarkKey(serverId, item, all)] is not JsonObject o) return new ManualMark();
         long? Ms(string key) => o[key] is JsonValue v && v.TryGetValue<long>(out var ms) ? ms : null;
         return new ManualMark(Ms("introStart"), Ms("introEnd"), Ms("creditsFromEnd"));
     }
 
-    public void SaveMark(MediaItem item, ManualMark mark)
+    public void SaveMark(string serverId, MediaItem item, ManualMark mark)
     {
         var all = Marks();
-        if (mark.IsEmpty && mark.IntroStartMs is null) all.Remove(MarkKey(item));
-        else all[MarkKey(item)] = new JsonObject { ["introStart"] = mark.IntroStartMs, ["introEnd"] = mark.IntroEndMs, ["creditsFromEnd"] = mark.CreditsFromEndMs };
+        var key = MarkKey(serverId, item, all);
+        if (mark.IsEmpty && mark.IntroStartMs is null) all.Remove(key);
+        else all[key] = new JsonObject { ["introStart"] = mark.IntroStartMs, ["introEnd"] = mark.IntroEndMs, ["creditsFromEnd"] = mark.CreditsFromEndMs };
         _store.SetSetting(MarksKey, all.ToJsonString());
     }
 }

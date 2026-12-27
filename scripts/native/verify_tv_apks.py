@@ -15,6 +15,9 @@ from zipfile import BadZipFile, ZipFile
 
 from verify_artifact import TV_RUST_ABIS, check_artifact
 from verify_tv_upgrade import PREVIEW_APPLICATION_ID, check_upgrade, preview_version, signer_set
+from release_version import release_version
+
+STABLE_APPLICATION_ID = "com.viora.viora"
 
 # ELF class, e_machine (little-endian ET_DYN). File paths alone don't establish the ABI.
 ELF_ABIS = {"arm64-v8a": (2, 183), "armeabi-v7a": (1, 40), "x86_64": (2, 62)}
@@ -65,7 +68,7 @@ def verify_signature(apk: Path, tools: Path, expected: frozenset[str]) -> tuple[
     return fingerprints, debug_cert
 
 
-def inspect_manifest(apk: Path, tools: Path, *, installed: bool = False) -> tuple[int, bool]:
+def inspect_manifest(apk: Path, tools: Path, *, installed: bool = False, production: bool = False) -> tuple[int, bool]:
     badging = sdk("aapt2 dump badging", tools / ("aapt2.exe" if os.name == "nt" else "aapt2"),
                   "dump", "badging", apk)
     lines = [line.strip() for line in badging.splitlines()]
@@ -73,7 +76,14 @@ def inspect_manifest(apk: Path, tools: Path, *, installed: bool = False) -> tupl
     package = re.match(r"package: name='([^']+)' versionCode='([0-9]{1,10})' ", packages[0]) if packages else None
     if len(packages) != 1 or not package or " split=" in packages[0]:
         raise ValueError("Expected one standalone APK with a package name and version code.")
-    version = preview_version(package[1], int(package[2]))
+    if production:
+        release = release_version(Path(__file__).resolve().parents[2])
+        version = int(package[2])
+        if (package[1] != STABLE_APPLICATION_ID or version != 100_000 + int(release["build"])
+                or f" versionName='{release['display']}'" not in packages[0]):
+            raise ValueError("The production application ID, versionName or versionCode does not match VERSION.")
+    else:
+        version = preview_version(package[1], int(package[2]))
     launcher = f"{PREVIEW_APPLICATION_ID}.MainActivity"
     tv = re.findall(r"^leanback-launchable-activity: name='([^']+)'", badging, re.M)
     phone = re.findall(r"^launchable-activity: name='([^']+)'", badging, re.M)

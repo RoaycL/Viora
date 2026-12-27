@@ -148,8 +148,9 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         if (_preview) return;
         var now = features[_index];
         ShowDots();
-        Feature();
+        // Present sets the initial 播放 visibility before Put chooses a focus target.
         if (_shown?.Key != now.Key || at is null) _ = Present(now);
+        Feature();
     }
 
     /// <summary>Puts the picture's words and 播放 at the top, in place of a note.</summary>
@@ -399,8 +400,8 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         if (card.Feature is not { } feature) return;
         _preview = true;
         ShowDots();
-        Feature();
         Want(feature);
+        Feature();
     }
 
     protected override void Fit(double width, double height)

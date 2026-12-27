@@ -417,6 +417,8 @@ try
             done = trial.Downloads(downloads).Entries().FirstOrDefault(e => e.Id == started.Id && e.State == DownloadState.Done);
         }
         Check(done is not null && File.ReadAllText(done.Path) == "VIDEO-BYTES-0123456789", "download finishes");
+        Check(await trial.ToggleDownload(choice, downloads) == DownloadAction.OpenDownloads && trial.DownloadOf(choice, downloads)?.Id == done!.Id,
+            "pressing a completed download opens Downloads without restarting or replacing the task");
         var offline = EngineTrialSession.Offline(done!);
         Check(offline.Offline && offline.Url.StartsWith("file:"), "downloaded copy plays from disk");
         int before; lock (seen) before = seen.Count;
@@ -437,8 +439,13 @@ try
         trial.Downloads(downloads).Remove(done!.Id);
         trial.CloseDownloads(); // the process-wide downloader holds the database open (Windows locks it)
 
+#if VIORA_RELEASE
+        Check(trial.HasUpdateSource && trial.UpdateManifest == "", "official packages default to the repository release feed");
+#else
+        Check(!trial.HasUpdateSource, "a preview without a custom source cannot take an official installer");
         try { await trial.CheckUpdate(); Check(false, "update needs an address"); }
         catch (InvalidOperationException) { Check(true, "no update address: nothing is checked"); }
+#endif
         trial.UpdateManifest = address + "/latest.json";
         Check(await trial.CheckUpdate() is null, "update: same version is up to date");
         trial.UpdateManifest = address + "/latest-new.json";
@@ -514,11 +521,13 @@ try
         File.WriteAllText(stable, JsonSerializer.Serialize(new Dictionary<string, object>
         {
             ["flutter.viora.config.v1"] = oldConfig, ["flutter.viora.window.pinnedServers"] = new[] { "gone", "old1" },
+            ["flutter.update.manifestUrl"] = address + "/obsolete.json",
         }));
         var imported = trial.ImportStable(stable);
         Check(imported.Contains("服务器 1 台") && vault.Get("pw.old1") == "old-pw" && vault.Get("tmdb.apiKey") == "old-tmdb",
             "stable app's servers and plain-text secrets come over: " + imported);
         Check(!imported.Contains("old-pw"), "the summary names no secret");
+        Check(trial.UpdateManifest == address + "/latest-new.json", "import does not override this PC's current update source");
         Check(trial.PinnedServers().Select(s => s.Id).SequenceEqual(["old1"]), "the stable app's rail servers come along, those it no longer has don't");
         Check(trial.ImportStableOnce(stable) is null, "nothing comes over a second time by itself");
         var first = trial.ServerId!;
@@ -568,6 +577,10 @@ try
             },
         }),
         ["flutter.segments.settings.v1"] = "{\"providers\":[{\"id\":\"introdb\",\"base_url\":\"\",\"enabled\":true}],\"defaults_version\":2}",
+        ["flutter.update.manifestUrl"] = address + "/latest.json",
+        ["flutter.update.autoCheck"] = false,
+        ["flutter.update.useProxy"] = true,
+        ["flutter.update.includePrerelease"] = true,
     }));
     var held = new Dictionary<string, string>
     {
@@ -580,6 +593,8 @@ try
         File.WriteAllText(incomplete, "{");
         Check(fresh.ImportStableOnce(incomplete, held)?.Contains("失败") == true, "a truncated settings file is reported and leaves migration retryable");
         var said = fresh.ImportStableOnce(besides, held);
+        Check(fresh.UpdateManifest == address + "/latest.json" && !fresh.Local("auto_update", true) &&
+              fresh.UpdateBeta && fresh.UpdateProxied, "migration retains the update URL, privacy choice, proxy and beta opt-in");
         Check(newVault.Get("pw.a") == "sealed-pw" && newVault.Get("segments.introdb") == "intro-key", "passwords and keys come out of the stable app's vault");
         Check(newVault.Get("session.a")?.Contains("sealed-tok") == true && newVault.Get("session.b")?.Contains("plex-tok") == true, "sign-ins come along");
         Check(said?.Contains("服务器 3 台") == true && said.Contains("1 台服务器的密码没能读出来") && !said.Contains("sealed"), "only a server with neither asks again: " + said);

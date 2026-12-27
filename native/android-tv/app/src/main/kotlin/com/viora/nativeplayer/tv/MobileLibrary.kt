@@ -46,6 +46,7 @@ internal fun MobileActivity.load(body: LinearLayout, title: String, fetch: suspe
 
 internal fun MobileActivity.mine() = page("我的") { body ->
     val form = MobileForm(this, body)
+    form.entry("观看记录", "继续观看与最近播放", Icon.HISTORY, action = ::selectHistory)
     form.entry("收藏", "所有服务器的收藏", Icon.FAVORITE, 0xFFFF93AD.toInt()) {
         page("收藏") { items ->
             load(items, "收藏") {
@@ -56,10 +57,9 @@ internal fun MobileActivity.mine() = page("我的") { body ->
         }
     }
     form.entry("下载", "离线播放和下载管理", Icon.DOWNLOAD, 0xFF80D8C5.toInt()) { page("下载", ::downloadsPage) }
-    form.entry("观看记录", "继续观看与最近播放", Icon.HISTORY) { page("观看记录", ::history) }
 }
 
-private fun MobileActivity.unavailable(body: LinearLayout, names: List<String>) {
+internal fun MobileActivity.unavailable(body: LinearLayout, names: List<String>) {
     if (names.isNotEmpty()) body.addView(row("部分服务器未响应，点按重试", names.joinToString("、"),
         Icon.CLOUD_OFF, Tv.WARN, ::refresh).apply { background = surface() }, linear(FILL, bottom = dp(6)))
 }
@@ -101,6 +101,9 @@ internal fun MobileActivity.library(body: LinearLayout) {
 }
 
 private fun MobileActivity.serverLibrary(server: String, name: String) = page(name) { body ->
+    load(body, "继续观看") { slot ->
+        shelf(slot, "继续观看", browser.resumeOf(server, 24).map { card(ServerItem(server, it)) })
+    }
     load(body, "媒体库") { slot ->
         val libraries = browser.librariesOf(server)
         if (libraries.isEmpty()) slot.addView(emptyState(Icon.VIDEO_LIBRARY_OUTLINED, "此账号暂无媒体库"), linear(FILL))
@@ -182,16 +185,16 @@ internal fun MobileActivity.search() {
             }
         } else {
             var entries = emptyList<ServerItem>()
-            var shown: List<ServerItem>? = null
             var loading = true
-            fun draw() {
+            fun draw(reset: Boolean = false) {
                 val filtered = entries.filter {
                     val tv = it.item.kind == ItemKind.SERIES || it.item.kind == ItemKind.EPISODE
                     filter == 0 || tv == (filter == 2)
                 }
-                if (filtered == shown || loading && filtered.isEmpty() && shown == null) return
-                shown = filtered
-                showGrid(body, filtered.map(::card), incremental = true)
+                if (loading && filtered.isEmpty() && !reset) return
+                // The final batch can equal the last partial list. Still commit it so a pending
+                // return position is resolved against the complete result, after ListAdapter's diff.
+                showGrid(body, filtered.map(::card), incremental = !reset, complete = !loading)
             }
             body.addView(row {
                 background = surface(16)
@@ -208,7 +211,7 @@ internal fun MobileActivity.search() {
                         if (filter == index) return@button
                         filter = index
                         selectFilter()
-                        draw()
+                        draw(reset = true)
                     }, linear(0, weight = 1f))
                 }
                 selectFilter()

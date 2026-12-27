@@ -145,7 +145,7 @@ internal sealed partial class MpvPlayerPage
             VirtualKey.M => ToggleMute,
             VirtualKey.I => ToggleInfo,
             VirtualKey.D => ToggleDanmaku,
-            VirtualKey.F => ToggleFullscreen,
+            VirtualKey.F or VirtualKey.F11 => ToggleFullscreen,
             VirtualKey.P => ToggleMini,
             VirtualKey.A => CycleAudio,
             VirtualKey.C => CycleSubtitle,

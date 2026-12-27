@@ -10,6 +10,20 @@ class MobileSettingsTest {
         false, "viewer", "held", "", false, false)
     private val form = draft.copy(password = "")
 
+    @Test fun wideSettingsUseTheDesignBreakpointButKeepFormsReadable() {
+        // Same tablet rotated, then resized into a split-screen window.
+        assertEquals(true, wideSettings(1280, 800, 1f))
+        assertEquals(false, wideSettings(800, 1280, 1f))
+        assertEquals(false, wideSettings(720, 800, 1f))
+        // The upper scale cap is 0.9. A long landscape handset can fit both panes,
+        // unless accessibility sizing leaves too little room for inputs and values.
+        assertEquals(false, wideSettings(989, 720, 1f))
+        assertEquals(true, wideSettings(990, 720, 1f))
+        assertEquals(true, wideSettings(800, 400, 1f))
+        assertEquals(false, wideSettings(800, 400, 2f))
+        assertEquals(false, wideSettings(540, 320, 1f))
+    }
+
     @Test fun editKeepsOnlyTheSameAccountAndDestination() {
         assertEquals("held", form.mobileEdit(draft, false, "renamed | http://home.lan:8096/").password)
         assertThrows(FormException::class.java) { form.copy(username = "other").mobileEdit(draft, false, "home.lan:8096") }

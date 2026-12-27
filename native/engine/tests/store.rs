@@ -254,6 +254,52 @@ fn imports_windows_prefs_once() {
 }
 
 #[test]
+fn imports_update_source_and_opt_out_without_overwriting_native_choices() {
+    let android = r#"<map>
+      <boolean name="flutter.update.autoCheck" value="false" />
+      <boolean name="flutter.update.useProxy" value="true" />
+      <boolean name="flutter.update.includePrerelease" value="true" />
+      <string name="flutter.update.manifestUrl">https://example.org/latest.json?a=1&amp;b=2</string>
+    </map>"#;
+    let windows = json!({
+        "flutter.update.autoCheck": false,
+        "flutter.update.useProxy": true,
+        "flutter.update.includePrerelease": true,
+        "flutter.update.manifestUrl": "https://example.org/latest.json?a=1&b=2",
+    })
+    .to_string();
+    for prefs in [android, windows.as_str()] {
+        let store = Store::in_memory().unwrap();
+        let get = |key: &str| store.setting(key.into()).unwrap().unwrap();
+        let import = || {
+            store
+                .import_flutter_prefs(prefs.to_owned(), HashMap::new())
+                .unwrap()
+        };
+        assert_eq!(import().settings, 4);
+        assert_eq!(get("local.auto_update"), "0");
+        assert_eq!(get("local.update_proxy"), "1");
+        assert_eq!(get("update.include_beta"), "1");
+        assert_eq!(
+            get("update.manifest_url"),
+            "https://example.org/latest.json?a=1&b=2"
+        );
+        store
+            .set_setting("local.auto_update".into(), Some("1".into()))
+            .unwrap();
+        store
+            .set_setting(
+                "update.manifest_url".into(),
+                Some("https://local/latest.json".into()),
+            )
+            .unwrap();
+        assert_eq!(import().settings, 0);
+        assert_eq!(get("local.auto_update"), "1");
+        assert_eq!(get("update.manifest_url"), "https://local/latest.json");
+    }
+}
+
+#[test]
 fn imports_android_xml() {
     let escaped = legacy_config()
         .replace('&', "&amp;")

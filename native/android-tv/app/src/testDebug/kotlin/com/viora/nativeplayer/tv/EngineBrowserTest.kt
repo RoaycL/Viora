@@ -32,6 +32,7 @@ import uniffi.viora_engine.AggregatedTitle
 import uniffi.viora_engine.ServerItem
 import uniffi.viora_engine.danmakuTarget
 import uniffi.viora_engine.SubtitleLanguage
+import uniffi.viora_engine.SyncSection
 import uniffi.viora_engine.segmentConfigDefaults
 import uniffi.viora_engine.WebDavConfig
 import uniffi.viora_engine.ServerAccount
@@ -76,6 +77,8 @@ class EngineBrowserTest {
                 path == "/Users/AuthenticateByName" && body.contains("\"Pw\":\"secret-pw\"") ->
                     200 to """{"AccessToken":"tok-123","User":{"Id":"u1"}}"""
                 path == "/Users/AuthenticateByName" -> 401 to "{}"
+                path == "/latest.json" -> 200 to """{"version":"0.18.0-beta1","prerelease":true,
+                    "assets":{"android":{"url":"universal.apk"},"android-arm64-v8a":{"url":"arm64.apk"}}}"""
                 path == "/dav/Viora/" && exchange.requestMethod == "MKCOL" -> 201 to ""
                 path == "/dav/Viora/config.json" && exchange.requestMethod == "PUT" -> {
                     cloud = body
@@ -163,6 +166,22 @@ class EngineBrowserTest {
         work.coroutineContext[Job]!!.children.toList().forEach { it.join() }
     }
     private fun EngineBrowser.saved() = visibleServers().map { saved(it) to passwordOf(it.id) }
+
+    @Test
+    fun previewCannotFollowProductionAndCustomUpdatesRespectChannelAndAbi() = runBlocking {
+        browser().use { app ->
+            assertFalse(app.hasUpdateSource)
+            assertTrue(runCatching { app.checkUpdate("arm64-v8a") }.exceptionOrNull() is IllegalArgumentException)
+            app.updateManifest = "$address/latest.json"
+            assertTrue(app.hasUpdateSource)
+            assertNull(app.checkUpdate("arm64-v8a"))
+            app.updateBeta = true
+            assertEquals("$address/arm64.apk", app.checkUpdate("arm64-v8a")?.downloadUrl)
+            assertEquals("$address/universal.apk", app.checkUpdate("armeabi-v7a")?.downloadUrl)
+            app.updateManifest = ""
+            assertFalse(app.hasUpdateSource)
+        }
+    }
 
     @Test
     fun droppingAccountKeepsAnInFlightArgumentAliveButRejectsNewCalls() = runBlocking {
@@ -271,9 +290,11 @@ class EngineBrowserTest {
             phone.webDavSync.save(dav, auto = false)
             // A device that never synced merges (nothing is lost), like the stable app.
             assertEquals("已合并云端（Android TV · JVM test）的配置并上传：新增服务器 1 台", phone.webDavSync.sync())
+            assertTrue(phone.webDavSync.state.applied)
             assertEquals(listOf(EngineBrowser.Saved(ServerKind.JELLYFIN, address, "alice") to "secret-pw"), phone.saved())
             val merged = cloud
             phone.webDavSync.sync()
+            assertFalse("unchanged sync must not reset an open form", phone.webDavSync.state.applied)
             assertEquals("nothing new, nothing sent", merged, cloud)
         }
         // 局域网: the TV sends to a third device that has 接收配置 open, with its code.
@@ -285,9 +306,9 @@ class EngineBrowserTest {
                 try {
                     val where = "127.0.0.1:${receiver.port()}"
                     val wrong = if (receiver.code() == "1111") "2222" else "1111"
-                    val refused = runCatching { tv.lanSend(where, wrong) }.exceptionOrNull()!!
+                    val refused = runCatching { tv.lanSend(where, wrong, SyncSection.entries) }.exceptionOrNull()!!
                     assertEquals("配对码不对，请看电视屏幕上的 4 位数字", EngineBrowser.lanMessage(refused))
-                    assertEquals("新增服务器 1 台、WebDAV 同步", tv.lanSend(where, receiver.code()))
+                    assertEquals("新增服务器 1 台、WebDAV 同步", tv.lanSend(where, receiver.code(), SyncSection.entries))
                     assertEquals(listOf("来自Android TV · JVM test：新增服务器 1 台、WebDAV 同步"), imported.toList())
                     assertEquals(listOf(EngineBrowser.Saved(ServerKind.JELLYFIN, address, "alice") to "secret-pw"), box.saved())
                 } finally {
@@ -330,6 +351,11 @@ class EngineBrowserTest {
             assertTrue(settings.segments().useProxy)
 
             browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            val networkOnly = browser.payload(listOf(SyncSection.NETWORK))
+            assertTrue(networkOnly.contains("proxy.example"))
+            for (secret in listOf("secret-pw", "alice", "tmdb-key", "pmdb-key", "abcd1234")) {
+                assertFalse("unselected section was sent", networkOnly.contains(secret))
+            }
             try {
                 settings.enableParental(12, "1234", blockUnrated = true)
                 assertEquals(emptyList<String>(), browser.items().map { it.id }) // neither title is rated

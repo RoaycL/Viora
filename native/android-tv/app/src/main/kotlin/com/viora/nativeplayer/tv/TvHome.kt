@@ -450,7 +450,8 @@ internal class HomePage(app: EngineTvActivity) : TvPage(app) {
             r.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
             if (items != resume) r.cards(items.map { o ->
                 val show = preview(feature(o, "继续观看"))
-                app.cards.watched(o, { refreshResume() }, onFocus = { show(); warm(o) }, server = names[o.serverId].orEmpty())
+                app.cards.watched(o, { refreshResume() }, onFocus = { show(); warm(o) },
+                    server = names[o.serverId].orEmpty(), continueWatching = true)
             })
             resume = items
             r.title("继续观看", if (syncing) "同步中" else "")

@@ -5,7 +5,11 @@ on:
     paths:
       - 'native/windows/**'
       - 'native/android-tv/**'
-      - 'scripts/native/build-tv-*.sh'
+      - 'scripts/native/**'
+      - 'assets/**'
+      - 'VERSION'
+      - 'release-channel'
+      - '.github/workflows/release.yml'
       - 'native/core/**'
       - 'native/engine/**'
       - '.github/workflows/native-engine.yml'
@@ -14,17 +18,26 @@ on:
     paths:
       - 'native/windows/**'
       - 'native/android-tv/**'
-      - 'scripts/native/build-tv-*.sh'
+      - 'scripts/native/**'
+      - 'assets/**'
+      - 'VERSION'
+      - 'release-channel'
+      - '.github/workflows/release.yml'
       - 'native/core/**'
       - 'native/engine/**'
       - '.github/workflows/native-engine.yml'
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_version:
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: native-engine-${{ github.ref }}
+  group: native-engine-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -85,7 +98,7 @@ jobs:
       VIORA_OPENSUBTITLES_KEY: ${{ secrets.OPENSUBTITLES_API_KEY }}
       VIORA_DANDANPLAY_APP_ID: ${{ secrets.DANDANPLAY_APP_ID }}
       VIORA_DANDANPLAY_APP_SECRET: ${{ secrets.DANDANPLAY_APP_SECRET }}
-    timeout-minutes: 40
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v5
         with:
@@ -182,31 +195,44 @@ jobs:
           name: viora-tv-android-test-apk
           path: native/android-tv/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
           retention-days: 3
-      - name: Takeover package (stable app's ID and certificate, above its version codes)
-        # Built last: it reuses the release output folder. Not published anywhere.
+      - name: Build the actual upgrade candidate and verify its installed identity
         working-directory: native/android-tv
         env:
           VIORA_MAVEN_CENTRAL_MIRROR: google-cloud
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.release_version }}
         run: |
           set -euo pipefail
-          gradle --no-daemon :app:assembleRelease -Pviora.stableIdentity
-          mkdir -p "$RUNNER_TEMP/takeover"
-          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/takeover/viora-tv-takeover.apk"
-          tag=$(gh api repos/${{ github.repository }}/releases/latest --jq .tag_name)
-          gh release download "$tag" --repo ${{ github.repository }} --pattern 'Viora-*-android.apk' --dir "$RUNNER_TEMP/stable"
-          bt="$ANDROID_HOME/build-tools/36.0.0"
-          badge() { "$bt/aapt2" dump badging "$1" | head -1; }
-          cert() { "$bt/apksigner" verify --print-certs "$1" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p'; }
-          new=$(badge "$RUNNER_TEMP/takeover/viora-tv-takeover.apk"); old=$(badge "$RUNNER_TEMP"/stable/*.apk)
-          echo "takeover: $new"; echo "stable $tag: $old"
-          code() { sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" <<<"$1"; }
-          grep -q "name='com.viora.viora'" <<<"$new"
-          test "$(code "$new")" -gt "$(code "$old")"
-          test -n "$(cert "$RUNNER_TEMP/takeover/viora-tv-takeover.apk")"
-          test "$(cert "$RUNNER_TEMP/takeover/viora-tv-takeover.apk")" = "$(cert "$RUNNER_TEMP"/stable/*.apk)"
-          cp "$RUNNER_TEMP"/stable/*.apk "$RUNNER_TEMP/takeover/stable.apk"
-          echo "Takeover package: same ID and certificate as stable $tag, higher version code." >> "$GITHUB_STEP_SUMMARY"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          check() { python3 -B ../../scripts/native/verify_tv_release.py "$@" --production --build-tools "$tools"; }
+          out=app/build/outputs/apk/release
+          takeover="$RUNNER_TEMP/takeover"
+          mkdir -p "$takeover"
+          # Pin the last Flutter stable. 'latest' will eventually be a native build without the old vault.
+          gh release download v0.17.8 --repo "$GITHUB_REPOSITORY" --pattern 'Viora-0.17.8-android.apk' --output "$takeover/stable.apk"
+          echo "246cad551bfde7883de9677dcb62d59e24eccd547aa03c629cffd0f0e66339ba  $takeover/stable.apk" | sha256sum -c -
+          mode=-Pviora.stableIdentity
+          if [[ -n "$VERSION" ]]; then mode=-Pviora.release=true; fi
+          gradle --no-daemon :app:assembleRelease "$mode"
+          check "$out/app-release.apk"
+          cp "$out/app-release.apk" "$takeover/viora-tv-takeover.apk"
+          if [[ -n "$VERSION" ]]; then
+            dist="$RUNNER_TEMP/distribution"
+            mkdir -p "$dist"
+            cp "$out/app-release.apk" "$dist/Viora-$VERSION-android.apk"
+            gradle --no-daemon :app:assembleRelease "$mode" -Pviora.abiSplits
+            for abi in arm64-v8a armeabi-v7a x86_64; do
+              check "$out/app-$abi-release.apk" --abi "$abi"
+              cp "$out/app-$abi-release.apk" "$dist/Viora-$VERSION-android.split-$abi.apk"
+            done
+          fi
+      - uses: actions/upload-artifact@v4
+        if: inputs.release_version != ''
+        with:
+          name: release-android
+          path: ${{ runner.temp }}/distribution/*.apk
+          if-no-files-found: error
+          retention-days: 14
       - uses: actions/upload-artifact@v4
         with:
           name: viora-tv-takeover-apk
@@ -266,7 +292,7 @@ jobs:
           if-no-files-found: ignore
 
   tv-upgrade:
-    # Upgrade from the latest stable release, with a server and its password in it, to the takeover
+    # Upgrade from the pinned legacy release, with a server and its password in it, to the takeover
     # package. Failing here means users could not upgrade, or would have to type passwords again.
     # Not the Android TV image: that one has no root, which putting a server in place needs.
     needs: android-tv
@@ -427,6 +453,7 @@ jobs:
         shell: pwsh
         run: |
           dotnet publish native/windows/Viora.Native.Windows.csproj -c Release -p:Platform=x64 -r win-x64 `
+            -p:VioraRelease=${{ inputs.release_version != '' }} `
             -p:VioraEngine=true `
             -p:VioraMpvDir="$env:RUNNER_TEMP/mpv" `
             -p:VioraEngineBindings="$PWD/native/engine/target/bindings/cs" `
@@ -436,6 +463,8 @@ jobs:
           foreach ($dll in 'viora_engine.dll', 'viora_core.dll', 'libmpv-2.dll', 'libEGL.dll', 'libGLESv2.dll') {
             if (!(Test-Path "$env:RUNNER_TEMP/viora-windows-release/$dll")) { throw "$dll was not published next to the app" }
           }
+          python -B scripts/native/verify_artifact.py windows "$env:RUNNER_TEMP/viora-windows-release" --require-rust
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: The Release shell starts and stays up
         shell: pwsh
         run: |
@@ -458,4 +487,38 @@ jobs:
         with:
           name: viora-windows-release-with-engine
           path: ${{ runner.temp }}/viora-windows-release
+          retention-days: 14
+
+      - name: Build and test native setup and portable ZIP
+        if: inputs.release_version != '' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.release_version }}
+        run: |
+          $version = $env:VERSION
+          if (!$version) {
+            $version = ((python -B scripts/native/release_version.py) -match '^display=') -replace '^display=', ''
+            if ($LASTEXITCODE -or !$version) { throw "Missing version" }
+          }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          $source = "$env:RUNNER_TEMP/viora-windows-release"
+          $dist = "$env:RUNNER_TEMP/distribution"
+          New-Item -ItemType Directory -Force $dist | Out-Null
+          & $iscc "/DAppVersion=$version" "/DSourceDir=$source" "/DOutputDir=$dist" native/windows/installer/viora.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ./native/windows/installer/Test-Upgrade.ps1 -Installer "$dist/Viora-$version-windows-setup.exe" -Version "$version"
+          $zip = "$dist/Viora-$version-windows-portable.zip"
+          [IO.Compression.ZipFile]::CreateFromDirectory($source, $zip)
+          python -B scripts/native/verify_artifact.py windows $zip --require-rust
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: inputs.release_version != ''
+        with:
+          name: release-windows
+          path: ${{ runner.temp }}/distribution/*
+          if-no-files-found: error
           retention-days: 14

@@ -29,6 +29,12 @@ internal sealed partial class ShellWindow
             var log = Path.Combine(dir, "shots.log");
             Directory.CreateDirectory(dir);
             void Note(string line) => File.AppendAllText(log, $"{DateTime.Now:HH:mm:ss} {line}{Environment.NewLine}");
+            void CheckCaption(bool back)
+            {
+                if ((_captionBack?.Visibility == Visibility.Visible) != back ||
+                    (_titleDrag is { } strip && strip.Margin.Left != (back ? CaptionButtonWidth : 0)))
+                    throw new InvalidOperationException($"Incorrect Back/drag area on {_enginePage?.GetType().Name}, layers {_layers.Count}, player {_mpvPage is not null}");
+            }
             Viora.WinUI.Mpv.MpvTrace.Sink = Note;
             try
             {
@@ -56,6 +62,7 @@ internal sealed partial class ShellWindow
                 Note($"tmdb built in: {uniffi.viora_engine.VioraEngineMethods.TmdbBuiltinAvailable()}");
                 SelectPage(ShellPage.Library);
                 await Shot("2-library", 3);
+                CheckCaption(false);
                 var record = Engine.Servers().First();
                 var libraries = await Engine.OpenServer(record.Id) ?? [];
                 if (_enginePage is LibraryPage cards)
@@ -69,6 +76,7 @@ internal sealed partial class ShellWindow
                     PinServer(record.Id, "demo");
                     OpenPinned(record.Id);
                     await Shot("2f-rail-server", 6);
+                    CheckCaption(true);
                     EditPins(true);
                     _hover = true;
                     Layout();
@@ -80,33 +88,44 @@ internal sealed partial class ShellWindow
                 }
                 EditServer(null);
                 await Shot("2d-server-add", 3);
-                EngineBack();
+                CheckCaption(true);
+                NavigateBack(false);
+                CheckCaption(false);
                 EditServer(record.Id);
                 await Shot("2e-server-edit", 3);
-                EngineBack();
+                CheckCaption(true);
+                NavigateBack(false);
+                CheckCaption(false);
                 Go(new ServerPage(this, record.Id), deeper: true);
                 await Shot("3-server", 10);
+                CheckCaption(true);
                 var library = libraries.FirstOrDefault(l => l.Name.Length > 0);
                 if (library is not null)
                 {
                     Go(new WallPage(this, record.Id, library), deeper: true);
                     await Shot("4-library-grid", 8);
+                    CheckCaption(true);
                     var items = await Engine.Items(library.Id);
                     if (items.FirstOrDefault() is { } item)
                     {
                         OpenOn(new uniffi.viora_engine.ServerItem(record.Id, item));
                         await Shot("5-detail", 8);
+                        CheckCaption(true);
                         Note($"detail: {TopDetail?.Describe ?? "none"}");
                         for (var i = 0; i < 2; i++) TopDetail?.View.Navigate(Windows.System.VirtualKey.Down);
                         await Shot("5a-detail-rows", 4);
                         for (var i = 0; i < 8; i++) TopDetail?.View.Navigate(Windows.System.VirtualKey.Down);
                         await Shot("5a-detail-end", 4);
-                        PopLayer();
+                        NavigateBack(false);
+                        if (TopDetail is not null || _enginePage is not WallPage)
+                            throw new InvalidOperationException("Back from details did not return to the library grid");
+                        CheckCaption(true);
                         try
                         {
                             await PlayOnEngine(new uniffi.viora_engine.ServerItem(record.Id, item));
                             if (_mpvPage is { } mpv)
                             {
+                                CheckCaption(false);
                                 await Task.Delay(TimeSpan.FromSeconds(25));
                                 mpv.ShotShowChrome();
                                 await Shot("5b-player", 1, mpv);
@@ -130,6 +149,7 @@ internal sealed partial class ShellWindow
                                 var again = await mpv.ShotProbe(Path.Combine(dir, "5d-mpv-transcoded.bmp"));
                                 Note($"transcoded picture: {(again is { } t ? $"top 0x{t.Top:X8} bottom 0x{t.Bottom:X8}" : "none")}");
                                 mpv.Close();
+                                CheckCaption(true);
                                 Note($"player closed: {_mpvPage is null}; window {AppWindow.Size.Width}x{AppWindow.Size.Height}");
                             }
                             else if (_playerWindow is { } player)
@@ -146,6 +166,7 @@ internal sealed partial class ShellWindow
                 }
                 SelectPage(ShellPage.History);
                 await Shot("6-history", 6);
+                CheckCaption(false);
                 SelectPage(ShellPage.Favorites);
                 await Shot("7-favorites", 6);
                 SelectPage(ShellPage.Search);

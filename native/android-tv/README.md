@@ -1,13 +1,14 @@
 # Viora 原生 Android
 
-手机、平板与 Android TV 使用同一套 Kotlin、Android Views、Media3 和 Rust 引擎。预览包 `com.viora.nativeplayer.tv` 可以和正式版同时安装。0.3.0 开始同时提供普通桌面入口和电视入口，默认根据系统电视模式、Leanback 能力和触摸屏自动选择。可以在设置中切换界面模式。原生客户端无需 Flutter SDK。FFmpeg 音频扩展及签名配置仍引用仓库的 `android/` 目录。
+手机、平板与 Android TV 使用同一套 Kotlin、Android Views、Media3 和 Rust 引擎。预览包 `com.viora.nativeplayer.tv` 可以和正式版同时安装。0.3.0 开始同时提供普通桌面入口和电视入口，默认根据系统电视模式、Leanback 能力和触摸屏自动选择。可以在设置中切换界面模式。本目录包含 FFmpeg 音频扩展和签名配置，构建无需 Flutter SDK。
 
 ## 手机和平板
 
-- 底栏包括首页、资源库、观看记录、设置。首页右上角的头像打开「我的」，可查看收藏、下载和观看记录。旁边的搜索支持片名、拼音或首字母。
+- 底栏包括首页、资源库、观看记录、设置。首页左上角的头像打开「我的」，可查看观看记录、收藏和下载。右上角的搜索支持片名、拼音或首字母。
+- 下载页可以直接设置下载限速和播放时暂停下载。宽屏设置页左侧为分类，右侧为当前设置或表单。旋转屏幕时保留正在编辑的内容。
 - 左右滑动首页大图切换推荐，点「查看详情」打开作品。点海报栏的「全部」可浏览整组作品。详情页可切换版本、选集、收藏和下载，宽屏会把播放操作放在剧照旁边。服务器和线路在资源库管理。
 - 播放时轻点显示或隐藏控制栏。双击左侧或右侧快退或快进，双击中间切换播放。横划预览进度，松手确认。左侧上下滑调亮度，右侧上下滑调音量，长按临时使用两倍速。手机播放时请求横屏，平板和分屏跟随系统。
-- 只有显式设置 `-Pviora.stableIdentity` 的覆盖测试包沿用旧应用包名、签名和数据目录。安装前保留旧安装包和数据备份。预览包不会读取另一应用的私有数据。旧下载清单及手动片段标记尚未自动迁移。
+- 覆盖安装会保留同一应用的数据目录。先备份旧安装包和用户数据。预览包不会读取另一应用的私有数据。
 
 ## 构建并检查 APK
 
@@ -25,6 +26,22 @@ python3 ../../scripts/native/verify_artifact.py android-tv "$apk" --require-rust
 adb install -r "$apk"
 adb shell am start -n com.viora.nativeplayer.tv/.MainActivity
 ```
+
+## 发布与升级
+
+在 `native/android-tv` 目录运行下列命令。两种签名构建都使用 `com.viora.viora`。仅使用预览包时不需要设置这些参数。
+
+| 用途 | Gradle 命令 | 未指定自定义更新源时 |
+|---|---|---|
+| 并行预览 | `gradle :app:assembleRelease` | 无自动更新，生成未签名 APK |
+| 覆盖安装演练 | `gradle :app:assembleRelease -Pviora.stableIdentity` | 无自动更新 |
+| 对外发布 | `gradle :app:assembleRelease -Pviora.release=true` | 查询 `RoaycL/Viora` 的 GitHub Releases |
+
+- 覆盖演练和发布读取根目录的 `VERSION` 和 `release-channel`。例如 `0.17.9+84` 配合 `beta3` 生成 `0.17.9-beta3`，`versionCode` 为 100084。每次发布都要递增 `+` 后面的构建号。上线前核对旧包和新包签名，确认新包的 `versionCode` 更高。
+- 按架构拆分时增加 `-Pviora.abiSplits`，三个 ABI 的 `versionCode` 与通用包一致。两次构建使用同一个输出目录，应先复制通用包再构建拆分包。
+- 通过 `VIORA_KEYSTORE_PATH`、`VIORA_KEYSTORE_PASSWORD`、`VIORA_KEY_ALIAS`、`VIORA_KEY_PASSWORD` 指定签名。未指定密钥库时沿用仓库测试证书 `keystore/viora-test.jks`，切换证书会破坏原位升级。
+- 手机和平板在「设置 → 关于与更新」、电视在「设置 → 接口与网络 → 应用更新」可填写自定义 `latest.json`，清空后恢复上表的默认行为。首次迁入旧版偏好时，保留自定义更新清单、自动检查、代理和测试版选择，已有原生设置优先。
+- FFmpeg 的 Java 解码器与三种 ABI 的 `libffmpegJNI.so` 位于 `app/src/main`。升级音频扩展时，在 Linux 上运行 `ffmpeg/build.sh <NDK 路径>`，或使用 GitHub Actions 的「FFmpeg 音频扩展」工作流。
 
 ## 媒体服务器（Rust 引擎）
 
@@ -82,7 +99,7 @@ Android API 24+。首次建议使用本机或 U 盘上的 H.264/AAC MP4，避免
 
 Android TV 和 Google TV 的模拟器测试还独立给 Media3 播放器喂入同一部合成影片的进度：Rust 只允许有效的 250 ms 断点，明确零进度、缺失、其他影片或超出时长都不触发跳转。非黑首帧和返回原影片行由现有测试页面另行验证，不能据此把测试播放器的续播算作 App 的媒体库功能。
 
-下一道验收应从 Debug 应用的片库入口走完整个合成流程：添加服务器 → 选影片版本 → 在同一播放窗口应用断点 → 退出上报 → 用同账号重开，另一个账号不得继承进度。此后仍需独立验收真实服务端、电视遥控器和界面一致性、数据迁移、签名更新及回退。现有 Flutter 稳定版保留。
+下一道验收应从 Debug 应用的片库入口走完整个合成流程：添加服务器 → 选影片版本 → 在同一播放窗口应用断点 → 退出上报 → 用同账号重开，另一个账号不得继承进度。此后仍需独立验收真实服务端、电视遥控器和界面一致性、数据迁移、签名更新及回退。
 
 仅原生调试包的仪器测试在应用内存里绑定一部合成影片，不从启动参数、片名或快照读取播放地址。测试通过本机回环服务取得播放信息，先由 Rust 选版本，再用遥控器在测试片库按确定键进入 Media3，核对版本和会话、实际请求与非黑首帧。合成短片结束、控制栏可见且播放窗口持焦后，第一次返回必须隐藏控制栏并让画面持焦，第二次返回必须回到原影片行且片库窗口持焦。剧集等未绑定条目必须留在片库并显示原因。退出预览后释放绑定。此路径没有连接真实服务器，不代表已支持服务器登录、剧集选集或云端续播。
 
@@ -98,6 +115,8 @@ Android TV 和 Google TV 的模拟器测试还独立给 Media3 播放器喂入�
 单测覆盖续播状态、来源标识、选片 URI 和本地跳转边界（对应共享契约的 `seekAndReport.positionMs`），不替代上述设备验收。此阶段不提供媒体库、联网、跨设备或跨服务器进度同步、FFmpeg 扩展音轨解码、mpv 回退或正式签名分发。
 
 ## 遥控器对照
+
+电视模式下搜索页左侧为字母和数字键盘，右侧为最近搜索或结果。从键盘最右侧按右键进入结果，选中首行海报后按上键进入分类。支持语音识别的设备还会显示「语音」。
 
 以 `lib/features/player/player_page.dart` 的 `_onKey`、`_seekBy`、`_holdDelta` 和 `lib/app/app.dart` 的退出逻辑为准。按 `test/player_page_test.dart` 与 `test/tv_exit_test.dart` 的行为验收：
 

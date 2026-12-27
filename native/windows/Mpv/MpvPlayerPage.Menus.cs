@@ -468,7 +468,7 @@ internal sealed partial class MpvPlayerPage
         {
             if (_context is not { } context) return;
             _mark = mark;
-            _engine.SaveMark(context.Item, mark);
+            _engine.SaveMark(context.ServerId, context.Item, mark);
             // What was just marked is not skipped in this viewing: the position is right on its edge.
             MergeSegments();
             foreach (var s in _segments.Where(s => s.Provider == "manual" && at >= s.StartMs - 1000 && at < s.EndMs)) _handled.Add(Key(s));

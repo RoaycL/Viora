@@ -1,6 +1,7 @@
 """Exercise the phone UI on the disposable upgrade emulator."""
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 from xml.etree import ElementTree
@@ -52,6 +53,10 @@ def main():
     try:
         shell("wm", "user-rotation", "lock", "0")
         home = find("我的", rotation=0)
+        controls = {n.get("content-desc"): int(re.findall(r"\d+", n.get("bounds"))[0]) for n in home.iter("node")
+                    if n.get("package") == APP and n.get("content-desc") in ("我的", "搜索")}
+        if len(controls) != 2 or controls["我的"] >= controls["搜索"]:
+            raise SystemExit(f"Expected the profile at the left of the home toolbar, got {controls}")
         capture("home")
         # The live catalogue may be disabled. When populated, its main action
         # must stay on screen without scrolling, even on the shortest display.
@@ -70,8 +75,16 @@ def main():
         find("收藏")
         capture("profile")
         find("下载", click=True)
-        find("暂无下载。在影片详情页选择版本后即可下载。")
+        find("下载限速")
+        find("播放时暂停下载")
+        find("CI Offline" if "--migrated" in sys.argv else "暂无下载。在影片详情页选择版本后即可下载。")
         capture("downloads")
+        find("返回", click=True)
+        find("收藏")
+        find("观看记录", click=True)
+        history = find("刷新")
+        if any(n.get("package") == APP and n.get("content-desc") == "返回" for n in history.iter("node")):
+            raise SystemExit("Profile history must select the main History tab, not push a child page.")
         find("设置", click=True)
         find("界面模式")
         capture("settings")

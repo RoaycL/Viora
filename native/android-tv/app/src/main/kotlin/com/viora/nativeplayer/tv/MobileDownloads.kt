@@ -10,8 +10,9 @@ import uniffi.viora_engine.DownloadState
 
 internal fun MobileActivity.downloadsPage(body: LinearLayout) {
     val queue = browser.downloads(downloadDir)
+    MobileForm(this, body).downloadControls()
     val entries = column()
-    body.addView(entries, linear(FILL))
+    body.addView(entries, linear(FILL, top = dp(12)))
     fun current(id: String) = browser.downloadsShown(downloadDir).firstOrNull { it.id == id }
         ?: throw FormException("此下载已删除或账号已切换，请刷新")
     fun act(id: String) = work {

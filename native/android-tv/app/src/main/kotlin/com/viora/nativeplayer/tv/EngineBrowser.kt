@@ -207,11 +207,13 @@ internal class EngineBrowser(
         return Saved(record.kind, address, record.username)
     }
 
-    /**
-     * Where the native app's updates are described (a latest.json address). Blank by
-     * default: the GitHub releases hold the stable Flutter app, whose packages and
-     * version numbers are not this app's, so they must never be offered as an update.
-     */
+    // A preview or takeover rehearsal never follows the production feed. An explicit
+    // latest.json overrides GitHub on a production install and can be cleared to restore it.
+    val hasUpdateSource get() = BuildConfig.GITHUB_UPDATES || updateManifest.isNotBlank()
+    val updateSourceLabel get() = if (updateManifest.isNotBlank()) hostOf(updateManifest) ?: "自定义地址"
+        else if (BuildConfig.GITHUB_UPDATES) "GitHub · RoaycL/Viora" else "未配置，暂不检查更新"
+    val updateManifestHint get() = if (BuildConfig.GITHUB_UPDATES) "留空使用 GitHub 发布页" else "留空关闭更新检查"
+
     var updateManifest: String
         get() = store.setting(UPDATE_MANIFEST).orEmpty()
         set(value) = store.setSetting(UPDATE_MANIFEST, value.trim().ifEmpty { null })
@@ -223,9 +225,9 @@ internal class EngineBrowser(
     /** A newer package for this TV, or null when up to date. */
     suspend fun checkUpdate(abi: String?): UpdateInfo? {
         val manifest = updateManifest
-        require(manifest.isNotEmpty()) { "还没有填更新地址" }
+        require(BuildConfig.GITHUB_UPDATES || manifest.isNotBlank()) { "还没有填更新地址" }
         val current = checkNotNull(appVersionParse(identity.appVersion)) { "读不出这个版本号：${identity.appVersion}" }
-        return updateCheck(identity, UpdateConfig("", "", manifest, updateBeta, settings.proxyBase, local("update_proxy")),
+        return updateCheck(identity, UpdateConfig("RoaycL", "Viora", manifest, updateBeta, settings.proxyBase, local(SettingsPage.UPDATE_PROXY)),
             UpdatePlatform.ANDROID, abi, current)
     }
 
@@ -358,8 +360,10 @@ internal class EngineBrowser(
     /** Devices on this network with 接收配置 open. */
     suspend fun lanDiscover(): List<LanTarget> = uniffi.viora_engine.lanDiscover(700u, null, null)
 
-    /** Sends every server and setting (keys included, as the stable app does) to [address]. */
-    suspend fun lanSend(address: String, code: String): String = uniffi.viora_engine.lanSend(address, code, host.payload())
+    suspend fun lanSend(address: String, code: String, sections: List<SyncSection>): String {
+        if (sections.isEmpty()) throw FormException("请至少选择一项发送内容")
+        return uniffi.viora_engine.lanSend(address, code, payload(sections))
+    }
 
     /** A code to enter at plex.tv/link; [plexToken] tells when it is linked. */
     suspend fun plexPin(): PlexPin = plexCreatePin(identity)

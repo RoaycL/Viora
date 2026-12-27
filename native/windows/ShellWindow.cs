@@ -84,6 +84,9 @@ internal sealed partial class ShellWindow : Window
         _root.Children.Add(_top);
         Content = _root;
         InstallStableTitleBar();
+#if VIORA_ENGINE
+        InstallCaptionActions();
+#endif
         SetStableFirstWindowPlacement();
         ReadSeekStep();
         ReadAppearancePreference();
@@ -121,7 +124,11 @@ internal sealed partial class ShellWindow : Window
         _mouseFocusedRail = null; // No stale hover-return when an explicit navigation takes over.
         _cancelSettingsPanelEntry?.Invoke();
         if (!openHomeDraft) _cancelHomeDraftHandoff?.Invoke();
-        if (page != _selected || _catalogOpen) Show(page, openHomeDraft);
+        var change = page != _selected || _catalogOpen;
+#if VIORA_ENGINE
+        change |= InEngineChild;
+#endif
+        if (change) Show(page, openHomeDraft);
         var state = _keyboard ? FocusState.Keyboard : FocusState.Programmatic;
         // Empty pages must leave a usable target, not focus an empty container.
         if (_pageFocus is null)
@@ -774,19 +781,22 @@ internal sealed partial class ShellWindow : Window
             args.GetCurrentPoint(_root).Properties.PointerUpdateKind != PointerUpdateKind.XButton1Pressed) return;
         _keyboard = false;
         args.Handled = true;
+        NavigateBack(false);
+    }
+
+    // Back in the title bar, mouse button 4, Esc and Alt+Left take the same route.
+    private void NavigateBack(bool repeated)
+    {
 #if VIORA_ENGINE
         if (_mpvPage is { } player)
         {
             player.Back();
             return;
         }
-        if (EngineBack()) return;
+        // A child may still be loading while focus is on the rail. A visible
+        // caption arrow must pop that child on its first click.
+        if (!repeated && _populatedDetail is null && EngineBack()) return;
 #endif
-        NavigateBack(false);
-    }
-
-    private void NavigateBack(bool repeated)
-    {
         switch (ShellNavigation.Back(_selected, OnRail(), _catalogOpen, repeated))
         {
             case ShellDestination.Content:
@@ -821,6 +831,13 @@ internal sealed partial class ShellWindow : Window
             player.OnKey(args);
             return;
         }
+        if (args.Key == VirtualKey.F11 && !args.KeyStatus.IsMenuKeyDown &&
+            !ModifierDown(VirtualKey.Control) && !ModifierDown(VirtualKey.Shift))
+        {
+            args.Handled = true;
+            if (!args.KeyStatus.WasKeyDown) ToggleShellFullscreen();
+            return;
+        }
 #endif
         var key = args.Key;
         if (key is not (VirtualKey.Escape or VirtualKey.GoBack or
@@ -844,15 +861,6 @@ internal sealed partial class ShellWindow : Window
             Layout();
             return;
         }
-#if VIORA_ENGINE
-        if ((alt ? key == VirtualKey.Left : key is VirtualKey.Escape or VirtualKey.GoBack) &&
-            !args.KeyStatus.WasKeyDown && _populatedDetail is null && EngineBack())
-        {
-            args.Handled = true;
-            _keyboard = true;
-            return;
-        }
-#endif
         if (alt ? key == VirtualKey.Left : key is VirtualKey.Escape or VirtualKey.GoBack)
         {
             args.Handled = true;

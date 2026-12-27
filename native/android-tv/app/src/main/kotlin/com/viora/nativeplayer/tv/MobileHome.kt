@@ -47,8 +47,8 @@ internal fun MobileActivity.home(body: LinearLayout) {
     if (servers.isNotEmpty()) {
         if (!trends) body.addView(row("浏览资源库", servers.joinToString("、") { nameOf(it) },
             Icon.VIDEO_LIBRARY_OUTLINED) { page("资源库", ::library) }.apply { background = surface() }, linear(FILL, top = dp(8)))
-        homeShelf(body, "继续观看") { browser.continueWatching(it) }
-        homeShelf(body, "最近入库") { browser.recentlyAdded(it) }
+        homeShelf(body, "继续观看", browser::continueWatching)
+        homeShelf(body, "最近入库", browser::recentlyAdded)
     }
     if (!trends) {
         if (servers.isEmpty()) addServer()
@@ -74,12 +74,27 @@ internal fun MobileActivity.home(body: LinearLayout) {
 }
 
 private fun MobileActivity.homeShelf(
-    body: LinearLayout, title: String, fetch: suspend (suspend (List<ServerItem>) -> Unit) -> List<ServerItem>,
+    body: LinearLayout, title: String,
+    fetch: suspend ((List<String>) -> Unit, suspend (List<ServerItem>) -> Unit) -> List<ServerItem>,
 ) = load(body, title) { slot ->
     var shown = emptyList<ServerItem>()
+    var complete = false
+    var missed = emptyList<String>()
     val update by lazy {
         slot.removeAllViews() // Replace the loading label once, on the first non-empty reply.
-        updatingShelf(slot, title)
+        updatingShelf(slot, title) { grid ->
+            if (complete && missed.isEmpty()) {
+                showGrid(grid, shown.map(::card))
+            } else {
+                // Leaving Home cancels its requests. A partial shelf must never become a final grid.
+                load(grid, title) { status ->
+                    val all = fetch({ unavailable(status, it) }) { partial ->
+                        showGrid(grid, partial.map(::card), incremental = true, complete = false)
+                    }
+                    showGrid(grid, all.map(::card), incremental = true)
+                }
+            }
+        }
     }
     suspend fun draw(entries: List<ServerItem>) {
         currentCoroutineContext().ensureActive()
@@ -87,7 +102,9 @@ private fun MobileActivity.homeShelf(
         shown = entries
         update(entries.map(::card))
     }
-    draw(fetch(::draw))
+    draw(fetch({ missed = it }, ::draw))
+    complete = true
+    unavailable(slot, missed)
 }
 
 /** A single screen-width page. A resize keeps the same title selected. */

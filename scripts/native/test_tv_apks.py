@@ -50,6 +50,19 @@ class ApkUpgradeTests(unittest.TestCase):
             for name, content in self.files.items():
                 archive.writestr(name, content)
 
+    def test_production_requires_installed_id_and_both_version_numbers(self):
+        release = {"build": "86", "display": "0.18.0-beta2"}
+        real = BADGING.replace(gate.PREVIEW_APPLICATION_ID, "com.viora.viora", 1)
+        real = real.replace("versionCode='2'", "versionCode='100086'").replace("0.2.0", release["display"])
+        with patch.object(gate, "release_version", return_value=release), patch.object(gate, "sdk") as sdk:
+            sdk.return_value = real
+            self.assertEqual(gate.inspect_manifest(self.new, Path("sdk"), production=True), (100086, False))
+            for bad in (real.replace("100086", "86"), real.replace("-beta2", ""),
+                        real.replace("com.viora.viora", gate.PREVIEW_APPLICATION_ID)):
+                sdk.return_value = bad
+                with self.assertRaisesRegex(ValueError, "production"):
+                    gate.inspect_manifest(self.new, Path("sdk"), production=True)
+
     def run_gate(self, certs=CERTS, badging=BADGING, *, failure="", extra=()):
         responses = iter((CERTS, PREVIOUS, certs, badging))
 

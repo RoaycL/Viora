@@ -7,6 +7,7 @@ if [[ $# != 1 || ! -d "$1/bin" ]]; then
 fi
 root=$(cd "$(dirname "$0")/../.." && pwd)
 llvm=$(cd "$1" && pwd)
+toolchain="${VIORA_RUST_TOOLCHAIN:-1.100.1}"
 core="$root/native/core"
 out="$root/native/android-tv/app/build/viora-rust/jniLibs"
 debug_out="$root/native/android-tv/app/build/viora-rust/debugJniLibs"
@@ -20,29 +21,30 @@ build() {
     echo "Missing NDK API 24 linker for $abi: $driver" >&2
     return 2
   fi
-  local key=${target^^}
-  key=${key//-/_}
+  local key
+  key=$(printf '%s' "$target" | tr '[:lower:]-' '[:upper:]_')
   local shim="$stage/$abi-favorite-jni.o"
   "$driver" -std=c11 -Wall -Wextra -Wconversion -Werror -fPIC -I"$core/include" \
     -c "$core/src/favorite_jni.c" -o "$shim"
   env "CARGO_TARGET_${key}_LINKER=$driver" \
     "CARGO_TARGET_${key}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=$shim" CARGO_TARGET_DIR="$core/target" \
-    cargo +1.100.1 build --locked --offline --release --features favorite-jni --manifest-path "$core/Cargo.toml" --target "$target"
+    cargo "+$toolchain" build --locked --offline --release --features favorite-jni --manifest-path "$core/Cargo.toml" --target "$target"
   local lib="$core/target/$target/release/libviora_core.so"
-  local -a aligns
-  mapfile -t aligns < <("$llvm/bin/llvm-readelf" -lW "$lib" | awk '$1 == "LOAD" {print $NF}')
-  if (( ${#aligns[@]} == 0 )); then
+  local aligns
+  aligns=$("$llvm/bin/llvm-readelf" -lW "$lib" | awk '$1 == "LOAD" {print $NF}')
+  if [[ -z "$aligns" ]]; then
     echo "No ELF load segments in $abi Rust core." >&2
     return 1
   fi
   local alignment
-  for alignment in "${aligns[@]}"; do
+  for alignment in $aligns; do
     if [[ ! "$alignment" =~ ^0x[0-9a-fA-F]+$ ]] || (( alignment < 16384 )); then
       echo "Viora Rust core for $abi is not 16 KiB page compatible." >&2
       return 1
     fi
   done
-  install -D -m 644 "$lib" "$stage/$abi/libviora_core.so"
+  mkdir -p "$stage/$abi"
+  install -m 644 "$lib" "$stage/$abi/libviora_core.so"
   # The negotiated fixture JNI is deliberately not linked into libviora_core.
   # Its separate shared object is packaged by Gradle's Debug source set only.
   "$driver" -std=c11 -Wall -Wextra -Wconversion -Werror -fPIC -shared \
@@ -57,6 +59,7 @@ build x86_64-linux-android x86_64-linux-android x86_64
 
 # A failed build must not update an earlier complete set.
 for abi in arm64-v8a armeabi-v7a x86_64; do
-  install -D -m 644 "$stage/$abi/libviora_core.so" "$out/$abi/libviora_core.so"
-  install -D -m 644 "$stage/$abi/libviora_verified_fixture.so" "$debug_out/$abi/libviora_verified_fixture.so"
+  mkdir -p "$out/$abi" "$debug_out/$abi"
+  install -m 644 "$stage/$abi/libviora_core.so" "$out/$abi/libviora_core.so"
+  install -m 644 "$stage/$abi/libviora_verified_fixture.so" "$debug_out/$abi/libviora_verified_fixture.so"
 done

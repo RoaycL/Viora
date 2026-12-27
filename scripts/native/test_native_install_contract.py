@@ -1,11 +1,14 @@
-"""Source-level guard for the preview's side-by-side install contract (v1)."""
+"""Native production upgrades and side-by-side preview installs."""
 
 import re
+import subprocess
+import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from verify_tv_upgrade import PREVIEW_APPLICATION_ID
+from release_version import already_published, release_version
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,72 +33,72 @@ def launcher_categories(android_app):
 
 
 class NativeInstallContractTests(unittest.TestCase):
-    def application_id(self, android_app):
-        """The ID of the default build. Only the TV app may have a second one, behind its opt-in flag."""
-        gradle = (android_app / "build.gradle.kts").read_text(encoding="utf-8")
-        assignments = re.findall(r"(?m)^\s*applicationId\s*=\s*([^\n]+)", gradle)
-        self.assertEqual(len(assignments), 1, "Recheck the package IDs for all variants.")
-        takeover = re.fullmatch(r'if \(stableIdentity\) "com\.viora\.viora" else ("[^"]+")', assignments[0].strip())
-        if takeover:
-            # The package that upgrades the stable app on TVs is only built when asked for by name.
-            self.assertEqual(
-                re.findall(r"(?m)^\s*va[lr] stableIdentity\b.*$", gradle),
-                ['val stableIdentity = providers.gradleProperty("viora.stableIdentity").isPresent'],
-            )
-            self.assertFalse(any("viora.stableIdentity" in line for line in self.gradle_properties()),
-                             "The takeover build must stay opt-in.")
-            assignments = [takeover.group(1)]
-        match = re.fullmatch(r'\s*"([A-Za-z][\w]*(?:\.[A-Za-z][\w]*)+)"\s*(?://.*)?',
-                             assignments[0], flags=re.ASCII)
-        self.assertIsNotNone(match, "The source check requires a literal applicationId.")
-        return match.group(1)
+    def test_stable_must_upgrade_the_last_native_beta_even_after_a_legacy_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
 
-    def gradle_properties(self):
-        path = ROOT / "native/android-tv/gradle.properties"
-        return path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
 
-    def test_native_android_shares_both_launchers_but_keeps_a_separate_preview_id(self):
-        stable = ROOT / "android/app"
-        native = ROOT / "native/android-tv/app"
-        stable_id = self.application_id(stable)
-        self.assertEqual(stable_id, "com.viora.viora", "Changing the stable ID breaks updates.")
-        native_id = self.application_id(native)
-        self.assertNotEqual(native_id, stable_id,
-                            "A default TV build must not take the stable Android package ID.")
-        self.assertEqual(native_id, PREVIEW_APPLICATION_ID,
-                         "Changing the preview ID prevents upgrading installed previews.")
+            git("init", "-q")
+            git("tag", "v0.17.8", git("write-tree"))
+            (root / "VERSION").write_text("0.17.9+85\n")
+            (root / "release-channel").write_text("stable\n")
+            git("add", "VERSION")
+            git("tag", "beta-v0.17.9-beta4", git("write-tree"))
+            tags = ["v0.17.8", "beta-v0.17.9-beta4"]
+            release = release_version(root)
+            for build in ("1", "85"):
+                with self.assertRaisesRegex(ValueError, "must exceed 85 from beta-v0.17.9-beta4"):
+                    already_published(root, dict(release, build=build), tags)
+            self.assertFalse(already_published(root, dict(release, build="86"), tags))
+            self.assertTrue(already_published(root, release, tags + ["v0.17.9"]))
+            (root / "release-channel").write_text("beta5\n")
+            self.assertTrue(already_published(root, release_version(root), ["v0.17.9"]))
+            with self.assertRaisesRegex(ValueError, "Cannot verify release history"):
+                already_published(root, release, ["v0.17.7"])
 
-        stable_launchers, stable_leanback = launcher_categories(stable)
-        self.assertTrue({MOBILE_LAUNCHER, TV_LAUNCHER}.issubset(stable_launchers))
-        self.assertEqual(stable_leanback, "false", "Keep the stable app installable without Leanback.")
-        native_launchers, native_leanback = launcher_categories(native)
-        self.assertIn(TV_LAUNCHER, native_launchers)
-        self.assertIn(MOBILE_LAUNCHER, native_launchers)
-        self.assertEqual(native_leanback, "false", "Phones and tablets do not require Leanback.")
+    def test_malformed_channel_does_not_silently_publish_a_stable_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "VERSION").write_text("0.18.0+85\n")
+            for channel, tag in [("beta12", "beta-v0.18.0-beta12"), ("stable", "v0.18.0")]:
+                (root / "release-channel").write_text(channel)
+                self.assertEqual(release_version(root)["tag"], tag)
+            for channel in ("", "beta0", "bet a1", "stable\nbeta1"):
+                (root / "release-channel").write_text(channel)
+                with self.assertRaisesRegex(ValueError, "release-channel"):
+                    release_version(root)
 
-    def test_windows_native_exe_is_not_the_stable_installer_target(self):
-        cmake = (ROOT / "windows/CMakeLists.txt").read_text(encoding="utf-8")
-        match = re.search(r'(?m)^\s*set\(BINARY_NAME\s+"([\w.-]+)"\s*\)', cmake)
-        self.assertIsNotNone(match, "Recheck the stable executable name used by the installer.")
-        old_exe = match.group(1).casefold() + ".exe"
-        installer = (ROOT / "windows/installer/viora.iss").read_text(encoding="utf-8")
+    def test_android_release_replaces_stable_and_preview_is_independent(self):
+        app = ROOT / "native/android-tv/app"
+        gradle = (app / "build.gradle.kts").read_text(encoding="utf-8")
+        assignments = re.findall(r'(?m)^\s*applicationId\s*=\s*([^\n]+)', gradle)
+        self.assertEqual(assignments, [f'if (stableIdentity) "com.viora.viora" else "{PREVIEW_APPLICATION_ID}"'])
+        self.assertIn('releaseBuild || providers.gradleProperty("viora.stableIdentity").isPresent', gradle)
+        self.assertIn('providers.gradleProperty("viora.release")', gradle)
+        self.assertIn('null, "false" -> false', gradle)
+        props = app.parent / "gradle.properties"
+        if props.exists():
+            self.assertNotRegex(props.read_text(), r"(?m)^\s*viora\.(release|stableIdentity)\s*=")
+        launchers, leanback = launcher_categories(app)
+        self.assertTrue({MOBILE_LAUNCHER, TV_LAUNCHER}.issubset(launchers))
+        self.assertEqual(leanback, "false", "Do not exclude handhelds from updates.")
+
+    def test_windows_installer_keeps_app_id_and_targets_published_exe(self):
+        project = ROOT / "native/windows/Viora.Native.Windows.csproj"
+        exe = (ET.parse(project).findtext("./PropertyGroup/AssemblyName") or project.stem) + ".exe"
+        installer = (project.parent / "installer/viora.iss").read_text(encoding="utf-8")
+        self.assertIn("AppId={{1E6A7C84-E0FD-473C-8D9B-D76936AB5E5B}", installer.splitlines())
+        self.assertIn("UninstallDisplayIcon={app}\\" + exe, installer.splitlines())
         for section in ("Icons", "Run"):
             with self.subTest(section=section):
                 body = re.search(rf"(?ms)^\[{section}\]\s*\n(.*?)(?=^\[|\Z)", installer)
-                self.assertIsNotNone(body, f"Stable installer no longer has [{section}].")
+                self.assertIsNotNone(body)
                 destinations = re.findall(r'(?im)(?:^|;)\s*Filename:\s*"\{app\}\\([^"\\/]+\.exe)"',
                                           body.group(1))
-                self.assertEqual({path.casefold() for path in destinations}, {old_exe},
-                                 f"Stable [{section}] must launch the stable executable.")
-
-        project = ROOT / "native/windows/Viora.Native.Windows.csproj"
-        names = [node.text or "" for node in ET.parse(project).findall("./PropertyGroup/AssemblyName")]
-        # For this SDK-style project without an AssemblyName override, the stem is the default.
-        for name in names + [project.stem]:
-            self.assertRegex(name.strip(), r"^[\w.-]+$",
-                             "Recheck the evaluated executable name for all configurations.")
-            self.assertNotEqual(name.strip().casefold() + ".exe", old_exe,
-                                "Do not give the side-by-side native app the stable installer name.")
+                self.assertEqual(set(destinations), {exe})
+        self.assertNotIn(r'Type: filesandordirs; Name: "{app}\data"', installer)
 
 
 if __name__ == "__main__":

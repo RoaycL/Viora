@@ -30,6 +30,17 @@
   <PropertyGroup Condition="'$(VioraEngine)' == 'true'">
     <DefineConstants>$(DefineConstants);VIORA_ENGINE</DefineConstants>
     <NoWarn>$(NoWarn);CS8981;CS0618</NoWarn>
+    <!-- The package, About page and Rust updater must agree on beta ordering.
+         Use the fourth (numeric) component only in the Windows file version. -->
+    <_VioraVersion>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/../../VERSION').Trim())</_VioraVersion>
+    <_VioraChannel>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/../../release-channel').Trim())</_VioraChannel>
+    <VersionPrefix>$([System.Text.RegularExpressions.Regex]::Replace('$(_VioraVersion)', '\+[0-9]+$', ''))</VersionPrefix>
+    <VersionSuffix Condition="'$(_VioraChannel)' != 'stable'">$(_VioraChannel)</VersionSuffix>
+    <AssemblyVersion>$(_VioraVersion.Replace('+', '.'))</AssemblyVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(VioraRelease)' == 'true'">
+    <DefineConstants>$(DefineConstants);VIORA_RELEASE</DefineConstants>
   </PropertyGroup>
   <ItemGroup Condition="'$(VioraEngine)' == 'true'">
     <Compile Include="$(VioraEngineBindings)/*.cs" />
@@ -119,5 +130,13 @@
   </Target>
   <Target Name="RequireVioraRustCore" BeforeTargets="PrepareForBuild">
     <Error Condition="!Exists('$(VioraRustDll)')" Text="Missing Viora Rust core. Run cargo build --locked --offline --release --manifest-path native/core/Cargo.toml with the Windows x64 toolchain." />
+  </Target>
+  <Target Name="ValidateVioraRelease" BeforeTargets="PrepareForBuild;PrepareForPublish">
+    <Error Condition="'$(VioraEngine)' == 'true' and !$([System.Text.RegularExpressions.Regex]::IsMatch('$(_VioraVersion)', '^[0-9]+\.[0-9]+\.[0-9]+\+[1-9][0-9]*$'))"
+           Text="Expected VERSION to contain a version and build number, e.g. 0.17.9+84." />
+    <Error Condition="'$(VioraEngine)' == 'true' and !$([System.Text.RegularExpressions.Regex]::IsMatch('$(_VioraChannel)', '^(stable|beta[1-9][0-9]*)$'))"
+           Text="Expected release-channel to contain stable or betaN." />
+    <Error Condition="'$(VioraRelease)' == 'true' and ('$(VioraEngine)' != 'true' or '$(Configuration)' != 'Release')"
+           Text="The official Windows updater requires a Release build with -p:VioraEngine=true." />
   </Target>
 </Project>

@@ -10,8 +10,8 @@ use crate::net::{json_i32, json_str};
 use crate::store::{LegacySecret, PendingReport, ServerRecord};
 use crate::time::parse_iso_ms;
 
-/// shared_preferences string values by key, without the `flutter.` prefix.
-/// Windows keeps a JSON object; Android an XML map of `<string name=..>`.
+/// Strings and update switches, without the legacy `flutter.` prefix.
+/// Windows stores a JSON object. Android uses XML strings and boolean attributes.
 pub fn read_prefs(contents: &str) -> Option<HashMap<String, String>> {
     let text = contents.trim_start_matches('\u{feff}').trim();
     let strip = |k: &str| k.strip_prefix("flutter.").unwrap_or(k).to_owned();
@@ -21,7 +21,16 @@ pub fn read_prefs(contents: &str) -> Option<HashMap<String, String>> {
         };
         return Some(
             map.into_iter()
-                .filter_map(|(k, v)| Some((strip(&k), v.as_str()?.to_owned())))
+                .filter_map(|(k, v)| {
+                    let name = strip(&k);
+                    match v {
+                        Value::String(s) => Some((name, s)),
+                        Value::Bool(b) if name.starts_with("update.") => {
+                            Some((name, b.to_string()))
+                        }
+                        _ => None,
+                    }
+                })
                 .collect(),
         );
     }
@@ -50,7 +59,39 @@ pub fn read_prefs(contents: &str) -> Option<HashMap<String, String>> {
         }
         rest = &rest[end + 9..];
     }
+    for tag in text.split("<boolean ").skip(1) {
+        let (attrs, _) = tag.split_once('>')?;
+        if let (Some(name), Some(value)) = (attr(attrs, "name"), attr(attrs, "value")) {
+            let name = strip(&name);
+            if name.starts_with("update.") {
+                out.insert(name, value);
+            }
+        }
+    }
     Some(out)
+}
+
+/// Old clients kept these outside the server config. Preserve explicit opt-outs:
+/// an absent auto-check preference defaults to enabled on both native clients.
+pub fn update_settings(prefs: &HashMap<String, String>) -> Vec<(String, String)> {
+    let mut settings = Vec::new();
+    for (old, new) in [
+        ("update.autoCheck", "local.auto_update"),
+        ("update.useProxy", "local.update_proxy"),
+        ("update.includePrerelease", "update.include_beta"),
+    ] {
+        if let Some(value) = prefs.get(old).and_then(|v| v.parse::<bool>().ok()) {
+            settings.push((new.to_owned(), u8::from(value).to_string()));
+        }
+    }
+    if let Some(url) = prefs
+        .get("update.manifestUrl")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        settings.push(("update.manifest_url".to_owned(), url.to_owned()));
+    }
+    settings
 }
 
 fn attr(attrs: &str, name: &str) -> Option<String> {

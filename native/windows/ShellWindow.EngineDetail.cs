@@ -33,6 +33,7 @@ internal sealed partial class ShellWindow
         _layers.Add(new Layer(view, under, focused, detail));
         _root.Children.Add(view);
         under.Visibility = Visibility.Collapsed;
+        UpdateCaption();
     }
 
     /// <summary>Takes the top page away and goes back to where it was opened from. False when there is none.</summary>
@@ -48,6 +49,7 @@ internal sealed partial class ShellWindow
         var state = _keyboard ? FocusState.Keyboard : FocusState.Programmatic;
         if (top.Return?.Focus(state) != true && !(top.Under is EngineRowsPage page && page.FocusLast(state))) FocusContent(state);
         _root.Children.Remove(top.View);
+        UpdateCaption();
         return true;
     }
 
@@ -60,6 +62,7 @@ internal sealed partial class ShellWindow
         }
         if (_layers.Count > 0) _layers[0].Under.Visibility = Visibility.Visible;
         _layers.Clear();
+        UpdateCaption();
     }
 
     private void Open(EngineDetail detail)
@@ -68,14 +71,15 @@ internal sealed partial class ShellWindow
         detail.Start();
     }
 
-    /// <summary>选集, and 继续观看's right click: the series, at this episode.</summary>
-    private async void OpenWatched(MediaItem item, string server)
+    /// <summary>选集 and right-click pin this episode. A completed card lets the series choose what's next.</summary>
+    private async void OpenWatched(MediaItem item, string server, bool next = false)
     {
         if (item is not { Kind: ItemKind.Episode, SeriesId: { } series }) { OpenOn(new ServerItem(server, item)); return; }
         try
         {
             var whole = await Engine.Item(server, series);
-            Open(new EngineDetail(this, new ServerItem(server, whole), item.SeasonNumber, item.SeasonNumber is null ? null : item.EpisodeNumber));
+            var season = next ? null : item.SeasonNumber;
+            Open(new EngineDetail(this, new ServerItem(server, whole), season, season is null ? null : item.EpisodeNumber));
         }
         catch (Exception e) { SayOnHome(EngineTrialSession.Describe(e)); }
     }
@@ -534,7 +538,15 @@ internal sealed partial class ShellWindow
             try
             {
                 System.IO.Directory.CreateDirectory(EnginePlaces.DownloadDir);
-                _shell.SayOnHome(await Engine.ToggleDownload(o, EnginePlaces.DownloadDir));
+                switch (await Engine.ToggleDownload(o, EnginePlaces.DownloadDir))
+                {
+                    case DownloadAction.OpenDownloads:
+                        if (_shell.TopDetail == this) _shell.SelectPage(ShellPage.Downloads);
+                        return;
+                    case DownloadAction.Paused: _shell.SayOnHome("已暂停下载"); break;
+                    case DownloadAction.Resumed: _shell.SayOnHome("继续下载"); break;
+                    case DownloadAction.Started: _shell.SayOnHome("已开始下载，可在「下载」页查看进度"); break;
+                }
             }
             catch (Exception e) { _shell.SayOnHome("下载失败：" + EngineTrialSession.Describe(e)); }
             ShowButtons();

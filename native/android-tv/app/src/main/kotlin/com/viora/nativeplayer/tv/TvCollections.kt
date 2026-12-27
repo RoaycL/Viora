@@ -1,10 +1,16 @@
 package com.viora.nativeplayer.tv
 
+import android.content.Intent
+import android.icu.text.BreakIterator
+import android.speech.RecognizerIntent
 import android.text.Editable
 import android.text.TextWatcher
+import android.view.FocusFinder
 import android.view.Gravity
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Job
@@ -87,154 +93,258 @@ internal class HistoryPage(app: EngineTvActivity) : CollectionPage(app, "观看�
     }
 }
 
-/** 搜索 (lib/features/search/search_page.dart): the servers' titles by name, pinyin or initials. */
+/** 搜索 (lib/features/search/search_page.dart): the keyboard stays put as the results scroll. */
 internal class SearchPage(app: EngineTvActivity) : TvPage(app) {
-    private val head = LineBox(app, block = true)
-    private val box = Field(app, null, hint = "搜索电影、剧集", action = EditorInfo.IME_ACTION_SEARCH) { go() }
-    private val status = app.text(18, Tv.TEXT3, value = ABOUT)
-    private val under = LineBox(app, block = true)
-    override val view = wall(Shape.POSTER, head)
+    private val box: Field = Field(app, "片名 / 拼音首字母（如 sgdlr）", hint = "时光代理人", action = EditorInfo.IME_ACTION_SEARCH) { go() }
+    private val status = app.text(20, Tv.TEXT3, lines = 3, value = ABOUT)
+    private val keyboard = LineBox(app, block = true)
+    private val message = LineBox(app, block = true)
+    private val grid = WallView(app, Shape.SEARCH_POSTER, app.pool, message, Tv.W - RESULTS)
     private var asked: Job? = null
     private var searched = ""
-    private var found: List<AggregatedTitle> = emptyList()
-    private var kind = 0
-    private var busy = false
+    private var resultKey: String? = null
+    private var inResults = false
+    private var inHeader = false
+    private var summary = ABOUT
+
+    override val view: FrameLayout = object : FrameLayout(app) {
+        override fun focusSearch(focused: View, direction: Int): View? {
+            if (!keyboard.hasFocus()) return super.focusSearch(focused, direction)
+            val next = FocusFinder.getInstance().findNextFocus(keyboard, focused, direction)
+            if (next != null) return next
+            return when (direction) {
+                FOCUS_UP -> app.barTarget(this@SearchPage)
+                FOCUS_RIGHT -> resultTarget()
+                else -> null
+            } ?: focused
+        }
+
+        override fun requestChildFocus(child: View, focused: View) {
+            super.requestChildFocus(child, focused)
+            inResults = child === grid
+            if (inResults) inHeader = message.hasFocus()
+        }
+    }
 
     override fun start() {
-        head.gravity = Gravity.CENTER_HORIZONTAL
-        head.setPadding(0, Tv.PAGE_TOP, 0, 8)
-        box.box.setPadding(76, 0, 28, 0)
-        box.box.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 26f)
-        head.addView(LineBox(app).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(android.widget.FrameLayout(app).apply {
-                addView(box, FILL, WRAP)
-                addView(app.icon(Icon.SEARCH, 32, Tv.TEXT2), frame(32, 32, Gravity.CENTER_VERTICAL or Gravity.START, left = 26))
-            }, linear(880))
-            addView(PillButton(app, "搜索", onPress = ::go), linear(start = 16))
-        })
-        head.addView(status, linear(top = 16))
-        head.addView(under, linear(FILL))
+        grid.above = { app.barTarget(this) }
+        grid.aside = { keyboard.focusTarget() }
+        view.addView(grid, frame(FILL, FILL, left = RESULTS, top = Tv.PAGE_TOP))
+        view.addView(keyboard, frame(560, WRAP, left = Tv.SAFE, top = Tv.PAGE_TOP))
+        keyboard.addView(app.pageTitle("搜索"))
+        keyboard.addView(box, linear(FILL, top = 32))
+        // The search tab autofocuses the field for physical keyboards. Open the IME only on OK.
+        box.box.showSoftInputOnFocus = false
+        val outline = box.box.onFocusChangeListener
+        box.box.setOnFocusChangeListener { field, focused ->
+            outline?.onFocusChange(field, focused)
+            if (!focused) box.hideKeyboard()
+        }
+        box.box.setOnClickListener {
+            app.getSystemService(InputMethodManager::class.java)?.showSoftInput(it, InputMethodManager.SHOW_IMPLICIT)
+        }
         box.box.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
-            override fun afterTextChanged(s: Editable?) = say()
+            override fun afterTextChanged(s: Editable?) {
+                if (s.isNullOrBlank() && searched.isNotEmpty()) reset("")
+                say()
+            }
         })
-        idle()
+
+        val speech = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "说出片名")
+        }
+        for ((i, letters) in KEYS.chunked(6).withIndex()) {
+            val row = app.row()
+            for (letter in letters) row.key(letter.toString()) { box.value += letter.lowercaseChar() }
+            keyboard.addView(row, linear(top = if (i == 0) 24 else 10))
+        }
+        // Six rows of six fill the 560-wide keyboard. Wrap the optional speech key like Flutter.
+        if (speech.resolveActivity(app.packageManager) != null) {
+            keyboard.addView(app.row { key("语音", 170) { app.listenForTitle(speech) } }, linear(top = 10))
+        }
+        keyboard.addView(app.row {
+            key("空格", 125) { box.value += " " }
+            key("删除", 125) {
+                val text = box.value
+                if (text.isNotEmpty()) {
+                    val chars = BreakIterator.getCharacterInstance()
+                    chars.setText(text)
+                    box.value = text.substring(0, chars.preceding(text.length))
+                }
+            }
+            key("清空", 125) { box.value = "" }
+            key("搜索", 125, ::go)
+        }, linear(top = 10))
+        status.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        keyboard.addView(status, linear(FILL, top = 20))
+        recent()
+    }
+
+    private fun LinearLayout.key(label: String, width: Int = 80, click: () -> Unit) {
+        val words = app.text(24, face = Tv.BOLD, value = label)
+        addView(FocusBox(app, 14f, ring = false).apply {
+            contentDescription = label
+            addView(words, frame(gravity = Gravity.CENTER))
+            glows = false
+            paint = { focused ->
+                background = Tv.round(if (focused) Tv.WHITE else 0x0FFFFFFF, radius)
+                words.setTextColor(if (focused) Tv.INK else Tv.WHITE)
+            }
+            onOpen = click
+        }, linear(width, 64, start = if (childCount == 0) 0 else 10))
+    }
+
+    private fun resultTarget(): View? {
+        val control = if (message.isAttachedToWindow) message.focusTarget() else null
+        return if (inHeader && control != null) control else grid.cardTarget(resultKey) ?: control
+    }
+
+    override fun focusFirst() = (if (inResults) resultTarget() else null)?.requestFocus() == true ||
+        keyboard.focusTarget()?.requestFocus() == true
+
+    internal fun heard(words: String) {
+        val title = words.trim().trimEnd { it.isWhitespace() || it in "。．.，,！!？?" }
+        if (title.isNotEmpty()) search(title)
     }
 
     private fun go() { search(box.value) }
 
     private fun say() {
-        val text = box.value.trim()
-        status.text = if (busy) "正在查询其他服务器…" else if (text.isNotEmpty() && text != searched) "按输入法的搜索键开始" else ABOUT
+        val typed = box.value.trim()
+        status.text = if (typed.isNotEmpty() && typed != searched) "输入完成后按「搜索」" else summary
     }
 
-    private fun clear() {
-        under.removeAllViews()
-        under.forget()
-    }
-
-    /** Nothing searched yet: what was searched before, or a hint. */
-    private fun idle() {
-        clear()
-        val recent = browser.recentSearches()
-        if (recent.isEmpty()) {
-            under.addView(app.hint(Icon.MANAGE_SEARCH, "想看什么？", "输入片名，在所有服务器里一起找；同一部作品在几台服务器上都有，会合并成一张卡片"), linear(FILL, top = 56))
-            return
-        }
-        under.gravity = Gravity.CENTER_HORIZONTAL
-        under.addView(app.row {
-            addView(app.text(24, face = Tv.BOLD, value = "最近搜索"))
-            addView(Chip(app, "清除", high = 44, size = 18) { browser.forgetSearches(); box.box.requestFocus(); idle() }, linear(start = 16))
-        }, linear(top = 56))
-        var line: LinearLayout? = null
-        var used = 0
-        for (q in recent) {
-            val width = 90 + q.sumOf { (if (it.code > 0x2E80) 22 else 12).toInt() }.coerceAtMost(420)
-            if (line == null || used + width > 1400) {
-                line = app.row().also { under.addView(it, linear(top = 18)) }
-                used = 0
+    private fun recent() {
+        val titles = browser.recentSearches()
+        if (titles.isEmpty()) return
+        message.addView(app.text(28, face = Tv.BOLD, value = "最近搜索"), linear(top = 12, bottom = 12))
+        for (pair in titles.chunked(2)) message.addView(app.row {
+            for (title in pair) addView(Chip(app, title, icon = Icon.HISTORY) { search(title) }, linear(544, end = 16))
+        }, linear(top = 16))
+        message.addView(Chip(app, "清除历史", high = 48, size = 20) {
+            run("清除历史失败：") {
+                browser.forgetSearches()
+                box.box.requestFocus()
+                message.removeAllViews()
+                message.forget()
             }
-            line.addView(Chip(app, q, icon = Icon.HISTORY) { box.value = q; search(q) }, linear(start = 6, end = 6))
-            used += width + 12
-        }
+        }, linear(top = 24))
+    }
+
+    private fun reset(query: String) {
+        asked?.cancel()
+        searched = query
+        resultKey = null
+        inHeader = false
+        summary = if (query.isEmpty()) ABOUT else "正在搜索…"
+        if (grid.hasFocus()) keyboard.focusTarget()?.requestFocus()
+        message.removeAllViews()
+        message.forget()
+        grid.cards(emptyList())
+        grid.scrollToPosition(0)
+        if (query.isEmpty()) recent()
     }
 
     internal fun search(typed: String) {
         val text = typed.trim()
-        if (text.isEmpty()) return
         if (box.value.trim() != text) box.value = text
-        browser.rememberSearch(text)
-        searched = text
-        busy = true
-        kind = 0
-        found = emptyList()
-        asked?.cancel()
-        results()
+        reset(text)
+        say()
+        if (text.isEmpty()) return
+        run("保存搜索历史失败：") { browser.rememberSearch(text) }
         asked = scope.launch {
+            var found = emptyList<AggregatedTitle>()
+            var displayed = emptyList<AggregatedTitle>()
+            var kind = 0
+            val filters = app.row()
+            val empty = app.text(24, Tv.TEXT3, value = "没有找到相关内容")
+            fun category(title: AggregatedTitle) = when (title.copies.first().item.kind) {
+                ItemKind.SERIES, ItemKind.EPISODE -> 2
+                else -> 1
+            }
+            fun draw() {
+                val shown = if (kind == 0) found else found.filter { category(it) == kind }
+                empty.visibility = if (shown.isEmpty() && found.isNotEmpty()) View.VISIBLE else View.GONE
+                if (shown == displayed) return
+                displayed = shown
+                grid.cards(shown.map { title ->
+                    val item = title.copies.first()
+                    val base = app.cards.poster(item)
+                    Card(base.key, base.title, listOfNotNull(item.item.year?.toString(), KINDS[category(title)]).joinToString(" · "), base.pic,
+                        resources = title.copies.size, onMenu = base.onMenu, onPlay = base.onPlay,
+                        onFocus = { resultKey = base.key }, onOpen = base.onOpen)
+                })
+            }
+            // Keep each filter attached while slow servers change its count.
+            val chips = mutableListOf<Chip>()
+            for ((index, name) in KINDS.withIndex()) {
+                val chip = Chip(app, name, index == kind, high = 52, size = 20) {
+                    if (index != kind) {
+                        chips[kind].chosen = false
+                        kind = index
+                        chips[kind].chosen = true
+                        resultKey = null
+                        draw()
+                    }
+                }
+                chips += chip
+                filters.addView(chip, linear(end = 12))
+            }
+            filters.addView(app.text(22, Tv.TEXT3, value = "「$text」").apply { gravity = Gravity.END }, linear(0, weight = 1f, end = 24))
+            filters.visibility = View.INVISIBLE
+            message.addView(filters, linear(FILL, 110))
+            empty.visibility = View.GONE
+            message.addView(empty)
+            fun show(titles: List<AggregatedTitle>) {
+                if (titles == found) return
+                found = titles
+                filters.visibility = if (found.isEmpty()) View.INVISIBLE else View.VISIBLE
+                val series = found.count { category(it) == 2 }
+                val counts = intArrayOf(found.size, found.size - series, series)
+                chips.forEachIndexed { i, chip ->
+                    val label = "${KINDS[i]} ${counts[i]}"
+                    chip.label(label)
+                    chip.contentDescription = label
+                }
+                draw()
+            }
             try {
                 val (all, missed) = browser.search(text) {
-                    if (isActive && it != found) {
-                        found = it
-                        results()
+                    if (isActive) {
+                        show(it)
+                        summary = "已找到 ${it.size} 部作品，正在查询其他服务器…"
+                        say()
                     }
                 }
                 if (!isActive) return@launch
-                busy = false
-                if (all.isEmpty() || all != found) {
-                    found = all
-                    results()
-                } else say()
-                if (missed.isNotEmpty()) status.text = "没有连上：${missed.joinToString("、")}"
-                view.post { if (!busy && box.value.trim() == text && view.count > 0 && box.box.isFocused) view.focusCard() }
+                show(all)
+                summary = "共 ${all.size} 部作品" + if (missed.isEmpty()) "" else " · 没有连上：${missed.joinToString("、")}"
+                if (all.isEmpty() && missed.isEmpty()) empty.visibility = View.VISIBLE
+                else if (all.isEmpty()) retry(text, "服务器没有响应")
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                busy = false
-                say()
-                clear()
-                view.cards(emptyList())
-                under.addView(app.hint(Icon.CLOUD_OFF, "搜索失败", EngineBrowser.describe(failure), PillButton(app, "重试", Icon.REFRESH) { search(text) }), linear(FILL, top = 80))
+                if (!isActive) return@launch
+                summary = "搜索失败：" + EngineBrowser.describe(failure)
+                if (found.isEmpty()) retry(text, summary)
             }
+            say()
         }
     }
 
-    private fun of(t: AggregatedTitle, k: Int) = k == 0 || (t.copies.first().item.kind == ItemKind.SERIES || t.copies.first().item.kind == ItemKind.EPISODE) == (k == 2)
-
-    private fun results() {
-        say()
-        val had = under.hasFocus()
-        clear()
-        if (found.isEmpty()) {
-            view.cards(emptyList())
-            under.addView(if (busy) app.hint(Icon.TRAVEL_EXPLORE, "正在各服务器上查找「$searched」…", "本地索引里没有，稍等服务器返回") else app.hint(Icon.SEARCH_OFF, "没有找到「$searched」", "换个关键词试试，或者用拼音首字母（如 sgdlr）"), linear(FILL, top = 96))
-            if (had) box.box.requestFocus()
-            return
-        }
-        var chosen: View? = null
-        under.addView(LineBox(app).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(app.text(28, face = Tv.BOLD, value = "「$searched」"))
-            addView(app.text(22, Tv.TEXT3, value = "${found.size} 部作品"), linear(0, WRAP, weight = 1f, start = 12))
-            KINDS.forEachIndexed { i, label ->
-                val chip = Chip(app, "$label ${found.count { of(it, i) }}", i == kind, high = 52, size = 20) { kind = i; results() }
-                if (i == kind) chosen = chip
-                addView(chip, linear(end = if (i == KINDS.lastIndex) 24 else 10))
-            }
-        }, linear(FILL, top = 40, bottom = 16))
-        if (had) chosen?.requestFocus()
-        view.cards(found.filter { of(it, kind) }.map { t ->
-            val o = t.copies.first()
-            // Search shows the copy count, so it never needs a server-name lookup.
-            val base = app.cards.poster(o)
-            Card(base.key, base.title, listOfNotNull(o.item.year?.toString(), if (o.item.kind == ItemKind.SERIES) "剧集" else "电影").joinToString(" · "), base.pic,
-                resources = t.copies.size, onMenu = base.onMenu, onPlay = base.onPlay, onOpen = base.onOpen)
-        })
+    private fun retry(text: String, why: String) {
+        message.addView(app.hint(Icon.CLOUD_OFF, "暂时无法获取完整结果", why, PillButton(app, "重试", Icon.REFRESH) { search(text) }), linear(FILL))
     }
 
     private companion object {
-        const val ABOUT = "片名、拼音首字母（如 sgdlr）或全拼都可以 · 同时搜索所有服务器，同一部作品合并显示"
+        const val ABOUT = "同时搜索所有服务器，同一部作品会合并显示"
+        const val KEYS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
+        const val RESULTS = 560 + 56
         val KINDS = listOf("全部", "电影", "剧集")
     }
 }

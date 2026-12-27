@@ -5,3 +5,7 @@ local.properties
 *.iml
 .idea/
 /sample.mp4
+key.properties
+*.keystore
+*.jks
+!keystore/viora-test.jks

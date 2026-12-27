@@ -42,9 +42,14 @@ internal class MobileActivity : ComponentActivity() {
         HISTORY("观看记录", Icon.HISTORY), SETTINGS("设置", Icon.TUNE)
     }
 
-    private class Page(val title: String, val draw: (LinearLayout) -> Unit, var offset: Int = 0, var first: Int = 0)
+    private class Page(val title: String, val draw: (LinearLayout) -> Unit) {
+        var offset = 0
+        var anchor: PosterAnchor? = null
+    }
     private val stack = ArrayList<Page>()
+    private val settingsPane by lazy { MobileSettingsPane(this) }
     private var tab = Tab.HOME
+    private val splitRoot get() = tab == Tab.SETTINGS && stack.size == 2 && settingsPane.wide
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var pageJob = SupervisorJob()
     private lateinit var header: LinearLayout
@@ -55,7 +60,7 @@ internal class MobileActivity : ComponentActivity() {
         private set
     private var keyboardVisible = false
     var selectedFeature: Pair<Boolean, Long>? = null
-    private var grid: androidx.recyclerview.widget.GridLayoutManager? = null
+    private var grid: RecyclerView? = null
     lateinit var browser: EngineBrowser
         private set
     val downloadDir get() = TvEngine.downloadDir(this)
@@ -63,7 +68,7 @@ internal class MobileActivity : ComponentActivity() {
 
     private val synced: () -> Unit = {
         val state = browser.webDavSync.state
-        if (!state.running && !state.failed) runOnUiThread {
+        if (state.applied) runOnUiThread {
             // A changed server list invalidates old account-bound details.
             if (!isDestroyed && !isFinishing && tab != Tab.SETTINGS) select(tab)
         }
@@ -99,7 +104,7 @@ internal class MobileActivity : ComponentActivity() {
         select(Tab.entries.find { it.name == savedInstanceState?.getString("tab") } ?: Tab.HOME)
         imported?.let(::toast)
         browser.webDavSync.listeners.add(synced)
-        if (browser.updateManifest.isNotEmpty() && browser.local(SettingsPage.AUTO_UPDATE, true)) {
+        if (browser.hasUpdateSource && browser.local(SettingsPage.AUTO_UPDATE, true)) {
             scope.launch {
                 delay(5_000)
                 if (hasWindowFocus()) checkMobileUpdate(automatic = true)
@@ -115,6 +120,10 @@ internal class MobileActivity : ComponentActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         // Keep the user's current form, scroll position and requests during rotation or resizing.
+        if (tab == Tab.SETTINGS) {
+            if (stack.size == 1 && settingsPane.wide) render()
+            else if (stack.size == 2) drawHeader()
+        }
         drawNav()
         ViewCompat.requestApplyInsets(content.rootView)
     }
@@ -144,10 +153,18 @@ internal class MobileActivity : ComponentActivity() {
         }
     }
 
+    fun selectHistory() = select(Tab.HISTORY)
+
+    fun selectSettingsCategory(title: String, draw: (LinearLayout) -> Unit) {
+        stack.subList(1, stack.size).clear()
+        stack.add(Page(title, draw))
+        render()
+    }
+
     fun page(title: String, build: (LinearLayout) -> Unit) {
         stack.lastOrNull()?.let {
             it.offset = scroll.scrollY
-            it.first = grid?.findFirstVisibleItemPosition()?.coerceAtLeast(0) ?: 0
+            it.anchor = grid?.posterAnchor()
         }
         stack.add(Page(title, build))
         render()
@@ -155,21 +172,46 @@ internal class MobileActivity : ComponentActivity() {
 
     fun refresh() {
         stack.last().offset = scroll.scrollY
+        stack.last().anchor = null
         render()
     }
 
     fun back() {
         when {
+            splitRoot -> select(Tab.HOME)
             stack.size > 1 -> { stack.removeAt(stack.lastIndex); render() }
             tab != Tab.HOME -> select(Tab.HOME)
             else -> finish()
         }
     }
 
+    private fun drawHeader() {
+        val home = stack.size == 1 && tab == Tab.HOME
+        val child = stack.size > 1 && !splitRoot
+        val title = if (home) "Viora" else if (child) stack.last().title else tab.title
+        header.removeAllViews()
+        if (child) header.addView(tool(Icon.ARROW_BACK, "返回", ::back))
+        if (home) header.addView(tool(Icon.PERSON, "我的", ::mine))
+        header.addView(label(title, if (child) 20 else 23, bold = true).apply {
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            if (home) {
+                typeface = Tv.BLACK
+                letterSpacing = -0.025f
+            }
+            setPadding(dp(if (child) 2 else if (home) 7 else 12), 0, 0, 0)
+        }, linear(0, weight = 1f))
+        if (stack.size == 1 && tab != Tab.SETTINGS) header.addView(tool(Icon.REFRESH, "刷新", ::refresh))
+        if (home || stack.size == 1 && tab == Tab.LIBRARY) header.addView(tool(Icon.SEARCH, "搜索", ::search))
+    }
+
     private fun render() {
         pageJob.cancel()
         pageJob = SupervisorJob(scope.coroutineContext[Job])
         currentFocus?.let { getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(it.windowToken, 0) }
+        if (tab == Tab.SETTINGS && stack.size == 1 && settingsPane.wide) {
+            stack.add(Page("播放", ::playbackSettings))
+        }
         val top = stack.last()
         val home = stack.size == 1 && tab == Tab.HOME
         val immersive = home && browser.tmdbOn
@@ -177,24 +219,8 @@ internal class MobileActivity : ComponentActivity() {
         backdrop.background = if (immersive) null else GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
             intArrayOf(0xFF151C31.toInt(), MOBILE_BG, MOBILE_BG))
         content.setPadding(0, if (immersive) 0 else dp(56), 0, 0)
-        header.removeAllViews()
         header.background = null
-        if (stack.size > 1) header.addView(tool(Icon.ARROW_BACK, "返回", ::back))
-        if (home) header.addView(ImageView(this).apply {
-            setImageResource(R.mipmap.ic_launcher)
-        }, linear(dp(34), dp(34), start = dp(10)))
-        header.addView(label(if (home) "Viora" else top.title, if (stack.size > 1) 20 else 23, bold = true).apply {
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            if (home) {
-                typeface = Tv.BLACK
-                letterSpacing = -0.025f
-            }
-            setPadding(dp(if (stack.size > 1) 2 else if (home) 7 else 12), 0, 0, 0)
-        }, linear(0, weight = 1f))
-        if (stack.size == 1 && tab != Tab.SETTINGS) header.addView(tool(Icon.REFRESH, "刷新", ::refresh))
-        if (home || stack.size == 1 && tab == Tab.LIBRARY) header.addView(tool(Icon.SEARCH, "搜索", ::search))
-        if (home) header.addView(tool(Icon.PERSON, "我的", ::mine))
+        drawHeader()
         drawNav()
         content.removeAllViews()
         grid = null
@@ -214,7 +240,8 @@ internal class MobileActivity : ComponentActivity() {
                 setOnScrollChangeListener { _, _, y, _, _ -> shade.alpha = (y * 250 / dp(90)).coerceIn(0, 250) }
             }
         }
-        content.addView(scroll, FILL, FILL)
+        val pageView = if (tab == Tab.SETTINGS) settingsPane.wrap(scroll, stack.getOrNull(1)?.title, stack.size) else scroll
+        content.addView(pageView, FILL, FILL)
         val body = column {
             setPadding(dp(16), if (home) 0 else dp(6), dp(16), dp(24))
         }
@@ -232,11 +259,14 @@ internal class MobileActivity : ComponentActivity() {
     }
 
     /** A large library needs one bounded, recycling viewport rather than a grid in a ScrollView. */
-    fun showGrid(body: LinearLayout, cards: List<MobileCard>, incremental: Boolean = false) {
+    fun showGrid(body: LinearLayout, cards: List<MobileCard>, incremental: Boolean = false, complete: Boolean = true) {
+        val page = stack.last()
         val parent = if (body.parent === scroll) {
             scroll.removeView(body)
             content.removeAllViews()
             column {
+                // TV shelves allow overscan. A phone grid must stay below the search and sort controls.
+                clipChildren = true
                 body.setPadding(dp(16), 0, dp(16), dp(4))
                 addView(body, linear(FILL))
                 content.addView(this, FILL, FILL)
@@ -246,11 +276,13 @@ internal class MobileActivity : ComponentActivity() {
             if (panel.parent !== content) return
             val current = panel.getChildAt(1)
             if (incremental && current is RecyclerView && cards.isNotEmpty()) {
-                current.submitPosters(cards)
+                current.submitPosters(cards) {
+                    if (grid === current && complete) restoreGrid(page, current)
+                }
                 return
             }
             panel.removeViewAt(1)
-            stack.last().first = 0
+            if (!incremental) page.anchor = null
             panel
         }
         grid = null
@@ -259,14 +291,24 @@ internal class MobileActivity : ComponentActivity() {
                 if (tab == Tab.HISTORY) "还没有观看记录" else "暂无内容"), linear(FILL, 0, weight = 1f))
         } else {
             val list = posters(cards, horizontal = false)
-            grid = list.layoutManager as androidx.recyclerview.widget.GridLayoutManager
+            grid = list
             parent.addView(list, linear(FILL, 0, weight = 1f))
-            list.scrollToPosition(stack.last().first.coerceAtMost(cards.lastIndex))
+            if (complete) restoreGrid(page, list)
+            else if (page.anchor != null) list.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
+                    if (newState == RecyclerView.SCROLL_STATE_DRAGGING) page.anchor = null
+                }
+            })
         }
     }
 
+    private fun restoreGrid(page: Page, list: RecyclerView) {
+        page.anchor?.let { list.restorePosters(it) }
+        page.anchor = null
+    }
+
     private fun updateNavVisibility() {
-        val compactPage = stack.size > 1 && resources.configuration.screenHeightDp < 480
+        val compactPage = stack.size > 1 && !splitRoot && resources.configuration.screenHeightDp < 480
         nav.visibility = if (keyboardVisible || compactPage) View.GONE else View.VISIBLE
     }
 
@@ -292,7 +334,7 @@ internal class MobileActivity : ComponentActivity() {
                     maxLines = 1
                     ellipsize = android.text.TextUtils.TruncateAt.END
                 }, linear(top = if (wide) 0 else dp(2), start = if (wide) dp(7) else 0))
-                touch { select(item) }
+                touch { if (item != tab || !splitRoot) select(item) }
                 minimumHeight = dp(48)
                 setPadding(0, dp(5), 0, dp(5))
             }, linear(0, weight = 1f))

@@ -35,7 +35,8 @@ import uniffi.viora_engine.webdavTest
 
 /** WebDAV 同步: by hand from 设置, and by itself after the start and after changes. */
 internal class WebDavRunner(private val browser: EngineBrowser) {
-    data class State(val running: Boolean = false, val message: String? = null, val failed: Boolean = false, val atMs: Long = 0)
+    data class State(val running: Boolean = false, val message: String? = null, val failed: Boolean = false,
+        val atMs: Long = 0, val applied: Boolean = false)
 
     /** Called on any thread. */
     val listeners = CopyOnWriteArraySet<() -> Unit>()
@@ -80,7 +81,7 @@ internal class WebDavRunner(private val browser: EngineBrowser) {
         if (config.url.isEmpty()) throw FormException("还没有填写 WebDAV 地址")
         if (!enabled) throw FormException("WebDAV 同步已关闭")
         if (!busy.compareAndSet(false, true)) return "正在同步…"
-        state = state.copy(running = true)
+        state = state.copy(running = true, applied = false)
         try {
             val outcome = webdavSync(browser.store, config, browser.host, mode)
             val text = when (mode) {
@@ -90,7 +91,7 @@ internal class WebDavRunner(private val browser: EngineBrowser) {
             }
             syncedHash = hash()
             pausedUntil = 0
-            state = State(message = text, atMs = System.currentTimeMillis())
+            state = State(message = text, atMs = System.currentTimeMillis(), applied = outcome.applied != null)
             return text
         } catch (cancelled: CancellationException) {
             state = state.copy(running = false)

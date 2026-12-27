@@ -8,6 +8,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.awaitCancellation
 import uniffi.viora_engine.LanReceiver
 import uniffi.viora_engine.SyncMode
+import uniffi.viora_engine.SyncSection
 import uniffi.viora_engine.WebDavConfig
 import uniffi.viora_engine.isLanHost
 import uniffi.viora_engine.lanParseAddress
@@ -76,13 +77,24 @@ internal fun MobileForm.mobileSync() {
 private fun MobileForm.send() {
     val address = field("接收端地址", hint = "192.168.1.20:8090")
     val pin = field("接收端显示的配对码", pin = true)
+    section("发送内容")
+    val labels = mapOf(
+        SyncSection.SERVERS to "服务器和账号密码", SyncSection.NETWORK to "反向代理与播放 UA",
+        SyncSection.TMDB to "TMDB", SyncSection.DANMAKU to "弹幕", SyncSection.SEGMENTS to "片头片尾",
+        SyncSection.RATINGS to "外部评分", SyncSection.SUBTITLES to "在线字幕",
+        SyncSection.WEBDAV to "WebDAV 密码与加密口令",
+    )
+    val choices = labels.mapValues { (_, title) -> toggle(title, true) }
     action("发送配置", primary = true) {
         val target = lanParseAddress(address.typed) ?: throw FormException("请填写接收端地址")
         if (hostOf("http://$target")?.let(::isLanHost) != true) throw FormException("请使用接收端显示的局域网 IP 地址")
         val code = mobilePin(pin.typed)
-        confirm("发送到 $target？", "会通过局域网发送服务器配置、密码和密钥，请确认这是你的设备。", "发送") {
+        val selected = choices.filterValues { it.isChecked }.keys.toList()
+        if (selected.isEmpty()) throw FormException("请至少选择一项发送内容")
+        val summary = selected.joinToString("、") { labels.getValue(it) }
+        confirm("发送到 $target？", "将明文发送$summary，可能包含密码和密钥。请确认这是你的设备。", "发送") {
             app.work {
-                val result = browser.lanSend(target, code)
+                val result = browser.lanSend(target, code, selected)
                 app.toast(result.ifBlank { "已发送" })
                 app.back()
             }

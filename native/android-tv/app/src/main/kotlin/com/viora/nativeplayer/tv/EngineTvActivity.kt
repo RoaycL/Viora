@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.SystemClock
+import android.speech.RecognizerIntent
 import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
@@ -12,6 +14,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import androidx.activity.ComponentActivity
 import androidx.activity.addCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -46,7 +49,26 @@ internal object TvEngine {
     fun downloadDir(context: Context) = File(context.getExternalFilesDir(android.os.Environment.DIRECTORY_MOVIES) ?: context.filesDir, "Viora")
 
     fun importStable(context: Context): String? = try {
-        of(context).importStableOnce(File(context.dataDir, "shared_prefs/FlutterSharedPreferences.xml")) { StableVault.read(context) }
+        val app = context.applicationContext
+        val engine = of(app)
+        val prefs = File(app.dataDir, "shared_prefs/FlutterSharedPreferences.xml")
+        val result = engine.importStableOnce(prefs) { StableVault.read(app) }
+        // A previous takeover build might already have migrated accounts. The
+        // local catalogue has its own once-only marker and can be much larger.
+        if (app.packageName == STABLE_PACKAGE) engine.work.launch {
+            try {
+                val roots = listOfNotNull(app.getExternalFilesDir(null), app.filesDir)
+                    .map { File(it, "downloads").absolutePath }
+                engine.store.importLegacyMedia(prefs.absolutePath, File(app.filesDir, "downloads.json").absolutePath, roots)
+                    ?.let(engine.playbackWarning)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Log.w("VioraEngine", "operation=stable_media_import outcome=failed errorCode=${failure.javaClass.simpleName}")
+                engine.playbackWarning("旧版标记和离线下载导入失败，原文件保留，下次启动重试")
+            }
+        }
+        result
     } catch (failure: Exception) {
         Log.w("VioraEngine", "operation=stable_import outcome=failed errorCode=${failure.javaClass.simpleName}")
         "旧版配置未完整导入，请重启重试。若登录信息缺失，请重新登录"
@@ -113,11 +135,28 @@ class EngineTvActivity : ComponentActivity() {
     private val stack = ArrayList<Opened>()
     private lateinit var bar: TabBar
     private var switching: Job? = null
-    private var leaveAt = 0L
+    private val remoteBack = TvBack()
     internal val indexing = HashSet<String>()
     internal val downloadDir get() = TvEngine.downloadDir(this)
     internal val top: TvPage? get() = stack.lastOrNull()?.page ?: roots[tab]
     internal val debuggable get() = applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+
+    private val speech = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == RESULT_OK && !stage.covered) {
+            val title = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+            if (title != null) (top as? SearchPage)?.heard(title)
+        }
+    }
+
+    internal fun listenForTitle(intent: Intent) {
+        try {
+            speech.launch(intent)
+        } catch (_: android.content.ActivityNotFoundException) {
+            stage.toast("无法启动语音识别，请使用屏幕键盘")
+        } catch (_: SecurityException) {
+            stage.toast("系统不允许使用语音识别，请使用屏幕键盘")
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -134,7 +173,9 @@ class EngineTvActivity : ComponentActivity() {
         stage.canvas.addView(bar, 1, frame(Tv.W, Tv.TOP_BAR))
         stage.onFocusLost = { focusContent() }
         setContentView(stage.root)
-        onBackPressedDispatcher.addCallback(this) { goBack() }
+        onBackPressedDispatcher.addCallback(this) {
+            if (remoteBack.system(SystemClock.uptimeMillis(), KeyEvent.KEYCODE_BACK)) goBack()
+        }
         val demo = intent.getStringExtra(DEMO)?.takeIf { debuggable }
         val shots = intent.getStringExtra(SHOTS)?.takeIf { debuggable }?.let { File(filesDir, "shots").apply { mkdirs() } }
         val first = Tab.entries.firstOrNull { it.name == intent.getStringExtra(PAGE) } ?: Tab.HOME
@@ -155,7 +196,7 @@ class EngineTvActivity : ComponentActivity() {
 
     /** 启动时自动检查更新: only says something when there is a newer one. */
     private suspend fun autoUpdate() {
-        if (browser.updateManifest.isEmpty() || !browser.local(SettingsPage.AUTO_UPDATE, true)) return
+        if (!browser.hasUpdateSource || !browser.local(SettingsPage.AUTO_UPDATE, true) || browser.settings.parental().enabled) return
         delay(5_000)
         quietly { browser.checkUpdate(android.os.Build.SUPPORTED_ABIS.firstOrNull()) }?.let { info ->
             if (!stage.covered) offer(info) { text, _ -> stage.toast(text) }
@@ -166,6 +207,7 @@ class EngineTvActivity : ComponentActivity() {
 
     override fun onStop() {
         away = true
+        remoteBack.reset()
         super.onStop()
     }
 
@@ -202,6 +244,7 @@ class EngineTvActivity : ComponentActivity() {
     /** Shows a tab's page; it keeps what it had. */
     internal fun select(next: Tab) {
         switching?.cancel()
+        remoteBack.disarmExit()
         while (stack.isNotEmpty()) drop()
         // What had the focus is about to hide: the system must not hand it to the first tab.
         bar.closed(!bar.hasFocus())
@@ -229,9 +272,10 @@ class EngineTvActivity : ComponentActivity() {
     /** The focus rests on a tab for a moment: its page shows below. */
     internal fun browse(next: Tab) {
         switching?.cancel()
-        if (next == tab) return
+        // Search owns an editor. Passing over its icon must not open it or the system IME.
+        if (next == tab || next == Tab.SEARCH) return
         switching = scope.launch {
-            delay(250)
+            delay(TvShellLayout.focusDelayMs)
             if (bar.hasFocus()) select(next)
         }
     }
@@ -243,6 +287,7 @@ class EngineTvActivity : ComponentActivity() {
 
     /** Opens a page over the present one. */
     internal fun push(page: TvPage) {
+        remoteBack.disarmExit()
         val under = top
         stack += Opened(page, currentFocus)
         bar.closed(true)
@@ -257,9 +302,12 @@ class EngineTvActivity : ComponentActivity() {
         gone.page.close()
         top?.view?.visibility = View.VISIBLE
         val back = gone.back
+        // Transfer focus before detaching the detail. Otherwise Android briefly focuses the
+        // first filter on the wall and starts a scroll to the top behind the restored card.
+        val restored = back != null && back.isShown && back.isAttachedToWindow && back.requestFocus()
         stage.pages.removeView(gone.page.view)
         bar.closed(stack.isNotEmpty())
-        if (back == null || !back.isAttachedToWindow || !back.requestFocus()) focusContent()
+        if (!restored) focusContent()
         bar.visible(stack.isEmpty())
     }
 
@@ -273,21 +321,18 @@ class EngineTvActivity : ComponentActivity() {
         if (stage.back()) return
         if (top?.back() == true) return
         if (stack.isNotEmpty()) return pop()
-        if (!bar.hasFocus()) {
+        if (tab != Tab.HOME && !bar.hasFocus()) {
             bar.visible(true)
             bar.target().requestFocus()
             return
         }
         if (tab != Tab.HOME) {
             select(Tab.HOME)
-            bar.target().requestFocus()
+            focusContent()
             return
         }
-        val now = System.currentTimeMillis()
-        if (now - leaveAt < 2_500) finish() else {
-            leaveAt = now
-            stage.toast("再按一次返回键退出 Viora")
-        }
+        if (remoteBack.confirmExit(SystemClock.uptimeMillis())) finish()
+        else stage.toast("再按一次返回键退出 Viora")
     }
 
     /** Into the page: where the focus was, else its first item. False while the page has nothing to focus. */
@@ -318,6 +363,8 @@ class EngineTvActivity : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // Activity receives unconsumed keys after the IME. A held Back/Esc must pop only one layer.
+        if (remoteBack.dispatch(event, ::goBack)) return true
         // Nothing has the focus (a page still loading): any arrow finds something.
         if (event.action == KeyEvent.ACTION_DOWN && currentFocus == null && event.keyCode in KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_CENTER) {
             if (focusContent() || bar.hasFocus()) return true

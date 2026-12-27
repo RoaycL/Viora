@@ -171,9 +171,13 @@ private suspend fun EngineBrowser.newest(feed: ServerFeed): List<ServerItem> = w
 }
 
 /** 继续观看: what was begun and what was finished on any server, newest first, one card a series. */
-internal suspend fun EngineBrowser.continueWatching(partial: (suspend (List<ServerItem>) -> Unit)? = null): List<ServerItem> {
+internal suspend fun EngineBrowser.continueWatching(
+    unavailable: (List<String>) -> Unit = {}, partial: (suspend (List<ServerItem>) -> Unit)? = null,
+): List<ServerItem> {
     suspend fun sort(feed: ServerFeed) = PlayerRules.oncePerTitle(newest(feed).take(CONTINUE_LIMIT))
-    return sort(everywhere(::readHistory, partial?.let { show -> { show(sort(it)) } }))
+    val feed = everywhere(::readHistory, partial?.let { show -> { show(sort(it)) } })
+    if (feed.missed.isNotEmpty()) unavailable(feed.missed)
+    return sort(feed)
 }
 
 // Bind every saved account, including temporarily hidden servers. Only visible servers are
@@ -209,9 +213,12 @@ private suspend fun EngineBrowser.refreshIndex(id: String, freshScope: String?, 
 }
 
 /** Recently added from the visible local indexes, then from each completed refresh. */
-internal suspend fun EngineBrowser.recentlyAdded(partial: suspend (List<ServerItem>) -> Unit): List<ServerItem> = coroutineScope {
+internal suspend fun EngineBrowser.recentlyAdded(
+    unavailable: (List<String>) -> Unit = {}, partial: suspend (List<ServerItem>) -> Unit,
+): List<ServerItem> = coroutineScope {
     val bound = bindIndexes()
-    val ids = visibleServers().filter { it.indexEnabled }.map { it.id }
+    val servers = visibleServers().filter { it.indexEnabled }
+    val ids = servers.map { it.id }
     val fresh = freshIndexes(ids, bound)
     suspend fun read(owners: Map<String, String>) = withContext(Dispatchers.IO) {
         store.indexLatestFor(LATEST_LIMIT.toUInt(), ids.filter { it in owners }).mapNotNull { it.copies.firstOrNull() }
@@ -219,9 +226,13 @@ internal suspend fun EngineBrowser.recentlyAdded(partial: suspend (List<ServerIt
     var owners = bound
     var shown = read(owners)
     if (shown.isNotEmpty()) partial(shown)
-    val asked = ids.map { id -> async(Dispatchers.IO) { refreshIndex(id, fresh[id], signedIn(id)) } }
+    val missed = mutableListOf<String>()
+    val asked = servers.map { server -> async(Dispatchers.IO) {
+        server to refreshIndex(server.id, fresh[server.id], signedIn(server.id))
+    } }
     var changed = false
-    asked.receiveReplies({ state ->
+    asked.receiveReplies({ (server, state) ->
+        if (state == IndexState.MISSED) missed += nameOf(server)
         if (state == IndexState.UPDATED) changed = true
         changed
     }) {
@@ -234,6 +245,7 @@ internal suspend fun EngineBrowser.recentlyAdded(partial: suspend (List<ServerIt
         }
     }
     val current = bindIndexes()
+    if (missed.isNotEmpty()) unavailable(missed)
     if (changed || current != owners) read(current) else shown
 }
 
@@ -574,19 +586,24 @@ internal fun EngineBrowser.setDanmakuShift(target: DanmakuTarget, ms: Long) = un
     uniffi.viora_engine.danmakuChoice(store, target.key)?.copy(shiftMs = ms) ?: DanmakuChoice(null, null, null, 0, ms))
 
 /** One mark per season or movie, on this device like the stable app. */
-private fun markKey(o: ServerItem) = o.item.let { i ->
-    if (i.kind == ItemKind.EPISODE) "${o.serverId}/${i.seriesId ?: i.id}#s${i.seasonNumber ?: 0}" else "${o.serverId}/${i.id}"
+private fun EngineBrowser.markKey(o: ServerItem, all: JSONObject): String {
+    val i = o.item
+    val local = if (i.kind == ItemKind.EPISODE) "${o.serverId}/${i.seriesId ?: i.id}#s${i.seasonNumber ?: 0}" else "${o.serverId}/${i.id}"
+    if (all.length() == 0 || all.has(local)) return local
+    return store.legacyMarkKey(o.serverId, i)?.takeIf(all::has) ?: local
 }
 
 internal fun EngineBrowser.mark(o: ServerItem): ManualMark {
-    val saved = json(MARKS).optJSONObject(markKey(o)) ?: return ManualMark()
+    val all = json(MARKS)
+    val saved = all.optJSONObject(markKey(o, all)) ?: return ManualMark()
     fun ms(key: String) = if (saved.isNull(key)) null else saved.optLong(key)
     return ManualMark(ms("introStart"), ms("introEnd"), ms("creditsFromEnd"))
 }
 
 internal fun EngineBrowser.saveMark(o: ServerItem, mark: ManualMark) {
     val all = json(MARKS)
-    if (mark.isEmpty) all.remove(markKey(o)) else all.put(markKey(o), JSONObject()
+    val key = markKey(o, all)
+    if (mark.isEmpty) all.remove(key) else all.put(key, JSONObject()
         .put("introStart", mark.introStartMs ?: JSONObject.NULL).put("introEnd", mark.introEndMs ?: JSONObject.NULL)
         .put("creditsFromEnd", mark.creditsFromEndMs ?: JSONObject.NULL))
     store.setSetting(MARKS, all.toString())

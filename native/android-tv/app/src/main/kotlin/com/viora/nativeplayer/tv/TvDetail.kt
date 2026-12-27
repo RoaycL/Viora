@@ -470,8 +470,11 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
             DownloadState.DONE -> Icon.DOWNLOAD_DONE
             DownloadState.DOWNLOADING, DownloadState.QUEUED -> Icon.DOWNLOADING
             else -> Icon.DOWNLOAD
-        }, "下载这个版本") {
-            run("下载失败：") {
+        }, if (state == DownloadState.DONE) "已下载，打开下载页" else "下载这个版本") {
+            if (state == DownloadState.DONE) {
+                app.select(EngineTvActivity.Tab.DOWNLOADS)
+                app.focusContent()
+            } else run("下载失败：") {
                 app.downloadDir.mkdirs()
                 stage.toast(browser.toggleDownload(download, app.downloadDir))
                 showButtons()

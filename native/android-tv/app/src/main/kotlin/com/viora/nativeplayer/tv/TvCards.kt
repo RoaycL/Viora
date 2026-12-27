@@ -34,6 +34,8 @@ internal class Pic(val identity: String, val source: suspend () -> PlaybackReque
 /** The stable cards' shapes and sizes (lib/ui/rows/cards.dart). */
 internal enum class Shape(val w: Int, val h: Int, val labels: Int, val radius: Float, val gap: Int = 24) {
     POSTER(220, 330, 76, 16f),
+    // Four posters fill the column beside the search keyboard.
+    SEARCH_POSTER(260, 390, 90, 18f),
     LANDSCAPE(400, 225, 76, 16f),
     PERSON(160, 160, 68, 80f, 40),
     BRAND(300, 170, 0, 16f),
@@ -236,9 +238,15 @@ internal class Cards(private val shape: Shape, private val images: PosterLoader)
     override fun onViewRecycled(holder: CardHolder) = holder.card.recycle()
 }
 
+private const val WALL_HEADER = 100
+
 /** Rows and grids share their cards, and hold image downloads back while they fling. */
 internal class CardPool(val images: PosterLoader) {
-    val views = RecyclerView.RecycledViewPool().apply { for (shape in Shape.entries) setMaxRecycledViews(shape.ordinal, 14) }
+    val views = RecyclerView.RecycledViewPool().apply {
+        for (shape in Shape.entries) setMaxRecycledViews(shape.ordinal, 14)
+        // The title, controls and retry action belong to one page, even after scrolling offscreen.
+        setMaxRecycledViews(WALL_HEADER, 0)
+    }
     val scrolls = object : RecyclerView.OnScrollListener() {
         override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
             images.idle.value = newState != RecyclerView.SCROLL_STATE_SETTLING
@@ -410,17 +418,19 @@ internal class RowView(context: Context, title: String, private val shape: Shape
  * top of it. Only the rows on screen exist, however long the library is.
  */
 @SuppressLint("ViewConstructor")
-internal class WallView(context: Context, private val shape: Shape, private val pool: CardPool, private val header: View, private val columns: Int = columns(shape)) :
+internal class WallView(context: Context, private val shape: Shape, private val pool: CardPool, private val header: View, canvasWidth: Int = Tv.W) :
     RecyclerView(context) {
+    private val columns = (canvasWidth - Tv.SAFE * 2 + shape.gap) / (shape.w + shape.gap)
     private val cards = Cards(shape, pool.images)
     /** The focus wants to go above the page. */
     var above: (() -> View?)? = null
+    var aside: (() -> View?)? = null
     var onScroll: ((Int) -> Unit)? = null
     private var offset = 0
 
     private inner class Head : Adapter<ViewHolder>() {
         override fun getItemCount() = 1
-        override fun getItemViewType(position: Int) = 100
+        override fun getItemViewType(position: Int) = WALL_HEADER
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ViewHolder = object : ViewHolder(header) {}
         override fun onBindViewHolder(holder: ViewHolder, position: Int) = Unit
     }
@@ -443,7 +453,7 @@ internal class WallView(context: Context, private val shape: Shape, private val 
         clipChildren = false
         overScrollMode = OVER_SCROLL_NEVER
         // The cells are a card and a gap wide.
-        setPadding(Tv.SAFE, 0, Tv.W - Tv.SAFE - columns * (shape.w + shape.gap), 96)
+        setPadding(Tv.SAFE, 0, canvasWidth - Tv.SAFE - columns * (shape.w + shape.gap), 96)
         descendantFocusability = FOCUS_AFTER_DESCENDANTS
         addItemDecoration(object : ItemDecoration() {
             override fun getItemOffsets(outRect: Rect, view: View, parent: RecyclerView, state: State) { if (view !== header) outRect.bottom = 24 }
@@ -465,14 +475,24 @@ internal class WallView(context: Context, private val shape: Shape, private val 
 
     fun focusCard(at: Int = 0) = (findViewHolderForAdapterPosition(at + 1) as? CardHolder)?.card?.box?.requestFocus() == true
 
+    /** Returning from the search keyboard after a partial result may have reordered the grid. */
+    fun cardTarget(key: String?): View? {
+        val at = cards.currentList.indexOfFirst { it.key == key }
+        if (at >= 0) (findViewHolderForAdapterPosition(at + 1) as? CardHolder)?.let { return it.card.box }
+        val first = (layoutManager as GridLayoutManager).findFirstCompletelyVisibleItemPosition().coerceAtLeast(1)
+        return (findViewHolderForAdapterPosition(first) as? CardHolder)?.card?.box
+    }
+
     override fun focusSearch(focused: View, direction: Int): View? {
         val item = findContainingItemView(focused)
         if (direction == FOCUS_LEFT || direction == FOCUS_RIGHT) {
-            if (item === header) return android.view.FocusFinder.getInstance().findNextFocus(header as ViewGroup, focused, direction) ?: focused
+            if (item === header) return android.view.FocusFinder.getInstance().findNextFocus(header as ViewGroup, focused, direction)
+                ?: (if (direction == FOCUS_LEFT) aside?.invoke() else null) ?: focused
             val at = item?.let(::getChildAdapterPosition) ?: return focused
             val next = at + if (direction == FOCUS_RIGHT) 1 else -1
             val column = (at - 1) % columns
-            if (direction == FOCUS_LEFT && column == 0 || direction == FOCUS_RIGHT && column == columns - 1) return focused
+            if (direction == FOCUS_LEFT && column == 0) return aside?.invoke() ?: focused
+            if (direction == FOCUS_RIGHT && column == columns - 1) return focused
             return (findViewHolderForAdapterPosition(next) as? CardHolder)?.card?.box ?: focused
         }
         if (item != null && item !== header && (direction == FOCUS_DOWN || direction == FOCUS_UP)) {
@@ -499,11 +519,8 @@ internal class WallView(context: Context, private val shape: Shape, private val 
         val item = findContainingItemView(focused) ?: return
         // The first lines stay under the heading; further down the focused line sits a third down the page.
         val dy = if (item === header) -offset else item.top - ((height - shape.high) * 0.32f).toInt()
-        smoothScrollBy(0, dy, Tv.EASE, if (FocusBox.animations) Tv.SCROLL_MS.toInt() else 1)
-    }
-
-    companion object {
-        /** As many as fit between the safe edges. */
-        fun columns(shape: Shape) = (Tv.W - Tv.SAFE * 2 + shape.gap) / (shape.w + shape.gap)
+        // A zero-distance smoothScrollBy does not cancel an earlier focus animation.
+        if (dy == 0) stopScroll()
+        else smoothScrollBy(0, dy, Tv.EASE, if (FocusBox.animations) Tv.SCROLL_MS.toInt() else 1)
     }
 }

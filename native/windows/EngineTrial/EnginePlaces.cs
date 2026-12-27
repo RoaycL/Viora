@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Reflection;
 
 namespace Viora.WinUI.EngineTrial;
 
@@ -15,7 +16,7 @@ internal static class EnginePlaces
         Directory.CreateDirectory(DataDir);
         return new EngineTrialSession(
             Path.Combine(DataDir, "engine.sqlite"),
-            typeof(EnginePlaces).Assembly.GetName().Version?.ToString(3) ?? "0.0.0",
+            typeof(EnginePlaces).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion,
             Environment.MachineName,
             new CredentialVault());
     }

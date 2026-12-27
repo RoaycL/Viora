@@ -34,6 +34,7 @@ internal sealed partial class ShellWindow
                 // The stable app on this PC: its servers, passwords and settings come over at the first start.
                 if (_engine.ImportStableOnce(EngineTrialSession.StablePrefsPath) is { } imported)
                     DispatcherQueue.TryEnqueue(() => { RefreshPins(); SayOnHome(imported); });
+                _engine.ImportStableMedia();
                 Closed += (_, _) => { _engine?.Dispose(); _engine = null; };
             }
             return _engine;
@@ -239,7 +240,7 @@ internal sealed partial class ShellWindow
     /// <summary>观看记录's card, with the title at the top of the page while it is in focus. A finished one opens at what comes next.</summary>
     private MediaCard ResumeCard(ServerItem o, string server) => WatchedCard(o, server) with
     {
-        Open = () => { if (o.Item.UserData?.Played == true) OpenWatched(o.Item, o.ServerId); else PlayOn(o); },
+        Open = () => { if (o.Item.UserData?.Played == true) OpenWatched(o.Item, o.ServerId, next: true); else PlayOn(o); },
         Feature = ServerFeature(o, "继续观看", server), Rest = o.Item.UserData?.Played == true ? null : () => WarmUp(o),
     };
 

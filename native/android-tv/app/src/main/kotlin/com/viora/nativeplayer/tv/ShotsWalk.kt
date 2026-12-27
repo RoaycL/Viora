@@ -56,7 +56,7 @@ internal class ShotsWalk(private val app: EngineTvActivity, private val dir: Fil
             shot("6-favorites", 6_000)
             app.select(EngineTvActivity.Tab.HISTORY); app.focusContent()
             shot("7-history", 6_000)
-            app.select(EngineTvActivity.Tab.SEARCH)
+            app.select(EngineTvActivity.Tab.SEARCH); app.focusContent()
             (app.top as? SearchPage)?.search("the")
             shot("8-search", 8_000)
             app.select(EngineTvActivity.Tab.DOWNLOADS); app.focusContent()

@@ -17,11 +17,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: '3.47.7'
-          channel: stable
-          cache: true
-      - run: flutter pub get
-      - run: flutter analyze
-      - run: flutter test
+      - name: Validate native install, upgrade and release contracts
+        run: |
+          python3 -B scripts/native/release_version.py
+          python3 -B -m unittest discover -s scripts/native
+          python3 -B native/fixtures/verify_playback.py
+          python3 -B native/fixtures/provider-index.py
+          python3 -B tools/native-perf/test_check.py
