@@ -20,7 +20,7 @@ internal sealed partial class ShellWindow
         Go(new ServerFormPage(this, id), deeper: true);
     }
 
-    private sealed class ServerFormPage(ShellWindow shell, string? id) : EngineListPage(CreateLibraryAmbient())
+    private sealed class ServerFormPage(ShellWindow shell, string? id) : EngineListPage()
     {
         private sealed record LineBoxes(EngineForm.Field Name, EngineForm.Field Url);
 
@@ -44,7 +44,13 @@ internal sealed partial class ShellWindow
             _draft = shell.Engine.Draft(id);
             _kind = _draft.Kind;
             Column.Children.Add(Header(Editing ? "编辑服务器" : "添加服务器", "", 20, 32).View);
-            var panel = PlayerUi.Glass(24, new Thickness(44), _fields);
+            // This page has a plain backdrop. The brighter video overlay obscures the field outlines.
+            var panel = new Border
+            {
+                CornerRadius = new CornerRadius(24), Padding = new Thickness(44), Child = _fields,
+                Background = PlayerUi.Brush(ShellLayout.Glass), BackgroundSizing = BackgroundSizing.OuterBorderEdge,
+                BorderBrush = PlayerUi.Brush(ShellLayout.GlassBorder), BorderThickness = new Thickness(1),
+            };
             AddMargin(panel);
             Column.Children.Add(panel);
 
@@ -181,13 +187,13 @@ internal sealed partial class ShellWindow
                 var row = new Grid { ColumnSpacing = 20 };
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(300) });
                 row.ColumnDefinitions.Add(new ColumnDefinition());
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 SetColumn(url.View, 1);
                 row.Children.Add(name.View);
                 row.Children.Add(url.View);
                 List<(string Key, Control Target)> stops = [("name", name.Input), ("url", url.Input)];
                 if (i > 0)
                 {
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                     var mine = _lines[i];
                     var remove = Round("删除这条线路", PlayerIcons.Close, () => { _lines.Remove(mine); DrawLines(); Explain(); });
                     remove.VerticalAlignment = VerticalAlignment.Bottom;

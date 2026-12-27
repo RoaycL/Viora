@@ -99,7 +99,7 @@ internal sealed partial class ShellWindow
             Pick("不透明度", PlayerPreferences.DanmakuOpacities, look.DanmakuOpacity, v => look.DanmakuOpacity = v);
             Pick("显示区域（滚动弹幕占屏幕的比例）", PlayerPreferences.DanmakuAreas, look.DanmakuArea, v => look.DanmakuArea = v);
             Pick("滚动速度", PlayerPreferences.DanmakuSpeeds, look.DanmakuSpeed, v => look.DanmakuSpeed = v);
-            Toggle("显示顶部 / 底部弹幕", o.DanmakuFixed, v => o.DanmakuFixed = v);
+            Toggle("显示顶部 / 底部弹幕", o.DanmakuFixed, v => o.DanmakuFixed = v, gap: 20);
             Pick("繁简转换", [(DanmakuConvert.None, "保持原样"), (DanmakuConvert.T2s, "转简体"), (DanmakuConvert.S2t, "转繁体")], o.Convert, v => o.Convert = v);
             Pick("弹幕颜色", [(DanmakuColorMode.None, "保持原样"), (DanmakuColorMode.White, "全部纯白"), (DanmakuColorMode.Partial, "部分彩色"), (DanmakuColorMode.All, "全部彩色")], o.Colors, v => o.Colors = v);
             Entry("屏蔽词", "弹幕内容屏蔽词、搜索结果屏蔽词", o.BlockedCount == 0 ? "未设置" : $"{o.BlockedCount} 个", () =>
@@ -199,7 +199,11 @@ internal sealed partial class ShellWindow
             Through("ratings", "外部评分", "OMDb、Trakt、MDBList（IMDb / 烂番茄 / Metacritic）", Saved.RatingsProxied, true, v => Saved.RatingsProxied = v);
             Through("segments", "片头片尾数据库", "TheIntroDB 等第三方片头片尾数据", segments.UseProxy, false, v => Saved.SaveSegments(segments with { UseProxy = v }));
             Through("update", "应用更新", "检查和下载更新", Engine.UpdateProxied, false, v => Engine.UpdateProxied = v);
-            foreach (var server in Engine.VisibleServers())
+            Put("server-lines", Heading(20, "媒体服务器线路"), 14);
+            Text("about-lines", "勾选后，登录、浏览、图片和视频播放都会经过代理。也可在添加或编辑服务器时勾选。局域网地址始终直连。", 8);
+            var servers = Engine.VisibleServers();
+            if (servers.Length == 0) Text("no-servers", "还没有添加服务器", 16, 20, Muted);
+            foreach (var server in servers)
                 foreach (var line in server.Lines)
                 {
                     var lan = Uri.TryCreate(line.Url, UriKind.Absolute, out var url) && VioraEngineMethods.IsLanHost(url.Host);
@@ -470,7 +474,7 @@ internal sealed partial class ShellWindow
                 var words = Words($"儿童模式已开启 · {PlayerPreferences.Label(ages, kids.MaxAge)}", 22, bold: true);
                 words.VerticalAlignment = VerticalAlignment.Center;
                 Put("on", new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Children = { PlayerIcons.Create(PlayerIcons.ChildCare, 32, PlayerUi.Brush(0xFF7BE07B)), words } }, 24);
-                var off = Pill("关闭儿童模式", PlayerIcons.LockOpen, LeaveKids);
+                var off = EngineForm.Small(PlayerIcons.LockOpen, "关闭儿童模式", "关闭儿童模式", LeaveKids);
                 off.HorizontalAlignment = HorizontalAlignment.Left;
                 Put("off", off, 20, off);
             }
@@ -478,7 +482,7 @@ internal sealed partial class ShellWindow
             {
                 Pick("年龄分级", ages, kids.MaxAge, v => Saved.SaveParentalChoices(v, kids.BlockUnrated), 24);
                 Toggle("隐藏没有分级的内容", kids.BlockUnrated, v => Saved.SaveParentalChoices(kids.MaxAge, v), "国内资源很多没有分级信息，打开后可能隐藏大量内容");
-                var on = Pill("开启儿童模式", PlayerIcons.ChildCare, EnterKids);
+                var on = EngineForm.Small(PlayerIcons.ChildCare, "开启儿童模式", "开启儿童模式", EnterKids);
                 on.HorizontalAlignment = HorizontalAlignment.Left;
                 Put("enter", on, 24, on);
             }

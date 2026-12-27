@@ -56,9 +56,9 @@ internal static partial class EngineForm
             _helper.TextWrapping = TextWrapping.Wrap;
             _helper.Margin = new Thickness(0, 8, 0, 0);
             if (secret) _secret = new PasswordBox { PasswordRevealMode = PasswordRevealMode.Hidden };
-            else _text = new TextBox { IsSpellCheckEnabled = false, IsTextPredictionEnabled = false };
+            else _text = new TextBox { IsSpellCheckEnabled = false, IsTextPredictionEnabled = false, PlaceholderForeground = PlayerUi.Brush(0x66FFFFFF) };
             Bare(Input, size);
-            var frame = new Border { Height = height, CornerRadius = new CornerRadius(14), Padding = new Thickness(compact ? 18 : 22, 0, compact ? 18 : 22, 0), Child = Input };
+            var frame = new Border { Height = height, CornerRadius = new CornerRadius(14), BackgroundSizing = BackgroundSizing.OuterBorderEdge, Child = Input };
             void Draw()
             {
                 var on = Input.FocusState != FocusState.Unfocused;
@@ -81,11 +81,11 @@ internal static partial class EngineForm
             };
             var row = new Grid { ColumnSpacing = 12 };
             row.ColumnDefinitions.Add(new ColumnDefinition());
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             row.Children.Add(frame);
             var stops = new List<Control> { Input };
             if (_secret is { } box)
             {
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 var eye = Eye(box, height, compact);
                 Grid.SetColumn(eye, 1);
                 row.Children.Add(eye);

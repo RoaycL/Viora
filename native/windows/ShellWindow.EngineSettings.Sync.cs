@@ -52,14 +52,14 @@ internal sealed partial class ShellWindow
                 case "send": Send(); break;
                 case "receive": Receive(); break;
                 case "webdav": EditWebDav(); break;
-                default: (_parts.First(p => p.Stops.Length > 0).Stops[0].Target as Button)?.Focus(FocusState.Programmatic); ShotMenu(); break;
+                case "menu":
+                    // The first row is a persistent on/off switch, not a picker.
+                    var buffer = (Button)_parts.First(p => p.Id.StartsWith("播放缓冲上限", StringComparison.Ordinal)).Stops[0].Target;
+                    buffer.Focus(FocusState.Programmatic);
+                    ShellWindow.Invoke(buffer);
+                    break;
+                default: throw new ArgumentOutOfRangeException(nameof(what));
             }
-        }
-
-        private void ShotMenu()
-        {
-            if (_parts.First(p => p.Stops.Length > 0).Stops[0].Target is Button row)
-                (Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(row) as Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer)?.Invoke();
         }
 #endif
 

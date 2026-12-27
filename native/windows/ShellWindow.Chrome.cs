@@ -39,7 +39,7 @@ internal sealed partial class ShellWindow
         TintColor = Argb(tint), TintOpacity = opacity, TintLuminosityOpacity = 0.2,
         FallbackColor = Argb(fallback),
     };
-    internal static readonly AcrylicBrush ControlGlass = Frosted(0xFF33363F, 0.24, 0xFF25272E);
+    internal static readonly AcrylicBrush ControlGlass = Frosted(0xFF33363F, 0.24, 0xFF1B1C20);
     private static readonly AcrylicBrush SearchActiveGlass = Frosted(0xFF737886, 0.36, 0xFF3A3C42);
     private static readonly AcrylicBrush RailOpen = Frosted(ShellLayout.RailOpen | 0xFF000000, 0.32, 0xFF1C1E25);
     private static readonly SolidColorBrush ChromeBorder = Brush(ShellLayout.GlassBorder);
@@ -142,7 +142,7 @@ internal sealed partial class ShellWindow
         _rail.Child = navGrid;
 
         _clock.Foreground = Brush(ShellLayout.ClockInk);
-        _clock.FontFamily = BodyFont;
+        _clock.FontFamily = ChromeBold;
         _clock.FontWeight = new() { Weight = 600 };
         Microsoft.UI.Xaml.Documents.Typography.SetNumeralAlignment(_clock, FontNumeralAlignment.Tabular);
 #if VIORA_ENGINE

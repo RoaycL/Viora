@@ -317,7 +317,7 @@ internal sealed partial class ShellWindow
         private void Text(string id, string text, double gap = 16, double size = 18, uint color = PlayerUi.TextTertiary)
         {
             var words = Words(text, size, color, wrap: true);
-            words.LineHeight = size * 1.6;
+            words.LineHeight = size * (size == 18 ? 1.6 : 1.45);
             Put(id, words, gap);
         }
 
@@ -329,7 +329,7 @@ internal sealed partial class ShellWindow
             Put(id ?? label, toggle.View, gap, toggle.View);
         }
 
-        private void Pick<T>(string label, IReadOnlyList<(T Value, string Label)> options, T now, Action<T> set, double gap = 12)
+        private void Pick<T>(string label, IReadOnlyList<(T Value, string Label)> options, T now, Action<T> set, double gap = 20)
         {
             var same = EqualityComparer<T>.Default;
             var text = options.FirstOrDefault(o => same.Equals(o.Value, now)).Label ?? $"{now}";

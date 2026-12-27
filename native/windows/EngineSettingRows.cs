@@ -76,13 +76,12 @@ internal static partial class EngineForm
         row.Children.Add(heading);
         row.Children.Add(now);
         row.Children.Add(arrow);
-        var face = new Border { MinHeight = 56, CornerRadius = new CornerRadius(14), Padding = new Thickness(20, 8, 12, 8), Child = row };
+        var face = new Border { MinHeight = 56, CornerRadius = new CornerRadius(14), BorderThickness = new Thickness(2), Padding = new Thickness(18, 6, 10, 6), Child = row };
         button.Content = face;
         Follow(button, on =>
         {
             face.Background = PlayerUi.Brush(on ? 0x1AFFFFFFu : 0x08FFFFFFu);
             face.BorderBrush = PlayerUi.Brush(button.FocusState == FocusState.Keyboard ? 0xFFFFFFFFu : 0u);
-            face.BorderThickness = new Thickness(button.FocusState == FocusState.Keyboard ? 2 : 0);
         });
         button.Click += (_, _) => open(button);
         return button;
