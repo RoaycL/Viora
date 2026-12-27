@@ -28,6 +28,11 @@ on:
       - '.github/workflows/native-engine.yml'
   workflow_dispatch:
     inputs:
+      platform:
+        description: 'Run selected checks on this verification branch'
+        type: choice
+        options: [all, windows, reference, android]
+        default: all
       upgrade_run_id:
         description: 'Only repeat the Android upgrade with the takeover APKs from this workflow run ID'
         type: string
@@ -47,7 +52,7 @@ concurrency:
 
 jobs:
   engine:
-    if: inputs.upgrade_run_id == ''
+    if: inputs.upgrade_run_id == '' && (inputs.platform == 'all' || !inputs.platform)
     strategy:
       fail-fast: false
       matrix:
@@ -95,7 +100,7 @@ jobs:
         run: native/windows/tests/EngineTrial/run.sh
 
   android-tv:
-    if: inputs.upgrade_run_id == ''
+    if: inputs.upgrade_run_id == '' && (inputs.platform == 'all' || inputs.platform == 'android' || !inputs.platform)
     # Engine inside the TV app: cross-build, JVM test over a loopback server, Debug APK.
     runs-on: ubuntu-24.04
     # Built-in keys, as the stable release builds inject them, so CI screenshots show the
@@ -353,8 +358,27 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  windows-reference:
+    if: inputs.platform == 'reference' && inputs.upgrade_run_id == ''
+    runs-on: windows-2025
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Capture matching windows from the last desktop release
+        shell: pwsh
+        run: ./scripts/native/windows-reference.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: viora-windows-reference
+          path: ${{ runner.temp }}/windows-reference
+          retention-days: 7
+          if-no-files-found: error
+
   windows-trial:
-    if: inputs.upgrade_run_id == ''
+    if: inputs.upgrade_run_id == '' && (inputs.platform == 'all' || inputs.platform == 'windows' || !inputs.platform)
     # Media servers on the engine in the WinUI app: engine DLL + C# bindings compiled
     # into Debug and Release (-p:VioraEngine=true), logic test, and launch checks.
     runs-on: windows-2025
