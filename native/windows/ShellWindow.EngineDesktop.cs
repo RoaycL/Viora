@@ -41,7 +41,9 @@ internal sealed partial class ShellWindow
     {
         SystemProxy.Apply(Engine.Local(SystemProxy.Key));
         ApplyIcon();
-        _system.ColorValuesChanged += (_, _) => DispatcherQueue.TryEnqueue(() => { if (!_exiting) ApplyIcon(); });
+        var queue = DispatcherQueue;
+        void ColorsChanged(UISettings sender, object args) => queue.TryEnqueue(() => { if (!_exiting) ApplyIcon(); });
+        _system.ColorValuesChanged += ColorsChanged;
         Activated += (_, e) =>
         {
             if (e.WindowActivationState == WindowActivationState.Deactivated) _mpvPage?.Report();
@@ -54,7 +56,12 @@ internal sealed partial class ShellWindow
             _mpvPage?.PauseHidden();
             AppWindow.Hide();
         };
-        Closed += (_, _) => { _tray?.Dispose(); _tray = null; };
+        Closed += (_, _) =>
+        {
+            _system.ColorValuesChanged -= ColorsChanged;
+            _tray?.Dispose();
+            _tray = null;
+        };
         if (Watched) return;
         ShowTray();
         if (Engine.Local(FullscreenOnLaunch)) AppWindow.SetPresenter(AppWindowPresenterKind.FullScreen);

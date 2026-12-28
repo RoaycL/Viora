@@ -7,7 +7,6 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Media.Imaging;
 using uniffi.viora_engine;
 using Viora.WinUI.EngineTrial;
 
@@ -29,13 +28,28 @@ internal sealed partial class ShellWindow
         {
             if (_engine is null)
             {
-                _engine = EnginePlaces.NewSession();
-                _engine.PlaybackWarning += message => DispatcherQueue.TryEnqueue(() => { if (!_exiting) SayOnHome(message); });
+                ObjectDisposedException.ThrowIf(_exiting, this);
+                var engine = _engine = EnginePlaces.NewSession();
+                var queue = DispatcherQueue;
+                void Warn(string message) => queue.TryEnqueue(() => { if (!_exiting) SayOnHome(message); });
+                engine.PlaybackWarning += Warn;
+                Closed += (_, _) =>
+                {
+                    ClearHomeNotice();
+                    foreach (var layer in _layers) layer.Detail?.Close();
+                    _stopServerStatus?.Invoke();
+                    _stopServerStatus = null;
+                    _observedDownloads?.SetListener(null);
+                    _observedDownloads = null;
+                    engine.PlaybackWarning -= Warn;
+                    if (_enginePage is SettingsPage settings) settings.Leave();
+                    engine.Dispose();
+                    _engine = null;
+                };
                 // The stable app on this PC: its servers, passwords and settings come over at the first start.
-                if (_engine.ImportStableOnce(EngineTrialSession.StablePrefsPath) is { } imported)
-                    DispatcherQueue.TryEnqueue(() => { RefreshPins(); SayOnHome(imported); });
-                _engine.ImportStableMedia();
-                Closed += (_, _) => { ClearHomeNotice(); _engine?.Dispose(); _engine = null; };
+                if (engine.ImportStableOnce(EngineTrialSession.StablePrefsPath) is { } imported)
+                    queue.TryEnqueue(() => { if (!_exiting) { RefreshPins(); SayOnHome(imported); } });
+                engine.ImportStableMedia();
             }
             return _engine;
         }
@@ -247,10 +261,13 @@ internal sealed partial class ShellWindow
     /// <summary>播放预加载: a title somebody stays on is likely the next one to play.</summary>
     private async void WarmUp(ServerItem o)
     {
+        if (_exiting || _engineHome is not { } home || !ReferenceEquals(home, TopRows)) return;
         try
         {
-            if (Engine.Options.Preload && (await Engine.SourcesOf(o.ServerId, o.Item)).FirstOrDefault() is { } first)
-                await Engine.Preload(first, o.Item.UserData?.PositionMs ?? 0);
+            var engine = Engine;
+            if (engine.Options.Preload && (await engine.SourcesOf(o.ServerId, o.Item)).FirstOrDefault() is { } first &&
+                !_exiting && ReferenceEquals(home, TopRows))
+                await engine.Preload(first, o.Item.UserData?.PositionMs ?? 0);
         }
         catch (Exception e) when (e is EngineException or InvalidOperationException) { Viora.WinUI.Mpv.MpvTrace.Write($"preload: {e.GetType().Name}"); }
     }
@@ -326,13 +343,12 @@ internal sealed partial class ShellWindow
         timer.Start();
     }
 
-    private async Task<ImageSource?> TmdbArt(string path, string size, int width) =>
+    private async Task<MediaArt?> TmdbArt(string path, string size, int width) =>
         await EngineImages.File($"tmdb|{path}|{size}", () => Task.FromResult<PlaybackRequest?>(new PlaybackRequest(Engine.TmdbImage(path, size), []))) is { } file
-            ? Bitmap(file, width) : null;
+            ? new MediaArt(file, width) : null;
 
-    private async Task<ImageSource?> TitleArt(bool tv, long id) => await Engine.TmdbLogo(tv, id) is { } path ? await TmdbArt(path, "w500", 620) : null;
-
-    private static BitmapImage Bitmap(string path, int width) => new() { DecodePixelWidth = width, UriSource = new Uri(path) };
+    private async Task<ImageSource?> TitleArt(bool tv, long id) =>
+        await Engine.TmdbLogo(tv, id) is { } path && await TmdbArt(path, "w500", 620) is { } art ? await art.Decode() : null;
 
     private bool _openingStream;
 
@@ -340,12 +356,15 @@ internal sealed partial class ShellWindow
     // version dialog or attach one server's item to another account.
     private async Task PlayOnEngine(ServerItem selected, string? sourceId = null, long? atMs = null, bool ask = true)
     {
+        if (_exiting) return;
         if (_openingStream) throw new FormException("正在打开视频，请稍后重试");
         var engine = Engine;
         _openingStream = true;
         var page = _mpvPage;
         var window = _playerWindow;
-        bool Cancelled() => _exiting || !ReferenceEquals(page, _mpvPage) || !ReferenceEquals(window, _playerWindow);
+        var origin = TopRows;
+        bool Cancelled() => _exiting || !ReferenceEquals(page, _mpvPage) || !ReferenceEquals(window, _playerWindow) ||
+            (page is null && window is null && !ReferenceEquals(origin, TopRows));
         PlaybackSession? session = null;
         try
         {
@@ -353,18 +372,34 @@ internal sealed partial class ShellWindow
             if (Cancelled()) return;
             session = await engine.Versions(selected);
             if (Cancelled()) return;
-            if (ask && sourceId is null && session.Sources.Length > 1 && _root.XamlRoot is { } root && Environment.GetEnvironmentVariable("VIORA_SHOTS_DIR") is not { Length: > 0 })
+            if (ask && sourceId is null && session.Sources.Length > 1 && !Watched)
             {
+                // Resolving sources may outlive the page. Never silently play the first
+                // version when the owner of the chooser has disappeared.
+                if (origin is not { IsLoaded: true, XamlRoot: { IsHostVisible: true } root } ||
+                    !ReferenceEquals(root, _root.XamlRoot)) return;
                 var list = new ListView { ItemsSource = session.Sources.Select(SourceCaption).ToList(), SelectedIndex = 0 };
-                var dialog = new ContentDialog { Title = "选择版本", Content = list, PrimaryButtonText = "播放", CloseButtonText = "取消", XamlRoot = root };
-                if (await dialog.ShowAsync() != ContentDialogResult.Primary || list.SelectedIndex < 0 || Cancelled()) return;
+                try
+                {
+                    var dialog = new ContentDialog { Title = "选择版本", Content = list, PrimaryButtonText = "播放", CloseButtonText = "取消", XamlRoot = root };
+                    if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+                }
+                catch (Exception e) when (e.HResult == unchecked((int)0x80070490))
+                {
+                    AppLog.Fault("Player.VersionDialog", e);
+                    if (!Cancelled() && origin.IsLoaded) SayOnHome("无法打开版本选择，请重新点击播放");
+                    return;
+                }
+                if (Cancelled() || !origin.IsLoaded || !ReferenceEquals(origin.XamlRoot, root) || list.SelectedIndex < 0) return;
                 sourceId = session.Sources[list.SelectedIndex].Id;
             }
             var playback = await engine.Open(session, sourceId, atMs);
+            if (Cancelled()) return;
             var url = new Uri(await session.Address(playback.Url, playback.Headers));
             var subtitles = new List<Uri>();
             foreach (var sub in playback.Subtitles ?? [])
             {
+                if (Cancelled()) return;
                 try { subtitles.Add(new Uri(await session.Address(sub.Url, sub.Headers))); }
                 catch (Exception e) when (e is not OutOfMemoryException)
                 {

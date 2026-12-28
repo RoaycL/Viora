@@ -286,6 +286,10 @@ var db = Path.Combine(dir.FullName, "engine.sqlite");
 var vault = new MemoryVault();
 try
 {
+    await PosterCacheTest.Run(Check, dir.FullName);
+    AppLogTest.Run(Check, dir.FullName);
+    var logDir = Path.Combine(dir.FullName, "runtime-logs");
+    AppLog.Start(logDir);
     // Reopen an indexed single-server home. Hold the saved-session probe until
     // both rows are waiting. An incremental sync does not request /Views.
     var homeDb = Path.Combine(dir.FullName, "home.sqlite");
@@ -297,6 +301,11 @@ try
     }
     using (var home = new EngineTrialSession(homeDb, "0.2.0", "CI", homeVault))
     {
+        var logged = File.ReadAllText(Directory.GetFiles(logDir, "*.log").Single());
+        Check(logged.Contains("sync_index") && logged.Contains("elapsedMs") && logged.Contains("writtenRows") &&
+            logged.Contains("deletedRows") && logged.Contains("sync_begin") && logged.Contains("sync_end") &&
+            !logged.Contains("secret-pw") && !logged.Contains("tok-1") && !logged.Contains(address),
+            "engine sync metadata survives on disk without the login or server URL");
         home.Settings.Tmdb = new TmdbSettings("loopback-key", false, address);
         lock (seen) seen.Clear();
         IReadOnlyList<AggregatedTitle>? shown = null;
@@ -1124,6 +1133,33 @@ try
         Check(b.LastServer() is null && vaultB.Keys().Any(k => k.StartsWith("pw.") && vaultB.Get(k) == "secret-pw"), "server password arrives in the vault");
         Check((await b.Sync(dav)).Action == SyncAction.Unchanged, "nothing left to sync");
     }
+    // Two snapshots can already be in Rust. Removing the account must
+    // invalidate both tickets and keep the waiting third one out of FFI.
+    var raceDb = Path.Combine(dir.FullName, "remove-during-sync.sqlite");
+    using (var trial = new EngineTrialSession(raceDb, "0.2.0", "CI", new MemoryVault()))
+    {
+        await trial.SignIn(ServerKind.Emby, address, "alice", "secret-pw");
+        var id = trial.ServerId!;
+        delayedViews = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        finishViews = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Volatile.Write(ref holdViews, true);
+        lock (seen) seen.Clear();
+        var first = trial.SyncAgain(id);
+        await delayedViews.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var second = trial.SyncAgain(id);
+        var queued = trial.SyncAgain(id);
+        trial.RemoveServer(id);
+        Volatile.Write(ref holdViews, false);
+        finishViews.TrySetResult();
+        foreach (var run in new[] { first, second, queued })
+        {
+            try { await run.WaitAsync(TimeSpan.FromSeconds(10)); Check(false, "removed account accepted a late sync"); }
+            catch (Exception e) when (e is EngineException or FormException) { }
+        }
+        using var reopened = Store.Open(raceDb);
+        lock (seen) Check(seen.Count(r => r == "GET /emby/Users/u1/Views") <= 2 && reopened.IndexCount(id) == 0 &&
+            reopened.IndexSyncedAt(id) is null, "removed library cannot be reintroduced by concurrent or queued rebuilds");
+    }
     foreach (var file in dir.EnumerateFiles())
     {
         var text = System.Text.Encoding.UTF8.GetString(File.ReadAllBytes(file.FullName));
@@ -1135,6 +1171,7 @@ try
 }
 finally
 {
+    AppLog.Stop();
     shutdown.Cancel();
     listener.Stop();
     listener2.Stop();

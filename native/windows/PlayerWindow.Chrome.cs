@@ -114,6 +114,12 @@ public sealed partial class PlayerWindow
 
     private void ShowChromeMenu(MenuFlyout menu, Control owner)
     {
+        if (_closed || _asking || !owner.IsLoaded || owner.XamlRoot is not { IsHostVisible: true } root ||
+            !ReferenceEquals(root, PlayerRoot.XamlRoot))
+        {
+            ForgetMoreMenu(menu);
+            return;
+        }
         bool counted = true;
         _openChromeMenus++;
         void ReleaseMenu()
@@ -121,13 +127,24 @@ public sealed partial class PlayerWindow
             if (!counted) return;
             counted = false;
             _openChromeMenus--;
-            ShowPlayerChrome();
+            if (PlayerRoot.IsLoaded) ShowPlayerChrome();
         }
         menu.Closed += (_, _) => ReleaseMenu();
         try
         {
             ShowPlayerChrome();
             menu.ShowAt(owner);
+        }
+        catch (Exception e) when (e.HResult == unchecked((int)0x80070490))
+        {
+            // The anchor can disappear as Windows switches video presentation.
+            ForgetMoreMenu(menu);
+            ReleaseMenu();
+#if VIORA_ENGINE
+            EngineTrial.AppLog.Fault("Player.MenuFlyout", e);
+#else
+            Log("menuFlyout", "failed", $"0x{e.HResult:X8}");
+#endif
         }
         catch
         {

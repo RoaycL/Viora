@@ -26,7 +26,7 @@ internal sealed record HomeFeature(string Key, string Title, string Badge, strin
     public string Overview { get; init; } = "";
     /// <summary>播放; none for a TMDB title, where a click on the picture opens the detail.</summary>
     public Action? Play { get; init; }
-    public Func<Task<ImageSource?>>? Backdrop { get; init; }
+    public Func<Task<MediaArt?>>? Backdrop { get; init; }
     public Func<Task<ImageSource?>>? Logo { get; init; }
 }
 
@@ -106,18 +106,34 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         _rotate = queue.CreateTimer();
         _rotate.Interval = RotateEvery;
         _rotate.IsRepeating = false;
-        _rotate.Tick += (_, _) => { if (CanRotate) SwitchTo(_index + 1); };
         _settle = queue.CreateTimer();
         _settle.Interval = TimeSpan.FromMilliseconds(220);
         _settle.IsRepeating = false;
         _rest = queue.CreateTimer();
         _rest.Interval = TimeSpan.FromMilliseconds(800);
         _rest.IsRepeating = false;
-        _rest.Tick += (_, _) => _resting?.Invoke();
-        _settle.Tick += (_, _) => _ = Present(_wanted!);
-
-        Loaded += (_, _) => Arm();
-        Unloaded += (_, _) => { _rotate.Stop(); _settle.Stop(); _rest.Stop(); _wanted = null; _generation++; };
+        void Rotate(DispatcherQueueTimer sender, object args) { if (CanRotate) SwitchTo(_index + 1); }
+        void Rest(DispatcherQueueTimer sender, object args) { if (IsLoaded && Visibility == Visibility.Visible) _resting?.Invoke(); }
+        void Settle(DispatcherQueueTimer sender, object args) { if (IsLoaded && _wanted is { } feature) _ = Present(feature); }
+        Loaded += (_, _) =>
+        {
+            _rotate.Tick += Rotate;
+            _rest.Tick += Rest;
+            _settle.Tick += Settle;
+            Arm();
+        };
+        Unloaded += (_, _) =>
+        {
+            _rotate.Stop();
+            _settle.Stop();
+            _rest.Stop();
+            _rotate.Tick -= Rotate;
+            _rest.Tick -= Rest;
+            _settle.Tick -= Settle;
+            _resting = null;
+            _wanted = null;
+            _generation++;
+        };
         RegisterPropertyChangedCallback(VisibilityProperty, (_, _) => Arm());
     }
 
@@ -477,12 +493,12 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         Arm();
         await Task.WhenAll(Fill(picture, art, Paint), Fill(title, logo, image => Say(feature, image)));
 
-        async Task Fill(Task<ImageSource?> pending, ImageSource? shown, Action<ImageSource> apply)
+        async Task Fill<T>(Task<T?> pending, T? shown, Action<T> apply) where T : class
         {
             if (shown is null && await pending is { } late && generation == _generation) apply(late);
         }
 
-        static async Task<ImageSource?> Try(Func<Task<ImageSource?>>? read)
+        static async Task<T?> Try<T>(Func<Task<T?>>? read) where T : class
         {
             if (read is null) return null;
             try { return await read(); }

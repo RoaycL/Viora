@@ -24,15 +24,16 @@ internal sealed partial class ShellWindow
         {
             // The downloader speaks from its own threads, many times a second.
             if (System.Threading.Interlocked.Exchange(ref _waiting, 1) == 1) return;
-            _dispatcher.TryEnqueue(() =>
+            if (!_dispatcher.TryEnqueue(() =>
             {
                 System.Threading.Volatile.Write(ref _waiting, 0);
                 if (!shell._exiting) (shell._enginePage as DownloadsPage)?.Draw();
-            });
+            })) System.Threading.Volatile.Write(ref _waiting, 0);
         }
     }
 
-    private DownloadsChanged? _downloadsChanged;
+    // The process-wide Rust downloader outlives the window. Release its callback on close.
+    private Downloads? _observedDownloads;
 
     private Downloads EngineDownloads
     {
@@ -40,7 +41,11 @@ internal sealed partial class ShellWindow
         {
             // The Rust constructor creates the directory and reports storage failures.
             var downloads = Engine.Downloads(EnginePlaces.DownloadDir);
-            if (_downloadsChanged is null) downloads.SetListener(_downloadsChanged = new DownloadsChanged(this));
+            if (!_exiting && !ReferenceEquals(_observedDownloads, downloads))
+            {
+                downloads.SetListener(new DownloadsChanged(this));
+                _observedDownloads = downloads;
+            }
             return downloads;
         }
     }
@@ -48,6 +53,7 @@ internal sealed partial class ShellWindow
     /// <summary>An open player holds the downloads back (unless that is switched off).</summary>
     private async void HoldDownloads(bool playing)
     {
+        if (_exiting) return;
         try { await EngineDownloads.SetPlaying(playing); }
         catch (EngineException e) { AppLog.Write($"operation=downloads stage=playback outcome=failed errorCode={e.GetType().Name}"); }
     }

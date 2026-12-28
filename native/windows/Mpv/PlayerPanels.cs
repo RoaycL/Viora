@@ -6,7 +6,6 @@ using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Media.Imaging;
 using uniffi.viora_engine;
 using Viora.WinUI.EngineTrial;
 using Windows.System;
@@ -332,20 +331,13 @@ internal sealed class PlayerEpisodesPanel : PlayerPanel
         var card = new StackPanel { Width = 320, Spacing = 10, Background = PlayerUi.Brush(0), Children = { picture, label } };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(card, label.Text);
         // Only cards near the screen fetch their picture: a season can have hundreds.
-        var asked = false;
-        card.EffectiveViewportChanged += (sender, e) =>
+        if (_picture is not null)
         {
-            if (asked || _picture is null || e.BringIntoViewDistanceX > 800) return;
-            asked = true;
-            _ = Load();
-        };
-        return (card, on => ring.BorderBrush = PlayerUi.Brush(on ? 0xFFFFFFFF : 0), () => _pick(episode));
-
-        async Task Load()
-        {
-            try { if (await _picture!(episode) is { } path) image.Source = new BitmapImage { DecodePixelWidth = 640, UriSource = new Uri(path) }; }
-            catch (Exception e) when (e is not OutOfMemoryException) { System.Diagnostics.Debug.WriteLine($"episode picture: {e.GetType().Name}"); }
+            var art = new CardPicture(image, async () => await _picture(episode) is { } path ? new MediaArt(path, 640) : null);
+            card.EffectiveViewportChanged += (_, e) => art.Show(Math.Abs(e.BringIntoViewDistanceX) <= 800);
+            card.Unloaded += (_, _) => art.Show(false);
         }
+        return (card, on => ring.BorderBrush = PlayerUi.Brush(on ? 0xFFFFFFFF : 0), () => _pick(episode));
     }
 }
 #endif

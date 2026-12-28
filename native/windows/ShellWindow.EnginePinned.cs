@@ -50,11 +50,14 @@ internal sealed partial class ShellWindow
         return all;
     }
 
+    private Action? _stopServerStatus;
+
     // Probes, server edits and parental controls already signal a change. Imports may
     // signal from a worker. Coalesce notifications before reading the latest snapshot.
     private void WatchServerStatus(object sender, RoutedEventArgs args)
     {
         _clockPill.Loaded -= WatchServerStatus;
+        if (_exiting) return;
         var engine = Engine;
         var queue = DispatcherQueue;
         int pending = 0;
@@ -75,7 +78,7 @@ internal sealed partial class ShellWindow
         }
         engine.Settings.Changed += Refresh;
         engine.ServersImported += Refresh;
-        Closed += (_, _) =>
+        _stopServerStatus = () =>
         {
             engine.Settings.Changed -= Refresh;
             engine.ServersImported -= Refresh;
@@ -96,6 +99,7 @@ internal sealed partial class ShellWindow
     /// <summary>Reads the list again; the rows are built anew only when something about them changed.</summary>
     private void RefreshPins()
     {
+        if (_exiting) return;
         var servers = Engine.PinnedServers(out var visible);
         PaintServerStatus(visible);
         if (servers.Length == 0) _pinEditing = false;
@@ -119,7 +123,11 @@ internal sealed partial class ShellWindow
         Layout();
         if (focused < 0) return;
         var back = _pins.Count > 0 ? _pins[Math.Min(focused, _pins.Count - 1)].Button : SelectedRailButton();
-        DispatcherQueue.TryEnqueue(() => { if (!_exiting) back.Focus(_keyboard ? FocusState.Keyboard : FocusState.Programmatic); });
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_exiting && back.IsLoaded && back.XamlRoot is { } root && ReferenceEquals(root, _root.XamlRoot))
+                back.Focus(_keyboard ? FocusState.Keyboard : FocusState.Programmatic);
+        });
     }
 
     private void EditPins(bool on)
@@ -197,13 +205,14 @@ internal sealed partial class ShellWindow
     {
         var hold = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
         Windows.Foundation.Point from = default;
-        hold.Tick += (_, _) =>
+        void Hold(object? sender, object args)
         {
             hold.Stop();
-            if (_exiting || _pinEditing) return;
+            if (_exiting || _pinEditing || !button.IsLoaded || !_pins.Any(pin => pin.Button == button)) return;
             _pinHeldAt = Environment.TickCount64;
             EditPins(true);
-        };
+        }
+        button.Loaded += (_, _) => hold.Tick += Hold;
         button.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, e) =>
         {
             var point = e.GetCurrentPoint(_root);
@@ -218,7 +227,7 @@ internal sealed partial class ShellWindow
         }), true);
         button.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler((_, _) => hold.Stop()), true);
         button.PointerCaptureLost += (_, _) => hold.Stop();
-        button.Unloaded += (_, _) => hold.Stop();
+        button.Unloaded += (_, _) => { hold.Tick -= Hold; hold.Stop(); };
     }
 
     /// <summary>Neighbours lean opposite ways, so the column doesn't sway as one.</summary>

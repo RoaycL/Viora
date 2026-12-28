@@ -92,37 +92,6 @@ internal sealed record RatingService(string Id, RatingProviderId Provider, bool 
 
 internal sealed record WebDavState(bool Running, string? Message, bool Failed, DateTimeOffset? At);
 
-/// <summary>The last lines the app and the engine wrote, for 导出日志. Lines never hold queries, tokens or keys (the engine's rule).</summary>
-internal static class AppLog
-{
-    private const int Kept = 4000;
-    private static readonly Queue<string> Lines = new();
-
-    public static void Write(string line)
-    {
-        lock (Lines)
-        {
-            Lines.Enqueue($"{DateTime.Now:MM-dd HH:mm:ss.fff} {line}");
-            while (Lines.Count > Kept) Lines.Dequeue();
-        }
-    }
-
-    public static string Text(string head)
-    {
-        lock (Lines) return head + Environment.NewLine + string.Join(Environment.NewLine, Lines) + Environment.NewLine;
-    }
-
-    private sealed class Sink : EngineLogger
-    {
-        public void Log(Level level, string message)
-        {
-            if (level != Level.Debug) Write($"[{level}] {message}");
-        }
-    }
-
-    public static void Listen() => VioraEngineMethods.SetLogger(new Sink());
-}
-
 internal sealed partial class EngineTrialSession
 {
     public PlaybackOptions Options => new(Settings);

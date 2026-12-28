@@ -529,7 +529,7 @@ internal sealed partial class EngineTrialSession
         if (!scopes.TryGetValue(id, out var scope)) return;
         _store.BindIndexAccounts(scopes);
         var account = On(id);
-        var result = await VioraEngineMethods.SyncIndex(_store, account, id, scope, full);
+        var result = await RefreshIndex(account, id, scope, full);
         if (!result.Written || !ReferenceEquals(account, AccountOf(id)))
             throw new FormException("账号已切换或有更新的同步任务，本次结果未采用");
         Count(id);

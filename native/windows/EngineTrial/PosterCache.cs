@@ -3,6 +3,7 @@
 // item, poster version and width — never by URL, so no token lands in a file
 // name. Four downloads at a time. No WinUI here (tested on Linux).
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -17,7 +18,19 @@ namespace Viora.WinUI.EngineTrial;
 
 internal sealed class PosterCache(string dir, Func<MediaItem, uint, Task<PlaybackRequest?>> request)
 {
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
+    internal const int MaxBytes = 32 * 1024 * 1024;
+
+    // A server may ignore maxWidth or return a portrait for a landscape card.
+    // Use the oriented dimensions and constrain both axes without upscaling.
+    internal static (int Width, int Height)? DecodeSize(uint width, uint height, int requestedWidth)
+    {
+        if (width is 0 or > 16384 || height is 0 or > 16384 || (ulong)width * height > 32 * 1024 * 1024
+            || requestedWidth <= 0) return null;
+        var scale = Math.Min(1, Math.Min((double)requestedWidth / width, Math.Min(2160, requestedWidth * 2.0) / height));
+        return (Math.Max(1, (int)Math.Round(width * scale)), Math.Max(1, (int)Math.Round(height * scale)));
+    }
+
+    private static readonly HttpClient Http = new();
     private readonly Stack<TaskCompletionSource> _waiting = new();
     private int _free = 4;
 
@@ -38,7 +51,7 @@ internal sealed class PosterCache(string dir, Func<MediaItem, uint, Task<Playbac
         lock (_waiting)
             if (_waiting.TryPop(out var next)) next.SetResult(); else _free++;
     }
-    private readonly ConcurrentDictionary<string, Task<string?>> _loading = new();
+    private readonly ConcurrentDictionary<string, Lazy<Task<string?>>> _loading = new();
 
     public static string Key(MediaItem item, uint width) =>
         Convert.ToHexString(SHA1.HashData(Encoding.UTF8.GetBytes($"{item.Id}|{item.PrimaryImageTag}|{width}"))).ToLowerInvariant();
@@ -56,15 +69,15 @@ internal sealed class PosterCache(string dir, Func<MediaItem, uint, Task<Playbac
     public Task<string?> File(string identity, Func<Task<PlaybackRequest?>> source) =>
         Fetch(Convert.ToHexString(SHA1.HashData(Encoding.UTF8.GetBytes(identity))).ToLowerInvariant(), source);
 
-    private Task<string?> Fetch(string key, Func<Task<PlaybackRequest?>> source)
+    private async Task<string?> Fetch(string key, Func<Task<PlaybackRequest?>> source)
     {
         var path = Path.Combine(dir, key);
-        if (System.IO.File.Exists(path)) return Task.FromResult<string?>(path);
-        return _loading.GetOrAdd(key, k => Download(source, path).ContinueWith(t =>
-        {
-            _loading.TryRemove(k, out _);
-            return t.IsCompletedSuccessfully ? t.Result : null;
-        }, TaskScheduler.Default));
+        if (System.IO.File.Exists(path)) return path;
+        // GetOrAdd may invoke the factory several times. Only start the winning request,
+        // and never let a late waiter remove a newer retry for the same file.
+        var pending = _loading.GetOrAdd(key, _ => new(() => Download(source, path)));
+        try { return await pending.Value.ConfigureAwait(false); }
+        finally { _loading.TryRemove(new(key, pending)); }
     }
 
     private async Task<string?> Download(Func<Task<PlaybackRequest?>> source, string path)
@@ -72,26 +85,55 @@ internal sealed class PosterCache(string dir, Func<MediaItem, uint, Task<Playbac
         await Enter();
         try
         {
-            if (await source() is not { } req) return null;
+            if (System.IO.File.Exists(path)) return path;
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var token = timeout.Token;
+            if (await source().WaitAsync(token) is not { } req) return null;
             using var message = new HttpRequestMessage(HttpMethod.Get, req.Url);
             foreach (var h in req.Headers) message.Headers.TryAddWithoutValidation(h.Name, h.Value);
-            using var response = await Http.SendAsync(message, HttpCompletionOption.ResponseHeadersRead);
-            if (!response.IsSuccessStatusCode) return null;
+            // ResponseHeadersRead ends HttpClient.Timeout at the headers, before any pixels.
+            using var response = await Http.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode || response.Content.Headers.ContentLength is 0 or > MaxBytes) return null;
             if (response.Content.Headers.ContentType?.MediaType is { } type && !type.StartsWith("image/", StringComparison.OrdinalIgnoreCase)) return null;
             Directory.CreateDirectory(dir);
-            var part = path + ".part";
-            await using (var file = System.IO.File.Create(part))
-                await response.Content.CopyToAsync(file);
-            System.IO.File.Move(part, path, overwrite: true);
+            await using var body = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+            var part = path + "." + Environment.ProcessId + ".part";
+            try
+            {
+                await using (var file = System.IO.File.Create(part))
+                    if (!await CopyImage(body, file, token).ConfigureAwait(false)) return null;
+                System.IO.File.Move(part, path, overwrite: true);
+            }
+            finally { System.IO.File.Delete(part); }
             return path;
         }
-        catch (Exception e) when (e is HttpRequestException or IOException or TaskCanceledException or EngineException)
+        catch (Exception e) when (e is not OutOfMemoryException)
         {
+            System.Diagnostics.Debug.WriteLine($"poster request: {e.GetType().Name} 0x{e.HResult:X8}");
             return null;
         }
         finally
         {
             Leave();
         }
+    }
+
+    // Chunked responses may provide no Content-Length.
+    internal static async Task<bool> CopyImage(Stream body, Stream file, CancellationToken token)
+    {
+        var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        try
+        {
+            var total = 0;
+            while (true)
+            {
+                var n = await body.ReadAsync(buffer.AsMemory(), token).ConfigureAwait(false);
+                if (n == 0) return total > 0;
+                total += n;
+                if (total > MaxBytes) return false;
+                await file.WriteAsync(buffer.AsMemory(0, n), token).ConfigureAwait(false);
+            }
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
     }
 }

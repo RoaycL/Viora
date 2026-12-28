@@ -683,7 +683,7 @@ public sealed partial class PlayerWindow : Window
     {
         // Let the active XAML menu own Escape, arrows and Enter. The root
         // playback shortcuts must not close or seek the movie underneath it.
-        if (_asking || _closed || e.Handled || _openChromeMenus != 0) return;
+        if (_asking || _closed || e.Handled || _openChromeMenus != 0 || Video.XamlRoot is not { } keyRoot) return;
         bool repeat = e.KeyStatus.WasKeyDown;
         var key = e.Key;
         if ((key is VirtualKey.Escape or VirtualKey.Back) && (_player != null || !OpenButton.IsEnabled
@@ -741,7 +741,7 @@ public sealed partial class PlayerWindow : Window
         }
         if (key is VirtualKey.Up or VirtualKey.Down or VirtualKey.M)
         {
-            if (key != VirtualKey.M && FocusManager.GetFocusedElement(Video.XamlRoot) is Slider) return;
+            if (key != VirtualKey.M && FocusManager.GetFocusedElement(keyRoot) is Slider) return;
             e.Handled = true;
             try { KeyboardVolume.Apply(player, key, repeat); }
             catch (Exception ex) when (ex is not OutOfMemoryException) { ControlFailed("volume", ex); }
@@ -749,7 +749,7 @@ public sealed partial class PlayerWindow : Window
         }
         if (key is VirtualKey.Enter or VirtualKey.Space or VirtualKey.Left or VirtualKey.Right)
         {
-            var focus = FocusManager.GetFocusedElement(Video.XamlRoot);
+            var focus = FocusManager.GetFocusedElement(keyRoot);
             if (focus is Slider || (!arrow && focus is ButtonBase)) return;
         }
 

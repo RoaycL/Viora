@@ -58,6 +58,7 @@ internal sealed partial class ShellWindow
             ("左侧导航栏", Display, "导航 紧凑 居中"), ("关闭窗口时最小化到托盘", Display, "托盘 关闭 退出 后台"),
             ("家长控制", Parental, "儿童 分级 PIN 年龄"),
             ("检查更新", About, "版本 更新 升级"), ("启动时自动检查更新", About, "自动更新"), ("检查测试版", About, "测试版 预发布 beta"), ("导出日志", About, "日志 log 反馈 问题"),
+            ("打开日志文件夹", About, "日志 log 诊断 闪退 崩溃 内存"),
         ];
 
         private sealed record Part(string Id, FrameworkElement View, (string Key, Control Target)[] Stops, double Gap);
@@ -134,8 +135,9 @@ internal sealed partial class ShellWindow
             _save = DispatcherQueue.CreateTimer();
             _save.Interval = TimeSpan.FromSeconds(.8);
             _save.IsRepeating = false;
-            _save.Tick += (_, _) => Flush();
-            Unloaded += (_, _) => { Flush(); Leave(); };
+            void Save(DispatcherQueueTimer sender, object args) => Flush();
+            Loaded += (_, _) => _save.Tick += Save;
+            Unloaded += (_, _) => _save.Tick -= Save;
         }
 
         protected override void Say(string text) => shell.SayOnHome(text);
@@ -147,8 +149,14 @@ internal sealed partial class ShellWindow
 
         public override void Return() => Draw();
 
-        /// <summary>The page is gone: what listens for it stops.</summary>
-        private Action Leave { get; set; } = () => { };
+        // Called on navigation and before disposing the engine, even if the page
+        // was replaced before Loaded (and therefore never receives Unloaded).
+        internal void Leave()
+        {
+            StopWatchingWebDav();
+            _stopReceiver?.Invoke();
+            Flush();
+        }
 
         // ---- the categories and the search ----
 
@@ -277,6 +285,7 @@ internal sealed partial class ShellWindow
             {
                 Flush();
                 var previous = _category;
+                if (previous == Sync) StopWatchingWebDav();
                 _category = index;
                 _paintTabs[previous]();
                 _paintTabs[index]();
@@ -394,6 +403,7 @@ internal sealed partial class ShellWindow
             var kept = value;
             field.Changed = () =>
             {
+                if (!shell.Showing(this)) return;
                 _unsaved[id] = () =>
                 {
                     if (field.Text == kept) return;
@@ -415,7 +425,11 @@ internal sealed partial class ShellWindow
             _unsaved.Clear();
             foreach (var save in all)
                 try { save(); }
-                catch (FormException e) { Say(e.Message); }
+                catch (Exception e) when (e is FormException or EngineException)
+                {
+                    AppLog.Write($"operation=settings stage=save outcome=failed errorCode={e.GetType().Name}");
+                    Say(EngineTrialSession.Describe(e));
+                }
         }
 
         private void Field(string id, EngineForm.Field field, double gap = 16) => Put(id, field.View, gap, field.Stops.ToArray());

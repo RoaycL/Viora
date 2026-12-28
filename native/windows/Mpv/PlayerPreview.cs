@@ -2,12 +2,15 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices.WindowsRuntime;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using uniffi.viora_engine;
+using Viora.WinUI.EngineTrial;
+using Windows.Graphics.Imaging;
 using Windows.Storage.Streams;
 
 namespace Viora.WinUI.Mpv;
@@ -15,7 +18,7 @@ namespace Viora.WinUI.Mpv;
 /// <summary>The frames of one file, ready for the screen; the last few JPEGs stay decoded.</summary>
 internal sealed class PlayerPreview(Previews source) : IDisposable
 {
-    private const int Kept = 6;
+    private readonly SemaphoreSlim _reads = new(2, 2);
     private readonly Dictionary<uint, Task<BitmapImage?>> _sheets = [];
     private readonly List<uint> _recent = [];
     private bool _gone;
@@ -28,31 +31,41 @@ internal sealed class PlayerPreview(Previews source) : IDisposable
         _recent.Remove(cell.Sheet);
         _recent.Add(cell.Sheet);
         if (!_sheets.TryGetValue(cell.Sheet, out var asked)) _sheets[cell.Sheet] = asked = Decode(cell.Sheet);
-        while (_recent.Count > Kept)
+        // One Jellyfin image is a grid of dozens of frames. BIF entries are single frames.
+        while (_recent.Count > (cell.Width == 0 ? 6 : 2))
         {
             _sheets.Remove(_recent[0]);
             _recent.RemoveAt(0);
         }
-        if (await asked is not { PixelWidth: > 0, PixelHeight: > 0 } sheet)
+        var sheet = await asked;
+        if (_gone || _sheets.GetValueOrDefault(cell.Sheet) != asked) return null;
+        if (sheet is not { PixelWidth: > 0, PixelHeight: > 0 })
         {
             _sheets.Remove(cell.Sheet); // asked again next time
             return null;
         }
-        if (_gone) return null;
         if (cell.Width == 0) return (sheet, cell with { Width = (uint)sheet.PixelWidth, Height = (uint)sheet.PixelHeight });
         // The last sheet may be shorter than the others.
-        return cell.X + cell.Width > sheet.PixelWidth || cell.Y + cell.Height > sheet.PixelHeight ? null : (sheet, cell);
+        return cell.Height == 0 || (long)cell.X + cell.Width > sheet.PixelWidth || (long)cell.Y + cell.Height > sheet.PixelHeight
+            ? null : (sheet, cell);
     }
 
     private async Task<BitmapImage?> Decode(uint sheet)
     {
+        await _reads.WaitAsync();
         try
         {
+            if (_gone || !_recent.Contains(sheet)) return null;
             var bytes = await source.Sheet(sheet);
+            if (_gone || !_recent.Contains(sheet) || bytes.Length is 0 or > PosterCache.MaxBytes) return null;
             using var stream = new InMemoryRandomAccessStream();
             await stream.WriteAsync(bytes.AsBuffer());
             stream.Seek(0);
-            var image = new BitmapImage();
+            var decoder = await BitmapDecoder.CreateAsync(stream);
+            // Native cell coordinates cannot be used on a downsampled sheet.
+            if (_gone || !_recent.Contains(sheet) || (ulong)decoder.PixelWidth * decoder.PixelHeight > 24 * 1024 * 1024) return null;
+            stream.Seek(0);
+            var image = new BitmapImage { AutoPlay = false };
             await image.SetSourceAsync(stream);
             return image;
         }
@@ -61,6 +74,7 @@ internal sealed class PlayerPreview(Previews source) : IDisposable
             MpvTrace.Write($"preview: {e.GetType().Name}");
             return null;
         }
+        finally { _reads.Release(); }
     }
 
     public void Dispose()
@@ -68,6 +82,7 @@ internal sealed class PlayerPreview(Previews source) : IDisposable
         if (_gone) return;
         _gone = true;
         _sheets.Clear();
+        _recent.Clear();
         source.Dispose();
     }
 }

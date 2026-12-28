@@ -21,6 +21,49 @@ namespace Viora.WinUI;
 // demo server (user "demo", no password) when nothing is saved. Then the window closes.
 internal sealed partial class ShellWindow
 {
+    // Exercise the real repeater, file decoder, navigation and recycle callbacks
+    // without depending on the demo server having a large collection.
+    private sealed class ShotWall : EngineListPage
+    {
+        private readonly MediaArt _art = new(Path.Combine(AppContext.BaseDirectory, "Assets", "Images", "app_icon.png"), 220);
+        internal int Built, Furthest;
+        public override void Start()
+        {
+            var wall = NewWall(Section("stress"), "stress", MediaCardShape.Poster);
+            wall.Show(105733, i =>
+            {
+                Built++;
+                Furthest = Math.Max(Furthest, i);
+                return new MediaCard(i.ToString(), $"Test {i}", () => { }) { Picture = () => Task.FromResult<MediaArt?>(_art) };
+            }, i => i.ToString());
+        }
+        internal void Jump() => Scroll.ChangeView(null, Scroll.ScrollableHeight * .75, null, true);
+    }
+
+    private async Task VerifyWallLifetime(Action<string> note)
+    {
+        for (var round = 1; round <= 6; round++)
+        {
+            SelectPage(ShellPage.Library);
+            await Task.Delay(200);
+            var grid = new ShotWall();
+            Go(grid, deeper: true);
+            for (var wait = 0; wait < 30 && CardPicture.Decoded < 1; wait++) await Task.Delay(100);
+            var decoded = CardPicture.Decoded;
+            grid.Jump();
+            await Task.Delay(450);
+            if (decoded < 1 || grid.Furthest < 50000 || grid.Built >= 2000)
+                throw new InvalidOperationException($"Failed to virtualize 105733 titles: built {grid.Built}, last {grid.Furthest}, decoded {decoded}");
+            SelectPage(ShellPage.Settings);
+            await Task.Delay(350);
+            AppLog.Sample("wall_released");
+            using var process = System.Diagnostics.Process.GetCurrentProcess();
+            note($"wall: round={round} built={grid.Built} last={grid.Furthest} decoded={decoded} activeAfter={CardPicture.Active} bytesAfter={CardPicture.Bytes} managed={GC.GetTotalMemory(false)} private={process.PrivateMemorySize64} handles={process.HandleCount} threads={process.Threads.Count}");
+            if (CardPicture.Active != 0 || CardPicture.Decoded != 0 || CardPicture.Bytes != 0)
+                throw new InvalidOperationException("Unloaded wall still holds artwork");
+        }
+    }
+
     private void StartEngineShots()
     {
         if (Environment.GetEnvironmentVariable("VIORA_SHOTS_DIR") is not { Length: > 0 } dir) return;
@@ -358,11 +401,13 @@ internal sealed partial class ShellWindow
                         settings.Dismiss();
                     }
                 }
+                if (testInput) await VerifyWallLifetime(Note);
                 Note("done");
             }
             catch (Exception e)
             {
-                Note($"failed: {e.GetType().Name}: {EngineTrialSession.Describe(e)}");
+                Note($"failed: {e.GetType().Name} 0x{e.HResult:X8}: {EngineTrialSession.Describe(e)}");
+                Note(new System.Diagnostics.StackTrace(e, false).ToString());
                 await Shot("failed", 1);
             }
             finally

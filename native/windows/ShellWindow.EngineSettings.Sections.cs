@@ -563,7 +563,12 @@ internal sealed partial class ShellWindow
             Put("check", line, 20, check);
             Toggle("启动时自动检查更新", Engine.Local(AutoUpdate, true), v => Engine.SetLocal(AutoUpdate, v), gap: 20);
             Toggle("检查测试版", Engine.UpdateBeta, v => Engine.UpdateBeta = v, "打开：测试版和正式版都检查，有更新的就提示；关闭：只检查正式版（测试版可能不稳定）");
-            Entry("导出日志", "出问题时导出最近的运行日志，保存成文件发给开发者", null, () => Do(ExportLog), action: "导出", icon: PlayerIcons.SaveAlt);
+            Entry("导出日志", "将本次运行的最近记录保存为文本文件", null, () => Do(ExportLog), action: "导出", icon: PlayerIcons.SaveAlt);
+            Entry("打开日志文件夹", "查看本次和上次运行的诊断记录，最多保留 5 个文件", null, () => Do(async () =>
+            {
+                if (!Directory.Exists(EnginePlaces.LogDir) || !await Windows.System.Launcher.LaunchFolderPathAsync(EnginePlaces.LogDir))
+                    Say("无法打开日志文件夹，请检查本地存储权限");
+            }), action: "打开", icon: PlayerIcons.OpenInNew);
 
             var logo = new Image { Height = 28, HorizontalAlignment = HorizontalAlignment.Left, Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri("ms-appx:///Assets/Images/tmdb_logo.png")) };
             var thanks = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 6, Children =

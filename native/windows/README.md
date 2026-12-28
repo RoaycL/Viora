@@ -2,6 +2,14 @@
 
 完整应用使用 WinUI 3、Rust 引擎和 libmpv。构建方式见下方「媒体服务器（Rust 引擎）」。不加 `-p:VioraEngine=true` 时只构建本地播放验证程序，本文关于预览的步骤适用于该程序。历史界面与测试引用的 Dart 路径可在旧版提交 `a7de479` 中查阅。
 
+## 排查闪退、内存和索引同步
+
+在「设置 → 关于与更新 → 打开日志文件夹」查看 `%LOCALAPPDATA%\Viora\logs\`。日志为逐行 JSON，按 UTC 日期或约 2 MiB 换文件，保留最近 5 个。重启后按时间和进程号 `pid` 找上一次运行。「导出日志」只导出当前进程最近 4,000 条记录。磁盘不可写时仍可导出。
+
+1. 看 `start` 的版本和模块标识 `build`。同一版本可能有多次试编，分析转储需对应构建的符号。按 `page` 和 `exception` 的 `source`、`hresult`、`stack` 定位。标记为 `FirstChance` 的异常可能已被系统处理。原生进程直接终止时可能没有最后一条异常或退出日志，需保留 Windows 事件和转储。
+2. 对比同一页面多次进出后的 `resources`。启动、同步前后以及运行中每 5 分钟记录工作集、私有内存、托管堆、句柄和线程数。内存单位为字节，`artwork.cardBytes` 只估算卡片解码像素，未包括背景、播放器或 GPU。单次高水位不足以判断泄漏。
+3. 按 `syncId` 查看 `sync_index` 的 `commit` 和 `checkpoint`。对照拉取条数 `titles`、写入条数 `writtenRows`、删除条数 `deletedRows` 和耗时 `elapsedMs`。大批量操作后 WAL 达到 8 MiB 时尝试回收。`busy` 表示读写者仍占用快照，保留已提交结果，下次同步再试。不要手动删除正在使用的 WAL 文件。
+
 ## 正式安装与更新
 
 1. 在仓库根目录的 `VERSION` 写入例如 `0.17.9+84`，并将 `release-channel` 设为 `stable` 或 `beta3`。完整应用从这两个文件读取版本。后者示例的“关于”页和更新检查使用 `0.17.9-beta3`，Windows 文件版本为 `0.17.9.84`。

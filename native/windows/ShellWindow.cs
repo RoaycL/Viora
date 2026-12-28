@@ -125,6 +125,7 @@ internal sealed partial class ShellWindow : Window
 
     private void SelectPage(ShellPage page, bool openHomeDraft = false)
     {
+        if (_exiting) return;
         _mouseFocusedRail = null; // No stale hover-return when an explicit navigation takes over.
         _cancelSettingsPanelEntry?.Invoke();
         if (!openHomeDraft) _cancelHomeDraftHandoff?.Invoke();
@@ -151,7 +152,8 @@ internal sealed partial class ShellWindow : Window
         // A new page may not be loaded until the next layout. A late callback
         // must not steal focus from a subsequent key press or another page.
         var target = _pageFocus;
-        var prior = FocusManager.GetFocusedElement(_root.XamlRoot);
+        if (_root.XamlRoot is not { } currentRoot) return;
+        var prior = FocusManager.GetFocusedElement(currentRoot);
         void RestoreNewPageFocus()
         {
             if (!_exiting && ReferenceEquals(target, _pageFocus) &&
@@ -191,6 +193,10 @@ internal sealed partial class ShellWindow : Window
 
     private void Show(ShellPage page, bool openHomeDraft = false)
     {
+        if (_exiting) return;
+#if VIORA_ENGINE
+        EngineTrial.AppLog.Page(page.ToString());
+#endif
         _retireDraftAccountPage?.Invoke();
         _cancelHomeDraftHandoff?.Invoke();
 #if DEBUG

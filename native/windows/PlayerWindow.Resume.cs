@@ -15,6 +15,30 @@ public sealed partial class PlayerWindow
     private Task _writes = Task.CompletedTask;
     private bool _asking;
 
+    // Both local resume and online subtitles use the same window's one dialog slot.
+    private async Task<ContentDialogResult> ShowPlayerDialog(ContentDialog dialog, string stage)
+    {
+        if (_closed || _asking || !PlayerRoot.IsLoaded || PlayerRoot.XamlRoot is not { IsHostVisible: true } root)
+            return ContentDialogResult.None;
+        _asking = true;
+        try
+        {
+            dialog.XamlRoot = root;
+            var result = await dialog.ShowAsync();
+            return !_closed && PlayerRoot.IsLoaded && ReferenceEquals(PlayerRoot.XamlRoot, root) ? result : ContentDialogResult.None;
+        }
+        catch (Exception e) when (e.HResult == unchecked((int)0x80070490))
+        {
+#if VIORA_ENGINE
+            EngineTrial.AppLog.Fault(stage, e);
+#else
+            Log(stage, "failed", $"0x{e.HResult:X8}");
+#endif
+            return ContentDialogResult.None;
+        }
+        finally { _asking = false; }
+    }
+
     private async Task ChooseStart(StorageFile file, int request, LocalHistory.Video? replay)
     {
         const string changed = "无法确认文件仍是原视频。请重新选择文件。";
@@ -62,7 +86,6 @@ public sealed partial class PlayerWindow
         {
             var dialog = new ContentDialog
             {
-                XamlRoot = OpenButton.XamlRoot,
                 Title = "继续观看？",
                 Content = $"上次播放到 {TimeSpan.FromMilliseconds(stored):g}",
                 PrimaryButtonText = "继续播放",
@@ -70,10 +93,7 @@ public sealed partial class PlayerWindow
                 CloseButtonText = "取消",
                 DefaultButton = ContentDialogButton.Primary
             };
-            ContentDialogResult result;
-            _asking = true;
-            try { result = await dialog.ShowAsync(); }
-            finally { _asking = false; }
+            var result = await ShowPlayerDialog(dialog, "Player.ResumeDialog");
             if (request != _request || result == ContentDialogResult.None) return;
             if (result == ContentDialogResult.Secondary) stored = 0;
         }

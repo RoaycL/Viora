@@ -65,7 +65,7 @@ internal sealed partial class ShellWindow
         };
     }
 
-    private async Task<ImageSource?> WideArt(ServerItem o) =>
+    private async Task<MediaArt?> WideArt(ServerItem o) =>
         await ServerArt(o.ServerId, o.Item, 800, backdrop: true) ?? await ServerArt(o.ServerId, o.Item, 800);
 
     // ---- 资源库 ----
@@ -170,7 +170,7 @@ internal sealed partial class ShellWindow
 
         public void Draw()
         {
-            if (_head is null || _body is null) return;
+            if (_head is null || _body is null || !shell.Showing(this)) return;
             var servers = Engine.VisibleServers();
             FirstLine = servers.Length > 0 ? "servers" : "head";
             DrawHead(servers);
@@ -269,7 +269,7 @@ internal sealed partial class ShellWindow
                 Child = new Border { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Child = KindLogo(s.Kind, 34) },
             };
             At(0, face0);
-            _ = Portrait(s, face0);
+            face0.Loaded += (_, _) => _ = Portrait(s, face0);
             var tag = Words(KindNames[s.Kind].ToUpperInvariant(), 14, 0xB3FFFFFF);
             tag.CharacterSpacing = 70;
             At(1, new Border { Child = tag, Background = Brush(0x1AFFFFFF), CornerRadius = new CornerRadius(6), Padding = new Thickness(8, 3, 8, 3), Margin = new Thickness(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center });
@@ -346,9 +346,10 @@ internal sealed partial class ShellWindow
             var known = $"{s.Id}|{s.Username}|avatar|{week}";
             if (!shell._portraits.TryGetValue(known, out var asked))
                 shell._portraits[known] = asked = shell.EngineImages.File(known, () => Engine.Avatar(s.Id, 160));
-            if (await asked is not { } path || shell._exiting) return;
+            bool Current() => shell.Showing(this) && over.IsLoaded && over.XamlRoot is { } root && ReferenceEquals(root, XamlRoot);
+            if (await asked is not { } path || !Current() || await new MediaArt(path, 160).Decode() is not { } avatar || !Current()) return;
             // The tile stays under it: some pictures are transparent.
-            over.Child = new Border { CornerRadius = over.CornerRadius, Background = new ImageBrush { ImageSource = Bitmap(path, 160), Stretch = Stretch.UniformToFill } };
+            over.Child = new Border { CornerRadius = over.CornerRadius, Background = new ImageBrush { ImageSource = avatar, Stretch = Stretch.UniformToFill } };
         }
 
         private void Enter(ServerRecord s)
@@ -367,6 +368,7 @@ internal sealed partial class ShellWindow
 
             public Drag(LibraryPage page, string id, FrameworkElement slot, CompositeTransform place, Button button)
             {
+                bool Current() => slot.IsLoaded && page._cards.TryGetValue(id, out var active) && ReferenceEquals(slot, active);
                 Point Where(PointerRoutedEventArgs e) => e.GetCurrentPoint(page.Column).Position;
                 void Mark(string? over)
                 {
@@ -383,14 +385,15 @@ internal sealed partial class ShellWindow
                     Canvas.SetZIndex(slot, 0);
                     Mark(null);
                 }
-                _hold.Tick += (_, _) =>
+                void Hold(object? sender, object args)
                 {
                     _hold.Stop();
-                    if (!_pressed || page._cards.Count < 2) return;
+                    if (!_pressed || page._cards.Count < 2 || !Current()) return;
                     _dragging = true;
                     slot.Opacity = .9;
                     Canvas.SetZIndex(slot, 10);
-                };
+                }
+                button.Loaded += (_, _) => _hold.Tick += Hold;
                 button.AddHandler(PointerPressedEvent, new PointerEventHandler((_, e) =>
                 {
                     _took = false;
@@ -400,7 +403,7 @@ internal sealed partial class ShellWindow
                 }), true);
                 button.AddHandler(PointerMovedEvent, new PointerEventHandler((_, e) =>
                 {
-                    if (!_pressed) return;
+                    if (!_pressed || !Current()) return;
                     var at = Where(e);
                     if (!_dragging)
                     {
@@ -415,13 +418,14 @@ internal sealed partial class ShellWindow
                 }), true);
                 button.AddHandler(PointerReleasedEvent, new PointerEventHandler((_, _) =>
                 {
-                    var target = _dragging ? _over : null;
+                    var target = _dragging && Current() ? _over : null;
                     Stop();
                     if (target is null) return;
                     page.Engine.MoveTo(id, target);
                     page.DispatcherQueue.TryEnqueue(page.Draw);
                 }), true);
                 button.PointerCaptureLost += (_, _) => { if (_pressed) Stop(); };
+                button.Unloaded += (_, _) => { _hold.Tick -= Hold; if (_pressed) Stop(); };
             }
 
             /// <summary>The press that just ended was a drag, not a click.</summary>
@@ -563,7 +567,7 @@ internal sealed partial class ShellWindow
             Set(_libraries, Cards("libraries", new MediaRow("媒体库", MediaCardShape.Library, libraries.Select(l => new MediaCard(l.Id, l.Name, () => shell.Go(new WallPage(shell, id, l), deeper: true))
             {
                 Picture = string.IsNullOrEmpty(l.PrimaryImageTag) ? null : async () => await shell.EngineImages.File($"{id}|{l.Id}|library|{l.PrimaryImageTag}|800",
-                    () => shell.Engine.LibraryPicture(id, l, 800)) is { } path ? Bitmap(path, 800) : null,
+                    () => shell.Engine.LibraryPicture(id, l, 800)) is { } path ? new MediaArt(path, 800) : null,
             }).ToList())));
             if (shell.TopRows == this) FocusFirst(shell._keyboard ? FocusState.Keyboard : FocusState.Programmatic);
             var places = libraries.Select((_, i) => Section($"latest{i}")).ToArray();
@@ -682,7 +686,10 @@ internal sealed partial class ShellWindow
                 3 => items.OrderByDescending(i => i.CommunityRating ?? 0).ThenBy(i => i.Name, StringComparer.CurrentCulture),
                 _ => items.OrderByDescending(i => i.AddedMs ?? 0).ThenBy(i => i.Name, StringComparer.CurrentCulture),
             };
-            _wall?.Show(sorted.Select(i => shell.PosterCard(new ServerItem(server, i))).ToList());
+            // A library can have hundreds of thousands of items. Keep only the
+            // sort order, and build formatted captions/actions for realized cards.
+            var order = sorted.ToArray();
+            _wall?.Show(order.Length, i => shell.PosterCard(new ServerItem(server, order[i])), i => order[i].Id);
         }
     }
 

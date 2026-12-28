@@ -278,11 +278,13 @@ public sealed partial class PlayerWindow
 
     private async Task SearchOnlineSubtitles(ServerStream stream, Func<Task<ServerOnlineSubtitles>> search)
     {
+        bool Current() => !_closed && ReferenceEquals(_server, stream) && _player is not null;
+        if (!Current() || _asking) return;
         Status.Text = "正在找字幕…";
         try
         {
             var found = await search();
-            if (!ReferenceEquals(_server, stream)) return;
+            if (!Current()) return;
             if (found.Labels.Count == 0)
             {
                 Status.Text = "没找到字幕" + (found.Errors.Count > 0 ? "（" + string.Join("；", found.Errors) + "）" : "");
@@ -293,12 +295,13 @@ public sealed partial class PlayerWindow
             var dialog = new ContentDialog
             {
                 Title = "在线字幕", Content = list, PrimaryButtonText = "使用", CloseButtonText = "取消",
-                XamlRoot = PlayerRoot.XamlRoot, RequestedTheme = ElementTheme.Dark,
+                RequestedTheme = ElementTheme.Dark,
             };
-            if (await dialog.ShowAsync() != ContentDialogResult.Primary || !ReferenceEquals(_server, stream)) return;
+            if (await ShowPlayerDialog(dialog, "Player.SubtitleDialog") != ContentDialogResult.Primary ||
+                !Current() || list.SelectedIndex < 0) return;
             Status.Text = "正在下载字幕…";
-            var path = await found.Download(Math.Max(0, list.SelectedIndex));
-            if (!ReferenceEquals(_server, stream) || _player is null) return;
+            var path = await found.Download(list.SelectedIndex);
+            if (!Current()) return;
             if (path is null)
             {
                 Status.Text = "字幕已下载到服务器，重新打开播放后可在字幕菜单里选择";
@@ -322,7 +325,7 @@ public sealed partial class PlayerWindow
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             Log("onlineSubtitles", "failed", ex.GetType().Name);
-            if (ReferenceEquals(_server, stream)) Status.Text = "字幕没下载成功：" + EngineTrialSession.Describe(ex);
+            if (Current()) Status.Text = "字幕没下载成功：" + EngineTrialSession.Describe(ex);
         }
     }
 

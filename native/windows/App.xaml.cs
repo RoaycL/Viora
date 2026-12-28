@@ -1,5 +1,8 @@
 using System;
 using Microsoft.UI.Xaml;
+#if VIORA_ENGINE
+using Viora.WinUI.EngineTrial;
+#endif
 
 namespace Viora.WinUI;
 
@@ -7,7 +10,22 @@ public partial class App : Application
 {
     private Window? _window;
 
-    public App() => InitializeComponent();
+    public App()
+    {
+#if VIORA_ENGINE
+        // Observe, never mark a failing XAML operation as handled.
+        UnhandledException += (_, e) => AppLog.Fault("Xaml", e.Exception);
+        AppDomain.CurrentDomain.FirstChanceException += (_, e) =>
+        {
+            if (e.Exception.HResult is unchecked((int)0x80070490) or unchecked((int)0xC000027B))
+                AppLog.XamlFailure(e.Exception);
+        };
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => AppLog.Fault("AppDomain", e.ExceptionObject as Exception);
+        System.Threading.Tasks.TaskScheduler.UnobservedTaskException += (_, e) => AppLog.Fault("Task", e.Exception);
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => AppLog.Stop();
+#endif
+        InitializeComponent();
+    }
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
@@ -64,8 +82,10 @@ public partial class App : Application
             var queue = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
             first.Activated += (_, _) => queue.TryEnqueue(() => (_window as ShellWindow)?.Restore());
         }
+        AppLog.Start(EnginePlaces.LogDir);
         var shell = new ShellWindow();
         _window = shell;
+        shell.Closed += (_, _) => { _window = null; AppLog.Write("operation=window stage=closed"); };
         shell.Activate();
         shell.StartDesktop();
     }

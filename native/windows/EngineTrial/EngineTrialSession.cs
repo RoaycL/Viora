@@ -150,6 +150,7 @@ internal sealed partial class EngineTrialSession : IDisposable
     public EngineTrialSession(string storePath, string appVersion, string deviceName, ISecretVault secrets)
     {
         _storePath = storePath;
+        AppLog.Listen();
         _store = Store.Open(storePath);
         _secrets = secrets;
         _deviceName = deviceName;
@@ -158,7 +159,6 @@ internal sealed partial class EngineTrialSession : IDisposable
         _identity = new ClientIdentity(
             ClientName: "Viora Windows", DeviceName: deviceName, InstallId: _store.DeviceId(),
             AppVersion: appVersion, UserAgent: $"Viora/{appVersion} (Windows)");
-        AppLog.Listen();
     }
 
     /// <summary>Every server in the store (after a sync or a LAN import), with the password if one is known.</summary>
@@ -730,13 +730,35 @@ internal sealed partial class EngineTrialSession : IDisposable
     // Home and search may resume together. Share their automatic refresh only
     // for this exact login; a manual full sync still supersedes it.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<(ServerAccount, string), Lazy<Task<IndexSync>>> _refreshing = new();
+    // A sync holds a complete snapshot through validation and commit. Keep
+    // sign-in, live search and playback independent of the bulk-read budget.
+    private readonly System.Threading.SemaphoreSlim _indexSlots = new(2, 2);
 
-    private async Task<IndexSync> RefreshIndex(ServerAccount account, string id, string scope)
+    private async Task<IndexSync> RefreshIndex(ServerAccount account, string id, string scope, bool full = false)
     {
         var key = (account, scope);
-        var refresh = _refreshing.GetOrAdd(key, _ => new(() => VioraEngineMethods.SyncIndex(_store, account, id, scope, false)));
+        Lazy<Task<IndexSync>>? request = null;
+        request = new(Run);
+        if (full) _refreshing[key] = request;
+        var refresh = full ? request : _refreshing.GetOrAdd(key, request);
         try { return await refresh.Value; }
         finally { _refreshing.TryRemove(new(key, refresh)); }
+
+        async Task<IndexSync> Run()
+        {
+            await _indexSlots.WaitAsync();
+            try
+            {
+                // A queued request must not claim a newer Rust write ticket
+                // after removal, a different login, or a manual rebuild.
+                if (!_refreshing.TryGetValue(key, out var current) || current != request ||
+                    !ReferenceEquals(account, AccountOf(id))) return new IndexSync(full, 0, false);
+                AppLog.Sample("sync_begin");
+                try { return await VioraEngineMethods.SyncIndex(_store, account, id, scope, full); }
+                finally { AppLog.Sample("sync_end"); }
+            }
+            finally { _indexSlots.Release(); }
+        }
     }
 
     /// <returns>True if a refresh was attempted and local results may have changed.</returns>
@@ -846,9 +868,6 @@ internal sealed partial class EngineTrialSession : IDisposable
             return null;
         }
     }
-
-    private static async Task<T?> WithTimeout<T>(Task<T?> task, TimeSpan limit) where T : struct =>
-        await Task.WhenAny(task, Task.Delay(limit)) == task ? await task : null;
 
     private sealed record IndexReply(bool Changed, string? Missed = null);
 

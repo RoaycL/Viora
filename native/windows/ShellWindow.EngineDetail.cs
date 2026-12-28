@@ -27,6 +27,7 @@ internal sealed partial class ShellWindow
 
     private void PushLayer(FrameworkElement view, EngineDetail? detail = null)
     {
+        AppLog.Page(view.GetType().Name);
         var under = _layers.LastOrDefault()?.View ?? _enginePage ?? _engineHome ?? (FrameworkElement)_view;
         var focused = _root.XamlRoot is { } root && FocusManager.GetFocusedElement(root) is Control c && IsDescendant(c, under) ? c : null;
         view.TabFocusNavigation = KeyboardNavigationMode.Cycle; // Tab stays on the top page
@@ -39,15 +40,30 @@ internal sealed partial class ShellWindow
     /// <summary>Takes the top page away and goes back to where it was opened from. False when there is none.</summary>
     private bool PopLayer()
     {
-        if (_layers.Count == 0) return false;
+        if (_exiting || _layers.Count == 0) return false;
         var top = _layers[^1];
         if (top.Detail?.View.ClosePanel() == true) return true;
         _layers.RemoveAt(_layers.Count - 1);
+        AppLog.Page(top.Under.GetType().Name);
         top.Detail?.Close();
         top.Under.Visibility = Visibility.Visible;
         top.Under.UpdateLayout();
         var state = _keyboard ? FocusState.Keyboard : FocusState.Programmatic;
-        if (top.Return?.Focus(state) != true && !(top.Under is EngineRowsPage page && page.FocusLast(state))) FocusContent(state);
+        // The row underneath can be rebuilt while the detail is on screen.
+        if (top.Under is { IsLoaded: true, XamlRoot: { } root } && ReferenceEquals(root, _root.XamlRoot) &&
+            IsDescendant(top.Under, _root))
+        {
+            try
+            {
+                if (top.Return is not { IsLoaded: true, IsEnabled: true } back || !ReferenceEquals(back.XamlRoot, root) ||
+                    !IsDescendant(back, top.Under) || !back.Focus(state)) FocusContent(state);
+            }
+            catch (Exception e) when (e.HResult == unchecked((int)0x80070490))
+            {
+                AppLog.Fault("Detail.RestoreFocus", e);
+                if (top.Under is EngineRowsPage page) page.FocusFirst(state);
+            }
+        }
         _root.Children.Remove(top.View);
         UpdateCaption();
         return true;
@@ -90,19 +106,20 @@ internal sealed partial class ShellWindow
         catch (Exception e) { if (Current()) SayOnHome(EngineTrialSession.Describe(e)); }
     }
 
-    private async Task<ImageSource?> ServerArt(string server, MediaItem item, int width, bool backdrop = false)
+    private async Task<MediaArt?> ServerArt(string server, MediaItem item, int width, bool backdrop = false)
     {
         var tag = backdrop ? item.BackdropImageTag : item.PrimaryImageTag;
         if (string.IsNullOrEmpty(tag)) return null;
         var path = await EngineImages.File($"{server}|{item.Id}|{(backdrop ? "backdrop" : "primary")}|{tag}|{width}", () => Engine.Picture(server, item, (uint)width, backdrop));
-        return path is null ? null : Bitmap(path, width);
+        return path is null ? null : new MediaArt(path, width);
     }
 
     /// <summary>The title as its server has it as a picture.</summary>
     private async Task<ImageSource?> ServerLogo(ServerItem o)
     {
         if (o.Item.LogoImageTag is not { Length: > 0 } tag || o.Item.Kind == ItemKind.Episode) return null;
-        return await EngineImages.File($"{o.ServerId}|{o.Item.Id}|logo|{tag}", () => Engine.Logo(o.ServerId, o.Item, 640)) is { } path ? Bitmap(path, 640) : null;
+        return await EngineImages.File($"{o.ServerId}|{o.Item.Id}|logo|{tag}", () => Engine.Logo(o.ServerId, o.Item, 640)) is { } path
+            ? await new MediaArt(path, 640).Decode() : null;
     }
 
     /// <summary>
@@ -157,12 +174,7 @@ internal sealed partial class ShellWindow
         {
             ShowTop();
             ShowSources();
-            View.Loaded += First;
-            void First(object sender, RoutedEventArgs e)
-            {
-                View.Loaded -= First;
-                View.FocusFirst(_shell._keyboard ? FocusState.Keyboard : FocusState.Programmatic);
-            }
+            _shell.WhenLoaded(View, () => View.FocusFirst(_shell._keyboard ? FocusState.Keyboard : FocusState.Programmatic));
             _ = Load();
         }
 
@@ -201,6 +213,7 @@ internal sealed partial class ShellWindow
         /// <summary>One source failing leaves the rest of the page as it is.</summary>
         private async Task Run(Func<Task> step)
         {
+            if (!_open) return;
             try { await step(); }
             catch (Exception e) when (e is EngineException or InvalidOperationException) { MpvTrace.Write($"detail: {e.GetType().Name}"); }
             if (_open) ShowBelow();
@@ -258,7 +271,7 @@ internal sealed partial class ShellWindow
             if (t.LogoPath is { Length: > 0 } logo)
                 _ = Run(async () =>
                 {
-                    _logo = await _shell.TmdbArt(logo, "w500", 640);
+                    _logo = await _shell.TmdbArt(logo, "w500", 640) is { } art ? await art.Decode() : null;
                     ShowTop();
                 });
         }
@@ -377,6 +390,7 @@ internal sealed partial class ShellWindow
                     {
                         // The index does not know how far a movie was watched.
                         var fresh = item.Kind == ItemKind.Movie && server != _home?.ServerId ? await Engine.Item(server, item.Id) : item;
+                        if (!_open || !ReferenceEquals(batch, _asked)) return;
                         found = await Engine.SourcesOf(server, fresh);
                     }
                     finally
@@ -419,7 +433,9 @@ internal sealed partial class ShellWindow
             if (o is null || Loading || _warmed == o.VersionKey) return;
             var key = _warmed = o.VersionKey;
             await Task.Delay(1_500);
-            if (_open && !_busy && _warmed == key) await Engine.Preload(o, atMs);
+            if (!_open || _busy || _warmed != key || _shell.TopDetail != this) return;
+            try { await Engine.Preload(o, atMs); }
+            catch (Exception e) when (Expected(e)) { MpvTrace.Write($"detail preload: {e.GetType().Name}"); }
         }
 
         // ---- drawing ----
@@ -559,7 +575,7 @@ internal sealed partial class ShellWindow
                 switch (await Engine.ToggleDownload(o, EnginePlaces.DownloadDir))
                 {
                     case DownloadAction.OpenDownloads:
-                        if (_shell.TopDetail == this) _shell.SelectPage(ShellPage.Downloads);
+                        if (_open && _shell.TopDetail == this) _shell.SelectPage(ShellPage.Downloads);
                         return;
                     case DownloadAction.Paused: _shell.SayOnHome("已暂停下载"); break;
                     case DownloadAction.Resumed: _shell.SayOnHome("继续下载"); break;
@@ -617,7 +633,7 @@ internal sealed partial class ShellWindow
                     Tag = status.Length > 0 ? status : on ? "已选择" : null, Chosen = on,
                     Progress = have?.Item.UserData is { Played: true } ? 1
                         : have?.Item is { RuntimeMs: > 0 and var length, UserData.PositionMs: > 0 and var at } ? (double)at / length : null,
-                    Picture = () => Still($"{have?.Item.Id}/{season}/{e.Number}", have, e.StillPath),
+                    Picture = () => Still(have, e.StillPath),
                 };
             }).ToList());
             var drawn = row.Title + string.Join("\n", row.Cards.Select(c => $"{c.Key} {c.Title} {c.Subtitle} {c.Tag} {c.Chosen} {c.Progress} {library.ContainsKey(int.Parse(c.Key.Split('/')[1]))}"));
@@ -627,17 +643,10 @@ internal sealed partial class ShellWindow
         }
 
         private string? _drawnEpisodes, _drawnSeasons, _drawnSources;
-        private readonly Dictionary<string, Task<ImageSource?>> _stills = [];
 
-        /// <summary>Kept, so choosing another episode does not make the row blink.</summary>
-        private Task<ImageSource?> Still(string key, ServerItem? have, string? path)
-        {
-            if (!_stills.TryGetValue(key, out var still)) _stills[key] = still = Load();
-            return still;
-
-            async Task<ImageSource?> Load() => (have is null ? null : await _shell.ServerArt(have.ServerId, have.Item, 800))
-                ?? (path is { Length: > 0 } ? await _shell.TmdbArt(path, "w500", 800) : null);
-        }
+        private async Task<MediaArt?> Still(ServerItem? have, string? path) =>
+            (have is null ? null : await _shell.ServerArt(have.ServerId, have.Item, 800))
+            ?? (path is { Length: > 0 } ? await _shell.TmdbArt(path, "w500", 800) : null);
 
         private void ShowSources()
         {

@@ -54,22 +54,28 @@ internal sealed partial class ShellWindow
         WhenLoaded(page, () => page.FocusFirst(_keyboard ? FocusState.Keyboard : FocusState.Programmatic));
     }
 
-    private static void WhenLoaded(FrameworkElement page, Action then)
+    private void WhenLoaded(FrameworkElement page, Action then)
     {
-        if (page.IsLoaded) { then(); return; }
+        void Run()
+        {
+            if (!_exiting && ReferenceEquals(page, TopRows) && page.XamlRoot is { } root && ReferenceEquals(root, _root.XamlRoot)) then();
+        }
+        if (page.IsLoaded) { Run(); return; }
         page.Loaded += Once;
         void Once(object sender, RoutedEventArgs e)
         {
             page.Loaded -= Once;
-            then();
+            Run();
         }
     }
 
     /// <summary>Whether a page is still the one to fill in: not closed, not another one's turn.</summary>
-    private bool Showing(EngineListPage page) => ReferenceEquals(_enginePage, page) || _layers.Any(l => ReferenceEquals(l.View, page));
+    private bool Showing(EngineListPage page) => !_exiting &&
+        (ReferenceEquals(_enginePage, page) || _layers.Any(l => ReferenceEquals(l.View, page)));
 
     private Grid Mount(Grid page)
     {
+        AppLog.Page(page.GetType().Name);
         ClearEnginePage(keepBack: true);
         _view.Visibility = Visibility.Collapsed;
         _welcomeBackdrop.Visibility = Visibility.Collapsed;
@@ -115,6 +121,7 @@ internal sealed partial class ShellWindow
     {
         if (!keepBack) { _engineBack.Clear(); _enginePageGeneration++; ClearLayers(); }
         if (_enginePage is null) return;
+        if (_enginePage is SettingsPage settings) settings.Leave();
         _root.Children.Remove(_enginePage);
         _enginePage = null;
         if (_engineHome is { } home)

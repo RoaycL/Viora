@@ -35,6 +35,7 @@ internal sealed partial class ShellWindow
         }
         if (_mpvPage is not { } page)
         {
+            EngineTrial.AppLog.Page(nameof(MpvPlayerPage));
             var host = new PlayerHost(AppWindow, WinRT.Interop.WindowNative.GetWindowHandle(this), () => Engine.Options.SeekSeconds, FramePlayer, ClosePlayerPage);
             page = _mpvPage = new MpvPlayerPage(host, Engine);
             UpdateCaption();
@@ -64,6 +65,7 @@ internal sealed partial class ShellWindow
         _mpvPage = null;
         _root.Children.Remove(page);
         if (_exiting) return;
+        EngineTrial.AppLog.Page(TopRows?.GetType().Name ?? _selected.ToString());
         UpdateCaption();
         HoldDownloads(false);
         (_enginePage as EngineListPage)?.Return();

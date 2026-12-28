@@ -104,7 +104,7 @@ internal sealed class EngineDetailSurface : EngineRowsPage
     private static void FitPanel(FrameworkElement sheet, double width, double height) =>
         (sheet.MaxWidth, sheet.MaxHeight) = (Math.Clamp(width - 80, 0, 1000), Math.Clamp(height - 80, 0, 900));
 
-    public void Backdrop(ImageSource art) => Paint(art);
+    public void Backdrop(MediaArt art) => Paint(art);
 
     private static TextBlock Note(string text)
     {
@@ -555,7 +555,17 @@ internal sealed class EngineDetailSurface : EngineRowsPage
         _panelKey = null;
         var before = _beforePanel;
         _beforePanel = null;
-        if (before?.XamlRoot is null || !before.Focus(FocusState.Programmatic)) FocusFirst(FocusState.Programmatic);
+        if (!IsLoaded || XamlRoot is not { } root) return true;
+        try
+        {
+            if (before is { IsLoaded: true, IsEnabled: true } && ReferenceEquals(before.XamlRoot, root) &&
+                before.Focus(FocusState.Programmatic)) return true;
+        }
+        catch (Exception e) when (e.HResult == unchecked((int)0x80070490))
+        {
+            AppLog.Fault("Detail.PanelFocus", e);
+        }
+        FocusFirst(FocusState.Programmatic);
         return true;
     }
 

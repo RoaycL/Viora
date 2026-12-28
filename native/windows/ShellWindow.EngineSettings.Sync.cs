@@ -23,7 +23,14 @@ internal sealed partial class ShellWindow
     {
         private static string Stamp => $"{DateTime.Now:yyyyMMdd-HHmm}";
 
-        private bool _followsWebDav;
+        private Action? _stopWebDav;
+        private Action? _stopReceiver;
+
+        private void StopWatchingWebDav()
+        {
+            _stopWebDav?.Invoke();
+            _stopWebDav = null;
+        }
 
         private void BuildSync()
         {
@@ -152,9 +159,11 @@ internal sealed partial class ShellWindow
 
         private void Receive()
         {
+            var queue = DispatcherQueue;
             LanReceiver? receiver = null;
             string? trouble = null;
             var closed = false;
+            var opening = false;
             var log = new List<string>();
             var code = new Border { Width = 400, Height = 400, Padding = new Thickness(20), CornerRadius = new CornerRadius(14), Background = PlayerUi.Brush(0xFFFFFFFF), VerticalAlignment = VerticalAlignment.Top };
             var state = new StackPanel { Margin = new Thickness(0, 24, 0, 0) };
@@ -175,10 +184,11 @@ internal sealed partial class ShellWindow
             // Leaving via the navigation rail can unload the whole page without
             // invoking the dialog's close callback.
             row.Unloaded += (_, _) => Stop();
+            _stopReceiver = Stop;
             ShowForm(null, null, [new FormRow(row, done, again)], [], 1240, () =>
             {
                 Stop();
-                Draw();
+                if (shell.Showing(this)) Draw();
             }, new Thickness(48));
             _ = Open();
 
@@ -186,12 +196,17 @@ internal sealed partial class ShellWindow
             {
                 if (closed) return;
                 closed = true;
+                _stopReceiver = null;
                 receiver?.Stop();
                 receiver?.Dispose();
+                receiver = null;
             }
 
             async Task Open()
             {
+                // A second open before the first bind completes would orphan a live receiver.
+                if (closed || opening || !shell.Showing(this)) return;
+                opening = true;
                 var old = receiver;
                 (receiver, trouble) = (null, null);
                 old?.Stop();
@@ -206,16 +221,17 @@ internal sealed partial class ShellWindow
                         Say(text);
                         Paint();
                     }));
-                    if (closed) { next.Stop(); next.Dispose(); return; }
+                    if (closed || !shell.Showing(this)) { next.Stop(); next.Dispose(); return; }
                     receiver = next;
                     if (next.Addresses().Length == 0) trouble = "没有找到局域网地址：请确认已连接 Wi-Fi 或网线";
                 }
                 catch (EngineException e) { trouble = "无法开启接收：" + EngineTrialSession.LanMessage(e); }
-                if (!closed) Paint();
+                finally { opening = false; }
+                if (!closed && shell.Showing(this)) Paint();
             }
 
             // The receiver calls from its own thread.
-            void Ui(Action run) => DispatcherQueue.TryEnqueue(() => { if (!closed) run(); });
+            void Ui(Action run) => queue.TryEnqueue(() => { if (!closed && shell.Showing(this)) run(); });
 
             void Paint()
             {
@@ -311,14 +327,17 @@ internal sealed partial class ShellWindow
 
         private void BuildWebDav()
         {
-            if (!_followsWebDav)
+            if (_stopWebDav is null)
             {
-                // It runs by itself too: the line follows while this page is open.
-                _followsWebDav = true;
-                void Changed() => DispatcherQueue.TryEnqueue(() => { if (_category == Sync && shell.Showing(this) && !FormOpen && !Busy) Draw(); });
-                Engine.WebDavChanged += Changed;
+                // Auto-sync raises this from a worker. Capture the UI dispatcher here.
+                var queue = DispatcherQueue;
                 var session = Engine;
-                Leave += () => { session.WebDavChanged -= Changed; _followsWebDav = false; };
+                void Changed() => queue.TryEnqueue(() =>
+                {
+                    if (_stopWebDav is not null && _category == Sync && shell.Showing(this) && !FormOpen && !Busy) Draw();
+                });
+                session.WebDavChanged += Changed;
+                _stopWebDav = () => session.WebDavChanged -= Changed;
             }
             var c = Engine.WebDav();
             var now = Engine.WebDavNow;
