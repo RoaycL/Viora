@@ -1193,6 +1193,17 @@ internal sealed partial class EngineTrialSession : IDisposable
         EngineException.Timeout => "连接超时，检查地址和网络",
         EngineException.Transport e => $"连不上服务器：{e.Message}",
         EngineException.ItemUnavailable e => $"找不到这个条目：{e.Message}",
+        EngineException.InvalidResponse e when e.Message.Contains("stage=page", StringComparison.Ordinal) =>
+            e.Message switch
+            {
+                var m when m.Contains("reason=total_exceeds_limit") => "媒体库条目数超过同步上限，请将内容拆分到多个媒体库",
+                var m when m.Contains("reason=total_changed") || m.Contains("reason=duplicate_id") =>
+                    "读取时媒体库内容有变化，请在服务器扫描结束后重试",
+                var m when m.Contains("reason=missing_total") || m.Contains("reason=invalid_total") =>
+                    "服务器没有返回有效的条目总数，请检查媒体库后重试",
+                _ => "服务器返回的分页数据不完整，请重新同步。详情见导出日志",
+            },
+        EngineException.InvalidResponse => "服务器返回的数据格式异常，请稍后重试",
         EngineException.Unsupported e => $"这个服务器不支持：{e.Message}",
         EngineException.ServerException e => $"服务器出错：{e.Message}",
         EngineException e => $"出错了：{e.GetType().Name} {e.Message}",

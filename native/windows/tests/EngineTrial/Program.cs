@@ -390,6 +390,9 @@ try
     {
         try { await trial.SignIn(ServerKind.Emby, address, "alice", "nope"); Check(false, "wrong password"); }
         catch (EngineException.AuthRejected e) { Check(EngineTrialSession.Describe(e) == "用户名或密码不对", "wrong password says so"); }
+        var pageError = EngineTrialSession.Describe(new EngineException.InvalidResponse(
+            "emby.library_items: emby Items stage=page offset=0 total=500001 count=1000 limit=1000 max=500000 reason=total_exceeds_limit"));
+        Check(pageError.Contains("同步上限") && !pageError.Contains("stage="), "large library advice replaces internal pagination diagnostics");
         Check(trial.ServerId is null, "failed sign-in keeps no account");
         var libs = await trial.SignIn(ServerKind.Emby, address + "/", " alice ", "secret-pw");
         Check(libs.Length == 1 && libs[0].Name == "电影", "sign in lists libraries");

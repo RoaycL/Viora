@@ -1,6 +1,6 @@
 //! Emby / Jellyfin client. Same requests and identity rules as the stable
 //! app (lib/data/emby/emby_client.dart, lib/data/net/request_composer.dart);
-//! paging completeness comes from `viora_core::catalog::next_page`.
+//! paging completeness comes from `viora_core::catalog`.
 use crate::previews::{self, Bif, Previews, Tiles};
 use crate::segments::{ServerChapter, ServerMarkers, ServerMediaSegment};
 use std::collections::HashSet;
@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use url::Url;
+use viora_core::catalog;
 
 use crate::models::{
     Header, ItemKind, MediaItem, MediaLibrary, MediaSource, MediaStream, PlaybackInfo,
@@ -21,7 +22,7 @@ use crate::{ClientIdentity, Error};
 const TICKS_PER_MS: i64 = 10_000;
 /// Whole-library reads: Emby/Jellyfin rescan from the start for every StartIndex,
 /// so 100-row pages made a 12k-title library 121 ever-slower requests.
-const PAGE_LIMIT: i32 = viora_core::catalog::MAX_PAGE_LIMIT;
+const PAGE_LIMIT: i32 = catalog::MAX_PAGE_LIMIT;
 /// 20 Mbit/s: 1080p H.264 on a home network.
 const DEFAULT_TRANSCODE_BITRATE: i64 = 20_000_000;
 const BASE_FIELDS: &str =
@@ -1015,6 +1016,7 @@ impl EmbyClient {
         query.extend([
             ("Recursive", "true".into()),
             ("IncludeItemTypes", "Movie,Series".into()),
+            ("EnableTotalRecordCount", "true".into()),
             ("Limit", limit.to_string()),
             ("Fields", self.fields()),
         ]);
@@ -1024,46 +1026,77 @@ impl EmbyClient {
         let favorites = query
             .iter()
             .any(|(k, v)| *k == "Filters" && v == "IsFavorite");
+        let max_rows = if favorites {
+            catalog::MAX_ROWS
+        } else {
+            catalog::MAX_LIBRARY_ROWS
+        };
         let (mut offset, mut expected) = (0, -1);
         loop {
             query.push(("StartIndex", offset.to_string()));
-            let page: RawPage<RawItem> = self
-                .call(reqwest::Method::GET, &path, &query, None, true)
-                .await?;
+            let page = self
+                .call::<RawPage<RawItem>>(reqwest::Method::GET, &path, &query, None, true)
+                .await;
             query.pop();
-            let invalid = |why: &str| {
-                Error::InvalidResponse(format!(
-                    "{} Items stage=page offset={offset} expected={expected}: {why}",
-                    self.provider()
-                ))
+            let raw = page.as_ref().ok();
+            let total = raw.and_then(|p| p.total_record_count);
+            let count = raw.and_then(|p| p.items.as_ref()).map(Vec::len);
+            // Only log numeric shape and internal reason codes. Never include
+            // the URL, account, library, item ids or untrusted response text.
+            let invalid = |reason: &str| {
+                let mut detail = format!(
+                    "{} Items stage=page offset={offset} total={} count={} limit={limit} max={max_rows} reason={reason}",
+                    self.provider(),
+                    total.map_or_else(|| "missing".into(), |n| n.to_string()),
+                    count.map_or_else(|| "missing".into(), |n| n.to_string()),
+                );
+                if expected >= 0 {
+                    detail.push_str(&format!(" expected={expected}"));
+                }
+                crate::log::emit(crate::log::Level::Warn, &detail);
+                Error::InvalidResponse(detail)
             };
-            let rows = page.items.ok_or_else(|| invalid("missing Items"))?;
+            let page = page.map_err(|e| match e {
+                Error::InvalidResponse(_) => invalid("malformed_page"),
+                other => other,
+            })?;
+            let rows = page.items.ok_or_else(|| invalid("missing_items"))?;
             let count = i32::try_from(rows.len()).unwrap_or(i32::MAX);
-            let next =
-                match page.total_record_count {
-                    Some(total) => viora_core::catalog::next_page_sized(
-                        200, offset, expected, total, count, limit,
-                    )
-                    .map_err(|_| invalid(&format!("count={count} total={total} limit={limit}")))?,
-                    // Some servers never report a favorites total. Keep following
-                    // short pages until an explicit empty page, with a hard row cap.
-                    None if expected == -1 && favorites => {
-                        if count > limit || count > viora_core::catalog::MAX_ROWS - offset {
-                            return Err(invalid("favorites exceeded page or collection limit"));
-                        }
-                        (count != 0).then_some(offset + count)
+            let next = match total {
+                Some(total) => {
+                    let checked = if favorites {
+                        catalog::next_page_sized(200, offset, expected, total, count, limit)
+                    } else {
+                        catalog::next_library_page(offset, expected, total, count)
+                    };
+                    checked.map_err(|_| {
+                        invalid(match total {
+                            t if t < 0 => "invalid_total",
+                            t if t > max_rows => "total_exceeds_limit",
+                            t if expected >= 0 && expected != t => "total_changed",
+                            _ => "invalid_count",
+                        })
+                    })?
+                }
+                // Some servers never report a favorites total. Keep following
+                // short pages until an explicit empty page, with a hard row cap.
+                None if expected == -1 && favorites => {
+                    if count > limit || count > max_rows - offset {
+                        return Err(invalid("invalid_count"));
                     }
-                    None => return Err(invalid("missing TotalRecordCount")),
-                };
+                    (count != 0).then_some(offset + count)
+                }
+                None => return Err(invalid("missing_total")),
+            };
             for row in rows {
-                let item = parse_item(row).ok_or_else(|| invalid("missing Id"))?;
+                let item = parse_item(row).ok_or_else(|| invalid("missing_id"))?;
                 if !seen.insert(item.id.clone()) {
-                    return Err(invalid("repeated Id (paging shifted)"));
+                    return Err(invalid("duplicate_id"));
                 }
                 items.push(item);
             }
             let Some(start) = next else { return Ok(items) };
-            expected = page.total_record_count.unwrap_or(expected);
+            expected = total.unwrap_or(expected);
             offset = start;
         }
     }

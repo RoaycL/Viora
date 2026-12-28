@@ -3,6 +3,9 @@
 
 use crate::emby_playback::{classify_status, ResolveError};
 pub const MAX_ROWS: i32 = 100_000;
+/// A full or incremental Emby/Jellyfin movie and series snapshot is held in
+/// memory until all pages are verified. Keep a finite cap for that path alone.
+pub const MAX_LIBRARY_ROWS: i32 = 500_000;
 pub(crate) const PAGE_LIMIT: i32 = 100;
 /// Largest page a caller may ask for with [`next_page_sized`].
 pub const MAX_PAGE_LIMIT: i32 = 1000;
@@ -38,8 +41,44 @@ pub fn next_page_sized(
     limit: i32,
 ) -> Result<Option<i32>, ResolveError> {
     classify_status(status)?;
+    checked_page(
+        offset,
+        expected_total,
+        reported_total,
+        count,
+        limit,
+        MAX_ROWS,
+    )
+}
+
+/// A successfully fetched catalog page. Other feeds and the legacy ABI keep
+/// their original row ceiling even when they request larger pages.
+pub fn next_library_page(
+    offset: i32,
+    expected_total: i32,
+    reported_total: i32,
+    count: i32,
+) -> Result<Option<i32>, ResolveError> {
+    checked_page(
+        offset,
+        expected_total,
+        reported_total,
+        count,
+        MAX_PAGE_LIMIT,
+        MAX_LIBRARY_ROWS,
+    )
+}
+
+fn checked_page(
+    offset: i32,
+    expected_total: i32,
+    reported_total: i32,
+    count: i32,
+    limit: i32,
+    max_rows: i32,
+) -> Result<Option<i32>, ResolveError> {
     let limit = limit.clamp(1, MAX_PAGE_LIMIT);
-    if !(0..=MAX_ROWS).contains(&reported_total)
+    if !(0..=max_rows).contains(&reported_total)
         || !(0..=reported_total).contains(&offset)
         || !(0..=limit).contains(&count)
         || (if offset == 0 {
@@ -70,6 +109,21 @@ pub(crate) fn resume_feed_shape(status: i32, total: i32, count: i32) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_catalog_reads_accept_large_totals_and_still_require_a_verified_end() {
+        let cap = MAX_LIBRARY_ROWS;
+        let invalid = Err(ResolveError::InvalidResponse);
+        assert_eq!(next_page(200, 0, -1, MAX_ROWS + 1, 100), invalid);
+        assert_eq!(next_page_sized(200, 0, -1, MAX_ROWS + 1, 200, 200), invalid);
+        assert_eq!(next_library_page(0, -1, cap, 1000), Ok(Some(1000)));
+        assert_eq!(next_library_page(cap - 1, cap, cap, 1), Ok(None));
+        assert_eq!(next_library_page(cap - 1, cap, cap, 0), invalid);
+        assert_eq!(next_library_page(0, -1, cap + 1, 1000), invalid);
+        assert_eq!(next_library_page(0, -1, cap, 1001), invalid);
+        assert_eq!(next_library_page(1000, cap, cap - 1, 1000), invalid);
+        assert_eq!(next_library_page(0, -1, -1, 0), invalid);
+    }
 
     #[test]
     fn sized_pages_accept_up_to_their_limit_only() {

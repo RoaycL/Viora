@@ -104,7 +104,7 @@ async fn libraries_keep_video_collections_and_send_the_token() {
 async fn library_items_follow_short_pages_to_the_verified_end() {
     let (base, log) = serve(Box::new(|seen| {
         let start: usize = query(&seen.target, "StartIndex").unwrap().parse().unwrap();
-        // Server caps pages at 37 rows even though 100 were requested.
+        // Server caps pages at 37 rows even though 1000 were requested.
         let rows: Vec<Value> = (start..(start + 37).min(80))
             .map(|i| item(&format!("i{i}")))
             .collect();
@@ -137,6 +137,75 @@ async fn library_items_follow_short_pages_to_the_verified_end() {
         !fields.contains("UserDataPlayCount"),
         "Jellyfin returns user data by default"
     );
+}
+
+#[tokio::test]
+async fn large_emby_library_reads_past_the_old_cap_and_keeps_the_last_short_page() {
+    const TOTAL: usize = 100_001;
+    let (base, log) = serve(Box::new(|seen| {
+        let start: usize = query(&seen.target, "StartIndex").unwrap().parse().unwrap();
+        let rows = (start..(start + 1000).min(TOTAL))
+            .map(|i| format!(r#"{{"Id":"{i}","Type":"Movie"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        (
+            200,
+            format!(r#"{{"Items":[{rows}],"TotalRecordCount":{TOTAL}}}"#),
+        )
+    }));
+    let client = EmbyClient::new(ServerKind::Emby, &base, "alice", identity())
+        .unwrap()
+        .with_session("user1", "tok");
+    let items = client.library_items("lib").await.unwrap();
+    assert_eq!(items.len(), TOTAL);
+    assert_eq!(items.last().unwrap().id, "100000");
+    let requests = log.lock().unwrap();
+    assert_eq!(requests.len(), 101);
+    for (i, request) in requests.iter().enumerate() {
+        assert_eq!(
+            query(&request.target, "StartIndex"),
+            Some((i * 1000).to_string())
+        );
+        assert_eq!(query(&request.target, "Limit").as_deref(), Some("1000"));
+        assert_eq!(
+            query(&request.target, "EnableTotalRecordCount").as_deref(),
+            Some("true")
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejected_catalog_page_logs_only_the_numeric_shape_and_reason() {
+    use std::sync::{Arc, Mutex};
+    use viora_engine::log::{set_logger, EngineLogger, Level};
+
+    struct Warnings(Mutex<Vec<String>>);
+    impl EngineLogger for Warnings {
+        fn log(&self, level: Level, message: String) {
+            if level == Level::Warn && message.contains("Items stage=page") {
+                self.0.lock().unwrap().push(message);
+            }
+        }
+    }
+    let warnings = Arc::new(Warnings(Mutex::new(Vec::new())));
+    set_logger(warnings.clone());
+    let (base, log) = serve(Box::new(|_| {
+        let rows: Vec<_> = (0..1000)
+            .map(|i| json!({"Id": format!("private-{i}")}))
+            .collect();
+        (
+            200,
+            json!({"Items": rows, "TotalRecordCount": 500_001}).to_string(),
+        )
+    }));
+    let client = EmbyClient::new(ServerKind::Emby, &base, "private-user", identity())
+        .unwrap()
+        .with_session("private-account", "private-token");
+    let err = client.changed_since(0).await.unwrap_err();
+    let expected = "emby Items stage=page offset=0 total=500001 count=1000 limit=1000 max=500000 reason=total_exceeds_limit";
+    assert_eq!(err, Error::InvalidResponse(expected.into()));
+    assert!(warnings.0.lock().unwrap().iter().any(|s| s == expected));
+    assert_eq!(log.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
