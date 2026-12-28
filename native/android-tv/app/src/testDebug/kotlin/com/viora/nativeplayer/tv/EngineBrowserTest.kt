@@ -158,7 +158,8 @@ class EngineBrowserTest {
 
     private val address get() = "http://127.0.0.1:${server.address.port}"
     private fun browser(name: String = "engine", vault: SecretVault = MemoryVault()) =
-        EngineBrowser(File(dir, "$name.sqlite").absolutePath, "0.2.0", "JVM test", vault)
+        EngineBrowser(File(dir, "$name.sqlite").absolutePath, "0.2.0", "JVM test", vault,
+            stablePrefs = File(dir, "FlutterSharedPreferences.xml"))
 
     private suspend fun EngineBrowser.items() = itemsOf(serverId!!, "lib1")
     private suspend fun EngineBrowser.movie() = sourcesOf(serverId!!, items().first { it.id == "m1" })
@@ -770,39 +771,60 @@ class EngineBrowserTest {
             .put("webdav", org.json.JSONObject().put("url", "https://dav.example").put("password", "dav-pw"))
             .toString()
         val escaped = config.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;")
-        val prefs = File(dir, "FlutterSharedPreferences.xml").apply {
+        File(dir, "FlutterSharedPreferences.xml").apply {
             writeText("<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n    <string name=\"flutter.viora.config.v1\">$escaped</string>\n</map>\n")
         }
         val vault = MemoryVault()
         browser(vault = vault).use { browser ->
-            val text = browser.importStableOnce(prefs)!!
+            val text = browser.importStableOnce()!!
             assertTrue(text, text.contains("服务器 1 台"))
             // The stable app kept this server's password encrypted: the sign-in form asks for it.
             assertTrue(text, text.contains("登录时再输一次"))
             assertEquals("https://media.example", browser.lastServer()?.address)
             assertEquals("dav-pw", vault.get("webdav.password"))
-            assertNull("only once", browser.importStableOnce(prefs))
+            assertNull("only once", browser.importStableOnce())
         }
-        browser(name = "fresh").use { assertNull("no file, nothing to do", it.importStableOnce(File(dir, "missing.xml"))) }
+    }
+
+    @Test
+    fun existingNativeDatabaseNeverImportsLeftoverFlutterFiles() {
+        val prefs = File(dir, "FlutterSharedPreferences.xml")
+        browser().use { app ->
+            prefs.writeText("<map/>")
+            assertNull("the file must exist before the first DB open", app.importStableOnce { error("read vault") })
+        }
+        browser().use { app ->
+            assertNull(app.importStableOnce { error("read vault") })
+            assertNull(app.store.setting("tv.stable_imported"))
+            app.store.setSetting("tv.stable_imported", "1")
+        }
+        browser().use { app ->
+            assertNull(app.importStableOnce { error("read vault") })
+            assertTrue(!app.stableMediaPending())
+            assertNull(app.importStableMediaOnce(File(dir, "downloads.json"), emptyList()))
+            assertNull(app.store.setting("stable.localMedia.v1"))
+        }
     }
 
     @Test
     fun vaultDroppingWritesDoesNotMarkImportComplete() {
-        val prefs = File(dir, "prefs.json").apply {
+        File(dir, "FlutterSharedPreferences.xml").apply {
             writeText(org.json.JSONObject().put("flutter.viora.config.v1", """{"webdav":{"password":"example"}}""").toString())
         }
         val dropping = object : SecretVault by MemoryVault() {
             override fun put(key: String, value: String?) = Unit
         }
         browser(vault = dropping).use {
-            val error = runCatching { it.importStableOnce(prefs) }.exceptionOrNull()
+            val error = runCatching { it.importStableOnce() }.exceptionOrNull()
             assertTrue(error is IllegalStateException && error.message.orEmpty().contains("凭据"))
+            assertTrue(!it.stableMediaPending())
         }
         val restored = MemoryVault()
         browser(vault = restored).use {
-            assertTrue(it.importStableOnce(prefs).orEmpty().contains("1 个密码"))
+            assertTrue(it.importStableOnce().orEmpty().contains("1 个密码"))
             assertEquals("example", restored.get("webdav.password"))
-            assertNull(it.importStableOnce(prefs))
+            assertNull(it.importStableOnce())
+            assertTrue(it.stableMediaPending())
         }
     }
 

@@ -35,7 +35,9 @@ internal object TvEngine {
 
     @Synchronized fun of(context: Context): EngineBrowser = browser ?: context.applicationContext.let { app ->
         EngineBrowser(File(app.filesDir, "engine.sqlite").absolutePath, app.packageManager.getPackageInfo(app.packageName, 0).versionName ?: "0",
-            android.os.Build.MODEL ?: "Android", KeystoreVault(app), handheld = app.isTouchDevice()) { message ->
+            android.os.Build.MODEL ?: "Android", KeystoreVault(app), handheld = app.isTouchDevice(),
+            stablePrefs = if (app.packageName == STABLE_PACKAGE) File(app.dataDir, "shared_prefs/FlutterSharedPreferences.xml") else null,
+            stableVault = { StableVault.read(app) }) { message ->
             android.os.Handler(android.os.Looper.getMainLooper()).post {
                 android.widget.Toast.makeText(app, message, android.widget.Toast.LENGTH_LONG).show()
             }
@@ -51,15 +53,12 @@ internal object TvEngine {
     fun importStable(context: Context): String? = try {
         val app = context.applicationContext
         val engine = of(app)
-        val prefs = File(app.dataDir, "shared_prefs/FlutterSharedPreferences.xml")
-        val result = engine.importStableOnce(prefs) { StableVault.read(app) }
-        // A previous takeover build might already have migrated accounts. The
-        // local catalogue has its own once-only marker and can be much larger.
-        if (app.packageName == STABLE_PACKAGE) engine.work.launch {
+        val result = engine.takeMigrationNotice()
+        if (engine.stableMediaPending()) engine.work.launch {
             try {
                 val roots = listOfNotNull(app.getExternalFilesDir(null), app.filesDir)
                     .map { File(it, "downloads").absolutePath }
-                engine.store.importLegacyMedia(prefs.absolutePath, File(app.filesDir, "downloads.json").absolutePath, roots)
+                engine.importStableMediaOnce(File(app.filesDir, "downloads.json"), roots)
                     ?.let(engine.playbackWarning)
             } catch (cancelled: CancellationException) {
                 throw cancelled

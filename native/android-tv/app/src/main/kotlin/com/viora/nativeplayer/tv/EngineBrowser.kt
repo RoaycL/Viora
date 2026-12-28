@@ -18,6 +18,7 @@ import uniffi.viora_engine.PlaybackRun
 import uniffi.viora_engine.ResumeCopy
 import uniffi.viora_engine.ServerAccount
 import uniffi.viora_engine.ServerKind
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -117,6 +118,8 @@ internal class EngineBrowser(
     /** Passwords, session tokens and WebDAV / danmaku secrets; the Keystore on a device. */
     internal val secrets: SecretVault = MemoryVault(),
     private val handheld: Boolean = false,
+    private val stablePrefs: File? = null,
+    stableVault: (() -> Map<String, String>)? = null,
     internal val playbackWarning: (String) -> Unit = {},
 ) : AutoCloseable {
     data class Saved(val kind: ServerKind, val address: String, val username: String)
@@ -143,7 +146,23 @@ internal class EngineBrowser(
     /** An external subtitle file; embedded ones the player finds in the stream itself. */
     data class Subtitle(val url: String, val mimeType: String, val language: String?, val label: String, val isDefault: Boolean)
 
-    internal val store = Store.open(storePath)
+    // Opening the store creates it. Only a clean takeover can arm recovery,
+    // never a later launch with an old preferences file beside a native DB.
+    private val firstUpgrade = stablePrefs != null && !File(storePath).exists() && stablePrefs.isFile
+    internal val store = Store.open(storePath).also {
+        if (firstUpgrade) it.setSetting(STABLE_PENDING, "1")
+    }
+    // Import before deviceId() creates a new identity. The old parental PIN
+    // depends on that ID and must work on the very first native screen.
+    private var migrationNotice = try {
+        stableVault?.let { importStableOnce(it) }
+    } catch (failure: Exception) {
+        Log.w("VioraEngine", "operation=stable_import outcome=failed errorCode=${failure.javaClass.simpleName}")
+        "旧版配置未完整导入，请重启重试。若登录信息缺失，请重新登录"
+    }
+
+    fun takeMigrationNotice() = migrationNotice.also { migrationNotice = null }
+
     internal val identity = ClientIdentity(
         clientName = if (handheld) "Viora Android" else "Viora TV",
         deviceName = deviceName,
@@ -257,8 +276,9 @@ internal class EngineBrowser(
      * from [vault], the stable app's credential store; a server without any asks at sign-in.
      * Returns null when there is nothing to import or it was done before.
      */
-    fun importStableOnce(prefs: java.io.File, vault: () -> Map<String, String> = { emptyMap() }): String? {
-        if (store.setting(STABLE_IMPORTED) != null || !prefs.isFile) return null
+    fun importStableOnce(vault: () -> Map<String, String> = { emptyMap() }): String? {
+        val prefs = stablePrefs ?: return null
+        if (store.setting(STABLE_PENDING) != "1" || store.setting(STABLE_IMPORTED) != null || !prefs.isFile) return null
         val summary = store.importFlutterPrefs(prefs.readText(), vault())
         var moved = 0
         val signedIn = HashSet<String>()
@@ -309,6 +329,19 @@ internal class EngineBrowser(
         Log.i("VioraEngine", "operation=stable_import outcome=done servers=${summary.serversAdded} credentials=$moved missing=$missing")
         if (missing > 0) text += "。$missing 台服务器的密码没能读出来，登录时再输一次"
         return text
+    }
+
+    // The config marker alone can predate this migration. Resume only work
+    // explicitly started by this upgrade, and only after credentials are safe.
+    fun stableMediaPending() = stablePrefs != null && store.setting(STABLE_PENDING) == "1" &&
+        store.setting(STABLE_IMPORTED) != null && store.setting(STABLE_MEDIA) == null
+
+    @Synchronized fun importStableMediaOnce(index: File, roots: List<String>): String? {
+        val prefs = stablePrefs ?: return null
+        if (!stableMediaPending()) return null
+        val result = store.importLegacyMedia(prefs.absolutePath, index.absolutePath, roots)
+        if (store.setting(STABLE_MEDIA) != null) store.setSetting(STABLE_PENDING, null)
+        return result
     }
 
     /** WebDAV sync by hand and by itself. */
@@ -877,6 +910,8 @@ internal class EngineBrowser(
         const val UPDATE_MANIFEST = "update.manifest_url"
         const val UPDATE_BETA = "update.include_beta"
         private const val STABLE_IMPORTED = "tv.stable_imported"
+        private const val STABLE_PENDING = "local.stable_import_pending"
+        private const val STABLE_MEDIA = "stable.localMedia.v1"
         private const val PW = "pw."
         internal const val SESSION = "session."
         private val DOWNLOADERS = HashMap<String, Downloads>()

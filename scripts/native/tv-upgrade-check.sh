@@ -127,6 +127,9 @@ with tempfile.TemporaryDirectory() as work:
             subprocess.run(["adb", "pull", remote, work], check=True)
     con = sqlite3.connect(db)
     try:
+        assert con.execute("SELECT value FROM settings WHERE key='tv.stable_imported'").fetchone() == ("1",)
+        assert con.execute("SELECT value FROM settings WHERE key='stable.localMedia.v1'").fetchone() == ("1",)
+        assert con.execute("SELECT value FROM settings WHERE key='local.stable_import_pending'").fetchone() is None
         assert con.execute("SELECT value FROM settings WHERE key='local.auto_update'").fetchone() == ("0",)
         marks = con.execute("SELECT value FROM settings WHERE key='player.manualSegments'").fetchone()
         assert json.loads(marks[0])["tmdb:movie:731"]["introEnd"] == 2345
