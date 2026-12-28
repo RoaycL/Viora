@@ -87,8 +87,11 @@ class NativeInstallContractTests(unittest.TestCase):
 
     def test_windows_installer_keeps_app_id_and_targets_published_exe(self):
         project = ROOT / "native/windows/Viora.Native.Windows.csproj"
-        exe = (ET.parse(project).findtext("./PropertyGroup/AssemblyName") or project.stem) + ".exe"
+        root = ET.parse(project)
+        exe = (root.findtext("./PropertyGroup/AssemblyName") or project.stem) + ".exe"
+        minimum = root.findtext("./PropertyGroup/TargetPlatformMinVersion").removesuffix(".0")
         installer = (project.parent / "installer/viora.iss").read_text(encoding="utf-8")
+        self.assertIn("MinVersion=" + minimum, installer.splitlines())
         self.assertIn("AppId={{1E6A7C84-E0FD-473C-8D9B-D76936AB5E5B}", installer.splitlines())
         self.assertIn("UninstallDisplayIcon={app}\\" + exe, installer.splitlines())
         for section in ("Icons", "Run"):

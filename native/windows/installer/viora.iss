@@ -32,6 +32,8 @@ DefaultGroupName=Viora
 DisableProgramGroupPage=yes
 DisableDirPage=auto
 PrivilegesRequired=lowest
+; Reject unsupported systems before [InstallDelete] removes the previous client.
+MinVersion=10.0.19041
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#OutputDir}
