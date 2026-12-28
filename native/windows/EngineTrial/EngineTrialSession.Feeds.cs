@@ -16,7 +16,16 @@ internal sealed partial class EngineTrialSession
 {
     private enum FeedKind { History, Favorites, Resume }
     private sealed record Snapshot(string Owner, MediaItem[] Items);
-    private readonly Dictionary<string, object> _feedWrites = [];
+    // Only successful replies advance Accepted. An unsuccessful visit to
+    // History must not cancel a successful Home refresh already in flight.
+    private sealed class FeedFile(string path)
+    {
+        public string Path { get; } = path;
+        public long Requested, Accepted;
+        public Task Write = Task.CompletedTask;
+    }
+    private readonly record struct FeedRead(FeedFile File, long Turn, Task Prior);
+    private readonly Dictionary<string, FeedFile> _feedWrites = [];
     private const int MaxFeedBytes = 8 << 20;
 
     // A user id in a synced profile alone does not authorize offline reading.
@@ -35,6 +44,35 @@ internal sealed partial class EngineTrialSession
         return Path.Combine(_storePath + ".feeds", $"{id}.{kind}.json");
     }
 
+    private FeedRead BeginFeed(string id, FeedKind kind)
+    {
+        var path = FeedPath(id, kind);
+        lock (_feedWrites)
+        {
+            if (!_feedWrites.TryGetValue(path, out var file)) _feedWrites.Add(path, file = new(path));
+            return new(file, ++file.Requested, file.Write);
+        }
+    }
+
+    // Serialize edits to one file, not the network requests or other servers.
+    // A comparison with the initial snapshot is valid only if nobody else wrote.
+    private Task CommitFeed(FeedRead request, Func<Snapshot?> update, bool unchanged = false)
+    {
+        var file = request.File;
+        lock (_feedWrites)
+        {
+            if (_feedWrites.GetValueOrDefault(file.Path) != file || request.Turn < file.Accepted) return Task.CompletedTask;
+            file.Accepted = request.Turn;
+            var pending = file.Write;
+            if (unchanged && pending == request.Prior) return pending;
+            return file.Write = Task.Run(async () =>
+            {
+                await pending;
+                if (update() is { } data) SaveFeed(file, data);
+            });
+        }
+    }
+
     private void ForgetFeed(string id, FeedKind kind)
     {
         var path = FeedPath(id, kind);
@@ -51,17 +89,18 @@ internal sealed partial class EngineTrialSession
 
     // A confirmed unfavorite must also disappear when a later refresh fails.
     // Edit only this server's existing complete snapshot, never seed a partial one.
-    private async Task AdjustFavorites(string id, MediaItem item, bool favorite)
+    private Task AdjustFavorites(string id, MediaItem item, bool favorite)
     {
-        if (FeedOwner(id) is not { } owner) return;
-        var path = FeedPath(id, FeedKind.Favorites);
-        var ticket = new object();
-        lock (_feedWrites) _feedWrites[path] = ticket;
-        if (await Task.Run(() => ReadFeed(path, owner)) is not { } before) return;
-        var updated = before.Items.Where(i => i.Id != item.Id);
-        if (favorite)
-            updated = updated.Prepend(item with { UserData = (item.UserData ?? new UserData(0, false, false)) with { Favorite = true } });
-        await SaveFeed(path, ticket, new(owner, updated.ToArray()));
+        if (FeedOwner(id) is not { } owner) return Task.CompletedTask;
+        var request = BeginFeed(id, FeedKind.Favorites);
+        return CommitFeed(request, () =>
+        {
+            if (ReadFeed(request.File.Path, owner) is not { } before) return null;
+            var updated = before.Items.Where(i => i.Id != item.Id);
+            if (favorite)
+                updated = updated.Prepend(item with { UserData = (item.UserData ?? new UserData(0, false, false)) with { Favorite = true } });
+            return new(owner, updated.ToArray());
+        });
     }
 
     private static Snapshot? ReadFeed(string path, string? owner)
@@ -72,7 +111,7 @@ internal sealed partial class EngineTrialSession
             using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             if (stream.Length > MaxFeedBytes) return null;
             var saved = JsonSerializer.Deserialize<Snapshot>(stream);
-            return saved?.Owner == owner && saved.Items is { Length: > 0 } &&
+            return saved?.Owner == owner && saved.Items is { Length: <= 10000 } &&
                 saved.Items.All(i => i is { Id.Length: > 0, Name: not null, Genres: not null } && Enum.IsDefined(i.Kind)) ? saved : null;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
@@ -82,14 +121,15 @@ internal sealed partial class EngineTrialSession
         }
     }
 
-    private Task SaveFeed(string path, object ticket, Snapshot data) => Task.Run(() =>
+    private void SaveFeed(FeedFile file, Snapshot data)
     {
-        // Empty replies really do remove entries. Large collections still
-        // render in full online, never persist a truncated subset as complete.
+        // An empty snapshot confirms removal of the last favorite even if the
+        // next refresh fails. Never persist a truncated collection as complete.
+        var path = file.Path;
         var tmp = $"{path}.{Guid.NewGuid():N}.tmp";
         try
         {
-            bool replace = data.Items.Length is > 0 and <= 10000;
+            bool replace = data.Items.Length <= 10000;
             if (replace)
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -99,7 +139,7 @@ internal sealed partial class EngineTrialSession
             }
             lock (_feedWrites)
             {
-                if (!ReferenceEquals(ticket, _feedWrites.GetValueOrDefault(path))) return;
+                if (_feedWrites.GetValueOrDefault(path) != file) return;
                 if (replace) File.Move(tmp, path, overwrite: true);
                 else File.Delete(path);
             }
@@ -113,7 +153,22 @@ internal sealed partial class EngineTrialSession
             try { if (File.Exists(tmp)) File.Delete(tmp); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
-    });
+    }
+
+    // Resolve each row once, off the UI thread. The server can still show
+    // yesterday's position after a crash or an unconfirmed stop.
+    private void ApplyBookmarks(string scope, MediaItem[] items)
+    {
+        for (var i = 0; i < items.Length; i++)
+        {
+            var item = items[i];
+            var remote = item.UserData;
+            if (_store.LastPlayed(scope, item.Id) is not { } at || remote?.LastPlayedMs > at) continue;
+            var position = _store.ResumePosition(scope, item.Id, remote);
+            if (position == (remote is { Played: false } ? remote.PositionMs : 0) && remote?.LastPlayedMs is not null) continue;
+            items[i] = item with { UserData = new UserData(position, position == 0 && remote?.Played == true, remote?.Favorite == true, at) };
+        }
+    }
 
     // One file per server and feed. The home row and history use the same
     // unsorted history replies. The single-server page uses its own Resume API.
@@ -121,22 +176,36 @@ internal sealed partial class EngineTrialSession
         Action<ServerFeed>? partial = null, Task<bool>? homeReady = null, string? only = null)
     {
         var records = VisibleServers().Where(r => only is null ? r.Aggregate : r.Id == only).ToArray();
-        var ticket = new object();
-        var paths = records.ToDictionary(r => r.Id, r => FeedPath(r.Id, kind));
-        lock (_feedWrites)
-            foreach (var path in paths.Values) _feedWrites[path] = ticket;
+        var requests = records.ToDictionary(r => r.Id, r => BeginFeed(r.Id, kind));
 
         var snapshots = records.Select(r =>
         {
             var owner = FeedOwner(r.Id);
-            return Task.Run(() => ReadFeed(paths[r.Id], owner));
+            var request = requests[r.Id];
+            var scope = owner is null || kind == FeedKind.Favorites ? null : ScopeOf(r.Id);
+            return Task.Run(async () =>
+            {
+                await request.Prior;
+                var snapshot = ReadFeed(request.File.Path, owner);
+                if (snapshot is not null && scope is not null) ApplyBookmarks(scope, snapshot.Items);
+                return snapshot;
+            });
         }).ToArray();
         var offline = records.Where(r => Offline(r.Id)).Select(r => r.Id).ToHashSet();
         var ready = homeReady ?? Ready(offline);
         var primary = _primaryId;
-        var pending = records.Select(r => offline.Contains(r.Id)
-            ? Task.FromResult(new ServerReply(r.Id, null, null))
-            : ReadServer(r, read, SideTimeout * 2, r.Id == primary ? ready : null)).ToArray();
+        async Task<ServerReply> Fetch(ServerRecord r)
+        {
+            if (offline.Contains(r.Id)) return new(r.Id, null, null);
+            var reply = await ReadServer(r, read, SideTimeout * 2, r.Id == primary ? ready : null);
+            if (kind != FeedKind.Favorites && Current(reply))
+            {
+                var scope = ScopeOf(r.Id);
+                await Task.Run(() => ApplyBookmarks(scope, reply.Items!));
+            }
+            return reply;
+        }
+        var pending = records.Select(Fetch).ToArray();
 
         var saved = await Task.WhenAll(snapshots);
         var cached = new Dictionary<string, Snapshot>();
@@ -169,7 +238,8 @@ internal sealed partial class EngineTrialSession
             return new(items, missed);
         }
 
-        if (partial is not null && cached.Count > 0 && Merge() is { Items.Count: > 0 } previous)
+        var hadSnapshot = cached.Count > 0;
+        if (partial is not null && hadSnapshot && Merge() is { Items.Count: > 0 } previous)
             partial(previous);
         await foreach (var task in Task.WhenEach(pending))
         {
@@ -181,15 +251,18 @@ internal sealed partial class EngineTrialSession
             {
                 var before = cached.GetValueOrDefault(reply.Id);
                 var next = reply.Items!;
-                if (before is null ? next.Length == 0 : before.Owner == owner && SameMedia(before.Items, next)) continue;
-                writes.Add(SaveFeed(paths[reply.Id], ticket, new(owner, next)));
+                var unchanged = before?.Owner == owner && SameMedia(before.Items, next);
+                writes.Add(CommitFeed(requests[reply.Id], () => new(owner, next), unchanged));
+                if (unchanged || before is null && next.Length == 0) continue;
             }
             if (partial is not null && pending.Any(t => !t.IsCompleted) && Merge() is { Items.Count: > 0 } batch)
                 partial(batch);
         }
         await Task.WhenAll(writes);
         var result = Merge();
-        if (result.Items.Count == 0 && failure is not null && !replies.Values.Any(Current)) throw failure;
+        // An invalidated account must clear its previously presented cards even
+        // when no other server answered. Throwing would leave the old wall up.
+        if (!hadSnapshot && failure is not null && !replies.Values.Any(Current)) throw failure;
         return result;
     }
 }

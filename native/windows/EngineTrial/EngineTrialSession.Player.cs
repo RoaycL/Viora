@@ -231,30 +231,55 @@ internal sealed partial class EngineTrialSession
         return tmdb is null ? [] : await tmdb.Season(id, season);
     }
 
-    /// <summary>This movie or series on every saved server: by TMDB / IMDb id through the index, <paramref name="home"/> itself first.</summary>
-    public async Task<IReadOnlyList<ServerItem>> CopiesOf(ServerItem? home, bool series, string? tmdbId, string? imdbId)
+    /// <summary>Match only indexes bound to the current accounts. Keep the browsed copy first.</summary>
+    internal IReadOnlyList<ServerItem> LocalCopiesOf(ServerItem? home, bool series, string? tmdbId, string? imdbId)
     {
+        var visible = VisibleServers();
         var found = new List<ServerItem>();
-        if (home is not null && VisibleServers().Any(r => r.Id == home.ServerId)) found.Add(home);
-        if ((tmdbId is null && imdbId is null) || !await Ready()) return found;
-        if (VisibleServers().Any(r => r.Id == ServerId && r.Aggregate)) await EnsureIndex();
-        await PrepareOtherServers();
-        var eligible = VisibleServers().Where(r => r.IndexEnabled && r.Aggregate).Select(r => r.Id).ToHashSet();
+        if (home is not null && visible.Any(r => r.Id == home.ServerId)) found.Add(home);
+        if (string.IsNullOrWhiteSpace(tmdbId) && string.IsNullOrWhiteSpace(imdbId)) return found;
+        var owners = BoundVisibleIndexes();
+        var eligible = visible.Where(r => r.Aggregate && owners.ContainsKey(r.Id) && !Offline(r.Id)).Select(r => r.Id).ToHashSet();
         foreach (var copy in _store.IndexByTmdb(series ? ItemKind.Series : ItemKind.Movie, tmdbId ?? "", imdbId))
-            if (eligible.Contains(copy.ServerId) && AccountOf(copy.ServerId) is not null &&
+            if (eligible.Contains(copy.ServerId) &&
                 !found.Any(f => f.ServerId == copy.ServerId && f.Item.Id == copy.Item.Id)) found.Add(copy);
         return found;
+    }
+
+    public async Task<IReadOnlyList<ServerItem>> CopiesOf(ServerItem? home, bool series, string? tmdbId, string? imdbId,
+        Action<IReadOnlyList<ServerItem>>? partial = null)
+    {
+        IReadOnlyList<ServerItem> Read() => LocalCopiesOf(home, series, tmdbId, imdbId);
+        if (string.IsNullOrWhiteSpace(tmdbId) && string.IsNullOrWhiteSpace(imdbId)) return Read();
+        var offline = OfflineServers();
+        var ready = Ready(offline);
+        var pending = RefreshIndexes(ready, _primaryId, offline, all: false);
+        var shown = Read();
+        if (shown.Count > 0) partial?.Invoke(shown);
+        await foreach (var task in Task.WhenEach(pending))
+        {
+            try { if (!(await task).Changed) continue; }
+            catch (EngineException e)
+            {
+                AppLog.Write($"operation=detailCopies stage=index errorCode={e.GetType().Name}");
+                continue;
+            }
+            if (partial is null || !pending.Any(t => !t.IsCompleted)) continue;
+            var next = Read();
+            if (!SameItems(shown, next)) partial(shown = next);
+        }
+        return Read();
     }
 
     private ServerAccount? AccountOf(string server) => server == ServerId ? Account : _others.TryGetValue(server, out var side) ? side.Account : null;
 
     public async Task<MediaItem[]> EpisodesOf(ServerItem series) =>
-        AccountOf(series.ServerId) is { } account ? await account.Episodes(series.Item.Id, null) : [];
+        await CardAccount(series.ServerId) is { } account ? await account.Episodes(series.Item.Id, null) : [];
 
     /// <summary>The versions of one movie or episode on its server.</summary>
     public async Task<PlayerSource[]> SourcesOf(string server, MediaItem item)
     {
-        if (AccountOf(server) is not { } account) return [];
+        if (await CardAccount(server) is not { } account) return [];
         var info = await account.PlaybackInfo(item.Id, true);
         return info.Sources.Select(s => new PlayerSource(server, ServerName(server), KindOf(server), item, s)).ToArray();
     }

@@ -144,6 +144,10 @@ internal sealed partial class EngineTrialSession
     /// <summary>Share only an in-flight restore between rows, searches and artwork requests.</summary>
     public Task<bool> Ready() => Ready(null);
 
+    private HashSet<string> OfflineServers() => VisibleServers().Where(r => Offline(r.Id)).Select(r => r.Id).ToHashSet();
+
+    public Task<bool> HomeReady() => Ready(OfflineServers());
+
     private Task<bool> Ready(HashSet<string>? skipped)
     {
         lock (_restoreGate)
@@ -223,20 +227,8 @@ internal sealed partial class EngineTrialSession
 
     private static Task<MediaItem[]> ReadHistory(ServerAccount account) => account.WatchHistory(HistoryLimit);
 
-    private List<ServerItem> Newest(ServerFeed feed)
-    {
-        // The scope needs a server read and sometimes a credential lookup. Share it
-        // within this sort only, so a later sign-in always resolves its own scope.
-        var scopes = new Dictionary<string, string>();
-        long Time(ServerItem entry)
-        {
-            if (entry.Item.UserData?.LastPlayedMs is { } at) return at;
-            if (!scopes.TryGetValue(entry.ServerId, out var scope))
-                scopes[entry.ServerId] = scope = ScopeOf(entry.ServerId);
-            return _store.LastPlayed(scope, entry.Item.Id) ?? 0;
-        }
-        return feed.Items.OrderByDescending(Time).ToList();
-    }
+    private static List<ServerItem> Newest(ServerFeed feed) =>
+        feed.Items.OrderByDescending(entry => entry.Item.UserData?.LastPlayedMs ?? 0).ToList();
 
     /// <summary>没看完的 and 看完的, newest first on each side, one entry per series.</summary>
     public async Task<(IReadOnlyList<ServerItem> Resume, IReadOnlyList<ServerItem> Played, IReadOnlyList<string> Missed)> HistoryEverywhere(
@@ -814,7 +806,7 @@ internal sealed partial class EngineTrialSession
     {
         MediaItem[] Items(ServerFeed f) => f.Items.Take(count).Select(o => o.Item).ToArray();
         var feed = await Everywhere(FeedKind.Resume, a => a.Resume(count), partial is null ? null : f => partial(Items(f)), only: id);
-        if (feed.Missed.Count > 0 && feed.Items.Count == 0) throw new InvalidOperationException("服务器没有响应");
+        if (feed.Missed.Count > 0 && feed.Items.Count == 0 && FeedOwner(id) is not null) throw new InvalidOperationException("服务器没有响应");
         return Items(feed);
     }
 

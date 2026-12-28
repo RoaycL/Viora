@@ -911,14 +911,14 @@ internal sealed partial class EngineTrialSession : IDisposable
     private async Task<string[]> PrepareOtherServers() =>
         (await Task.WhenAll(PrepareOtherServers(all: false))).Select(r => r.Missed).OfType<ServerRecord>().Select(NameOf).ToArray();
 
-    private Task<IndexReply>[] RefreshIndexes(Task<bool> ready, string? primary, HashSet<string>? skipped = null)
+    private Task<IndexReply>[] RefreshIndexes(Task<bool> ready, string? primary, HashSet<string>? skipped = null, bool all = true)
     {
         async Task<IndexReply> Primary()
         {
-            if (!await ready || ServerId != primary) return new(false);
+            if (!await ready || ServerId != primary || !all && (primary is null || Record(primary)?.Aggregate != true)) return new(false);
             return new(await EnsureIndex());
         }
-        return [Primary(), .. PrepareOtherServers(all: true, primary, skipped)];
+        return [Primary(), .. PrepareOtherServers(all, primary, skipped)];
     }
 
     /// <summary>

@@ -9,19 +9,19 @@ namespace Viora.WinUI.EngineTrial;
 // 首页: 继续观看 and 最近入库 over every server, and TMDB's rows (lib/features/home/home_page.dart).
 internal sealed partial class EngineTrialSession
 {
-    /// <summary>The stable home shows this many of the titles last watched, before one series becomes one card.</summary>
+    /// <summary>Limit distinct titles so a run of episodes cannot hide the next title.</summary>
     private const int ContinueLimit = 40;
     /// <summary>最近入库's length; every server is sure of its share (the engine's balanced list).</summary>
     private const uint LatestLimit = 24;
 
     /// <summary>
     /// 继续观看: what was begun and what was finished on any server, newest first, one card a series.
-    /// <paramref name="partial"/> gets whichever server answers first.
+    /// <paramref name="partial"/> gets saved rows first, then changes as each server replies.
     /// </summary>
     public async Task<IReadOnlyList<ServerItem>> ContinueWatching(Action<IReadOnlyList<ServerItem>>? partial = null,
         Task<bool>? homeReady = null, Action<int>? missed = null)
     {
-        IReadOnlyList<ServerItem> Sort(ServerFeed feed) => PlayerRules.OncePerTitle(Newest(feed).Take(ContinueLimit));
+        IReadOnlyList<ServerItem> Sort(ServerFeed feed) => PlayerRules.OncePerTitle(Newest(feed)).Take(ContinueLimit).ToArray();
         var feed = await Everywhere(FeedKind.History, ReadHistory, partial is null ? null : f => partial(Sort(f)), homeReady);
         missed?.Invoke(feed.Missed.Count);
         return Sort(feed);
@@ -49,8 +49,9 @@ internal sealed partial class EngineTrialSession
 
         // Join refreshes before the first read. Otherwise a concurrent search
         // can finish in between and report "already current" for a stale row.
-        var ready = homeReady ?? Ready();
-        var pending = RefreshIndexes(ready, _primaryId);
+        var offline = OfflineServers();
+        var ready = homeReady ?? Ready(offline);
+        var pending = RefreshIndexes(ready, _primaryId, offline);
         if (partial is not null && Read(true) && latest.Length > 0) partial(latest);
         EngineException? failure = null;
         var changed = owners is null;

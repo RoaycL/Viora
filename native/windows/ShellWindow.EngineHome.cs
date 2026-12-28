@@ -194,7 +194,7 @@ internal sealed partial class ShellWindow
         {
             // Both rows start immediately, but only one may restore the account.
             // A later visit or post-playback refresh checks its own session.
-            var ready = Engine.Ready();
+            var ready = Engine.HomeReady();
             _ = FillResume(home, kept, ready);
             _ = FillRecent(ready);
         }

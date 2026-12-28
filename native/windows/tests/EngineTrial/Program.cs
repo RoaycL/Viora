@@ -199,7 +199,7 @@ var firstServer = Serve(listener, shutdown.Token,
             {
                 Items = new object[]
                 {
-                    new { Id = "m1", Name = "Movie", Type = "Movie", ProductionYear = 2020, ImageTags = new { Primary = "t1" },
+                    new { Id = "m1", Name = "Movie", Type = "Movie", ProductionYear = 2020, ProviderIds = new { Tmdb = "399" }, ImageTags = new { Primary = "t1" },
                           BackdropImageTags = new[] { "b1" }, UserData = new { PlaybackPositionTicks = 600_000_000L, Played = false } },
                 },
                 TotalRecordCount = 1,
@@ -334,6 +334,9 @@ try
         lock (seen) seen.Clear();
         var localMovie = await home.SearchEverywhere("movi");
         var none = await home.SearchEverywhere("unknown");
+        var homeReady = home.HomeReady();
+        Check((await home.RecentlyAdded(homeReady: homeReady)) is [{ Item.Id: "m1" }] &&
+            (await home.ContinueWatching(homeReady: homeReady)).Count == 0, "offline home uses its local index without waking the server");
         lock (seen) Check(home.ServerId is null && localMovie is [{ Copies: [{ Item.Id: "m1" }] }] && none.Count == 0 &&
             home.SearchMissed.Count == 1 && !seen.Any(r => r.Contains("/emby/")),
             "offline primary keeps local results and missed notice without cold restore, sync or live search");
@@ -363,6 +366,11 @@ try
         var card = earlyArrival![0];
         var picture = home.Picture(card.ServerId, card.Item, 320);
         var detail = home.Item(card.ServerId, card.Item.Id);
+        IReadOnlyList<ServerItem>? earlyCopies = null;
+        var copies = home.CopiesOf(null, false, "399", null, rows => earlyCopies = rows);
+        var sources = home.SourcesOf(card.ServerId, card.Item);
+        Check(earlyCopies is [{ Item.Id: "m1" }] && !copies.IsCompleted && !sources.IsCompleted,
+            "a local detail match appears before login and playback options join the same restore");
         IReadOnlyList<AggregatedTitle>? earlyMatch = null;
         var search = home.SearchEverywhere("movie", rows => earlyMatch = rows);
         Check(!search.IsCompleted && earlyMatch is [{ Copies: [{ Item.Id: "m1" }] }],
@@ -372,7 +380,9 @@ try
         await indexStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var repeated = home.RecentlyAdded();
         releaseIndex.TrySetResult();
-        await Task.WhenAll(watching, latest, picture, detail, search, repeated);
+        await Task.WhenAll(watching, latest, picture, detail, search, repeated, copies, sources);
+        Check(sources.Result is [{ Source.Id: "src" }] && copies.Result is [{ Item.Id: "m1" }],
+            "selecting a card during restore does not permanently lose its versions");
         Check(Volatile.Read(ref incrementalRequests) == 1, "overlapping search and home rows make a single incremental request");
         Check(watching.Result.Count == 1 && latest.Result.Count == 1, "both home rows survive delayed session restore");
         Check(picture.Result is not null && detail.Result.Id == "m1" && ReferenceEquals(earlyMatch, search.Result),
@@ -783,6 +793,7 @@ try
         await trial.SignIn(ServerKind.Emby, address, "alice", "secret-pw");
         var movie = (await trial.Items("lib")).Single();
         using var versions = await trial.Versions(new ServerItem(trial.ServerId!, movie));
+        await trial.ContinueWatching();
         using var interrupted = trial.BeginPlayback(await trial.Open(versions));
         await interrupted.Sample(61_000, false);
         await interrupted.Sample(62_345, false);
@@ -803,6 +814,11 @@ try
             var choice = trial.SourcesHere(versions).Single();
             Check((await trial.Open(versions)).StartMs == 62_345 && trial.ResumeAt([choice], choice) == 62_345,
                 "the detail page and stream both resume from the interrupted playback");
+            long? shownAt = null;
+            var resumed = await trial.ContinueWatching(rows => shownAt ??= rows.Single().Item.UserData?.PositionMs);
+            Check(shownAt == 62_345 && resumed is [{ Item.UserData.PositionMs: 62_345 }] &&
+                (await trial.HistoryEverywhere()).Resume is [{ Item.UserData.PositionMs: 62_345 }],
+                "both the first home snapshot and the refreshed history show the unsent bookmark instead of the stale server position");
             Check((await trial.Open(versions, atMs: 0)).StartMs == 0 && (await trial.Open(versions, atMs: 17_000)).StartMs == 17_000,
                 "restart and explicit seek override recovered progress");
             var warned = false;

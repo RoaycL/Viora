@@ -147,10 +147,10 @@ internal sealed partial class ShellWindow
         private readonly Dictionary<string, MediaItem[]?> _episodes = [];
         private readonly Dictionary<int, TmdbEpisode[]?> _seasons = [];
         private int? _season, _episode;
-        private HashSet<string> _asked = [];
+        // A ticket while loading, null once the current copy has answered.
+        private readonly Dictionary<(string Server, string Item), object?> _asked = [];
         private readonly List<PlayerSource> _options = [];
         private string? _target, _chosen;
-        private int _pending;
 
         public EngineDetailSurface View { get; }
 
@@ -194,7 +194,10 @@ internal sealed partial class ShellWindow
             foreach (var copy in _copies) AskEpisodes(copy);
             if (_series) return;
             foreach (var (server, item) in _options.Select(o => (o.ServerId, o.Item)).DistinctBy(o => (o.ServerId, o.Item.Id)).ToList())
+            {
+                if (_home is { } home && server == home.ServerId && item.Id == home.Item.Id) continue;
                 _ = Run(async () => Renew(server, [await Engine.Item(server, item.Id)]));
+            }
         }
 
         /// <summary>The versions on the page follow their item's new position.</summary>
@@ -207,10 +210,17 @@ internal sealed partial class ShellWindow
         private async Task Load()
         {
             var home = _home;
-            await Task.WhenAll(Run(LoadHome), Run(LoadTmdb));
-            // Other servers are asked with TMDB's ids when the library had none.
-            await Run(LoadCopies);
-            if (!_open || !ReferenceEquals(_card, null) && _tmdb is null && home is null) return;
+            // The card already identifies its own movie, episode or series.
+            if (home is not null && !IsEpisode)
+            {
+                _copies = [home];
+                AskEpisodes(home);
+            }
+            AskSources();
+            var details = Task.WhenAll(Run(LoadHome), Run(LoadTmdb));
+            _ = Run(() => LoadCopies(details));
+            await details;
+            if (!_open || _tmdb is null && home is null) return;
             await Run(async () =>
             {
                 _ratings = _tmdb is { } t && (home is null || Item!.ImdbId is null && Item.TmdbId is not null) ? await Engine.RatingsOf(t)
@@ -224,7 +234,10 @@ internal sealed partial class ShellWindow
         {
             if (!_open) return;
             try { await step(); }
-            catch (Exception e) when (e is EngineException or InvalidOperationException) { MpvTrace.Write($"detail: {e.GetType().Name}"); }
+            catch (Exception e) when (e is EngineException or InvalidOperationException or FormException)
+            {
+                AppLog.Write($"operation=detail stage={step.Method.Name} outcome=failed errorCode={e.GetType().Name}");
+            }
             if (_open) ShowBelow();
         }
 
@@ -238,6 +251,7 @@ internal sealed partial class ShellWindow
             var fresh = await Engine.Item(home.ServerId, home.Item.Id);
             if (!_open) return;
             _home = new ServerItem(home.ServerId, fresh);
+            Renew(home.ServerId, [fresh]);
             ShowTop();
             if (_ownLogo is null) _ = Run(async () =>
             {
@@ -285,25 +299,42 @@ internal sealed partial class ShellWindow
                 });
         }
 
-        private async Task LoadCopies()
+        private async Task LoadCopies(Task details)
         {
-            // The browsed server answers first; the others join when they are found.
-            if (_home is { } home)
+            var series = _series || IsEpisode;
+            ServerItem? Origin() => IsEpisode && _parent is { } parent ? new ServerItem(_home!.ServerId, parent) : _home;
+            (string? Tmdb, string? Imdb) Ids()
             {
-                if (_copies.Count == 0) _copies = [IsEpisode && _parent is { } parent ? new ServerItem(home.ServerId, parent) : home];
-                foreach (var copy in _copies) AskEpisodes(copy);
+                var title = IsEpisode ? _parent : Item;
+                return (title?.TmdbId ?? (_tmdb?.Card.Id ?? _card?.Id)?.ToString(CultureInfo.InvariantCulture), title?.ImdbId ?? _tmdb?.ImdbId);
             }
             try
             {
-                var title = IsEpisode ? _parent : Item;
-                var tmdb = title?.TmdbId ?? _tmdb?.Card.Id.ToString(CultureInfo.InvariantCulture) ?? _card?.Id.ToString(CultureInfo.InvariantCulture);
-                if (_home is null || title is not null)
-                    _copies = [.. await Engine.CopiesOf(_home is null ? null : _copies[0], _series || IsEpisode, tmdb, title?.ImdbId ?? _tmdb?.ImdbId)];
+                // An episode needs its parent series' IDs. Other cards can use
+                // their existing IDs while metadata and artwork are in flight.
+                if (Ids() is (null, null)) await details;
+                if (!_open) return;
+                var requested = Ids();
+                void Show(IReadOnlyList<ServerItem> copies)
+                {
+                    if (!_open) return;
+                    // A late IMDb ID can link more copies without another sync.
+                    var now = Ids();
+                    if (now != requested) copies = Engine.LocalCopiesOf(Origin(), series, now.Tmdb, now.Imdb);
+                    if (_copies.Select(Key).SequenceEqual(copies.Select(Key))) return;
+                    _copies = [.. copies];
+                    foreach (var copy in _copies) if (!_episodes.ContainsKey(Key(copy))) AskEpisodes(copy);
+                    ShowBelow();
+                }
+                async Task RefreshCopies() => Show(await Engine.CopiesOf(Origin(), series, requested.Tmdb, requested.Imdb, Show));
+                async Task Supplement()
+                {
+                    await details;
+                    if (_open && Ids() != requested) Show(_copies);
+                }
+                await Task.WhenAll(RefreshCopies(), Supplement());
             }
             finally { _copiesKnown = true; }
-            if (!_open) return;
-            foreach (var copy in _copies) if (!_episodes.ContainsKey(Key(copy))) AskEpisodes(copy);
-            ShowTop();
         }
 
         private static string Key(ServerItem copy) => $"{copy.ServerId}/{copy.Item.Id}";
@@ -334,7 +365,7 @@ internal sealed partial class ShellWindow
 
         private List<MediaItem> Library => _copies.SelectMany(c => _episodes.GetValueOrDefault(Key(c)) ?? []).ToList();
 
-        private bool EpisodesKnown => _copiesKnown && _asking.Count == 0;
+        private bool EpisodesKnown => _copiesKnown && !_copies.Any(c => _asking.Contains(Key(c)));
 
         private (int Season, int Episode)? Begin()
         {
@@ -359,7 +390,11 @@ internal sealed partial class ShellWindow
         private void AskSeason(int season)
         {
             if (_tmdb is not { } t || !t.SeasonList.Any(s => s.Number == season) || !_seasons.TryAdd(season, null)) return;
-            _ = Run(async () => _seasons[season] = await Engine.TmdbSeason(t.Card.Id, season));
+            _ = Run(async () =>
+            {
+                try { _seasons[season] = await Engine.TmdbSeason(t.Card.Id, season); }
+                finally { _seasons[season] ??= []; }
+            });
         }
 
         // ---- 播放资源 ----
@@ -372,13 +407,11 @@ internal sealed partial class ShellWindow
             var target = _series ? $"S{place.Season}E{place.Episode}" : "";
             if (target != _target)
             {
-                (_target, _chosen, _pending) = (target, null, 0);
+                (_target, _chosen) = (target, null);
                 _options.Clear();
-                _asked = [];
+                _asked.Clear();
             }
-            // A → B → A can have two requests for the same episode in flight.
-            // Only this batch may retire pending calls or replace their sources.
-            var batch = _asked;
+            var visible = new HashSet<(string Server, string Item)>();
             if (IsEpisode) Ask(_home!.ServerId, Item!);
             foreach (var copy in _copies)
             {
@@ -388,10 +421,20 @@ internal sealed partial class ShellWindow
                 foreach (var same in (_episodes.GetValueOrDefault(Key(copy)) ?? []).Where(e => (e.SeasonNumber ?? 1) == season && e.EpisodeNumber == number)) Ask(copy.ServerId, same);
             }
 
+            // A refreshed index can remove a previously visible copy.
+            if (_asked.Count != visible.Count)
+            {
+                foreach (var key in _asked.Keys.Except(visible).ToArray()) _asked.Remove(key);
+                _options.RemoveAll(o => !visible.Contains((o.ServerId, o.Item.Id)));
+            }
+
             void Ask(string server, MediaItem item)
             {
-                if (!batch.Add($"{server}/{item.Id}")) return;
-                _pending++;
+                var key = (server, item.Id);
+                if (!visible.Add(key) || _asked.ContainsKey(key)) return;
+                // A → B → A can have two requests for the same copy in flight.
+                var ticket = _asked[key] = new object();
+                bool Current() => _open && ReferenceEquals(ticket, _asked.GetValueOrDefault(key));
                 _ = Run(async () =>
                 {
                     PlayerSource[] found = [];
@@ -399,16 +442,16 @@ internal sealed partial class ShellWindow
                     {
                         // The index does not know how far a movie was watched.
                         var fresh = item.Kind == ItemKind.Movie && server != _home?.ServerId ? await Engine.Item(server, item.Id) : item;
-                        if (!_open || !ReferenceEquals(batch, _asked)) return;
+                        if (!Current()) return;
                         found = await Engine.SourcesOf(server, fresh);
                     }
                     finally
                     {
-                        if (_open && ReferenceEquals(batch, _asked))
+                        if (Current())
                         {
-                            _pending--;
-                            _options.RemoveAll(o => o.ServerId == server && o.Item.Id == item.Id);
+                            _asked[key] = null;
                             _options.AddRange(found);
+                            if (_home is { } home && home.ServerId == server && home.Item.Id == item.Id) Renew(server, [home.Item]);
                         }
                     }
                 });
@@ -419,11 +462,11 @@ internal sealed partial class ShellWindow
 
         private PlayerSource? Chosen(IReadOnlyList<PlayerSource> options) => options.FirstOrDefault(o => o.VersionKey == _chosen) ?? options.FirstOrDefault();
 
-        private bool Loading => _pending > 0 || !_copiesKnown || _series && (!EpisodesKnown || !_nextKnown);
+        private bool Loading => _asked.Values.Any(request => request is not null) || !_copiesKnown || _series && (!EpisodesKnown || !_nextKnown);
 
-        private async void Play(PlayerSource o, bool fromStart = false)
+        private async void Play(PlayerSource choice, bool fromStart = false)
         {
-            if (_busy) return;
+            if (_busy || !_open || _options.FirstOrDefault(s => s.VersionKey == choice.VersionKey) is not { } o) return;
             _busy = true;
             _warming?.Cancel();
             try

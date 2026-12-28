@@ -5,8 +5,9 @@ using Viora.WinUI.EngineTrial;
 
 internal sealed class SnapshotTest
 {
-    private enum Reply { Full, Unavailable, Empty }
+    private enum Reply { Full, Advanced, Unavailable, Empty, Marathon }
     private volatile Reply _reply;
+    private volatile Action<string>? _answered;
     private readonly TaskCompletionSource _restoring = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -23,6 +24,7 @@ internal sealed class SnapshotTest
             var id = login.RootElement.GetProperty("Pw").GetString() == "replacement" ? "new" : "old";
             data = new { AccessToken = "session-" + id, User = new { Id = id } };
         }
+        else if (path.StartsWith("/emby/Users/old/FavoriteItems/")) data = new { };
         else if (path.EndsWith("/Views"))
         {
             if (_reply == Reply.Unavailable)
@@ -46,15 +48,62 @@ internal sealed class SnapshotTest
                 context.Response.StatusCode = 503;
                 return;
             }
+            var ticks = _reply == Reply.Advanced ? 750_000_000L : 450_000_000L;
             object[] rows = _reply == Reply.Empty ? [] : [new
             {
                 Id = id, Name = id, Type = "Movie", OfficialRating = "R",
-                UserData = new { Played = id == "finished", PlaybackPositionTicks = id == "watching" ? 450_000_000L : 0L },
+                UserData = new { Played = id == "finished", PlaybackPositionTicks = id == "watching" ? ticks : 0L },
             }];
+            if (_reply == Reply.Marathon && id == "watching")
+                rows = Enumerable.Range(1, 40).Select(i => (object)new
+                {
+                    Id = $"e{i}", Name = $"Ep {i}", Type = "Episode", SeriesName = "Marathon", SeriesId = "s1",
+                    UserData = new { PlaybackPositionTicks = ticks, Played = false },
+                }).ToArray();
             data = new { Items = rows, TotalRecordCount = rows.Length };
+            _answered?.Invoke(id);
         }
         context.Response.ContentType = "application/json";
         await context.Response.OutputStream.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(data));
+    }
+
+    // The loopback listener processes one request at a time. Pause the first
+    // reader in its snapshot callback, leaving the server free for the second
+    // reader. Both HTTP replies of the first reader must be decided first.
+    private async Task Overlap(EngineTrialSession session, Reply earlier, Reply later, Action<bool, string> check)
+    {
+        var published = new TaskCompletionSource<long?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var answered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var seen = new HashSet<string>();
+        _reply = earlier;
+        _answered = id =>
+        {
+            seen.Add(id);
+            if (seen.Contains("watching") && seen.Contains("finished")) answered.TrySetResult();
+        };
+        var home = Task.Run(() => session.ContinueWatching(rows =>
+        {
+            published.TrySetResult(rows.Single(r => r.Item.Id == "watching").Item.UserData?.PositionMs);
+            release.Task.WaitAsync(TimeSpan.FromSeconds(15)).GetAwaiter().GetResult();
+        }));
+        try
+        {
+            await Task.WhenAll(published.Task, answered.Task).WaitAsync(TimeSpan.FromSeconds(5));
+            check(published.Task.Result == (earlier == Reply.Advanced ? 45_000 : 75_000),
+                earlier == Reply.Advanced ? "home starts from the previous position while its refresh is pending"
+                    : "a later failed history request did not suppress the earlier successful home refresh on disk");
+            _reply = later;
+            var result = await session.HistoryEverywhere().WaitAsync(TimeSpan.FromSeconds(5));
+            check(!home.IsCompleted && (later == Reply.Empty ? result is ([], [], []) : result.Missed is ["Snapshot"]),
+                $"the newer history refresh ({later}) completes before the earlier home reader commits");
+        }
+        finally
+        {
+            _answered = null;
+            release.TrySetResult();
+            await home.WaitAsync(TimeSpan.FromSeconds(5));
+        }
     }
 
     public async Task Run(Action<bool, string> check, string directory, string address)
@@ -67,6 +116,8 @@ internal sealed class SnapshotTest
             check(await seed.ContinueWatching() is [{ Item.Id: "watching" }, { Item.Id: "finished" }] &&
                 (await seed.FavoritesEverywhere()).Titles is [{ Copies: [{ Item.Id: "favorite" }] }],
                 "home and favorites read independent lists on the same server");
+            check(await seed.ResumeOf(seed.ServerId!, 16) is [{ Id: "watching" }],
+                "the server detail row excludes completed history");
         }
         _reply = Reply.Unavailable;
         using (var reopened = Open())
@@ -88,11 +139,25 @@ internal sealed class SnapshotTest
             check(h.Missed is ["Snapshot"] && h.Resume is [{ Item.Id: "watching" }] && h.Played is [{ Item.Id: "finished" }] &&
                 f.Missed is ["Snapshot"] && f.Titles is [{ Copies: [{ Item.Id: "favorite" }] }],
                 "a 503 on the only server retains both lists and reports the failure");
+            var early = false;
+            var resumed = await reopened.ResumeOf(reopened.ServerId!, 16, rows => early = rows is [{ Id: "watching" }]);
+            check(early && resumed is [{ Id: "watching", UserData.PositionMs: 45_000 }],
+                "server detail after restart retains its own resume snapshot through a 503");
             _reply = Reply.Empty;
             var cleared = await reopened.HistoryEverywhere();
             var clearedFavorites = await reopened.FavoritesEverywhere();
             check(cleared is ([], [], []) && clearedFavorites is ([], []), "successful empty lists replace both snapshots");
         }
+        using (var first = Open())
+        {
+            var stale = false;
+            _reply = Reply.Full;
+            await first.HistoryEverywhere((r, p) => stale |= r.Count + p.Count > 0);
+            check(!stale, "the previous empty history refresh survives a restart");
+            await Overlap(first, Reply.Advanced, Reply.Unavailable, check);
+        }
+        using (var second = Open())
+            await Overlap(second, Reply.Full, Reply.Empty, check);
         using var session = Open();
         async Task ExpectEmpty(string why)
         {
@@ -101,9 +166,21 @@ internal sealed class SnapshotTest
             var favorites = await session.FavoritesEverywhere(rows => leaked |= rows.Count != 0);
             check(!leaked && home.Count == 0 && favorites is ([], []), why);
         }
-        await ExpectEmpty("restart after an empty refresh cannot resurrect removed titles");
+        await ExpectEmpty("a late home response cannot resurrect cleared history, and empty favorites stay empty after restart");
+        _reply = Reply.Marathon;
+        check(await session.ContinueWatching() is [{ Item.Id: "e1" }, { Item.Id: "finished" }],
+            "forty episodes of one series cannot crowd the next title off the home row");
         _reply = Reply.Full;
         await session.HistoryEverywhere();
+        var firstFavorite = (await session.FavoritesEverywhere()).Titles.Single().Copies.Single().Item;
+        var extra = firstFavorite with { Id = "second", Name = "second" };
+        await session.SetFavorite(session.ServerId!, extra, true);
+        _reply = Reply.Unavailable;
+        check((await session.FavoritesEverywhere()).Titles.Count == 2, "a confirmed new favorite survives a failing refresh");
+        await Task.WhenAll(session.SetFavorite(session.ServerId!, firstFavorite, false), session.SetFavorite(session.ServerId!, extra, false));
+        check(await session.FavoritesEverywhere() is ([], ["Snapshot"]),
+            "removing the last two favorites in parallel leaves a confirmed empty snapshot on a 503");
+        _reply = Reply.Full;
         await session.FavoritesEverywhere();
         session.Settings.EnableParental(12, "1234", blockUnrated: true);
         try { await ExpectEmpty("enabling kids mode never flashes restricted history or favorites from the visible server"); }
