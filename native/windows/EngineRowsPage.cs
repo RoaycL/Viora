@@ -1,7 +1,6 @@
 #if VIORA_ENGINE
 using System;
 using System.Collections.Generic;
-using System.Collections.ObjectModel;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
@@ -112,91 +111,123 @@ internal abstract class EngineRowsPage : Grid
         public virtual FrameworkElement Shown(Control target) => View;
     }
 
-    /// <summary>Cards that fill the width in rows, built only near the screen (lib/ui/widgets/fill_grid.dart).</summary>
+    /// <summary>Fixed-size grid. The total height is arithmetic. Only rows in
+    /// and around the viewport, and one keyboard focus target, need controls.</summary>
     protected sealed class Wall : Line
     {
+        private sealed record Cell(Viewbox View, Button Button, CardPicture? Picture);
         private readonly EngineRowsPage _page;
         private readonly MediaCardShape _shape;
-        private readonly ItemsRepeater _items;
-        private readonly UniformGridLayout _layout = new() { MinRowSpacing = 32, MinColumnSpacing = 24 };
-        // The repeater asks for data, not an index. Give it cheap positions so
-        // realizing a card never scans the entire library to find its ordinal.
-        private sealed record Position(int Index);
-        private ObservableCollection<Position> _positions = [];
+        private readonly Canvas _canvas;
+        private readonly Dictionary<int, Cell> _placed = [];
         private Func<int, MediaCard> _card = null!;
         private Func<int, string> _key = null!;
-        private readonly Dictionary<object, (int Index, CardPicture? Picture)> _placed = [];
-        private double _cell;
-        private int _columns = 1;
+        private double _cell, _stride;
+        private int _columns = 1, _count;
+        private bool _arranging;
 
-        /// <summary>The last rows are near: a page can ask for more.</summary>
-        public Action? NearEnd { get; init; }
-        public int Count => _positions.Count;
-
-        public Wall(EngineRowsPage page, string id, MediaCardShape shape) : base(id, new ItemsRepeater())
+        public Wall(EngineRowsPage page, string id, MediaCardShape shape) : base(id, new Canvas())
         {
-            (_page, _shape, _items) = (page, shape, (ItemsRepeater)View);
-            _items.Layout = _layout;
-            _items.VerticalCacheLength = 0.75;
-            _items.Margin = new Thickness(page.Leading, 0, Right, 0);
-            _items.ItemTemplate = new Factory(this);
-            _items.ItemsSource = _positions;
+            (_page, _shape, _canvas) = (page, shape, (Canvas)View);
+            _canvas.Margin = new Thickness(page.Leading, 0, Right, 0);
+            _canvas.Loaded += (_, _) => UpdateVisible();
         }
 
-        /// <summary>Shows these cards; the ones that only go on after those there are added.</summary>
-        public void Show(IReadOnlyList<MediaCard> cards)
-        {
-            var same = Count > 0 && cards.Count >= Count;
-            for (var i = 0; same && i < Count; i++)
-            {
-                var c = _card(i);
-                var next = cards[i];
-                same = c.Key == next.Key && c.Subtitle == next.Subtitle && c.Title == next.Title &&
-                    c.Caption == next.Caption && c.Progress == next.Progress && c.Resources == next.Resources;
-            }
-            if (same)
-            {
-                _card = i => cards[i];
-                _key = i => cards[i].Key;
-                while (Count < cards.Count) _positions.Add(new Position(Count));
-                return;
-            }
+        public void Show(IReadOnlyList<MediaCard> cards) =>
             Show(cards.Count, i => cards[i], i => cards[i].Key);
-        }
 
         public void Show(int count, Func<int, MediaCard> card, Func<int, string> key)
         {
-            var focused = _page.XamlRoot is { } root && FocusManager.GetFocusedElement(root) is Control at && Find(at) >= 0 ? at.FocusState : FocusState.Unfocused;
-            _items.ItemsSource = null;
-            (_card, _key) = (card, key);
-            if (Count != count)
-                _positions = new(Enumerable.Range(0, count).Select(i => new Position(i)));
-            _items.ItemsSource = _positions;
-            if (focused != FocusState.Unfocused) Entry()?.Focus(focused);
+            var focused = _placed.Values.FirstOrDefault(c => c.Button.FocusState != FocusState.Unfocused);
+            var state = focused?.Button.FocusState ?? FocusState.Unfocused;
+            ReleasePictures();
+            _placed.Clear();
+            _canvas.Children.Clear();
+            (_count, _card, _key) = (count, card, key);
+            Resize();
+            if (state != FocusState.Unfocused && _canvas.IsLoaded) Entry()?.Focus(state);
         }
 
         public void Fit(double width)
         {
-            var (card, extent) = (EngineRowsPage.Size(_shape).Width, EngineRowsPage.Size(_shape).Extent);
+            var (card, _, _, _, extent) = EngineRowsPage.Size(_shape);
             var room = Math.Max(card, width - _page.Leading - Right);
             var columns = Math.Max(1, (int)((room + 24) / (card + 24)));
             while ((room - 24 * (columns - 1)) / columns > card * 1.3) columns++;
-            var cell = Math.Floor((room - 24 * (columns - 1)) / columns * 10) / 10 - .1;
+            var cell = (room - 24 * (columns - 1)) / columns;
             if (columns == _columns && Math.Abs(cell - _cell) < .2) return;
-            (_columns, _cell) = (columns, cell);
-            _layout.MaximumRowsOrColumns = columns;
-            (_layout.MinItemWidth, _layout.MinItemHeight) = (cell, extent * cell / card);
-            _items.ItemsSource = null;
-            _items.ItemsSource = _positions;
+            (_columns, _cell, _stride) = (columns, cell, extent * cell / card + 32);
+            foreach (var (i, slot) in _placed) Position(i, slot.View);
+            Resize();
         }
 
-        public override int Find(object at) => _placed.TryGetValue(at, out var slot) ? slot.Index : -1;
-        public override void ReleasePictures() => ShowPictures(false);
-        public void ShowPictures(bool visible)
+        private void Resize()
         {
-            foreach (var slot in _placed.Values) slot.Picture?.Show(visible);
+            _canvas.Height = Math.Max(0, ((_count + _columns - 1) / _columns) * _stride - 32);
+            UpdateVisible();
         }
-        public override string? KeyAt(int stop) => stop >= 0 && stop < Count ? _key(stop) : null;
+
+        private void Position(int i, Viewbox view)
+        {
+            view.Width = _cell;
+            view.Height = _stride - 32;
+            Canvas.SetLeft(view, (i % _columns) * (_cell + 24));
+            Canvas.SetTop(view, (i / _columns) * _stride);
+        }
+
+        public void UpdateVisible()
+        {
+            if (_arranging || _stride <= 0 || !_page._artVisible || !_canvas.IsLoaded ||
+                _canvas.XamlRoot is not { } root || !ReferenceEquals(root, _page.Column.XamlRoot)) return;
+            var height = _page._design.Height;
+            if (!double.IsFinite(height)) return;
+            var offset = _page.Scroll.VerticalOffset - _canvas.TransformToVisual(_page.Column).TransformPoint(new Point(0, 0)).Y;
+            // A scrollbar jump skips the intervening rows entirely.
+            var first = Math.Max(0, (int)Math.Floor(offset / _stride) - 1) * _columns;
+            var end = Math.Min(_count, ((int)Math.Ceiling((offset + height) / _stride) + 1) * _columns);
+            _arranging = true;
+            try
+            {
+                foreach (var (index, slot) in _placed.ToArray())
+                {
+                    if (index >= first && index < end) continue;
+                    slot.Picture?.Show(false);
+                    // Removing the focused button would move focus into the navigation rail.
+                    if (slot.Button.FocusState != FocusState.Unfocused) continue;
+                    _placed.Remove(index);
+                    _canvas.Children.Remove(slot.View);
+                }
+                for (var i = first; i < end; i++) Get(i).Picture?.Show(true);
+            }
+            finally { _arranging = false; }
+        }
+
+        private Cell Get(int index)
+        {
+            if (_placed.TryGetValue(index, out var current)) return current;
+            var (slot, target, picture) = _page.Card(_card(index), _shape);
+            slot.Height = EngineRowsPage.Size(_shape).Extent;
+            var view = new Viewbox { Child = slot };
+            Position(index, view);
+            var cell = _placed[index] = new Cell(view, target, picture);
+            _page.Follow(this, _key(index), target);
+            _canvas.Children.Add(view);
+            return cell;
+        }
+
+        public override int Find(object at)
+        {
+            foreach (var (index, cell) in _placed)
+                if (ReferenceEquals(cell.Button, at)) return index;
+            return -1;
+        }
+
+        public override void ReleasePictures()
+        {
+            foreach (var cell in _placed.Values) cell.Picture?.Show(false);
+        }
+
+        public override string? KeyAt(int stop) => stop >= 0 && stop < _count ? _key(stop) : null;
 
         public override Control? Next(int stop, VirtualKey key)
         {
@@ -205,8 +236,7 @@ internal abstract class EngineRowsPage : Grid
                 VirtualKey.Left => stop % _columns == 0 ? -1 : stop - 1,
                 VirtualKey.Right => stop % _columns == _columns - 1 ? -1 : stop + 1,
                 VirtualKey.Up => stop - _columns,
-                // The last row may be short.
-                _ => stop / _columns == (Count - 1) / _columns ? -1 : Math.Min(stop + _columns, Count - 1),
+                _ => stop / _columns == (_count - 1) / _columns ? -1 : Math.Min(stop + _columns, _count - 1),
             };
             return At(to);
         }
@@ -214,7 +244,7 @@ internal abstract class EngineRowsPage : Grid
         public override Control? Entry()
         {
             if (Remembered is { } key)
-                for (var i = 0; i < Count; i++)
+                for (var i = 0; i < _count; i++)
                     if (_key(i) == key) return At(i);
             return At(0);
         }
@@ -223,44 +253,10 @@ internal abstract class EngineRowsPage : Grid
 
         private Button? At(int index)
         {
-            if (index < 0 || index >= Count || _cell <= 0 || !_items.IsLoaded || _items.XamlRoot is null ||
-                _items.ItemsSourceView is not { } source || index >= source.Count) return null;
-            try
-            {
-                var slot = (FrameworkElement)_items.GetOrCreateElement(index);
-                slot.UpdateLayout();
-                return slot.Tag is Button button && Find(button) == index ? button : null;
-            }
-            catch (Exception e) when (e.HResult == unchecked((int)0x80070490))
-            {
-                // A repeater re-layout can recycle the requested element during focus transfer.
-                EngineTrial.AppLog.Fault("Wall.Focus", e);
-                return null;
-            }
-        }
-
-        private sealed class Factory(Wall wall) : IElementFactory
-        {
-            public UIElement GetElement(ElementFactoryGetArgs args)
-            {
-                var index = ((Position)args.Data).Index;
-                var card = wall._card(index);
-                var (slot, target, load) = wall._page.Card(card, wall._shape);
-                slot.Height = EngineRowsPage.Size(wall._shape).Extent;
-                var view = new Viewbox { Width = wall._cell, Child = slot, Tag = target, VerticalAlignment = VerticalAlignment.Top };
-                wall._placed[target] = (index, load);
-                wall._page.Follow(wall, wall._key(index), target);
-                load?.Show(wall._page._artVisible);
-                if (wall.NearEnd is not null && index >= wall.Count - wall._columns * 2)
-                    wall._page.DispatcherQueue.TryEnqueue(() => { if (wall._items.IsLoaded) wall.NearEnd(); });
-                return view;
-            }
-
-            public void RecycleElement(ElementFactoryRecycleArgs args)
-            {
-                if (args.Element is FrameworkElement { Tag: { } target } && wall._placed.Remove(target, out var slot))
-                    slot.Picture?.Show(false);
-            }
+            if (index < 0 || index >= _count || _cell <= 0 || !_canvas.IsLoaded || !_page._artVisible) return null;
+            var slot = Get(index);
+            if (!slot.Button.IsLoaded) slot.View.UpdateLayout();
+            return slot.Button;
         }
     }
 
@@ -293,9 +289,18 @@ internal abstract class EngineRowsPage : Grid
         };
         _design.Children.Add(Scroll);
         SizeChanged += (_, _) => Resize();
-        Loaded += (_, _) => { Resize(); ShowArt(Visibility == Visibility.Visible); };
-        Unloaded += (_, _) => ShowArt(false);
-        RegisterPropertyChangedCallback(VisibilityProperty, (_, _) => ShowArt(IsLoaded && Visibility == Visibility.Visible));
+        long visibilityToken = 0;
+        Loaded += (_, _) =>
+        {
+            visibilityToken = RegisterPropertyChangedCallback(VisibilityProperty, (_, _) => ShowArt(IsLoaded && Visibility == Visibility.Visible));
+            Resize();
+            ShowArt(Visibility == Visibility.Visible);
+        };
+        Unloaded += (_, _) =>
+        {
+            UnregisterPropertyChangedCallback(VisibilityProperty, visibilityToken);
+            ShowArt(false);
+        };
         Column.SizeChanged += (_, _) => LoadVisible();
         // The page scrolls itself (Reveal); a button that takes the focus while the page fills must not pull it down.
         Column.BringIntoViewRequested += (_, e) => e.Handled = true;
@@ -565,7 +570,6 @@ internal abstract class EngineRowsPage : Grid
             return;
         }
         if (_backdropArt is not null) Paint(_backdropArt);
-        foreach (var wall in Walls) wall.ShowPictures(true);
         LoadVisible();
     }
 
@@ -576,6 +580,7 @@ internal abstract class EngineRowsPage : Grid
         if (double.IsNaN(height) || !_artVisible) return;
         foreach (var line in _lines)
         {
+            if (line is Wall wall) { wall.UpdateVisible(); continue; }
             if (line.Pitch <= 0 || line.Loads.Count == 0 || line.View.XamlRoot is not { } root ||
                 !ReferenceEquals(root, Column.XamlRoot)) continue;
             var top = line.View.TransformToVisual(Column).TransformPoint(new Point(0, 0)).Y - Scroll.VerticalOffset;

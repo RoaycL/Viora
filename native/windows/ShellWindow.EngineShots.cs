@@ -21,7 +21,7 @@ namespace Viora.WinUI;
 // demo server (user "demo", no password) when nothing is saved. Then the window closes.
 internal sealed partial class ShellWindow
 {
-    // Exercise the real repeater, file decoder, navigation and recycle callbacks
+    // Exercise the real grid, file decoder, navigation and release callbacks
     // without depending on the demo server having a large collection.
     private sealed class ShotWall : EngineListPage
     {
@@ -42,17 +42,22 @@ internal sealed partial class ShellWindow
 
     private async Task VerifyWallLifetime(Action<string> note)
     {
+        var pages = new System.Collections.Generic.List<WeakReference>();
         for (var round = 1; round <= 6; round++)
         {
             SelectPage(ShellPage.Library);
             await Task.Delay(200);
             var grid = new ShotWall();
+            pages.Add(new WeakReference(grid));
             Go(grid, deeper: true);
             for (var wait = 0; wait < 30 && CardPicture.Decoded < 1; wait++) await Task.Delay(100);
             var decoded = CardPicture.Decoded;
+            if (!grid.FocusFirst(FocusState.Keyboard) || !grid.Navigate(Windows.System.VirtualKey.Right) ||
+                FocusManager.GetFocusedElement(_root.XamlRoot) is not Button next || AutomationProperties.GetName(next) != "Test 1")
+                throw new InvalidOperationException("Grid keyboard navigation failed");
             grid.Jump();
             await Task.Delay(450);
-            if (decoded < 1 || grid.Furthest < 50000 || grid.Built >= 2000)
+            if (decoded < 1 || grid.Furthest < 50000 || grid.Built >= 200)
                 throw new InvalidOperationException($"Failed to virtualize 105733 titles: built {grid.Built}, last {grid.Furthest}, decoded {decoded}");
             SelectPage(ShellPage.Settings);
             await Task.Delay(350);
@@ -61,6 +66,15 @@ internal sealed partial class ShellWindow
             note($"wall: round={round} built={grid.Built} last={grid.Furthest} decoded={decoded} activeAfter={CardPicture.Active} bytesAfter={CardPicture.Bytes} managed={GC.GetTotalMemory(false)} private={process.PrivateMemorySize64} handles={process.HandleCount} threads={process.Threads.Count}");
             if (CardPicture.Active != 0 || CardPicture.Decoded != 0 || CardPicture.Bytes != 0)
                 throw new InvalidOperationException("Unloaded wall still holds artwork");
+            grid = null!;
+            if (round % 3 != 0) continue;
+            // Diagnostics only. Let the dispatch queue drain while COM finalizers run.
+            await Task.Run(() => { GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect(); });
+            await Task.Delay(700);
+            process.Refresh();
+            var retained = pages.Count(p => p.IsAlive);
+            note($"collected: round={round} livePages={retained} managed={GC.GetTotalMemory(false)} private={process.PrivateMemorySize64} handles={process.HandleCount} threads={process.Threads.Count}");
+            if (retained > 1) throw new InvalidOperationException("Unloaded library pages are still rooted");
         }
     }
 

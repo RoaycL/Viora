@@ -115,8 +115,10 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         void Rotate(DispatcherQueueTimer sender, object args) { if (CanRotate) SwitchTo(_index + 1); }
         void Rest(DispatcherQueueTimer sender, object args) { if (IsLoaded && Visibility == Visibility.Visible) _resting?.Invoke(); }
         void Settle(DispatcherQueueTimer sender, object args) { if (IsLoaded && _wanted is { } feature) _ = Present(feature); }
+        long visibilityToken = 0;
         Loaded += (_, _) =>
         {
+            visibilityToken = RegisterPropertyChangedCallback(VisibilityProperty, (_, _) => Arm());
             _rotate.Tick += Rotate;
             _rest.Tick += Rest;
             _settle.Tick += Settle;
@@ -124,6 +126,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         };
         Unloaded += (_, _) =>
         {
+            UnregisterPropertyChangedCallback(VisibilityProperty, visibilityToken);
             _rotate.Stop();
             _settle.Stop();
             _rest.Stop();
@@ -134,7 +137,6 @@ internal sealed class EngineHomeSurface : EngineRowsPage
             _wanted = null;
             _generation++;
         };
-        RegisterPropertyChangedCallback(VisibilityProperty, (_, _) => Arm());
     }
 
     /// <summary>A soft light behind the page while it has no picture (the stable app's resting background).</summary>

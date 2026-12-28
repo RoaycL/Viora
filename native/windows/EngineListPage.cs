@@ -60,9 +60,9 @@ internal abstract class EngineListPage : EngineRowsPage
         Order(_order.ToArray());
     }
 
-    protected Wall NewWall(StackPanel place, string id, MediaCardShape shape, Action? nearEnd = null)
+    protected Wall NewWall(StackPanel place, string id, MediaCardShape shape)
     {
-        var wall = new Wall(this, id, shape) { NearEnd = nearEnd };
+        var wall = new Wall(this, id, shape);
         if (_width > 0) wall.Fit(_width);
         Set(place, wall);
         return wall;
