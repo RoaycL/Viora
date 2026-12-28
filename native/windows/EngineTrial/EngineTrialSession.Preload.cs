@@ -5,7 +5,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Threading;
@@ -18,29 +18,40 @@ internal sealed partial class EngineTrialSession
 {
     private const long LeastWarm = 256 * 1024, WarmResumeMs = 30_000;
     private static readonly TimeSpan WarmAgain = TimeSpan.FromMinutes(5), WarmTimeout = TimeSpan.FromSeconds(60);
-    private static readonly HttpClient WarmHttp = new(new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(10) }) { Timeout = Timeout.InfiniteTimeSpan };
+    private static readonly HttpClient WarmHttp = new(new SocketsHttpHandler
+    {
+        ConnectTimeout = TimeSpan.FromSeconds(10),
+        MaxResponseDrainSize = 0, // Never read more of a 200 reply just to reuse its connection.
+    }) { Timeout = Timeout.InfiniteTimeSpan };
     private readonly ConcurrentDictionary<string, DateTime> _warmed = new();
 
     /// <summary>Reads a little of <paramref name="o"/>, at most once in five minutes. Fails silently: playing then just starts as usual.</summary>
     public async Task Preload(PlayerSource o, long atMs, CancellationToken cancel = default)
     {
+        if (cancel.IsCancellationRequested) return;
         var options = Options;
         if (!options.Preload || AccountOf(o.ServerId) is not { } account) return;
         var key = o.VersionKey;
         var now = DateTime.UtcNow;
-        if (_warmed.TryGetValue(key, out var last) && now - last < WarmAgain) return;
-        _warmed[key] = now;
+        foreach (var pair in _warmed)
+            if (now - pair.Value >= WarmAgain) _warmed.TryRemove(pair);
+        if (!_warmed.TryAdd(key, now)) return;
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         stop.CancelAfter(WarmTimeout);
         try
         {
-            var request = ForPlayback(o.ServerId, await account.StreamRequest(o.Source, null));
-            await Task.WhenAll(WarmSpots((long)options.WarmMb << 20, o.Source.Size, o.Source.RuntimeMs, atMs).Select(s => Read(request, s.From, s.Count, stop.Token)));
+            var stream = await account.StreamRequest(o.Source, null).WaitAsync(stop.Token);
+            stop.Token.ThrowIfCancellationRequested();
+            if (!ReferenceEquals(account, AccountOf(o.ServerId))) throw new OperationCanceledException();
+            var request = ForPlayback(o.ServerId, stream);
+            var spots = WarmSpots((long)options.WarmMb << 20, o.Source.Size, o.Source.RuntimeMs, atMs);
+            await ReadWarmSpots(request, spots, o.Source.Size, stop.Token).ConfigureAwait(false);
         }
         catch (Exception e) when (e is EngineException or HttpRequestException or IOException or OperationCanceledException or InvalidOperationException or FormatException)
         {
-            _warmed.TryRemove(key, out _);
-            AppLog.Write($"preload: {e.GetType().Name}");
+            _warmed.TryRemove(new KeyValuePair<string, DateTime>(key, now));
+            if (!cancel.IsCancellationRequested)
+                AppLog.Write($"operation=preload outcome=failed errorCode={e.GetType().Name}");
         }
     }
 
@@ -48,30 +59,65 @@ internal sealed partial class EngineTrialSession
     internal static List<(long From, long Count)> WarmSpots(long bytes, long? size, long? lengthMs, long atMs)
     {
         long part = Math.Max(bytes * 4 / 10, LeastWarm), tail = Math.Max(bytes * 2 / 10, LeastWarm);
-        var resume = atMs > WarmResumeMs && lengthMs is > 0;
+        var resume = atMs > WarmResumeMs && lengthMs is > 0 && atMs < lengthMs;
         var head = resume ? part : part * 2;
-        List<(long, long)> spots = [(0, head)];
+        List<(long, long)> spots = [(0, size is > 0 ? Math.Min(size.Value, head) : head)];
         if (size is not { } whole || whole <= head * 4) return spots;
         spots.Add((whole - tail, tail));
-        if (resume) spots.Add((Math.Clamp((long)(whole * ((double)atMs / lengthMs!.Value)), 0, whole - part), part));
+        if (resume) spots.Add((Math.Min((long)((Int128)whole * atMs / lengthMs!.Value), whole - part), part));
         return spots;
     }
 
-    private static async Task Read(PlaybackRequest request, long from, long count, CancellationToken stop)
+    private static long PartialLength(HttpResponseMessage response, long from, long count, long? size)
     {
-        using var message = new HttpRequestMessage(HttpMethod.Get, request.Url);
-        foreach (var h in request.Headers) message.Headers.TryAddWithoutValidation(h.Name, h.Value);
-        message.Headers.Range = new RangeHeaderValue(from, from + count - 1);
-        using var answer = await WarmHttp.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, stop);
-        answer.EnsureSuccessStatusCode();
-        // A server that ignores ranges sends the whole film: only as much as was asked for is taken.
-        await using var body = await answer.Content.ReadAsStreamAsync(stop);
+        var headers = response.Content.Headers;
+        if (response.StatusCode != HttpStatusCode.PartialContent ||
+            !headers.NonValidated.TryGetValues("Content-Range", out var raw) || raw.Count != 1 ||
+            headers.ContentRange is not { } range || !range.Unit.Equals("bytes", StringComparison.OrdinalIgnoreCase) ||
+            range.From != from || size is > 0 && range.Length is long total && total != size)
+            throw new HttpRequestException("Invalid preload range");
+        // An unknown-size clip may end before the requested last byte.
+        var expected = range.Length is long whole ? Math.Min(count, whole - from) : count;
+        if (expected <= 0 || range.To != from + expected - 1 || headers.ContentLength is long bytes && bytes != expected)
+            throw new HttpRequestException("Invalid preload length");
+        return expected;
+    }
+
+    private static async Task ReadWarmSpots(PlaybackRequest request, List<(long From, long Count)> spots, long? size, CancellationToken stop)
+    {
         var buffer = new byte[64 * 1024];
-        for (var left = count; left > 0;)
+        // Read the head first. A server ignoring Range would otherwise stream the beginning
+        // three times. One request at a time also leaves bandwidth for the playing title.
+        foreach (var (from, count) in spots)
         {
-            var got = await body.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, left)), stop);
-            if (got == 0) break;
-            left -= got;
+            stop.ThrowIfCancellationRequested();
+            using var message = new HttpRequestMessage(HttpMethod.Get, request.Url);
+            foreach (var h in request.Headers) message.Headers.TryAddWithoutValidation(h.Name, h.Value);
+            var end = from + count - 1;
+            message.Headers.Range = new RangeHeaderValue(from, end);
+            using var answer = await WarmHttp.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, stop).ConfigureAwait(false);
+            answer.EnsureSuccessStatusCode();
+            var headers = answer.Content.Headers;
+            var headOnly = answer.StatusCode == HttpStatusCode.OK && from == 0;
+            var left = headOnly ? Math.Min(headers.ContentLength ?? count, count) : PartialLength(answer, from, count, size);
+            if (left == 0 || headOnly && size is > 0 && left < count) throw new EndOfStreamException();
+
+            await using var body = await answer.Content.ReadAsStreamAsync(stop).ConfigureAwait(false);
+            while (left > 0)
+            {
+                var got = await body.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, left)), stop).ConfigureAwait(false);
+                if (got == 0)
+                {
+                    if (headOnly && (size is null or <= 0) && headers.ContentLength is null && left < count) break;
+                    throw new EndOfStreamException();
+                }
+                left -= got;
+            }
+            if (headOnly)
+            {
+                if (spots.Count > 1) AppLog.Write("operation=preload outcome=headOnly reason=rangeIgnored");
+                return;
+            }
         }
     }
 }

@@ -133,6 +133,31 @@ pub struct ResumeCopy {
     pub item_id: String,
     pub remote: Option<UserData>,
     pub selected: bool,
+    /// Duration of the file, falling back to the server item's duration.
+    pub runtime_ms: Option<i64>,
+}
+
+/// A different cut can share a title and episode number. Allow small differences
+/// in credits (5% of the shorter cut, at most two minutes). Servers that omit
+/// duration still get bookmark sharing, bounded by any duration we do know.
+#[uniffi::export]
+pub fn compatible_resume(
+    position_ms: i64,
+    from_runtime_ms: Option<i64>,
+    to_runtime_ms: Option<i64>,
+) -> bool {
+    if viora_core::emby_report_ticks(position_ms).is_none() {
+        return false;
+    }
+    let from = from_runtime_ms.filter(|&ms| ms > 0);
+    let to = to_runtime_ms.filter(|&ms| ms > 0);
+    if from.is_some_and(|ms| position_ms >= ms) || to.is_some_and(|ms| position_ms >= ms) {
+        return false;
+    }
+    match (from, to) {
+        (Some(a), Some(b)) => (a - b).abs() <= (a.min(b) / 20).min(120_000),
+        _ => true,
+    }
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -192,21 +217,24 @@ impl Store {
             .map(|p| p.0)
     }
 
-    /// Across versions use the freshest known viewing, then the selected copy, then the furthest.
+    /// Among compatible versions use the freshest viewing, then the selected
+    /// copy, then the furthest. An empty, undated item is not a completed play.
     pub fn resume_across(&self, copies: Vec<ResumeCopy>) -> Result<i64, Error> {
-        let (mut latest, mut own, mut furthest) = (None, None, 0);
+        let target = copies
+            .iter()
+            .find(|c| c.selected)
+            .and_then(|c| c.runtime_ms);
+        let mut best = (0, false, 0);
         for copy in copies {
-            let (position, at) =
+            let (position, at, recorded_runtime) =
                 self.resume_point(&copy.account_scope, &copy.item_id, copy.remote.as_ref())?;
-            if at > 0 && latest.is_none_or(|(time, _)| at > time) {
-                latest = Some((at, position));
+            if !compatible_resume(position, recorded_runtime.or(copy.runtime_ms), target) {
+                continue;
             }
-            if copy.selected && position > 0 {
-                own = Some(position);
-            }
-            furthest = furthest.max(position);
+            let watched = at > 0 || position > 0 || copy.remote.is_some_and(|r| r.played);
+            best = best.max((at.max(0), copy.selected && watched, position));
         }
-        Ok(latest.map(|(_, p)| p).or(own).unwrap_or(furthest))
+        Ok(best.2)
     }
 
     /// Retry durable stops for this authenticated account after connection or restart.
@@ -458,7 +486,7 @@ impl Store {
         account_scope: &str,
         item_id: &str,
         remote: Option<&UserData>,
-    ) -> Result<(i64, i64), Error> {
+    ) -> Result<(i64, i64, Option<i64>), Error> {
         required("account_scope", account_scope)?;
         required("item_id", item_id)?;
         // A history row may only have a timestamp, especially after an import.
@@ -466,9 +494,9 @@ impl Store {
         let local = self
             .conn()
             .query_row(
-                "SELECT CASE WHEN ended THEN 0 ELSE position_ms END, at_ms, 1 FROM pending_reports
+                "SELECT CASE WHEN ended THEN 0 ELSE position_ms END, at_ms, 1, duration_ms FROM pending_reports
              WHERE account=?1 AND item_id=?2
-             UNION ALL SELECT resume_ms, played_at_ms, 0 FROM play_history
+             UNION ALL SELECT resume_ms, played_at_ms, 0, NULL FROM play_history
              WHERE account=?1 AND item_id=?2 LIMIT 1",
                 params![account_scope, item_id],
                 |r| {
@@ -476,6 +504,7 @@ impl Store {
                         r.get::<_, Option<i64>>(0)?,
                         r.get::<_, i64>(1)?,
                         r.get::<_, bool>(2)?,
+                        r.get::<_, Option<i64>>(3)?.filter(|&ms| ms > 0),
                     ))
                 },
             )
@@ -484,7 +513,7 @@ impl Store {
         let remote_ms = remote
             .filter(|r| !r.played)
             .map_or(0, |r| r.position_ms.max(0));
-        if let Some((Some(ms), at, pending)) = local {
+        if let Some((Some(ms), at, pending, runtime)) = local {
             let prefer = match remote.and_then(|r| r.last_played_ms) {
                 Some(time) => time <= at,
                 // Servers without a last-played time can return an empty
@@ -497,16 +526,16 @@ impl Store {
             };
             if prefer {
                 valid_position(ms)?;
-                return Ok((ms, at));
+                return Ok((ms, at, runtime));
             }
         }
         valid_position(remote_ms)?;
         let time = match remote.and_then(|r| r.last_played_ms) {
             Some(at) => at,
-            None if remote_ms > 0 => local.map_or(0, |(_, at, _)| at),
+            None if remote_ms > 0 => local.map_or(0, |(_, at, _, _)| at),
             _ => 0,
         };
-        Ok((remote_ms, time))
+        Ok((remote_ms, time, None))
     }
 
     fn ack(&self, scope: &str, item: &str, revision: &str, superseded: bool) -> Result<(), Error> {

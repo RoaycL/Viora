@@ -99,6 +99,9 @@ import uniffi.viora_engine.danmakuTarget
 internal fun ServerAccount.retainForCall(): ServerAccount =
     callWithHandle(FfiConverterTypeServerAccount::lift)
 
+internal val PlayerSource.resumeRuntimeMs: Long?
+    get() = source.runtimeMs?.takeIf { it > 0 } ?: item.runtimeMs
+
 /**
  * The TV app's media-server side, on the Rust engine: sign in, browse, play, sync.
  *
@@ -734,12 +737,14 @@ internal class EngineBrowser(
     )
 
     internal fun resumePosition(o: PlayerSource): Long =
-        store.resumePosition(o.accountScope, o.item.id, o.item.userData)
+        store.resumeAcross(listOf(ResumeCopy(o.accountScope, o.item.id, o.item.userData, true, o.resumeRuntimeMs)))
 
     /** Versions of one server item share a bookmark. Let the engine compare the copies. */
     internal fun resumeAcross(options: List<PlayerSource>, chosen: PlayerSource?): Long =
         store.resumeAcross(options.distinctBy { it.accountScope to it.item.id }.map {
-            ResumeCopy(it.accountScope, it.item.id, it.item.userData, it.sameItem(chosen))
+            val selected = chosen?.takeIf(it::sameItem)
+            val version = selected ?: it
+            ResumeCopy(it.accountScope, it.item.id, version.item.userData, selected != null, version.resumeRuntimeMs)
         })
 
     /** Opens one version for playback. Every server's file starts where [startMs] says, else at its own place. */
@@ -762,7 +767,7 @@ internal class EngineBrowser(
             title = PlayerRules.title(chosen.item),
             url = request.url,
             headers = request.headers.associate { it.name to it.value },
-            startMs = startMs ?: resumePosition(chosen),
+            startMs = startMs ?: resumePosition(chosen.copy(source = source)),
             source = source,
             playSessionId = info.playSessionId,
             subtitles = subtitles,

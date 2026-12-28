@@ -119,9 +119,11 @@ internal sealed partial class ShellWindow
 
     private void ClearEnginePage(bool keepBack = false)
     {
+        _homeWarm?.Cancel();
         if (!keepBack) { _engineBack.Clear(); _enginePageGeneration++; ClearLayers(); }
         if (_enginePage is null) return;
         if (_enginePage is SettingsPage settings) settings.Leave();
+        if (!keepBack && _enginePage is SearchPage) Engine.ResetSearch();
         _root.Children.Remove(_enginePage);
         _enginePage = null;
         if (_engineHome is { } home)

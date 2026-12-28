@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Input;
@@ -98,6 +99,9 @@ internal sealed partial class MpvPlayerPage : Grid
     private ServerStream? _stream;
     private PlayerContext? _context;
     private bool _transcoded, _closed, _switching, _finished;
+    private TaskCompletionSource<bool>? _openingMedia;
+    private bool _candidateLoaded;
+    private int? _deferredError;
     private double _positionS, _durationS, _cacheS, _rate = 1;
     private bool _paused, _buffering, _loaded, _clockReady;
     private double? _pendingSeek;
@@ -357,39 +361,50 @@ internal sealed partial class MpvPlayerPage : Grid
     // ---- opening ----
 
     /// <summary>Plays <paramref name="stream"/>: a new title, another version, or the same one transcoded.</summary>
-    public async void Open(ServerStream stream, bool transcoded = false)
+    public async void Open(ServerStream stream, bool transcoded = false, bool paused = false)
     {
         if (!ReferenceEquals(_stream?.Recorder, stream.Recorder)) StopReporting(ended: false);
+        try
+        {
+            Adopt(stream, transcoded);
+            await EnsurePlayer();
+            if (_closed || !ReferenceEquals(_stream, stream) || _mpv is null) return;
+            LoadMedia(_mpv, stream, paused);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            if (_closed || !ReferenceEquals(_stream, stream)) return;
+            AppLog.Fault("Player.Open", e);
+            Fail("播放器未能打开视频：" + EngineTrialSession.Describe(e));
+        }
+    }
+
+    private void Adopt(ServerStream stream, bool transcoded)
+    {
+        CancelPreload();
+        var newViewing = !ReferenceEquals(_stream?.Recorder, stream.Recorder);
         _stream = stream;
         _transcoded = transcoded;
-        _loaded = _clockReady = _switching = _finished = false;
+        _loaded = _clockReady = _finished = _buffering = false;
         _defaultSubtitle = null;
         _pendingSeek = null;
         _error.Visibility = Visibility.Collapsed;
         _title.Text = stream.Title;
-        if (!transcoded) Reset(stream);
+        if (newViewing) Reset(stream);
         ShowOsd();
         _tick.Start();
         _report.Start();
-        try
-        {
-            await EnsurePlayer();
-        }
-        catch (Exception e)
-        {
-            if (_closed || !ReferenceEquals(_stream, stream)) return;
-            MpvTrace.Write($"start failed: {e.GetType().Name} {e.Message}");
-            Fail("mpv 播放器没能启动：" + e.Message);
-            return;
-        }
-        if (_closed || !ReferenceEquals(_stream, stream) || _mpv is null) return;
-        MpvTrace.Write("loading");
-        Buffer(_mpv);
-        // As they are when it starts: the system's proxy may have come or gone since.
-        if (_engine.Local(SystemProxy.Key)) SystemProxy.Apply(true);
-        _mpv.Set("http-proxy", SystemProxy.ForPlayer(stream.Url));
-        _mpv.Load(stream.Url.AbsoluteUri, _context?.UserAgent is { Length: > 0 } agent ? new Dictionary<string, string> { ["User-Agent"] = agent } : null, stream.StartMs, stream.Subtitles.Select(u => u.IsFile ? u.LocalPath : u.AbsoluteUri));
         _danmaku.Clock = () => _mpv is null || !_loaded ? null : (long)(_positionS * 1000);
+    }
+
+    private void LoadMedia(MpvPlayer mpv, ServerStream stream, bool paused)
+    {
+        MpvTrace.Write("loading");
+        Buffer(mpv);
+        if (_engine.Local(SystemProxy.Key)) SystemProxy.Apply(true);
+        mpv.Set("http-proxy", SystemProxy.ForPlayer(stream.Url));
+        mpv.Load(stream.Url.AbsoluteUri, stream.Context?.UserAgent is { Length: > 0 } agent ? new Dictionary<string, string> { ["User-Agent"] = agent } : null,
+            stream.StartMs, stream.Subtitles.Select(u => u.IsFile ? u.LocalPath : u.AbsoluteUri), paused);
     }
 
     private void Buffer(MpvPlayer mpv)
@@ -542,7 +557,7 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private async Task EnsurePlayer()
     {
-        if (_mpv is not null && _renderer is not null) return;
+        if (_renderer is { } existing) { await existing.Ready; return; }
         // The page may have been added a moment ago: the picture needs its size.
         if (!IsLoaded)
         {
@@ -553,20 +568,25 @@ internal sealed partial class MpvPlayerPage : Grid
             Loaded -= OnLoaded;
         }
         if (_closed || _mpv is not null) return;
-        var mpv = new MpvPlayer("Viora");
-        var renderer = new MpvRenderer(mpv.Handle, Math.Max(16, (int)(_video.ActualWidth * _video.CompositionScaleX)),
-            Math.Max(16, (int)(_video.ActualHeight * _video.CompositionScaleY)));
-        _mpv = mpv;
-        _renderer = renderer;
-        SetSwapChain(_video, renderer.SwapChain.NativePointer);
-        MpvTrace.Write("swap chain on the panel");
-        ResizeVideo();
-        Hook(mpv);
-        mpv.Set("hwdec", _prefs.HardwareDecoding ? "auto-safe" : "no");
-        mpv.Set("audio-delay", Number(_prefs.AudioDelayMs / 1000.0));
-        ApplyVolume();
-        StyleSubtitles();
-        await renderer.Ready;
+        var mpv = _mpv = new MpvPlayer("Viora");
+        try
+        {
+            var renderer = _renderer = new MpvRenderer(mpv.Handle, Math.Max(16, (int)(_video.ActualWidth * _video.CompositionScaleX)),
+                Math.Max(16, (int)(_video.ActualHeight * _video.CompositionScaleY)));
+            SetSwapChain(_video, renderer.SwapChain.NativePointer);
+            ResizeVideo();
+            Hook(mpv);
+            mpv.Set("hwdec", _prefs.HardwareDecoding ? "auto-safe" : "no");
+            mpv.Set("audio-delay", Number(_prefs.AudioDelayMs / 1000.0));
+            ApplyVolume();
+            StyleSubtitles();
+            await renderer.Ready;
+        }
+        catch
+        {
+            if (ReferenceEquals(_mpv, mpv)) ReleasePlayer(clear: false);
+            throw;
+        }
     }
 
     private static string Number(double v) => v.ToString("0.###", CultureInfo.InvariantCulture);
@@ -576,19 +596,38 @@ internal sealed partial class MpvPlayerPage : Grid
         void Ui(Action a)
         {
             var stream = _stream;
+            var opening = _openingMedia;
             DispatcherQueue.TryEnqueue(() =>
             {
-                if (!_closed && !_switching && ReferenceEquals(_mpv, mpv) && ReferenceEquals(_stream, stream)) a();
+                if (!_closed && ReferenceEquals(_mpv, mpv) && ReferenceEquals(_stream, stream) &&
+                    ReferenceEquals(opening, _openingMedia)) a();
             });
         }
         mpv.PositionChanged += s => _positionS = s; // read by the danmaku clock and the 250 ms tick
         mpv.DurationChanged += s => Ui(() => { _durationS = s; _durationText.Text = PlayerRules.Clock(s); });
         mpv.CacheChanged += s => _cacheS = s;
         mpv.PausedChanged += p => Ui(() => { _paused = p; ShowPlaying(); if (p) ShowOsd(); Report(); });
-        mpv.PlaybackRestarted += () => Ui(() => { _clockReady = true; Report(); });
-        mpv.BufferingChanged += b => Ui(() => _buffering = b);
+        mpv.PlaybackRestarted += () => Ui(() =>
+        {
+            if (_openingMedia is { } opening)
+            {
+                if (_candidateLoaded) opening.TrySetResult(true);
+                return;
+            }
+            _clockReady = true;
+            Report();
+        });
+        mpv.BufferingChanged += b => Ui(() =>
+        {
+            _buffering = b;
+            if (b) CancelPreload();
+        });
         mpv.SpeedChanged += s => Ui(() => { _rate = s; _rateText.Text = Math.Abs(s - 1) < 0.001 ? "倍速" : PlayerRules.Rate(s) + "x"; });
-        mpv.FileLoaded += () => Ui(() => { _loaded = true; StyleSubtitles(); PickSubtitle(); if (_sleepStopped) mpv.Paused = true; AskStillWatching(); LoadExtras(); });
+        mpv.FileLoaded += () => Ui(() =>
+        {
+            if (_openingMedia is null) LoadedMedia(mpv);
+            else _candidateLoaded = true;
+        });
         mpv.TracksChanged += () => Ui(PickSubtitle);
         mpv.EndFile += (reason, error) => Ui(() => OnEnd(reason, error));
         mpv.Finished += () => Ui(() =>
@@ -600,6 +639,18 @@ internal sealed partial class MpvPlayerPage : Grid
         mpv.Log += MpvTrace.Write;
         mpv.FileLoaded += () => MpvTrace.Write("file loaded");
         mpv.EndFile += (reason, error) => MpvTrace.Write($"end file {reason} {error}");
+    }
+
+    private void LoadedMedia(MpvPlayer mpv)
+    {
+        _loaded = true;
+        _paused = mpv.Paused;
+        ShowPlaying();
+        StyleSubtitles();
+        PickSubtitle();
+        if (_sleepStopped) mpv.Paused = true;
+        AskStillWatching();
+        LoadExtras();
     }
 
     private void DropPreview()
@@ -640,7 +691,9 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private void OnEnd(int reason, int error)
     {
-        if (reason != MpvNative.EndFileError || _switching) return;
+        if (reason != MpvNative.EndFileError) return;
+        if (_openingMedia is { } opening) { opening.TrySetResult(false); return; }
+        if (_switching) { _deferredError = error; return; }
         var early = !_loaded;
         if (TryTranscode()) return;
         var message = "这个片源播放失败：" + MpvNative.Error(error);
@@ -650,7 +703,6 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private void Fail(string message)
     {
-        _switching = false;
         _errorText.Text = message;
         _error.Visibility = Visibility.Visible;
         ShowOsd();
@@ -661,8 +713,7 @@ internal sealed partial class MpvPlayerPage : Grid
         _tried.Clear();
         _error.Visibility = Visibility.Collapsed;
         if (_stream is not { } stream) return;
-        // A failed handover has already stopped the old recorder. Its last
-        // confirmed position still belongs to this title, even with mpv idle.
+        if (_switching) return;
         var at = _finished ? 0 : RecoveryPosition(stream);
         if (stream.Recorder.Closed) _ = HandOver(() => stream.Replay(at));
         else Open(stream with { StartMs = at }, transcoded: _transcoded);
@@ -671,7 +722,7 @@ internal sealed partial class MpvPlayerPage : Grid
     /// <summary>The original can't be played here: once, ask the server to transcode and go on from the same spot.</summary>
     private bool TryTranscode()
     {
-        if (_stream is not { Transcode: { } transcode } stream || _transcoded) return false;
+        if (_switching || _stream is not { Transcode: { } transcode } stream || _transcoded) return false;
         var at = RecoveryPosition(stream);
         _loaded = false;
         Toast("这个片源放不了，正在改用服务器转码…", 5);
@@ -683,7 +734,7 @@ internal sealed partial class MpvPlayerPage : Grid
             Uri? url = null;
             try { url = await transcode(at); }
             catch (Exception e) when (e is not OutOfMemoryException) { MpvTrace.Write($"transcode: {e.GetType().Name}"); }
-            if (_closed || !ReferenceEquals(_stream, stream)) return;
+            if (_closed || _switching || !ReferenceEquals(_stream, stream)) return;
             if (url is null) await Another("这个片源放不了，服务器也没法转码。");
             else Open(stream with { Url = url, StartMs = at }, transcoded: true);
         }
@@ -709,24 +760,24 @@ internal sealed partial class MpvPlayerPage : Grid
             // This server's own versions are known without the others.
             catch (Exception e) when (e is not OutOfMemoryException) { MpvTrace.Write($"other versions: {e.GetType().Name}"); }
             if (_closed || _switching || !ReferenceEquals(_stream, stream)) return;
-            var next = _engine.Ranked([.. context.Sources, .. more], context.ServerId).FirstOrDefault(o => !_tried.Contains(o.VersionKey));
+            var next = _engine.Ranked([.. context.Sources, .. more], context.ServerId).FirstOrDefault(o =>
+                !_tried.Contains(o.VersionKey) && VioraEngineMethods.CompatibleResume(at, Runtime(context), o.RuntimeMs));
             if (next is null) { Fail(message); return; }
             _tried.Add(next.VersionKey);
-            Toast($"已切换到 {PlayerRules.Resolution(next.Source)} {PlayerRules.Range(next.Source)} · {next.ServerName}", 5);
             _goingRound = true;
-            var opened = await HandOver(() => context.PlaySource(next, at), quiet: true);
+            var opened = await HandOver(() => context.PrepareSource(next), sameTitle: true, quiet: true);
             _goingRound = false;
-            if (opened || _closed) return;
-            _switching = false;
+            if (opened || _closed || !ReferenceEquals(_stream, stream)) return;
         }
     }
 
     /// <summary>The last frame: stop for the sleep timer, else on to the next episode, else back to where the title was opened.</summary>
     private async Task OnFinished()
     {
-        if (_stream is null || _switching) return;
+        if (_stream is null) return;
         var context = _context;
         StopReporting(ended: true);
+        if (_switching) return;
         bool Sleeping()
         {
             if (!PlayerSleep.EndOfItem && !_sleepStopped) return false;
@@ -742,31 +793,106 @@ internal sealed partial class MpvPlayerPage : Grid
         else Close();
     }
 
-    /// <summary>Another episode or version takes over in this page; the old one stops first.</summary>
-    /// <returns>False when it could not be opened; <paramref name="quiet"/> leaves saying so to the caller.</returns>
-    private async Task<bool> HandOver(Func<Task> start, bool quiet = false)
+    private long? Runtime(PlayerContext context) => _durationS > 0 ? (long)(_durationS * 1000)
+        : context.Source.RuntimeMs is > 0 ? context.Source.RuntimeMs : context.Item.RuntimeMs;
+
+    // Keep playing and reporting throughout resolution. Once mpv must replace
+    // the file, retain the old relay and recorder until the new clock starts.
+    private async Task<bool> HandOver(Func<Task<ServerStream?>> prepare, bool sameTitle = false, bool quiet = false)
     {
-        if (_switching) return false;
+        if (_closed || _switching || _stream is not { } old) return false;
+        _switching = true;
         ClosePanel();
         StopCountdown();
-        StopReporting(ended: false);
-        _switching = true;
-        _loaded = false;
-        _mpv?.Command("stop");
+        CancelPreload();
+        if (!quiet) Toast(sameTitle ? "正在连接新片源…" : "正在打开视频…", 5);
+        ServerStream? candidate = null;
+        var started = Environment.TickCount64;
+        var paused = false;
+        var at = 0L;
         try
         {
-            await start();
+            candidate = await prepare();
+            if (candidate is null || _closed || !ReferenceEquals(_stream, old)) return false;
+            at = RecoveryPosition(old);
+            var restart = false;
+            if (sameTitle && _context is { } from && candidate.Context is { } to)
+            {
+                var runtime = to.Source.RuntimeMs is > 0 ? to.Source.RuntimeMs : to.Item.RuntimeMs;
+                restart = !VioraEngineMethods.CompatibleResume(at, Runtime(from), runtime);
+                if (restart && quiet) return false;
+                candidate = candidate with { StartMs = restart ? 0 : at };
+            }
+
+            if (!_loaded || _finished || _deferredError.HasValue || old.Recorder.Closed || _mpv is not { } mpv)
+            {
+                // Already stopped (EOF, failed initial open, replay): no live
+                // stream to roll back to. Keep automatic decoder fallback.
+                candidate.Activate?.Invoke();
+                Open(candidate);
+                candidate = null;
+                return true;
+            }
+
+            paused = mpv.Paused;
+            Report();
+            _loaded = _clockReady = false;
+            _candidateLoaded = false;
+            _openingMedia = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            LoadMedia(mpv, candidate, sameTitle && paused);
+            if (!await _openingMedia.Task.WaitAsync(TimeSpan.FromSeconds(30)))
+                throw new FormException("新片源无法播放");
+            if (_closed || !ReferenceEquals(_stream, old)) return false;
+            candidate.Activate?.Invoke();
+            _openingMedia = null;
+            _ = old.Recorder.Stop(at, ended: false);
+            var active = candidate;
+            candidate = null;
+            Adopt(active, transcoded: false);
+            _positionS = mpv.GetDouble("time-pos") ?? active.StartMs / 1000.0;
+            _durationS = mpv.GetDouble("duration") ?? 0;
+            _durationText.Text = PlayerRules.Clock(_durationS);
+            LoadedMedia(mpv);
+            _clockReady = true;
+            Report();
+            AppLog.Write($"operation=playback stage=switch outcome=ok elapsedMs={Environment.TickCount64 - started} restart={restart}");
+            if (sameTitle && active.Context is { } context)
+                Toast(restart ? "版本时长不匹配，已从头播放" : $"已切换到 {PlayerRules.Resolution(context.Source)} · {_engine.ServerName(context.ServerId)}");
+            else _toast.Visibility = Visibility.Collapsed;
             return true;
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
-            MpvTrace.Write($"hand over: {e.GetType().Name}");
-            if (!_closed && !quiet) Fail(EngineTrialSession.Describe(e));
+            if (_closed) return false;
+            var restore = _openingMedia is not null;
+            AppLog.Write($"operation=playback stage=switch outcome=failed rollback={restore} elapsedMs={Environment.TickCount64 - started} errorCode={e.GetType().Name}");
+            if (restore)
+            {
+                _openingMedia = null;
+                Open(old with { StartMs = at }, _transcoded, paused);
+                Toast("切换失败，正在恢复原视频", 4);
+            }
+            else if (!quiet && ReferenceEquals(_stream, old))
+            {
+                if (_loaded && !_finished) Toast("切换失败，继续播放原视频", 4);
+                else Fail(EngineTrialSession.Describe(e));
+            }
             return false;
+        }
+        finally
+        {
+            candidate?.Recorder.Dispose();
+            _openingMedia = null;
+            _switching = false;
+            if (_deferredError is { } error)
+            {
+                _deferredError = null;
+                if (!_closed && ReferenceEquals(_stream, old)) OnEnd(MpvNative.EndFileError, error);
+            }
         }
     }
 
-    private Task GoTo(MediaItem episode) => _context is { } context ? HandOver(() => context.PlayEpisode(episode)) : Task.CompletedTask;
+    private Task GoTo(MediaItem episode) => _context is { } context ? HandOver(() => context.PrepareEpisode(episode)) : Task.CompletedTask;
 
     private void PlayNeighbour(int step)
     {
@@ -803,19 +929,38 @@ internal sealed partial class MpvPlayerPage : Grid
             (int)Math.Round(_video.ActualHeight * _video.CompositionScaleY), _video.CompositionScaleX, _video.CompositionScaleY);
     }
 
+    private CancellationTokenSource? _preloading;
     private string? _preloaded;
+    private long _preloadAfter;
 
-    /// <summary>The next episode's beginning is read when this one is 85 % through. It opens in its first version.</summary>
+    private void CancelPreload()
+    {
+        _preloading?.Cancel();
+        _preloadAfter = Environment.TickCount64 + 5000;
+    }
+
+    // After a stall give the current file five clear seconds before trying
+    // again. A different server may use the same episode id.
     private async void PreloadNext()
     {
-        if (!_loaded || _durationS <= 0 || _positionS < _durationS * 0.85 || _context is not { } context || _next is not { } next || _preloaded == next.Id) return;
-        _preloaded = next.Id;
+        if (_preloading is not null || !_loaded || _buffering || _switching || _finished || _paused ||
+            Environment.TickCount64 < _preloadAfter || _durationS <= 0 || _positionS < _durationS * 0.85 ||
+            _context is not { } context || _next is not { } next) return;
+        var key = context.VersionKey + "/" + next.Id;
+        if (_preloaded == key || !_engine.Options.Preload) return;
+        using var stop = _preloading = new CancellationTokenSource();
         try
         {
-            if ((await _engine.SourcesOf(context.ServerId, next)).FirstOrDefault() is { } first)
-                await _engine.Preload(first, next.UserData is { Played: false } seen ? seen.PositionMs : 0);
+            var sources = await _engine.SourcesOf(context.ServerId, next);
+            if (stop.IsCancellationRequested || !ReferenceEquals(context, _context) || sources.FirstOrDefault() is not { } first) return;
+            await _engine.Preload(first, _engine.ResumeAt(sources, first), stop.Token);
         }
         catch (Exception e) when (e is not OutOfMemoryException) { MpvTrace.Write($"preload next: {e.GetType().Name}"); }
+        finally
+        {
+            if (!stop.IsCancellationRequested) _preloaded = key;
+            _preloading = null;
+        }
     }
 
     // ---- four times a second: times, status, auto-hide, 片头片尾, sleep ----
@@ -1341,7 +1486,7 @@ internal sealed partial class MpvPlayerPage : Grid
 
     public void Report()
     {
-        if (!_closed && !_switching && !_finished && _stream is { } stream && ActualPosition() is long at)
+        if (!_closed && !_finished && _stream is { Recorder.Closed: false } stream && ActualPosition() is long at)
             _ = stream.Recorder.Sample(at, _paused);
     }
 
@@ -1369,16 +1514,22 @@ internal sealed partial class MpvPlayerPage : Grid
         StopReporting(ended: false);
         if (_volumeTimer.IsRunning) SaveVolume();
         _closed = true;
+        _openingMedia?.TrySetResult(false);
+        CancelPreload();
         PlayerSleep.Clear();
         ShowPointer(true);
         foreach (var timer in new[] { _tick, _report, _toastTimer, _seekTimer, _countdownTimer, _volumeTimer }) timer.Stop();
         _danmaku.Clock = null;
         DropPreview();
+        ReleasePlayer(_engine.Options.ClearCacheOnExit);
+    }
+
+    private void ReleasePlayer(bool clear)
+    {
         var renderer = _renderer;
         var mpv = _mpv;
         _renderer = null;
         _mpv = null;
-        var clear = _engine.Options.ClearCacheOnExit;
         // The renderer goes first (it holds mpv's render context), then mpv.
         _ = Task.Run(() =>
         {
@@ -1434,16 +1585,54 @@ internal sealed partial class MpvPlayerPage : Grid
     /// <summary>Runs the transcode fallback as if the original could not be played.</summary>
     internal bool ShotTranscode() => TryTranscode();
 
-    // Last step before closing the fixture. Simulate a failed source switch
-    // and intercept the actual replay request without opening another URL.
+    internal async Task<string> ShotSwitch()
+    {
+        if (_stream is not { } old || !_loaded || _finished || ActualPosition() is not > 0)
+            throw new InvalidOperationException("Need live playback for handover");
+
+        var wait = new TaskCompletionSource<ServerStream?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failed = HandOver(() => wait.Task, sameTitle: true);
+        var duplicate = false;
+        await HandOver(() => { duplicate = true; return Task.FromResult<ServerStream?>(null); });
+        await Task.Delay(450);
+        Report();
+        var saved = old.Recorder.LastPosition;
+        wait.SetException(new FormException("模拟请求失败"));
+        if (await failed || duplicate || old.Recorder.Closed || !_loaded || saved is not > 0 ||
+            !ReferenceEquals(old, _stream) || _error.Visibility == Visibility.Visible)
+            throw new InvalidOperationException("Resolution failure lost the playing stream");
+
+        // Force mpv itself to reject a prepared file, keeping the original relay.
+        ServerStream? bad = null;
+        async Task<ServerStream?> Missing()
+        {
+            var next = await old.Replay(0) ?? throw new InvalidOperationException("No candidate");
+            return bad = next with { Url = new Uri(System.IO.Path.Combine(AppContext.BaseDirectory, "missing-switch-fixture.mp4")) };
+        }
+        if (await HandOver(Missing, sameTitle: true) || bad?.Recorder.Closed != true || old.Recorder.Closed)
+            throw new InvalidOperationException("Rejected candidate changed recorder ownership");
+        for (var i = 0; i < 200 && ActualPosition() is null; i++) await Task.Delay(100);
+        var restored = ActualPosition();
+        if (!ReferenceEquals(old.Recorder, _stream?.Recorder) || restored is null || restored < saved - 2500)
+            throw new InvalidOperationException($"Could not restore original playback at {saved}, got {restored}");
+
+        if (!await HandOver(() => old.Replay(0), sameTitle: true) || !old.Recorder.Closed ||
+            _stream is not { Recorder.Closed: false } active || active.StartMs < restored - 2500 ||
+            ActualPosition() is not { } confirmed || confirmed < restored - 2500)
+            throw new InvalidOperationException("Confirmed handover did not transfer ownership");
+        return $"saved={saved} restored={restored} committed={confirmed} duplicate={duplicate}";
+    }
+
     internal async Task<string> ShotRetryAfterSwitch()
     {
         if (_stream is not { } stream || _finished) throw new InvalidOperationException("No active stream for retry");
         long? requested = null;
-        _stream = stream with { Replay = at => { requested = at; return Task.CompletedTask; } };
-        await HandOver(() => Task.FromException(new FormException("模拟切换失败")));
+        _stream = stream with { Replay = at => { requested = at; return Task.FromResult<ServerStream?>(null); } };
+        StopReporting(ended: false);
+        _loaded = false;
         var saved = stream.Recorder.LastPosition;
         Retry();
+        await Task.Yield();
         if (saved is not > 0 || requested != saved)
             throw new InvalidOperationException($"Replay started at {requested} instead of {saved}");
         return $"saved={saved} requested={requested}";

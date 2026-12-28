@@ -19,7 +19,11 @@ internal sealed partial class ShellWindow
     private void OpenServerPlayer(ServerStream stream)
     {
         if (_exiting) { stream.Recorder.Dispose(); return; }
-        try { AttachPlayer(stream); }
+        try
+        {
+            stream.Activate?.Invoke();
+            AttachPlayer(stream);
+        }
         catch { stream.Recorder.Dispose(); throw; }
     }
 

@@ -39,6 +39,7 @@ import uniffi.viora_engine.PlaybackRun
 import uniffi.viora_engine.ReportKind
 import uniffi.viora_engine.ServerItem
 import uniffi.viora_engine.SkipSegment
+import uniffi.viora_engine.compatibleResume
 
 /** 睡眠定时; it goes on from one title to the next. */
 internal object SleepTimer {
@@ -475,7 +476,9 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         stage.toast("当前版本无法播放，正在尝试其他版本…")
         opening = scope.launch {
             val all = withTimeoutOrNull(OTHERS_MS) { quietly { browser.sourcesEverywhere(ServerItem(o.serverId, o.item)) } }.orEmpty()
-            val other = browser.ranked(all, o.serverId).firstOrNull { key(it) !in tried }
+            val other = browser.ranked(all, o.serverId).firstOrNull {
+                key(it) !in tried && compatibleResume(at, o.resumeRuntimeMs, it.resumeRuntimeMs)
+            }
             if (other == null) return@launch fail(message)
             stage.toast("已切换到 ${PlayerRules.resolution(other.source)} · ${other.serverName}")
             open(other, at, same = true)
@@ -1001,9 +1004,13 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         panel(SourcesPanel(this, o, emptyList(), scope, everywhereFor(o), { browser.ranked(it, o.serverId) }) { other ->
             closePanel()
             if (other.sameVersion(o)) return@SourcesPanel
-            stage.toast("切换到 ${PlayerRules.resolution(other.source)} ${PlayerRules.range(other.source)} · ${other.serverName}")
+            val at = positionMs
+            val runtime = player?.durationMs?.takeIf { it > 0 } ?: o.resumeRuntimeMs
+            val resume = compatibleResume(at, runtime, other.resumeRuntimeMs)
+            stage.toast(if (resume) "切换到 ${PlayerRules.resolution(other.source)} ${PlayerRules.range(other.source)} · ${other.serverName}"
+                else "所选版本时长不匹配，将从头播放")
             tried.clear()
-            open(other, positionMs, same = true)
+            open(other, if (resume) at else 0L, same = true)
         }, 270)
     }
 

@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -27,6 +28,8 @@ internal sealed partial class ShellWindow
 
     private void PushLayer(FrameworkElement view, EngineDetail? detail = null)
     {
+        _homeWarm?.Cancel();
+        TopDetail?.StopWarm();
         AppLog.Page(view.GetType().Name);
         var under = _layers.LastOrDefault()?.View ?? _enginePage ?? _engineHome ?? (FrameworkElement)_view;
         var focused = _root.XamlRoot is { } root && FocusManager.GetFocusedElement(root) is Control c && IsDescendant(c, under) ? c : null;
@@ -168,7 +171,13 @@ internal sealed partial class ShellWindow
             View = new EngineDetailSurface($"tmdb-{card.Id}") { Latency = shell.Engine.Latency };
         }
 
-        public void Close() => _open = false;
+        public void StopWarm() => _warming?.Cancel();
+
+        public void Close()
+        {
+            _open = false;
+            _warming?.Cancel();
+        }
 
         public void Start()
         {
@@ -416,6 +425,7 @@ internal sealed partial class ShellWindow
         {
             if (_busy) return;
             _busy = true;
+            _warming?.Cancel();
             try
             {
                 var at = fromStart ? 0 : Engine.ResumeAt(_options, o);
@@ -426,16 +436,32 @@ internal sealed partial class ShellWindow
         }
 
         private string? _warmed;
+        private CancellationTokenSource? _warming;
 
-        /// <summary>播放预加载: somebody who stays on this page for a moment is likely to press 播放.</summary>
         private async void Warm(PlayerSource? o, long atMs)
         {
-            if (o is null || Loading || _warmed == o.VersionKey) return;
-            var key = _warmed = o.VersionKey;
-            await Task.Delay(1_500);
-            if (!_open || _busy || _warmed != key || _shell.TopDetail != this) return;
-            try { await Engine.Preload(o, atMs); }
+            if (o is not null && _warmed == o.VersionKey) return;
+            _warming?.Cancel();
+            _warmed = null;
+            if (o is null || Loading || _busy || !_open) return;
+            _warmed = o.VersionKey;
+            using var stop = _warming = new CancellationTokenSource();
+            try
+            {
+                await Task.Delay(1_500, stop.Token);
+                if (_shell.TopDetail == this && _shell._mpvPage is null)
+                    await Engine.Preload(o, atMs, stop.Token);
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
             catch (Exception e) when (Expected(e)) { MpvTrace.Write($"detail preload: {e.GetType().Name}"); }
+            finally
+            {
+                if (ReferenceEquals(stop, _warming))
+                {
+                    _warming = null;
+                    if (stop.IsCancellationRequested) _warmed = null;
+                }
+            }
         }
 
         // ---- drawing ----

@@ -321,6 +321,7 @@ internal sealed partial class ShellWindow
                                 Note($"small window: {AppWindow.Size.Width}x{AppWindow.Size.Height}");
                                 mpv.ShotOpen("small-done");
                                 Note($"online subtitles: {await mpv.ShotOnlineSubtitles()}");
+                                if (testInput) Note($"handover: {await mpv.ShotSwitch()}");
                                 Note($"transcode fallback started: {mpv.ShotTranscode()}");
                                 await Task.Delay(TimeSpan.FromSeconds(20));
                                 Note($"after transcode: transcoded {mpv.ShotTranscoded}; {mpv.ShotState}");

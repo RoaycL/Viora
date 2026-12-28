@@ -74,11 +74,14 @@ var holdResume = false;
 var searchStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 var releaseSearch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 var holdSearch = false;
+var failSearch = false;
+var includeLiveHit = false;
 var startReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 var releaseStart = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 var holdStart = false;
 var rejectStop = false;
 var stops = new System.Collections.Concurrent.ConcurrentQueue<long>();
+var preload = new PreloadTest();
 var fetched = false; // the first server downloaded a subtitle
 string? cloud = null;
 using var shutdown = new CancellationTokenSource();
@@ -132,6 +135,11 @@ var firstServer = Serve(listener, shutdown.Token,
         }
         else if (path == "/emby/System/Info/Public" && Volatile.Read(ref offlineFirst)) status = 503;
         else if (path == "/emby/System/Info/Public") reply = new { ServerName = "loopback", Version = "4.8.0", Id = "srv" };
+        else if (path.StartsWith("/emby/Videos/warm/stream") && token == "tok-1")
+        {
+            await preload.Respond(ctx);
+            return;
+        }
         else if (path.StartsWith("/emby/Videos/m1/stream"))
         {
             if (token != "tok-1") status = 401;
@@ -174,7 +182,10 @@ var firstServer = Serve(listener, shutdown.Token,
                 searchStarted.TrySetResult();
                 await releaseSearch.Task.WaitAsync(TimeSpan.FromSeconds(10));
             }
-            reply = new { Items = Array.Empty<object>(), TotalRecordCount = 0 };
+            if (Volatile.Read(ref failSearch)) status = 503;
+            else if (Volatile.Read(ref includeLiveHit))
+                reply = new { Items = new[] { new { Id = "a2", Name = "Earth From Space", Type = "Movie" } }, TotalRecordCount = 1 };
+            else reply = new { Items = Array.Empty<object>(), TotalRecordCount = 0 };
         }
         else if (path == "/emby/Users/u1/Items")
         {
@@ -261,6 +272,8 @@ var secondServer = Serve(listener2, shutdown.Token,
             else reply = new { ServerName = "second", Version = "4.8.0", Id = "srv2" };
         }
         else if (token != "tok-2") status = 401;
+        else if (path == "/emby/Items/b1/PlaybackInfo")
+            reply = new { PlaySessionId = "side", MediaSources = new[] { new { Id = "side-file", Container = "mp4", Protocol = "File", SupportsDirectPlay = true } } };
         else if (path == "/emby/Users/u2/Views")
             reply = new { Items = new[] { new { Id = "libB", Name = "纪录片", CollectionType = "movies" } }, TotalRecordCount = 1 };
         else if (path == "/emby/Users/u2/Items/Resume" && Volatile.Read(ref holdResume))
@@ -385,6 +398,8 @@ try
         var scope = home.HomeScope;
         homeVault.Put(key, JsonSerializer.Serialize(new { userId = "different", token = "another-session" }));
         lock (seen) seen.Clear();
+        try { await home.RetryFailedSearch(home.SearchRetryTurn!.Value); Check(false, "an old search cannot run as a new account"); }
+        catch (FormException e) { Check(e.Message.Contains("账号"), "retry rejects a changed saved account before any network request"); }
         Check(home.HomeScope != scope && (await home.SearchEverywhere("m")).Count == 0 &&
             (await home.RecentlyAdded(homeReady: Task.FromResult(false))).Count == 0,
             "a replacement user inherits neither the home nor local search results");
@@ -461,6 +476,7 @@ try
         File.Delete(downloads);
         Directory.CreateDirectory(downloads);
         var choice = trial.SourcesHere(info).Single();
+        await preload.Run(trial, choice, Check);
         await trial.ToggleDownload(choice, downloads);
         var started = trial.DownloadOf(choice, downloads)!;
         DownloadEntry? done = null;
@@ -690,7 +706,18 @@ try
         using var recorder = trial.BeginPlayback(stream);
         using var stale = await trial.Versions(new ServerItem(first, movie));
         using var replaced = trial.BeginPlayback(await trial.Open(stale));
+        using var side = await trial.Versions(new ServerItem(second, found.Single()), allowSide: true);
+        var sideStream = await trial.Open(side);
+        using var candidate = trial.BeginPlayback(sideStream);
+        Check(trial.ServerId == first && trial.LastServer()?.Address == address && sideStream.Url.StartsWith(address2) &&
+            sideStream.Source.Id == "side-file" && !recorder.Closed, "a prepared side stream uses its own account and leaves playback and the selected server alone");
+        candidate.Dispose();
+        try { trial.ActivatePlayback(side); Check(false, "a cancelled switch must never commit"); }
+        catch (ObjectDisposedException) { Check(trial.ServerId == first && !recorder.Closed, "cancelled switch cannot take the active login or recorder"); }
+        using var pending = await trial.Versions(new ServerItem(first, movie));
         Check((await trial.SwitchTo(second)) is [{ Name: "纪录片" }] && trial.ServerId == second, "opening it makes that server current");
+        try { trial.ActivatePlayback(pending); Check(false, "a late decoder callback must not restore the previous server"); }
+        catch (FormException) { Check(trial.ServerId == second, "late decoder completion cannot undo a server change"); }
         try { await trial.Open(versions); Check(false, "stale version picker"); }
         catch (FormException e) { Check(e.Message.Contains("账号"), "a previous server's version dialog cannot open on the current account"); }
         lock (seen) seen.Clear();
@@ -702,6 +729,12 @@ try
         var newer = selection with { ServerId = second, Item = movie with { Id = "b1", UserData = completed } };
         Check(trial.ResumeAt([selection, selection, newer], selection) == 0,
             "newer completion on another server supersedes an older local position, even with duplicate versions");
+        var longCut = selection with { Source = selection.Source with { RuntimeMs = 240_000 } };
+        var shortCut = selection with { Source = selection.Source with { Id = "short", RuntimeMs = 120_000 } };
+        var finishedLongCut = newer with { Item = newer.Item with { RuntimeMs = 240_000 } };
+        Check(trial.ResumeAt([longCut, shortCut, finishedLongCut], shortCut) == 75_000 &&
+            trial.ResumeAt([shortCut, longCut, finishedLongCut], longCut) == 0,
+            "a completion only clears the matching cut, using the selected file and falling back to item duration");
         var multiDir = Path.Combine(dir.FullName, "multi-downloads");
         Directory.CreateDirectory(multiDir);
         await trial.ToggleDownload(selection, multiDir);
@@ -709,6 +742,12 @@ try
             "a download on the other server is visible to its owner");
         trial.CloseDownloads();
         Check((await trial.Search("movie")) is [{ Id: "m1" } back] && trial.ServerOf(back) == first, "the first server's index is kept");
+        using (var accepted = await trial.Versions(new ServerItem(first, movie), allowSide: true))
+        {
+            trial.ActivatePlayback(accepted);
+            Check(trial.ServerId == first && trial.LastServer()?.Address == address, "only a confirmed candidate promotes its account");
+            await trial.SwitchTo(second);
+        }
         await trial.SignInAgain(first);
         var warnings = new List<string>();
         trial.PlaybackWarning += warnings.Add;
@@ -874,11 +913,65 @@ try
             && trial.SearchMissed.Contains(EngineTrialSession.NameOf(b)) && beforeSecond == Volatile.Read(ref secondRequests),
             "offline secondary keeps indexed copies but receives no search requests");
         Volatile.Write(ref offlineSecond, false);
-        await trial.Probe(b.Id);
+        lock (seen) seen.Clear();
+        var recovered = await trial.RetryFailedSearch(trial.SearchRetryTurn!.Value);
+        lock (seen) Check(ReferenceEquals(recovered, localPlanet) && recovered is [{ Copies: [{ Item.Id: "b1" }] }]
+            && !trial.Offline(b.Id) && trial.SearchRetryTurn is null
+            && seen.Count == 0 && Volatile.Read(ref secondRequests) == beforeSecond + 1,
+            "manual retry bypasses a failed probe once, clears its cooldown and deduplicates the local copy without querying other servers or TMDB");
         var indexedScope = trial.HomeScope;
         await trial.SetIndexed(b.Id, false);
         Check(indexedScope != trial.HomeScope && (await trial.SearchEverywhere("p")).Count == 0,
             "disabled indexes leave both home and single-letter results");
+        // A display name is not an identity. B has no index, so its match must
+        // survive repeated failures of A without another successful request.
+        using (var names = Store.Open(Path.Combine(dir.FullName, "servers.sqlite")))
+        {
+            var original = names.Server(b.Id)!;
+            names.SaveServer(original with { Name = "客厅" });
+            try
+            {
+                Volatile.Write(ref failSearch, true);
+                var partialHits = await trial.SearchEverywhere("earth");
+                Check(partialHits is [{ Copies: [{ Item.Id: "b1" }] }] && trial.SearchMissed is ["客厅"],
+                    "same-named servers have distinct search failure identities");
+                var failedTurn = trial.SearchRetryTurn!.Value;
+                beforeSecond = Volatile.Read(ref secondRequests);
+                lock (seen) seen.Clear();
+                var again = await trial.RetryFailedSearch(failedTurn);
+                Check(ReferenceEquals(again, partialHits) && again is [{ Copies: [{ Item.Id: "b1" }] }] && trial.SearchMissed is ["客厅"],
+                    "a second failure preserves the successful live-only result");
+                var nextTurn = trial.SearchRetryTurn!.Value;
+                try { await trial.RetryFailedSearch(failedTurn); Check(false, "a stale button cannot consume the new retry"); }
+                catch (FormException) { Check(trial.SearchRetryTurn == nextTurn, "retry is single-use and bound to the original search"); }
+                Volatile.Write(ref failSearch, false);
+                Volatile.Write(ref includeLiveHit, true);
+                var merged = await trial.RetryFailedSearch(nextTurn);
+                lock (seen) Check(merged.SelectMany(t => t.Copies).Select(c => c.Item.Id).Order().SequenceEqual(["a2", "b1"])
+                    && trial.SearchMissed.Count == 0 && beforeSecond == Volatile.Read(ref secondRequests)
+                    && seen is ["GET /emby/Users/u1/Items", "GET /emby/Users/u1/Items"],
+                    "retry requests only the failed ID and merges the recovered server with existing live results");
+                Volatile.Write(ref failSearch, true);
+                await trial.SearchEverywhere("earth");
+                Volatile.Write(ref holdSearch, true);
+                var pendingRetry = trial.RetryFailedSearch(trial.SearchRetryTurn!.Value);
+                await searchStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await trial.SearchEverywhere("m");
+                releaseSearch.TrySetResult();
+                Check((await pendingRetry).Count == 0 && trial.SearchRetryTurn is null && trial.SearchMissed.Count == 0,
+                    "a late retry cannot publish old hits or a failure over a newer one-letter local search");
+            }
+            finally
+            {
+                Volatile.Write(ref holdSearch, false);
+                releaseSearch.TrySetResult();
+                Volatile.Write(ref includeLiveHit, false);
+                Volatile.Write(ref failSearch, false);
+                names.SaveServer(original);
+            }
+        }
+        searchStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        releaseSearch = new(TaskCreationOptions.RunContinuationsAsynchronously);
         var fastSearch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         IReadOnlyList<AggregatedTitle>? firstHit = null;
         var published = 0;
@@ -929,7 +1022,7 @@ try
             delayedViews = new(TaskCreationOptions.RunContinuationsAsynchronously);
             finishViews = new(TaskCreationOptions.RunContinuationsAsynchronously);
             var historyShown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var searchShown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var searchShown = new TaskCompletionSource<ServerItem>(TaskCreationOptions.RunContinuationsAsynchronously);
             var arrivalShown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             lock (seen) seen.Clear();
             Volatile.Write(ref holdViews, true);
@@ -943,7 +1036,7 @@ try
                 });
                 var finding = trial.SearchEverywhere("earth", rows =>
                 {
-                    if (rows is [{ Copies: [{ Item.Id: "b1" } row] }] && row.ServerId == b.Id) searchShown.TrySetResult();
+                    if (rows is [{ Copies: [{ Item.Id: "b1" } row] }] && row.ServerId == b.Id) searchShown.TrySetResult(row);
                 });
                 var latest = trial.RecentlyAdded(rows =>
                 {
@@ -963,6 +1056,12 @@ try
                 }
                 Check(trial.ServerId is null && !reading.IsCompleted && !finding.IsCompleted,
                     "cold history and live search both reach the page while primary restore is blocked");
+                using (var sideOnly = await trial.Versions(await searchShown.Task, allowSide: true))
+                {
+                    var playable = await trial.Open(sideOnly);
+                    Check(playable.Source.Id == "side-file" && trial.ServerId is null,
+                        "a reachable side stream can open while the primary is still signing in");
+                }
                 finishViews.TrySetResult();
                 var read = await reading;
                 var hits = await finding;

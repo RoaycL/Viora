@@ -18,9 +18,10 @@ namespace Viora.WinUI;
 internal sealed record ServerStream(
     Uri Url, string Title, long StartMs,
     EngineTrialSession.PlaybackRecorder Recorder,
-    Func<long, Task> Replay,
+    Func<long, Task<ServerStream?>> Replay,
     Func<long, Task<Uri?>>? Transcode)
 {
+    public Action? Activate { get; init; }
     /// <summary>External subtitles Windows can show (SRT / WebVTT / TTML), in the captions menu.</summary>
     public IReadOnlyList<Uri> Subtitles { get; init; } = [];
     /// <summary>片头片尾 for a known length (asked once the length is known).</summary>
@@ -37,10 +38,9 @@ internal sealed record PlayerContext(uniffi.viora_engine.MediaItem Item, string 
 {
     public string VersionKey => PlayerSource.KeyFor(ServerId, Item, Source);
     public IReadOnlyList<PlayerSource> Sources { get; init; } = [];
-    /// <summary>Goes on with another version (on this or another server) from a position in ms.</summary>
-    public required Func<PlayerSource, long, Task> PlaySource { get; init; }
-    /// <summary>Plays another episode of this server.</summary>
-    public required Func<uniffi.viora_engine.MediaItem, Task> PlayEpisode { get; init; }
+    /// <summary>Resolve the target without changing playback or the active server.</summary>
+    public required Func<PlayerSource, Task<ServerStream?>> PrepareSource { get; init; }
+    public required Func<uniffi.viora_engine.MediaItem, Task<ServerStream?>> PrepareEpisode { get; init; }
     public required Func<uniffi.viora_engine.MediaItem, Task<string?>> Picture { get; init; }
     public required Func<Task<(uniffi.viora_engine.DanmakuTrack Track, long ShiftMs)?>> Danmaku { get; init; }
     public required Func<long, Task<uniffi.viora_engine.SkipSegment[]>> Segments { get; init; }

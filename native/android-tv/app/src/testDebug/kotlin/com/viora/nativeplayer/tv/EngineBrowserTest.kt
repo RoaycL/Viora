@@ -904,6 +904,9 @@ class EngineBrowserTest {
                 assertTrue(runCatching { run.flush() }.exceptionOrNull() is EngineException)
             }
             assertEquals(12_345L, browser.resumeAcross(choices, choices.last()))
+            val short = choices.last().let { it.copy(source = it.source.copy(id = "trailer", runtimeMs = 10_000L)) }
+            assertEquals(0L, browser.resumeAcross(choices + short, short))
+            assertEquals(0L, browser.resumePosition(short))
             // The provider still advertises 60s. A backwards seek must not be lost on the card.
             assertEquals(12_345L, browser.continueWatching().single { it.item.id == "m1" }.item.userData?.positionMs)
             assertEquals(0L, browser.playback(choices.first(), 0).startMs)

@@ -42,6 +42,7 @@ internal sealed unsafe class MpvPlayer : IDisposable
     private IntPtr _ctx;
     private readonly Thread _events;
     private volatile bool _closing;
+    private volatile bool _awaitingStart;
     private double? _pendingStart;
     private string[] _pendingSubtitles = [];
 
@@ -82,7 +83,12 @@ internal sealed unsafe class MpvPlayer : IDisposable
         MpvTrace.Write("created");
         var error = MpvNative.Initialize(_ctx);
         MpvTrace.Write($"initialized {error}");
-        if (error < 0) throw new InvalidOperationException("mpv_initialize: " + MpvNative.Error(error));
+        if (error < 0)
+        {
+            MpvNative.TerminateDestroy(_ctx);
+            _ctx = IntPtr.Zero;
+            throw new InvalidOperationException("mpv_initialize: " + MpvNative.Error(error));
+        }
         MpvNative.RequestLogMessages(_ctx, "warn");
         MpvNative.ObserveProperty(_ctx, ObsPosition, "time-pos", MpvNative.FormatDouble);
         MpvNative.ObserveProperty(_ctx, ObsDuration, "duration", MpvNative.FormatDouble);
@@ -110,7 +116,7 @@ internal sealed unsafe class MpvPlayer : IDisposable
     }
 
     /// <summary>Opens <paramref name="url"/> with these request headers, from <paramref name="startMs"/>; subtitles are added once it is loaded.</summary>
-    public void Load(string url, IReadOnlyDictionary<string, string>? headers, long startMs, IEnumerable<string>? subtitles = null)
+    public void Load(string url, IReadOnlyDictionary<string, string>? headers, long startMs, IEnumerable<string>? subtitles = null, bool paused = false)
     {
         // Header values go in one comma-separated list; a value with a comma would split, so it is left out.
         var fields = (headers ?? new Dictionary<string, string>())
@@ -118,18 +124,23 @@ internal sealed unsafe class MpvPlayer : IDisposable
             .Select(h => $"{h.Key}: {h.Value}");
         MpvNative.SetPropertyString(_ctx, "http-header-fields", string.Join(",", fields));
         if (headers is not null && headers.TryGetValue("User-Agent", out var ua)) MpvNative.SetPropertyString(_ctx, "user-agent", ua);
+        _awaitingStart = true;
         _pendingStart = startMs > 0 ? startMs / 1000.0 : null;
         MpvNative.SetPropertyString(_ctx, "start", _pendingStart is { } s ? s.ToString("0.###", CultureInfo.InvariantCulture) : "none");
         _pendingSubtitles = subtitles?.ToArray() ?? [];
-        MpvNative.SetPropertyString(_ctx, "pause", "no");
-        Command("loadfile", url, "replace");
+        MpvNative.SetPropertyString(_ctx, "pause", paused ? "yes" : "no");
+        if (!Command("loadfile", url, "replace"))
+        {
+            _awaitingStart = false;
+            throw new InvalidOperationException("播放器未接受打开请求");
+        }
     }
 
-    public void Command(params string[] args)
+    public bool Command(params string[] args)
     {
-        if (_ctx == IntPtr.Zero) return;
+        if (_ctx == IntPtr.Zero) return false;
         var array = MpvNative.Args(args);
-        try { MpvNative.CommandAsync(_ctx, 0, array); }
+        try { return MpvNative.CommandAsync(_ctx, 0, array) >= 0; }
         finally { MpvNative.FreeArgs(array); }
     }
 
@@ -209,6 +220,10 @@ internal sealed unsafe class MpvPlayer : IDisposable
         {
             var e = MpvNative.WaitEvent(_ctx, 1.0);
             if (e == null) continue;
+            // loadfile replace queues the outgoing file's end and sometimes
+            // a late seek restart before the new file's START_FILE.
+            if (e->EventId == MpvNative.EventStartFile) _awaitingStart = false;
+            if (_awaitingStart && e->EventId is not (MpvNative.EventShutdown or MpvNative.EventLogMessage)) continue;
             switch (e->EventId)
             {
                 case MpvNative.EventNone:
@@ -269,7 +284,7 @@ internal sealed unsafe class MpvPlayer : IDisposable
         if (_ctx == IntPtr.Zero) return;
         _closing = true;
         MpvNative.Wakeup(_ctx);
-        if (Thread.CurrentThread != _events) _events.Join(2000);
+        if (Thread.CurrentThread != _events) _events.Join();
         var ctx = _ctx;
         _ctx = IntPtr.Zero;
         MpvNative.TerminateDestroy(ctx);

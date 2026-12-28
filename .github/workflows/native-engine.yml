@@ -619,6 +619,7 @@ jobs:
           if ($trace -match ' failed:' -or !($trace -match ' done$')) { throw 'WinUI walkthrough did not finish' }
           if (@($trace -match ' wheel delta=').Count -ne 5) { throw 'Expected five real wheel gestures on the home row' }
           if (@($trace -match ' wall: .*activeAfter=0 bytesAfter=0').Count -ne 6) { throw 'Large library walkthrough did not release artwork' }
+          if (!($trace -match ' handover: saved=\d+ restored=\d+ committed=\d+ duplicate=False') -or !($trace -match ' switch retry: saved=\d+ requested=\d+')) { throw 'Missing live player handover checks' }
           foreach ($name in '2d-server-add','5a-detail-info','5b-player-subtitle-position','8a-search-cleared','9-settings-8','9-settings-menu') {
             if (!(Test-Path "$dir/$name.png")) { throw "Missing WinUI walkthrough evidence for $name" }
           }

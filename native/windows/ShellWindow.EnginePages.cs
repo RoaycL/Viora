@@ -791,7 +791,10 @@ internal sealed partial class ShellWindow
         private const string About = "片名、拼音首字母（如 sgdlr）或全拼都可以 · 同时搜索所有服务器，同一部作品合并显示";
         private static readonly string[] Kinds = ["全部", "电影", "剧集"];
         private readonly TextBox _box = new() { PlaceholderText = "搜索电影、剧集", IsSpellCheckEnabled = false };
-        private TextBlock? _status;
+        private readonly TextBlock _status = Words(About, 18, PlayerUi.TextTertiary, wrap: true);
+        private Button? _retry;
+        private int? _retryTurn;
+        private string _missed = "";
         private StackPanel? _head, _body;
         private Wall? _wall;
         private string _searched = "";
@@ -802,10 +805,19 @@ internal sealed partial class ShellWindow
         public override void Start()
         {
             var bar = Section("bar");
-            _status = Words(About, 18, PlayerUi.TextTertiary);
-            _status.HorizontalAlignment = HorizontalAlignment.Center;
-            _status.Margin = new Thickness(Leading, 16, Right, 0);
-            Column.Children.Add(_status);
+            var notice = Section("status", 16);
+            _status.TextAlignment = TextAlignment.Center;
+            _status.VerticalAlignment = VerticalAlignment.Center;
+            _retry = SmallChip("重试失败的服务器", false, () =>
+            {
+                if (!_busy && _retryTurn is { } turn && _searched == _box.Text.Trim()) _ = Search(_searched, turn);
+            }, PlayerIcons.Refresh);
+            var row = new Grid { ColumnSpacing = 14, HorizontalAlignment = HorizontalAlignment.Center, Children = { _status, _retry } };
+            row.ColumnDefinitions.Add(new ColumnDefinition());
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            SetColumn(_retry, 1);
+            AddMargin(row);
+            Set(notice, Placed("status", row, [("retry", _retry)]));
             _head = Section("filters");
             _body = Section("results");
             Set(bar, Bar());
@@ -862,7 +874,9 @@ internal sealed partial class ShellWindow
                 if (text.Length == 0 && _searched.Length > 0)
                 {
                     ++_turn; // Ignore any remaining results from the cleared search.
+                    shell.Engine.ResetSearch();
                     (_searched, _busy, _kind, _found) = ("", false, 0, []);
+                    _retryTurn = null;
                     Idle();
                 }
                 clear.Visibility = _box.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -888,7 +902,11 @@ internal sealed partial class ShellWindow
         private void Status()
         {
             var text = _box.Text.Trim();
-            _status!.Text = _busy ? "正在查询其他服务器…" : text.Length > 0 && text != _searched ? "按回车开始搜索" : About;
+            var changed = text.Length > 0 && text != _searched;
+            _retry!.Visibility = _retryTurn is not null && !changed && !_busy ? Visibility.Visible : Visibility.Collapsed;
+            if (changed) _status.Text = "按回车开始搜索";
+            else if (_busy) _status.Text = _retryTurn is null ? "正在查询其他服务器…" : "正在重试失败的服务器…";
+            else _status.Text = _retryTurn is not null ? $"未完成搜索：{_missed}" : About;
         }
 
         /// <summary>Nothing searched yet: what was searched before, or a hint.</summary>
@@ -957,15 +975,20 @@ internal sealed partial class ShellWindow
             _ = Search(text);
         }
 
-        public async Task Search(string text)
+        private async Task Search(string text, int? retry = null)
         {
             var turn = ++_turn;
-            (_searched, _busy, _kind, _found) = (text, true, 0, []);
-            _wall = null;
-            Results();
+            _busy = true;
+            if (retry is null)
+            {
+                (_searched, _kind, _found, _retryTurn) = (text, 0, [], null);
+                _wall = null;
+                Results();
+            }
+            else Status();
             try
             {
-                var found = await shell.Engine.SearchEverywhere(text, part =>
+                var found = retry is { } id ? await shell.Engine.RetryFailedSearch(id) : await shell.Engine.SearchEverywhere(text, part =>
                 {
                     if (turn != _turn || !shell.Showing(this) || ReferenceEquals(part, _found) || part.Count == 0 && _found.Count == 0) return;
                     _found = part;
@@ -973,18 +996,21 @@ internal sealed partial class ShellWindow
                 });
                 if (turn != _turn || !shell.Showing(this)) return;
                 _busy = false;
+                _retryTurn = shell.Engine.SearchRetryTurn;
+                _missed = string.Join("、", shell.Engine.SearchMissed);
                 if (found.Count > 0 && ReferenceEquals(found, _found)) Status();
                 else
                 {
                     _found = found;
                     Results();
                 }
-                if (shell.Engine.SearchMissed is { Count: > 0 } missed) _status!.Text = $"没有连上：{string.Join("、", missed)}";
             }
             catch (Exception e) when (e is EngineException or FormException or InvalidOperationException)
             {
                 if (turn != _turn || !shell.Showing(this)) return;
                 _busy = false;
+                _retryTurn = null;
+                _found = [];
                 Status();
                 RemoveRow("filters", _head!);
                 _wall = null;
@@ -1003,6 +1029,7 @@ internal sealed partial class ShellWindow
                 RemoveRow("results", _body!);
                 _wall = null;
                 _body!.Children.Add(_busy ? Hint(PlayerIcons.TravelExplore, $"正在各服务器上查找「{_searched}」…", "本地索引里没有，稍等服务器返回", 96)
+                    : _retryTurn is not null ? Hint(PlayerIcons.SearchOff, "暂时没有结果", "部分服务器未返回结果，请稍后重试", 96)
                     : Hint(PlayerIcons.SearchOff, $"没有找到「{_searched}」", "换个关键词试试，或者用拼音首字母（如 sgdlr）", 96));
                 return;
             }

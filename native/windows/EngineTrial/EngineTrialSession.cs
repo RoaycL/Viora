@@ -60,8 +60,9 @@ internal sealed record TrialPlayback(
 
 /// <summary>One version selection. Switching the shell's server cannot redirect its requests
 /// or let an old window's stop callback shut down the next stream.</summary>
-internal sealed class PlaybackSession(string server, ServerAccount account, MediaItem item, PlaybackInfo info, ClientIdentity identity) : IDisposable
+internal sealed class PlaybackSession(string server, ServerAccount account, MediaItem item, PlaybackInfo info, ClientIdentity identity, ServerAccount? origin) : IDisposable
 {
+    public ServerAccount? Origin => origin;
     public string ServerId => server;
     public ServerAccount Account => account;
     public MediaItem Item => item;
@@ -869,7 +870,7 @@ internal sealed partial class EngineTrialSession : IDisposable
         }
     }
 
-    private sealed record IndexReply(bool Changed, string? Missed = null);
+    private sealed record IndexReply(bool Changed, ServerRecord? Missed = null);
 
     // A slow login must not keep another server from refreshing or publishing its index.
     private Task<IndexReply>[] PrepareOtherServers(bool all, string? primary = null, HashSet<string>? skipped = null)
@@ -883,14 +884,14 @@ internal sealed partial class EngineTrialSession : IDisposable
         {
             var opening = !_others.ContainsKey(record.Id);
             if (!await SignInOther(record) || !_others.TryGetValue(record.Id, out var side))
-                return new(false, NameOf(record));
+                return new(false, record);
             var scope = VioraEngineMethods.AccountScope(record.Id, record.Kind, record.Username, side.UserId);
             if (scopes.GetValueOrDefault(record.Id) != scope)
             {
                 // A password login can resolve a different user. Bind the new account first.
                 var current = IndexScopes();
                 _store.BindIndexAccounts(current);
-                if (current.GetValueOrDefault(record.Id) != scope) return new(true, NameOf(record));
+                if (current.GetValueOrDefault(record.Id) != scope) return new(true, record);
             }
             var at = _store.IndexSyncedAt(record.Id);
             if (at is { } t && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - t < SideIndexMaxAgeMs)
@@ -902,13 +903,13 @@ internal sealed partial class EngineTrialSession : IDisposable
             }
             catch (TimeoutException) { _ = sync.ContinueWith(t => _ = t.Exception, TaskScheduler.Default); }
             catch (EngineException) { } // Keep showing a previously complete index.
-            return new(opening, at is null ? NameOf(record) : null);
+            return new(opening, at is null ? record : null);
         }
         return records.Select(Refresh).ToArray();
     }
 
     private async Task<string[]> PrepareOtherServers() =>
-        (await Task.WhenAll(PrepareOtherServers(all: false))).Select(r => r.Missed).OfType<string>().ToArray();
+        (await Task.WhenAll(PrepareOtherServers(all: false))).Select(r => r.Missed).OfType<ServerRecord>().Select(NameOf).ToArray();
 
     private Task<IndexReply>[] RefreshIndexes(Task<bool> ready, string? primary, HashSet<string>? skipped = null)
     {
@@ -926,11 +927,12 @@ internal sealed partial class EngineTrialSession : IDisposable
     /// </summary>
     public async Task<MediaItem[]> Search(string query)
     {
-        var turn = System.Threading.Interlocked.Increment(ref _searchTurn);
+        var turn = ResetSearch();
         var id = ServerId ?? throw new InvalidOperationException("Sign in first.");
         await EnsureIndex();
         var missed = await PrepareOtherServers();
-        if (turn == _searchTurn) SearchMissed = missed;
+        lock (_searchGate)
+            if (turn == _searchTurn) SearchMissed = missed;
         _itemServer.Clear();
         var output = new List<MediaItem>();
         foreach (var title in _store.SearchIndex(query, SearchLimit))
@@ -993,9 +995,16 @@ internal sealed partial class EngineTrialSession : IDisposable
     {
         if (!_others.TryGetValue(id, out var next)) throw new FormException("这台服务器没有登录");
         var libraries = await next.Account.Libraries();
-        // A slow library listing cannot restore an account that was signed out or replaced meanwhile.
-        if (!_others.TryGetValue(id, out var current) || !ReferenceEquals(next.Account, current.Account))
+        MakeCurrent(id, next.Account);
+        return libraries;
+    }
+
+    private void MakeCurrent(string id, ServerAccount account)
+    {
+        // A slow library listing or decoder must never restore a replaced login.
+        if (!_others.TryGetValue(id, out var next) || !ReferenceEquals(account, next.Account))
             throw new FormException("服务器登录已变更，请重新选择");
+        _store.SetSetting(LastServerKey, id);
         _others.TryRemove(id, out _);
         if (_account is { } previous && ServerId is { } previousId) _others[previousId] = (previous, _userId);
         else _account?.Dispose();
@@ -1003,23 +1012,31 @@ internal sealed partial class EngineTrialSession : IDisposable
         ServerId = id;
         _userId = next.UserId;
         _indexed = null;
-        _store.SetSetting(LastServerKey, id);
         foreach (var key in _itemServer.Where(p => p.Value == id).Select(p => p.Key).ToList()) _itemServer.Remove(key);
-        return libraries;
     }
 
     public Task<MediaItem[]> Episodes(MediaItem series) => Account.Episodes(series.Id, null);
 
     /// <summary>Bind the picker and all subsequent requests to the selected server and sign-in.</summary>
-    public async Task<PlaybackSession> Versions(ServerItem selected)
+    public async Task<PlaybackSession> Versions(ServerItem selected, bool allowSide = false)
     {
-        if (selected.ServerId != ServerId) throw new FormException("请先切换到影片所在的服务器");
-        var account = Account;
+        if (!allowSide && selected.ServerId != ServerId) throw new FormException("请先切换到影片所在的服务器");
+        // A signed-in side can already serve results while the primary is offline.
+        var origin = _account;
+        var account = AccountOf(selected.ServerId) ?? throw new FormException("这台服务器没有登录");
         var info = await account.PlaybackInfo(selected.Item.Id, true);
         if (info.Sources.Length == 0) throw new FormException("服务器没有可播放的版本");
-        var session = new PlaybackSession(selected.ServerId, account, selected.Item, info, _identity);
+        var session = new PlaybackSession(selected.ServerId, account, selected.Item, info, _identity, origin);
         CheckCurrent(session);
         return session;
+    }
+
+    public void ActivatePlayback(PlaybackSession session)
+    {
+        CheckCurrent(session);
+        if (session.ServerId != ServerId) MakeCurrent(session.ServerId, session.Account);
+        try { RememberServer(session.Item, session.ServerId); }
+        catch (EngineException error) { AppLog.Write($"operation=playback stage=preference outcome=failed errorCode={error.GetType().Name}"); }
     }
 
     private ServerAccount Owner(TrialPlayback playback) =>
@@ -1034,7 +1051,7 @@ internal sealed partial class EngineTrialSession : IDisposable
     public void CheckCurrent(PlaybackSession session)
     {
         session.RequireOpen();
-        if (session.ServerId != ServerId || !ReferenceEquals(session.Account, _account))
+        if (!ReferenceEquals(session.Origin, _account) || !ReferenceEquals(session.Account, AccountOf(session.ServerId)))
             throw new FormException("播放账号已切换，请重新选择影片");
     }
 
@@ -1046,7 +1063,7 @@ internal sealed partial class EngineTrialSession : IDisposable
         var info = session.Info;
         var source = SelectSource(info, sourceId);
         var request = ForPlayback(session.ServerId, await account.StreamRequest(source, info.PlaySessionId));
-        var resume = atMs is { } at ? Math.Max(0, at) : ResumePosition(session.ServerId, item);
+        var resume = atMs is { } at ? Math.Max(0, at) : ResumePosition(session.ServerId, item, source);
         var subtitles = new List<ServerSubtitle>();
         foreach (var stream in source.Streams)
         {
@@ -1146,6 +1163,7 @@ internal sealed partial class EngineTrialSession : IDisposable
 
     public void SignOut()
     {
+        ResetSearch();
         _restoring = null;
         _primaryId = null;
         _account?.Dispose();

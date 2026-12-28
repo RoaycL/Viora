@@ -29,13 +29,19 @@ internal sealed partial class EngineTrialSession
         }
     }
 
-    private long ResumePosition(string server, MediaItem item) => _store.ResumePosition(ScopeOf(server), item.Id, item.UserData);
+    private long ResumePosition(string server, MediaItem item, MediaSource source) =>
+        _store.ResumeAcross([new ResumeCopy(ScopeOf(server), item.Id, item.UserData, true,
+            source.RuntimeMs is > 0 ? source.RuntimeMs : item.RuntimeMs)]);
 
-    // Read each copy once, even if a server offers several file versions of the same item.
+    // Each server item has one bookmark. Use the chosen file's duration even
+    // when an earlier entry for the same item is a different cut.
     public long ResumeAt(IEnumerable<PlayerSource> options, PlayerSource? chosen) =>
         _store.ResumeAcross(options.DistinctBy(o => (o.ServerId, o.Item.Id)).Select(o =>
-            new ResumeCopy(ScopeOf(o.ServerId), o.Item.Id, o.Item.UserData,
-                chosen is not null && o.ServerId == chosen.ServerId && o.Item.Id == chosen.Item.Id))
+        {
+            var selected = chosen is not null && o.ServerId == chosen.ServerId && o.Item.Id == chosen.Item.Id;
+            var version = selected ? chosen! : o;
+            return new ResumeCopy(ScopeOf(o.ServerId), o.Item.Id, version.Item.UserData, selected, version.RuntimeMs);
+        })
             .Where(copy => copy.AccountScope.Length > 0).ToArray());
 
     public PlaybackRecorder BeginPlayback(TrialPlayback playback)

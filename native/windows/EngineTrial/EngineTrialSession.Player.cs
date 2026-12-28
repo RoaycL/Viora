@@ -15,6 +15,7 @@ internal sealed record PlayerSource(string ServerId, string ServerName, ServerKi
 {
     // A Plex part ID (or an episode's source ID) is local to the server and item.
     public string VersionKey => KeyFor(ServerId, Item, Source);
+    public long? RuntimeMs => Source.RuntimeMs is > 0 ? Source.RuntimeMs : Item.RuntimeMs;
 
     public static string KeyFor(string serverId, MediaItem item, MediaSource source) =>
         $"{Uri.EscapeDataString(serverId)}/{Uri.EscapeDataString(item.Id)}/{Uri.EscapeDataString(source.Id)}";
@@ -144,7 +145,7 @@ internal sealed class PlayerPreferences(EngineSettings settings)
 internal sealed partial class EngineTrialSession
 {
     /// <summary>What the player calls itself to the server: the user's own text, else Viora's.</summary>
-    public string PlayerUserAgent => PlaybackUserAgent(ServerId is { } id ? _store.Server(id) : null);
+    public string PlayerUserAgent(string server) => PlaybackUserAgent(_store.Server(server));
 
     private const string MarksKey = "player.manualSegments";
 

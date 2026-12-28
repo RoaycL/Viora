@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -36,6 +37,7 @@ internal sealed partial class ShellWindow
                 Closed += (_, _) =>
                 {
                     ClearHomeNotice();
+                    _homeWarm?.Cancel();
                     foreach (var layer in _layers) layer.Detail?.Close();
                     _stopServerStatus?.Invoke();
                     _stopServerStatus = null;
@@ -258,18 +260,23 @@ internal sealed partial class ShellWindow
         Feature = ServerFeature(o, "继续观看", server), Rest = o.Item.UserData?.Played == true ? null : () => WarmUp(o),
     };
 
+    private CancellationTokenSource? _homeWarm;
+
     /// <summary>播放预加载: a title somebody stays on is likely the next one to play.</summary>
     private async void WarmUp(ServerItem o)
     {
-        if (_exiting || _engineHome is not { } home || !ReferenceEquals(home, TopRows)) return;
+        if (_exiting || _openingStream || _mpvPage is not null || _engineHome is not { } home || !ReferenceEquals(home, TopRows)) return;
+        _homeWarm?.Cancel();
+        using var stop = _homeWarm = new CancellationTokenSource();
         try
         {
             var engine = Engine;
-            if (engine.Options.Preload && (await engine.SourcesOf(o.ServerId, o.Item)).FirstOrDefault() is { } first &&
-                !_exiting && ReferenceEquals(home, TopRows))
-                await engine.Preload(first, o.Item.UserData?.PositionMs ?? 0);
+            if (engine.Options.Preload && (await engine.SourcesOf(o.ServerId, o.Item)) is [var first, ..] &&
+                !stop.IsCancellationRequested && ReferenceEquals(home, TopRows))
+                await engine.Preload(first, engine.ResumeAt([first], first), stop.Token);
         }
         catch (Exception e) when (e is EngineException or InvalidOperationException) { Viora.WinUI.Mpv.MpvTrace.Write($"preload: {e.GetType().Name}"); }
+        finally { if (ReferenceEquals(stop, _homeWarm)) _homeWarm = null; }
     }
 
     private MediaCard PersonCard(TmdbPerson p) => new($"person-{p.Id}", p.Name, () => ShowEngineCards(p.Name, "参与的作品", () => Engine.PersonCredits(p.Id)))
@@ -352,12 +359,19 @@ internal sealed partial class ShellWindow
 
     private bool _openingStream;
 
-    // Switch and resolve as a single UI operation. A second click must not redirect a
-    // version dialog or attach one server's item to another account.
     private async Task PlayOnEngine(ServerItem selected, string? sourceId = null, long? atMs = null, bool ask = true)
     {
-        if (_exiting) return;
+        if (await PrepareStream(selected, sourceId, atMs, ask) is { } stream)
+            OpenServerPlayer(stream);
+    }
+
+    // Resolution may take seconds. Neither the current login nor its player is
+    // touched until the caller explicitly adopts the returned stream.
+    private async Task<ServerStream?> PrepareStream(ServerItem selected, string? sourceId = null, long? atMs = null, bool ask = false)
+    {
+        if (_exiting) return null;
         if (_openingStream) throw new FormException("正在打开视频，请稍后重试");
+        _homeWarm?.Cancel();
         var engine = Engine;
         _openingStream = true;
         var page = _mpvPage;
@@ -368,48 +382,47 @@ internal sealed partial class ShellWindow
         PlaybackSession? session = null;
         try
         {
-            if (selected.ServerId != engine.ServerId) await engine.SwitchTo(selected.ServerId);
-            if (Cancelled()) return;
-            session = await engine.Versions(selected);
-            if (Cancelled()) return;
+            session = await engine.Versions(selected, allowSide: true);
+            if (Cancelled()) return null;
             if (ask && sourceId is null && session.Sources.Length > 1 && !Watched)
             {
                 // Resolving sources may outlive the page. Never silently play the first
                 // version when the owner of the chooser has disappeared.
                 if (origin is not { IsLoaded: true, XamlRoot: { IsHostVisible: true } root } ||
-                    !ReferenceEquals(root, _root.XamlRoot)) return;
+                    !ReferenceEquals(root, _root.XamlRoot)) return null;
                 var list = new ListView { ItemsSource = session.Sources.Select(SourceCaption).ToList(), SelectedIndex = 0 };
                 try
                 {
                     var dialog = new ContentDialog { Title = "选择版本", Content = list, PrimaryButtonText = "播放", CloseButtonText = "取消", XamlRoot = root };
-                    if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+                    if (await dialog.ShowAsync() != ContentDialogResult.Primary) return null;
                 }
                 catch (Exception e) when (e.HResult == unchecked((int)0x80070490))
                 {
                     AppLog.Fault("Player.VersionDialog", e);
                     if (!Cancelled() && origin.IsLoaded) SayOnHome("无法打开版本选择，请重新点击播放");
-                    return;
+                    return null;
                 }
-                if (Cancelled() || !origin.IsLoaded || !ReferenceEquals(origin.XamlRoot, root) || list.SelectedIndex < 0) return;
+                if (Cancelled() || !origin.IsLoaded || !ReferenceEquals(origin.XamlRoot, root) || list.SelectedIndex < 0) return null;
                 sourceId = session.Sources[list.SelectedIndex].Id;
             }
             var playback = await engine.Open(session, sourceId, atMs);
-            if (Cancelled()) return;
+            if (Cancelled()) return null;
             var url = new Uri(await session.Address(playback.Url, playback.Headers));
             var subtitles = new List<Uri>();
             foreach (var sub in playback.Subtitles ?? [])
             {
-                if (Cancelled()) return;
+                if (Cancelled()) return null;
                 try { subtitles.Add(new Uri(await session.Address(sub.Url, sub.Headers))); }
                 catch (Exception e) when (e is not OutOfMemoryException)
                 {
                     AppLog.Write($"operation=playback stage=subtitle outcome=failed errorCode={e.GetType().Name}");
                 }
             }
-            if (Cancelled()) return;
+            if (Cancelled()) return null;
             engine.CheckCurrent(session);
-            StartStream(engine, session, playback, url, subtitles);
-            session = null; // The stop callback owns it from here.
+            var stream = BuildStream(engine, session, playback, url, subtitles);
+            session = null; // The recorder owns all relays from here.
+            return stream;
         }
         finally
         {
@@ -418,20 +431,22 @@ internal sealed partial class ShellWindow
         }
     }
 
-    private void StartStream(EngineTrialSession engine, PlaybackSession session, TrialPlayback playback, Uri url, List<Uri> subtitles)
+    private ServerStream BuildStream(EngineTrialSession engine, PlaybackSession session, TrialPlayback playback, Uri url, List<Uri> subtitles)
     {
         var server = session.ServerId;
         var item = playback.Item;
         var source = playback.Source;
-        engine.RememberServer(item, server);
-        OpenServerPlayer(new ServerStream(url, PlayerRules.Title(item), playback.StartMs, engine.BeginPlayback(playback),
-            at => PlayOnEngine(new ServerItem(server, item), source.Id, at, ask: false),
+        var sources = engine.SourcesHere(session);
+        var agent = engine.PlayerUserAgent(server);
+        return new ServerStream(url, PlayerRules.Title(item), playback.StartMs, engine.BeginPlayback(playback),
+            at => PrepareStream(new ServerItem(server, item), source.Id, at),
             async at =>
             {
                 var fallback = await engine.Transcoded(playback, at);
                 return new Uri(await session.Address(fallback.Url, fallback.Headers));
             })
         {
+            Activate = () => engine.ActivatePlayback(session),
             Subtitles = subtitles,
             Segments = async duration => (await engine.Segments(playback, duration))
                 .Select(s => new ServerSkip(s.StartMs, s.EndMs, EngineTrialSession.SkipLabel(s.Kind))).ToList(),
@@ -439,18 +454,18 @@ internal sealed partial class ShellWindow
             OnlineSubtitles = () => OnlineSubtitlesFor(playback, SubtitleLanguage.Chinese),
             Context = new PlayerContext(item, server, source)
             {
-                Sources = engine.SourcesHere(session),
-                PlaySource = (option, position) => PlayOnEngine(new ServerItem(option.ServerId, option.Item), option.Source.Id, position, ask: false),
-                PlayEpisode = episode => PlayOnEngine(new ServerItem(server, episode), ask: false),
+                Sources = sources,
+                PrepareSource = option => PrepareStream(new ServerItem(option.ServerId, option.Item), option.Source.Id, 0),
+                PrepareEpisode = episode => PrepareStream(new ServerItem(server, episode)),
                 Picture = episode => EngineImages.File(episode, HomePosterWidth),
                 Danmaku = () => engine.Danmaku(playback),
                 Segments = duration => engine.Segments(playback, duration),
                 Subtitles = language => OnlineSubtitlesFor(playback, language),
                 Previews = () => engine.PreviewsOf(server, source),
                 Chapters = () => engine.ChaptersOf(server, item),
-                UserAgent = engine.PlayerUserAgent,
+                UserAgent = agent,
             },
-        });
+        };
     }
 
     private async Task<ServerOnlineSubtitles> OnlineSubtitlesFor(TrialPlayback playback, SubtitleLanguage language)

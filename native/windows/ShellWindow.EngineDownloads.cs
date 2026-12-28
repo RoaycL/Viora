@@ -249,13 +249,10 @@ internal sealed partial class ShellWindow
         try
         {
             var playback = EngineTrialSession.Offline(entry);
-            _ = Open(playback.StartMs);
-            Task Open(long at)
-            {
-                if (_openingStream) throw new FormException("正在打开视频，请稍后重试");
-                OpenServerPlayer(new ServerStream(new Uri(playback.Url), playback.Title, at, Engine.BeginPlayback(playback), Open, null));
-                return Task.CompletedTask;
-            }
+            if (_openingStream) throw new FormException("正在打开视频，请稍后重试");
+            ServerStream Prepare(long at) => new(new Uri(playback.Url), playback.Title, at, Engine.BeginPlayback(playback),
+                position => Task.FromResult<ServerStream?>(Prepare(position)), null);
+            OpenServerPlayer(Prepare(playback.StartMs));
         }
         catch (Exception e) when (e is not OutOfMemoryException) { SayOnHome("离线播放失败：" + EngineTrialSession.Describe(e)); }
     }

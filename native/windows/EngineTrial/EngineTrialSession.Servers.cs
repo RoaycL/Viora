@@ -306,31 +306,72 @@ internal sealed partial class EngineTrialSession
         return true;
     }
 
-    private int _searchTurn;
+    // Keep only the last incomplete query. Buttons from an old page must never
+    // send the new query or revive replies from a different login.
+    private sealed record SearchRetry(int Turn, string Query, (string Servers, TmdbConfig Tmdb) Scope,
+        HashSet<string> Missed, ServerReply[] Replies, TmdbCard[] Aliases, ServerItem[] Rows, AggregatedTitle[] Titles);
+    private SearchRetry? _searchRetry;
+    public int? SearchRetryTurn => _searchRetry?.Turn;
+    private readonly object _searchGate = new();
+    private volatile int _searchTurn;
+
+    /// <summary>Invalidate pending results and release this page's retained replies.</summary>
+    public int ResetSearch()
+    {
+        lock (_searchGate)
+        {
+            _searchRetry = null;
+            SearchMissed = [];
+            return ++_searchTurn;
+        }
+    }
+
+    private void CheckRetry(SearchRetry retry)
+    {
+        if (retry.Scope != HomeScope || !retry.Replies.All(Current))
+            throw new FormException("服务器或登录账号已变更，请重新搜索");
+    }
+
+    /// <summary>Explicitly try the failed server IDs again, even during an offline probe's cooldown.</summary>
+    public Task<IReadOnlyList<AggregatedTitle>> RetryFailedSearch(int turn)
+    {
+        SearchRetry retry;
+        int next;
+        lock (_searchGate)
+        {
+            if (_searchRetry is not { } pending || pending.Turn != turn)
+                throw new FormException("搜索结果已过期，请重新搜索");
+            retry = pending;
+            next = ResetSearch();
+        }
+        CheckRetry(retry);
+        return SearchAll(retry.Query, next, null, retry);
+    }
 
     /// <summary>Local results first, then live matches and TMDB aliases as their sources answer.</summary>
-    public async Task<IReadOnlyList<AggregatedTitle>> SearchEverywhere(string query, Action<IReadOnlyList<AggregatedTitle>>? partial = null)
+    public Task<IReadOnlyList<AggregatedTitle>> SearchEverywhere(string query, Action<IReadOnlyList<AggregatedTitle>>? partial = null) =>
+        SearchAll(query.Trim(), ResetSearch(), partial, null);
+
+    private async Task<IReadOnlyList<AggregatedTitle>> SearchAll(string query, int turn, Action<IReadOnlyList<AggregatedTitle>>? partial,
+        SearchRetry? retry)
     {
-        var turn = System.Threading.Interlocked.Increment(ref _searchTurn);
-        query = query.Trim();
-        SearchMissed = [];
         if (query.Length == 0) return [];
         // A single text element is strictly local, even on a cold start. The index
         // already grouped these results; do not flatten and send them back to Rust.
         if (new System.Globalization.StringInfo(query).LengthInTextElements == 1)
         {
             var matches = _store.SearchIndexFor(query, SearchLimit, BoundVisibleIndexes().Keys.ToArray());
-            partial?.Invoke(matches);
+            if (turn == _searchTurn) partial?.Invoke(matches);
             return matches;
         }
 
         var servers = VisibleServers();
-        var live = new Dictionary<string, ServerReply>();
+        var live = retry?.Replies.ToDictionary(r => r.Id) ?? [];
         var missed = new HashSet<string>();
         var owners = new Dictionary<string, string>();
-        ServerItem[] local = [], renamed = [], previous = [];
-        AggregatedTitle[] indexed = [], found = [];
-        TmdbCard[] aliases = [];
+        ServerItem[] local = [], renamed = [], previous = retry?.Rows ?? [];
+        AggregatedTitle[] indexed = [], found = retry?.Titles ?? [];
+        TmdbCard[] aliases = retry?.Aliases ?? [];
         EngineException? failure = null;
         var refresh = true;
         var lookupAliases = false;
@@ -377,15 +418,18 @@ internal sealed partial class EngineTrialSession
         }
 
         // Keep local copies and the missed-server notice even when all lines failed.
-        var skipped = servers.Select(r => r.Id).Where(Offline).ToHashSet();
+        var skipped = servers.Select(r => r.Id).Where(id => retry is null ? Offline(id) : !retry.Missed.Contains(id)).ToHashSet();
+        Dictionary<string, ProbeRun>? probes = null;
+        if (retry is not null)
+            lock (_probes) probes = _probes.Where(p => retry.Missed.Contains(p.Key)).ToDictionary();
         var ready = Ready(skipped);
         var primary = _primaryId;
         var pending = new List<Task>(RefreshIndexes(ready, primary, skipped));
-        if (partial is not null && Merge()) partial(found);
-        pending.AddRange(servers.Where(r => !skipped.Contains(r.Id))
+        if (partial is not null && turn == _searchTurn && Merge()) partial(found);
+        pending.AddRange(servers.Where(r => !skipped.Contains(r.Id) && !live.ContainsKey(r.Id))
             .Select(r => ReadServer(r, a => a.Search(query, LiveLimit), LiveTimeout, r.Id == primary ? ready : null)));
         // Aliases can only resolve into a readable index or one about to sign in.
-        if (TmdbOn && servers.Any(r => r.IndexEnabled &&
+        if (retry is null && TmdbOn && servers.Any(r => r.IndexEnabled &&
             (owners.ContainsKey(r.Id) || (partial is null && LocalUser(r.Id) is { Length: > 0 }) || HasPassword(r.Id))))
             pending.Add(Rename());
         await foreach (var task in Task.WhenEach(pending))
@@ -396,7 +440,7 @@ internal sealed partial class EngineTrialSession
                 {
                     case Task<IndexReply> index:
                         var result = await index;
-                        if (result.Missed is { } name) missed.Add(name);
+                        if (result.Missed is { } missing) missed.Add(missing.Id);
                         if (!result.Changed) continue;
                         refresh = true;
                         break;
@@ -413,13 +457,28 @@ internal sealed partial class EngineTrialSession
                 }
             }
             catch (EngineException e) { failure ??= e; continue; }
-            if (partial is not null && pending.Any(t => !t.IsCompleted) && Merge()) partial(found);
+            if (partial is not null && turn == _searchTurn && pending.Any(t => !t.IsCompleted) && Merge()) partial(found);
         }
 
+        if (turn != _searchTurn) return [];
+        if (retry is not null) CheckRetry(retry);
         Merge(checkAccounts: true);
         foreach (var server in servers)
-            if (!live.TryGetValue(server.Id, out var reply) || !Current(reply)) missed.Add(NameOf(server));
-        if (turn == _searchTurn) SearchMissed = servers.Select(NameOf).Where(missed.Contains).Distinct().ToArray();
+            if (!live.TryGetValue(server.Id, out var reply) || !Current(reply)) missed.Add(server.Id);
+        if (missed.Count > 0)
+        {
+            var next = new SearchRetry(turn, query, HomeScope, missed, live.Values.Where(Current).ToArray(), aliases, previous, found);
+            lock (_searchGate)
+            {
+                if (turn != _searchTurn) return [];
+                _searchRetry = next;
+                SearchMissed = servers.Where(r => missed.Contains(r.Id)).Select(NameOf).ToArray();
+            }
+        }
+        if (probes is not null)
+            lock (_probes)
+                foreach (var (id, run) in probes)
+                    if (!missed.Contains(id) && ReferenceEquals(_probes.GetValueOrDefault(id), run)) _probes.Remove(id);
         if (found.Length == 0 && !live.Values.Any(Current))
         {
             if (failure is not null) throw failure;

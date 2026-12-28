@@ -549,11 +549,9 @@ internal sealed partial class MpvPlayerPage
         OpenPanel(new PlayerSourcesPanel(context.VersionKey, context.Sources, _elsewhere, option =>
         {
             ClosePanel();
-            if (!ReferenceEquals(_context, context) || _stream is not { } stream ||
+            if (!ReferenceEquals(_context, context) || _switching ||
                 option.VersionKey == context.VersionKey) return;
-            var at = RecoveryPosition(stream);
-            Toast($"切换到 {PlayerRules.Resolution(option.Source)} {PlayerRules.Range(option.Source)} · {option.ServerName}");
-            _ = HandOver(() => context.PlaySource(option, at));
+            _ = HandOver(() => context.PrepareSource(option), sameTitle: true);
         }));
     }
 

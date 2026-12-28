@@ -9,7 +9,7 @@ use std::time::Duration;
 use viora_engine::ffi::ServerAccount;
 use viora_engine::models::{MediaSource, ReportKind::*, ServerKind, UserData};
 use viora_engine::net::{now_ms, random_hex};
-use viora_engine::playback::{PlaybackRun, ResumeCopy};
+use viora_engine::playback::{compatible_resume, PlaybackRun, ResumeCopy};
 use viora_engine::store::{account_scope, Store};
 use viora_engine::Error;
 
@@ -204,6 +204,7 @@ fn timestamp_only_history_orders_remote_copies_without_overriding_their_position
             ..Default::default()
         }),
         selected: scope == "b",
+        runtime_ms: None,
     };
     assert_eq!(
         store
@@ -218,6 +219,67 @@ fn timestamp_only_history_orders_remote_copies_without_overriding_their_position
             .unwrap(),
         80_000
     );
+}
+
+#[test]
+fn a_different_cut_cannot_move_or_clear_the_chosen_bookmark() {
+    let store = Store::in_memory().unwrap();
+    let copy = |selected, runtime_ms, position_ms, last_played_ms| ResumeCopy {
+        account_scope: if selected { "a" } else { "b" }.into(),
+        item_id: "episode".into(),
+        selected,
+        runtime_ms: Some(runtime_ms),
+        remote: Some(UserData {
+            position_ms,
+            last_played_ms: Some(last_played_ms),
+            played: position_ms == 0,
+            ..Default::default()
+        }),
+    };
+    let resume = |duration, position, time| {
+        store
+            .resume_across(vec![
+                copy(false, duration, position, time),
+                copy(true, 600_000, 30_000, 10),
+            ])
+            .unwrap()
+    };
+    assert_eq!(resume(630_001, 60_000, 11), 30_000);
+    assert_eq!(resume(630_001, 0, 11), 30_000);
+    assert_eq!(resume(630_000, 600_000, 11), 30_000);
+    assert_eq!(resume(630_000, 60_000, 10), 30_000);
+    assert_eq!(resume(630_000, 10_000, 11), 10_000);
+    assert_eq!(resume(630_000, 0, 11), 0);
+}
+
+#[test]
+fn switch_limits_survive_missing_metadata_and_extreme_durations() {
+    assert!(compatible_resume(45_000, None, Some(60_000)));
+    assert!(!compatible_resume(60_000, None, Some(60_000)));
+    assert!(!compatible_resume(60_000, Some(60_000), Some(0)));
+    assert!(compatible_resume(45_000, Some(7_200_000), Some(7_320_000)));
+    assert!(!compatible_resume(45_000, Some(7_320_001), Some(7_200_000)));
+    assert!(!compatible_resume(1, Some(i64::MAX), Some(2)));
+    assert!(!compatible_resume(i64::MAX, None, None));
+    assert!(!compatible_resume(-1, None, None));
+}
+
+#[tokio::test]
+async fn pending_rewind_uses_the_actual_file_duration_even_for_the_same_server_item() {
+    let store = Store::in_memory().unwrap();
+    let a = account("http://127.0.0.1:1".into()).await;
+    open(&store, &a)
+        .record(Stopped, 30_000, false, false)
+        .unwrap();
+    let choice = |runtime_ms| ResumeCopy {
+        account_scope: scope(),
+        item_id: "film".into(),
+        selected: true,
+        runtime_ms: Some(runtime_ms),
+        remote: None,
+    };
+    assert_eq!(store.resume_across(vec![choice(50_000)]).unwrap(), 0);
+    assert_eq!(store.resume_across(vec![choice(80_000)]).unwrap(), 30_000);
 }
 
 #[tokio::test]
@@ -247,12 +309,14 @@ async fn newer_remote_completion_beats_a_pending_stop_and_older_cross_server_pro
                 item_id: "film".into(),
                 remote: Some(old.clone()),
                 selected: true,
+                runtime_ms: None,
             },
             ResumeCopy {
                 account_scope: scope(),
                 item_id: "film".into(),
                 remote: latest,
                 selected: false,
+                runtime_ms: None,
             },
         ]
     };
