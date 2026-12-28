@@ -96,8 +96,11 @@ def main():
         capture("settings-search")
         find("同步配置", click=True)
         find("连接设置")
-        find("返回", click=True)
-        find("WeBdAv")
+        shell("wm", "user-rotation", "lock", "1")
+        find("返回", click=True, rotation=1)
+        find("WeBdAv", rotation=1)
+        shell("wm", "user-rotation", "lock", "0")
+        find("WeBdAv", rotation=0)
         find("资源库", click=True)
         find("CI")  # The synthetic server imported from the previous application.
         capture("library")

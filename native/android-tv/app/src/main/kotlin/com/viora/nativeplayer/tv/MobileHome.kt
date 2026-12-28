@@ -46,7 +46,7 @@ internal fun MobileActivity.home(body: LinearLayout) {
     }
     if (servers.isNotEmpty()) {
         if (!trends) body.addView(row("浏览资源库", servers.joinToString("、") { nameOf(it) },
-            Icon.VIDEO_LIBRARY_OUTLINED) { page("资源库", ::library) }.apply { background = surface() }, linear(FILL, top = dp(8)))
+            Icon.VIDEO_LIBRARY_OUTLINED, action = ::selectLibrary).apply { background = surface() }, linear(FILL, top = dp(8)))
         homeShelf(body, "继续观看", browser::continueWatching)
         homeShelf(body, "最近入库", browser::recentlyAdded)
     }
@@ -115,11 +115,11 @@ private fun MobileActivity.featured(cards: List<TmdbCard>): View {
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val width = MeasureSpec.getSize(widthMeasureSpec)
             val portrait = width < dp(520) && viewportHeight > width
-            val height = if (portrait) width * 91 / 100 else width * 46 / 100
+            val height = if (portrait) width * 112 / 100 else width * 46 / 100
             val reserve = if (portrait) posterWidth() * 3 / 2 + dp(116) else dp(10)
             val minHeight = dp(124) + (dp(96) * resources.configuration.fontScale).toInt()
             // Enlarged text must not push the action below the navigation bar in landscape.
-            val h = maxOf(minHeight, minOf(height, viewportHeight - reserve, dp(424)))
+            val h = maxOf(minHeight, minOf(height, viewportHeight - reserve, dp(if (portrait) 492 else 424)))
                 .coerceAtMost(maxOf(dp(176), viewportHeight - dp(8)))
             super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY))
         }
@@ -141,6 +141,14 @@ private fun MobileActivity.featured(cards: List<TmdbCard>): View {
             setShadowLayer(dp(6).toFloat(), 0f, 1f, 0x99000000.toInt())
         }
         val score = label("", 13, Tv.RATING, true)
+        val original = label("", 14, Tv.TEXT2).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val overview = label("", 14, 0xFFE0E1E5.toInt()).apply {
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
         val facts = label("", 13, 0xFFE0E5F5.toInt()).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -174,6 +182,13 @@ private fun MobileActivity.featured(cards: List<TmdbCard>): View {
                     badge.visibility = if (room >= withBadge) View.VISIBLE else View.GONE
                     val lines = if (room >= withBadge + name.lineHeight) 2 else 1
                     if (name.maxLines != lines) name.maxLines = lines
+                    // Only spend the space left over after a two-line title and the action.
+                    val extra = room - withBadge - name.lineHeight - dp(12)
+                    val showOriginal = original.text.isNotBlank() && extra >= original.lineHeight + dp(4)
+                    original.visibility = if (showOriginal) View.VISIBLE else View.GONE
+                    val remaining = extra - if (showOriginal) original.lineHeight + dp(4) else 0
+                    overview.visibility = if (overview.text.isNotBlank() && remaining >= overview.lineHeight * 2 + dp(8))
+                        View.VISIBLE else View.GONE
                     super.onMeasure(widthMeasureSpec, heightMeasureSpec)
                 }
             }.apply {
@@ -181,7 +196,9 @@ private fun MobileActivity.featured(cards: List<TmdbCard>): View {
                 setPadding(dp(18), 0, dp(18), dp(6))
                 addView(badge)
                 addView(name, linear(FILL, top = dp(4)))
+                addView(original, linear(FILL, top = dp(4)))
                 addView(metadata, linear(FILL, top = dp(6)))
+                addView(overview, linear(FILL, top = dp(8)))
                 addView(row {
                     addView(row {
                         setPadding(dp(16), 0, dp(12), 0)
@@ -200,6 +217,8 @@ private fun MobileActivity.featured(cards: List<TmdbCard>): View {
         override fun onBindViewHolder(holder: Feature, position: Int) = with(holder) {
             val item = cards[position]
             name.text = item.title
+            original.text = item.originalTitle?.takeUnless { it.equals(item.title, ignoreCase = true) }.orEmpty()
+            overview.text = item.overview.trim()
             score.text = PlayerRules.score(item.rating)?.plus("    ").orEmpty()
             facts.text = listOfNotNull(item.year?.toString(), if (item.isTv) "剧集" else "电影",
                 *item.genres.take(2).toTypedArray()).joinToString("  ·  ")

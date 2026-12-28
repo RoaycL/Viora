@@ -155,6 +155,7 @@ internal class MobileActivity : ComponentActivity() {
     }
 
     fun selectHistory() = select(Tab.HISTORY)
+    fun selectLibrary() = select(Tab.LIBRARY)
 
     fun selectSettingsCategory(title: String, draw: (LinearLayout) -> Unit) {
         stack.subList(1, stack.size).clear()
@@ -189,7 +190,11 @@ internal class MobileActivity : ComponentActivity() {
     private fun drawHeader() {
         val home = stack.size == 1 && tab == Tab.HOME
         val child = stack.size > 1 && !splitRoot
-        val title = if (home) "Viora" else if (child) stack.last().title else tab.title
+        val title = when {
+            home -> if (browser.tmdbOn) "" else "Viora"
+            child -> stack.last().title
+            else -> tab.title
+        }
         header.removeAllViews()
         if (child) header.addView(tool(Icon.ARROW_BACK, "返回", ::back))
         if (home) header.addView(tool(Icon.PERSON, "我的", ::mine))

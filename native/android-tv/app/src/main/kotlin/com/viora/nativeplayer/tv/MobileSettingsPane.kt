@@ -12,7 +12,8 @@ internal fun wideSettings(width: Int, height: Int, fontScale: Float): Boolean {
 }
 
 internal val MobileActivity.hasSettingsRail get() = with(resources.configuration) {
-    wideSettings(screenWidthDp, screenHeightDp, fontScale)
+    // Rotating during a search must keep its results and the Back route to them.
+    settingsQuery.isBlank() && wideSettings(screenWidthDp, screenHeightDp, fontScale)
 }
 
 /** The activity owns navigation and the right-hand ScrollView, including nested forms. */
