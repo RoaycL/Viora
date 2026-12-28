@@ -87,7 +87,7 @@ internal sealed partial class ShellWindow
                         var page = Find<ScrollViewer>(home, s => s.ScrollableHeight > 0);
                         var row = Find<ScrollViewer>(home, s => s.ScrollableWidth > 500 && s.HorizontalScrollMode == ScrollMode.Enabled);
                         if (page is null || row is null) throw new InvalidOperationException("Missing scrollable home row");
-                        await VerifyHomeWheel(page, row, Note);
+                        await VerifyRowInput(home, page, row, Note);
                     }
                     home.BackToTop(FocusState.Programmatic);
                 }
@@ -105,6 +105,32 @@ internal sealed partial class ShellWindow
                     cards.ShotAsk();
                     await Shot("2c-library-remove", 2);
                     cards.Dismiss();
+                    ShowRemoved("测试一");
+                    var oldNotice = _homeNotice!;
+                    await Task.Delay(1350);
+                    ShowRemoved("测试二");
+                    var latestNotice = _homeNotice!;
+                    if (_root.Children.Contains(oldNotice) || latestNotice.Child is not TextBlock { Text: "已删除「测试二」" })
+                        throw new InvalidOperationException("Stale deletion notice");
+                    await Task.Delay(2000);
+                    if (_homeNotice != latestNotice || !_root.Children.Contains(latestNotice))
+                        throw new InvalidOperationException("First deadline cleared the replacement notice");
+                    await Task.Delay(1450);
+                    if (_homeNotice != null || _homeNoticeTimer != null || _root.Children.Contains(latestNotice))
+                        throw new InvalidOperationException("Deletion notice did not expire");
+                    Note("notice: replaced and expired after three seconds");
+                    var favorite = _nav.First(n => n.Page == ShellPage.Favorites).Button;
+                    _hover = true;
+                    favorite.Focus(FocusState.Keyboard);
+                    Layout();
+                    await Shot("2h-rail-focus", 1);
+                    var viewport = Find<ScrollViewer>(_rail, _ => true) ?? throw new InvalidOperationException("Missing rail viewport");
+                    var edge = favorite.TransformToVisual(viewport).TransformPoint(new Windows.Foundation.Point(favorite.ActualWidth, 0)).X;
+                    Note($"rail: right edge {edge:F1} of {viewport.ActualWidth:F1}");
+                    if (favorite.FocusState == FocusState.Unfocused || edge >= viewport.ActualWidth)
+                        throw new InvalidOperationException("Focused rail item clipped at the right edge");
+                    _hover = false;
+                    cards.FocusFirst(FocusState.Programmatic);
                     PinServer(record.Id, "demo");
                     OpenPinned(record.Id);
                     await Shot("2f-rail-server", 6);
@@ -157,6 +183,21 @@ internal sealed partial class ShellWindow
                 Go(new ServerPage(this, record.Id), deeper: true);
                 await Shot("3-server", 10);
                 CheckCaption(true);
+                if (testInput && TopRows is ServerPage server)
+                {
+                    var page = Find<ScrollViewer>(server, s => s.ScrollableHeight > 0);
+                    var row = Find<ScrollViewer>(server, s => s.HorizontalScrollMode == ScrollMode.Enabled &&
+                        s.Content is StackPanel { Children.Count: >= 2 });
+                    if (page is null || row is null) throw new InvalidOperationException("Missing server rows");
+                    // The demo sometimes has just two libraries. Constrain only this
+                    // viewport so the same mouse gestures always have room to travel.
+                    row.HorizontalAlignment = HorizontalAlignment.Left;
+                    row.MaxWidth = 360;
+                    row.UpdateLayout();
+                    await VerifyRowInput(server, page, row, message => Note($"server-{message}"));
+                    row.ClearValue(FrameworkElement.MaxWidthProperty);
+                    row.ClearValue(FrameworkElement.HorizontalAlignmentProperty);
+                }
                 var library = libraries.FirstOrDefault(l => l.Name.Length > 0);
                 if (library is not null)
                 {
@@ -270,11 +311,35 @@ internal sealed partial class ShellWindow
                 await Shot("9-settings", 3);
                 if (_enginePage is SettingsPage settings)
                 {
+                    settings.FocusFirst(FocusState.Keyboard);
                     for (var i = 1; i <= SettingsPage.About; i++)
                     {
-                        settings.Choose(i);
+                        settings.Navigate(Windows.System.VirtualKey.Right);
                         await Shot($"9-settings-{i}", 2);
                     }
+                    CheckFocus("关于与更新");
+                    settings.Navigate(Windows.System.VirtualKey.Down);
+                    CheckFocus("检查更新");
+                    settings.Navigate(Windows.System.VirtualKey.Up);
+                    CheckFocus("关于与更新");
+                    var normal = AppWindow.Size;
+                    AppWindow.Resize(new Windows.Graphics.SizeInt32(800, 700));
+                    await Task.Delay(500);
+                    settings.Navigate(Windows.System.VirtualKey.Left);
+                    CheckFocus("家长控制");
+                    settings.Navigate(Windows.System.VirtualKey.Right);
+                    await Shot("9-settings-narrow", 1);
+                    var tabs = Find<ScrollViewer>(settings, v => AutomationProperties.GetName(v) == "设置分类")
+                        ?? throw new InvalidOperationException("Missing settings tabs");
+                    var selectedTab = (Button)FocusManager.GetFocusedElement(_root.XamlRoot);
+                    var tabRight = selectedTab.TransformToVisual(tabs).TransformPoint(new Windows.Foundation.Point(selectedTab.ActualWidth, 0)).X;
+                    Note($"tabs: selected right edge {tabRight:F1} of {tabs.ActualWidth:F1}");
+                    if (tabRight > tabs.ActualWidth + 2 || tabRight < selectedTab.ActualWidth - 2)
+                        throw new InvalidOperationException("Selected settings tab is clipped");
+                    AppWindow.Resize(normal);
+                    await Task.Delay(500);
+                    settings.Navigate(Windows.System.VirtualKey.Up);
+                    CheckFocus("搜索设置");
                     var filter = Find<TextBox>(settings, t => t.PlaceholderText == "搜索设置")
                         ?? throw new InvalidOperationException("Missing settings search box");
                     filter.Focus(FocusState.Keyboard);
@@ -282,6 +347,7 @@ internal sealed partial class ShellWindow
                     await Task.Delay(300);
                     if (Find<Button>(settings, b => AutomationProperties.GetName(b) == "自定义更新地址，接口与网络") is null)
                         throw new InvalidOperationException("Missing settings search result");
+                    await Shot("9-settings-search", 1);
                     NavigateBack(false);
                     await Task.Delay(250);
                     CheckFocus("关于与更新");
@@ -321,12 +387,12 @@ internal sealed partial class ShellWindow
     }
 
     // Exercise physical mouse input over a card, including release on the same card.
-    private async Task VerifyHomeWheel(ScrollViewer page, ScrollViewer row, Action<string> note)
+    private async Task VerifyRowInput(EngineRowsPage owner, ScrollViewer page, ScrollViewer row, Action<string> note)
     {
         RateSmokeInput.RequireHostedProcess();
         SetForegroundWindow(WinRT.Interop.WindowNative.GetWindowHandle(this));
         var top = row.TransformToVisual(page).TransformPoint(default).Y + page.VerticalOffset;
-        page.ChangeView(null, top - 220, null, true);
+        page.ChangeView(null, Math.Max(0, top - 220), null, true);
         row.ChangeView(0, null, null, true);
         await Task.Delay(500);
 
@@ -349,7 +415,7 @@ internal sealed partial class ShellWindow
         finally { SendOwnedHomeInput([release], []); }
         await Task.Delay(400);
         note($"drag row=0->{row.HorizontalOffset:F1} page={before:F1}->{page.VerticalOffset:F1}");
-        if (row.HorizontalOffset < 100 || Math.Abs(page.VerticalOffset - before) > .5 || TopRows != _engineHome || _mpvPage != null)
+        if (row.HorizontalOffset < 100 || Math.Abs(page.VerticalOffset - before) > .5 || TopRows != owner || _mpvPage != null)
             throw new InvalidOperationException("Mouse drag scrolled the page, opened a card or did not move the row");
         row.ChangeView(0, null, null, true);
         await Task.Delay(300);

@@ -35,7 +35,7 @@ internal sealed partial class ShellWindow
                 if (_engine.ImportStableOnce(EngineTrialSession.StablePrefsPath) is { } imported)
                     DispatcherQueue.TryEnqueue(() => { RefreshPins(); SayOnHome(imported); });
                 _engine.ImportStableMedia();
-                Closed += (_, _) => { _engine?.Dispose(); _engine = null; };
+                Closed += (_, _) => { ClearHomeNotice(); _engine?.Dispose(); _engine = null; };
             }
             return _engine;
         }
@@ -289,9 +289,23 @@ internal sealed partial class ShellWindow
         };
     }
 
-    /// <summary>A line over the home for a few seconds.</summary>
-    private void SayOnHome(string text)
+    private Border? _homeNotice;
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _homeNoticeTimer;
+
+    private void ShowRemoved(string name) => SayOnHome($"已删除「{name}」", seconds: 3);
+
+    private void ClearHomeNotice()
     {
+        _homeNoticeTimer?.Stop();
+        _homeNoticeTimer = null;
+        if (!_exiting && _homeNotice is { } note) _root.Children.Remove(note);
+        _homeNotice = null;
+    }
+
+    private void SayOnHome(string text, int seconds = 5)
+    {
+        if (_exiting) return;
+        ClearHomeNotice();
         var words = new TextBlock { Text = text, FontFamily = BodyFont, FontSize = 18, Foreground = White, TextWrapping = TextWrapping.Wrap };
         var note = new Border
         {
@@ -299,11 +313,16 @@ internal sealed partial class ShellWindow
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 60), IsHitTestVisible = false,
         };
         Canvas.SetZIndex(note, 40);
+        _homeNotice = note;
         _root.Children.Add(note);
-        var timer = DispatcherQueue.CreateTimer();
-        timer.Interval = TimeSpan.FromSeconds(5);
+        var timer = _homeNoticeTimer = DispatcherQueue.CreateTimer();
+        timer.Interval = TimeSpan.FromSeconds(seconds);
         timer.IsRepeating = false;
-        timer.Tick += (_, _) => _root.Children.Remove(note);
+        timer.Tick += (_, _) =>
+        {
+            // A tick already queued by the previous timer must not dismiss its replacement.
+            if (ReferenceEquals(_homeNotice, note)) ClearHomeNotice();
+        };
         timer.Start();
     }
 

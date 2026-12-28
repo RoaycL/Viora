@@ -54,6 +54,7 @@ internal sealed partial class ShellWindow
     private readonly Border _rail = new() { HorizontalAlignment = HorizontalAlignment.Left };
     private readonly Border _railShade = new() { IsHitTestVisible = false, Visibility = Visibility.Collapsed };
     private readonly StackPanel _pages = new();
+    private readonly StackPanel _railFooter = new();
     private readonly List<(ShellPage Page, Button Button, NavigationRow Visual)> _nav = [];
     /// <summary>The mark at the top of the rail follows 桌面图标, like the taskbar's.</summary>
     private void ShowLogo(bool light) => _logo.Background = new ImageBrush
@@ -131,14 +132,14 @@ internal sealed partial class ShellWindow
         navGrid.Children.Add(new ScrollViewer
         {
             Content = _pages, HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            HorizontalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
+            HorizontalScrollMode = ScrollMode.Disabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
         });
-        var bottom = new StackPanel();
         _railRule.Background = Brush(ShellLayout.RailRule);
-        bottom.Children.Add(_railRule);
-        AddPage(bottom, ShellPage.Settings, style);
-        Grid.SetRow(bottom, 1);
-        navGrid.Children.Add(bottom);
+        _railFooter.Children.Add(_railRule);
+        AddPage(_railFooter, ShellPage.Settings, style);
+        Grid.SetRow(_railFooter, 1);
+        navGrid.Children.Add(_railFooter);
         _rail.Child = navGrid;
 
         _clock.Foreground = Brush(ShellLayout.ClockInk);
@@ -250,10 +251,17 @@ internal sealed partial class ShellWindow
             ? Math.Max(0, Math.Min(561 * s, _root.ActualHeight - 2 * ShellLayout.SafeTop * s))
             : double.PositiveInfinity;
         _rail.Margin = new Thickness(ShellLayout.RailLeft * s, ShellLayout.SafeTop * s, 0, ShellLayout.SafeTop * s);
-        _rail.Padding = new Thickness(ShellLayout.RailHorizontalPadding * s, ShellLayout.RailVerticalPadding * s,
-            ShellLayout.RailHorizontalPadding * s, ShellLayout.RailVerticalPadding * s);
+        _rail.Padding = new Thickness(0, ShellLayout.RailVerticalPadding * s, 0, ShellLayout.RailVerticalPadding * s);
         _rail.CornerRadius = new CornerRadius(ShellLayout.RailRadius * s);
         _rail.BorderThickness = new Thickness(s);
+        // Keep the side insets inside the scroll viewport. Left-anchored focus scaling
+        // paints into the right inset for both page and pinned server buttons.
+        // Count the border in the inset so the collapsed rail still fits a 56-unit slot.
+        double inset = ShellLayout.RailHorizontalPadding * s - _rail.BorderThickness.Left;
+        // Share the divider gap with the viewport so the last pin can grow downwards.
+        double bottomInset = ShellLayout.RuleTop * s / 2;
+        _pages.Padding = new Thickness(inset, 0, inset, bottomInset);
+        _railFooter.Padding = new Thickness(inset, 0, inset, 0);
         _rail.Background = !_glassAllowed ? ChromeGlass : expanded ? RailOpen : ControlGlass;
         _railShade.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
 
@@ -267,7 +275,7 @@ internal sealed partial class ShellWindow
         _logoWordmark.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
         _railRule.Width = ShellLayout.RuleWidth * s;
         _railRule.Height = s;
-        _railRule.Margin = new Thickness(ShellLayout.RuleLeft * s, ShellLayout.RuleTop * s, 0, ShellLayout.RuleBottom * s);
+        _railRule.Margin = new Thickness(ShellLayout.RuleLeft * s, ShellLayout.RuleTop * s - bottomInset, 0, ShellLayout.RuleBottom * s);
         foreach (var (_, _, nav) in _nav)
         {
             nav.Button.Height = nav.IconSlot.Width = ShellLayout.RailRow * s;

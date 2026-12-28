@@ -78,14 +78,22 @@ internal sealed partial class ShellWindow
     private async Task Reindex(string id, bool full)
     {
         if (!_indexing.Add(id)) return;
-        (_enginePage as LibraryPage)?.Draw();
-        try { await Engine.SyncAgain(id, full); }
+        try
+        {
+            (_enginePage as LibraryPage)?.Draw();
+            await Engine.SyncAgain(id, full);
+        }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
-            if (!_exiting) SayOnHome($"「{Engine.ServerName(id)}」的索引没有同步完：{EngineTrialSession.Describe(e)}");
+            // A late failure for a removed server must not replace the deletion notice.
+            if (!_exiting && Engine.Record(id) is { IndexEnabled: true } server && VioraEngineMethods.ParentalServerVisible(server))
+                SayOnHome($"「{EngineTrialSession.NameOf(server)}」索引未更新：{EngineTrialSession.Describe(e)}");
         }
-        _indexing.Remove(id);
-        (_enginePage as LibraryPage)?.Draw();
+        finally
+        {
+            _indexing.Remove(id);
+            if (!_exiting) (_enginePage as LibraryPage)?.Draw();
+        }
     }
 
     private static readonly Dictionary<ServerKind, string> KindNames = new()
@@ -500,7 +508,7 @@ internal sealed partial class ShellWindow
             Engine.RemoveServer(id);
             shell.RefreshPins();
             Draw();
-            shell.SayOnHome($"已删除「{name}」");
+            shell.ShowRemoved(name);
         }
     }
 

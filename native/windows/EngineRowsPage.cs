@@ -380,6 +380,19 @@ internal abstract class EngineRowsPage : Grid
 
     // ---- lines ----
 
+    // A page can be detached and mounted again on Back. Only the first layout
+    // needs the starting position. Later loads must keep the user's last drag.
+    protected static void SetInitialOffset(ScrollViewer row, double offset)
+    {
+        if (row.IsLoaded) row.ChangeView(offset, null, null, true);
+        else row.Loaded += Once;
+        void Once(object sender, RoutedEventArgs e)
+        {
+            row.Loaded -= Once;
+            row.ChangeView(offset, null, null, true);
+        }
+    }
+
     /// <summary>Puts <paramref name="line"/> where the one of the same name was, or at the end; focus inside stays on the same thing.</summary>
     protected void Put(Line line, Panel into)
     {
@@ -393,7 +406,7 @@ internal abstract class EngineRowsPage : Grid
             if (_lines[old].Scroll is { } was && line.Scroll is { } now && _lines[old].Stops.FirstOrDefault().Key == line.Stops.FirstOrDefault().Key)
             {
                 var offset = was.HorizontalOffset;
-                if (offset > 0) now.Loaded += (_, _) => now.ChangeView(offset, null, null, true);
+                if (offset > 0) SetInitialOffset(now, offset);
             }
             _lines[old] = line;
         }
@@ -617,7 +630,7 @@ internal abstract class EngineRowsPage : Grid
         var items = new StackPanel { Orientation = Orientation.Horizontal, Spacing = gap, Margin = new Thickness(Leading, 0, Right, 0) };
         var scroll = Sideways(items);
         var line = new Line(id, new Grid { Children = { scroll } }) { Scroll = scroll, ToTop = toTop };
-        BindRowInput(line);
+        BindRowInput(line.View, scroll, items);
         foreach (var (key, target) in buttons)
         {
             target.VerticalAlignment = VerticalAlignment.Center;
@@ -629,12 +642,10 @@ internal abstract class EngineRowsPage : Grid
 
     // An X-only ScrollViewer converts vertical wheel input to horizontal motion.
     // Bypass just that viewer so the page keeps its native wheel speed and inertia.
-    private static void BindRowInput(Line line)
+    protected static void BindRowInput(FrameworkElement host, ScrollViewer row, StackPanel items)
     {
-        var row = line.Scroll!;
-        var items = (StackPanel)row.Content;
+        BindMouseDrag(row, items);
         row.Background = null; // Let the page receive input outside the cards.
-        items.Background = PlayerUi.Brush(0); // Include gaps between the cards.
         PointerRoutedEventArgs? toPage = null;
         items.PointerWheelChanged += (_, e) =>
         {
@@ -647,15 +658,19 @@ internal abstract class EngineRowsPage : Grid
             toPage = e;
             e.Handled = true;
         };
-        line.View.AddHandler(PointerWheelChangedEvent, new PointerEventHandler((_, e) =>
+        host.AddHandler(PointerWheelChangedEvent, new PointerEventHandler((_, e) =>
         {
             if (!ReferenceEquals(e, toPage)) return;
             toPage = null;
             e.Handled = false;
         }), handledEventsToo: true);
+    }
 
-        // Flutter enabled mouse drags on its horizontal lists. Let the pressed
-        // button keep a click until the mouse actually travels along the row.
+    // Standalone strips also support mouse drags but retain native horizontal
+    // wheel handling. Keep a click until the mouse actually travels along the row.
+    protected static void BindMouseDrag(ScrollViewer row, StackPanel items)
+    {
+        items.Background = PlayerUi.Brush(0); // Include gaps between the cards.
         uint? pointer = null;
         Point start = default;
         double offset = 0;
@@ -711,7 +726,7 @@ internal abstract class EngineRowsPage : Grid
         row.Unloaded += (_, _) => Reset();
     }
 
-    private static ScrollViewer Sideways(UIElement items) => new()
+    protected static ScrollViewer Sideways(StackPanel items) => new()
     {
         Content = items, IsTabStop = false, HorizontalScrollMode = ScrollMode.Enabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
         VerticalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled, BringIntoViewOnFocusChange = false,
@@ -748,7 +763,7 @@ internal abstract class EngineRowsPage : Grid
         }
         section.Children.Add(scroll);
         var line = new Line(id, section) { Scroll = scroll, Pitch = size.Width + size.Gap };
-        BindRowInput(line);
+        BindRowInput(section, scroll, items);
         foreach (var card in model.Cards)
         {
             var (slot, target, load) = Card(card, model.Shape);

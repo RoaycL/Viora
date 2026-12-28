@@ -256,7 +256,7 @@ internal sealed class EngineDetailSurface : EngineRowsPage
         // The row opens at the episode to go on with.
         var at = show is null ? -1 : row.Cards.ToList().FindIndex(c => c.Key == show);
         if (at > 0 && _shownEpisodes != row.Title + row.Cards[0].Key && line.Scroll is { } scroll)
-            scroll.Loaded += (_, _) => scroll.ChangeView(at * line.Pitch, null, null, true);
+            SetInitialOffset(scroll, at * line.Pitch);
         _shownEpisodes = row.Title + row.Cards[0].Key;
         line.Remembered = show;
     }
@@ -406,7 +406,9 @@ internal sealed class EngineDetailSurface : EngineRowsPage
             file.Margin = new Thickness(0, 0, 0, 20);
             all.Children.Add(file);
         }
-        all.Children.Add(cards);
+        var scroll = Sideways(cards);
+        BindRowInput(all, scroll, cards);
+        all.Children.Add(scroll);
         if (PlayerRules.TimeOf(o.Item.AddedMs) is { } added)
         {
             var when = Words($"入库时间  {added.ToLocalTime():yyyy-MM-dd HH:mm}", 20, PlayerUi.TextTertiary);

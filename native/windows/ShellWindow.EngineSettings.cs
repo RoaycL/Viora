@@ -16,16 +16,15 @@ using VirtualKey = Windows.System.VirtualKey;
 
 namespace Viora.WinUI;
 
-// 设置 as the stable app lays it out (lib/features/settings/settings_page.dart): the categories with a
-// search box at the left, one panel at the right, everything changed in place or in a form over the
-// page. This file is the page itself; what each category holds is in ShellWindow.EngineSettings.*.cs.
+// Global navigation stays visible. A fixed tab strip and search field share
+// the page header; settings and search results scroll in the area below.
 internal sealed partial class ShellWindow
 {
     private void ShowEngineSettings() => Go(new SettingsPage(this));
 
     private sealed partial class SettingsPage : EngineListPage
     {
-        private const double CategoryWidth = 340, Gap = 48, Inset = 36;
+        private const double PanelTop = 204, Inset = 36;
 
         private static readonly (string Name, string Icon)[] Categories =
         [
@@ -64,7 +63,11 @@ internal sealed partial class ShellWindow
         private sealed record Part(string Id, FrameworkElement View, (string Key, Control Target)[] Stops, double Gap);
 
         private readonly ShellWindow shell;
-        private readonly StackPanel _list = new();
+        private readonly StackPanel _list = new() { Spacing = 8, Padding = new Thickness(22) };
+        private readonly ScrollViewer _results;
+        private readonly ScrollViewer _tabs;
+        private readonly List<Button> _hits = [];
+        private readonly List<Action> _paintTabs = [];
         private readonly TextBox _find = new() { PlaceholderText = "搜索设置", IsSpellCheckEnabled = false };
         private readonly List<Button> _entries = [];
         private string _listQuery = "";
@@ -83,45 +86,50 @@ internal sealed partial class ShellWindow
         {
             shell = window;
             Column.Padding = new Thickness(Inset);
-            var left = ShellLayout.ContentLeft + CategoryWidth + Gap;
-            Scroll.Margin = new Thickness(left + 1, ShellLayout.PageTop + 1, ShellLayout.SafeRight + 1, PlayerUi.SafeV + 1);
-            // Under inserts at the back. Keep the thin top highlight above the panel, outside the scroller.
+            var left = ShellLayout.ContentLeft;
+            Scroll.Margin = new Thickness(left + 1, PanelTop + 1, ShellLayout.SafeRight + 1, PlayerUi.SafeV + 1);
+            var heading = Words("设置", 40, bold: true);
+            heading.VerticalAlignment = VerticalAlignment.Center;
+            AutomationProperties.SetHeadingLevel(heading, Microsoft.UI.Xaml.Automation.Peers.AutomationHeadingLevel.Level1);
+            var search = SearchBox();
+            var header = new Grid
+            {
+                ColumnSpacing = 32, Height = 54, VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(left, ShellLayout.SafeTop, ShellLayout.SafeRight + 242, 0),
+                ColumnDefinitions = { new ColumnDefinition { Width = GridLength.Auto }, new ColumnDefinition() },
+                Children = { heading, search },
+            };
+            SetColumn(search, 1);
+            header.SizeChanged += (_, _) => search.Width = Math.Clamp(header.ActualWidth - heading.ActualWidth - header.ColumnSpacing, 0, 376);
+            Under(header);
+
+            var items = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Background = PlayerUi.Brush(0) };
+            _tabs = Sideways(items);
+            BindMouseDrag(_tabs, items);
+            _tabs.Height = 58;
+            _tabs.VerticalAlignment = VerticalAlignment.Top;
+            _tabs.Margin = new Thickness(left, 126, ShellLayout.SafeRight, 0);
+            AutomationProperties.SetName(_tabs, "设置分类");
+            for (var i = 0; i < Categories.Length; i++)
+            {
+                var tab = CategoryButton(i);
+                _entries.Add(tab);
+                items.Children.Add(tab);
+            }
+            _tabs.SizeChanged += (_, _) => RevealTab();
+            Under(_tabs);
+            _results = new ScrollViewer
+            {
+                Content = _list, Margin = Scroll.Margin, Visibility = Visibility.Collapsed, IsTabStop = false,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollMode = ScrollMode.Disabled,
+            };
+            Under(_results);
             Under(new Border
             {
-                Margin = new Thickness(left + 24, ShellLayout.PageTop, ShellLayout.SafeRight + 24, 0),
-                VerticalAlignment = VerticalAlignment.Top, Height = 1, IsHitTestVisible = false,
-                Background = new LinearGradientBrush
-                {
-                    StartPoint = new(0, 0), EndPoint = new(1, 0),
-                    GradientStops =
-                    {
-                        new GradientStop { Offset = 0, Color = PlayerUi.Argb(0x00FFFFFF) },
-                        new GradientStop { Offset = .5, Color = PlayerUi.Argb(0x1FFFFFFF) },
-                        new GradientStop { Offset = 1, Color = PlayerUi.Argb(0x00FFFFFF) },
-                    },
-                },
-            });
-            Under(new Border
-            {
-                Margin = new Thickness(left, ShellLayout.PageTop, ShellLayout.SafeRight, PlayerUi.SafeV), CornerRadius = new CornerRadius(24),
+                Margin = new Thickness(left, PanelTop, ShellLayout.SafeRight, PlayerUi.SafeV), CornerRadius = new CornerRadius(24),
                 BackgroundSizing = BackgroundSizing.OuterBorderEdge,
                 Background = PlayerUi.Brush(0x0DFFFFFF), BorderBrush = PlayerUi.Brush(0x12FFFFFF), BorderThickness = new Thickness(1),
             });
-            var heading = Words("设置", 40, bold: true);
-            AutomationProperties.SetHeadingLevel(heading, Microsoft.UI.Xaml.Automation.Peers.AutomationHeadingLevel.Level1);
-            var side = new Grid
-            {
-                Width = CategoryWidth, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(ShellLayout.ContentLeft, ShellLayout.PageTop, 0, PlayerUi.SafeV),
-                RowDefinitions = { new RowDefinition { Height = GridLength.Auto }, new RowDefinition { Height = GridLength.Auto }, new RowDefinition() },
-            };
-            var search = SearchBox();
-            var scroll = new ScrollViewer { Content = _list, IsTabStop = false, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, HorizontalScrollMode = ScrollMode.Disabled };
-            SetRow(search, 1);
-            SetRow(scroll, 2);
-            side.Children.Add(heading);
-            side.Children.Add(search);
-            side.Children.Add(scroll);
-            Under(side);
 
             _save = DispatcherQueue.CreateTimer();
             _save.Interval = TimeSpan.FromSeconds(.8);
@@ -134,7 +142,6 @@ internal sealed partial class ShellWindow
 
         public override void Start()
         {
-            DrawList();
             Draw();
         }
 
@@ -161,7 +168,7 @@ internal sealed partial class ShellWindow
             row.Children.Add(icon);
             row.Children.Add(_find);
             row.Children.Add(clear);
-            var box = new Border { Height = 48, CornerRadius = new CornerRadius(10), Background = PlayerUi.Brush(0x0FFFFFFF), BorderThickness = new Thickness(1), BorderBrush = PlayerUi.Brush(0), Padding = new Thickness(15, 0, 10, 0), Margin = new Thickness(0, 24, 0, 20), Child = row };
+            var box = new Border { Height = 48, CornerRadius = new CornerRadius(10), Background = PlayerUi.Brush(0x0FFFFFFF), BorderThickness = new Thickness(1), BorderBrush = PlayerUi.Brush(0), Padding = new Thickness(15, 0, 10, 0), Width = 376, HorizontalAlignment = HorizontalAlignment.Left, Child = row };
             _find.GotFocus += (_, _) => box.BorderBrush = PlayerUi.Brush(0x66FFFFFF);
             _find.LostFocus += (_, _) => box.BorderBrush = PlayerUi.Brush(0);
             box.Tapped += (_, _) => _find.Focus(FocusState.Pointer);
@@ -179,47 +186,69 @@ internal sealed partial class ShellWindow
         private void DrawList()
         {
             _list.Children.Clear();
-            _entries.Clear();
+            _hits.Clear();
             _listQuery = _find.Text.Trim();
+            var searching = _listQuery.Length != 0;
+            Scroll.Visibility = searching ? Visibility.Collapsed : Visibility.Visible;
+            _results.Visibility = searching ? Visibility.Visible : Visibility.Collapsed;
+            if (!searching) return;
             var words = _listQuery.ToLowerInvariant().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-            if (words.Length == 0)
+            foreach (var hit in Index.Where(e => words.All($"{e.Title} {Categories[e.Category].Name} {e.Words}".ToLowerInvariant().Contains)))
             {
-                _list.Spacing = 10;
-                for (var i = 0; i < Categories.Length; i++) _entries.Add(CategoryButton(i));
+                var result = HitButton(hit.Title, hit.Category);
+                _hits.Add(result);
+                _list.Children.Add(result);
             }
-            else
-            {
-                _list.Spacing = 6;
-                foreach (var hit in Index.Where(e => words.All($"{e.Title} {Categories[e.Category].Name} {e.Words}".ToLowerInvariant().Contains)))
-                    _entries.Add(HitButton(hit.Title, hit.Category));
-                if (_entries.Count == 0)
-                {
-                    var none = Words("没有找到相关设置", 22, PlayerUi.TextTertiary);
-                    none.Margin = new Thickness(18, 12, 0, 0);
-                    _list.Children.Add(none);
-                }
-            }
-            foreach (var entry in _entries) _list.Children.Add(entry);
+            if (_hits.Count == 0)
+                _list.Children.Add(Words("没有找到相关设置", 22, PlayerUi.TextTertiary));
+            _results.ChangeView(null, 0, null, true);
+        }
+
+        private void RevealTab()
+        {
+            var tab = _entries[_category];
+            if (!tab.IsLoaded || _tabs.ViewportWidth <= 0) return;
+            var left = tab.TransformToVisual(_tabs).TransformPoint(default).X;
+            var right = left + tab.ActualWidth - _tabs.ViewportWidth;
+            if (left < 0 || right > 0)
+                _tabs.ChangeView(Math.Clamp(_tabs.HorizontalOffset + (left < 0 ? left : right), 0, _tabs.ScrollableWidth), null, null, true);
         }
 
         private Button CategoryButton(int index)
         {
             var (name, icon) = Categories[index];
-            var chosen = index == _category;
             var button = Bare(name);
-            button.HorizontalAlignment = HorizontalAlignment.Stretch;
-            AutomationProperties.SetItemStatus(button, chosen ? "已选" : "");
-            var ink = PlayerUi.Brush(chosen ? 0xFFFFFFFF : PlayerUi.TextSecondary);
-            var label = Words(name, 19, chosen ? 0xFFFFFFFF : PlayerUi.TextSecondary, bold: chosen);
+            var label = Words(name, 20, bold: true);
             label.VerticalAlignment = VerticalAlignment.Center;
-            var marker = new Border { Width = 3, Height = 20, CornerRadius = new CornerRadius(2), Background = PlayerUi.Brush(Accent), Opacity = chosen ? 1 : 0, VerticalAlignment = VerticalAlignment.Center };
-            var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 14, Children = { marker, PlayerIcons.Create(icon, 21, ink), label } };
-            var face = new Border { Height = 48, CornerRadius = new CornerRadius(10), Padding = new Thickness(16, 0, 16, 0), Child = line };
+            var line = new StackPanel
+            {
+                Orientation = Orientation.Horizontal, Spacing = 10, VerticalAlignment = VerticalAlignment.Center,
+                Children = { PlayerIcons.Create(icon, 22, PlayerUi.Brush(0xFFFFFFFF)), label },
+            };
+            var marker = new Border { Height = 4, Width = 40, CornerRadius = new CornerRadius(2), Background = PlayerUi.Brush(Accent), VerticalAlignment = VerticalAlignment.Bottom };
+            var face = new Border
+            {
+                Height = 56, CornerRadius = new CornerRadius(12), Padding = new Thickness(16, 0, 16, 0),
+                Child = new Grid { Children = { line, marker } },
+            };
             button.Content = face;
-            Watch(button, on => face.Background = PlayerUi.Brush(chosen ? 0x14FFFFFFu : on ? 0x0AFFFFFFu : 0));
-            // The keys show a category as they pass it.
-            button.GotFocus += (_, _) => { if (button.FocusState == FocusState.Keyboard && index != _category) Choose(index, FocusState.Keyboard); };
-            button.Click += (_, _) => { if (index != _category) Choose(index, FocusState.Programmatic); };
+            var active = false;
+            void Paint()
+            {
+                var chosen = index == _category;
+                AutomationProperties.SetItemStatus(button, chosen ? "已选" : "");
+                line.Opacity = chosen || active ? 1 : .66;
+                marker.Opacity = chosen ? 1 : 0;
+                face.Background = PlayerUi.Brush(active ? 0x26FFFFFFu : chosen ? 0x15FFFFFFu : 0);
+            }
+            _paintTabs.Add(Paint);
+            Watch(button, on => { active = on; Paint(); });
+            button.GotFocus += (_, _) =>
+            {
+                if (button.FocusState == FocusState.Keyboard && index != _category) Choose(index, FocusState.Keyboard);
+                else if (index == _category) RevealTab();
+            };
+            button.Click += (_, _) => Choose(index, FocusState.Programmatic);
             return button;
         }
 
@@ -242,13 +271,19 @@ internal sealed partial class ShellWindow
         /// <summary>Shows a category; the keys (or the pointer) are on its name then.</summary>
         internal void Choose(int index, FocusState state = FocusState.Programmatic)
         {
-            Flush();
-            _category = index;
             if (_find.Text.Length > 0) _find.Text = "";
-            DrawList();
-            Draw();
-            _entries[index].UpdateLayout();
+            if (_listQuery.Length > 0) DrawList();
+            if (index != _category)
+            {
+                Flush();
+                var previous = _category;
+                _category = index;
+                _paintTabs[previous]();
+                _paintTabs[index]();
+                Draw();
+            }
             _entries[index].Focus(state);
+            RevealTab();
         }
 
         // ---- the panel ----
@@ -397,40 +432,51 @@ internal sealed partial class ShellWindow
         private void Form(string title, string? about, string saveLabel, Func<Task<bool>> save, params FormRow[] rows) =>
             OpenFormDialog(title, about, rows, save, saveLabel, () => { if (shell.Showing(this)) Draw(); });
 
-        // ---- keys: the categories at the left, the panel at the right ----
+        // ---- keys: search, tabs, then the active category ----
 
         private bool OnPanel => XamlRoot is { } root && FocusManager.GetFocusedElement(root) is DependencyObject at && Holder(at) is not null;
 
-        public override bool FocusFirst(FocusState state) =>
-            _entries.Count > 0 && _entries[_listQuery.Length == 0 ? _category : 0].Focus(state) || _find.Focus(state);
+        public override bool FocusFirst(FocusState state)
+        {
+            if (_listQuery.Length > 0) return _hits.Count > 0 && _hits[0].Focus(state) || _find.Focus(state);
+            return _entries[_category].Focus(state);
+        }
 
         public override bool Navigate(VirtualKey key)
         {
             if (FormOpen || Busy) return base.Navigate(key);
+            var at = XamlRoot is { } root ? FocusManager.GetFocusedElement(root) as Control : null;
             if (OnPanel)
             {
+                if (key == VirtualKey.Up && _parts.FirstOrDefault(p => p.Stops.Any(s => s.Target.IsEnabled)) is { } first &&
+                    first.Stops.Any(s => s.Target == at)) return FocusFirst(FocusState.Keyboard);
                 if (base.Navigate(key)) return true;
                 return key == VirtualKey.Left && FocusFirst(FocusState.Keyboard);
             }
-            var at = XamlRoot is { } root ? FocusManager.GetFocusedElement(root) as Control : null;
-            var place = at is Button b ? _entries.IndexOf(b) : -1;
+            if (at == _find)
+            {
+                if (key == VirtualKey.Down) FocusFirst(FocusState.Keyboard);
+                return true;
+            }
+            if (at is Button hit && _hits.IndexOf(hit) is var row and >= 0)
+            {
+                if (key == VirtualKey.Up && row == 0) _find.Focus(FocusState.Keyboard);
+                else if (key == VirtualKey.Up) _hits[row - 1].Focus(FocusState.Keyboard);
+                else if (key == VirtualKey.Down && row + 1 < _hits.Count) _hits[row + 1].Focus(FocusState.Keyboard);
+                return key != VirtualKey.Left;
+            }
             switch (key)
             {
-                case VirtualKey.Left: return false;
-                case VirtualKey.Right:
-                    _parts.SelectMany(p => p.Stops).Select(s => s.Target).FirstOrDefault(t => t.IsEnabled)?.Focus(FocusState.Keyboard);
-                    return true;
-                case VirtualKey.Up when place <= 0:
-                    _find.Focus(FocusState.Keyboard);
-                    return true;
-                case VirtualKey.Down when place < 0:
-                    if (_entries.Count > 0) FocusFirst(FocusState.Keyboard);
-                    return true;
-                default:
-                    var to = place + (key == VirtualKey.Up ? -1 : 1);
-                    if (to < _entries.Count) _entries[to].Focus(FocusState.Keyboard);
-                    return true;
+                case VirtualKey.Left when _category == 0: return false;
+                case VirtualKey.Left: Choose(_category - 1, FocusState.Keyboard); break;
+                case VirtualKey.Right when _category + 1 < _entries.Count: Choose(_category + 1, FocusState.Keyboard); break;
+                case VirtualKey.Up: _find.Focus(FocusState.Keyboard); break;
+                case VirtualKey.Down:
+                    if (_listQuery.Length > 0) FocusFirst(FocusState.Keyboard);
+                    else _parts.SelectMany(p => p.Stops).Select(s => s.Target).FirstOrDefault(t => t.IsEnabled)?.Focus(FocusState.Keyboard);
+                    break;
             }
+            return true;
         }
 
         public override bool Dismiss()
