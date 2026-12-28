@@ -66,7 +66,8 @@ internal sealed record ServerFeed(IReadOnlyList<ServerItem> Items, IReadOnlyList
 internal sealed partial class EngineTrialSession
 {
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<Task<bool>>> _opening = new();
-    private readonly HashSet<string> _offline = [];
+    private sealed record ProbeRun(ServerRecord Server, string Proxy, ClientIdentity Identity, long OfflineUntil = 0);
+    private readonly Dictionary<string, ProbeRun> _probes = [];
 
     public static string NameOf(ServerRecord r) => r.Name.Length > 0 ? r.Name
         : r.Lines.Length > 0 && Uri.TryCreate(r.Lines[0].Url, UriKind.Absolute, out var u) ? u.Host : r.Username;
@@ -76,8 +77,17 @@ internal sealed partial class EngineTrialSession
 
     public ServerRecord? Record(string id) => _store.Server(id);
 
-    /// <summary>Tested since the start, and no line answered.</summary>
-    public bool Offline(string id) => _offline.Contains(id);
+    private bool SameTarget(ProbeRun run, ServerRecord current) =>
+        run.Server.Kind == current.Kind && run.Server.Username == current.Username &&
+        run.Server.Lines.SequenceEqual(current.Lines) && run.Proxy == Settings.ProxyBase && run.Identity == IdentityFor(current);
+
+    /// <summary>Only explicit probes suppress requests. A new search retries after a minute.</summary>
+    public bool Offline(string id)
+    {
+        lock (_probes)
+            return _probes.TryGetValue(id, out var run) && run.OfflineUntil > Environment.TickCount64
+                && Record(id) is { } current && SameTarget(run, current);
+    }
 
     public bool HasPassword(string id) => _secrets.Get(Pw + id) is { Length: > 0 };
 
@@ -132,21 +142,25 @@ internal sealed partial class EngineTrialSession
     private string? _primaryId;
 
     /// <summary>Share only an in-flight restore between rows, searches and artwork requests.</summary>
-    public Task<bool> Ready()
+    public Task<bool> Ready() => Ready(null);
+
+    private Task<bool> Ready(HashSet<string>? skipped)
     {
         lock (_restoreGate)
         {
-            if (_restoring is { IsCompleted: false }) return _restoring;
+            if (_restoring is { IsCompleted: false })
+                return _primaryId is { } opening && skipped?.Contains(opening) == true ? Task.FromResult(false) : _restoring;
             if (ServerId is { } id && Record(id) is { } current && VioraEngineMethods.ParentalServerVisible(current))
             {
                 _primaryId = id;
-                return Task.FromResult(true);
+                return Task.FromResult(skipped?.Contains(id) != true);
             }
             var last = _store.Setting(LastServerKey);
             var visible = VisibleServers();
             var primary = visible.FirstOrDefault(r => r.Id == last) ?? visible.FirstOrDefault();
             _primaryId = primary?.Id;
-            return _restoring = primary is null ? Task.FromResult(false) : RestoreVisible(primary);
+            if (primary is null || skipped?.Contains(primary.Id) == true) return Task.FromResult(false);
+            return _restoring = RestoreVisible(primary);
         }
     }
 
@@ -362,11 +376,14 @@ internal sealed partial class EngineTrialSession
             }
         }
 
-        var ready = Ready();
+        // Keep local copies and the missed-server notice even when all lines failed.
+        var skipped = servers.Select(r => r.Id).Where(Offline).ToHashSet();
+        var ready = Ready(skipped);
         var primary = _primaryId;
-        var pending = new List<Task>(RefreshIndexes(ready, primary));
+        var pending = new List<Task>(RefreshIndexes(ready, primary, skipped));
         if (partial is not null && Merge()) partial(found);
-        pending.AddRange(servers.Select(r => ReadServer(r, a => a.Search(query, LiveLimit), LiveTimeout, r.Id == primary ? ready : null)));
+        pending.AddRange(servers.Where(r => !skipped.Contains(r.Id))
+            .Select(r => ReadServer(r, a => a.Search(query, LiveLimit), LiveTimeout, r.Id == primary ? ready : null)));
         // Aliases can only resolve into a readable index or one about to sign in.
         if (TmdbOn && servers.Any(r => r.IndexEnabled &&
             (owners.ContainsKey(r.Id) || (partial is null && LocalUser(r.Id) is { Length: > 0 }) || HasPassword(r.Id))))
@@ -406,7 +423,8 @@ internal sealed partial class EngineTrialSession
         if (found.Length == 0 && !live.Values.Any(Current))
         {
             if (failure is not null) throw failure;
-            if (!ready.IsCompletedSuccessfully || !ready.Result) throw new FormException("还没有登录媒体服务器，到「资源库」添加一台");
+            if ((primary is null || !skipped.Contains(primary)) && (!ready.IsCompletedSuccessfully || !ready.Result))
+                throw new FormException("还没有登录媒体服务器，到「资源库」添加一台");
         }
         return found;
     }
@@ -414,29 +432,43 @@ internal sealed partial class EngineTrialSession
     // ---- one server: speed test, line, sign-in, index, place ----
 
     /// <summary>Measures every line and brings the card's numbers up to date.</summary>
-    public async Task<ServerRecord?> Probe(string id)
+    public Task<ServerRecord?> Probe(string id) => Probe(id, 5000);
+
+    private async Task<ServerRecord?> Probe(string id, uint timeout)
     {
-        if (_store.Server(id) is not { } record) return null;
+        ProbeRun run;
+        lock (_probes)
+        {
+            if (Record(id) is not { } current) return null;
+            var until = _probes.TryGetValue(id, out var last) && SameTarget(last, current) ? last.OfflineUntil : 0;
+            run = new(current, Settings.ProxyBase, IdentityFor(current), until);
+            _probes[id] = run;
+        }
+        var record = run.Server;
         var saved = SavedSession(id);
         Task<ServerLine[]> Measure(string? user, string? token) => VioraEngineMethods.ProbeLines(
-            new LineProbe(record.Kind, record.Username, record.Lines, Settings.ProxyBase, user, token, 5000), IdentityFor(record));
+            new LineProbe(record.Kind, record.Username, record.Lines, run.Proxy, user, token, timeout), run.Identity);
         var lines = await Measure(saved?.UserId, saved?.Token);
         // A saved sign-in that ran out reads as "no line works": only the addresses then.
         if (saved is not null && lines.All(l => l.LatencyMs is null)) lines = await Measure(null, null);
-        if (lines.All(l => l.LatencyMs is null)) _offline.Add(id); else _offline.Remove(id);
-        Change(id, r => r with { Lines = r.Lines.Select(l => lines.FirstOrDefault(m => m.Id == l.Id) is { } m ? l with { LatencyMs = m.LatencyMs } : l).ToArray() });
-        if (!Offline(id) && _store.Server(id) is { Name.Length: 0 }) await ReadName(id);
-        Count(id);
-        return _store.Server(id);
-    }
-
-    private async Task ReadName(string id)
-    {
-        try
+        var down = lines.Length > 0 && lines.All(l => l.LatencyMs is null);
+        string? name = null;
+        if (!down && record.Name.Length == 0 && AccountOf(id) is { } account)
         {
-            if (AccountOf(id) is { } account && (await account.PublicInfo()).ServerName is { Length: > 0 } name) Change(id, r => r.Name.Length > 0 ? r : r with { Name = name });
+            try { name = (await account.PublicInfo()).ServerName; }
+            catch (EngineException e) { System.Diagnostics.Debug.WriteLine($"server name: {e.GetType().Name}"); }
         }
-        catch (EngineException e) { System.Diagnostics.Debug.WriteLine($"server name: {e.GetType().Name}"); }
+        lock (_probes)
+        {
+            var current = Record(id);
+            if (current is null || !ReferenceEquals(_probes.GetValueOrDefault(id), run) || !SameTarget(run, current))
+                return current;
+            if (down) _probes[id] = run with { Server = current with { Lines = lines }, OfflineUntil = Environment.TickCount64 + 60_000 };
+            else _probes.Remove(id);
+            Change(id, r => r with { Lines = lines, Name = r.Name.Length == 0 ? name ?? "" : r.Name });
+            Count(id);
+            return Record(id);
+        }
     }
 
     /// <summary>电影 / 剧集 on the card come from the server's index.</summary>
@@ -546,9 +578,12 @@ internal sealed partial class EngineTrialSession
         }
         _secrets.Put(Pw + id, null);
         _secrets.Put(SessionKey + id, null);
-        _store.RemoveServer(id);
+        lock (_probes)
+        {
+            _store.RemoveServer(id);
+            _probes.Remove(id);
+        }
         Settings.Touch();
-        _offline.Remove(id);
         if (_store.Setting(LastServerKey) == id) _store.SetSetting(LastServerKey, _store.Servers().FirstOrDefault()?.Id);
         if (PinnedIds().Contains(id)) Pin(id, false);
     }
@@ -651,10 +686,13 @@ internal sealed partial class EngineTrialSession
             account.Dispose();
             throw;
         }
-        _store.SaveServer(record with { UserId = userId });
+        lock (_probes)
+        {
+            _store.SaveServer(record with { UserId = userId });
+            _probes.Remove(record.Id);
+        }
         // An empty password is a real one for some servers; the vault can't hold it, so the sign-in alone stays.
         _secrets.Put(Pw + record.Id, draft.Password);
-        _offline.Remove(record.Id);
         Settings.Touch();
         Take(record.Id, account, userId);
         return _store.Server(record.Id)!;

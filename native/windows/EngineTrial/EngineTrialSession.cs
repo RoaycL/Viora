@@ -189,23 +189,8 @@ internal sealed partial class EngineTrialSession : IDisposable
     public async Task<(ServerRecord Record, ServerLine[] Lines)?> ProbeServerLines()
     {
         var id = ServerId ?? _store.Setting(LastServerKey);
-        var record = id is null ? null : _store.Server(id);
-        if (id is null || record is null) return null;
-        string? userId = null, token = null;
-        try
-        {
-            if (_secrets.Get(SessionKey + id) is { } json && JsonNode.Parse(json) is JsonObject o)
-            {
-                userId = o["userId"]?.GetValue<string>();
-                token = o["token"]?.GetValue<string>();
-            }
-        }
-        catch (JsonException) { }
-        var probed = await VioraEngineMethods.ProbeLines(
-            new LineProbe(record.Kind, record.Username, record.Lines, Settings.ProxyBase, userId, token, 4000), IdentityFor(record));
-        var updated = record with { Lines = probed };
-        _store.SaveServer(updated);
-        return (updated, probed);
+        if (id is null || await Probe(id, 4000) is not { } updated) return null;
+        return (updated, updated.Lines);
     }
 
     /// <summary>Picks a line (null = automatic, the fastest); the next sign-in uses it.</summary>
@@ -868,9 +853,10 @@ internal sealed partial class EngineTrialSession : IDisposable
     private sealed record IndexReply(bool Changed, string? Missed = null);
 
     // A slow login must not keep another server from refreshing or publishing its index.
-    private Task<IndexReply>[] PrepareOtherServers(bool all, string? primary = null)
+    private Task<IndexReply>[] PrepareOtherServers(bool all, string? primary = null, HashSet<string>? skipped = null)
     {
-        var records = VisibleServers().Where(r => r.IndexEnabled && (all || r.Aggregate) && r.Id != (primary ?? ServerId)).ToArray();
+        var records = VisibleServers().Where(r => r.IndexEnabled && (all || r.Aggregate) && r.Id != (primary ?? ServerId)
+            && skipped?.Contains(r.Id) != true).ToArray();
         if (records.Length == 0) return [];
         var scopes = IndexScopes();
         _store.BindIndexAccounts(scopes);
@@ -905,14 +891,14 @@ internal sealed partial class EngineTrialSession : IDisposable
     private async Task<string[]> PrepareOtherServers() =>
         (await Task.WhenAll(PrepareOtherServers(all: false))).Select(r => r.Missed).OfType<string>().ToArray();
 
-    private Task<IndexReply>[] RefreshIndexes(Task<bool> ready, string? primary)
+    private Task<IndexReply>[] RefreshIndexes(Task<bool> ready, string? primary, HashSet<string>? skipped = null)
     {
         async Task<IndexReply> Primary()
         {
             if (!await ready || ServerId != primary) return new(false);
             return new(await EnsureIndex());
         }
-        return [Primary(), .. PrepareOtherServers(all: true, primary)];
+        return [Primary(), .. PrepareOtherServers(all: true, primary, skipped)];
     }
 
     /// <summary>

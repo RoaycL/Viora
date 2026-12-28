@@ -63,6 +63,8 @@ var delayedViews = new TaskCompletionSource(TaskCreationOptions.RunContinuations
 var finishViews = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 var holdViews = false;
 var failViews = false;
+var offlineFirst = false;
+var offlineSecond = false;
 var indexStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 var releaseIndex = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 var incrementalRequests = 0;
@@ -128,6 +130,7 @@ var firstServer = Serve(listener, shutdown.Token,
             ctx.Response.ContentLength64 = bytes.Length;
             await ctx.Response.OutputStream.WriteAsync(bytes);
         }
+        else if (path == "/emby/System/Info/Public" && Volatile.Read(ref offlineFirst)) status = 503;
         else if (path == "/emby/System/Info/Public") reply = new { ServerName = "loopback", Version = "4.8.0", Id = "srv" };
         else if (path.StartsWith("/emby/Videos/m1/stream"))
         {
@@ -252,6 +255,11 @@ var secondServer = Serve(listener2, shutdown.Token,
                 reply = new { AccessToken = "tok-2", User = new { Id = "u2" } };
             else status = 401;
         }
+        else if (path == "/emby/System/Info/Public")
+        {
+            if (Volatile.Read(ref offlineSecond)) status = 503;
+            else reply = new { ServerName = "second", Version = "4.8.0", Id = "srv2" };
+        }
         else if (token != "tok-2") status = 401;
         else if (path == "/emby/Users/u2/Views")
             reply = new { Items = new[] { new { Id = "libB", Name = "纪录片", CollectionType = "movies" } }, TotalRecordCount = 1 };
@@ -297,7 +305,32 @@ try
             "one letter uses the saved owner's index before login and reuses its single publication");
         await home.SearchEverywhere("e\u0301");
         lock (seen) Check(seen.Count == 0, "one text element never probes a session, refreshes an index or calls TMDB");
+        var coldId = home.Servers().Single().Id;
+        Volatile.Write(ref offlineFirst, true);
+        await home.Probe(coldId);
+        lock (seen) seen.Clear();
+        var localMovie = await home.SearchEverywhere("movi");
+        var none = await home.SearchEverywhere("unknown");
+        lock (seen) Check(home.ServerId is null && localMovie is [{ Copies: [{ Item.Id: "m1" }] }] && none.Count == 0 &&
+            home.SearchMissed.Count == 1 && !seen.Any(r => r.Contains("/emby/")),
+            "offline primary keeps local results and missed notice without cold restore, sync or live search");
+        Volatile.Write(ref offlineFirst, false);
+        await home.Probe(coldId);
+        Check(!home.Offline(coldId), "successful manual probe clears offline state");
         Volatile.Write(ref holdViews, true);
+        var oldProbe = home.Probe(coldId);
+        await delayedViews.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        using (var editor = Store.Open(homeDb))
+        {
+            var current = editor.Server(coldId)!;
+            editor.SaveServer(current with { Lines = [current.Lines[0] with { Name = "edited", LatencyMs = 12345 }] });
+        }
+        finishViews.TrySetResult();
+        Check((await oldProbe)?.Lines is [{ Name: "edited", LatencyMs: 12345 }],
+            "late probe cannot overwrite a line edited while the session check was pending");
+        delayedViews = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        finishViews = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (seen) seen.Clear();
         var ready = home.Ready();
         var watching = home.ContinueWatching(homeReady: ready);
         await delayedViews.Task.WaitAsync(TimeSpan.FromSeconds(10));
@@ -821,6 +854,15 @@ try
             "warm local search publishes exactly once");
         lock (seen) Check(seen.Count == 0 && beforeSecond == Volatile.Read(ref secondRequests),
             "warm one-letter search makes zero requests on either server");
+        Volatile.Write(ref offlineSecond, true);
+        await trial.Probe(b.Id);
+        beforeSecond = Volatile.Read(ref secondRequests);
+        var localPlanet = await trial.SearchEverywhere("planet");
+        Check(trial.Offline(b.Id) && localPlanet.Any(t => t.Copies.Any(c => c.ServerId == b.Id))
+            && trial.SearchMissed.Contains(EngineTrialSession.NameOf(b)) && beforeSecond == Volatile.Read(ref secondRequests),
+            "offline secondary keeps indexed copies but receives no search requests");
+        Volatile.Write(ref offlineSecond, false);
+        await trial.Probe(b.Id);
         var indexedScope = trial.HomeScope;
         await trial.SetIndexed(b.Id, false);
         Check(indexedScope != trial.HomeScope && (await trial.SearchEverywhere("p")).Count == 0,
