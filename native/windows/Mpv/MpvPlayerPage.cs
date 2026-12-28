@@ -661,8 +661,11 @@ internal sealed partial class MpvPlayerPage : Grid
         _tried.Clear();
         _error.Visibility = Visibility.Collapsed;
         if (_stream is not { } stream) return;
-        if (stream.Recorder.Closed) _ = HandOver(() => stream.Replay(0));
-        else Open(stream with { StartMs = RecoveryPosition(stream) }, transcoded: _transcoded);
+        // A failed handover has already stopped the old recorder. Its last
+        // confirmed position still belongs to this title, even with mpv idle.
+        var at = _finished ? 0 : RecoveryPosition(stream);
+        if (stream.Recorder.Closed) _ = HandOver(() => stream.Replay(at));
+        else Open(stream with { StartMs = at }, transcoded: _transcoded);
     }
 
     /// <summary>The original can't be played here: once, ask the server to transcode and go on from the same spot.</summary>
@@ -1283,11 +1286,11 @@ internal sealed partial class MpvPlayerPage : Grid
         var rows = new List<(string, string?)>
         {
             ("播放内核", "mpv"),
-            ("解码器", mpv.Get("hwdec-current") is { Length: > 0 } hw and not "no" ? $"硬解 · {hw}" : "软解（CPU）"),
+            ("解码器", DecoderStatus()),
             ("丢帧", mpv.Get("frame-drop-count") is { } dropped ? $"{dropped} 帧" : null),
             ("分辨率", mpv.Get("video-params/w") is { } w && mpv.Get("video-params/h") is { } h ? $"{w} × {h}" : null),
             ("帧率", mpv.GetDouble("container-fps") is { } fps ? $"{fps:0.000} fps" : null),
-            ("动态范围", _context is { } c ? PlayerRules.Range(c.Source) : null),
+            ("片源动态范围", _context is { } c ? PlayerRules.Range(c.Source) : null),
             ("视频编码", mpv.Get("video-codec")),
             ("音轨", mpv.Tracks().FirstOrDefault(t => t.Type == "audio" && t.Selected)?.Label),
             ("音频输出", mpv.Get("audio-out-params/format") is { } format
@@ -1430,6 +1433,21 @@ internal sealed partial class MpvPlayerPage : Grid
 
     /// <summary>Runs the transcode fallback as if the original could not be played.</summary>
     internal bool ShotTranscode() => TryTranscode();
+
+    // Last step before closing the fixture. Simulate a failed source switch
+    // and intercept the actual replay request without opening another URL.
+    internal async Task<string> ShotRetryAfterSwitch()
+    {
+        if (_stream is not { } stream || _finished) throw new InvalidOperationException("No active stream for retry");
+        long? requested = null;
+        _stream = stream with { Replay = at => { requested = at; return Task.CompletedTask; } };
+        await HandOver(() => Task.FromException(new FormException("模拟切换失败")));
+        var saved = stream.Recorder.LastPosition;
+        Retry();
+        if (saved is not > 0 || requested != saved)
+            throw new InvalidOperationException($"Replay started at {requested} instead of {saved}");
+        return $"saved={saved} requested={requested}";
+    }
 
     internal bool ShotTranscoded => _transcoded;
     internal string ShotState => $"mpv {(_loaded ? (_paused ? "Paused" : "Playing") : "loading")} at {PlayerRules.Clock(_positionS)} of {PlayerRules.Clock(_durationS)}; " +

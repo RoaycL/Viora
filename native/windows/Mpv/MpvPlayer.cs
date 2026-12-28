@@ -133,10 +133,8 @@ internal sealed unsafe class MpvPlayer : IDisposable
         finally { MpvNative.FreeArgs(array); }
     }
 
-    public void Set(string name, string value)
-    {
-        if (_ctx != IntPtr.Zero) MpvNative.SetPropertyString(_ctx, name, value);
-    }
+    public bool Set(string name, string value) =>
+        _ctx != IntPtr.Zero && MpvNative.SetPropertyString(_ctx, name, value) >= 0;
 
     public string? Get(string name)
     {

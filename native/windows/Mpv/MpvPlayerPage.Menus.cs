@@ -58,8 +58,8 @@ internal sealed partial class MpvPlayerPage
         if (_context is { } title && _durationS > 0)
             items.Add(PlayerMenuItem.Sub("片头片尾标记" + (_mark.IsEmpty ? "" : " · 已标记"), PlayerIcons.BookmarkAddOutlined,
                 $"片头片尾标记（{(IsEpisode ? $"第 {title.Item.SeasonNumber ?? 0} 季各集通用" : "这部电影")}）", MarkItems));
-        var hard = _prefs.HardwareDecoding;
-        items.Add(new($"解码方式 · {(hard ? "硬解" : "软解")}（切换到{(hard ? "软解" : "硬解")}）", PlayerIcons.DeveloperBoard, ToggleDecoding));
+        var policy = _prefs.HardwareDecoding ? "硬解优先" : "仅软解";
+        items.Add(new($"{policy} · {DecoderStatus()}", PlayerIcons.DeveloperBoard, ToggleDecoding));
         items.Add(new("媒体信息", PlayerIcons.InfoOutlined, ToggleInfo));
         return items;
     }
@@ -76,12 +76,29 @@ internal sealed partial class MpvPlayerPage
         Toast("画面比例：" + Fits[fit]);
     }
 
+    private string DecoderStatus() => (_loaded ? _mpv?.Get("hwdec-current") : null) switch
+    {
+        null or "" => "解码状态未知",
+        "no" => "软解（CPU）",
+        var hw => $"硬解 · {hw}",
+    };
+
     private void ToggleDecoding()
     {
         var on = !_prefs.HardwareDecoding;
-        _prefs.HardwareDecoding = on;
-        _mpv?.Set("hwdec", on ? "auto-safe" : "no");
-        Toast(on ? "已改为硬解" : "已改为软解（CPU 占用会变高，4K 片源可能卡顿）");
+        if (_mpv?.Set("hwdec", on ? "auto-safe" : "no") != true)
+        {
+            MpvTrace.Write($"operation=hwdec preferHardware={on} outcome=rejected");
+            Toast("播放器未能切换解码方式，已保留原设置");
+            return;
+        }
+        try { _prefs.HardwareDecoding = on; }
+        catch (EngineException e)
+        {
+            Toast("本次已切换，未能保存解码设置：" + EngineTrialSession.Describe(e));
+            return;
+        }
+        Toast(on ? "已启用硬解优先，不支持时使用软解" : "已改为仅软解，4K 片源可能卡顿");
     }
 
     /// <summary>The server's chapters, else the file's own (a server may not have read them, a download has no server).</summary>

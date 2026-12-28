@@ -228,6 +228,7 @@ internal sealed partial class ShellWindow
                                 Note($"after transcode: transcoded {mpv.ShotTranscoded}; {mpv.ShotState}");
                                 var again = await mpv.ShotProbe(Path.Combine(dir, "5d-mpv-transcoded.bmp"));
                                 Note($"transcoded picture: {(again is { } t ? $"top 0x{t.Top:X8} bottom 0x{t.Bottom:X8}" : "none")}");
+                                if (testInput) Note($"switch retry: {await mpv.ShotRetryAfterSwitch()}");
                                 mpv.Close();
                                 CheckCaption(true);
                                 Note($"player closed: {_mpvPage is null}; window {AppWindow.Size.Width}x{AppWindow.Size.Height}");
@@ -241,7 +242,7 @@ internal sealed partial class ShellWindow
                                 player.Close();
                             }
                         }
-                        catch (Exception e) { Note($"player: {e.GetType().Name}: {EngineTrialSession.Describe(e)}"); }
+                        catch (Exception e) when (!testInput) { Note($"player: {e.GetType().Name}: {EngineTrialSession.Describe(e)}"); }
                     }
                 }
                 SelectPage(ShellPage.History);
