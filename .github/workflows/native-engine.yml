@@ -329,8 +329,23 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+      # SwiftShader lost color buffers and the emulator exited during rotation.
+      # Use Mesa on the CPU with an isolated local display for this job only.
+      - name: Start a local display for Mesa
+        run: |
+          Xvfb :99 -screen 0 1920x1920x24 -nolisten tcp > "$RUNNER_TEMP/xvfb.log" 2>&1 &
+          for i in {1..30}; do
+            if [ -S /tmp/.X11-unix/X99 ]; then exit 0; fi
+            sleep 0.2
+          done
+          cat "$RUNNER_TEMP/xvfb.log"
+          exit 1
       - name: Install stable, let it seal a password, install the takeover package over it
         uses: reactivecircus/android-emulator-runner@v2
+        env:
+          DISPLAY: ':99'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          LP_NUM_THREADS: '2'
         with:
           # Match the API 36 AOSP image used by the local arm64 upgrade check.
           # On the API 34 Google APIs image the whole emulator intermittently exited.
@@ -340,7 +355,7 @@ jobs:
           profile: pixel_6
           cores: 2
           # Start at the test resolution to avoid a full SurfaceFlinger resize during boot.
-          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader -feature -Vulkan -skin 800x1680
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu host -feature -Vulkan -skin 800x1680
           script: scripts/native/tv-upgrade-check.sh takeover/stable.apk takeover/viora-tv-takeover.apk
       - name: Diagnose emulator exit on the host
         if: failure()
