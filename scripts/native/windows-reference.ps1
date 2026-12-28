@@ -1,5 +1,5 @@
 # CI comparison only. Run the published build on a separate disposable Windows runner.
-param([string]$NativeExe)
+param([string]$NativeExe, [switch]$MigratedLibrary)
 $ErrorActionPreference = 'Stop'
 $dir = if ($NativeExe) { "$env:RUNNER_TEMP/windows-native" } else { "$env:RUNNER_TEMP/windows-reference" }
 New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -68,6 +68,20 @@ try {
             $g.CopyFromScreen($origin, [Drawing.Point]::Empty, $client.Size)
             $bitmap.Save("$dir/$name-screen.png", [Drawing.Imaging.ImageFormat]::Png)
         } finally { $g.Dispose(); $bitmap.Dispose() }
+    }
+    if ($MigratedLibrary) {
+        Save-VioraWindow migrated-home
+        Save-VioraWindow migrated-library 41 154
+        if ($p.HasExited) { throw "Library click exited the app with code $($p.ExitCode)" }
+        Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+        $root = [Windows.Automation.AutomationElement]::FromHandle($hw)
+        foreach ($server in 'ci-from-stable','ci-with-badge') {
+            $match = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $server)
+            $card = $root.FindFirst([Windows.Automation.TreeScope]::Descendants, $match)
+            if (!$card -or $card.Current.IsOffscreen) { throw "Missing library card $server" }
+            Write-Output "Visible library card: $server"
+        }
+        return
     }
     Save-VioraWindow 0-first-run
     Save-VioraWindow 2-library 41 154

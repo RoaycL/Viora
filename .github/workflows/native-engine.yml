@@ -375,19 +375,39 @@ jobs:
   windows-reference:
     if: (inputs.platform == 'reference' || inputs.platform == 'windows') && inputs.upgrade_run_id == ''
     runs-on: windows-2025
+    permissions:
+      contents: read
+      actions: read
     timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Capture matching windows from the last desktop release
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: previous
+          run-id: 52197917897
+          github-token: ${{ github.token }}
+      - name: Reproduce the click on the previous native portable build
         shell: pwsh
-        run: ./scripts/native/windows-reference.ps1
+        run: |
+          Expand-Archive (Get-ChildItem previous/*portable.zip).FullName "$env:RUNNER_TEMP/previous"
+          New-Item -ItemType Directory -Force "$env:APPDATA/Viora/Viora" | Out-Null
+          $config = '{"servers":[{"id":"ci1","type":"jellyfin","name":"ci-from-stable","username":"ci","lines":[{"id":"l1","name":"","url":"http://127.0.0.1:9"}]},{"id":"ci2","type":"emby","name":"ci-with-badge","adult":true,"username":"ci","lines":[{"id":"l2","name":"","url":"http://127.0.0.1:9"}]}]}'
+          @{ 'flutter.viora.config.v1' = $config } | ConvertTo-Json | Set-Content -Encoding utf8 "$env:APPDATA/Viora/Viora/shared_preferences.json"
+          try {
+            ./scripts/native/windows-reference.ps1 -NativeExe "$env:RUNNER_TEMP/previous/Viora.Native.Windows.exe" -MigratedLibrary
+          } finally {
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = (Get-Date).AddMinutes(-3) } -ErrorAction SilentlyContinue |
+              Where-Object { $_.ProviderName -in 'Application Error', '.NET Runtime' } |
+              Select-Object -First 3 | ForEach-Object { Write-Output ($_.Message -split "`n" | Select-Object -First 40) }
+          }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: viora-windows-reference
-          path: ${{ runner.temp }}/windows-reference
+          path: ${{ runner.temp }}/windows-native
           retention-days: 7
           if-no-files-found: error
 
