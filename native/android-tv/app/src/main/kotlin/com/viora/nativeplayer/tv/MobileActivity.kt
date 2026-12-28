@@ -65,7 +65,7 @@ internal class MobileActivity : ComponentActivity() {
     lateinit var browser: EngineBrowser
         private set
     val downloadDir get() = TvEngine.downloadDir(this)
-    val images by lazy { PosterLoader(this, scope, { _, _ -> null }) }
+    val images by lazy { PosterLoader(this, scope) }
 
     private val synced: () -> Unit = {
         val state = browser.webDavSync.state

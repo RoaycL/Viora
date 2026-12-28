@@ -285,8 +285,8 @@ jobs:
             adb install -r -g apk/app-debug.apk
             adb install -r -g apk/app-debug-androidTest.apk
             adb shell am instrument -w -e posterScroll run com.viora.nativeplayer.tv.test/com.viora.nativeplayer.tv.NativePlaybackSmoke | tee scroll.txt
-            grep -q 'VIORA_POSTER_SCROLL posters frames=' scroll.txt
             grep 'VIORA_POSTER_SCROLL' scroll.txt >> "$GITHUB_STEP_SUMMARY"
+            for mode in no-images disk posters; do grep -Eq "VIORA_POSTER_SCROLL $mode frames=[1-9]" scroll.txt || exit 1; done
             # Screenshots of the server pages against the public Jellyfin demo (debug build only).
             adb shell am start -n com.viora.nativeplayer.tv/.EngineTvActivity --es shots 1 --es demo https://demo.jellyfin.org/stable || true
             for i in $(seq 1 60); do sleep 5; adb shell run-as com.viora.nativeplayer.tv cat files/shots/shots.log 2>/dev/null | grep -q -E ' done$' && break; done; true

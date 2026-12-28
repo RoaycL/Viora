@@ -9,6 +9,9 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
+import android.graphics.drawable.Drawable
+import android.os.Handler
+import android.os.Looper
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
@@ -16,7 +19,6 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.recyclerview.widget.DiffUtil
@@ -77,9 +79,21 @@ internal class Card(
 }
 
 /** The picture of a card with everything drawn on it in one view, so a wall of cards stays cheap. */
-private class CardPicture(context: Context, private val shape: Shape) : ImageView(context) {
+private class CardPicture(context: Context, private val shape: Shape) : View(context) {
+    // Artwork never changes a card's dimensions. Update just this display list on arrival.
+    private var bitmap: Bitmap? = null
+    private var placeholder: Drawable? = null
+    val hasPicture get() = bitmap != null
+
+    fun show(image: Bitmap?, fallback: String? = null) {
+        bitmap = image
+        placeholder = if (fallback != null && shape != Shape.BRAND) Tv.placeholder(fallback) else null
+        invalidate()
+    }
+
     var progress: Float? = null
-    var shade = false
+    private val shade = shape == Shape.LANDSCAPE || shape == Shape.LIBRARY
+    private val imagePaint = Paint(Paint.FILTER_BITMAP_FLAG)
     var chosen = false
         set(value) { if (field != value) { field = value; invalidate() } }
     var dim = false
@@ -94,6 +108,22 @@ private class CardPicture(context: Context, private val shape: Shape) : ImageVie
         super.onDraw(canvas)
         val w = width.toFloat()
         val h = height.toFloat()
+        val image = bitmap
+        if (shape == Shape.BRAND) canvas.drawColor(0xFFF2F2F5.toInt())
+        if (image == null) {
+            placeholder?.let {
+                it.setBounds(0, 0, width, height)
+                it.draw(canvas)
+            }
+        } else {
+            // Brand logos fit inside the original insets. Other artwork fills the rounded parent.
+            val scale = if (shape == Shape.BRAND) minOf((w - 112) / image.width, (h - 96) / image.height)
+                else maxOf(w / image.width, h / image.height)
+            val left = (w - image.width * scale) / 2
+            val top = (h - image.height * scale) / 2
+            rect.set(left, top, w - left, h - top)
+            canvas.drawBitmap(image, null, rect, imagePaint)
+        }
         if (shade) canvas.drawRect(0f, h / 2, w, h, shadePaint)
         if (dim) canvas.drawColor(0x8007080B.toInt())
         if (chosen) {
@@ -118,6 +148,7 @@ private class CardPicture(context: Context, private val shape: Shape) : ImageVie
 internal class CardView(context: Context, private val shape: Shape, private val images: PosterLoader) : LinearLayout(context) {
     val box = FocusBox(context, shape.radius)
     private val picture = CardPicture(context, shape)
+    val hasPicture get() = picture.hasPicture
     private val name = context.text(if (shape == Shape.LIBRARY) 28 else 24, face = Tv.BLACK, lines = 2)
     private val tag = context.text(16, 0xE6FFFFFF.toInt())
     private val caption = context.text(18, 0xE0FFFFFF.toInt())
@@ -135,9 +166,8 @@ internal class CardView(context: Context, private val shape: Shape, private val 
         val person = shape == Shape.PERSON
         gravity = if (person) Gravity.CENTER_HORIZONTAL else Gravity.START
         val clip = FrameLayout(context).apply { clipRound(shape.radius) }
-        picture.scaleType = if (shape == Shape.BRAND) ImageView.ScaleType.FIT_CENTER else ImageView.ScaleType.CENTER_CROP
-        if (shape == Shape.BRAND) picture.setPadding(56, 48, 56, 48)
         clip.addView(picture, FILL, FILL)
+        name.setTextColor(if (shape == Shape.BRAND) Tv.INK else Tv.WHITE)
         name.setShadowLayer(12f, 0f, 0f, 0x99000000.toInt())
         clip.addView(name, if (shape == Shape.BRAND) frame(gravity = Gravity.CENTER, left = 20, right = 20) else frame(FILL, WRAP, Gravity.BOTTOM, 14, 0, 14, 14))
         tag.setPadding(10, 4, 10, 4)
@@ -170,7 +200,6 @@ internal class CardView(context: Context, private val shape: Shape, private val 
         box.contentDescription = listOfNotNull(c.title, c.suffix, c.subtitle, c.tag, c.caption).joinToString("，")
         box.onMenu = c.onMenu
         box.onPlay = c.onPlay
-        name.text = c.title
         title.show(c.title.takeIf { shape.labels > 0 })
         if (c.suffix != null) title.text = SpannableStringBuilder("${c.title}  ${c.suffix}").apply {
             setSpan(ForegroundColorSpan(Tv.TEXT3), c.title.length, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -186,37 +215,42 @@ internal class CardView(context: Context, private val shape: Shape, private val 
         }
         tick.visibility = if (c.watched) View.VISIBLE else View.GONE
         picture.progress = c.progress
-        picture.shade = shape == Shape.LANDSCAPE || shape == Shape.LIBRARY
         picture.chosen = c.chosen
         picture.dim = c.resources == 0 && !box.isFocused
         job?.cancel()
-        job = null
         val pic = c.pic
-        val cached = pic?.let { images.cached(it.identity, shape.w) }
-        if (cached != null) return picture(cached)
-        picture.setImageDrawable(null)
-        picture.background = if (shape == Shape.BRAND) Tv.round(0xFFF2F2F5.toInt(), 0f) else Tv.placeholder(c.key)
-        name.setTextColor(if (shape == Shape.BRAND) Tv.INK else Tv.WHITE)
+        job = pic?.let {
+            images.load(it.identity, shape.w, shape.h, it.source) { bitmap ->
+                if (card === c && bitmap != null) picture(bitmap)
+            }
+        }
+        if (pic != null && job == null) return // already painted from memory
+        picture.show(null, c.key)
+        if (shape != Shape.PERSON) name.text = c.title
         name.visibility = if (shape == Shape.PERSON) View.GONE else View.VISIBLE
-        if (pic != null) job = images.load(pic.identity, shape.w, shape.h, pic.source) { if (card === c && it != null) picture(it) }
     }
 
     private fun picture(bitmap: Bitmap) {
-        picture.setImageBitmap(bitmap)
-        picture.background = if (shape == Shape.BRAND) Tv.round(0xFFF2F2F5.toInt(), 0f) else null
-        name.visibility = View.GONE
+        picture.show(bitmap)
+        if (shape != Shape.PERSON) name.visibility = View.INVISIBLE
     }
 
     fun recycle() {
         job?.cancel()
         job = null
         card = null
-        picture.setImageDrawable(null)
+        box.onMenu = null
+        box.onPlay = null
+        picture.show(null)
     }
 
     private fun TextView.show(value: String?) {
-        text = value.orEmpty()
-        visibility = if (value.isNullOrEmpty()) View.GONE else View.VISIBLE
+        if (value.isNullOrEmpty()) {
+            visibility = View.GONE
+        } else {
+            text = value
+            visibility = View.VISIBLE
+        }
     }
 }
 
@@ -247,10 +281,24 @@ internal class CardPool(val images: PosterLoader) {
         // The title, controls and retry action belong to one page, even after scrolling offscreen.
         setMaxRecycledViews(WALL_HEADER, 0)
     }
+    private val handler = Handler(Looper.getMainLooper())
+    private val resumeImages = Runnable { images.idle.value = true }
     val scrolls = object : RecyclerView.OnScrollListener() {
         override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
+            handler.removeCallbacks(resumeImages)
             images.idle.value = newState != RecyclerView.SCROLL_STATE_SETTLING
         }
+    }
+
+    // Without animations scrollBy never enters SETTLING. A burst of key repeats should
+    // still only download the cards the viewer stops on, even if this view detaches.
+    fun step(view: RecyclerView, dx: Int, dy: Int) {
+        view.stopScroll()
+        if (dx == 0 && dy == 0) return
+        handler.removeCallbacks(resumeImages)
+        images.idle.value = false
+        handler.postDelayed(resumeImages, 120)
+        view.scrollBy(dx, dy)
     }
 }
 
@@ -373,8 +421,11 @@ internal class RowView(context: Context, title: String, private val shape: Shape
     private fun toEdge(at: Int) {
         val view = list ?: return
         val child = view.layoutManager?.findViewByPosition(at)
-        if (child != null) view.smoothScrollBy(child.left - leading, 0, Tv.EASE, if (FocusBox.animations) Tv.SCROLL_MS.toInt() else 1)
-        else view.layoutManager?.startSmoothScroll(object : LinearSmoothScroller(context) {
+        if (child != null) {
+            val dx = child.left - leading
+            if (!FocusBox.animations && !view.isComputingLayout) return pool.step(view, dx, 0)
+            view.smoothScrollBy(dx, 0, Tv.EASE, if (FocusBox.animations) Tv.SCROLL_MS.toInt() else 1)
+        } else view.layoutManager?.startSmoothScroll(object : LinearSmoothScroller(context) {
             override fun getHorizontalSnapPreference() = SNAP_TO_START
         }.apply { targetPosition = at })
     }
@@ -427,6 +478,7 @@ internal class WallView(context: Context, private val shape: Shape, private val 
     var aside: (() -> View?)? = null
     var onScroll: ((Int) -> Unit)? = null
     private var offset = 0
+    private var scrollTarget = 0
     val contentOffset get() = offset
 
     private inner class Head : Adapter<ViewHolder>() {
@@ -443,7 +495,10 @@ internal class WallView(context: Context, private val shape: Shape, private val 
             override fun calculateExtraLayoutSpace(state: State, extra: IntArray) { extra[0] = 420; extra[1] = 840 }
         }.apply {
             spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
+                // One full-width header, then uniform cells. Never scan preceding rows for a deep anchor.
                 override fun getSpanSize(position: Int) = if (position == 0) columns else 1
+                override fun getSpanIndex(position: Int, spanCount: Int) = if (position == 0) 0 else (position - 1) % spanCount
+                override fun getSpanGroupIndex(position: Int, spanCount: Int) = if (position == 0) 0 else 1 + (position - 1) / spanCount
             }
         }
         setRecycledViewPool(pool.views)
@@ -486,23 +541,33 @@ internal class WallView(context: Context, private val shape: Shape, private val 
 
     override fun focusSearch(focused: View, direction: Int): View? {
         val item = findContainingItemView(focused)
+        val position = item?.let(::getChildAdapterPosition)
+        if (position == NO_POSITION) return focused // removed by a pending list diff
         if (direction == FOCUS_LEFT || direction == FOCUS_RIGHT) {
             if (item === header) return android.view.FocusFinder.getInstance().findNextFocus(header as ViewGroup, focused, direction)
                 ?: (if (direction == FOCUS_LEFT) aside?.invoke() else null) ?: focused
-            val at = item?.let(::getChildAdapterPosition) ?: return focused
+            val at = position ?: return focused
             val next = at + if (direction == FOCUS_RIGHT) 1 else -1
             val column = (at - 1) % columns
             if (direction == FOCUS_LEFT && column == 0) return aside?.invoke() ?: focused
             if (direction == FOCUS_RIGHT && column == columns - 1) return focused
             return (findViewHolderForAdapterPosition(next) as? CardHolder)?.card?.box ?: focused
         }
-        if (item != null && item !== header && (direction == FOCUS_DOWN || direction == FOCUS_UP)) {
-            val at = getChildAdapterPosition(item) - 1
+        if (item != null && item !== header && position != null && (direction == FOCUS_DOWN || direction == FOCUS_UP)) {
+            val at = position - 1
             val next = if (direction == FOCUS_DOWN) (at + columns).let { if (it >= count && at / columns < (count - 1) / columns) count - 1 else it } else at - columns
             if (next >= count) return focused
             if (next >= 0) {
-                (findViewHolderForAdapterPosition(next + 1) as? CardHolder)?.let { return it.card.box }
-                return focused // still being laid out: the next repeat finds it
+                fun target() = (findViewHolderForAdapterPosition(next + 1) as? CardHolder)?.card?.box
+                target()?.let { return it }
+                // A held key can outrun the laid-out rows, especially on reversal. Finish the
+                // pending move to the current row so this same key can reach the adjacent one.
+                if (!isComputingLayout && !hasPendingAdapterUpdates()) {
+                    // Keep SETTLING through the handoff so the image queue stays paused.
+                    scrollBy(0, item.top - focusLine())
+                    target()?.let { return it }
+                }
+                return focused
             }
             firstFocusable(header)?.let { return it }
             smoothScrollBy(0, -offset)
@@ -515,13 +580,25 @@ internal class WallView(context: Context, private val shape: Shape, private val 
         return above?.invoke() ?: focused
     }
 
+    private fun focusLine() = ((height - shape.high) * 0.32f).toInt()
+
     override fun requestChildFocus(child: View, focused: View) {
         super.requestChildFocus(child, focused)
         val item = findContainingItemView(focused) ?: return
-        // The first lines stay under the heading; further down the focused line sits a third down the page.
-        val dy = if (item === header) -offset else item.top - ((height - shape.high) * 0.32f).toInt()
-        // A zero-distance smoothScrollBy does not cancel an earlier focus animation.
-        if (dy == 0) stopScroll()
-        else smoothScrollBy(0, dy, Tv.EASE, if (FocusBox.animations) Tv.SCROLL_MS.toInt() else 1)
+        // Diffs may re-anchor the focused card without reporting scroll pixels. Move relative
+        // to its actual bounds, using the accumulated offset only to recognise the same row.
+        val dy = if (item === header) -offset else item.top - focusLine()
+        val target = offset + dy
+        val moving = scrollState == SCROLL_STATE_SETTLING
+        if (moving && target == scrollTarget) return // left/right within a row
+        scrollTarget = target
+        if (dy == 0 || dy < 0 && !canScrollVertically(-1)) return stopScroll()
+        if (!FocusBox.animations) {
+            if (!isComputingLayout) pool.step(this, 0, dy) else smoothScrollBy(0, dy, Tv.EASE, 1)
+            return
+        }
+        // Preserve the single-step transition. On repeat, catch up before focus leaves the viewport.
+        val duration = if (moving && kotlin.math.abs(dy) > shape.high) Tv.FOCUS_MS else Tv.SCROLL_MS
+        smoothScrollBy(0, dy, Tv.EASE, duration.toInt())
     }
 }

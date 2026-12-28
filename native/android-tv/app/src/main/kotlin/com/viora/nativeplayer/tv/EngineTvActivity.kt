@@ -172,7 +172,7 @@ class EngineTvActivity : ComponentActivity() {
         Backdrop.fades = !browser.local(SettingsPage.LITE, true)
         // Installed over the stable app (same package): its settings file is in our data folder.
         val imported = TvEngine.importStable(this)
-        images = PosterLoader(this, scope, { _, _ -> null })
+        images = PosterLoader(this, scope)
         pool = CardPool(images)
         cards = CardMaker(this)
         stage = Stage(this)

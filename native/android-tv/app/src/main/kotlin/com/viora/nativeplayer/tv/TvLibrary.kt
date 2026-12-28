@@ -17,10 +17,14 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import java.text.Collator
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import uniffi.viora_engine.ItemKind
 import uniffi.viora_engine.MediaItem
 import uniffi.viora_engine.MediaLibrary
@@ -319,14 +323,21 @@ internal class ServerPage(app: EngineTvActivity, private val id: String) : TvPag
     }
 }
 
-internal fun sortLibrary(items: List<MediaItem>, sort: Int): List<MediaItem> {
+internal suspend fun sortLibrary(items: List<MediaItem>, sort: Int): List<MediaItem> {
     val byName = Collator.getInstance(Locale.CHINA)
     val name = Comparator<MediaItem> { a, b -> byName.compare(a.name, b.name) }
-    return when (sort) {
-        1 -> items.sortedWith(name)
-        2 -> items.sortedWith(compareByDescending<MediaItem>(PlayerRules::released).then(name))
-        3 -> items.sortedWith(compareByDescending<MediaItem> { it.communityRating ?: 0.0 }.then(name))
-        else -> items.sortedWith(compareByDescending<MediaItem> { it.addedMs ?: 0L }.then(name))
+    val order = when (sort) {
+        1 -> name
+        2 -> compareByDescending<MediaItem>(PlayerRules::released).then(name)
+        3 -> compareByDescending<MediaItem> { it.communityRating ?: 0.0 }.then(name)
+        else -> compareByDescending<MediaItem> { it.addedMs ?: 0L }.then(name)
+    }
+    // Stop expensive collation promptly when a different sort is selected.
+    val context = currentCoroutineContext()
+    var comparisons = 0
+    return items.sortedWith { a, b ->
+        if (++comparisons % 256 == 0) context.ensureActive()
+        order.compare(a, b)
     }
 }
 
@@ -338,6 +349,7 @@ internal class WallPage(app: EngineTvActivity, private val server: String, priva
     private var hint: View? = null
     private var items: List<MediaItem> = emptyList()
     private var sort = 0
+    private var sorting: Job? = null
     override val view = wall(Shape.POSTER, head)
 
     override fun start() {
@@ -387,8 +399,20 @@ internal class WallPage(app: EngineTvActivity, private val server: String, priva
     }
 
     private fun show(then: (() -> Unit)? = null) {
-        val sorted = sortLibrary(items, sort)
-        view.cards(sorted.map { app.cards.poster(ServerItem(server, it)) }, then)
+        sorting?.cancel()
+        val snapshot = items
+        val order = sort
+        val maker = app.cards
+        sorting = scope.launch {
+            // Collation and formatting for a large library must not block remote input.
+            val cards = withContext(Dispatchers.Default) {
+                sortLibrary(snapshot, order).map {
+                    ensureActive()
+                    maker.poster(ServerItem(server, it))
+                }
+            }
+            view.cards(cards, then)
+        }
     }
 
     private companion object { val SORTS = listOf("最近添加", "名称", "上映时间", "评分") }

@@ -6,63 +6,89 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.os.Bundle
+import android.os.Handler
+import android.provider.Settings
 import android.view.FrameMetrics
-import android.view.ViewGroup
 import android.view.Window
-import android.widget.FrameLayout
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
-import uniffi.viora_engine.ItemKind
-import uniffi.viora_engine.MediaItem
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import uniffi.viora_engine.PlaybackRequest
 
-/**
- * Debug only: the real poster wall over 600 synthetic titles whose posters are
- * 600x900 JPEGs (decoded and scaled like server posters, without a network), so a
- * probe can hold DPAD keys and count slow frames. Never in Release.
- */
+/** Real TV library wall, with no server or account required. Only the artwork is synthetic. */
 class PosterProbeActivity : Activity() {
     private val scope = MainScope()
-    private lateinit var grid: PosterGrid
-    private val durationsNs = ArrayList<Long>()
-    @Volatile var recording = false
+    private lateinit var wall: WallView
+    val frames = ArrayList<FrameMetrics>()
+    val fetched = AtomicInteger()
+    var recording = false
+    var lostReports = 0
+    var moves = 0
+    var position = -1
+    var furthest = 0
+    val offset get() = wall.contentOffset
+    val focusedHasPicture get() = (wall.findViewHolderForAdapterPosition(position + 1) as? CardHolder)?.card?.hasPicture == true
+    private val listener = Window.OnFrameMetricsAvailableListener { _, metrics, dropped ->
+        if (recording) {
+            frames.add(FrameMetrics(metrics))
+            lostReports += dropped
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        File(cacheDir, "posters").deleteRecursively()
+        FocusBox.animations = Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f
+        val mode = intent.getStringExtra("mode")
+        val stage = Stage(this)
+        setContentView(stage.root)
+        WindowCompat.getInsetsController(window, stage.root).hide(WindowInsetsCompat.Type.systemBars())
+        val directory = File(cacheDir, "wall-probe")
         val jpeg = poster()
-        // Without images: the same grid and focus moves, to tell the posters' cost from the device's.
-        val images = intent.getBooleanExtra(EXTRA_IMAGES, true)
-        val loader = PosterLoader(this, scope, { item, _ -> PlaybackRequest("probe://${item.id}", emptyList()) }) { _, file ->
-            if (!images) return@PosterLoader false
-            Thread.sleep(30) // a fast LAN server
+        val loader = PosterLoader(this, scope, directory) { _, file ->
+            Thread.sleep(30) // simulated LAN
             file.writeBytes(jpeg)
+            fetched.incrementAndGet()
             true
         }
-        val items = (1..600).map { title(it) }
-        grid = PosterGrid(this, loader, { it.name }, onClick = {}, onLongClick = {})
-        setContentView(FrameLayout(this).apply {
-            setBackgroundColor(0xFF10131C.toInt())
-            addView(grid, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        })
-        grid.show(items)
-        grid.post { grid.focusAt(0) }
-        window.addOnFrameMetricsAvailableListener(Window.OnFrameMetricsAvailableListener { _, metrics, _ ->
-            if (recording) synchronized(durationsNs) { durationsNs += metrics.getMetric(FrameMetrics.TOTAL_DURATION) }
-        }, android.os.Handler(mainLooper))
+        val header = column {
+            setPadding(0, Tv.PAGE_TOP, 0, 24)
+            addView(context.text(42, value = "媒体库"))
+        }
+        wall = WallView(this, Shape.POSTER, CardPool(loader), header)
+        stage.pages.addView(wall, FILL, FILL)
+        wall.onScroll = { furthest = maxOf(furthest, it) }
+        val cards = List(600) { i ->
+            val id = "probe/$i"
+            val pic = if (mode == "no-images") null else Pic(id) { PlaybackRequest("probe://$i", emptyList()) }
+            Card(id, "测试影片 $i", "${2000 + i % 25} · ★ 7.5", pic, watched = i % 5 == 0,
+                onFocus = {
+                    if (recording && position != i) moves++
+                    position = i
+                }) {}
+        }
+        window.addOnFrameMetricsAvailableListener(listener, Handler(mainLooper))
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                directory.listFiles()?.forEach { it.delete() }
+                if (mode == "disk") for (card in cards) loader.diskFile(card.key, Shape.POSTER.w).writeBytes(jpeg)
+            }
+            wall.cards(cards)
+        }
     }
 
-    fun frames(): List<Long> = synchronized(durationsNs) { durationsNs.toList() }
+    fun focusFirst() = wall.focusCard()
 
     override fun onDestroy() {
+        window.removeOnFrameMetricsAvailableListener(listener)
         scope.cancel()
         super.onDestroy()
-    }
-
-    companion object {
-        const val EXTRA_IMAGES = "images"
     }
 
     private fun poster(): ByteArray {
@@ -75,12 +101,4 @@ class PosterProbeActivity : Activity() {
         }
         return ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.JPEG, 85, it) }.toByteArray()
     }
-
-    private fun title(i: Int) = MediaItem(
-        id = "p$i", name = "测试影片 $i", originalTitle = null, kind = ItemKind.MOVIE, year = 2000 + i % 25,
-        genres = emptyList(), overview = null, tmdbId = null, imdbId = null, tvdbId = null, addedMs = null,
-        runtimeMs = null, communityRating = null, officialRating = null, primaryImageTag = "t$i",
-        backdropImageTag = null, userData = null, seriesId = null, seriesName = null, seasonId = null,
-        seasonNumber = null, episodeNumber = null, childCount = null,
-    )
 }

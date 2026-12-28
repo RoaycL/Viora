@@ -168,7 +168,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         browser = TvEngine.of(this)
-        images = PosterLoader(this, scope, { _, _ -> null })
+        images = PosterLoader(this, scope)
         stage = Stage(this, touchPlayer = !intent.getBooleanExtra(TV_SESSION, false) && isTouchDevice()).apply { root.setBackgroundColor(0) }
         menus = PlayerMenus(this)
         screen = FrameLayout(this)
