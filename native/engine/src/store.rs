@@ -225,6 +225,46 @@ pub struct Store {
 }
 
 impl Store {
+    /// SQLite normally recycles the WAL after its automatic checkpoint. A bulk
+    /// index refresh can leave hundreds of MiB allocated to a mostly idle file.
+    /// Never wait on another reader, or turn a committed sync into an error.
+    pub(crate) fn trim_index_wal(&self, sync_id: Option<i64>) {
+        let db = self.conn();
+        let Some(path) = db.path().filter(|p| !p.is_empty()) else {
+            return;
+        };
+        let wal = format!("{path}-wal");
+        let bytes = std::fs::metadata(&wal).map_or(0, |m| m.len());
+        if bytes < 8 * 1024 * 1024 {
+            return;
+        }
+        let start = std::time::Instant::now();
+        let checkpoint = || -> rusqlite::Result<(i32, i32, i32)> {
+            let timeout: u32 = db.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+            db.busy_timeout(std::time::Duration::ZERO)?;
+            let result = db.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            });
+            db.busy_timeout(std::time::Duration::from_millis(timeout.into()))?;
+            result
+        };
+        let (outcome, frames, copied) = match checkpoint() {
+            Ok((0, frames, copied)) => ("truncated", frames, copied),
+            Ok((_, frames, copied)) => ("busy", frames, copied),
+            Err(_) => ("failed", -1, -1),
+        };
+        drop(db);
+        let after = std::fs::metadata(wal).map_or(0, |m| m.len());
+        let operation = match sync_id {
+            Some(id) => format!("sync_index syncId={id:x}"),
+            None => "remove_index".to_owned(),
+        };
+        crate::log::emit(
+            if outcome == "truncated" { crate::log::Level::Info } else { crate::log::Level::Warn },
+            &format!("operation={operation} stage=checkpoint outcome={outcome} walBytes={bytes} remainingBytes={after} frames={frames} copied={copied} elapsedMs={}", start.elapsed().as_millis()),
+        );
+    }
+
     fn schema_version(db: &Connection) -> Result<usize, Error> {
         let version: i64 = db
             .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -430,7 +470,10 @@ impl Store {
         tx.execute("DELETE FROM pending_reports WHERE server_id = ?1", [&id])
             .map_err(storage)?;
         Self::remove_index(&tx, &id).map_err(storage)?;
-        tx.commit().map_err(storage)
+        tx.commit().map_err(storage)?;
+        drop(db);
+        self.trim_index_wal(None);
+        Ok(())
     }
 
     /// New order of the listed ids; servers left out keep their place after them.

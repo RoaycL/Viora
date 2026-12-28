@@ -87,6 +87,151 @@ fn seeded() -> std::sync::Arc<Store> {
 }
 
 #[test]
+fn full_refresh_keeps_unchanged_rows_and_rolls_back_a_failed_diff() {
+    let path = std::env::temp_dir().join(format!(
+        "viora-diff-{}.db",
+        viora_engine::net::random_hex(2)
+    ));
+    let store = Store::open(path.to_string_lossy().into()).unwrap();
+    store
+        .bind_index_accounts([("s".into(), "a".into())].into())
+        .unwrap();
+    let mut rows = vec![
+        item("kept", "重庆", ItemKind::Movie, 2021, None, 0),
+        item("edit", "昨日", ItemKind::Movie, 2021, None, 1),
+        item("gone", "过去", ItemKind::Movie, 2021, None, 2),
+    ];
+    assert!(replace_for_test(&store, "s", "a", &rows));
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER no_delete BEFORE DELETE ON index_items WHEN OLD.item_id='kept'
+            BEGIN SELECT RAISE(ABORT, 'unchanged row deleted'); END;
+         CREATE TRIGGER no_update BEFORE UPDATE ON index_items WHEN OLD.item_id='kept'
+            BEGIN SELECT RAISE(ABORT, 'unchanged row updated'); END;
+         CREATE TRIGGER fail_insert BEFORE INSERT ON index_items WHEN NEW.item_id='new'
+            BEGIN SELECT RAISE(ABORT, 'simulated insert failure'); END;",
+    )
+    .unwrap();
+    rows[0].user_data = None; // Per-user data must not dirty a shared title.
+    rows[1].name = "明日".into();
+    rows[2] = item("new", "未来", ItemKind::Series, 2022, None, 3);
+    let find = |q: &str| ids(&store.search_index(q.into(), 10).unwrap());
+    assert!(!replace_for_test(&store, "s", "a", &rows));
+    assert_eq!(find("过去"), [["s/gone"]]);
+    assert_eq!(find("昨日"), [["s/edit"]]);
+    db.execute_batch("DROP TRIGGER fail_insert").unwrap();
+    assert!(replace_for_test(&store, "s", "a", &rows));
+    assert_eq!(find("cq"), [["s/kept"]]);
+    assert_eq!(find("mingri"), [["s/edit"]]);
+    assert_eq!(find("未来"), [["s/new"]]);
+    assert!(find("过去").is_empty() && find("昨日").is_empty());
+    drop(db);
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn held_reader_defers_wal_trim_without_losing_a_committed_index() {
+    let path =
+        std::env::temp_dir().join(format!("viora-wal-{}.db", viora_engine::net::random_hex(2)));
+    let wal = path.with_extension("db-wal");
+    let store = Store::open(path.to_string_lossy().into()).unwrap();
+    store
+        .bind_index_accounts([("s".into(), "a".into())].into())
+        .unwrap();
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM index_items;")
+        .unwrap();
+    let mut row = item("kept", "重庆", ItemKind::Movie, 2021, None, 1);
+    row.overview = Some("x".repeat(9 * 1024 * 1024));
+    let rows = [row];
+    assert!(replace_for_test(&store, "s", "a", &rows));
+    assert_eq!(store.index_count("s".into()).unwrap(), 1);
+    assert!(std::fs::metadata(&wal).unwrap().len() > 8 * 1024 * 1024);
+    reader.execute_batch("ROLLBACK").unwrap();
+    assert!(replace_for_test(&store, "s", "a", &rows));
+    assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+    drop(reader);
+    drop(store);
+    let store = Store::open(path.to_string_lossy().into()).unwrap();
+    assert_eq!(store.index_count("s".into()).unwrap(), 1);
+    store.remove_server("s".into()).unwrap();
+    assert_eq!(store.index_count("s".into()).unwrap(), 0);
+    assert!(std::fs::metadata(wal).unwrap().len() < 8 * 1024 * 1024);
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[ignore = "on-disk comparison for a 105,733-title server"]
+fn large_snapshot_wal_and_search() {
+    use std::time::Instant;
+    let path = std::env::temp_dir().join(format!(
+        "viora-scale-{}.db",
+        viora_engine::net::random_hex(2)
+    ));
+    let store = Store::open(path.to_string_lossy().into()).unwrap();
+    store
+        .bind_index_accounts([("s".into(), "a".into())].into())
+        .unwrap();
+    let polyphones = std::env::var_os("VIORA_POLYPHONES").is_some();
+    let rows = (0..105_733)
+        .map(|i| {
+            let name = [
+                "星球大冒险",
+                "Galaxy Travel",
+                "漫长的季节",
+                "长安十二时辰",
+                "New World",
+                "重庆银行",
+                "地球",
+                "The Office",
+            ][i % 8];
+            let mut row = item(
+                &i.to_string(),
+                &if polyphones {
+                    format!("重庆银行长安音乐星球{i}")
+                } else {
+                    format!("{name} {i}")
+                },
+                ItemKind::Movie,
+                2020,
+                Some(&i.to_string()),
+                ((i * 7321) % 105_733) as i64,
+            );
+            row.overview = Some("电影简介".repeat(60));
+            row
+        })
+        .collect::<Vec<_>>();
+    let sample = &rows[100_000].name;
+    eprintln!(
+        "sample pinyin={} initials={}",
+        viora_engine::title::title_pinyin(sample).len(),
+        viora_engine::title::title_initials(sample).len()
+    );
+    let size = |path: &std::path::Path| std::fs::metadata(path).map_or(0, |m| m.len());
+    for pass in 1..=2 {
+        let start = Instant::now();
+        assert!(replace_for_test(&store, "s", "a", &rows));
+        eprintln!(
+            "sync {pass} time={:?} database={} wal={}",
+            start.elapsed(),
+            size(&path),
+            size(&path.with_extension("db-wal"))
+        );
+        for q in ["x", "重庆", "nomatch"] {
+            let start = Instant::now();
+            let hits = store.search_index(q.into(), 100).unwrap().len();
+            eprintln!("search {q} time={:?} hits={hits}", start.elapsed());
+            assert_eq!(hits, if q == "nomatch" { 0 } else { 100 });
+        }
+    }
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn counts_movies_and_series_apart() {
     let store = seeded();
     let a = store.index_counts("a".into()).unwrap();

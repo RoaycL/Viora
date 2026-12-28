@@ -213,6 +213,38 @@ fn row_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<Keyed> {
     })
 }
 
+// Keep only columns used by SQL once the JSON owns the rest of the metadata.
+struct IndexRow {
+    item_id: String,
+    kind: ItemKind,
+    name: String,
+    year: Option<i32>,
+    tmdb_id: Option<String>,
+    imdb_id: Option<String>,
+    tvdb_id: Option<String>,
+    added_ms: Option<i64>,
+    json: String,
+}
+
+impl IndexRow {
+    fn new(mut item: MediaItem) -> Result<Self, Error> {
+        item.user_data = None; // Per-user progress is not shared across viewers.
+        let json = serde_json::to_string(&item)
+            .map_err(|e| Error::Storage(format!("index item to JSON: {e}")))?;
+        Ok(Self {
+            item_id: item.id,
+            kind: item.kind,
+            name: item.name,
+            year: item.year,
+            tmdb_id: item.tmdb_id,
+            imdb_id: item.imdb_id,
+            tvdb_id: item.tvdb_id,
+            added_ms: item.added_ms,
+            json,
+        })
+    }
+}
+
 impl Store {
     fn index_query(&self, sql: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Vec<Keyed>, Error> {
         let mut rows = {
@@ -225,80 +257,154 @@ impl Store {
         Ok(rows)
     }
 
-    /// Writes fetched titles in one transaction, only while the account they
-    /// were fetched with is still the bound one. `full` replaces the server's
-    /// index (titles gone from the server go too); otherwise it adds/updates.
-    /// Keys and JSON are worked out before the database is locked, so searches
-    /// aren't held up by a sync.
+    // Reading all the old plots on the foreground connection would stall
+    // search and playback checkpoints. A WAL reader sees one snapshot; the
+    // writer must still claim the original sync ticket before changing it.
+    fn compare_snapshot(
+        &self,
+        server_id: &str,
+        rows: &mut [IndexRow],
+    ) -> rusqlite::Result<Vec<String>> {
+        let path = self
+            .conn()
+            .path()
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned);
+        let reader = path.and_then(|path| {
+            let db = rusqlite::Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .ok()?;
+            let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0)).ok()?;
+            (mode == "wal").then_some(db)
+        });
+        let main;
+        let db = if let Some(ref reader) = reader {
+            reader
+        } else {
+            // In-memory databases and files without a usable read-only WAL.
+            main = self.conn();
+            &*main
+        };
+        // Gather rowids from the covering server index first. This avoids
+        // fetching the large JSON in timestamp order (random disk reads).
+        let mut stmt = db.prepare(
+            "SELECT item_id, json FROM index_items WHERE rowid IN (
+                SELECT rowid FROM index_items WHERE server_id = ?1
+            )",
+        )?;
+        let mut previous = stmt.query([server_id])?;
+        let mut incoming: HashMap<_, _> = rows
+            .iter_mut()
+            .map(|r| (r.item_id.as_str(), &mut r.json))
+            .collect();
+        let mut removed = Vec::new();
+        while let Some(row) = previous.next()? {
+            let key = row.get_ref(0)?.as_str()?;
+            if let Some(json) = incoming.remove(key) {
+                // An empty string cannot represent a serialized MediaItem.
+                if row.get_ref(1)?.as_str()? == json.as_str() {
+                    *json = String::new();
+                }
+            } else {
+                removed.push(key.to_owned());
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Stage only rows that differ. A newer request or account rebind invalidates
+    /// the ticket before any of these comparisons can be used to write.
     fn write_index(
         &self,
         server_id: &str,
         sync_id: i64,
-        items: &mut [MediaItem],
+        items: Vec<MediaItem>,
         now_ms: i64,
         full: bool,
-    ) -> Result<bool, Error> {
-        let rows = items
-            .iter_mut()
+    ) -> Result<Option<(usize, usize)>, Error> {
+        let mut rows = items
+            .into_iter()
             .filter(|i| matches!(i.kind, ItemKind::Movie | ItemKind::Series))
-            .map(|it| {
-                // The index is shared by every viewer: no per-user progress in it.
-                it.user_data = None;
-                let json = serde_json::to_string(it)
-                    .map_err(|e| Error::Storage(format!("item {} to JSON: {e}", it.id)))?;
-                Ok((
-                    &*it,
-                    normalize_title(&it.name),
-                    title_initials(&it.name),
-                    title_pinyin(&it.name),
-                    json,
-                ))
+            .map(IndexRow::new)
+            .collect::<Result<Vec<_>, _>>()?;
+        let removed = if full {
+            let removed = self
+                .compare_snapshot(server_id, &mut rows)
+                .map_err(storage)?;
+            rows.retain(|r| !r.json.is_empty());
+            removed
+        } else {
+            Vec::new()
+        };
+        // Transliteration is costly for polyphones. Do it outside the write
+        // lock, only for new or changed titles, after releasing bulky plots.
+        let keys: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                (
+                    normalize_title(&r.name),
+                    title_initials(&r.name),
+                    title_pinyin(&r.name),
+                )
             })
-            .collect::<Result<Vec<_>, Error>>()?;
+            .collect();
+
         let mut db = self.conn();
         let tx = db.transaction().map_err(storage)?;
-        // Claim and write under the same transaction. A rebind or a newer request
-        // invalidates this response even if both started in the same millisecond.
         let changed = tx.execute(
             "UPDATE index_accounts SET synced_ms = ?3, full_ms = CASE WHEN ?4 THEN ?3 ELSE full_ms END,
              sync_id = NULL WHERE server_id = ?1 AND sync_id = ?2",
             params![server_id, sync_id, now_ms, full],
         ).map_err(storage)?;
         if changed == 0 {
-            return Ok(false);
+            return Ok(None);
         }
-        if full {
-            tx.execute("DELETE FROM index_items WHERE server_id = ?1", [server_id])
+        let (mut written, mut deleted) = (0, 0);
+        if !removed.is_empty() {
+            let mut delete = tx
+                .prepare("DELETE FROM index_items WHERE server_id = ?1 AND item_id = ?2")
                 .map_err(storage)?;
+            for key in removed {
+                deleted += delete.execute(params![server_id, key]).map_err(storage)?;
+            }
         }
-        {
-            let mut stmt = tx
-                .prepare(
-                    "INSERT OR REPLACE INTO index_items (server_id, item_id, kind, name, norm, initials, pinyin, year, tmdb, imdb, tvdb, added_ms, json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                )
-                .map_err(storage)?;
-            for (it, norm, initials, pinyin, json) in &rows {
-                stmt.execute(params![
-                    server_id,
-                    it.id,
-                    kind_key(it.kind),
-                    it.name,
-                    norm,
-                    initials,
-                    pinyin,
-                    it.year,
-                    id(&it.tmdb_id),
-                    id(&it.imdb_id),
-                    id(&it.tvdb_id),
-                    it.added_ms,
-                    json,
-                ])
-                .map_err(storage)?;
+        if !rows.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT INTO index_items (server_id,item_id,kind,name,norm,initials,pinyin,year,tmdb,imdb,tvdb,added_ms,json)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+                 ON CONFLICT(server_id,item_id) DO UPDATE SET
+                   kind=excluded.kind, name=excluded.name, norm=excluded.norm,
+                   initials=excluded.initials, pinyin=excluded.pinyin, year=excluded.year,
+                   tmdb=excluded.tmdb, imdb=excluded.imdb, tvdb=excluded.tvdb,
+                   added_ms=excluded.added_ms, json=excluded.json
+                 WHERE index_items.json <> excluded.json",
+            ).map_err(storage)?;
+            for (it, (norm, initials, pinyin)) in rows.into_iter().zip(keys) {
+                written += stmt
+                    .execute(params![
+                        server_id,
+                        it.item_id,
+                        kind_key(it.kind),
+                        it.name,
+                        norm,
+                        initials,
+                        pinyin,
+                        it.year,
+                        id(&it.tmdb_id),
+                        id(&it.imdb_id),
+                        id(&it.tvdb_id),
+                        it.added_ms,
+                        it.json,
+                    ])
+                    .map_err(storage)?;
             }
         }
         tx.commit().map_err(storage)?;
-        Ok(true)
+        drop(db);
+        self.trim_index_wal(Some(sync_id));
+        Ok(Some((written, deleted)))
     }
 
     fn begin_sync(&self, server_id: &str, scope: &str) -> Result<SyncState, Error> {
@@ -371,9 +477,11 @@ impl Store {
                 .map_err(storage)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(storage)?
         };
+        let mut removed = false;
         for id in known {
             if !accounts.contains_key(&id) || accounts.get(&id) != previous.get(&id) {
                 Self::remove_index(&tx, &id).map_err(storage)?;
+                removed = true;
             }
         }
         for (server, account) in &accounts {
@@ -385,7 +493,12 @@ impl Store {
                 .map_err(storage)?;
             }
         }
-        tx.commit().map_err(storage)
+        tx.commit().map_err(storage)?;
+        drop(db);
+        if removed {
+            self.trim_index_wal(None);
+        }
+        Ok(())
     }
 
     /// When the server's index was last rebuilt (ms since epoch); None = never.
@@ -640,7 +753,7 @@ pub async fn sync_index(
             .inspect_err(|e| failed("changes", e))?,
         _ => None,
     };
-    let (full, mut items) = match changed {
+    let (full, items) = match changed {
         Some(items) => (false, items),
         None => {
             let mut items = Vec::new();
@@ -665,19 +778,22 @@ pub async fn sync_index(
             (true, items)
         }
     };
-    let written = store
-        .write_index(&server_id, sync_id, &mut items, started, full)
+    let titles = items.len() as u32;
+    let result = store
+        .write_index(&server_id, sync_id, items, started, full)
         .inspect_err(|e| failed("commit", e))?;
+    let written = result.is_some();
+    let (updates, deleted) = result.unwrap_or_default();
     crate::log::emit(
         if written { crate::log::Level::Info } else { crate::log::Level::Warn },
         &format!(
-            "operation=sync_index syncId={sync_id:x} stage=commit full={full} titles={} elapsedMs={} outcome={}",
-            items.len(), timer.elapsed().as_millis(), if written { "written" } else { "superseded" },
+            "operation=sync_index syncId={sync_id:x} stage=commit full={full} titles={titles} writtenRows={updates} deletedRows={deleted} elapsedMs={} outcome={}",
+            timer.elapsed().as_millis(), if written { "written" } else { "superseded" },
         ),
     );
     Ok(IndexSync {
         full,
-        titles: items.len() as u32,
+        titles,
         written,
     })
 }
@@ -693,7 +809,9 @@ pub fn replace_for_test(
     store
         .begin_sync(server_id, account)
         .and_then(|(_, _, sync_id)| {
-            store.write_index(server_id, sync_id, &mut items.to_vec(), 1, true)
+            store
+                .write_index(server_id, sync_id, items.to_vec(), 1, true)
+                .map(|r| r.is_some())
         })
         .unwrap_or(false)
 }
