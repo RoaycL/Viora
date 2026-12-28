@@ -107,7 +107,7 @@ jobs:
           prev=$(git tag --list 'v*' 'beta-v*' --sort=-creatordate | head -n1)
           if [ -n "$prev" ]; then range="$prev..HEAD"; else range="HEAD"; fi
           {
-            if [ "$BETA" = true ]; then echo "测试版，可能不稳定。应用里打开「设置 → 检查测试版」才会提示更新到测试版。"; else echo "正式版。"; fi
+            if [ "$BETA" = true ]; then echo "这是测试版。请在「设置 → 关于与更新」中开启「检查测试版」（新版安卓手机为「接收测试版」），再点「检查更新」。"; else echo "正式版。"; fi
             echo
             echo "### 更新内容"
             # 这次发布改过仓库根目录的 release-notes.md 就用里面写好的说明，否则列出提交标题
