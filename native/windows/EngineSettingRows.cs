@@ -52,6 +52,26 @@ internal static partial class EngineForm
         return (new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 2, Children = { line, small } }, small);
     }
 
+    private const double PickerTextLimit = 560;
+
+    /// <summary>Measure on open, using the selected weight so changing the value doesn't resize the menu.</summary>
+    public static double PickerMenuWidth(IEnumerable<string> options, double rowWidth)
+    {
+        // PlayerMenu: glass border and inset, row padding, gap and check mark.
+        const double trim = 2 * (1 + 6 + 12) + 12 + 22;
+        var label = PlayerUi.Text(18, bold: true);
+        var available = new Windows.Foundation.Size(PickerTextLimit, double.PositiveInfinity);
+        var longest = 0d;
+        foreach (var text in options)
+        {
+            label.Text = text;
+            label.Measure(available);
+            longest = Math.Max(longest, label.DesiredSize.Width);
+            if (longest >= PickerTextLimit) break;
+        }
+        return Math.Min(rowWidth, Math.Ceiling(longest) + trim);
+    }
+
     /// <summary>A row with a value at its end; pressing it opens the values.</summary>
     public static Button Picker(string label, string value, Action<Button> open)
     {
@@ -65,7 +85,7 @@ internal static partial class EngineForm
         var now = PlayerUi.Text(17, color: PlayerUi.TextSecondary);
         now.Text = Split(value).Title;
         now.VerticalAlignment = VerticalAlignment.Center;
-        now.MaxWidth = 560;
+        now.MaxWidth = PickerTextLimit;
         var row = new Grid { ColumnSpacing = 12 };
         row.ColumnDefinitions.Add(new ColumnDefinition());
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });

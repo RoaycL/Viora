@@ -522,7 +522,8 @@ internal sealed partial class ShellWindow
     {
         public string Server => id;
         private StackPanel? _resume, _libraries;
-        private int _generation;
+        private int _generation, _resumeTurn;
+        private ServerItem[] _shownResume = [];
         // A library grid temporarily detaches this page. Keep incoming rows for Back,
         // but stop as soon as the user leaves this navigation stack.
         private bool Active => !shell._exiting && _generation == shell._enginePageGeneration &&
@@ -544,8 +545,36 @@ internal sealed partial class ShellWindow
             _ = Fill();
         }
 
+        public override void Return() => _ = RefreshResume();
+
+        private async Task RefreshResume()
+        {
+            if (_resume is not { } place || !Active) return;
+            var turn = ++_resumeTurn;
+            void Show(MediaItem[] items)
+            {
+                if (turn != _resumeTurn || !Active) return;
+                var rows = items.Select(item => new ServerItem(id, item)).ToArray();
+                if (EngineTrialSession.SameItems(_shownResume, rows)) return;
+                if (rows.Length == 0) RemoveRow("resume", place);
+                else Set(place, Cards("resume", new MediaRow("继续观看", MediaCardShape.Landscape, rows.Select(Going).ToList())));
+                _shownResume = rows;
+            }
+            try
+            {
+                // A snapshot can fill the row early. Only a successful refresh can clear it.
+                var fresh = await shell.Engine.ResumeOf(id, 16, cached => { if (cached.Length > 0) Show(cached); });
+                Show(fresh);
+            }
+            catch (Exception e) when (e is EngineException or FormException or InvalidOperationException)
+            {
+                AppLog.Write($"operation=serverResume outcome=failed errorCode={e.GetType().Name}");
+            }
+        }
+
         private async Task Fill()
         {
+            _ = RefreshResume();
             RemoveRow("libraries", _libraries!);
             var waiting = Waiting(MediaCardShape.Library, 1);
             waiting.Margin = new Thickness(Leading, 48 + Bleed, 0, 0);
@@ -569,7 +598,7 @@ internal sealed partial class ShellWindow
                 Picture = string.IsNullOrEmpty(l.PrimaryImageTag) ? null : async () => await shell.EngineImages.File($"{id}|{l.Id}|library|{l.PrimaryImageTag}|800",
                     () => shell.Engine.LibraryPicture(id, l, 800)) is { } path ? new MediaArt(path, 800) : null,
             }).ToList())));
-            if (shell.TopRows == this) FocusFirst(shell._keyboard ? FocusState.Keyboard : FocusState.Programmatic);
+            if (shell.TopRows == this && _shownResume.Length == 0) FocusFirst(shell._keyboard ? FocusState.Keyboard : FocusState.Programmatic);
             var places = libraries.Select((_, i) => Section($"latest{i}")).ToArray();
             var next = 0;
             // All sections have a stable place, even when their requests finish out of order.
@@ -579,21 +608,19 @@ internal sealed partial class ShellWindow
                 {
                     var i = next++;
                     var library = libraries[i];
-                    await Row(places[i], $"latest{i}", $"最新 · {library.Name}", MediaCardShape.Poster, () => shell.Engine.LatestOf(id, library.Id, 16));
+                    MediaItem[] items;
+                    try { items = await shell.Engine.LatestOf(id, library.Id, 16); }
+                    catch (Exception e) when (e is EngineException or InvalidOperationException)
+                    {
+                        AppLog.Write($"operation=serverLatest outcome=failed errorCode={e.GetType().Name}");
+                        continue;
+                    }
+                    if (items.Length == 0 || !Active) continue;
+                    var cards = items.Select(item => shell.PosterCard(new ServerItem(id, item))).ToList();
+                    Set(places[i], Cards($"latest{i}", new MediaRow($"最新 · {library.Name}", MediaCardShape.Poster, cards)));
                 }
             }
-            await Task.WhenAll(Enumerable.Range(0, Math.Min(libraries.Length, 4)).Select(_ => Latest())
-                .Prepend(Row(_resume!, "resume", "继续观看", MediaCardShape.Landscape, () => shell.Engine.ResumeOf(id, 16))));
-        }
-
-        private async Task Row(StackPanel place, string line, string title, MediaCardShape shape, Func<Task<MediaItem[]>> read)
-        {
-            MediaItem[] items;
-            // A row that can't be read is left out; the page has the rest.
-            try { items = await read(); }
-            catch (Exception e) when (e is EngineException or InvalidOperationException) { System.Diagnostics.Debug.WriteLine($"server row: {e.GetType().Name}"); return; }
-            if (items.Length == 0 || !Active) return;
-            Set(place, Cards(line, new MediaRow(title, shape, items.Select(i => new ServerItem(id, i)).Select(o => shape == MediaCardShape.Poster ? shell.PosterCard(o) : Going(o)).ToList())));
+            await Task.WhenAll(Enumerable.Range(0, Math.Min(libraries.Length, 4)).Select(_ => Latest()));
         }
 
         /// <summary>继续观看 on a server's own page: the episode on the picture, its name below.</summary>
@@ -702,6 +729,7 @@ internal sealed partial class ShellWindow
         private TextBlock? _note;
         private Wall? _wall;
         private int _asked;
+        private ServerItem[] _shown = [];
 
         public override void Start()
         {
@@ -730,12 +758,14 @@ internal sealed partial class ShellWindow
             }
         }
 
-        protected void Show(string note, IReadOnlyList<MediaCard> cards, FrameworkElement? nothing)
+        protected void Show(string note, ServerItem[] items, FrameworkElement? nothing)
         {
-            // Half an answer does not take away what is on the page already.
-            if (nothing is null && _wall is not null) return;
             _note!.Text = note;
-            if (cards.Count == 0)
+            // A batch contains all replies so far plus the remaining
+            // snapshots. Let later batches through without rebuilding equal rows.
+            if (_wall is not null && EngineTrialSession.SameItems(_shown, items)) return;
+            _shown = items;
+            if (items.Length == 0)
             {
                 if (nothing is null) return;
                 _wall = null;
@@ -745,7 +775,8 @@ internal sealed partial class ShellWindow
             }
             var first = _wall is null;
             _wall ??= NewWall(_body!, "wall", shape);
-            _wall.Show(cards);
+            _wall.Show(items.Length, i => shape == MediaCardShape.Poster ? shell.PosterCard(items[i]) : shell.WatchedCard(items[i]),
+                i => KeyOf(items[i]));
             if (first && shell.TopRows == this) FocusFirst(shell._keyboard ? FocusState.Keyboard : FocusState.Programmatic);
         }
 
@@ -756,13 +787,13 @@ internal sealed partial class ShellWindow
     {
         protected override async Task Load(int turn)
         {
-            IReadOnlyList<MediaCard> Cards(IReadOnlyList<AggregatedTitle> titles) => titles.Select(t => Shell.PosterCard(t.Copies[0])).ToList();
+            static ServerItem[] Copies(IReadOnlyList<AggregatedTitle> titles) => titles.Select(t => t.Copies[0]).ToArray();
             var (titles, missed) = await Shell.Engine.FavoritesEverywhere(part =>
             {
-                if (Current(turn)) Show($"{part.Count} 部作品 · 同步中", Cards(part), null);
+                if (Current(turn)) Show($"{part.Count} 部作品 · 同步中", Copies(part), null);
             });
             if (!Current(turn)) return;
-            Show($"{titles.Count} 部作品{Missing(missed)}", Cards(titles), missed.Count > 0
+            Show($"{titles.Count} 部作品{Missing(missed)}", Copies(titles), missed.Count > 0
                 ? Hint(PlayerIcons.CloudOff, "暂时无法获取完整收藏", "有服务器没有响应，请稍后刷新", 80)
                 : Hint(PlayerIcons.FavoriteBorder, "还没有收藏", "在作品详情页点「收藏」，就会出现在这里", 80));
         }
@@ -772,15 +803,15 @@ internal sealed partial class ShellWindow
     {
         protected override async Task Load(int turn)
         {
-            IReadOnlyList<MediaCard> Cards(IEnumerable<ServerItem> items) => items.Select(o => Shell.WatchedCard(o)).ToList();
             static string Note(IReadOnlyList<ServerItem> a, IReadOnlyList<ServerItem> b) => $"继续观看 {a.Count} · 最近看过 {b.Count}";
             var (resume, played, missed) = await Shell.Engine.HistoryEverywhere((a, b) =>
             {
-                if (Current(turn)) Show(Note(a, b) + " · 同步中", Cards(a.Concat(b)), null);
+                if (Current(turn)) Show(Note(a, b) + " · 同步中", [.. a, .. b], null);
             });
             if (!Current(turn)) return;
-            Show(Note(resume, played) + Missing(missed), Cards(resume.Concat(played)),
-                Hint(PlayerIcons.History, "还没有观看记录", "看过的电影和剧集会出现在这里，下次从上次停下的地方接着看", 80));
+            Show(Note(resume, played) + Missing(missed), [.. resume, .. played],
+                missed.Count > 0 ? Hint(PlayerIcons.CloudOff, "暂时无法获取完整观看记录", "有服务器没有响应，请稍后刷新", 80)
+                : Hint(PlayerIcons.History, "还没有观看记录", "看过的电影和剧集会出现在这里，下次从上次停下的地方接着看", 80));
         }
     }
 

@@ -284,7 +284,12 @@ internal sealed partial class EngineTrialSession
         return await account.Item(id);
     }
 
-    public Task SetFavorite(string server, MediaItem item, bool favorite) => On(server).SetFavorite(item.Id, favorite);
+    public async Task SetFavorite(string server, MediaItem item, bool favorite)
+    {
+        var account = On(server);
+        await account.SetFavorite(item.Id, favorite);
+        if (ReferenceEquals(account, AccountOf(server))) await AdjustFavorites(server, item, favorite);
+    }
 
     public Task SetPlayed(string server, MediaItem item, bool played) => On(server).SetPlayed(item.Id, played);
 

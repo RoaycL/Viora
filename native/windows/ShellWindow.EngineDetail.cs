@@ -583,6 +583,9 @@ internal sealed partial class ShellWindow
             try
             {
                 await send();
+                if (_shell._exiting) return;
+                if (_shell._enginePage is EngineListPage page && page is CollectionPage or ServerPage) page.Return();
+                if (_home?.Item.UserData?.Played != before.Item.UserData?.Played) _shell.RefreshResume();
                 _shell.SayOnHome(done);
             }
             catch (Exception e)

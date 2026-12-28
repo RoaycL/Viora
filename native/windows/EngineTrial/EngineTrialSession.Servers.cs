@@ -199,40 +199,6 @@ internal sealed partial class EngineTrialSession
 
     private bool Current(ServerReply reply) => reply.Items is not null && ReferenceEquals(reply.Owner, AccountOf(reply.Id));
 
-    /// <summary>Publish successful replies as they arrive, keeping server order for ties.</summary>
-    private async Task<ServerFeed> Everywhere(Func<ServerAccount, Task<MediaItem[]>> read, Action<ServerFeed>? partial = null,
-        Task<bool>? homeReady = null)
-    {
-        var records = VisibleServers().Where(r => r.Aggregate).ToArray();
-        Exception? failure = null;
-        var ready = homeReady ?? Ready();
-        var primary = _primaryId;
-        var replies = new Dictionary<string, ServerReply>();
-        ServerFeed Feed()
-        {
-            var items = new List<ServerItem>();
-            var missed = new List<string>();
-            foreach (var record in records)
-            {
-                if (!replies.TryGetValue(record.Id, out var reply)) continue;
-                if (Current(reply)) items.AddRange(reply.Items!.Select(i => new ServerItem(record.Id, i)));
-                else missed.Add(NameOf(record));
-            }
-            return new(items, missed);
-        }
-        var pending = records.Select(r => ReadServer(r, read, SideTimeout * 2, r.Id == primary ? ready : null)).ToArray();
-        await foreach (var task in Task.WhenEach(pending))
-        {
-            var reply = await task;
-            replies.Add(reply.Id, reply);
-            failure ??= reply.Error;
-            if (partial is not null && reply.Items is { Length: > 0 } && Current(reply) && pending.Any(t => !t.IsCompleted))
-                partial(Feed());
-        }
-        if (failure is not null && !replies.Values.Any(Current)) throw failure;
-        return Feed();
-    }
-
     // ---- 收藏 / 观看记录 / 搜索 ----
 
     /// <summary>When a title was last watched: what its server says, else this device's own note. 0 when unknown.</summary>
@@ -251,7 +217,7 @@ internal sealed partial class EngineTrialSession
         Action<IReadOnlyList<AggregatedTitle>>? partial = null)
     {
         static AggregatedTitle[] Group(ServerFeed f) => VioraEngineMethods.GroupTitles(f.Items.ToArray());
-        var feed = await Everywhere(a => a.Favorites(), partial is null ? null : f => partial(Group(f)));
+        var feed = await Everywhere(FeedKind.Favorites, a => a.Favorites(), partial is null ? null : f => partial(Group(f)));
         return (Group(feed), feed.Missed);
     }
 
@@ -282,7 +248,7 @@ internal sealed partial class EngineTrialSession
             static bool Going(ServerItem i) => i.Item.UserData is { Played: false, PositionMs: > 0 };
             return (PlayerRules.OncePerTitle(newest.Where(Going)), PlayerRules.OncePerTitle(newest.Where(i => !Going(i))));
         }
-        var feed = await Everywhere(ReadHistory, partial is null ? null : f => { var (r, p) = Sort(f); partial(r, p); });
+        var feed = await Everywhere(FeedKind.History, ReadHistory, partial is null ? null : f => { var (r, p) = Sort(f); partial(r, p); });
         var (resume, played) = Sort(feed);
         return (resume, played, feed.Missed);
     }
@@ -292,16 +258,20 @@ internal sealed partial class EngineTrialSession
 
     // UniFFI materializes a fresh Genres array on each read. Compare that field by
     // content and keep the old result only when all the remaining metadata matches.
-    private static bool SameItems(ServerItem[] before, ServerItem[] after)
+    private static bool SameMedia(MediaItem a, MediaItem b) =>
+        a == b || a.Genres.SequenceEqual(b.Genres) && (a with { Genres = b.Genres }) == b;
+
+    private static bool SameMedia(MediaItem[] before, MediaItem[] after) =>
+        before.Length == after.Length && before.Zip(after, SameMedia).All(same => same);
+
+    internal static bool SameItems(IReadOnlyList<ServerItem> before, IReadOnlyList<ServerItem> after)
     {
-        if (before.Length != after.Length) return false;
-        for (var n = 0; n < after.Length; n++)
+        if (before.Count != after.Count) return false;
+        for (var n = 0; n < after.Count; n++)
         {
             var a = before[n];
             var b = after[n];
-            if (a == b) continue;
-            if (a.ServerId != b.ServerId || !a.Item.Genres.SequenceEqual(b.Item.Genres)
-                || (a.Item with { Genres = b.Item.Genres }) != b.Item) return false;
+            if (a.ServerId != b.ServerId || !SameMedia(a.Item, b.Item)) return false;
         }
         return true;
     }
@@ -642,6 +612,7 @@ internal sealed partial class EngineTrialSession
             _store.RemoveServer(id);
             _probes.Remove(id);
         }
+        foreach (var kind in Enum.GetValues<FeedKind>()) ForgetFeed(id, kind);
         Settings.Touch();
         if (_store.Setting(LastServerKey) == id) _store.SetSetting(LastServerKey, _store.Servers().FirstOrDefault()?.Id);
         if (PinnedIds().Contains(id)) Pin(id, false);
@@ -839,7 +810,13 @@ internal sealed partial class EngineTrialSession
         return await On(id).Libraries();
     }
 
-    public Task<MediaItem[]> ResumeOf(string id, int count) => On(id).Resume(count);
+    public async Task<MediaItem[]> ResumeOf(string id, int count, Action<MediaItem[]>? partial = null)
+    {
+        MediaItem[] Items(ServerFeed f) => f.Items.Take(count).Select(o => o.Item).ToArray();
+        var feed = await Everywhere(FeedKind.Resume, a => a.Resume(count), partial is null ? null : f => partial(Items(f)), only: id);
+        if (feed.Missed.Count > 0 && feed.Items.Count == 0) throw new InvalidOperationException("服务器没有响应");
+        return Items(feed);
+    }
 
     public Task<MediaItem[]> LatestOf(string id, string library, int count) => On(id).Latest(library, count);
 

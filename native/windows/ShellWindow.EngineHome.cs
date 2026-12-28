@@ -139,7 +139,7 @@ internal sealed partial class ShellWindow
             IReadOnlyList<ServerItem>? shown = null;
             void Show(IReadOnlyList<ServerItem> items)
             {
-                if (!Alive() || shown is not null && shown.SequenceEqual(items)) return;
+                if (!Alive() || shown is not null && EngineTrialSession.SameItems(shown, items)) return;
                 shown = kept.Recent = items;
                 home.Row(RecentRow, new MediaRow("最近入库", MediaCardShape.Poster, items.Select(o => PosterCard(o) with
                     { Feature = ServerFeature(o, "最近入库", kept.Names.GetValueOrDefault(o.ServerId, "")) }).ToList()));
@@ -225,20 +225,21 @@ internal sealed partial class ShellWindow
     private async Task FillResume(EngineHomeSurface home, HomeKept kept, Task<bool>? ready = null)
     {
         var turn = ++_resumeTurn;
-        var before = kept.Resume.Count;
+        var missed = 0;
         bool Alive() => turn == _resumeTurn && ReferenceEquals(_engineHome, home) && !_exiting;
         void Show(IReadOnlyList<ServerItem> items, bool syncing)
         {
             if (!Alive()) return;
             kept.Resume = items;
-            home.Row(ResumeRow, new MediaRow(syncing ? "继续观看 · 同步中" : "继续观看", MediaCardShape.Landscape,
+            home.Row(ResumeRow, new MediaRow(syncing ? "继续观看 · 同步中" : missed > 0 ? "继续观看 · 部分未更新" : "继续观看", MediaCardShape.Landscape,
                 items.Select(o => ResumeCard(o, kept.Names.GetValueOrDefault(o.ServerId, ""))).ToList()));
         }
         if (kept.Resume.Count > 0) Show(kept.Resume, true);
         else home.Waiting(ResumeRow, "继续观看", MediaCardShape.Landscape);
-        try { Show(await Engine.ContinueWatching(p => { if (p.Count > 0 && p.Count >= before) Show(p, true); }, ready), false); }
+        try { Show(await Engine.ContinueWatching(p => Show(p, true), ready, count => missed = count), false); }
         catch (Exception e) when (Expected(e))
         {
+            missed = 1;
             Show(kept.Resume, false);
             if (Alive()) SayOnHome("服务器暂时连不上：" + EngineTrialSession.Describe(e));
         }

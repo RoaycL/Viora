@@ -409,12 +409,40 @@ internal sealed partial class ShellWindow
                     NavigateBack(false);
                     await Task.Delay(250);
                     CheckFocus("关于与更新");
-                    foreach (var form in new[] { "send", "receive", "webdav", "menu" })
+                    void CheckPicker(string name, string longest)
+                    {
+                        var trigger = Find<Button>(settings, b => AutomationProperties.GetName(b)?.StartsWith(name + "：", StringComparison.Ordinal) == true);
+                        var menu = Find<Mpv.PlayerMenu>(settings, m => m.IsOpen);
+                        if (trigger is null || menu is null || menu.Children[0] is not Grid layer || layer.Children[0] is not Border panel ||
+                            Find<TextBlock>(panel, t => t.Text == longest) is not { } label)
+                            throw new InvalidOperationException($"Missing {name} picker or option {longest}");
+                        var measure = Mpv.PlayerUi.Text(label.FontSize, bold: true);
+                        measure.Text = longest;
+                        measure.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
+                        var spare = panel.ActualWidth - measure.DesiredSize.Width;
+                        var anchor = trigger.TransformToVisual(menu).TransformPoint(new Windows.Foundation.Point(trigger.ActualWidth, 0)).X;
+                        var right = panel.TransformToVisual(menu).TransformPoint(new Windows.Foundation.Point(panel.ActualWidth, 0)).X;
+                        Note($"picker: {name} width={panel.ActualWidth:F1} spare={spare:F1} right={right:F1} anchor={anchor:F1}");
+                        if (spare is < 60 or > 88 || label.IsTextTrimmed || Math.Abs(right - anchor) > 2 ||
+                            right > menu.ActualWidth || right < panel.ActualWidth)
+                            throw new InvalidOperationException($"{name} picker clipped, oversized or misaligned");
+                    }
+                    foreach (var form in new[] { "send", "receive", "webdav", "menu", "order" })
                     {
                         await settings.ShotOpenAsync(form);
                         await Shot($"9-settings-{form}", 4);
+                        if (form == "menu") CheckPicker("播放缓冲上限", "256 MB");
+                        if (form == "order") CheckPicker("资源排序", "指定服务器优先");
                         settings.Dismiss();
                     }
+                    AppWindow.Resize(new Windows.Graphics.SizeInt32(800, 700));
+                    await Task.Delay(500);
+                    await settings.ShotOpenAsync("order");
+                    await Shot("9-settings-order-narrow", 1);
+                    CheckPicker("资源排序", "指定服务器优先");
+                    settings.Dismiss();
+                    AppWindow.Resize(normal);
+                    await Task.Delay(500);
                 }
                 if (testInput) await VerifyWallLifetime(Note);
                 Note("done");

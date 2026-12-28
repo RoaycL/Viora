@@ -1022,8 +1022,8 @@ internal sealed partial class EngineTrialSession : IDisposable
     {
         if (!allowSide && selected.ServerId != ServerId) throw new FormException("请先切换到影片所在的服务器");
         // A signed-in side can already serve results while the primary is offline.
+        var account = await CardAccount(selected.ServerId) ?? throw new FormException("这台服务器没有登录");
         var origin = _account;
-        var account = AccountOf(selected.ServerId) ?? throw new FormException("这台服务器没有登录");
         var info = await account.PlaybackInfo(selected.Item.Id, true);
         if (info.Sources.Length == 0) throw new FormException("服务器没有可播放的版本");
         var session = new PlaybackSession(selected.ServerId, account, selected.Item, info, _identity, origin);
@@ -1164,6 +1164,7 @@ internal sealed partial class EngineTrialSession : IDisposable
     public void SignOut()
     {
         ResetSearch();
+        lock (_feedWrites) _feedWrites.Clear();
         _restoring = null;
         _primaryId = null;
         _account?.Dispose();
@@ -1182,6 +1183,7 @@ internal sealed partial class EngineTrialSession : IDisposable
     {
         if ((ServerId ?? _store.Setting(LastServerKey)) is { } id)
         {
+            foreach (var kind in Enum.GetValues<FeedKind>()) ForgetFeed(id, kind);
             _secrets.Put(Pw + id, null);
             _secrets.Put(SessionKey + id, null);
         }

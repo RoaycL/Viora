@@ -381,7 +381,7 @@ internal sealed partial class ShellWindow
             var row = EngineForm.Picker(label, text, by => OpenMenu("", () => options.Select(o => new PlayerMenuItem(o.Label, "", () => { set(o.Value); Draw(); })
             {
                 Ticked = same.Equals(o.Value, now), ClosesAll = true,
-            }).ToList(), by, width: Math.Clamp(by.ActualWidth * .4, 280, 440)));
+            }).ToList(), by, width: EngineForm.PickerMenuWidth(options.Select(o => o.Label), by.ActualWidth)));
             Put(label, row, gap, row);
         }
 

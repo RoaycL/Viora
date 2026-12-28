@@ -250,6 +250,7 @@ var (listener2, port2) = Listen();
 using var _2 = listener2;
 var address2 = $"http://127.0.0.1:{port2}";
 var secondRequests = 0;
+var sideHistoryName = "Planet Earth";
 var secondServer = Serve(listener2, shutdown.Token,
     async ctx =>
     {
@@ -277,7 +278,7 @@ var secondServer = Serve(listener2, shutdown.Token,
         else if (path == "/emby/Users/u2/Views")
             reply = new { Items = new[] { new { Id = "libB", Name = "纪录片", CollectionType = "movies" } }, TotalRecordCount = 1 };
         else if (path == "/emby/Users/u2/Items/Resume" && Volatile.Read(ref holdResume))
-            reply = new { Items = new[] { new { Id = "b1", Name = "Planet Earth", Type = "Movie", ProductionYear = 2006,
+            reply = new { Items = new[] { new { Id = "b1", Name = Volatile.Read(ref sideHistoryName), Type = "Movie", ProductionYear = 2006,
                 UserData = new { PlaybackPositionTicks = 600_000_000L, Played = false } } }, TotalRecordCount = 1 };
         else if (path == "/emby/Users/u2/Items" && ctx.Request.QueryString["SearchTerm"] is { } term)
             reply = new { Items = "Planet Earth".Contains(term, StringComparison.OrdinalIgnoreCase)
@@ -883,9 +884,11 @@ try
         Check(parts == 1 && complete.Resume.Select(r => r.ServerId).SequenceEqual([a.Id, b.Id]) && complete.Missed.Count == 0,
             "history publishes the useful partial once, then resolves equal timestamps in server order");
         parts = 0;
-        var (resume, played, missed) = await trial.HistoryEverywhere((_, _) => parts++);
-        Check(resume is [{ Item.Id: "m1" }] && played.Count == 0 && missed is ["第二台"] && parts <= 1,
-            "history: one server failing hides nothing and is named");
+        IReadOnlyList<ServerItem>? initial = null;
+        var (resume, played, missed) = await trial.HistoryEverywhere((rows, _) => { initial ??= rows; parts++; });
+        Check(initial is [{ Item.Id: "m1" }, { Item.Id: "b1" }] && parts == 1 &&
+            resume is [{ Item.Id: "m1" }, { Item.Id: "b1" }] && played.Count == 0 && missed is ["第二台"],
+            "history publishes its snapshot once, retains the failed server's row and names it");
         using (var prefs = Store.Open(Path.Combine(dir.FullName, "servers.sqlite")))
             prefs.SetSetting("search.recent", """[null,"  ","one"]""");
         Check(trial.RecentSearches().SequenceEqual(["one"]), "ignore null and blank search chips while preserving valid searches");
@@ -1019,6 +1022,9 @@ try
         async Task ColdSide(bool fail)
         {
             trial.SignOut();
+            // The cached b1 alone must not satisfy the live side-server test.
+            var freshName = fail ? "Planet Earth II" : "Planet Earth III";
+            Volatile.Write(ref sideHistoryName, freshName);
             delayedViews = new(TaskCreationOptions.RunContinuationsAsynchronously);
             finishViews = new(TaskCreationOptions.RunContinuationsAsynchronously);
             var historyShown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1032,7 +1038,8 @@ try
             {
                 var reading = trial.HistoryEverywhere((rows, _) =>
                 {
-                    if (rows is [{ Item.Id: "b1" } row] && row.ServerId == b.Id) historyShown.TrySetResult();
+                    if (rows is [{ Item.Id: "m1" }, { Item.Id: "b1" } row] && row.ServerId == b.Id && row.Item.Name == freshName)
+                        historyShown.TrySetResult();
                 });
                 var finding = trial.SearchEverywhere("earth", rows =>
                 {
@@ -1069,7 +1076,8 @@ try
                 Check(homeServers.Contains(a.Id) && homeServers.Contains(b.Id) == !fail,
                     fail ? "a primary outage keeps local home entries without the disabled index"
                          : "a newly indexed side appears on home before primary restore finishes");
-                Check(hits is [{ Copies: [{ Item.Id: "b1" }] }] && read.Resume.Any(r => r.ServerId == b.Id) &&
+                Check(hits is [{ Copies: [{ Item.Id: "b1" }] }] &&
+                    read.Resume is [{ Item.Id: "m1" }, { Item.Id: "b1" } side] && side.ServerId == b.Id && side.Item.Name == freshName &&
                     (fail ? read.Missed is ["客厅"] && trial.SearchMissed is ["客厅"] && trial.ServerId is null
                           : read.Missed.Count == 0 && trial.SearchMissed.Count == 0 && trial.ServerId == a.Id && read.Resume.Count == 2),
                     fail ? "a primary 503 keeps the side's results and identifies the unavailable server"
@@ -1092,7 +1100,8 @@ try
         await trial.SetIndexed(b.Id, true);
         var arrivals = await trial.RecentlyAdded();
         Check(arrivals.Select(o => o.ServerId).ToHashSet().SetEquals([a.Id, b.Id]), "最近入库 comes from every server");
-        Check(await trial.ContinueWatching() is [{ Item.Id: "m1" } going] && going.ServerId == a.Id, "继续观看 goes on without the server that failed");
+        Check(await trial.ContinueWatching() is [{ Item.Id: "m1" } going, { Item.Id: "b1", Item.Name: "Planet Earth III" } cached]
+            && going.ServerId == a.Id && cached.ServerId == b.Id, "继续观看 retains the latest history snapshot when the side server fails");
         var scope = trial.HomeScope;
         await trial.SwitchTo(b.Id);
         trial.SignOut();
@@ -1117,6 +1126,16 @@ try
         Check(trial.Servers() is [var left] && left.Id == b.Id && twoVault.Get("pw." + a.Id) is null && twoVault.Get("session." + a.Id) is null && trial.LastServer()?.Username == "bob",
             "a removed server leaves nothing behind");
         Check((await trial.SearchEverywhere("planet")).Count == 1, "the server that is left signs in by itself");
+    }
+
+    {
+        var snapshots = new SnapshotTest();
+        var (http, snapshotPort) = Listen();
+        using var server = http;
+        using var stop = new CancellationTokenSource();
+        var serving = Serve(http, stop.Token, snapshots.Respond);
+        try { await snapshots.Run(Check, dir.FullName, $"http://127.0.0.1:{snapshotPort}"); }
+        finally { stop.Cancel(); http.Stop(); await serving; }
     }
 
     // 局域网: one device sends its servers to another that has 接收配置 open.

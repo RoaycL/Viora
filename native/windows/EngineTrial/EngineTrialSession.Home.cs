@@ -19,10 +19,12 @@ internal sealed partial class EngineTrialSession
     /// <paramref name="partial"/> gets whichever server answers first.
     /// </summary>
     public async Task<IReadOnlyList<ServerItem>> ContinueWatching(Action<IReadOnlyList<ServerItem>>? partial = null,
-        Task<bool>? homeReady = null)
+        Task<bool>? homeReady = null, Action<int>? missed = null)
     {
         IReadOnlyList<ServerItem> Sort(ServerFeed feed) => PlayerRules.OncePerTitle(Newest(feed).Take(ContinueLimit));
-        return Sort(await Everywhere(ReadHistory, partial is null ? null : f => partial(Sort(f)), homeReady));
+        var feed = await Everywhere(FeedKind.History, ReadHistory, partial is null ? null : f => partial(Sort(f)), homeReady);
+        missed?.Invoke(feed.Missed.Count);
+        return Sort(feed);
     }
 
     /// <summary>
@@ -67,7 +69,7 @@ internal sealed partial class EngineTrialSession
 
     /// <summary>Which servers and which TMDB 首页 is drawn from; what it kept is only good for the same.</summary>
     public (string Servers, TmdbConfig Tmdb) HomeScope => (string.Join("\n", VisibleServers().Select(r =>
-        $"{VioraEngineMethods.AccountScope(r.Id, r.Kind, r.Username, LocalUser(r.Id))}:{r.Aggregate}:{r.IndexEnabled}:{NameOf(r)}")), TmdbSettingsForEngine());
+        $"{VioraEngineMethods.AccountScope(r.Id, r.Kind, r.Username, LocalUser(r.Id))}:{r.Aggregate}:{r.IndexEnabled}:{NameOf(r)}")) + $"\nblockUnrated={Settings.Parental().BlockUnrated}", TmdbSettingsForEngine());
 
     // ---- TMDB ----
 
