@@ -254,11 +254,40 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         if (_filled.GetValueOrDefault(id) != drawn)
         {
             var line = Cards(id, row);
+            RouteWheel(line);
             _headings[id] = (TextBlock)((StackPanel)line.View).Children[0];
             Fill(id, line, drawn);
         }
         _headings[id].Text = row.Title;
         _counts[id] = $"{row.Title} {row.Cards.Count}";
+    }
+
+    // An X-only ScrollViewer converts vertical wheel input to horizontal motion.
+    // Bypass just that viewer so the page keeps its native wheel speed and inertia.
+    private static void RouteWheel(Line line)
+    {
+        var row = line.Scroll!;
+        var items = (StackPanel)row.Content;
+        row.Background = null; // Let the page receive input outside the cards.
+        items.Background = PlayerUi.Brush(0); // Include gaps between the cards.
+        PointerRoutedEventArgs? toPage = null;
+        items.PointerWheelChanged += (_, e) =>
+        {
+            var wheel = e.GetCurrentPoint(items).Properties;
+            if (wheel.IsHorizontalMouseWheel || wheel.MouseWheelDelta == 0) return;
+            // As in FocusRow, Shift scrolls the row until it reaches that edge.
+            if ((e.KeyModifiers & Windows.System.VirtualKeyModifiers.Shift) != 0 &&
+                (wheel.MouseWheelDelta > 0 ? row.HorizontalOffset > 0 : row.HorizontalOffset < row.ScrollableWidth))
+                return;
+            toPage = e;
+            e.Handled = true;
+        };
+        line.View.AddHandler(PointerWheelChangedEvent, new PointerEventHandler((_, e) =>
+        {
+            if (!ReferenceEquals(e, toPage)) return;
+            toPage = null;
+            e.Handled = false;
+        }), handledEventsToo: true);
     }
 
     /// <summary>A row on its way: the places of its cards, breathing.</summary>

@@ -74,6 +74,13 @@ internal sealed partial class ShellWindow
                     await Shot("1b-home-row", 4);
                     for (var i = 0; i < 9; i++) home.Navigate(Windows.System.VirtualKey.Down);
                     await Shot("1c-home-end", 4);
+                    if (Environment.GetEnvironmentVariable("VIORA_SHOTS_WHEEL") == "true")
+                    {
+                        var page = Find<ScrollViewer>(home, s => s.ScrollableHeight > 0);
+                        var row = Find<ScrollViewer>(home, s => s.ScrollableWidth > 500 && s.HorizontalScrollMode == ScrollMode.Enabled);
+                        if (page is null || row is null) throw new InvalidOperationException("Missing scrollable home row");
+                        await VerifyHomeWheel(page, row, Note);
+                    }
                     home.BackToTop(FocusState.Programmatic);
                 }
                 Note($"tmdb built in: {uniffi.viora_engine.VioraEngineMethods.TmdbBuiltinAvailable()}");
@@ -253,6 +260,50 @@ internal sealed partial class ShellWindow
                 Note($"{name}: {capture.PixelWidth}x{capture.PixelHeight}");
             }
         }
+    }
+
+    // Exercise real wheel input over a card, not a direct call to ChangeView.
+    private async Task VerifyHomeWheel(ScrollViewer page, ScrollViewer row, Action<string> note)
+    {
+        RateSmokeInput.RequireHostedProcess();
+        SetForegroundWindow(WinRT.Interop.WindowNative.GetWindowHandle(this));
+        var top = row.TransformToVisual(page).TransformPoint(default).Y + page.VerticalOffset;
+        page.ChangeView(null, top - 220, null, true);
+        row.ChangeView(0, null, null, true);
+        await Task.Delay(500);
+
+        async Task Wheel(int delta, bool shift = false, bool horizontal = false, bool expectRow = false)
+        {
+            var x = row.HorizontalOffset;
+            var y = page.VerticalOffset;
+            MoveFixtureHomePointer(row.TransformToVisual(_root).TransformPoint(new Windows.Foundation.Point(148, 112)));
+            await Task.Delay(120);
+            var wheel = new FixtureHomeInput { Value = new FixtureHomeInputValue { Mouse = new FixtureHomeMouse
+            {
+                Data = unchecked((uint)delta), Flags = horizontal ? 0x1000u : 0x800u,
+            } } };
+            var up = FixtureKey(Windows.System.VirtualKey.Shift, 2);
+            if (shift) SendOwnedHomeInput([FixtureKey(Windows.System.VirtualKey.Shift, 0)], [up]);
+            try
+            {
+                SendOwnedHomeInput([wheel], []);
+                await Task.Delay(650);
+            }
+            finally { if (shift) SendOwnedHomeInput([up], []); }
+            var dx = row.HorizontalOffset - x;
+            var dy = page.VerticalOffset - y;
+            note($"wheel delta={delta} shift={shift} horizontal={horizontal} row={x:F1}->{row.HorizontalOffset:F1} page={y:F1}->{page.VerticalOffset:F1}");
+            if (expectRow ? dx <= 0 || Math.Abs(dy) > .5 : dy * delta >= 0 || Math.Abs(dx) > .5)
+                throw new InvalidOperationException($"Wrong wheel axis, expected {(expectRow ? "row" : "page")}");
+        }
+
+        await Wheel(-120);
+        await Wheel(120);
+        await Wheel(-120, shift: true, expectRow: true);
+        await Wheel(120, horizontal: true, expectRow: true);
+        row.ChangeView(row.ScrollableWidth, null, null, true);
+        await Task.Delay(300);
+        await Wheel(-120, shift: true);
     }
 }
 #endif

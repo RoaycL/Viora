@@ -375,39 +375,19 @@ jobs:
   windows-reference:
     if: (inputs.platform == 'reference' || inputs.platform == 'windows') && inputs.upgrade_run_id == ''
     runs-on: windows-2025
-    permissions:
-      contents: read
-      actions: read
     timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-windows
-          path: previous
-          run-id: 52197917897
-          github-token: ${{ github.token }}
-      - name: Reproduce the click on the previous native portable build
+      - name: Capture matching windows from the last desktop release
         shell: pwsh
-        run: |
-          Expand-Archive (Get-ChildItem previous/*portable.zip).FullName "$env:RUNNER_TEMP/previous"
-          New-Item -ItemType Directory -Force "$env:APPDATA/Viora/Viora" | Out-Null
-          $config = '{"servers":[{"id":"ci1","type":"jellyfin","name":"ci-from-stable","username":"ci","lines":[{"id":"l1","name":"","url":"http://127.0.0.1:9"}]},{"id":"ci2","type":"emby","name":"ci-with-badge","adult":true,"username":"ci","lines":[{"id":"l2","name":"","url":"http://127.0.0.1:9"}]}]}'
-          @{ 'flutter.viora.config.v1' = $config } | ConvertTo-Json | Set-Content -Encoding utf8 "$env:APPDATA/Viora/Viora/shared_preferences.json"
-          try {
-            ./scripts/native/windows-reference.ps1 -NativeExe "$env:RUNNER_TEMP/previous/Viora.Native.Windows.exe" -MigratedLibrary
-          } finally {
-            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = (Get-Date).AddMinutes(-3) } -ErrorAction SilentlyContinue |
-              Where-Object { $_.ProviderName -in 'Application Error', '.NET Runtime' } |
-              Select-Object -First 3 | ForEach-Object { Write-Output ($_.Message -split "`n" | Select-Object -First 40) }
-          }
+        run: ./scripts/native/windows-reference.ps1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: viora-windows-reference
-          path: ${{ runner.temp }}/windows-native
+          path: ${{ runner.temp }}/windows-reference
           retention-days: 7
           if-no-files-found: error
 
@@ -516,6 +496,7 @@ jobs:
           New-Item -ItemType Directory -Force $shots | Out-Null
           $env:VIORA_SHOTS_DIR = $shots
           $env:VIORA_SHOTS_JELLYFIN = 'https://demo.jellyfin.org/stable'
+          $env:VIORA_SHOTS_WHEEL = '${{ inputs.platform == 'windows' }}'
           $p = Start-Process -FilePath "$env:RUNNER_TEMP/viora-engine-trial/Viora.Native.Windows.exe" -PassThru
           if (!$p.WaitForExit(420000)) { Stop-Process -Id $p.Id -Force }
           Get-Content "$shots/shots.log" -ErrorAction SilentlyContinue
@@ -560,7 +541,7 @@ jobs:
           $data = "$env:LOCALAPPDATA/Viora/engine-trial"
           Remove-Item -Recurse -Force $data -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force "$env:APPDATA/Viora/Viora" | Out-Null
-          $config = '{"servers":[{"id":"ci1","type":"jellyfin","name":"ci-from-stable","username":"ci","lines":[{"id":"l1","name":"","url":"http://127.0.0.1:9"}]}]}'
+          $config = '{"servers":[{"id":"ci1","type":"jellyfin","name":"ci-from-stable","username":"ci","lines":[{"id":"l1","name":"","url":"http://127.0.0.1:9"}]},{"id":"ci2","type":"emby","name":"ci-with-badge","adult":true,"username":"ci","lines":[{"id":"l2","name":"","url":"http://127.0.0.1:9"}]}]}'
           @{ 'flutter.viora.config.v1' = $config } | ConvertTo-Json | Set-Content -Encoding utf8 "$env:APPDATA/Viora/Viora/shared_preferences.json"
           $p = Start-Process -FilePath "$env:RUNNER_TEMP/viora-windows-release/Viora.Native.Windows.exe" -PassThru
           Start-Sleep -Seconds 20
@@ -572,6 +553,17 @@ jobs:
           $p.WaitForExit()
           $found = Get-ChildItem "$data/engine.sqlite*" | Where-Object { [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($_.FullName)).Contains('ci-from-stable') }
           if (!$found) { throw "The stable app's server was not imported at the first start" }
+      - name: Open the migrated library with both unmarked and marked servers
+        if: inputs.platform == 'windows'
+        shell: pwsh
+        run: ./scripts/native/windows-reference.ps1 -NativeExe "$env:RUNNER_TEMP/viora-windows-release/Viora.Native.Windows.exe" -MigratedLibrary
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.platform == 'windows'
+        with:
+          name: viora-windows-library
+          path: ${{ runner.temp }}/windows-native/migrated-*.png
+          retention-days: 7
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: viora-windows-release-with-engine
@@ -619,6 +611,7 @@ jobs:
           $dir = "$env:RUNNER_TEMP/viora-shots"
           $trace = Get-Content "$dir/shots.log"
           if ($trace -match ' failed:' -or !($trace -match ' done$')) { throw 'WinUI walkthrough did not finish' }
+          if (@($trace -match ' wheel delta=').Count -ne 5) { throw 'Expected five real wheel gestures on the home row' }
           foreach ($name in '2d-server-add','5a-detail-info','5b-player-subtitle-position','8a-search-cleared','9-settings-8','9-settings-menu') {
             if (!(Test-Path "$dir/$name.png")) { throw "Missing WinUI walkthrough evidence for $name" }
           }

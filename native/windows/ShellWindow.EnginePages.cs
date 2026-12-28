@@ -196,7 +196,8 @@ internal sealed partial class ShellWindow
 
         private void DrawHead(ServerRecord[] servers)
         {
-            int movies = servers.Sum(s => s.MovieCount ?? 0), series = servers.Sum(s => s.SeriesCount ?? 0);
+            var movies = servers.Sum(s => (long)(s.MovieCount ?? 0));
+            var series = servers.Sum(s => (long)(s.SeriesCount ?? 0));
             var add = Pill("添加服务器", PlayerIcons.Add, () => shell.EditServer(null));
             var stops = new List<(string, Control)> { ("add", add) };
             if (servers.Length > 0)
@@ -267,12 +268,15 @@ internal sealed partial class ShellWindow
             At(3, Words(PlayerRules.Ago(s.LastAccessMs, DateTimeOffset.Now), 16, PlayerUi.TextTertiary));
             At(4, new Border { Width = 10, Height = 10, CornerRadius = new CornerRadius(5), Background = Brush(dot), Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center });
 
-            var title = new Grid { Margin = new Thickness(0, 16, 0, 0), ColumnSpacing = 10 };
-            title.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto, MaxWidth = width - 52 - (s.Adult ? 60 : 0) });
-            title.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            // Start can run before the page has a measured width. Let the badge take its
+            // natural width first and trim the name in the remaining space.
+            var title = new Grid { Margin = new Thickness(0, 16, 0, 0), HorizontalAlignment = HorizontalAlignment.Left };
+            title.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             title.Children.Add(Words(name, 26, bold: true));
             if (s.Adult)
             {
+                title.ColumnSpacing = 10;
+                title.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 var mark = new Border { Child = Words("R18", 14, 0xFFFF8FA3), BorderBrush = Brush(0x99FF788C), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(6), Padding = new Thickness(8, 2, 8, 2), VerticalAlignment = VerticalAlignment.Center };
                 SetColumn(mark, 1);
                 title.Children.Add(mark);

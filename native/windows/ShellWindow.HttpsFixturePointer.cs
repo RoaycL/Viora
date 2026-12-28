@@ -376,7 +376,7 @@ internal sealed partial class ShellWindow
             (scroll.ViewportHeight - section.ActualHeight), 0, scroll.ScrollableHeight);
         bool Focused(Button button) => ReferenceEquals(FocusManager.GetFocusedElement(home.XamlRoot), button)
             && button.FocusState == FocusState.Keyboard;
-        void Key(VirtualKey key) => SendOwnedHomeKeyboard([FixtureKey(key, 0), FixtureKey(key, 2)], [FixtureKey(key, 2)]);
+        void Key(VirtualKey key) => SendOwnedHomeInput([FixtureKey(key, 0), FixtureKey(key, 2)], [FixtureKey(key, 2)]);
 
         if (!Focused(poster)) throw new InvalidOperationException("Admitted vertical navigation lost its starting card.");
         Key(VirtualKey.Up);
@@ -425,12 +425,12 @@ internal sealed partial class ShellWindow
     private void SendFixtureHomeNavKey(VirtualKey key)
     {
         if (key is not (VirtualKey.Down or VirtualKey.Right)) throw new ArgumentOutOfRangeException(nameof(key));
-        SendOwnedHomeKeyboard([FixtureKey(key, 0), FixtureKey(key, 2)], [FixtureKey(key, 2)]);
+        SendOwnedHomeInput([FixtureKey(key, 0), FixtureKey(key, 2)], [FixtureKey(key, 2)]);
     }
 
     private void SendFixtureHomeBackwardTab()
     {
-        SendOwnedHomeKeyboard(
+        SendOwnedHomeInput(
             [FixtureKey(VirtualKey.Shift, 0), FixtureKey(VirtualKey.Tab, 0),
              FixtureKey(VirtualKey.Tab, 2), FixtureKey(VirtualKey.Shift, 2)],
             [FixtureKey(VirtualKey.Tab, 2), FixtureKey(VirtualKey.Shift, 2)]);
@@ -440,7 +440,7 @@ internal sealed partial class ShellWindow
         new() { Type = 1, Value = new FixtureHomeInputValue
             { Keyboard = new FixtureHomeKeyboard { Key = (ushort)key, Flags = flags } } };
 
-    private void SendOwnedHomeKeyboard(FixtureHomeInput[] press, FixtureHomeInput[] release)
+    private void SendOwnedHomeInput(FixtureHomeInput[] press, FixtureHomeInput[] release)
     {
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         RateSmokeInput.RequireHostedProcess();

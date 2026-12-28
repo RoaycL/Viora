@@ -167,7 +167,7 @@ internal sealed partial class ShellWindow
     }
 
     private void PressFixtureDetailKey(VirtualKey key) =>
-        SendOwnedHomeKeyboard([FixtureKey(key, 0), FixtureKey(key, 2)], [FixtureKey(key, 2)]);
+        SendOwnedHomeInput([FixtureKey(key, 0), FixtureKey(key, 2)], [FixtureKey(key, 2)]);
 
     private async Task VerifyHeldFixtureDetailRetirementAsync(FixtureDetailOwner owner,
         Func<string, Func<bool>, Task> wait)
