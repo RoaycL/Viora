@@ -63,6 +63,7 @@ internal abstract class EngineRowsPage : Grid
     private readonly Image[] _pictures = [Picture(), Picture()];
     private readonly Border _shade = new() { Background = PlayerUi.Brush(ShellLayout.Background), Opacity = 0, IsHitTestVisible = false };
     private readonly List<Line> _lines = [];
+    protected IEnumerable<Wall> Walls => _lines.OfType<Wall>();
     private int _front;
     private Control? _last;
     private Point? _pointer;
@@ -345,6 +346,7 @@ internal abstract class EngineRowsPage : Grid
     // ---- a menu over the page ----
 
     private PlayerMenu? _menu;
+    public virtual bool HasOverlay => MenuOpen;
     protected bool MenuOpen => _menu is { IsOpen: true };
 
     /// <summary>The stable context menu, at a button or (without one) where the pointer is.</summary>
@@ -614,7 +616,8 @@ internal abstract class EngineRowsPage : Grid
     {
         var items = new StackPanel { Orientation = Orientation.Horizontal, Spacing = gap, Margin = new Thickness(Leading, 0, Right, 0) };
         var scroll = Sideways(items);
-        var line = new Line(id, scroll) { Scroll = scroll, ToTop = toTop };
+        var line = new Line(id, new Grid { Children = { scroll } }) { Scroll = scroll, ToTop = toTop };
+        BindRowInput(line);
         foreach (var (key, target) in buttons)
         {
             target.VerticalAlignment = VerticalAlignment.Center;
@@ -622,6 +625,90 @@ internal abstract class EngineRowsPage : Grid
             line.Stops.Add((key, target));
         }
         return line;
+    }
+
+    // An X-only ScrollViewer converts vertical wheel input to horizontal motion.
+    // Bypass just that viewer so the page keeps its native wheel speed and inertia.
+    private static void BindRowInput(Line line)
+    {
+        var row = line.Scroll!;
+        var items = (StackPanel)row.Content;
+        row.Background = null; // Let the page receive input outside the cards.
+        items.Background = PlayerUi.Brush(0); // Include gaps between the cards.
+        PointerRoutedEventArgs? toPage = null;
+        items.PointerWheelChanged += (_, e) =>
+        {
+            var wheel = e.GetCurrentPoint(items).Properties;
+            if (wheel.IsHorizontalMouseWheel || wheel.MouseWheelDelta == 0) return;
+            // As in FocusRow, Shift scrolls the row until it reaches that edge.
+            if ((e.KeyModifiers & Windows.System.VirtualKeyModifiers.Shift) != 0 &&
+                (wheel.MouseWheelDelta > 0 ? row.HorizontalOffset > 0 : row.HorizontalOffset < row.ScrollableWidth))
+                return;
+            toPage = e;
+            e.Handled = true;
+        };
+        line.View.AddHandler(PointerWheelChangedEvent, new PointerEventHandler((_, e) =>
+        {
+            if (!ReferenceEquals(e, toPage)) return;
+            toPage = null;
+            e.Handled = false;
+        }), handledEventsToo: true);
+
+        // Flutter enabled mouse drags on its horizontal lists. Let the pressed
+        // button keep a click until the mouse actually travels along the row.
+        uint? pointer = null;
+        Point start = default;
+        double offset = 0;
+        bool dragging = false;
+        UIElement? pressed = null;
+        void Reset()
+        {
+            pointer = null;
+            pressed = null;
+            dragging = false;
+        }
+        items.AddHandler(PointerPressedEvent, new PointerEventHandler((_, e) =>
+        {
+            if (e.Pointer.PointerDeviceType != Microsoft.UI.Input.PointerDeviceType.Mouse) return;
+            var point = e.GetCurrentPoint(row);
+            if (!point.Properties.IsLeftButtonPressed || row.ScrollableWidth <= 0) return;
+            Reset();
+            pointer = e.Pointer.PointerId;
+            start = point.Position;
+            offset = row.HorizontalOffset;
+            for (var node = e.OriginalSource as DependencyObject; node != null && node != row; node = VisualTreeHelper.GetParent(node))
+                if (node is Microsoft.UI.Xaml.Controls.Primitives.ButtonBase button) { pressed = button; break; }
+        }), handledEventsToo: true);
+        row.AddHandler(PointerMovedEvent, new PointerEventHandler((_, e) =>
+        {
+            if (pointer != e.Pointer.PointerId) return;
+            var point = e.GetCurrentPoint(row);
+            if (!point.Properties.IsLeftButtonPressed) { Reset(); return; }
+            var dx = start.X - point.Position.X;
+            if (!dragging)
+            {
+                if (Math.Abs(dx) < 6 || Math.Abs(dx) < Math.Abs(start.Y - point.Position.Y)) return;
+                pressed?.ReleasePointerCapture(e.Pointer);
+                pressed = null;
+                if (!row.CapturePointer(e.Pointer)) { Reset(); return; }
+                dragging = true;
+            }
+            e.Handled = true;
+            row.ChangeView(Math.Clamp(offset + dx, 0, row.ScrollableWidth), null, null, true);
+        }), handledEventsToo: true);
+        row.AddHandler(PointerReleasedEvent, new PointerEventHandler((_, e) =>
+        {
+            if (pointer != e.Pointer.PointerId) return;
+            if (dragging)
+            {
+                e.Handled = true;
+                row.ReleasePointerCapture(e.Pointer);
+            }
+            Reset();
+        }), handledEventsToo: true);
+        row.PointerCanceled += (_, e) => { if (pointer == e.Pointer.PointerId) Reset(); };
+        row.PointerCaptureLost += (_, e) => { if (pointer == e.Pointer.PointerId && ReferenceEquals(e.OriginalSource, row)) Reset(); };
+        row.Unloaded += (_, _) => Reset();
     }
 
     private static ScrollViewer Sideways(UIElement items) => new()
@@ -661,6 +748,7 @@ internal abstract class EngineRowsPage : Grid
         }
         section.Children.Add(scroll);
         var line = new Line(id, section) { Scroll = scroll, Pitch = size.Width + size.Gap };
+        BindRowInput(line);
         foreach (var card in model.Cards)
         {
             var (slot, target, load) = Card(card, model.Shape);

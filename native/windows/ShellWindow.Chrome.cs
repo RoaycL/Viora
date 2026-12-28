@@ -158,10 +158,16 @@ internal sealed partial class ShellWindow
         _searchGlyph.Child = _searchIcon;
         _search.Content = _searchGlyph;
         _search.BorderBrush = Brush(ShellLayout.SearchBorder);
-        ToolTipService.SetToolTip(_search, "搜索（Ctrl+F）");
         AutomationProperties.SetName(_search, ShellLayout.Label(ShellPage.Search));
+#if VIORA_ENGINE
+        ToolTipService.SetToolTip(_search, "搜索（Ctrl+F 或 /）");
+        _search.Click += (_, _) => OpenSearch();
+        AddAccelerator(_search, VirtualKey.F, VirtualKeyModifiers.Control, OpenSearch);
+#else
+        ToolTipService.SetToolTip(_search, "搜索（Ctrl+F）");
         _search.Click += (_, _) => SelectPage(ShellPage.Search);
         AddAccelerator(_search, VirtualKey.F, VirtualKeyModifiers.Control, () => SelectPage(ShellPage.Search));
+#endif
         _search.PointerEntered += (_, _) => { _searchHovered = true; PaintSearch(); };
         _search.PointerExited += (_, _) => { _searchHovered = false; PaintSearch(); };
         _search.GotFocus += (_, _) => PaintSearch();

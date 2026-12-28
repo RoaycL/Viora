@@ -71,17 +71,23 @@ internal sealed partial class ShellWindow
         detail.Start();
     }
 
+    private int _watchedRequest;
+
     /// <summary>选集 and right-click pin this episode. A completed card lets the series choose what's next.</summary>
     private async void OpenWatched(MediaItem item, string server, bool next = false)
     {
+        var request = ++_watchedRequest;
+        var origin = TopRows;
+        bool Current() => !_exiting && request == _watchedRequest && ReferenceEquals(origin, TopRows) && _mpvPage is null;
         if (item is not { Kind: ItemKind.Episode, SeriesId: { } series }) { OpenOn(new ServerItem(server, item)); return; }
         try
         {
             var whole = await Engine.Item(server, series);
+            if (!Current()) return;
             var season = next ? null : item.SeasonNumber;
             Open(new EngineDetail(this, new ServerItem(server, whole), season, season is null ? null : item.EpisodeNumber));
         }
-        catch (Exception e) { SayOnHome(EngineTrialSession.Describe(e)); }
+        catch (Exception e) { if (Current()) SayOnHome(EngineTrialSession.Describe(e)); }
     }
 
     private async Task<ImageSource?> ServerArt(string server, MediaItem item, int width, bool backdrop = false)
@@ -121,7 +127,7 @@ internal sealed partial class ShellWindow
         private readonly Dictionary<string, MediaItem[]?> _episodes = [];
         private readonly Dictionary<int, TmdbEpisode[]?> _seasons = [];
         private int? _season, _episode;
-        private readonly HashSet<string> _asked = [];
+        private HashSet<string> _asked = [];
         private readonly List<PlayerSource> _options = [];
         private string? _target, _chosen;
         private int _pending;
@@ -346,8 +352,11 @@ internal sealed partial class ShellWindow
             {
                 (_target, _chosen, _pending) = (target, null, 0);
                 _options.Clear();
-                _asked.Clear();
+                _asked = [];
             }
+            // A → B → A can have two requests for the same episode in flight.
+            // Only this batch may retire pending calls or replace their sources.
+            var batch = _asked;
             if (IsEpisode) Ask(_home!.ServerId, Item!);
             foreach (var copy in _copies)
             {
@@ -359,7 +368,7 @@ internal sealed partial class ShellWindow
 
             void Ask(string server, MediaItem item)
             {
-                if (!_asked.Add($"{server}/{item.Id}")) return;
+                if (!batch.Add($"{server}/{item.Id}")) return;
                 _pending++;
                 _ = Run(async () =>
                 {
@@ -372,7 +381,7 @@ internal sealed partial class ShellWindow
                     }
                     finally
                     {
-                        if (_target == target)
+                        if (_open && ReferenceEquals(batch, _asked))
                         {
                             _pending--;
                             _options.RemoveAll(o => o.ServerId == server && o.Item.Id == item.Id);
@@ -489,8 +498,17 @@ internal sealed partial class ShellWindow
             }
             if (chosen is { Source.IsRemote: false, Item.Kind: ItemKind.Movie or ItemKind.Episode })
             {
-                var state = Engine.DownloadOf(chosen, EnginePlaces.DownloadDir)?.State;
-                buttons.Add(new("download", state switch
+                DownloadState? state = null;
+                var unavailable = false;
+                try { state = Engine.DownloadOf(chosen, EnginePlaces.DownloadDir)?.State; }
+                catch (Exception e) when (e is EngineException.Storage or System.IO.IOException or UnauthorizedAccessException)
+                {
+                    // Reading the status can initialize the download directory. A disconnected
+                    // Videos drive must not prevent the online title from opening.
+                    unavailable = true;
+                    AppLog.Write($"operation=detailDownloadStatus outcome=failed errorCode={e.GetType().Name}");
+                }
+                buttons.Add(new("download", unavailable ? "下载目录不可用，请检查存储设备和权限后重试" : state switch
                 {
                     DownloadState.Done => "已下载（到「下载」页播放或删除）", DownloadState.Downloading => "下载中", DownloadState.Queued => "等待下载",
                     _ => $"下载这个版本（{PlayerRules.Resolution(chosen.Source)}{(chosen.Source.Size is { } size ? " · " + PlayerRules.Size(size) : "")}）",

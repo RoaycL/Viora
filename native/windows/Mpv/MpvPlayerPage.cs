@@ -280,7 +280,7 @@ internal sealed partial class MpvPlayerPage : Grid
 
         _seekBar.Seek += SeekTo;
         _volumeSlider.Moved += f => SetVolume(f, unmute: true);
-        _volumeSlider.Wheel += way => SetVolume((_muted ? 0 : _volume) + way * 0.05);
+        _volumeSlider.Wheel += way => SetVolume((_muted ? 0 : _volume) + way * 0.05, unmute: true);
     }
 
     /// <summary>One row of children; column <paramref name="star"/> takes the free width.</summary>

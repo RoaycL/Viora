@@ -22,7 +22,6 @@ internal abstract class EngineListPage : EngineRowsPage
     protected const uint Accent = 0xFFA9B6FF, Muted = 0x66FFFFFF, Good = 0xFF5BE38A, Warn = 0xFFFFC56B, Bad = 0xFFFF6B6B;
 
     private readonly List<string> _order = [];
-    private readonly List<Wall> _walls = [];
     private double _width, _height;
 
     protected EngineListPage(UIElement? glow = null, double bottom = 200) : base(ShellLayout.ContentLeft, 0, plain: true, glow: glow) =>
@@ -43,7 +42,7 @@ internal abstract class EngineListPage : EngineRowsPage
     {
         (_width, _height) = (width, height);
         if (_form is { } form) form.Panel.MaxHeight = Math.Max(300, height - 120);
-        foreach (var wall in _walls) wall.Fit(width);
+        foreach (var wall in Walls) wall.Fit(width);
     }
 
     /// <summary>A place for one line, below what is there already.</summary>
@@ -64,7 +63,6 @@ internal abstract class EngineListPage : EngineRowsPage
     protected Wall NewWall(StackPanel place, string id, MediaCardShape shape, Action? nearEnd = null)
     {
         var wall = new Wall(this, id, shape) { NearEnd = nearEnd };
-        _walls.Add(wall);
         if (_width > 0) wall.Fit(_width);
         Set(place, wall);
         return wall;
@@ -387,6 +385,7 @@ internal abstract class EngineListPage : EngineRowsPage
         else form.Stops[0][0].Focus(FocusState.Programmatic);
     }
 
+    public override bool HasOverlay => FormOpen || Busy;
     protected bool FormOpen => _form is not null;
     /// <summary>A menu or a question is open and takes the keys.</summary>
     protected bool Busy => _asked is not null || MenuOpen;

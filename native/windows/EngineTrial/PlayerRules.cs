@@ -201,14 +201,23 @@ internal static class PlayerRules
 
     public static bool Chinese(string? text) => text?.Any(c => c is >= '\u4e00' and <= '\u9fff') == true;
 
+    // Timestamps from a server or a restored library may use another unit.
+    public static DateTimeOffset? TimeOf(long? ms) =>
+        ms is long value && value >= DateTimeOffset.MinValue.ToUnixTimeMilliseconds() && value <= DateTimeOffset.MaxValue.ToUnixTimeMilliseconds()
+            ? DateTimeOffset.FromUnixTimeMilliseconds(value) : null;
+
     /// <summary>「5 小时前」 on a card.</summary>
     public static string Ago(long? ms, DateTimeOffset now)
     {
-        if (ms is not > 0) return "";
-        var at = DateTimeOffset.FromUnixTimeMilliseconds(ms.Value).ToOffset(now.Offset);
-        var span = now - at;
+        if (ms is not > 0 || TimeOf(ms) is not { } utc) return "";
+        var span = now - utc;
+        if (span.TotalDays >= 30)
+        {
+            var at = utc.ToOffset(now.Offset);
+            return at.Year == now.Year ? $"{at.Month} 月 {at.Day} 日" : $"{at.Year} 年 {at.Month} 月";
+        }
         return span.TotalMinutes < 1 ? "刚刚" : span.TotalHours < 1 ? $"{(int)span.TotalMinutes} 分钟前" : span.TotalDays < 1 ? $"{(int)span.TotalHours} 小时前"
-            : span.TotalDays < 30 ? $"{(int)span.TotalDays} 天前" : at.Year == now.Year ? $"{at.Month} 月 {at.Day} 日" : $"{at.Year} 年 {at.Month} 月";
+            : $"{(int)span.TotalDays} 天前";
     }
 
     /// <summary>As 下载 counts: down to KB.</summary>

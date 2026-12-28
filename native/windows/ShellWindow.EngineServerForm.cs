@@ -22,9 +22,10 @@ internal sealed partial class ShellWindow
 
     private sealed class ServerFormPage(ShellWindow shell, string? id) : EngineListPage()
     {
-        private sealed record LineBoxes(EngineForm.Field Name, EngineForm.Field Url);
+        private sealed record LineBoxes(string Id, EngineForm.Field Name, EngineForm.Field Url);
 
         private readonly List<LineBoxes> _lines = [];
+        private int _nextLine;
         private readonly StackPanel _fields = new();
         private StackPanel? _kinds, _lineRows, _plex, _error, _buttons;
         private EngineForm.Field? _user, _password, _name, _agent;
@@ -59,7 +60,13 @@ internal sealed partial class ShellWindow
             _fields.Children.Add(_lineRows);
             var more = Part("more");
             _ports = Words("", 18, Muted, wrap: true);
-            var add = Pill("添加备用线路", PlayerIcons.Add, () => { AddLine("", ""); DrawLines(); _lines[^1].Name.Input.Focus(shell._keyboard ? FocusState.Keyboard : FocusState.Programmatic); });
+            var add = Pill("添加备用线路", PlayerIcons.Add, () =>
+            {
+                AddLine("", "");
+                OrderFields();
+                Explain();
+                shell.FocusOnLoad(_lines[^1].Name.Input);
+            });
             var row = new Grid { ColumnSpacing = 20 };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             row.ColumnDefinitions.Add(new ColumnDefinition());
@@ -92,7 +99,6 @@ internal sealed partial class ShellWindow
             foreach (var (name, url) in _draft.Lines) AddLine(name, url);
             if (_lines.Count == 0) AddLine("", "");
             DrawKinds();
-            DrawLines();
             DrawPlex();
             DrawButtons();
             Explain();
@@ -113,9 +119,11 @@ internal sealed partial class ShellWindow
         private new void Set(StackPanel place, Line line)
         {
             Put(line, place);
-            // The address lines come after the server types, however many there are.
-            Order(_order.SelectMany(o => o == "kinds" ? Enumerable.Range(0, 64).Select(i => $"line{i}").Prepend(o) : [o]).ToArray());
+            OrderFields();
         }
+
+        private void OrderFields() =>
+            Order(_order.SelectMany(o => o == "kinds" ? _lines.Select(l => l.Id).Prepend(o) : [o]).ToArray());
 
         private void Switch(string line, EngineForm.Toggle toggle, double top) => Set(Part(line, top), Placed(line, toggle.View, [("switch", toggle.View)]));
 
@@ -160,7 +168,10 @@ internal sealed partial class ShellWindow
         private void AddLine(string name, string url)
         {
             var i = _lines.Count;
-            var boxes = new LineBoxes(new EngineForm.Field("", name), new EngineForm.Field("", url));
+            var primary = i == 0;
+            var boxes = new LineBoxes($"line{_nextLine++}",
+                new EngineForm.Field(primary ? "主线路名称" : "备用线路名称", name, primary ? "主线路" : $"线路 {i + 1}"),
+                new EngineForm.Field(primary ? "服务器地址" : "备用线路地址", url));
             boxes.Name.Entered = () => boxes.Url.Input.Focus(FocusState.Keyboard);
             boxes.Url.Entered = () => Navigate(Windows.System.VirtualKey.Down);
             boxes.Url.Changed = () =>
@@ -170,43 +181,40 @@ internal sealed partial class ShellWindow
                 Explain();
             };
             _lines.Add(boxes);
-        }
 
-        private void DrawLines()
-        {
-            for (var i = 0; i < 64; i++) if (i >= _lines.Count) { if (i < _lineRows!.Children.Count) RemoveRow($"line{i}", (StackPanel)_lineRows.Children[i]); }
-            // A box can stand in one place only: all rows come apart before they are put together again.
-            foreach (var place in _lineRows!.Children.OfType<StackPanel>()) foreach (var old in place.Children.OfType<Grid>()) old.Children.Clear();
-            while (_lineRows.Children.Count > _lines.Count) _lineRows.Children.RemoveAt(_lineRows.Children.Count - 1);
-            for (var i = 0; i < _lines.Count; i++)
+            // Keep each input in its own grid for its lifetime. Removing a middle line
+            // must not reparent the following line's still-attached WinUI controls.
+            var place = new StackPanel();
+            var row = new Grid { ColumnSpacing = 20 };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(300) });
+            row.ColumnDefinitions.Add(new ColumnDefinition());
+            SetColumn(boxes.Url.View, 1);
+            row.Children.Add(boxes.Name.View);
+            row.Children.Add(boxes.Url.View);
+            List<(string Key, Control Target)> stops = [("name", boxes.Name.Input), ("url", boxes.Url.Input)];
+            if (!primary)
             {
-                var (name, url) = _lines[i];
-                name.Label = i == 0 ? "主线路名称" : "备用线路名称";
-                name.Hint = i == 0 ? "主线路" : $"线路 {i + 1}";
-                url.Label = i == 0 ? "服务器地址" : "备用线路地址";
-                var row = new Grid { ColumnSpacing = 20 };
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(300) });
-                row.ColumnDefinitions.Add(new ColumnDefinition());
-                SetColumn(url.View, 1);
-                row.Children.Add(name.View);
-                row.Children.Add(url.View);
-                List<(string Key, Control Target)> stops = [("name", name.Input), ("url", url.Input)];
-                if (i > 0)
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                var remove = Round("删除这条线路", PlayerIcons.Close, () =>
                 {
-                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                    var mine = _lines[i];
-                    var remove = Round("删除这条线路", PlayerIcons.Close, () => { _lines.Remove(mine); DrawLines(); Explain(); });
-                    remove.VerticalAlignment = VerticalAlignment.Bottom;
-                    SetColumn(remove, 2);
-                    row.Children.Add(remove);
-                    stops.Add(("remove", remove));
-                }
-                if (i >= _lineRows.Children.Count) _lineRows.Children.Add(new StackPanel());
-                var line = Placed($"line{i}", row, stops);
-                if (i == 0 && !Editing) line.Remembered = "url";
-                Set((StackPanel)_lineRows.Children[i], line);
+                    var at = _lines.IndexOf(boxes);
+                    if (at < 1) return;
+                    _lines.RemoveAt(at);
+                    for (var next = at; next < _lines.Count; next++) _lines[next].Name.Hint = $"线路 {next + 1}";
+                    shell.FocusOnLoad(_lines[Math.Min(at, _lines.Count - 1)].Url.Input);
+                    RemoveRow(boxes.Id, place);
+                    _lineRows!.Children.Remove(place);
+                    Explain();
+                });
+                remove.VerticalAlignment = VerticalAlignment.Bottom;
+                SetColumn(remove, 2);
+                row.Children.Add(remove);
+                stops.Add(("remove", remove));
             }
-            Explain();
+            _lineRows!.Children.Add(place);
+            var line = Placed(boxes.Id, row, stops);
+            if (primary && !Editing) line.Remembered = "url";
+            Put(line, place);
         }
 
         /// <summary>The words that follow what is chosen.</summary>

@@ -33,12 +33,12 @@ internal sealed partial class ShellWindow
 
         private async Task Fill()
         {
-            _body!.Children.Clear();
-            _body.Children.Add(Waiting(MediaCardShape.Poster, 3));
+            RemoveRow("titles", _body!);
+            _body!.Children.Add(Waiting(MediaCardShape.Poster, 3));
             try
             {
                 var titles = await read();
-                if (!shell.Showing(this)) return;
+                if (shell._exiting || !shell.Showing(this)) return;
                 _note!.Text = $"{subtitle} · {titles.Length} 部";
                 if (titles.Length == 0)
                 {
@@ -50,9 +50,10 @@ internal sealed partial class ShellWindow
             }
             catch (Exception e) when (e is EngineException or InvalidOperationException)
             {
-                if (shell.Showing(this)) Set(_body, Failure("titles", EngineTrialSession.Describe(e), () => _ = Fill()));
+                if (shell._exiting || !shell.Showing(this)) return;
+                Set(_body, Failure("titles", EngineTrialSession.Describe(e), () => _ = Fill()));
             }
-            FocusFirst(shell._keyboard ? FocusState.Keyboard : FocusState.Programmatic);
+            if (shell.TopRows == this) FocusFirst(shell._keyboard ? FocusState.Keyboard : FocusState.Programmatic);
         }
     }
 }

@@ -30,8 +30,16 @@ internal sealed partial class ShellWindow
         async Task Run()
         {
             var log = Path.Combine(dir, "shots.log");
+            var testInput = Environment.GetEnvironmentVariable("VIORA_SHOTS_WHEEL") == "true";
             Directory.CreateDirectory(dir);
             void Note(string line) => File.AppendAllText(log, $"{DateTime.Now:HH:mm:ss} {line}{Environment.NewLine}");
+            async Task Slash()
+            {
+                RateSmokeInput.RequireHostedProcess();
+                var key = (Windows.System.VirtualKey)0xBF;
+                SendOwnedHomeInput([FixtureKey(key, 0), FixtureKey(key, 2)], [FixtureKey(key, 2)]);
+                await Task.Delay(250);
+            }
             void CheckFocus(string expected)
             {
                 var current = FocusManager.GetFocusedElement(_root.XamlRoot) as DependencyObject;
@@ -74,7 +82,7 @@ internal sealed partial class ShellWindow
                     await Shot("1b-home-row", 4);
                     for (var i = 0; i < 9; i++) home.Navigate(Windows.System.VirtualKey.Down);
                     await Shot("1c-home-end", 4);
-                    if (Environment.GetEnvironmentVariable("VIORA_SHOTS_WHEEL") == "true")
+                    if (testInput)
                     {
                         var page = Find<ScrollViewer>(home, s => s.ScrollableHeight > 0);
                         var row = Find<ScrollViewer>(home, s => s.ScrollableWidth > 500 && s.HorizontalScrollMode == ScrollMode.Enabled);
@@ -114,6 +122,30 @@ internal sealed partial class ShellWindow
                 await Shot("2d-server-add", 3);
                 CheckCaption(true);
                 CheckFocus("服务器地址");
+                if (testInput)
+                {
+                    await Slash();
+                    CheckFocus("服务器地址");
+                }
+                if (TopRows is ServerFormPage formPage)
+                {
+                    async Task Press(string name)
+                    {
+                        Invoke(Find<Button>(formPage, b => AutomationProperties.GetName(b) == name)
+                            ?? throw new InvalidOperationException($"Missing server form action {name}"));
+                        await Task.Delay(250);
+                    }
+                    TextBox? Backup(TextBox? skip = null) =>
+                        Find<TextBox>(formPage, b => b != skip && AutomationProperties.GetName(b) == "备用线路地址");
+                    await Press("添加备用线路");
+                    await Press("添加备用线路");
+                    var last = Backup(Backup()) ?? throw new InvalidOperationException("Missing second route");
+                    last.Text = "backup.invalid:8096";
+                    await Press("删除这条线路");
+                    if (Backup() != last || Backup(last) != null || last.Text != "backup.invalid:8096")
+                        throw new InvalidOperationException("Removing a middle route changed the other route");
+                    Note("server: middle route removed, next address preserved");
+                }
                 NavigateBack(false);
                 CheckCaption(false);
                 EditServer(record.Id);
@@ -138,6 +170,19 @@ internal sealed partial class ShellWindow
                         await Shot("5-detail", 8);
                         CheckCaption(true);
                         Note($"detail: {TopDetail?.Describe ?? "none"}");
+                        if (TopDetail?.View is { } overview)
+                        {
+                            overview.Overview("简介", string.Concat(Enumerable.Repeat("完整简介\n", 40)));
+                            await Task.Delay(300);
+                            CheckFocus("完整简介");
+                            overview.Navigate(Windows.System.VirtualKey.Left);
+                            CheckFocus("关闭");
+                            overview.Navigate(Windows.System.VirtualKey.Down);
+                            CheckFocus("完整简介");
+                            NavigateBack(false);
+                            if (TopDetail?.View != overview || overview.HasOverlay)
+                                throw new InvalidOperationException("Back did not dismiss only the overview");
+                        }
                         for (var i = 0; i < 2; i++) TopDetail?.View.Navigate(Windows.System.VirtualKey.Down);
                         await Shot("5a-detail-rows", 4);
                         if (TopDetail?.View is { } detail && Find<Button>(detail, b => AutomationProperties.GetName(b) == "展开媒体信息") is { } more)
@@ -204,8 +249,10 @@ internal sealed partial class ShellWindow
                 CheckCaption(false);
                 SelectPage(ShellPage.Favorites);
                 await Shot("7-favorites", 6);
-                SelectPage(ShellPage.Search);
+                if (testInput) await Slash();
+                else SelectPage(ShellPage.Search);
                 await Shot("8-search-start", 3);
+                if (_enginePage is not SearchPage) throw new InvalidOperationException("Search shortcut did not open search");
                 (_enginePage as SearchPage)?.Run("the");
                 await Shot("8-search", 8);
                 if (_enginePage is SearchPage search && Find<TextBox>(search, t => t.PlaceholderText == "搜索电影、剧集") is { } box)
@@ -227,6 +274,16 @@ internal sealed partial class ShellWindow
                         settings.Choose(i);
                         await Shot($"9-settings-{i}", 2);
                     }
+                    var filter = Find<TextBox>(settings, t => t.PlaceholderText == "搜索设置")
+                        ?? throw new InvalidOperationException("Missing settings search box");
+                    filter.Focus(FocusState.Keyboard);
+                    filter.Text = "gItHuB　更新";
+                    await Task.Delay(300);
+                    if (Find<Button>(settings, b => AutomationProperties.GetName(b) == "自定义更新地址，接口与网络") is null)
+                        throw new InvalidOperationException("Missing settings search result");
+                    NavigateBack(false);
+                    await Task.Delay(250);
+                    CheckFocus("关于与更新");
                     foreach (var form in new[] { "send", "receive", "webdav", "menu" })
                     {
                         await settings.ShotOpenAsync(form);
@@ -262,7 +319,7 @@ internal sealed partial class ShellWindow
         }
     }
 
-    // Exercise real wheel input over a card, not a direct call to ChangeView.
+    // Exercise physical mouse input over a card, including release on the same card.
     private async Task VerifyHomeWheel(ScrollViewer page, ScrollViewer row, Action<string> note)
     {
         RateSmokeInput.RequireHostedProcess();
@@ -272,11 +329,35 @@ internal sealed partial class ShellWindow
         row.ChangeView(0, null, null, true);
         await Task.Delay(500);
 
+        void Move(double x) => MoveFixtureHomePointer(row.TransformToVisual(_root).TransformPoint(new Windows.Foundation.Point(x, 112)));
+        static FixtureHomeInput ButtonInput(uint flags) =>
+            new() { Value = new FixtureHomeInputValue { Mouse = new FixtureHomeMouse { Flags = flags } } };
+        var before = page.VerticalOffset;
+        Move(202);
+        await Task.Delay(160);
+        var release = ButtonInput(4);
+        SendOwnedHomeInput([ButtonInput(2)], [release]);
+        try
+        {
+            await Task.Delay(100);
+            Move(168);
+            await Task.Delay(100);
+            Move(68);
+            await Task.Delay(150);
+        }
+        finally { SendOwnedHomeInput([release], []); }
+        await Task.Delay(400);
+        note($"drag row=0->{row.HorizontalOffset:F1} page={before:F1}->{page.VerticalOffset:F1}");
+        if (row.HorizontalOffset < 100 || Math.Abs(page.VerticalOffset - before) > .5 || TopRows != _engineHome || _mpvPage != null)
+            throw new InvalidOperationException("Mouse drag scrolled the page, opened a card or did not move the row");
+        row.ChangeView(0, null, null, true);
+        await Task.Delay(300);
+
         async Task Wheel(int delta, bool shift = false, bool horizontal = false, bool expectRow = false)
         {
             var x = row.HorizontalOffset;
             var y = page.VerticalOffset;
-            MoveFixtureHomePointer(row.TransformToVisual(_root).TransformPoint(new Windows.Foundation.Point(148, 112)));
+            Move(148);
             await Task.Delay(120);
             var wheel = new FixtureHomeInput { Value = new FixtureHomeInputValue { Mouse = new FixtureHomeMouse
             {

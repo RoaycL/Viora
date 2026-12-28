@@ -510,34 +510,42 @@ internal sealed partial class ShellWindow
     {
         public string Server => id;
         private StackPanel? _resume, _libraries;
-        private readonly List<StackPanel> _latest = [];
+        private int _generation;
+        // A library grid temporarily detaches this page. Keep incoming rows for Back,
+        // but stop as soon as the user leaves this navigation stack.
+        private bool Active => !shell._exiting && _generation == shell._enginePageGeneration &&
+            (shell.Showing(this) || shell._enginePage is WallPage page && page.Server == id);
 
         public override void Start()
         {
             var record = shell.Engine.Record(id);
-            if (record is null) return;
+            if (record is null)
+            {
+                Column.Children.Add(Hint(PlayerIcons.CloudOff, "服务器不存在", "请返回资源库，选择其他服务器。", 80));
+                return;
+            }
+            _generation = shell._enginePageGeneration;
             Column.Children.Add(Header(EngineTrialSession.NameOf(record), KindNames[record.Kind], 20, 24).View);
             _resume = Section("resume");
             _libraries = Section("libraries");
-            for (var i = 0; i < 24; i++) _latest.Add(Section($"latest{i}"));
             FirstLine = "libraries";
             _ = Fill();
         }
 
         private async Task Fill()
         {
-            _libraries!.Children.Clear();
+            RemoveRow("libraries", _libraries!);
             var waiting = Waiting(MediaCardShape.Library, 1);
             waiting.Margin = new Thickness(Leading, 48 + Bleed, 0, 0);
-            _libraries.Children.Add(waiting);
+            _libraries!.Children.Add(waiting);
             MediaLibrary[] libraries;
             try { libraries = await shell.Engine.LibrariesOf(id); }
             catch (Exception e) when (e is EngineException or FormException or InvalidOperationException)
             {
-                if (shell.Showing(this)) Set(_libraries, Failure("libraries", EngineTrialSession.Describe(e), () => _ = Fill()));
+                if (Active) Set(_libraries, Failure("libraries", EngineTrialSession.Describe(e), () => _ = Fill()));
                 return;
             }
-            if (!shell.Showing(this)) return;
+            if (!Active) return;
             if (libraries.Length == 0)
             {
                 _libraries.Children.Clear();
@@ -549,8 +557,20 @@ internal sealed partial class ShellWindow
                 Picture = string.IsNullOrEmpty(l.PrimaryImageTag) ? null : async () => await shell.EngineImages.File($"{id}|{l.Id}|library|{l.PrimaryImageTag}|800",
                     () => shell.Engine.LibraryPicture(id, l, 800)) is { } path ? Bitmap(path, 800) : null,
             }).ToList())));
-            FocusFirst(shell._keyboard ? FocusState.Keyboard : FocusState.Programmatic);
-            await Task.WhenAll(libraries.Take(_latest.Count).Select((l, i) => Row(_latest[i], $"latest{i}", $"最新 · {l.Name}", MediaCardShape.Poster, () => shell.Engine.LatestOf(id, l.Id, 16)))
+            if (shell.TopRows == this) FocusFirst(shell._keyboard ? FocusState.Keyboard : FocusState.Programmatic);
+            var places = libraries.Select((_, i) => Section($"latest{i}")).ToArray();
+            var next = 0;
+            // All sections have a stable place, even when their requests finish out of order.
+            async Task Latest()
+            {
+                while (Active && next < libraries.Length)
+                {
+                    var i = next++;
+                    var library = libraries[i];
+                    await Row(places[i], $"latest{i}", $"最新 · {library.Name}", MediaCardShape.Poster, () => shell.Engine.LatestOf(id, library.Id, 16));
+                }
+            }
+            await Task.WhenAll(Enumerable.Range(0, Math.Min(libraries.Length, 4)).Select(_ => Latest())
                 .Prepend(Row(_resume!, "resume", "继续观看", MediaCardShape.Landscape, () => shell.Engine.ResumeOf(id, 16))));
         }
 
@@ -560,7 +580,7 @@ internal sealed partial class ShellWindow
             // A row that can't be read is left out; the page has the rest.
             try { items = await read(); }
             catch (Exception e) when (e is EngineException or InvalidOperationException) { System.Diagnostics.Debug.WriteLine($"server row: {e.GetType().Name}"); return; }
-            if (items.Length == 0 || !shell.Showing(this)) return;
+            if (items.Length == 0 || !Active) return;
             Set(place, Cards(line, new MediaRow(title, shape, items.Select(i => new ServerItem(id, i)).Select(o => shape == MediaCardShape.Poster ? shell.PosterCard(o) : Going(o)).ToList())));
         }
 
@@ -623,8 +643,8 @@ internal sealed partial class ShellWindow
 
         private async Task Fill()
         {
-            _body!.Children.Clear();
-            _body.Children.Add(Waiting(MediaCardShape.Poster, 3));
+            RemoveRow("wall", _body!);
+            _body!.Children.Add(Waiting(MediaCardShape.Poster, 3));
             try { _items = await shell.Engine.ItemsOf(server, library.Id); }
             catch (Exception e) when (e is EngineException or InvalidOperationException)
             {
@@ -679,28 +699,27 @@ internal sealed partial class ShellWindow
 
         public override void Return() => _ = Read();
 
-        protected abstract Task Load();
+        protected abstract Task Load(int turn);
 
-        protected bool Showing => shell.Showing(this);
+        protected bool Current(int turn) => turn == _asked && !shell._exiting && shell.Showing(this);
 
         private async Task Read()
         {
             var turn = ++_asked;
-            try { await Load(); }
+            try { await Load(turn); }
             catch (Exception e) when (e is EngineException or FormException or InvalidOperationException)
             {
-                if (turn != _asked || !Showing) return;
-                _note!.Text = "";
+                if (!Current(turn)) return;
+                _note!.Text = _wall is null ? "" : "刷新失败，暂时显示上次的结果";
                 if (_wall is null) Set(_body!, Failure("wall", EngineTrialSession.Describe(e), () => _ = Read()));
             }
         }
 
         protected void Show(string note, IReadOnlyList<MediaCard> cards, FrameworkElement? nothing)
         {
-            if (!Showing) return;
-            _note!.Text = note;
             // Half an answer does not take away what is on the page already.
             if (nothing is null && _wall is not null) return;
+            _note!.Text = note;
             if (cards.Count == 0)
             {
                 if (nothing is null) return;
@@ -712,7 +731,7 @@ internal sealed partial class ShellWindow
             var first = _wall is null;
             _wall ??= NewWall(_body!, "wall", shape);
             _wall.Show(cards);
-            if (first) FocusFirst(shell._keyboard ? FocusState.Keyboard : FocusState.Programmatic);
+            if (first && shell.TopRows == this) FocusFirst(shell._keyboard ? FocusState.Keyboard : FocusState.Programmatic);
         }
 
         protected static string Missing(IReadOnlyList<string> missed) => missed.Count == 0 ? "" : $" · {string.Join("、", missed)} 没有响应";
@@ -720,10 +739,14 @@ internal sealed partial class ShellWindow
 
     private sealed class FavoritesPage(ShellWindow shell) : CollectionPage(shell, "收藏", MediaCardShape.Poster)
     {
-        protected override async Task Load()
+        protected override async Task Load(int turn)
         {
             IReadOnlyList<MediaCard> Cards(IReadOnlyList<AggregatedTitle> titles) => titles.Select(t => Shell.PosterCard(t.Copies[0])).ToList();
-            var (titles, missed) = await Shell.Engine.FavoritesEverywhere(part => Show($"{part.Count} 部作品 · 同步中", Cards(part), null));
+            var (titles, missed) = await Shell.Engine.FavoritesEverywhere(part =>
+            {
+                if (Current(turn)) Show($"{part.Count} 部作品 · 同步中", Cards(part), null);
+            });
+            if (!Current(turn)) return;
             Show($"{titles.Count} 部作品{Missing(missed)}", Cards(titles), missed.Count > 0
                 ? Hint(PlayerIcons.CloudOff, "暂时无法获取完整收藏", "有服务器没有响应，请稍后刷新", 80)
                 : Hint(PlayerIcons.FavoriteBorder, "还没有收藏", "在作品详情页点「收藏」，就会出现在这里", 80));
@@ -732,11 +755,15 @@ internal sealed partial class ShellWindow
 
     private sealed class HistoryPage(ShellWindow shell) : CollectionPage(shell, "观看记录", MediaCardShape.Landscape)
     {
-        protected override async Task Load()
+        protected override async Task Load(int turn)
         {
             IReadOnlyList<MediaCard> Cards(IEnumerable<ServerItem> items) => items.Select(o => Shell.WatchedCard(o)).ToList();
             static string Note(IReadOnlyList<ServerItem> a, IReadOnlyList<ServerItem> b) => $"继续观看 {a.Count} · 最近看过 {b.Count}";
-            var (resume, played, missed) = await Shell.Engine.HistoryEverywhere((a, b) => Show(Note(a, b) + " · 同步中", Cards(a.Concat(b)), null));
+            var (resume, played, missed) = await Shell.Engine.HistoryEverywhere((a, b) =>
+            {
+                if (Current(turn)) Show(Note(a, b) + " · 同步中", Cards(a.Concat(b)), null);
+            });
+            if (!Current(turn)) return;
             Show(Note(resume, played) + Missing(missed), Cards(resume.Concat(played)),
                 Hint(PlayerIcons.History, "还没有观看记录", "看过的电影和剧集会出现在这里，下次从上次停下的地方接着看", 80));
         }
@@ -824,6 +851,7 @@ internal sealed partial class ShellWindow
                     Idle();
                 }
                 clear.Visibility = _box.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+                go.IsEnabled = text.Length > 0;
                 goFace.Background = PlayerUi.Brush(text.Length > 0 ? 0xE6FFFFFFu : 0x14FFFFFFu);
                 goText.Foreground = PlayerUi.Brush(text.Length > 0 ? PlayerUi.Ink : Muted);
                 Status();
@@ -851,10 +879,16 @@ internal sealed partial class ShellWindow
         /// <summary>Nothing searched yet: what was searched before, or a hint.</summary>
         private void Idle()
         {
-            var recent = shell.Engine.RecentSearches();
             RemoveRow("filters", _head!);
             RemoveRow("results", _body!);
             _wall = null;
+            IReadOnlyList<string> recent;
+            try { recent = shell.Engine.RecentSearches(); }
+            catch (EngineException e)
+            {
+                Set(_body!, Failure("results", "无法读取最近搜索：" + EngineTrialSession.Describe(e), Idle));
+                return;
+            }
             if (recent.Count == 0)
             {
                 _body!.Children.Add(Hint(PlayerIcons.ManageSearch, "想看什么？", "输入片名，在所有服务器里一起找；同一部作品在几台服务器上都有，会合并成一张卡片", 56));
@@ -864,8 +898,17 @@ internal sealed partial class ShellWindow
             var word = Words("清除", 18);
             forget.Content = word;
             Watch(forget, on => word.Foreground = PlayerUi.Brush(on ? 0xFFFFFFFF : PlayerUi.TextTertiary));
-            forget.Click += (_, _) => { shell.Engine.ForgetSearches(); Idle(); };
-            var chips = recent.Select(q => (q, (Control)SmallChip(q, false, () => { _box.Text = q; Run(q); }, PlayerIcons.History))).ToList();
+            forget.Click += (_, _) =>
+            {
+                try { shell.Engine.ForgetSearches(); Idle(); }
+                catch (EngineException e) { shell.SayOnHome("未能清除最近搜索：" + EngineTrialSession.Describe(e)); }
+            };
+            var chips = recent.Select(q => (q, (Control)SmallChip(q, false, () =>
+            {
+                _box.Text = q;
+                _box.Select(q.Length, 0);
+                Run(q);
+            }, PlayerIcons.History))).ToList();
             var view = new StackPanel
             {
                 Margin = new Thickness(Leading, 56, Right, 0), Spacing = 18,
@@ -894,7 +937,8 @@ internal sealed partial class ShellWindow
             text = text.Trim();
             if (text.Length == 0) return;
             if (_box.Text.Trim() != text) _box.Text = text;
-            shell.Engine.RememberSearch(text);
+            try { shell.Engine.RememberSearch(text); }
+            catch (EngineException e) { shell.SayOnHome("未能保存最近搜索：" + EngineTrialSession.Describe(e)); }
             _ = Search(text);
         }
 
@@ -950,8 +994,16 @@ internal sealed partial class ShellWindow
             var chips = Kinds.Select((label, i) => (label, (Control)SmallChip($"{label} {_found.Count(t => Of(t, i))}", i == _kind, () => { _kind = i; Results(); }))).ToList();
             var right = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, HorizontalAlignment = HorizontalAlignment.Right };
             foreach (var (_, chip) in chips) right.Children.Add(chip);
-            var left = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Children = { Words($"「{_searched}」", 28, bold: true), Words($"{_found.Count} 部作品", 22, PlayerUi.TextTertiary) } };
-            var view = new Grid { Children = { left, right } };
+            var label = Words($"「{_searched}」", 28, bold: true);
+            var count = Words($"{_found.Count} 部作品", 22, PlayerUi.TextTertiary);
+            var left = new Grid { HorizontalAlignment = HorizontalAlignment.Left, ColumnSpacing = 12, Children = { label, count } };
+            left.ColumnDefinitions.Add(new ColumnDefinition());
+            left.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            SetColumn(count, 1);
+            var view = new Grid { ColumnSpacing = 10, Children = { left, right } };
+            view.ColumnDefinitions.Add(new ColumnDefinition());
+            view.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            SetColumn(right, 1);
             AddMargin(view, 40, 24);
             Set(_head!, Placed("filters", view, chips));
             _wall ??= NewWall(_body!, "results", MediaCardShape.Poster);

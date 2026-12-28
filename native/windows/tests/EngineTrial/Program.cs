@@ -410,6 +410,10 @@ try
         trial.ChooseLine(null);
 
         var downloads = Path.Combine(dir.FullName, "downloads");
+        File.WriteAllText(downloads, "occupied");
+        try { trial.DownloadsShown(downloads); Check(false, "a file cannot serve as a download directory"); }
+        catch (EngineException.Storage) { Check(true, "a blocked download directory reports a storage error"); }
+        File.Delete(downloads);
         Directory.CreateDirectory(downloads);
         var choice = trial.SourcesHere(info).Single();
         await trial.ToggleDownload(choice, downloads);
@@ -425,6 +429,15 @@ try
             "pressing a completed download opens Downloads without restarting or replacing the task");
         var offline = EngineTrialSession.Offline(done!);
         Check(offline.Offline && offline.Url.StartsWith("file:"), "downloaded copy plays from disk");
+        trial.Settings.EnableParental(12, "1234", blockUnrated: true);
+        try
+        {
+            Check(trial.DownloadsShown(downloads).Count == 0, "a restricted movie on an ordinary server is hidden from downloads");
+            try { using var blocked = trial.BeginPlayback(offline); Check(false, "a stale offline tile must not start a restricted movie"); }
+            catch (FormException e) { Check(e.Message.Contains("家长模式"), "recheck parental controls on an already drawn download"); }
+        }
+        finally { trial.Settings.DisableParental("1234"); }
+        Check(trial.DownloadsShown(downloads).Single().Id == done!.Id, "turning off kids mode restores the same download");
         int before; lock (seen) before = seen.Count;
         using var disk = trial.BeginPlayback(offline);
         await disk.Sample(0, false);
@@ -789,7 +802,12 @@ try
         var (resume, played, missed) = await trial.HistoryEverywhere((_, _) => parts++);
         Check(resume is [{ Item.Id: "m1" }] && played.Count == 0 && missed is ["第二台"] && parts <= 1,
             "history: one server failing hides nothing and is named");
-        trial.RememberSearch("one"); trial.RememberSearch("two"); trial.RememberSearch("ONE");
+        using (var prefs = Store.Open(Path.Combine(dir.FullName, "servers.sqlite")))
+            prefs.SetSetting("search.recent", """[null,"  ","one"]""");
+        Check(trial.RecentSearches().SequenceEqual(["one"]), "ignore null and blank search chips while preserving valid searches");
+        Check(PlayerRules.Ago(long.MaxValue, DateTimeOffset.Now) == "" && PlayerRules.TimeOf(long.MinValue) is null,
+            "invalid server timestamps do not prevent opening library, history or details");
+        trial.RememberSearch("two"); trial.RememberSearch("ONE");
         Check(trial.RecentSearches().SequenceEqual(["ONE", "two"]), "recent searches, each once");
         var found = await trial.SearchEverywhere("planet");
         Check(found is [{ Copies: [var copy] }] && copy.ServerId == b.Id, "search names the server of each copy");

@@ -48,9 +48,8 @@ internal sealed partial class EngineTrialSession
         }
         else if (playback.Download is { State: DownloadState.Done } entry)
         {
-            if (_store.Server(entry.ServerId) is { } server
-                ? !VioraEngineMethods.ParentalServerVisible(server) || ScopeOf(entry.ServerId) != entry.Account
-                : Settings.Parental().Enabled) throw new FormException("此下载不属于当前账号，或已被家长模式隐藏");
+            if (!AllowsDownload(entry, Settings.Parental(), new()))
+                throw new FormException("此下载不属于当前账号，或已被家长模式隐藏");
             run = _store.OpenPlayback(entry.ServerId, entry.Account, null, entry.Source, null, entry.Id);
         }
         else throw new FormException("下载尚未完成，无法播放");

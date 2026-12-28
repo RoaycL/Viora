@@ -113,22 +113,27 @@ internal sealed partial class ShellWindow
                 }
                 return rows;
             }
-            void Again() { if (open && FormOpen) ChangeForm(Rows()); }
+            void Again() { if (open && FormOpen && shell.Showing(this)) ChangeForm(Rows()); }
             async Task Look()
             {
                 looking = true;
+                var previous = target;
+                target = null;
+                found = [];
                 Again();
                 try { found = await Engine.LanDiscover(); }
-                catch (EngineException e) { Say(EngineTrialSession.LanMessage(e)); }
+                catch (EngineException e) { if (open && shell.Showing(this)) Say(EngineTrialSession.LanMessage(e)); }
                 looking = false;
-                if (found.Count == 1) target = found[0];
+                target = found.Count == 1 ? found[0] : found.FirstOrDefault(t => t == previous);
                 Again();
             }
 
             looking = true;
             OpenFormDialog("发送到电视", "电视上先打开「设置 → 同步与备份 → 接收配置」，再在这里选择电视、输入电视上显示的 4 位配对码。", Rows(), async () =>
             {
-                var to = target is { } t ? $"{t.Host}:{t.Port}" : address.Text.Trim();
+                if (looking) { Say("正在查找电视，请稍后再发送"); return false; }
+                // Never send to a stale device or a manual address hidden by the new scan.
+                var to = target is { } t ? $"{t.Host}:{t.Port}" : found.Count == 0 ? address.Text.Trim() : "";
                 var pin = code.Text.Trim();
                 if (to.Length == 0) { Say("先选择一台电视，或输入电视上显示的地址"); return false; }
                 if (pin.Length != 4 || !pin.All(char.IsAsciiDigit)) { Say("请输入电视上显示的 4 位配对码"); return false; }
@@ -167,14 +172,23 @@ internal sealed partial class ShellWindow
             row.Children.Add(code);
             row.Children.Add(words);
             Paint();
+            // Leaving via the navigation rail can unload the whole page without
+            // invoking the dialog's close callback.
+            row.Unloaded += (_, _) => Stop();
             ShowForm(null, null, [new FormRow(row, done, again)], [], 1240, () =>
             {
-                closed = true;
-                receiver?.Stop();
-                receiver?.Dispose();
+                Stop();
                 Draw();
             }, new Thickness(48));
             _ = Open();
+
+            void Stop()
+            {
+                if (closed) return;
+                closed = true;
+                receiver?.Stop();
+                receiver?.Dispose();
+            }
 
             async Task Open()
             {

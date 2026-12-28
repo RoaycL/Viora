@@ -88,16 +88,21 @@ internal sealed class EngineDetailSurface : EngineRowsPage
         Order("buttons", "seasons", "episodes", "groups", "sources", "more", "cast", "similar");
     }
 
+    public override bool HasOverlay => _panel is not null || base.HasOverlay;
+
     protected override void Fit(double width, double height)
     {
         _head.MinHeight = Math.Clamp(height * 0.68, 600, 1100);
-        _words.Width = Math.Min(1000, width - Side * 2);
+        _words.Width = Math.Clamp(width - Side * 2, 0, 1000);
         if (_panel is Grid { Children: [_, FrameworkElement sheet] })
-            (sheet.MaxWidth, sheet.MaxHeight) = (Math.Min(1000, width - 80), Math.Min(900, height - 80));
+            FitPanel(sheet, width, height);
         _size = (width, height);
     }
 
     private (double Width, double Height) _size;
+
+    private static void FitPanel(FrameworkElement sheet, double width, double height) =>
+        (sheet.MaxWidth, sheet.MaxHeight) = (Math.Clamp(width - 80, 0, 1000), Math.Clamp(height - 80, 0, 900));
 
     public void Backdrop(ImageSource art) => Paint(art);
 
@@ -217,10 +222,11 @@ internal sealed class EngineDetailSurface : EngineRowsPage
             return;
         }
         // Many seasons: one button that opens the list.
-        var now = seasons.FirstOrDefault(s => s.Number == chosen).Name ?? "";
+        var current = seasons.FirstOrDefault(s => s.Number == chosen, seasons[0]);
         var open = Bare("选择季");
         var words = PlayerUi.Text(22);
-        words.Text = now;
+        words.Text = current.Name;
+        words.MaxWidth = 470; // 560 less the two insets, spacing and arrow.
         var arrows = new Border { Width = 24, Height = 24 };
         var pill = new Border
         {
@@ -235,7 +241,7 @@ internal sealed class EngineDetailSurface : EngineRowsPage
             words.Foreground = ink;
             arrows.Child = PlayerIcons.Create(PlayerIcons.UnfoldMore, 24, ink);
         });
-        open.Click += (_, _) => PickSeason(seasons, chosen, pick);
+        open.Click += (_, _) => PickSeason(seasons, current.Number, pick);
         Set("seasons", Buttons("seasons", [("all", open)]));
     }
 
@@ -401,9 +407,9 @@ internal sealed class EngineDetailSurface : EngineRowsPage
             all.Children.Add(file);
         }
         all.Children.Add(cards);
-        if (o.Item.AddedMs is { } added)
+        if (PlayerRules.TimeOf(o.Item.AddedMs) is { } added)
         {
-            var when = Words($"入库时间  {DateTimeOffset.FromUnixTimeMilliseconds(added).ToLocalTime():yyyy-MM-dd HH:mm}", 20, PlayerUi.TextTertiary);
+            var when = Words($"入库时间  {added.ToLocalTime():yyyy-MM-dd HH:mm}", 20, PlayerUi.TextTertiary);
             when.Margin = new Thickness(0, 24, 0, 0);
             all.Children.Add(when);
         }
@@ -443,13 +449,18 @@ internal sealed class EngineDetailSurface : EngineRowsPage
     {
         var scroll = new ScrollViewer
         {
-            Content = new Border { Padding = new Thickness(16), Child = Words(overview, 24, 0xFFFFFFFF, lines: 0, height: 1.65) }, IsTabStop = false,
+            Content = new Border { Padding = new Thickness(16), Child = Words(overview, 24, 0xFFFFFFFF, lines: 0, height: 1.65) }, IsTabStop = true,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
         };
-        Panel(title, scroll, key =>
+        AutomationProperties.SetName(scroll, "完整简介");
+        scroll.PointerPressed += (_, _) => scroll.Focus(FocusState.Pointer);
+        Panel(title, scroll, scroll, (key, close) =>
         {
-            if (key is VirtualKey.Up or VirtualKey.Down)
-                scroll.ChangeView(null, scroll.VerticalOffset + scroll.ViewportHeight * .65 * (key == VirtualKey.Up ? -1 : 1), null, !Motion);
+            if (close.FocusState != FocusState.Unfocused) { scroll.Focus(FocusState.Keyboard); return; }
+            var direction = key == VirtualKey.Up ? -1 : key == VirtualKey.Down ? 1 : 0;
+            var target = Math.Clamp(scroll.VerticalOffset + direction * scroll.ViewportHeight * .65, 0, scroll.ScrollableHeight);
+            if (target == scroll.VerticalOffset) close.Focus(FocusState.Keyboard);
+            else scroll.ChangeView(null, target, null, !Motion);
         });
     }
 
@@ -463,6 +474,7 @@ internal sealed class EngineDetailSurface : EngineRowsPage
             var on = number == chosen;
             var words = PlayerUi.Text(22);
             words.Text = name;
+            if (on) words.Margin = new Thickness(0, 0, 32, 0);
             var check = new Border { Width = 24, Height = 24, HorizontalAlignment = HorizontalAlignment.Right };
             var row = new Border { Height = 72, CornerRadius = new CornerRadius(14), Padding = new Thickness(24, 0, 24, 0), Child = new Grid { Children = { words, check } } };
             button.HorizontalAlignment = HorizontalAlignment.Stretch;
@@ -479,21 +491,31 @@ internal sealed class EngineDetailSurface : EngineRowsPage
             list.Children.Add(button);
         }
         var scroll = new ScrollViewer { Content = list, IsTabStop = false, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-        Panel($"选择季 · 共 {seasons.Count} 季", scroll, key =>
+        var remembered = Math.Max(0, seasons.ToList().FindIndex(s => s.Number == chosen));
+        Panel($"选择季 · 共 {seasons.Count} 季", scroll, rows[remembered], (key, close) =>
         {
             var at = rows.FindIndex(b => b.FocusState != FocusState.Unfocused);
-            if (key is VirtualKey.Up or VirtualKey.Down)
+            if (at >= 0)
             {
-                var next = rows[Math.Clamp(at + (key == VirtualKey.Up ? -1 : 1), 0, rows.Count - 1)];
-                next.Focus(FocusState.Keyboard);
-                next.StartBringIntoView();
+                remembered = at;
+                if (key is VirtualKey.Left or VirtualKey.Right || key == VirtualKey.Up && at == 0)
+                {
+                    close.Focus(FocusState.Keyboard);
+                    return;
+                }
+                remembered = Math.Clamp(at + (key == VirtualKey.Up ? -1 : 1), 0, rows.Count - 1);
             }
+            FocusInPanel(rows[remembered]);
         });
-        if (rows.ElementAtOrDefault(seasons.ToList().FindIndex(s => s.Number == chosen)) is { } first)
-            first.Loaded += (_, _) => { first.Focus(FocusState.Keyboard); first.StartBringIntoView(); };
     }
 
-    private void Panel(string title, FrameworkElement body, Action<VirtualKey> key)
+    private static void FocusInPanel(Control target)
+    {
+        target.Focus(FocusState.Keyboard);
+        target.StartBringIntoView(new BringIntoViewOptions { VerticalAlignmentRatio = .5, AnimationDesired = false });
+    }
+
+    private void Panel(string title, FrameworkElement body, Control initial, Action<VirtualKey, Button> key)
     {
         ClosePanel();
         _beforePanel = XamlRoot is { } root ? Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(root) as Control : null;
@@ -512,20 +534,14 @@ internal sealed class EngineDetailSurface : EngineRowsPage
         sheet.HorizontalAlignment = HorizontalAlignment.Center;
         sheet.VerticalAlignment = VerticalAlignment.Center;
         sheet.Width = 1000;
-        (sheet.MaxWidth, sheet.MaxHeight) = (Math.Min(1000, _size.Width - 80), Math.Min(900, _size.Height - 80));
+        FitPanel(sheet, _size.Width, _size.Height);
         var back = new Border { Background = PlayerUi.Brush(0x6607080B) };
         back.Tapped += (_, _) => ClosePanel();
-        _panel = new Grid { Children = { back, sheet } };
-        _panelKey = key;
-        Cover(_panel);
-        close.Loaded += (_, _) => { if (_panel is not null && !Inside(body)) close.Focus(FocusState.Programmatic); };
-    }
-
-    private bool Inside(FrameworkElement view)
-    {
-        var at = XamlRoot is { } root ? Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(root) as DependencyObject : null;
-        for (; at is not null; at = VisualTreeHelper.GetParent(at)) if (ReferenceEquals(at, view)) return true;
-        return false;
+        var panel = new Grid { Children = { back, sheet }, TabFocusNavigation = Microsoft.UI.Xaml.Input.KeyboardNavigationMode.Cycle };
+        _panel = panel;
+        _panelKey = k => key(k, close);
+        panel.Loaded += (_, _) => { if (_panel == panel) FocusInPanel(initial); };
+        Cover(panel);
     }
 
     /// <summary>False when no panel was open.</summary>
@@ -535,7 +551,9 @@ internal sealed class EngineDetailSurface : EngineRowsPage
         Uncover(panel);
         _panel = null;
         _panelKey = null;
-        if (_beforePanel?.Focus(FocusState.Programmatic) != true) FocusFirst(FocusState.Programmatic);
+        var before = _beforePanel;
+        _beforePanel = null;
+        if (before?.XamlRoot is null || !before.Focus(FocusState.Programmatic)) FocusFirst(FocusState.Programmatic);
         return true;
     }
 

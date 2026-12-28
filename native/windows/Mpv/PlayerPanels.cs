@@ -28,24 +28,25 @@ internal abstract class PlayerPanel : Grid
     private Windows.Foundation.Point? _lastPointer;
     private bool _hover;
 
+    // These are horizontal-only lists. WinUI already translates the vertical
+    // wheel for them. A second handler also reversed native horizontal input.
+    private static ScrollViewer Horizontal(UIElement content) => new()
+    {
+        Content = content, IsTabStop = false,
+        HorizontalScrollMode = ScrollMode.Enabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
+        VerticalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+    };
+
     protected PlayerPanel(double height, double cardsHeight)
     {
         Height = height;
-        _head.VerticalAlignment = VerticalAlignment.Top;
-        _scroll = new ScrollViewer
-        {
-            Height = cardsHeight, Content = _cards, IsTabStop = false, VerticalAlignment = VerticalAlignment.Bottom,
-            HorizontalScrollMode = ScrollMode.Enabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
-            VerticalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
-        };
-        Children.Add(_head);
+        var header = Horizontal(_head);
+        header.VerticalAlignment = VerticalAlignment.Top;
+        Children.Add(header);
+        _scroll = Horizontal(_cards);
+        _scroll.Height = cardsHeight;
+        _scroll.VerticalAlignment = VerticalAlignment.Bottom;
         Children.Add(_scroll);
-        // The wheel goes along the row.
-        _scroll.AddHandler(PointerWheelChangedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, e) =>
-        {
-            e.Handled = true;
-            _scroll.ChangeView(_scroll.HorizontalOffset - e.GetCurrentPoint(_scroll).Properties.MouseWheelDelta, null, null);
-        }), true);
         // The page's click-to-pause must not see clicks between the cards.
         Tapped += (_, e) => e.Handled = true;
     }
@@ -56,7 +57,12 @@ internal abstract class PlayerPanel : Grid
         var text = PlayerUi.Text(22, bold: true);
         text.Text = title;
         _head.Children.Add(text);
-        foreach (var (label, selected, pick) in groups) _head.Children.Add(PlayerUi.TextButton(PlayerUi.ButtonLabel(label), pick, selected));
+        foreach (var (label, selected, pick) in groups)
+        {
+            var button = PlayerUi.TextButton(PlayerUi.ButtonLabel(label), pick, selected);
+            if (selected) button.Loaded += (_, _) => button.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
+            _head.Children.Add(button);
+        }
         if (note is null) return;
         var small = PlayerUi.Text(18, color: failed ? 0xFFFF6B6B : PlayerUi.TextTertiary);
         small.Text = note;

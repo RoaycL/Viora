@@ -138,17 +138,15 @@ internal sealed partial class ShellWindow
                 Toggle(EngineTrialSession.NameOf(s), s.Aggregate, v => Engine.SetAggregate(s.Id, v), KindName(s.Kind), s == servers[0] ? 20 : 10, "aggregate:" + s.Id);
 
             Subtitle("本地索引");
-            Text("about-index", "在本机保存一份片库目录，用于首字母搜索、单字搜索和跨服务器查找同一部片。启动后只同步新增内容，每 30 天完整同步一次。偶尔用、片库特别大或同步总出错的服务器可以关掉：关掉后删除它的本地索引，「搜索」页也就找不到它的片子。", 14);
+            Text("about-index", "在本机保存一份片库目录，用于首字母搜索、单字搜索和跨服务器查找同一部片。启动后只同步新增内容，每 30 天完整同步一次。偶尔用、片库特别大或同步总出错的服务器可以关掉：关掉后删除它的本地索引，搜索时输入两个字以上仍会实时查询这台服务器。", 14);
             if (servers.Length == 0) Text("no-servers-2", "还没有添加服务器", 20, 22, Muted);
             foreach (var s in servers)
                 Toggle(EngineTrialSession.NameOf(s), s.IndexEnabled, v => Do(async () =>
                 {
                     if (v) Say($"正在读取「{EngineTrialSession.NameOf(s)}」的片库…");
                     await Engine.SetIndexed(s.Id, v);
-                }), _indexing.Contains(s.Id) ? "正在同步…" : s.IndexEnabled ? "已开启" : "已关闭", s == servers[0] ? 20 : 10, "index:" + s.Id);
+                }), s.IndexEnabled ? "已开启" : "已关闭 · 只实时搜索", s == servers[0] ? 20 : 10, "index:" + s.Id);
         }
-
-        private readonly HashSet<string> _indexing = [];
 
         // ---- 接口与网络 ----
 

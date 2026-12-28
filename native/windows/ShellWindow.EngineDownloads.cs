@@ -17,13 +17,14 @@ internal sealed partial class ShellWindow
 {
     private sealed class DownloadsChanged(ShellWindow shell) : DownloadListener
     {
+        private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcher = shell.DispatcherQueue;
         private int _waiting;
 
         public void Changed()
         {
             // The downloader speaks from its own threads, many times a second.
             if (System.Threading.Interlocked.Exchange(ref _waiting, 1) == 1) return;
-            shell.DispatcherQueue.TryEnqueue(() =>
+            _dispatcher.TryEnqueue(() =>
             {
                 System.Threading.Volatile.Write(ref _waiting, 0);
                 if (!shell._exiting) (shell._enginePage as DownloadsPage)?.Draw();
@@ -37,7 +38,7 @@ internal sealed partial class ShellWindow
     {
         get
         {
-            System.IO.Directory.CreateDirectory(EnginePlaces.DownloadDir);
+            // The Rust constructor creates the directory and reports storage failures.
             var downloads = Engine.Downloads(EnginePlaces.DownloadDir);
             if (_downloadsChanged is null) downloads.SetListener(_downloadsChanged = new DownloadsChanged(this));
             return downloads;
@@ -48,7 +49,7 @@ internal sealed partial class ShellWindow
     private async void HoldDownloads(bool playing)
     {
         try { await EngineDownloads.SetPlaying(playing); }
-        catch (Exception e) when (e is EngineException or System.IO.IOException) { System.Diagnostics.Debug.WriteLine($"downloads: {e.GetType().Name}"); }
+        catch (EngineException e) { AppLog.Write($"operation=downloads stage=playback outcome=failed errorCode={e.GetType().Name}"); }
     }
 
     private void ShowEngineDownloads() => Go(new DownloadsPage(this));
@@ -102,22 +103,40 @@ internal sealed partial class ShellWindow
             speed = Pill($"限速：{Limit(limit)}", PlayerIcons.Speed, () => OpenMenu("下载限速（单个连接、一次只下一个）", () => VioraEngineMethods.DownloadSpeedLimits()
                 .Select(v => new PlayerMenuItem($"{Limit(v)}{(v == Queue.SpeedLimit() ? "  ✓" : "")}", v == 0 ? PlayerIcons.AllInclusive : PlayerIcons.Speed, () =>
                 {
-                    shell.Engine.SetSpeedLimit(v, Dir);
+                    try { shell.Engine.SetSpeedLimit(v, Dir); }
+                    catch (EngineException e) { shell.SayOnHome("未能设置限速：" + EngineTrialSession.Describe(e)); }
                     Draw();
                 }) { ClosesAll = true }).ToList(), speed!));
             var pause = Pill(pauses ? "播放时暂停下载：开" : "播放时暂停下载：关", pauses ? PlayerIcons.PauseCircleOutline : PlayerIcons.Sync, async () =>
             {
-                await shell.Engine.SetPauseWhilePlaying(!pauses, Dir);
-                Draw();
+                try { await shell.Engine.SetPauseWhilePlaying(!pauses, Dir); }
+                catch (EngineException e) { if (shell.Showing(this)) shell.SayOnHome("未能更改暂停设置：" + EngineTrialSession.Describe(e)); }
+                if (shell.Showing(this)) Draw();
             });
             Set(_switches!, Buttons("switches", [("speed", speed), ("pause", pause)], toTop: true));
         }
 
         public void Draw()
         {
-            if (_switches is null) return;
-            var entries = shell.Engine.DownloadsShown(Dir);
-            DrawSwitches();
+            if (_switches is null || shell._exiting) return;
+            IReadOnlyList<DownloadEntry> entries;
+            try
+            {
+                entries = shell.Engine.DownloadsShown(Dir);
+                DrawSwitches();
+            }
+            catch (EngineException e)
+            {
+                AppLog.Write($"operation=downloads stage=list outcome=failed errorCode={e.GetType().Name}");
+                _note.Text = "";
+                _held.Visibility = Visibility.Collapsed;
+                _switchesDrawn = null;
+                foreach (var (id, block) in _blocks) RemoveRow(id, block.Buttons);
+                _blocks.Clear();
+                _list.Children.Clear();
+                Set(_switches, Failure("switches", "无法读取下载列表，请检查下载目录和磁盘权限。" + EngineTrialSession.Describe(e), Draw));
+                return;
+            }
             _note.Text = entries.Count == 0 ? "在详情页按「下载」，没有网络时也能在这里看" : $"已下载 {entries.Count(e => e.State == DownloadState.Done)} 个 · 共 {entries.Count} 个";
             _held.Visibility = Queue.WaitingForPlayback() ? Visibility.Visible : Visibility.Collapsed;
 
@@ -181,7 +200,15 @@ internal sealed partial class ShellWindow
             block.Drawn = drawn;
             var id = e.Id;
             // The newest state counts when the button is pressed, not the one drawn with it.
-            void Now(Action<DownloadEntry> act) { if (Queue.Entries().FirstOrDefault(x => x.Id == id) is { } now) act(now); }
+            void Now(Action<DownloadEntry> act)
+            {
+                try
+                {
+                    if (shell.Engine.DownloadsShown(Dir).FirstOrDefault(x => x.Id == id) is { } now) act(now);
+                    else Draw();
+                }
+                catch (EngineException error) { shell.SayOnHome("无法读取下载任务：" + EngineTrialSession.Describe(error)); }
+            }
             var main = e.State switch
             {
                 DownloadState.Done => Pill(goes ? "继续播放" : "播放", PlayerIcons.PlayArrow, () => Now(shell.PlayOffline)),
@@ -189,7 +216,7 @@ internal sealed partial class ShellWindow
                 DownloadState.Paused => Pill("继续下载", PlayerIcons.Download, () => Now(x => _ = Resume(x))),
                 _ => Pill("重试", PlayerIcons.Refresh, () => Now(x => _ = Resume(x))),
             };
-            var delete = Round(e.State == DownloadState.Done ? "删除下载的文件" : "取消下载", PlayerIcons.DeleteOutline, () => _ = Remove(id));
+            var delete = Round(e.State == DownloadState.Done ? "删除下载的文件" : "取消下载", PlayerIcons.DeleteOutline, () => Now(x => _ = Remove(x)));
             Put(Buttons(id, [("main", main), ("delete", delete)]), block.Buttons);
         }
 
@@ -200,12 +227,11 @@ internal sealed partial class ShellWindow
             if (shell.Showing(this)) Draw();
         }
 
-        private async Task Remove(string id)
+        private async Task Remove(DownloadEntry entry)
         {
-            if (Queue.Entries().FirstOrDefault(e => e.Id == id) is not { } entry) return;
             // A finished file is gone for good; one still on its way starts again with a click.
             if (entry.State == DownloadState.Done && !await Ask("删除下载的文件？", $"《{EngineTrialSession.Caption(entry.Item)}》会从这台电脑上删除，要看的话得重新下载。", "删除", PlayerIcons.DeleteForever, dangerous: true)) return;
-            try { Queue.Remove(id); }
+            try { Queue.Remove(entry.Id); }
             catch (EngineException e) { shell.SayOnHome(EngineTrialSession.Describe(e)); }
             Draw();
         }

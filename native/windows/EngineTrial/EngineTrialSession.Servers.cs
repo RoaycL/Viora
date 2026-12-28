@@ -685,7 +685,11 @@ internal sealed partial class EngineTrialSession
 
     public IReadOnlyList<string> RecentSearches()
     {
-        try { return JsonSerializer.Deserialize<string[]>(_store.Setting(RecentKey) ?? "[]") ?? []; }
+        try
+        {
+            var saved = JsonSerializer.Deserialize<string[]>(_store.Setting(RecentKey) ?? "[]");
+            return saved?.Where(q => !string.IsNullOrWhiteSpace(q)).Take(RecentLimit).ToArray() ?? [];
+        }
         catch (JsonException) { return []; }
     }
 
@@ -706,12 +710,24 @@ internal sealed partial class EngineTrialSession
         await Downloads(dir).Resume(entry.Id, ForPlayback(entry.ServerId, request));
     }
 
+    // Check again at playback time. A tile may predate a sign-in or change in kids mode.
+    private bool AllowsDownload(DownloadEntry entry, ParentalConfig parental, Dictionary<string, string?> scopes)
+    {
+        if (!scopes.TryGetValue(entry.ServerId, out var account))
+        {
+            if (_store.Server(entry.ServerId) is not { } server) return !parental.Enabled;
+            scopes[entry.ServerId] = account = VioraEngineMethods.ParentalServerVisible(server) ? ScopeOf(entry.ServerId) : null;
+        }
+        return !string.IsNullOrEmpty(account) && account == entry.Account &&
+            (!parental.Enabled || VioraEngineMethods.ParentalAllowsItem(parental, entry.Item, null));
+    }
+
     /// <summary>Downloads to list, newest first: of the account now used on each server, and what kids mode allows.</summary>
     public IReadOnlyList<DownloadEntry> DownloadsShown(string dir)
     {
-        var kids = Settings.Parental().Enabled;
-        var visible = VisibleServers().Select(r => r.Id).ToHashSet();
-        return Downloads(dir).Entries().Where(e => _store.Server(e.ServerId) is null ? !kids : visible.Contains(e.ServerId) && ScopeOf(e.ServerId) == e.Account)
+        var parental = Settings.Parental();
+        var scopes = new Dictionary<string, string?>();
+        return Downloads(dir).Entries().Where(e => AllowsDownload(e, parental, scopes))
             .OrderByDescending(e => e.AddedMs).ToList();
     }
 

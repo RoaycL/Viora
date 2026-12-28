@@ -822,6 +822,16 @@ internal sealed partial class ShellWindow : Window
         }
     }
 
+#if VIORA_ENGINE
+    private void OpenSearch()
+    {
+        if (_exiting || _draftDialogOpen || _choosingLibraryFile || _mpvPage is not null || TopRows?.HasOverlay == true) return;
+        if (TopRows is SearchPage search)
+            search.FocusFirst(_keyboard ? FocusState.Keyboard : FocusState.Programmatic);
+        else SelectPage(ShellPage.Search);
+    }
+#endif
+
     private void NavigateKeys(object sender, KeyRoutedEventArgs args)
     {
         static bool ModifierDown(VirtualKey key) =>
@@ -832,6 +842,12 @@ internal sealed partial class ShellWindow : Window
 #if VIORA_ENGINE
         if (_mpvPage is { } player)
         {
+            if (args.Key == VirtualKey.Left && args.KeyStatus.IsMenuKeyDown && !ModifierDown(VirtualKey.Control) && !ModifierDown(VirtualKey.Shift))
+            {
+                args.Handled = true;
+                if (!args.KeyStatus.WasKeyDown) player.Back();
+                return;
+            }
             player.OnKey(args);
             return;
         }
@@ -841,6 +857,36 @@ internal sealed partial class ShellWindow : Window
             args.Handled = true;
             if (!args.KeyStatus.WasKeyDown) ToggleShellFullscreen();
             return;
+        }
+        // The desktop shortcuts in lib/app/input/intents.dart never take a slash
+        // from an editor or page the content behind a popup.
+        if (!args.KeyStatus.IsMenuKeyDown && !ModifierDown(VirtualKey.Control) && !ModifierDown(VirtualKey.Shift) &&
+            !ModifierDown(VirtualKey.LeftWindows) && !ModifierDown(VirtualKey.RightWindows) &&
+            args.Key is (VirtualKey)0xBF or VirtualKey.GamepadY or VirtualKey.PageDown or VirtualKey.PageUp)
+        {
+            var at = FocusManager.GetFocusedElement(_root.XamlRoot);
+            if (args.Key == VirtualKey.GamepadY || args.Key == (VirtualKey)0xBF && at is not (TextBox or PasswordBox))
+            {
+                args.Handled = true;
+                if (!args.KeyStatus.WasKeyDown) OpenSearch();
+                return;
+            }
+            if (args.Key is VirtualKey.PageDown or VirtualKey.PageUp && TopRows is { HasOverlay: false } page &&
+                at is DependencyObject target && IsDescendant(target, page) && at is not TextBox { AcceptsReturn: true })
+            {
+                args.Handled = true;
+                _keyboard = true;
+                var direction = args.Key == VirtualKey.PageDown ? VirtualKey.Down : VirtualKey.Up;
+                for (var step = 0; step < 3; step++)
+                {
+                    if (!page.Navigate(direction)) break;
+                    var next = FocusManager.GetFocusedElement(_root.XamlRoot);
+                    if (ReferenceEquals(next, at)) break;
+                    at = next;
+                }
+                Layout();
+                return;
+            }
         }
 #endif
         var key = args.Key;

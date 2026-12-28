@@ -38,7 +38,7 @@ internal sealed partial class ShellWindow
         /// <summary>What the search finds: a title, its category, more words for it.</summary>
         private static readonly (string Title, int Category, string Words)[] Index =
         [
-            ("播放预加载", Playback, "预热 流量"), ("起播预热量", Playback, "预加载 MB"),
+            ("播放预加载", Playback, "预热 流量 下一集"), ("起播预热量", Playback, "预加载 MB"),
             ("播放缓冲", Playback, "缓存 内存 buffer"), ("资源排序", Playback, "多版本 画质优先 速度优先 指定服务器 换源"),
             ("默认字幕", Playback, "字幕语言 简体 繁体 英文 内封 subtitle"), ("还在观看吗", Playback, "连续播放 自动播放 睡着"),
             ("快进 / 快退步长", Playback, "快进 快退 秒"), ("关闭播放器后清除播放缓存", Playback, "缓存 磁盘"), ("立即清除播放缓存", Playback, "缓存 清理"),
@@ -52,10 +52,10 @@ internal sealed partial class ShellWindow
             ("反向代理", Network, "代理 proxy emby-reverse-proxy-go 线路"), ("跟随 Windows 系统代理", Network, "系统代理 Clash VPN proxy"),
             ("TMDB API", Network, "TMDB API Key 元数据 推荐 中文标题"), ("评分", Network, "OMDb Trakt MDBList IMDb 烂番茄"),
             ("在线字幕", Network, "字幕 射手网 assrt OpenSubtitles 下载 token 账号"), ("片头片尾数据库", Network, "TheIntroDB 代理"),
-            ("自定义更新地址", Network, "latest.json 更新"),
+            ("自定义更新地址", Network, "latest.json GitHub 更新"),
             ("发送到电视 / 接收配置", Sync, "扫码 二维码 电视 手机 同步"), ("配置备份", Sync, "导入 导出 备份 文件"), ("WebDAV 同步", Sync, "WebDAV 坚果云 同步 云"),
             ("从稳定版导入", Sync, "旧版 导入 迁移"),
-            ("打开软件时全屏", Display, "全屏 启动"), ("开始播放时全屏", Display, "全屏 播放"), ("桌面图标", Display, "图标 任务栏 日间 夜间"),
+            ("打开软件时全屏", Display, "全屏 启动"), ("开始播放时全屏", Display, "全屏 播放"), ("桌面图标", Display, "图标 任务栏 快捷方式 日间 夜间"),
             ("左侧导航栏", Display, "导航 紧凑 居中"), ("关闭窗口时最小化到托盘", Display, "托盘 关闭 退出 后台"),
             ("家长控制", Parental, "儿童 分级 PIN 年龄"),
             ("检查更新", About, "版本 更新 升级"), ("启动时自动检查更新", About, "自动更新"), ("检查测试版", About, "测试版 预发布 beta"), ("导出日志", About, "日志 log 反馈 问题"),
@@ -67,6 +67,7 @@ internal sealed partial class ShellWindow
         private readonly StackPanel _list = new();
         private readonly TextBox _find = new() { PlaceholderText = "搜索设置", IsSpellCheckEnabled = false };
         private readonly List<Button> _entries = [];
+        private string _listQuery = "";
         private readonly List<Part> _parts = [];
         private readonly Dictionary<string, StackPanel> _places = [];
         private readonly DispatcherQueueTimer _save;
@@ -167,7 +168,9 @@ internal sealed partial class ShellWindow
             _find.TextChanged += (_, _) =>
             {
                 clear.Visibility = _find.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
-                DrawList();
+                // An explicit category selection or Escape may already have restored
+                // the list before WinUI delivers the TextChanged notification.
+                if (_listQuery != _find.Text.Trim()) DrawList();
             };
             clear.Click += (_, _) => { _find.Text = ""; _find.Focus(FocusState.Programmatic); };
             return box;
@@ -177,7 +180,8 @@ internal sealed partial class ShellWindow
         {
             _list.Children.Clear();
             _entries.Clear();
-            var words = _find.Text.Trim().ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            _listQuery = _find.Text.Trim();
+            var words = _listQuery.ToLowerInvariant().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
             if (words.Length == 0)
             {
                 _list.Spacing = 10;
@@ -231,11 +235,7 @@ internal sealed partial class ShellWindow
             };
             button.Content = face;
             Watch(button, on => face.Background = PlayerUi.Brush(on ? 0x24FFFFFFu : 0x0AFFFFFFu));
-            button.Click += (_, _) =>
-            {
-                _find.Text = "";
-                Choose(category, button.FocusState);
-            };
+            button.Click += (_, _) => Choose(category, button.FocusState == FocusState.Keyboard ? FocusState.Keyboard : FocusState.Programmatic);
             return button;
         }
 
@@ -244,6 +244,7 @@ internal sealed partial class ShellWindow
         {
             Flush();
             _category = index;
+            if (_find.Text.Length > 0) _find.Text = "";
             DrawList();
             Draw();
             _entries[index].UpdateLayout();
@@ -401,7 +402,7 @@ internal sealed partial class ShellWindow
         private bool OnPanel => XamlRoot is { } root && FocusManager.GetFocusedElement(root) is DependencyObject at && Holder(at) is not null;
 
         public override bool FocusFirst(FocusState state) =>
-            _entries.Count > 0 && _entries[_find.Text.Trim().Length == 0 ? _category : 0].Focus(state) || _find.Focus(state);
+            _entries.Count > 0 && _entries[_listQuery.Length == 0 ? _category : 0].Focus(state) || _find.Focus(state);
 
         public override bool Navigate(VirtualKey key)
         {
@@ -438,6 +439,7 @@ internal sealed partial class ShellWindow
             if (_find.Text.Length > 0)
             {
                 _find.Text = "";
+                if (_listQuery.Length > 0) DrawList();
                 FocusFirst(FocusState.Programmatic);
                 return true;
             }

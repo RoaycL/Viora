@@ -40,7 +40,13 @@ internal sealed partial class MpvPlayerPage
             var at = e.GetPosition(_design);
             OpenMoreMenu(new Rect(at.X, at.Y, 0, 0), keyboard: false);
         };
-        _hit.PointerWheelChanged += (_, e) => SetVolume((_muted ? 0 : _volume) + PlayerUi.Wheel(e, _hit) * 0.05);
+        _hit.PointerWheelChanged += (_, e) =>
+        {
+            var wheel = e.GetCurrentPoint(_hit).Properties;
+            if (wheel.IsHorizontalMouseWheel || wheel.MouseWheelDelta == 0) return;
+            e.Handled = true;
+            SetVolume(_volume + Math.Sign(wheel.MouseWheelDelta) * 0.05);
+        };
         AddHandler(PointerMovedEvent, new PointerEventHandler((_, e) =>
         {
             // Layout changes under a still pointer also raise this: only a real move wakes the controls.
@@ -126,7 +132,7 @@ internal sealed partial class MpvPlayerPage
         {
             case VirtualKey.Left or VirtualKey.J: SeekBy(-Hold(repeat)); return true;
             case VirtualKey.Right or VirtualKey.L: SeekBy(Hold(repeat)); return true;
-            case VirtualKey.Up: SetVolume((_muted ? 0 : _volume) + 0.05, held: repeat); return true;
+            case VirtualKey.Up: SetVolume(_volume + 0.05, held: repeat); return true;
             case VirtualKey.Down: SetVolume(_volume - 0.05); return true;
         }
         var digit = key is >= VirtualKey.Number0 and <= VirtualKey.Number9 ? key - VirtualKey.Number0
