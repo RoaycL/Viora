@@ -543,10 +543,10 @@ internal sealed partial class MpvPlayerPage
 
     private void OpenSources()
     {
-        if (_context is not { } context) return;
+        if (_context is not { } context || _stream is not { } stream || _switching) return;
         // Asked once per title: other servers may need signing in and an index update.
         if (_elsewhere is null || _elsewhere.IsFaulted) _elsewhere = _engine.SourcesEverywhere(context.Item);
-        OpenPanel(new PlayerSourcesPanel(context.VersionKey, context.Sources, _elsewhere, option =>
+        OpenPanel(new PlayerSourcesPanel(context.VersionKey, context.Sources, _elsewhere, RecoveryPosition(stream), Runtime(context), option =>
         {
             ClosePanel();
             if (!ReferenceEquals(_context, context) || _switching ||

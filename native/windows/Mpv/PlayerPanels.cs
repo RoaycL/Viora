@@ -147,6 +147,8 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
 {
     private static readonly string[] Groups = ["4K", "1080P", "其他"];
     private readonly string _versionKey;
+    private readonly long _position;
+    private readonly long? _runtime;
     private readonly Action<PlayerSource> _pick;
     private IReadOnlyList<PlayerSource> _options;
     private string? _group;
@@ -154,9 +156,10 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
     private bool _failed;
 
     public PlayerSourcesPanel(string versionKey, IReadOnlyList<PlayerSource> known, Task<IReadOnlyList<PlayerSource>>? more,
-        Action<PlayerSource> pick) : base(270, 180)
+        long position, long? runtime, Action<PlayerSource> pick) : base(270, 180)
     {
         (_versionKey, _options, _pick) = (versionKey, known, pick);
+        (_position, _runtime) = (position, runtime);
         if (more is { IsCompleted: false }) _note = "正在查找各服务器上的资源…";
         if (more is null || !more.IsCompleted) Show();
         if (more is not null) _ = Add(more);
@@ -184,7 +187,7 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
         var groups = Shown();
         var current = _options.FirstOrDefault(Current);
         var group = _group ??= current is null ? groups.FirstOrDefault() : PlayerRules.ResolutionGroup(current.Source);
-        Head("播放资源：", groups.Select(g => (g, g == group, (Action)(() => { _group = g; Show(); }))), _note, _failed);
+        Head("播放资源", groups.Select(g => (g, g == group, (Action)(() => { _group = g; Show(); }))), _note, _failed);
         var options = _options.Where(o => PlayerRules.ResolutionGroup(o.Source) == group).ToList();
         Cards(options.Select(o => Card(o, Current(o))).ToList(), Math.Max(0, options.FindIndex(Current)), appended);
     }
@@ -207,9 +210,11 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
         badges.Children.Add(PlayerUi.RangeBadge(range));
         var top = new Grid { Height = 30 };
         top.Children.Add(badges);
-        var check = PlayerIcons.Create(current ? PlayerIcons.CheckCircle : PlayerIcons.RadioButtonUnchecked, 26, PlayerUi.Brush(current ? 0xFF7BE07B : 0x66FFFFFF));
-        check.HorizontalAlignment = HorizontalAlignment.Right;
-        top.Children.Add(check);
+        var restart = !current && !VioraEngineMethods.CompatibleResume(_position, _runtime, option.RuntimeMs);
+        var state = PlayerUi.Text(18, bold: true, color: current ? 0xFFA3F3D1 : restart ? 0xFFFFD08C : 0xB3FFFFFF);
+        state.Text = current ? "当前播放" : restart ? "从头播放" : option.RuntimeMs is > 0 and var ms ? PlayerRules.Clock(ms / 1000d) : "";
+        state.HorizontalAlignment = HorizontalAlignment.Right;
+        top.Children.Add(state);
 
         StackPanel Fact(string icon, string text)
         {
@@ -220,21 +225,19 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
         var facts = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 20 };
         facts.Children.Add(Fact(PlayerIcons.SdStorageOutlined, s.Size is { } size ? $"{size / 1073741824.0:0.00} GB" : "—"));
         facts.Children.Add(Fact(PlayerIcons.Speed, s.Bitrate is { } rate ? $"{rate / 1_000_000.0:0.00} Mbps" : "—"));
-        var server = PlayerUi.Text(20);
+        var server = PlayerUi.Text(22, bold: true);
         server.Text = option.ServerName;
-        server.Margin = new Thickness(0, 10, 0, 0);
-        var card = new Border
+        var content = new StackPanel { Spacing = 13, Children = { top, server, facts } };
+        var padding = new Thickness(22, 18, 22, 16);
+        var card = current ? PlayerUi.Glass(18, padding, content) : new Border
         {
-            Width = 340, Height = 160, Padding = new Thickness(24, 20, 20, 18), CornerRadius = new CornerRadius(14),
-            BorderThickness = new Thickness(1.5), BorderBrush = PlayerUi.Brush(current ? 0x99FFFFFFu : 0x1AFFFFFFu),
-            Child = new Grid
-            {
-                Children = { top, new StackPanel { VerticalAlignment = VerticalAlignment.Bottom, Children = { facts, server } } },
-            },
+            Child = content, Padding = padding, CornerRadius = new CornerRadius(18), Background = PlayerUi.Brush(0xB81C1E25),
         };
-        top.VerticalAlignment = VerticalAlignment.Top;
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(card, $"{PlayerRules.Resolution(s)} {range} {option.ServerName}");
-        return (card, on => card.Background = PlayerUi.Brush(on ? 0x40FFFFFFu : 0x26FFFFFFu), () => _pick(option));
+        card.Width = 360;
+        card.Height = 160;
+        card.BorderThickness = new Thickness(2);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(card, $"{PlayerRules.Resolution(s)} {range} {option.ServerName} {state.Text}");
+        return (card, on => card.BorderBrush = PlayerUi.Brush(on ? 0xE6FFFFFFu : current ? 0x80A3F3D1u : 0x33FFFFFFu), () => _pick(option));
     }
 }
 

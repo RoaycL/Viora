@@ -1432,9 +1432,11 @@ internal sealed partial class MpvPlayerPage : Grid
         {
             ("播放内核", "mpv"),
             ("解码器", DecoderStatus()),
+            ("渲染设备", _renderer?.Device),
+            ("绘制/同步/呈现", _renderer?.Timing),
             ("丢帧", mpv.Get("frame-drop-count") is { } dropped ? $"{dropped} 帧" : null),
             ("分辨率", mpv.Get("video-params/w") is { } w && mpv.Get("video-params/h") is { } h ? $"{w} × {h}" : null),
-            ("帧率", mpv.GetDouble("container-fps") is { } fps ? $"{fps:0.000} fps" : null),
+            ("片源帧率", mpv.GetDouble("container-fps") is { } fps ? $"{fps:0.000} fps" : null),
             ("片源动态范围", _context is { } c ? PlayerRules.Range(c.Source) : null),
             ("视频编码", mpv.Get("video-codec")),
             ("音轨", mpv.Tracks().FirstOrDefault(t => t.Type == "audio" && t.Selected)?.Label),
@@ -1639,7 +1641,7 @@ internal sealed partial class MpvPlayerPage : Grid
     }
 
     internal bool ShotTranscoded => _transcoded;
-    internal string ShotState => $"mpv {(_loaded ? (_paused ? "Paused" : "Playing") : "loading")} at {PlayerRules.Clock(_positionS)} of {PlayerRules.Clock(_durationS)}; " +
+    internal string ShotState => $"mpv {(_loaded ? (_paused ? "Paused" : "Playing") : "loading")} at {PlayerRules.Clock(_positionS)} of {PlayerRules.Clock(_durationS)}; {_renderer?.Device} {_renderer?.Timing}; " +
         $"error '{(_error.Visibility == Visibility.Visible ? _errorText.Text : "")}'";
 
     /// <summary>The colours near the top and bottom of the picture, read back from the GPU (proves mpv draws).</summary>

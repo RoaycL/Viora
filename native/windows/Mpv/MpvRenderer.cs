@@ -1,5 +1,6 @@
 #if VIORA_ENGINE || VIORA_MPV_TEST
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -28,7 +29,12 @@ internal sealed unsafe class MpvRenderer : IDisposable
     private int _wantWidth, _wantHeight;
     private float _scaleX = 1, _scaleY = 1;
     private int _width, _height;
-    private ID3D11Texture2D? _target;
+    private ID3D11Texture2D? _target, _back;
+    private long _renderTicks, _finishTicks, _presentTicks, _sampleStart;
+    private int _frames;
+    private string? _timing;
+    public string Device { get; } = "D3D11";
+    public string? Timing => Volatile.Read(ref _timing);
     private IntPtr _display, _eglDevice, _config, _glContext, _surface, _render;
     private delegate* unmanaged[Stdcall]<void> _glFinish;
     private TaskCompletionSource<(uint Top, uint Bottom)?>? _probe;
@@ -53,10 +59,11 @@ internal sealed unsafe class MpvRenderer : IDisposable
         if (D3D11.D3D11CreateDevice(null, DriverType.Hardware, flags, levels, out var device, out _, out var context).Failure)
         {
             // No usable GPU (virtual machines, CI): the WARP software device draws the same way.
+            Device = "D3D11 WARP";
             D3D11.D3D11CreateDevice(null, DriverType.Warp, flags, levels, out device, out _, out context).CheckError();
         }
         _device = device!;
-        MpvTrace.Write($"d3d11 device {_device.FeatureLevel}");
+        MpvTrace.Write($"{Device} device {_device.FeatureLevel}");
         _context = context!;
         using (var multithread = _device.QueryInterfaceOrNull<ID3D11Multithread>()) multithread?.SetMultithreadProtected(true);
         using var dxgiDevice = _device.QueryInterface<IDXGIDevice>();
@@ -117,6 +124,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
         catch (Exception e)
         {
             MpvTrace.Write($"renderer failed: {e.Message}");
+            StopGl();
             _ready.TrySetException(e);
             return;
         }
@@ -134,7 +142,11 @@ internal sealed unsafe class MpvRenderer : IDisposable
                     first = false;
                     Draw();
                 }
-                if (Interlocked.Exchange(ref _probe, null) is { } probe) probe.TrySetResult(ReadBack());
+                if (Interlocked.Exchange(ref _probe, null) is { } probe)
+                {
+                    try { probe.TrySetResult(ReadBack()); }
+                    catch { probe.TrySetResult(null); throw; }
+                }
             }
             catch (Exception e)
             {
@@ -209,7 +221,9 @@ internal sealed unsafe class MpvRenderer : IDisposable
     private bool EnsureSize()
     {
         int w = Volatile.Read(ref _wantWidth), h = Volatile.Read(ref _wantHeight);
-        if (w == _width && h == _height && _target is not null) return false;
+        if (w == _width && h == _height && _back is not null) return false;
+        _back?.Dispose();
+        _back = null;
         AngleNative.MakeCurrent(_display, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
         if (_surface != IntPtr.Zero) AngleNative.DestroySurface(_display, _surface);
         _surface = IntPtr.Zero;
@@ -239,6 +253,13 @@ internal sealed unsafe class MpvRenderer : IDisposable
         }
         _width = w;
         _height = h;
+        // D3D11 keeps logical buffer 0 valid until ResizeBuffers. Avoid a
+        // GetBuffer, COM wrapper and Release on every single presentation.
+        _back = SwapChain.GetBuffer<ID3D11Texture2D>(0);
+        _sampleStart = Stopwatch.GetTimestamp();
+        _frames = 0;
+        _renderTicks = _finishTicks = _presentTicks = 0;
+        Volatile.Write(ref _timing, null);
         return true;
     }
 
@@ -252,11 +273,28 @@ internal sealed unsafe class MpvRenderer : IDisposable
             new() { Type = MpvNative.RenderParamFlipY, Data = (IntPtr)(&flip) },
             new() { Type = MpvNative.RenderParamInvalid },
         };
-        MpvNative.RenderContextRender(_render, parameters);
+        var start = Stopwatch.GetTimestamp();
+        var result = MpvNative.RenderContextRender(_render, parameters);
+        if (result < 0) throw new InvalidOperationException(MpvNative.Error(result));
+        var rendered = Stopwatch.GetTimestamp();
         if (_glFinish != null) _glFinish();
-        using (var back = SwapChain.GetBuffer<ID3D11Texture2D>(0)) _context.CopyResource(back, _target!);
-        SwapChain.Present(1, PresentFlags.None);
+        var finished = Stopwatch.GetTimestamp();
+        _context.CopyResource(_back!, _target!);
+        SwapChain.Present(1, PresentFlags.None).CheckError();
         MpvNative.RenderContextReportSwap(_render);
+        // Wall time includes mpv pacing and vsync. These aren't GPU execution
+        // times or source fps. Publish once per interval, off the UI thread.
+        var now = Stopwatch.GetTimestamp();
+        _renderTicks += rendered - start;
+        _finishTicks += finished - rendered;
+        _presentTicks += now - finished;
+        _frames++;
+        if (now - _sampleStart < Stopwatch.Frequency * 2) return;
+        var ms = 1000.0 / Stopwatch.Frequency / _frames;
+        Volatile.Write(ref _timing, $"{_renderTicks * ms:0.0} / {_finishTicks * ms:0.0} / {_presentTicks * ms:0.0} ms");
+        _sampleStart = now;
+        _frames = 0;
+        _renderTicks = _finishTicks = _presentTicks = 0;
     }
 
     private (uint, uint)? ReadBack()
@@ -309,6 +347,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
             AngleNative.Terminate(_display);
         }
         if (_eglDevice != IntPtr.Zero) AngleNative.ReleaseDeviceANGLE(_eglDevice);
+        _back?.Dispose();
         _target?.Dispose();
     }
 
@@ -318,11 +357,15 @@ internal sealed unsafe class MpvRenderer : IDisposable
         if (_stop) return;
         _stop = true;
         _wake.Set();
-        if (Thread.CurrentThread != _thread) _thread.Join(3000);
+        // The page closes us off the UI thread. A slow driver must never
+        // leave a render callback using a freed GCHandle or an invalid device.
+        if (Thread.CurrentThread != _thread) _thread.Join();
+        Interlocked.Exchange(ref _probe, null)?.TrySetResult(null);
         SwapChain.Dispose();
         _context.Dispose();
         _device.Dispose();
         if (_self.IsAllocated) _self.Free();
+        _wake.Dispose();
     }
 }
 #endif
