@@ -24,13 +24,16 @@ internal static class Shortcuts
                 var target = new StringBuilder(1024);
                 link.GetPath(target, target.Capacity, IntPtr.Zero, 0);
                 if (!string.Equals(target.ToString(), exe, StringComparison.OrdinalIgnoreCase)) continue;
+                var current = new StringBuilder(1024);
+                link.GetIconLocation(current, current.Capacity, out var index);
+                if (index == 0 && string.Equals(current.ToString(), icon, StringComparison.OrdinalIgnoreCase)) continue;
                 link.SetIconLocation(icon, 0);
                 stored.Save(file, true);
+                SHChangeNotify(0x2000, 0x0005, file, IntPtr.Zero); // SHCNE_UPDATEITEM, SHCNF_PATHW
             }
             catch (Exception e) when (e is COMException or UnauthorizedAccessException or IOException) { }
             finally { Marshal.ReleaseComObject(link); }
         }
-        SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero); // icons changed
     }
 
     private static string[] Places() =>
@@ -40,7 +43,8 @@ internal static class Shortcuts
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Microsoft", "Internet Explorer", "Quick Launch", "User Pinned", "TaskBar"),
     ];
 
-    [DllImport("shell32.dll")] private static extern void SHChangeNotify(int what, uint how, IntPtr one, IntPtr two);
+    [DllImport("shell32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern void SHChangeNotify(int what, uint how, string path, IntPtr unused);
 
     [ComImport, Guid("00021401-0000-0000-C000-000000000046")] private class ShellLink;
 

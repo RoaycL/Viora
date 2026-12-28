@@ -43,11 +43,75 @@ foreach ($file in $legacy) {
     if (Test-Path -LiteralPath "$app\$file") { throw "Obsolete installation file left behind: $file" }
 }
 if ((Get-Content -LiteralPath "$app\data\keep.txt") -cne 'user-data') { throw 'Unexpected user file removal' }
-foreach ($link in $links) {
-    if ($shell.CreateShortcut($link).TargetPath -ne $exe) { throw "Wrong shortcut target: $link" }
+# Extract the actual first icon. ExtractAssociatedIcon alone can return a generic
+# application icon when no icon resource was embedded in the executable.
+Add-Type -AssemblyName System.Drawing
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class VioraIcons {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    public static extern uint ExtractIconEx(string path, int index, out IntPtr large, IntPtr small, uint count);
+    [DllImport("user32.dll")]
+    public static extern bool DestroyIcon(IntPtr icon);
+}
+'@
+function Get-VioraIconPixels([string]$Path) {
+    $handle = [IntPtr]::Zero
+    $count = [VioraIcons]::ExtractIconEx($Path, 0, [ref]$handle, [IntPtr]::Zero, 1)
+    if ($count -ne 1 -or $handle -eq [IntPtr]::Zero) { throw "Cannot extract icon from $Path" }
+    try {
+        $bitmap = [Drawing.Icon]::FromHandle($handle).ToBitmap()
+        try {
+            $stream = [IO.MemoryStream]::new()
+            try {
+                $bitmap.Save($stream, [Drawing.Imaging.ImageFormat]::Png)
+                return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream.ToArray()))
+            } finally { $stream.Dispose() }
+        } finally { $bitmap.Dispose() }
+    } finally { [void][VioraIcons]::DestroyIcon($handle) }
+}
+
+$dark = "$app\Assets\Images\app_icon.ico"
+$light = "$app\Assets\Images\app_icon_light.ico"
+$expected = Get-VioraIconPixels $dark
+if ((Get-VioraIconPixels $light) -eq $expected) { throw 'Light and dark icons must differ.' }
+foreach ($binary in $Installer, $exe) {
+    if ((Get-VioraIconPixels $binary) -ne $expected) { throw "Embedded Viora icon mismatch: $binary" }
+}
+$displayIcon = (Get-ItemProperty -LiteralPath $uninstall).DisplayIcon
+if (($displayIcon -replace ',\s*0$', '').Trim('"') -ne $exe) { throw "Unexpected uninstall icon: $displayIcon" }
+
+function Assert-VioraLinks([string]$Icon) {
+    foreach ($link in $links) {
+        $entry = $shell.CreateShortcut($link)
+        if ($entry.TargetPath -ne $exe) { throw "Wrong shortcut target: $link" }
+        $path = [Environment]::ExpandEnvironmentVariables($entry.IconLocation) -replace ',\s*0$', ''
+        if ($path.Trim('"') -ne $Icon) { throw "Wrong icon for $link ($($entry.IconLocation)), expected $Icon" }
+    }
 }
 Start-Sleep -Seconds 10
 $running = Get-Process -Name 'Viora.Native.Windows' -ErrorAction SilentlyContinue | Where-Object Path -eq $exe
 if (!$running) { throw 'Silent upgrade did not restart the installed Windows app.' }
+Assert-VioraLinks $dark
 $running | Stop-Process -Force
+foreach ($process in $running) { $process.WaitForExit() }
+
+# Same installation and EXE timestamp, stale shortcut icons. The next default-style
+# launch must notice and repair the links even without a previous light-mode stamp.
+foreach ($link in $links) {
+    $entry = $shell.CreateShortcut($link)
+    $entry.IconLocation = "$light,0"
+    $entry.Save()
+}
+Assert-VioraLinks $light
+$reopened = Start-Process -FilePath $exe -PassThru
+try {
+    Start-Sleep -Seconds 10
+    if ($reopened.HasExited) { throw 'Windows app exited during shortcut repair.' }
+    Assert-VioraLinks $dark
+} finally {
+    if (!$reopened.HasExited) { $reopened | Stop-Process -Force }
+}
 Write-Output "Viora $Version installer passed: native launch, shortcuts, cleanup and upgrade identity."
+Write-Output "Verified app and installer icon pixels, uninstall icon and both shortcut icon locations."

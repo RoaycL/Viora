@@ -39,8 +39,10 @@ OutputBaseFilename=Viora-{#AppVersion}-windows-setup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile={#SourceDir}\Assets\Images\app_icon.ico
 CloseApplications=force
 RestartApplications=no
+; 卸载列表使用原生程序内嵌的 Viora 图标。
 UninstallDisplayIcon={app}\Viora.Native.Windows.exe
 UninstallDisplayName=Viora
 
@@ -74,8 +76,8 @@ Type: filesandordirs; Name: "{app}\data\flutter_assets"
 Type: dirifempty; Name: "{app}\data"
 
 [Icons]
-Name: "{autoprograms}\Viora"; Filename: "{app}\Viora.Native.Windows.exe"
-Name: "{autodesktop}\Viora"; Filename: "{app}\Viora.Native.Windows.exe"; Tasks: desktopicon
+Name: "{autoprograms}\Viora"; Filename: "{app}\Viora.Native.Windows.exe"; IconFilename: "{app}\Assets\Images\app_icon.ico"
+Name: "{autodesktop}\Viora"; Filename: "{app}\Viora.Native.Windows.exe"; IconFilename: "{app}\Assets\Images\app_icon.ico"; Tasks: desktopicon
 
 [Run]
 ; 没有 skipifsilent：应用内静默更新完成后也会自动重新打开
