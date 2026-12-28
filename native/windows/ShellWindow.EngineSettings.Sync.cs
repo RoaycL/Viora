@@ -44,7 +44,7 @@ internal sealed partial class ShellWindow
         }
 
 #if DEBUG
-        internal void ShotOpen(string what)
+        internal async Task ShotOpenAsync(string what)
         {
             Choose(what == "menu" ? Playback : Sync);
             switch (what)
@@ -53,10 +53,18 @@ internal sealed partial class ShellWindow
                 case "receive": Receive(); break;
                 case "webdav": EditWebDav(); break;
                 case "menu":
-                    // The first row is a persistent on/off switch, not a picker.
-                    var buffer = (Button)_parts.First(p => p.Id.StartsWith("播放缓冲上限", StringComparison.Ordinal)).Stops[0].Target;
+                    // Choose rebuilds the panel. Its navigation item can be loaded before the
+                    // new picker, and a late refresh can replace the picker while we wait.
+                    Button? BufferPicker() => _parts.FirstOrDefault(p =>
+                        p.Id.StartsWith("播放缓冲上限", StringComparison.Ordinal))?.Stops[0].Target as Button;
+                    for (var i = 0; i < 100 && BufferPicker() is not { IsLoaded: true, IsEnabled: true, ActualWidth: > 0 }; i++)
+                        await Task.Delay(50);
+                    if (BufferPicker() is not { IsLoaded: true, IsEnabled: true, ActualWidth: > 0 } buffer)
+                        throw new TimeoutException($"Playback buffer picker unavailable after 5s, category={_category}, form={FormOpen}");
                     buffer.Focus(FocusState.Programmatic);
                     ShellWindow.Invoke(buffer);
+                    for (var i = 0; i < 100 && !MenuOpen; i++) await Task.Delay(50);
+                    if (!MenuOpen) throw new TimeoutException("Playback buffer picker did not open its options");
                     break;
                 default: throw new ArgumentOutOfRangeException(nameof(what));
             }

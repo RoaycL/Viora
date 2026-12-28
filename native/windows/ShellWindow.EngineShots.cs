@@ -222,7 +222,7 @@ internal sealed partial class ShellWindow
                     }
                     foreach (var form in new[] { "send", "receive", "webdav", "menu" })
                     {
-                        settings.ShotOpen(form);
+                        await settings.ShotOpenAsync(form);
                         await Shot($"9-settings-{form}", 4);
                         settings.Dismiss();
                     }

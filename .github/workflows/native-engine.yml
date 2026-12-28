@@ -585,6 +585,6 @@ jobs:
           $dir = "$env:RUNNER_TEMP/viora-shots"
           $trace = Get-Content "$dir/shots.log"
           if ($trace -match ' failed:' -or !($trace -match ' done$')) { throw 'WinUI walkthrough did not finish' }
-          foreach ($name in '2d-server-add','5a-detail-info','5b-player-subtitle-position','8a-search-cleared','9-settings-8') {
+          foreach ($name in '2d-server-add','5a-detail-info','5b-player-subtitle-position','8a-search-cleared','9-settings-8','9-settings-menu') {
             if (!(Test-Path "$dir/$name.png")) { throw "Missing WinUI walkthrough evidence for $name" }
           }
