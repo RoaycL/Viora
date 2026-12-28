@@ -14,7 +14,24 @@ namespace Viora.WinUI.EngineTrial;
 internal sealed record PlayerSource(string ServerId, string ServerName, ServerKind Kind, MediaItem Item, MediaSource Source)
 {
     // A Plex part ID (or an episode's source ID) is local to the server and item.
-    public string VersionKey => $"{Uri.EscapeDataString(ServerId)}/{Uri.EscapeDataString(Item.Id)}/{Uri.EscapeDataString(Source.Id)}";
+    public string VersionKey => KeyFor(ServerId, Item, Source);
+
+    public static string KeyFor(string serverId, MediaItem item, MediaSource source) =>
+        $"{Uri.EscapeDataString(serverId)}/{Uri.EscapeDataString(item.Id)}/{Uri.EscapeDataString(source.Id)}";
+
+    // TMDB lists movies and series, while the selected version can be an episode.
+    public ServerItem? LibraryCopy(IReadOnlyList<ServerItem> copies)
+    {
+        var titleId = Item.Kind == ItemKind.Episode ? Item.SeriesId : Item.Id;
+        ServerItem? fallback = null;
+        foreach (var copy in copies)
+        {
+            if (copy.ServerId != ServerId) continue;
+            if (copy.Item.Id == titleId) return copy;
+            fallback ??= copy;
+        }
+        return fallback;
+    }
 }
 
 internal enum DownloadAction { Started, Paused, Resumed, OpenDownloads }

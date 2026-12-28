@@ -529,11 +529,11 @@ internal sealed partial class MpvPlayerPage
         if (_context is not { } context) return;
         // Asked once per title: other servers may need signing in and an index update.
         if (_elsewhere is null || _elsewhere.IsFaulted) _elsewhere = _engine.SourcesEverywhere(context.Item);
-        OpenPanel(new PlayerSourcesPanel(context.ServerId, context.Source.Id, context.Sources, _elsewhere, option =>
+        OpenPanel(new PlayerSourcesPanel(context.VersionKey, context.Sources, _elsewhere, option =>
         {
             ClosePanel();
             if (!ReferenceEquals(_context, context) || _stream is not { } stream ||
-                option.ServerId == context.ServerId && option.Source.Id == context.Source.Id) return;
+                option.VersionKey == context.VersionKey) return;
             var at = RecoveryPosition(stream);
             Toast($"切换到 {PlayerRules.Resolution(option.Source)} {PlayerRules.Range(option.Source)} · {option.ServerName}");
             _ = HandOver(() => context.PlaySource(option, at));

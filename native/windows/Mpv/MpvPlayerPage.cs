@@ -494,7 +494,7 @@ internal sealed partial class MpvPlayerPage : Grid
         _sleepStopped = false;
         PlayerSleep.EndOfItem = false;
         _seekBar.Mark([]);
-        if (_extrasOf is not null && (_context is not { } same || _extrasOf != $"{same.ServerId}|{same.Item.Id}|{same.Source.Id}"))
+        if (_extrasOf is not null && _extrasOf != _context?.VersionKey)
         {
             _extrasOf = null;
             _chapters = [];
@@ -613,7 +613,7 @@ internal sealed partial class MpvPlayerPage : Grid
     private async void LoadExtras()
     {
         if (_context is not { } context) return;
-        var file = $"{context.ServerId}|{context.Item.Id}|{context.Source.Id}";
+        var file = context.VersionKey;
         if (_extrasOf == file) return; // the same one, transcoded or opened again
         _extrasOf = file;
         bool Same() => !_closed && _extrasOf == file;
@@ -691,13 +691,11 @@ internal sealed partial class MpvPlayerPage : Grid
     private readonly HashSet<string> _tried = [];
     private bool _goingRound;
 
-    private static string VersionKey(string server, string source) => server + "/" + source;
-
     /// <summary>A version that never started: the best one not tried yet takes over, on whichever server.</summary>
     private async Task Another(string message)
     {
         if (_stream is not { } stream || _context is not { } context) { Fail(message); return; }
-        _tried.Add(VersionKey(context.ServerId, context.Source.Id));
+        _tried.Add(context.VersionKey);
         var at = RecoveryPosition(stream);
         Toast("当前版本无法播放，正在尝试其他版本…", 5);
         while (true)
@@ -708,9 +706,9 @@ internal sealed partial class MpvPlayerPage : Grid
             // This server's own versions are known without the others.
             catch (Exception e) when (e is not OutOfMemoryException) { MpvTrace.Write($"other versions: {e.GetType().Name}"); }
             if (_closed || _switching || !ReferenceEquals(_stream, stream)) return;
-            var next = _engine.Ranked([.. context.Sources, .. more], context.ServerId).FirstOrDefault(o => !_tried.Contains(VersionKey(o.ServerId, o.Source.Id)));
+            var next = _engine.Ranked([.. context.Sources, .. more], context.ServerId).FirstOrDefault(o => !_tried.Contains(o.VersionKey));
             if (next is null) { Fail(message); return; }
-            _tried.Add(VersionKey(next.ServerId, next.Source.Id));
+            _tried.Add(next.VersionKey);
             Toast($"已切换到 {PlayerRules.Resolution(next.Source)} {PlayerRules.Range(next.Source)} · {next.ServerName}", 5);
             _goingRound = true;
             var opened = await HandOver(() => context.PlaySource(next, at), quiet: true);

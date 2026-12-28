@@ -1010,6 +1010,13 @@ try
         Check(new[] { copies[0], mirror, nextItem }.Select(o => o.VersionKey).Distinct().Count() == 3
             && copies[0].VersionKey == (copies[0] with { ServerName = "Renamed" }).VersionKey,
             "detail actions follow the selected server and item even when source IDs and labels match");
+        ServerItem[] films = [new("other", nextItem.Item), new("near", film), new("near", nextItem.Item)];
+        Check(nextItem.LibraryCopy(films) == films[2] && mirror.LibraryCopy(films) == films[0],
+            "媒体库详情 opens the selected movie on its server and keeps a same-server fallback");
+        var episodeVersion = nextItem with { Item = film with { Id = "ep", Kind = ItemKind.Episode, SeriesId = "series-b" } };
+        ServerItem[] shows = [new("near", film with { Kind = ItemKind.Series, Id = "series-a" }),
+            new("near", film with { Kind = ItemKind.Series, Id = "series-b" })];
+        Check(episodeVersion.LibraryCopy(shows) == shows[1], "媒体库详情 opens the chosen episode's own series");
         int? Late(string server) => server switch { "near" => 20, "mid" => 60, _ => 400 };
         string First(SourceOrder order, string? home = null, string? pinned = null, string? used = null) => PlayerRules.Rank(copies, home, order, pinned, used, Late)[0].ServerId;
         Check(First(SourceOrder.Quality) == "mid" && First(SourceOrder.Quality, home: "near") == "near" && First(SourceOrder.Speed, home: "far") == "mid"

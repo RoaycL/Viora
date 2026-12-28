@@ -188,7 +188,7 @@ internal class SourcesPanel(
         super.onDetachedFromWindow()
     }
 
-    private fun isCurrent(o: PlayerSource) = o.serverId == current.serverId && o.source.id == current.source.id
+    private fun isCurrent(o: PlayerSource) = o.sameVersion(current)
 
     private fun draw() {
         val groups = listOf("4K", "1080P", "其他").filter { g -> options.any { PlayerRules.resolutionGroup(it.source) == g } }

@@ -288,7 +288,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         opening = scope.launch {
             try {
                 startAt = atMs ?: browser.resumePosition(o)
-                val waiting = prepared?.takeIf { it.source.sameItem(o) && it.source.source.id == o.source.id && now - it.at < PREPARED_MS }
+                val waiting = prepared?.takeIf { it.source.sameVersion(o) && now - it.at < PREPARED_MS }
                 prepared = null
                 val next = waiting?.playback?.copy(startMs = startAt) ?: browser.playback(o, startAt)
                 if (waiting != null) browser.requireOwner(next.serverId, next.accountScope)
@@ -1000,7 +1000,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         val o = source ?: return
         panel(SourcesPanel(this, o, emptyList(), scope, everywhereFor(o), { browser.ranked(it, o.serverId) }) { other ->
             closePanel()
-            if (key(other) == key(o)) return@SourcesPanel
+            if (other.sameVersion(o)) return@SourcesPanel
             stage.toast("切换到 ${PlayerRules.resolution(other.source)} ${PlayerRules.range(other.source)} · ${other.serverName}")
             tried.clear()
             open(other, positionMs, same = true)

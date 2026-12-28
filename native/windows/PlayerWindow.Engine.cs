@@ -35,6 +35,7 @@ internal sealed record ServerStream(
 /// <summary>The title behind a stream: its versions, episodes, danmaku and 片头片尾.</summary>
 internal sealed record PlayerContext(uniffi.viora_engine.MediaItem Item, string ServerId, uniffi.viora_engine.MediaSource Source)
 {
+    public string VersionKey => PlayerSource.KeyFor(ServerId, Item, Source);
     public IReadOnlyList<PlayerSource> Sources { get; init; } = [];
     /// <summary>Goes on with another version (on this or another server) from a position in ms.</summary>
     public required Func<PlayerSource, long, Task> PlaySource { get; init; }

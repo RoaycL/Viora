@@ -25,6 +25,15 @@ internal data class PlayerSource(
 ) {
     fun sameItem(other: PlayerSource?) = other != null && serverId == other.serverId &&
         accountScope == other.accountScope && item.id == other.item.id
+
+    fun sameVersion(other: PlayerSource) = sameItem(other) && source.id == other.source.id
+
+    // The aggregate index holds the parent series, while playback points at one episode.
+    fun libraryCopy(copies: List<ServerItem>): ServerItem? {
+        val id = if (item.kind == ItemKind.EPISODE) item.seriesId else item.id
+        return copies.firstOrNull { it.serverId == serverId && it.item.id == id }
+            ?: copies.firstOrNull { it.serverId == serverId }
+    }
 }
 
 /** 资源排序: which of a title's versions comes first. */

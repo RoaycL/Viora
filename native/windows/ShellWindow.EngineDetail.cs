@@ -502,7 +502,7 @@ internal sealed partial class ShellWindow
             ServerItem? library = null;
             if (_home is null && _copies.Count > 0)
             {
-                library = _copies.FirstOrDefault(c => c.ServerId == chosen?.ServerId) ?? _copies[0];
+                library = chosen?.LibraryCopy(_copies) ?? _copies[0];
                 buttons.Add(new("library", "媒体库详情", PlayerIcons.VideoLibraryOutlined, () => _shell.Open(new EngineDetail(_shell, library)), Round: true));
             }
             // Keep pointer focus unless the buttons or the targets captured by their handlers changed.

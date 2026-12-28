@@ -141,17 +141,17 @@ internal abstract class PlayerPanel : Grid
 internal sealed class PlayerSourcesPanel : PlayerPanel
 {
     private static readonly string[] Groups = ["4K", "1080P", "其他"];
-    private readonly string _server, _source;
+    private readonly string _versionKey;
     private readonly Action<PlayerSource> _pick;
     private IReadOnlyList<PlayerSource> _options;
     private string? _group;
     private string? _note;
     private bool _failed;
 
-    public PlayerSourcesPanel(string server, string source, IReadOnlyList<PlayerSource> known, Task<IReadOnlyList<PlayerSource>>? more,
+    public PlayerSourcesPanel(string versionKey, IReadOnlyList<PlayerSource> known, Task<IReadOnlyList<PlayerSource>>? more,
         Action<PlayerSource> pick) : base(270, 180)
     {
-        (_server, _source, _options, _pick) = (server, source, known, pick);
+        (_versionKey, _options, _pick) = (versionKey, known, pick);
         if (more is { IsCompleted: false }) _note = "正在查找各服务器上的资源…";
         if (more is null || !more.IsCompleted) Show();
         if (more is not null) _ = Add(more);
@@ -170,7 +170,7 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
         MpvTrace.Write($"sources: {before} here, {_options.Count - before} more");
     }
 
-    private bool Current(PlayerSource o) => o.ServerId == _server && o.Source.Id == _source;
+    private bool Current(PlayerSource o) => o.VersionKey == _versionKey;
 
     private string[] Shown() => Groups.Where(g => _options.Any(o => PlayerRules.ResolutionGroup(o.Source) == g)).ToArray();
 

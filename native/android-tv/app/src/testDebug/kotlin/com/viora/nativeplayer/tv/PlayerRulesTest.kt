@@ -35,6 +35,21 @@ class PlayerRulesTest {
     }
 
     @Test
+    fun sameServerCopiesOpenTheSelectedMovieOrParentSeriesEvenWhenSourceIdsRepeat() {
+        val first = version("b", 1920, item = item(ItemKind.MOVIE, id = "1"))
+        val selected = version("b", 1920, item = item(ItemKind.MOVIE, id = "2"))
+        val copies = listOf(ServerItem("a", selected.item), ServerItem("b", first.item), ServerItem("b", selected.item))
+        assertEquals(first.source.id, selected.source.id)
+        assertEquals(false, selected.sameVersion(first))
+        assertEquals(false, selected.sameVersion(selected.copy(accountScope = "other")))
+        assertEquals(copies.last(), selected.libraryCopy(copies))
+        val shows = copies.map { it.copy(item = it.item.copy(kind = ItemKind.SERIES)) }
+        val episode = selected.copy(item = item(ItemKind.EPISODE, 1, 1).copy(seriesId = "2"))
+        assertEquals(shows.last(), episode.libraryCopy(shows))
+        assertNull(episode.libraryCopy(shows.take(1)))
+    }
+
+    @Test
     fun episodesGoOnInSeasonOrderAndSpecialsStayAmongThemselves() {
         val all = listOf(item(ItemKind.EPISODE, 0, 1), item(ItemKind.EPISODE, 2, 1), item(ItemKind.EPISODE, 1, 2), item(ItemKind.EPISODE, 1, 1))
         assertEquals("2-1", PlayerRules.neighbour(all, "1-2", 1)?.id)

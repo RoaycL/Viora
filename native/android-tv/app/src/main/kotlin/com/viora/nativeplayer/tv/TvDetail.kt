@@ -449,7 +449,8 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
         val download = o?.takeIf { !it.source.isRemote && (it.item.kind == ItemKind.MOVIE || it.item.kind == ItemKind.EPISODE) }
         val state = download?.let { runCatching { browser.downloadOf(it, app.downloadDir)?.state }.getOrNull() }
         // Rebuilt only when something changed: the focus may be on a button.
-        val said = "$label ${o?.let(::key)} $resume $favorite $played $state ${download != null} ${words.second.isNotEmpty()} ${i != null} ${home == null && copies.isNotEmpty()}"
+        val libraryCopy = if (home == null) o?.libraryCopy(copies) ?: copies.firstOrNull() else null
+        val said = "$label ${o?.let(::key)} $resume $favorite $played $state ${download != null} ${words.second.isNotEmpty()} ${i != null} ${libraryCopy?.let(::key)}"
         if (said == saidButtons) return
         saidButtons = said
         val focused = (0 until buttons.childCount).firstOrNull { buttons.getChildAt(it).hasFocus() }?.let { buttons.getChildAt(it).tag }
@@ -486,9 +487,8 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
                 showButtons()
             }
         })
-        if (home == null && copies.isNotEmpty()) {
-            val copy = copies.firstOrNull { it.serverId == o?.serverId } ?: copies[0]
-            put("library", CircleButton(app, Icon.VIDEO_LIBRARY_OUTLINED, "媒体库详情") { app.cards.open(copy) })
+        if (libraryCopy != null) {
+            put("library", CircleButton(app, Icon.VIDEO_LIBRARY_OUTLINED, "媒体库详情") { app.cards.open(libraryCopy) })
         }
         if (had) ((0 until buttons.childCount).map(buttons::getChildAt).firstOrNull { it.tag == focused } ?: buttons.focusTarget())?.requestFocus()
     }
