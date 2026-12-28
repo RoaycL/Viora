@@ -612,7 +612,7 @@ try
             ["flutter.viora.config.v1"] = oldConfig, ["flutter.viora.window.pinnedServers"] = new[] { "gone", "old1" },
             ["flutter.update.manifestUrl"] = address + "/obsolete.json",
         }));
-        var imported = trial.ImportStable(stable);
+        var imported = trial.ImportStableOnce(stable)!;
         Check(imported.Contains("服务器 1 台") && vault.Get("pw.old1") == "old-pw" && vault.Get("tmdb.apiKey") == "old-tmdb",
             "stable app's servers and plain-text secrets come over: " + imported);
         Check(!imported.Contains("old-pw"), "the summary names no secret");
@@ -676,6 +676,40 @@ try
         ["viora.server.a.password"] = "sealed-pw", ["viora.server.a.token"] = "sealed-tok", ["viora.server.b.token"] = "plex-tok", ["segments.key.introdb"] = "intro-key",
     };
     var newVault = new MemoryVault();
+    var nativeOnly = Path.Combine(dir.FullName, "native-only.sqlite");
+    using (var beta = new EngineTrialSession(nativeOnly, "0.17.9-beta3", "CI", new MemoryVault()))
+        beta.UpdateManifest = address + "/native.json";
+    using (var stableApp = new EngineTrialSession(nativeOnly, "0.17.9", "CI", new MemoryVault(), besides))
+        Check(stableApp.MigrationNotice is null && stableApp.Servers().Length == 0 &&
+            stableApp.UpdateManifest == address + "/native.json",
+            "native beta to stable ignores leftover Flutter data even without an old import marker");
+    var retryDb = Path.Combine(dir.FullName, "retry.sqlite");
+    var retryPrefs = Path.Combine(dir.FullName, "retry.json");
+    File.WriteAllText(retryPrefs, "{");
+    using (var broken = new EngineTrialSession(retryDb, "0.17.9-beta4", "CI", new MemoryVault(), retryPrefs))
+        Check(broken.MigrationNotice?.Contains("失败") == true, "the first migration reports malformed legacy data");
+    File.Copy(besides, retryPrefs, true);
+    using (var retried = new EngineTrialSession(retryDb, "0.17.9-beta4", "CI", new MemoryVault(), retryPrefs))
+    {
+        Check(retried.Servers().Length == 3, "an interrupted first migration can finish on restart");
+        retried.RemoveServer("a");
+    }
+    using (var upgraded = new EngineTrialSession(retryDb, "0.17.9", "CI", new MemoryVault(), retryPrefs))
+        Check(upgraded.MigrationNotice is null && upgraded.Record("a") is null && upgraded.Servers().Length == 2,
+            "after migration, a stable upgrade cannot resurrect a deleted server");
+    var firstDb = Path.Combine(dir.FullName, "initial-native.sqlite");
+    var firstPrefs = Path.Combine(dir.FullName, "initial-native.json");
+    File.WriteAllText(firstPrefs, JsonSerializer.Serialize(new Dictionary<string, string>
+    {
+        ["flutter.viora.config.v1"] = JsonSerializer.Serialize(new
+        {
+            deviceId = "previous-device", parental = new { enabled = true, maxAge = 12,
+                pinHash = VioraEngineMethods.ParentalHashPin("1234", "previous-device") },
+        }),
+    }));
+    using (var migrated = new EngineTrialSession(firstDb, "0.17.9-beta4", "CI", new MemoryVault(), firstPrefs))
+        Check(migrated.Settings.Parental().Enabled && migrated.Settings.DisableParental("1234"),
+            "the Flutter PIN remains valid on the first native screen");
     using (var fresh = new EngineTrialSession(Path.Combine(dir.FullName, "besides.sqlite"), "0.2.0", "CI", newVault))
     {
         var incomplete = Path.Combine(dir.FullName, "incomplete.json");

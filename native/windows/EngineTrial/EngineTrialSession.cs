@@ -148,13 +148,22 @@ internal sealed partial class EngineTrialSession : IDisposable
 
     private readonly string _storePath;
 
-    public EngineTrialSession(string storePath, string appVersion, string deviceName, ISecretVault secrets)
+    public string? MigrationNotice { get; }
+    private readonly bool _existingNative;
+
+    public EngineTrialSession(string storePath, string appVersion, string deviceName, ISecretVault secrets, string? flutterPrefs = null)
     {
         _storePath = storePath;
+        // Preview, beta and stable share this database. Flutter and native
+        // builds have shipped with identical version numbers.
+        _existingNative = new FileInfo(storePath) is { Exists: true, Length: > 0 };
         AppLog.Listen();
         _store = Store.Open(storePath);
         _secrets = secrets;
         _deviceName = deviceName;
+        // Import the old device id before generating one. The parental PIN
+        // and the first screen's filtering depend on it.
+        if (flutterPrefs is not null) MigrationNotice = ImportStableOnce(flutterPrefs);
         Settings = new EngineSettings(_store, secrets, _store.DeviceId());
         Settings.ApplyParental();
         _identity = new ClientIdentity(
@@ -202,13 +211,15 @@ internal sealed partial class EngineTrialSession : IDisposable
         _store.SaveServer(record with { ActiveLineId = lineId });
     }
 
-    // ---- 从稳定版导入: the stable (Flutter) app's settings file on this PC. ----
+    // ---- One-time migration from Flutter. ----
 
     /// <summary>Where the stable Windows app keeps its settings (%APPDATA%\Viora\Viora).</summary>
     public static string StablePrefsPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Viora", "Viora", "shared_preferences.json");
 
     private const string StableImportedKey = "stable.imported";
+    private const string MigrationPendingKey = "stable.migration.pending";
+    private const string MediaImportedKey = "stable.localMedia.v1";
 
     [DllImport("shell32.dll", ExactSpelling = true)]
     private static extern int SHGetKnownFolderPath(in Guid folder, uint flags, IntPtr token, out IntPtr path);
@@ -217,12 +228,16 @@ internal sealed partial class EngineTrialSession : IDisposable
     /// Resolve Downloads through the shell because it can be relocated to a different drive.</summary>
     public void ImportStableMedia()
     {
-        if (!OfficialBuild || !OperatingSystem.IsWindows()) return;
+        if (!OfficialBuild || !OperatingSystem.IsWindows() || _store.Setting(MigrationPendingKey) != "media") return;
         _ = Task.Run(() =>
         {
             try
             {
-                if (_store.Setting(StableImportedKey) is null || _store.Setting("stable.localMedia.v1") is not null) return;
+                if (_store.Setting(MediaImportedKey) is not null)
+                {
+                    _store.SetSetting(MigrationPendingKey, null);
+                    return;
+                }
                 var prefs = StablePrefsPath;
                 var support = Path.GetDirectoryName(prefs)!;
                 var index = Path.Combine(support, "downloads.json");
@@ -240,8 +255,9 @@ internal sealed partial class EngineTrialSession : IDisposable
                         throw new DriveNotFoundException("The configured Downloads folder could not be resolved.");
                 }
                 finally { Marshal.FreeCoTaskMem(path); }
-                if (_store.ImportLegacyMedia(prefs, index, roots.ToArray()) is { } message)
-                    WarnPlayback(message);
+                var message = _store.ImportLegacyMedia(prefs, index, roots.ToArray());
+                _store.SetSetting(MigrationPendingKey, null);
+                if (message is not null) WarnPlayback(message);
             }
             catch (ObjectDisposedException) { /* Closed while the worker was queued. */ }
             catch (Exception e)
@@ -252,15 +268,37 @@ internal sealed partial class EngineTrialSession : IDisposable
         });
     }
 
-    /// <summary>The first start on a PC with the stable app: everything comes over by itself, once. Null when there is nothing to say.</summary>
-    public string? ImportStableOnce(string path, IReadOnlyDictionary<string, string>? vault = null)
+    /// <summary>Only the first native launch or an interrupted migration may read legacy files.</summary>
+    internal string? ImportStableOnce(string path, IReadOnlyDictionary<string, string>? vault = null)
     {
-        if (_store.Setting(StableImportedKey) is not null || !File.Exists(path)) return null;
-        try { return Import(path, vault, out var some) is { } text && some ? text : null; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or EngineException)
+        if (_store.Setting(StableImportedKey) is not null || _store.Setting(MediaImportedKey) is not null ||
+            _existingNative && _store.Setting(MigrationPendingKey) != "settings") return null;
+        if (!File.Exists(path)) return null;
+        try
+        {
+            _store.SetSetting(MigrationPendingKey, "settings");
+            var prefs = File.ReadAllText(path);
+            using var json = JsonDocument.Parse(prefs);
+            var root = json.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) throw new JsonException();
+            if (!root.EnumerateObject().Any(p => p.Name.StartsWith("flutter.viora.", StringComparison.Ordinal) ||
+                p.Name.StartsWith("flutter.update.", StringComparison.Ordinal) || p.Name == "flutter.segments.settings.v1"))
+            {
+                _store.SetSetting(MigrationPendingKey, null);
+                return null;
+            }
+            if (root.TryGetProperty("flutter.viora.config.v1", out var config) && config.ValueKind != JsonValueKind.String)
+                throw new JsonException();
+            vault ??= StableVault.Read(Path.Combine(Path.GetDirectoryName(path)!, StableVault.FileName));
+            var message = Import(prefs, root, vault);
+            _store.SetSetting(MigrationPendingKey, OfficialBuild ? "media" : null);
+            _store.SetSetting(StableImportedKey, "1");
+            return message;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or EngineException or JsonException)
         {
             AppLog.Write($"operation=stableImport stage=read outcome=failed errorCode={e.GetType().Name}");
-            return "稳定版配置导入失败，请在设置中重试，或重新启动应用";
+            return "旧版配置导入失败，原文件已保留，下次启动会重试";
         }
     }
 
@@ -269,14 +307,10 @@ internal sealed partial class EngineTrialSession : IDisposable
     /// passwords, sign-ins and keys into the vault: from the file, or from the stable app's
     /// credential store beside it. A server without any asks for the password.
     /// </summary>
-    public string ImportStable(string path, IReadOnlyDictionary<string, string>? vault = null) => Import(path, vault, out _);
-
-    private string Import(string path, IReadOnlyDictionary<string, string>? vault, out bool some)
+    private string? Import(string prefs, JsonElement root, IReadOnlyDictionary<string, string> vault)
     {
-        var prefs = File.ReadAllText(path);
-        vault ??= StableVault.Read(Path.Combine(Path.GetDirectoryName(path)!, StableVault.FileName));
         var summary = _store.ImportFlutterPrefs(prefs, new Dictionary<string, string>(vault));
-        ImportPins(prefs);
+        ImportPins(root);
         var moved = 0;
         HashSet<string> signedIn = [], wanting = [];
         foreach (var secret in summary.Secrets)
@@ -314,17 +348,16 @@ internal sealed partial class EngineTrialSession : IDisposable
         }
         // The app opens on an imported server.
         if (_store.Setting(LastServerKey) is null && _store.Servers().FirstOrDefault() is { } first) _store.SetSetting(LastServerKey, first.Id);
-        some = summary.ServersAdded + summary.Settings + summary.PlayTimes > 0;
+        if (summary.ServersAdded + summary.Settings + summary.PlayTimes + summary.PendingReports == 0 && moved == 0) return null;
         var parts = new List<string> { $"服务器 {summary.ServersAdded} 台" };
         if (summary.ServersSkipped > 0) parts.Add($"已有的 {summary.ServersSkipped} 台没动");
         parts.Add($"设置 {summary.Settings} 项");
         if (summary.PlayTimes > 0) parts.Add($"播放时间 {summary.PlayTimes} 条");
         if (moved > 0) parts.Add($"{moved} 个密码或 Key 已存进凭据管理器");
-        var text = "已从稳定版导入：" + string.Join("，", parts);
+        var text = "已从旧版 Viora 导入：" + string.Join("，", parts);
         // Some have no password at all (Plex, or an account without one): being signed in is enough.
         wanting.ExceptWith(signedIn);
         if (wanting.Count > 0) text += $"。{wanting.Count} 台服务器的密码没能读出来，登录时再输一次";
-        _store.SetSetting(StableImportedKey, "1");
         return text;
     }
 

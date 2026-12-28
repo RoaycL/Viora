@@ -19,6 +19,6 @@ internal static class EnginePlaces
             Path.Combine(DataDir, "engine.sqlite"),
             typeof(EnginePlaces).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion,
             Environment.MachineName,
-            new CredentialVault());
+            new CredentialVault(), EngineTrialSession.StablePrefsPath);
     }
 }

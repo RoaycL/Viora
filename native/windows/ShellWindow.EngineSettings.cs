@@ -53,7 +53,6 @@ internal sealed partial class ShellWindow
             ("在线字幕", Network, "字幕 射手网 assrt OpenSubtitles 下载 token 账号"), ("片头片尾数据库", Network, "TheIntroDB 代理"),
             ("自定义更新地址", Network, "latest.json GitHub 更新"),
             ("发送到电视 / 接收配置", Sync, "扫码 二维码 电视 手机 同步"), ("配置备份", Sync, "导入 导出 备份 文件"), ("WebDAV 同步", Sync, "WebDAV 坚果云 同步 云"),
-            ("从稳定版导入", Sync, "旧版 导入 迁移"),
             ("打开软件时全屏", Display, "全屏 启动"), ("开始播放时全屏", Display, "全屏 播放"), ("桌面图标", Display, "图标 任务栏 快捷方式 日间 夜间"),
             ("左侧导航栏", Display, "导航 紧凑 居中"), ("关闭窗口时最小化到托盘", Display, "托盘 关闭 退出 后台"),
             ("家长控制", Parental, "儿童 分级 PIN 年龄"),

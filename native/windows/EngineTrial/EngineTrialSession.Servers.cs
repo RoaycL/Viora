@@ -634,17 +634,12 @@ internal sealed partial class EngineTrialSession
         _store.SetSetting(PinnedKey, JsonSerializer.Serialize(on ? [.. PinnedIds().Where(p => p != id), id] : PinnedIds().Where(p => p != id).ToArray()));
 
     /// <summary>The stable app's rail servers come along with its servers; pins already here stay first.</summary>
-    private void ImportPins(string prefs)
+    private void ImportPins(JsonElement root)
     {
-        try
-        {
-            using var file = JsonDocument.Parse(prefs);
-            if (!file.RootElement.TryGetProperty("flutter.viora.window.pinnedServers", out var list) || list.ValueKind != JsonValueKind.Array) return;
-            var known = _store.Servers().Select(s => s.Id).ToHashSet();
-            foreach (var id in list.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString()!))
-                if (known.Contains(id) && !PinnedIds().Contains(id)) Pin(id, true);
-        }
-        catch (JsonException) { } // the engine already said what it could read
+        if (!root.TryGetProperty("flutter.viora.window.pinnedServers", out var list) || list.ValueKind != JsonValueKind.Array) return;
+        var known = _store.Servers().Select(s => s.Id).ToHashSet();
+        foreach (var id in list.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString()!))
+            if (known.Contains(id) && !PinnedIds().Contains(id)) Pin(id, true);
     }
 
     /// <summary>The signed-in user's picture on a server; null when it can't be reached or has none to give.</summary>

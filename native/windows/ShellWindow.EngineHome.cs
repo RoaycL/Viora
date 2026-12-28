@@ -48,8 +48,7 @@ internal sealed partial class ShellWindow
                     engine.Dispose();
                     _engine = null;
                 };
-                // The stable app on this PC: its servers, passwords and settings come over at the first start.
-                if (engine.ImportStableOnce(EngineTrialSession.StablePrefsPath) is { } imported)
+                if (engine.MigrationNotice is { } imported)
                     queue.TryEnqueue(() => { if (!_exiting) { RefreshPins(); SayOnHome(imported); } });
                 engine.ImportStableMedia();
             }

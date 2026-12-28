@@ -64,7 +64,7 @@
 |在线字幕|settings/online_subtitle_settings_section 50–104。射手、OpenSubtitles 凭据和账号|U 319–347。**同** 令牌、用户名、密码，可匿名的状态分开处理|
 |片头库、弹幕源、更新地址|segments/segment_settings_section 60–131，danmaku/danmaku_settings_section 27–60、105–121，P 697–765|U 171–175、355–430。**同** TheIntroDB、PublicMetaDB 等服务、密钥、弹幕三个位置、内置弹弹play、自定义 latest.json。旧版留空走 GitHub Releases（P 767），新版留空不检查|
 |同步与备份 · 发送、接收 · 图 9-settings-send、-receive|sync/sync_settings_section 55–87、126–266、455–499。发现电视、输入四位码，发送可选配置，接收码到期重开|S.Settings.Sync 31–42、70–134、149–222。**同** 居中弹框，发送选择账号、代理、TMDB、弹幕、片头、评分、字幕、WebDAV。接收左二维码右地址和配对码，五分钟过期。未实测跨端配对|
-|文件与 WebDAV · 图 9-settings-webdav|sync/sync_settings_section 543–672。备份导入导出、WebDAV 服务、账号密码、路径、加密口令、自动同步、立即同步、强制上传下载|S.Settings.Sync 268–275、306–362。**同** WebDAV 居中表单，文件操作走系统选择器。**新增** 从稳定版导入|
+|文件与 WebDAV · 图 9-settings-webdav|sync/sync_settings_section 543–672。备份导入导出、WebDAV 服务、账号密码、路径、加密口令、自动同步、立即同步、强制上传下载|S.Settings.Sync 268–275、306–362。**同** WebDAV 居中表单，文件操作走系统选择器。旧 Flutter 配置仅在首次升级时自动迁移|
 |界面与窗口|P 822–859。启动全屏、播放全屏、桌面图标、左侧栏布局、关闭最小化到托盘|U 443–458，S.Desktop 60–76。**同** 两个全屏开关，默认、日间、跟随系统图标，默认或居中导航布局和托盘。托盘实际恢复焦点待验|
 |家长控制|parental/parental_settings_section 27–86、99–134。年龄上限、未分级内容、设置及验证 PIN|U 466–520。**同** 7、12、16 岁，隐藏未分级，提示整台隐藏 R18 服务器，开启两次输入四位 PIN、关闭验证。错误后再输和焦点待验|
 |关于与更新|P 874–932。版本、字体、更新来源、项目入口、手动检查、启动检查、测试版、导出日志、TMDB 署名|U 544–613。**异** 无旧版项目链接。清单地址为空时显示「原生版还没有发布渠道」，检查提示未填地址。有清单时才走下载和安装确认。保留自动检查、测试版、日志和署名|
