@@ -180,7 +180,8 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
         _options = known.DistinctBy(o => o.VersionKey).ToList();
         HorizontalAlignment = HorizontalAlignment.Right;
         VerticalAlignment = VerticalAlignment.Bottom;
-        Margin = new Thickness(0, 140, PlayerUi.SafeH, 220);
+        // Leave the complete first card visible even at the 800×420 window size.
+        Margin = new Thickness(0, 140, PlayerUi.SafeH, 184);
         Width = 580;
         MaxHeight = 900;
 

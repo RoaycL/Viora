@@ -55,24 +55,36 @@ internal sealed unsafe class MpvRenderer : IDisposable
     /// <summary>Flips the picture vertically when drawing (VIORA_MPV_FLIP=1 to test the other way).</summary>
     public static bool FlipY { get; set; } = Environment.GetEnvironmentVariable("VIORA_MPV_FLIP") == "1";
 
-    public MpvRenderer(IntPtr mpv, int width, int height)
+    public MpvRenderer(MpvPlayer player, int width, int height, bool enhanced)
     {
-        _mpv = mpv;
+        _mpv = player.Handle;
         _wanted = new(Math.Clamp(width, 16, 8192), Math.Clamp(height, 16, 8192), 1, 1);
         FeatureLevel[] levels = [FeatureLevel.Level_11_1, FeatureLevel.Level_11_0, FeatureLevel.Level_10_1, FeatureLevel.Level_10_0];
         var flags = DeviceCreationFlags.BgraSupport;
-        if (D3D11.D3D11CreateDevice(null, DriverType.Hardware, flags, levels, out var device, out _, out var context).Failure)
+        bool warp = D3D11.D3D11CreateDevice(null, DriverType.Hardware, flags, levels, out var device, out _, out var context).Failure;
+        if (warp)
         {
             // No usable GPU (virtual machines, CI): the WARP software device draws the same way.
-            Device = "D3D11 WARP";
             D3D11.D3D11CreateDevice(null, DriverType.Warp, flags, levels, out device, out _, out context).CheckError();
         }
         _device = device!;
-        MpvTrace.Write($"{Device} device {_device.FeatureLevel}");
         _context = context!;
         using (var multithread = _device.QueryInterfaceOrNull<ID3D11Multithread>()) multithread?.SetMultithreadProtected(true);
         using var dxgiDevice = _device.QueryInterface<IDXGIDevice>();
         using var adapter = dxgiDevice.GetAdapter();
+        // D3D11CreateDevice(Hardware) may still return Microsoft's software adapter.
+        // Keep real GPUs and explicit picture settings on the full shader path.
+        if (warp || adapter.Description is { VendorId: 0x1414, DeviceId: 0x008C })
+        {
+            Device = "D3D11 WARP";
+            if (!enhanced)
+            {
+                bool simple = player.Set("scale", "bilinear") && player.Set("dscale", "bilinear") &&
+                              player.Set("cscale", "bilinear") && player.Set("gpu-dumb-mode", "yes");
+                Device += simple ? " · 简化渲染" : " · 简化渲染未完全启用";
+            }
+        }
+        MpvTrace.Write($"{Device} device {_device.FeatureLevel}");
         using var factory = adapter.GetParent<IDXGIFactory2>();
         SwapChain = factory.CreateSwapChainForComposition(_device, new SwapChainDescription1
         {
@@ -140,7 +152,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
             Interlocked.Exchange(ref _probe, null)?.TrySetResult(null);
             return;
         }
-        bool first = true;
+        bool hasFrame = false;
         while (!_stop)
         {
             _wake.WaitOne(500);
@@ -150,11 +162,10 @@ internal sealed unsafe class MpvRenderer : IDisposable
             {
                 bool resized = EnsureSize();
                 var flags = MpvNative.RenderContextUpdate(_render);
-                if ((flags & MpvNative.RenderUpdateFrame) != 0 || resized || first || probe != null)
-                {
-                    Draw(probe);
-                    first = false;
-                }
+                bool updated = (flags & MpvNative.RenderUpdateFrame) != 0;
+                hasFrame |= updated;
+                if (!hasFrame) probe?.TrySetResult(null);
+                else if (updated || resized || probe != null) Draw(probe);
             }
             catch (Exception e)
             {

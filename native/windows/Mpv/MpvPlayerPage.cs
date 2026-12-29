@@ -588,8 +588,8 @@ internal sealed partial class MpvPlayerPage : Grid
         var mpv = _mpv = new MpvPlayer("Viora", sharp, hdr);
         try
         {
-            var renderer = _renderer = new MpvRenderer(mpv.Handle, Math.Max(16, (int)(_video.ActualWidth * _video.CompositionScaleX)),
-                Math.Max(16, (int)(_video.ActualHeight * _video.CompositionScaleY)));
+            var renderer = _renderer = new MpvRenderer(mpv, Math.Max(16, (int)(_video.ActualWidth * _video.CompositionScaleX)),
+                Math.Max(16, (int)(_video.ActualHeight * _video.CompositionScaleY)), _enhanced);
             renderer.RenderFailed += hr => DispatcherQueue.TryEnqueue(() =>
             {
                 if (_closed || !ReferenceEquals(renderer, _renderer)) return;

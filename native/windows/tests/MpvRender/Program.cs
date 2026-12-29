@@ -56,10 +56,19 @@ static async Task Check(string mode, string clip, bool enhanced)
         ("demuxer-rawvideo-w", "128"), ("demuxer-rawvideo-h", "72"), ("demuxer-rawvideo-fps", "12")
     })
         if (!player.Set(key, value)) throw new InvalidOperationException($"mpv rejected {key}={value}");
-    using var renderer = new MpvRenderer(player.Handle, 640, 360);
+    using var renderer = new MpvRenderer(player, 640, 360, enhanced);
     await renderer.Ready.WaitAsync(TimeSpan.FromSeconds(20));
     Console.WriteLine($"requested={mode} actual={renderer.PathName} device={renderer.Device}");
+    bool simple = renderer.Device.StartsWith("D3D11 WARP") && !enhanced;
+    if (simple != (player.Get("gpu-dumb-mode") == "yes") ||
+        player.Get("scale") != (simple ? "bilinear" : enhanced ? "ewa_lanczossharp" : "lanczos"))
+        throw new InvalidOperationException($"Unexpected scaling mode on {renderer.Device}, enhanced={enhanced}");
+    // A probe forces a redraw. Wait for the decoder to actually start before
+    // requesting the paused picture, just like the real player's handover.
+    var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    player.PlaybackRestarted += () => started.TrySetResult();
     player.Load(clip, null, 0, paused: true);
+    await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
     await WaitForFrame(0, true);
 
     // Compare a continuous run before sizing or seeking resets the timing counters.
@@ -121,7 +130,8 @@ static async Task Check(string mode, string clip, bool enhanced)
         renderer.Resize(800, 450);
         var pending = renderer.Probe();
         var hr = await failed.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        if (await pending.WaitAsync(TimeSpan.FromSeconds(2)) != null || await renderer.Probe() != null)
+        if (await pending.WaitAsync(TimeSpan.FromSeconds(2)) != null ||
+            await renderer.Probe().WaitAsync(TimeSpan.FromSeconds(2)) != null)
             throw new InvalidOperationException("Failed resize published old pixels");
         Console.WriteLine($"PASS retained buffer resize failed explicitly hr=0x{hr:X8}");
     }

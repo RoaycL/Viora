@@ -335,6 +335,7 @@ dotnet run --project native/windows/tests/MpvRender/MpvRender.csproj -c Release 
 ```
 
 「更多 → 画面增强」提供高质量放大和 HDR 到 SDR 的色调映射。两项默认关闭，按设备保存，下次打开播放器生效。交换链仍输出 8 位 SDR。
+仅在 Microsoft Basic Render Driver 或 WARP 上，两项都关闭时自动使用双线性缩放和简化渲染，以减少 CPU 开销。开启任一增强选项会恢复完整渲染路径。
 
 「设置 → 播放 → 首页静音预告片」默认关闭。开启后，在首页停留于 Emby 或 Jellyfin 电影时，只查该账号媒体库里的本地预告。
 服务端需提供明确的本地视频信息及 HTTP 分段读取。单次预览最多 15 秒或 24 MiB，不上报观看进度。
