@@ -39,6 +39,7 @@ internal sealed class DanmakuLayer : Canvas
     public double DesignWidth { get; set; } = 1920;
     /// <summary>How much of the height scrolling comments may use, from the top.</summary>
     public double Area { get; set; } = 0.5;
+    public double AvailableHeight { get; set; } = 1;
     /// <summary>How long one comment takes to cross the picture.</summary>
     public long CrossingMs { get; set; } = 9_000;
 
@@ -49,8 +50,14 @@ internal sealed class DanmakuLayer : Canvas
     {
         IsHitTestVisible = false;
         Opacity = 0.85;
-        CompositionTarget.Rendering += OnFrame;
+        Loaded += (_, _) => UpdateRendering();
         Unloaded += (_, _) => CompositionTarget.Rendering -= OnFrame;
+    }
+
+    private void UpdateRendering()
+    {
+        CompositionTarget.Rendering -= OnFrame;
+        if (IsLoaded && _comments.Length > 0) CompositionTarget.Rendering += OnFrame;
     }
 
     public DanmakuComment[] Comments
@@ -60,6 +67,7 @@ internal sealed class DanmakuLayer : Canvas
         {
             _comments = value;
             Reset(long.MinValue);
+            UpdateRendering();
         }
     }
 
@@ -100,8 +108,14 @@ internal sealed class DanmakuLayer : Canvas
 
         var size = FontSize * width / DesignWidth;
         var lineHeight = size * 1.35;
-        var scrollLanes = Math.Max(1, (int)(height * Area / lineHeight));
-        var fixedLanes = Math.Max(1, (int)(height * 0.25 / lineHeight));
+        var usable = height * AvailableHeight;
+        var scrollLanes = (int)(Math.Min(height * Area, usable) / lineHeight);
+        var fixedLanes = Math.Min(scrollLanes, Math.Max(1, (int)(height * 0.25 / lineHeight)));
+        if (scrollLanes < 1)
+        {
+            if (Children.Count > 0) Reset(now);
+            return;
+        }
 
         var admitted = 0;
         while (_next < _comments.Length && _comments[_next].TimeMs <= now && admitted < scrollLanes * 2)
@@ -123,12 +137,12 @@ internal sealed class DanmakuLayer : Canvas
             Children.Add(view);
         }
 
-        RemoveExpired(_scrolling, l => X(l, now, width) + l.Width < 0);
-        RemoveExpired(_top, l => now - l.ShownAt > FixedMs);
-        RemoveExpired(_bottom, l => now - l.ShownAt > FixedMs);
+        RemoveExpired(_scrolling, l => l.Lane >= scrollLanes || X(l, now, width) + l.Width < 0);
+        RemoveExpired(_top, l => l.Lane >= fixedLanes || now - l.ShownAt > FixedMs);
+        RemoveExpired(_bottom, l => l.Lane >= fixedLanes || now - l.ShownAt > FixedMs);
         foreach (var l in _scrolling) Place(l.View, X(l, now, width), l.Lane * lineHeight);
         foreach (var l in _top) Place(l.View, (width - l.Width) / 2, l.Lane * lineHeight);
-        foreach (var l in _bottom) Place(l.View, (width - l.Width) / 2, height - (l.Lane + 1) * lineHeight);
+        foreach (var l in _bottom) Place(l.View, (width - l.Width) / 2, usable - (l.Lane + 1) * lineHeight);
     }
 
     private void RemoveExpired(List<Live> list, Predicate<Live> gone)

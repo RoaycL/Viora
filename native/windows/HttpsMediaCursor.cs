@@ -1,4 +1,4 @@
-#if DEBUG
+#if DEBUG || VIORA_ENGINE || VIORA_TRAILER_TEST
 using System;
 using System.IO;
 using System.Threading;

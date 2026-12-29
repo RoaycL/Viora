@@ -64,6 +64,7 @@ internal abstract class EngineRowsPage : Grid
     private readonly DecodedArt?[] _backdrops = new DecodedArt?[2];
     private readonly Border _shade = new() { Background = PlayerUi.Brush(ShellLayout.Background), Opacity = 0, IsHitTestVisible = false };
     private readonly List<Line> _lines = [];
+    protected IEnumerable<Line> CardRows => _lines.Where(line => line.Scroll is not null);
     protected IEnumerable<Wall> Walls => _lines.OfType<Wall>();
     private int _front;
     private Control? _last;
@@ -341,6 +342,8 @@ internal abstract class EngineRowsPage : Grid
     protected void Cover(FrameworkElement view) => _design.Children.Add(view);
     /// <summary>Something under what the page scrolls.</summary>
     protected void Under(FrameworkElement view) => _design.Children.Insert(0, view);
+    /// <summary>Keep the same legibility gradients and scrolling controls over a video as over a still.</summary>
+    protected void OverBackdrop(FrameworkElement view) => _design.Children.Insert(_design.Children.IndexOf(_pictures[^1]) + 1, view);
     protected void Uncover(FrameworkElement view) => _design.Children.Remove(view);
 
     // ---- focus ----

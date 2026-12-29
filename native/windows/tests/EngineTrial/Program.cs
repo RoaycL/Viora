@@ -82,6 +82,7 @@ var holdStart = false;
 var rejectStop = false;
 var stops = new System.Collections.Concurrent.ConcurrentQueue<long>();
 var preload = new PreloadTest();
+var trailer = new TrailerTest();
 var fetched = false; // the first server downloaded a subtitle
 string? cloud = null;
 using var shutdown = new CancellationTokenSource();
@@ -152,6 +153,12 @@ var firstServer = Serve(listener, shutdown.Token,
             }
         }
         else if (token != "tok-1") status = 401;
+        else if (path == "/emby/Users/u1/Items/m1/LocalTrailers") reply = trailer.Discover();
+        else if (path == "/emby/Videos/trailer/stream.mp4")
+        {
+            await trailer.Respond(ctx);
+            return;
+        }
         else if (path == "/emby/Users/u1/Views")
         {
             if (Volatile.Read(ref holdViews))
@@ -453,6 +460,7 @@ try
         Check(libs.Length == 1 && libs[0].Name == "电影", "sign in lists libraries");
         var items = await trial.Items("lib");
         Check(items.Length == 1 && EngineTrialSession.Caption(items[0]) == "Movie (2020)", "library items");
+        await trailer.Run(trial, Check);
         var posterDir = Path.Combine(dir.FullName, "posters");
         var posters = new PosterCache(posterDir, trial.Picture);
         var poster = await posters.File(trial.ServerId!, items[0], 320);

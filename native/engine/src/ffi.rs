@@ -502,6 +502,23 @@ impl ServerAccount {
             .map(|n| n.filter(|i| crate::parental::keep(self.scope(), i)))
     }
 
+    /// A static stream for a local trailer only. Keep the account locked from
+    /// discovery through URL creation. Previews never start a playback session.
+    pub async fn local_trailer(&self, item_id: String) -> Result<Option<PlaybackRequest>, Error> {
+        id_arg("item_id", &item_id)?;
+        let client = self.client.read().await;
+        let Client::Emby(c) = &*client else {
+            return Ok(None);
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            c.local_trailer(&item_id, self.scope()),
+        )
+        .await
+        .unwrap_or_else(|_| Err(Error::Timeout("trailer lookup exceeded 5s".into())));
+        traced(client.name(), "local_trailer", result)
+    }
+
     pub async fn playback_info(
         &self,
         item_id: String,

@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <DefineConstants>$(DefineConstants);VIORA_MPV_TEST</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Vortice.Direct3D11" Version="3.9.0" />
+    <Compile Include="../../Mpv/MpvRenderer.cs;../../Mpv/MpvNative.cs;../../Mpv/MpvPlayer.cs;../../Mpv/AngleNative.cs;../../Mpv/MpvTrace.cs" Link="%(Filename)%(Extension)" />
+    <Content Condition="'$(VioraMpvDir)' != ''" Include="$(VioraMpvDir)/*.dll" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

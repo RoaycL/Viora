@@ -14,6 +14,33 @@ internal sealed partial class EngineTrialSession
     /// <summary>最近入库's length; every server is sure of its share (the engine's balanced list).</summary>
     private const uint LatestLimit = 24;
 
+    public bool HomeTrailersEnabled
+    {
+        get => Local("home_local_trailers");
+        set => SetLocal("home_local_trailers", value);
+    }
+
+    // A slow trailer lookup must never start another sign-in or pile up behind
+    // the carousel. Drop late responses after switching accounts or profiles.
+    private int _trailerPending;
+    public async Task<PlaybackRequest?> HomeTrailer(string serverId, string itemId)
+    {
+        if (string.IsNullOrWhiteSpace(itemId) || !HomeTrailersEnabled ||
+            AccountOf(serverId) is not { } account || Record(serverId) is not { Kind: ServerKind.Emby or ServerKind.Jellyfin } server ||
+            !VioraEngineMethods.ParentalServerVisible(server) ||
+            System.Threading.Interlocked.Exchange(ref _trailerPending, 1) != 0) return null;
+        try
+        {
+            var parental = Settings.Parental();
+            var trailer = await account.LocalTrailer(itemId);
+            if (trailer is null || !ReferenceEquals(account, AccountOf(serverId)) ||
+                !HomeTrailersEnabled || parental != Settings.Parental() ||
+                Record(serverId) is not { } current || !VioraEngineMethods.ParentalServerVisible(current)) return null;
+            return ForPlayback(serverId, trailer);
+        }
+        finally { System.Threading.Volatile.Write(ref _trailerPending, 0); }
+    }
+
     /// <summary>
     /// 继续观看: what was begun and what was finished on any server, newest first, one card a series.
     /// <paramref name="partial"/> gets saved rows first, then changes as each server replies.

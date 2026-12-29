@@ -36,6 +36,7 @@ internal sealed partial class ShellWindow
                 engine.PlaybackWarning += Warn;
                 Closed += (_, _) =>
                 {
+                    _engineHome?.StopTrailer();
                     ClearHomeNotice();
                     _homeWarm?.Cancel();
                     foreach (var layer in _layers) layer.Detail?.Close();
@@ -68,6 +69,8 @@ internal sealed partial class ShellWindow
         public required Dictionary<string, string> Names { get; init; }
         public IReadOnlyList<ServerItem> Resume { get; set; } = [];
         public IReadOnlyList<ServerItem> Recent { get; set; } = [];
+        // Keep only display text, scoped to this set of signed-in accounts.
+        public Dictionary<string, string> Quality { get; } = [];
         public Dictionary<TmdbRow, TmdbCard[]> Titles { get; } = [];
         public TmdbPerson[] People { get; set; } = [];
     }
@@ -86,6 +89,12 @@ internal sealed partial class ShellWindow
     private void ShowEngineHome()
     {
         var home = new EngineHomeSurface(HomeOrder, ResumeRow);
+        if (Engine.HomeTrailersEnabled) home.TrailerRequest = ResolveTrailer;
+        Task<PlaybackRequest?> ResolveTrailer(string server, string item) =>
+            !_exiting && !_openingStream && _mpvPage is null && _playerWindow is null &&
+            ReferenceEquals(TopRows, home) && GetForegroundWindow() == WinRT.Interop.WindowNative.GetWindowHandle(this) &&
+            Engine.HomeTrailersEnabled
+                ? Engine.HomeTrailer(server, item) : Task.FromResult<PlaybackRequest?>(null);
         _view.Visibility = Visibility.Collapsed;
         _welcomeBackdrop.Visibility = Visibility.Collapsed;
         _root.Children.Insert(Math.Max(0, _root.Children.IndexOf(_railShade)), home);
@@ -100,6 +109,7 @@ internal sealed partial class ShellWindow
             Scope = scope,
             Names = visible.ToDictionary(r => r.Id, r => r.Name.Length > 0 ? r.Name : r.Username),
         };
+        home.Quality = kept.Quality;
         bool Alive() => ReferenceEquals(_engineHome, home) && !_exiting;
         var tmdb = Engine.TmdbOn;
         var servers = visible.Length > 0;
@@ -263,6 +273,45 @@ internal sealed partial class ShellWindow
 
     private CancellationTokenSource? _homeWarm;
 
+    // Reuse responses already requested by the player, detail page or preloader.
+    // Do not resolve a stream, query a server, or infer quality from a title or poster.
+    private static string? HomeQualityLabel(string itemId, IEnumerable<MediaSource> versions)
+    {
+        // The highest-width version and its own range, never a mix of two files.
+        var best = versions.Where(s => s.ItemId == itemId && PlayerRules.Video(s) is { Width: > 0 })
+            .MaxBy(s => PlayerRules.Video(s)!.Width);
+        if (best is null) return null;
+        var resolution = PlayerRules.Resolution(best);
+        var range = PlayerRules.Range(best);
+        return range == "SDR" ? resolution : $"{resolution} · {range}";
+    }
+
+    private void HomeQuality(HomeKept? owner, string server, MediaItem item, IEnumerable<MediaSource> versions)
+    {
+        if (owner is null || !ReferenceEquals(owner, _homeKept) || _exiting ||
+            item.Kind is not (ItemKind.Movie or ItemKind.Episode)) return;
+        var key = KeyOf(new ServerItem(server, item));
+        var label = HomeQualityLabel(item.Id, versions);
+        if (label is null)
+        {
+            if (!owner.Quality.Remove(key)) return;
+        }
+        else
+        {
+            if (owner.Quality.GetValueOrDefault(key) == label) return;
+            // Keep the current shelves even after browsing a long series in a detail page.
+            if (owner.Quality.Count >= 128)
+                foreach (var stale in owner.Quality.Keys.Except(owner.Resume.Concat(owner.Recent).Select(KeyOf)).ToArray())
+                    owner.Quality.Remove(stale);
+            owner.Quality[key] = label;
+        }
+        if (_engineHome is { } home)
+            home.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                if (!_exiting && ReferenceEquals(home, _engineHome)) home.QualityChanged(key);
+            });
+    }
+
     /// <summary>播放预加载: a title somebody stays on is likely the next one to play.</summary>
     private async void WarmUp(ServerItem o)
     {
@@ -272,9 +321,13 @@ internal sealed partial class ShellWindow
         try
         {
             var engine = Engine;
-            if (engine.Options.Preload && (await engine.SourcesOf(o.ServerId, o.Item)) is [var first, ..] &&
+            var owner = _homeKept;
+            if (engine.Options.Preload && await engine.SourcesOf(o.ServerId, o.Item) is [var first, ..] sources &&
                 !stop.IsCancellationRequested && ReferenceEquals(home, TopRows))
+            {
+                HomeQuality(owner, o.ServerId, o.Item, sources.Select(s => s.Source));
                 await engine.Preload(first, engine.ResumeAt([first], first), stop.Token);
+            }
         }
         catch (Exception e) when (e is EngineException or InvalidOperationException) { Viora.WinUI.Mpv.MpvTrace.Write($"preload: {e.GetType().Name}"); }
         finally { if (ReferenceEquals(stop, _homeWarm)) _homeWarm = null; }
@@ -309,6 +362,7 @@ internal sealed partial class ShellWindow
             LatinTitle = episode ? $"{PlayerRules.EpisodeCode(item)}  {item.Name}".Trim() : item.OriginalTitle,
             Year = item.Year, Genres = item.Genres, Rating = item.CommunityRating is > 0 ? item.CommunityRating : null, Overview = item.Overview ?? "",
             Play = item.Kind == ItemKind.Series ? () => OpenOn(o) : () => PlayOn(o),
+            TrailerMovie = item.Kind == ItemKind.Movie ? (o.ServerId, item.Id) : null,
             Backdrop = () => ServerArt(o.ServerId, item, (int)HomeBackdropWidth, backdrop: true),
             Logo = episode ? null : async () => await ServerLogo(o) ?? (Engine.TmdbOn && long.TryParse(item.TmdbId, out var tmdb) ? await TitleArt(item.Kind == ItemKind.Series, tmdb) : null),
         };
@@ -372,12 +426,14 @@ internal sealed partial class ShellWindow
     {
         if (_exiting) return null;
         if (_openingStream) throw new FormException("正在打开视频，请稍后重试");
+        _engineHome?.StopTrailer();
         _homeWarm?.Cancel();
         var engine = Engine;
         _openingStream = true;
         var page = _mpvPage;
         var window = _playerWindow;
         var origin = TopRows;
+        var home = _homeKept;
         bool Cancelled() => _exiting || !ReferenceEquals(page, _mpvPage) || !ReferenceEquals(window, _playerWindow) ||
             (page is null && window is null && !ReferenceEquals(origin, TopRows));
         PlaybackSession? session = null;
@@ -385,6 +441,7 @@ internal sealed partial class ShellWindow
         {
             session = await engine.Versions(selected, allowSide: true);
             if (Cancelled()) return null;
+            HomeQuality(home, selected.ServerId, selected.Item, session.Sources);
             if (ask && sourceId is null && session.Sources.Length > 1 && !Watched)
             {
                 // Resolving sources may outlive the page. Never silently play the first

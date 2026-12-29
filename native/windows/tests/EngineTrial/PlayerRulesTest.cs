@@ -10,6 +10,10 @@ internal static class PlayerRulesTest
 
     public static void Run(Action<bool, string> check)
     {
+        check(PlayerRules.CommentHeight(0, 100, 1, 0) == 1 && PlayerRules.CommentHeight(.25, 100, 1, 0) == .75,
+            "comments regain the full picture when the controls and subtitles are hidden");
+        check(PlayerRules.CommentHeight(.1, 85, 1.5, 2) is > .67 and < .68 &&
+            PlayerRules.CommentHeight(0, 0, 2, 2) == 0, "raised bilingual captions keep bottom comments out of both lines");
         check(PlayerRules.Title(Item("m", ItemKind.Movie, "片", year: 2020)) == "片 (2020)", "movie title carries its year");
         check(PlayerRules.Title(Item("e", ItemKind.Episode, "开端", 2, 3)) == "剧 第 2 季 第 3 集 - 开端", "episode title");
         check(PlayerRules.Title(Item("e", ItemKind.Episode, "第 3 集", 1, 3)) == "剧 第 3 集", "season 1 and a plain name are left out");

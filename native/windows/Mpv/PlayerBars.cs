@@ -18,7 +18,11 @@ internal sealed class PlayerSeekBar : Grid
 {
     private readonly Canvas _canvas = new() { IsHitTestVisible = false };
     private readonly Rectangle _rail = Bar(0x33FFFFFF), _buffered = Bar(0x59FFFFFF), _played = Bar(0xFFFFFFFF);
-    private readonly Ellipse _knob = new() { Width = 22, Height = 22, Fill = PlayerUi.Brush(0xFFFFFFFF), Visibility = Visibility.Collapsed };
+    private readonly Ellipse _knob = new()
+    {
+        Width = 24, Height = 24, Fill = PlayerUi.Brush(0xFFFFFFFF), Stroke = PlayerUi.Brush(0x66000000),
+        StrokeThickness = 1.5, Visibility = Visibility.Collapsed,
+    };
     private readonly Border _tip;
     private readonly TextBlock _tipText = PlayerUi.Text(20, tabular: true);
     private readonly PreviewThumb _thumb = new(320);
@@ -28,7 +32,23 @@ internal sealed class PlayerSeekBar : Grid
     private IReadOnlyList<double> _markSeconds = [];
 
     public event Action<double>? Seek;
-    internal FrameworkElement? InfoPanel { get; set; }
+    private FrameworkElement? _infoPanel;
+    internal FrameworkElement? InfoPanel
+    {
+        get => _infoPanel;
+        set
+        {
+            if (_infoPanel is not null) _infoPanel.SizeChanged -= PanelResized;
+            _infoPanel = value;
+            if (value is not null) value.SizeChanged += PanelResized;
+            if (_hover is not null || _drag is not null) Draw();
+        }
+    }
+
+    private void PanelResized(object sender, SizeChangedEventArgs e)
+    {
+        if (_hover is not null || _drag is not null) Draw();
+    }
 
     public PlayerSeekBar()
     {
@@ -38,7 +58,8 @@ internal sealed class PlayerSeekBar : Grid
         _tipText.HorizontalAlignment = HorizontalAlignment.Center;
         _tip = new Border
         {
-            Width = 120, Padding = new Thickness(12, 6, 12, 6), CornerRadius = new CornerRadius(6),
+            Width = 120, Padding = new Thickness(10, 5, 10, 5), CornerRadius = new CornerRadius(12),
+            BorderBrush = PlayerUi.Brush(0x33FFFFFF), BorderThickness = new Thickness(1),
             Background = PlayerUi.Brush(0xE614161E), Child = _tipText, Visibility = Visibility.Collapsed,
         };
         foreach (var part in new UIElement[] { _rail, _buffered, _played, _knob, _tip, _thumb }) _canvas.Children.Add(part);
@@ -51,16 +72,18 @@ internal sealed class PlayerSeekBar : Grid
         {
             e.Handled = true;
             if (_length <= 0 || !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
-            CapturePointer(e.Pointer);
+            if (!CapturePointer(e.Pointer)) return;
             _drag = At(e);
             Draw();
         };
         PointerReleased += (_, e) =>
         {
             e.Handled = true;
-            if (_drag is not { } f) return;
+            if (_drag is null) return;
+            var f = At(e);
             _drag = null;
             ReleasePointerCapture(e.Pointer);
+            if (_length <= 0) { Draw(); return; }
             _position = f * _length;
             Draw();
             Seek?.Invoke(_position);
@@ -131,18 +154,18 @@ internal sealed class PlayerSeekBar : Grid
         }
         _knob.Visibility = _tip.Visibility = thick ? Visibility.Visible : Visibility.Collapsed;
         if (!thick) { _thumb.Visibility = Visibility.Collapsed; _shown = null; return; }
-        Canvas.SetLeft(_knob, played * width - 11);
-        Canvas.SetTop(_knob, 11);
+        Canvas.SetLeft(_knob, played * width - _knob.Width / 2);
+        Canvas.SetTop(_knob, (44 - _knob.Height) / 2);
         var over = _drag ?? _hover!.Value;
         _tipText.Text = EngineTrial.PlayerRules.Clock(over * _length);
         _tip.Measure(new Windows.Foundation.Size(120, 100));
         var top = 44 - 46 - _tip.DesiredSize.Height;
         Canvas.SetTop(_tip, top);
-        // Keep the frame and timestamp together to the left of the media panel
+        // Keep the frame and timestamp together to the left of either side panel
         // only when it reaches down into the preview. Seek still uses the full rail.
         var space = width;
-        var previewTop = top - 6 - _thumb.Height;
-        if (_thumb.Source is not null && IsLoaded && InfoPanel is { IsLoaded: true, Visibility: Visibility.Visible, ActualWidth: > 0 } panel &&
+        var previewTop = _thumb.Source is null ? top : top - 6 - _thumb.Height;
+        if (IsLoaded && InfoPanel is { IsLoaded: true, Visibility: Visibility.Visible, ActualWidth: > 0 } panel &&
             panel.XamlRoot == XamlRoot)
         {
             var bottomLeft = panel.TransformToVisual(this).TransformPoint(new Windows.Foundation.Point(0, panel.ActualHeight));
@@ -151,7 +174,7 @@ internal sealed class PlayerSeekBar : Grid
         if (_thumb.Source is null || space < _thumb.Width)
         {
             _thumb.Visibility = Visibility.Collapsed;
-            Canvas.SetLeft(_tip, Math.Clamp(over * width - 60, 0, Math.Max(0, width - 120)));
+            Canvas.SetLeft(_tip, Math.Clamp(over * width - 60, 0, Math.Max(0, space - 120)));
             return;
         }
         _thumb.Visibility = Visibility.Visible;

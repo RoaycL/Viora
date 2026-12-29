@@ -12,9 +12,8 @@ namespace Viora.WinUI.Mpv;
 
 /// <summary>
 /// libmpv's picture in a composition swap chain (for a SwapChainPanel): mpv draws
-/// with OpenGL ES through ANGLE into a Direct3D 11 texture on our own device, and
-/// each frame is copied into the swap chain and presented. The same route media_kit
-/// takes in the stable app. Everything GL and the device context live on one thread.
+/// with OpenGL ES through ANGLE on the swap chain's D3D11 device. All GL,
+/// immediate-context operations and presentation stay on the same thread.
 /// </summary>
 internal sealed unsafe class MpvRenderer : IDisposable
 {
@@ -26,19 +25,26 @@ internal sealed unsafe class MpvRenderer : IDisposable
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private GCHandle _self;
     private volatile bool _stop;
-    private int _wantWidth, _wantHeight;
-    private float _scaleX = 1, _scaleY = 1;
-    private int _width, _height;
+    private sealed record PanelSize(int Width, int Height, float ScaleX, float ScaleY);
+    private PanelSize _wanted;
+    private PanelSize? _applied;
     private ID3D11Texture2D? _target, _back;
-    private long _renderTicks, _finishTicks, _presentTicks, _sampleStart;
+    private ID3D11RenderTargetView? _backView;
+    public event Action<int>? RenderFailed;
+    private volatile string _path = "copy";
+    internal string PathName => _path;
+    private long _renderTicks, _submitTicks, _presentTicks, _sampleStart;
     private int _frames;
     private string? _timing;
     public string Device { get; } = "D3D11";
     public string? Timing => Volatile.Read(ref _timing);
     private IntPtr _display, _eglDevice, _config, _glContext, _surface, _render;
-    private delegate* unmanaged[Stdcall]<void> _glFinish;
-    private TaskCompletionSource<(uint Top, uint Bottom)?>? _probe;
-    private string? _probeFile;
+    private delegate* unmanaged[Stdcall]<void> _submit;
+    private sealed class FrameProbe(string? file) : TaskCompletionSource<(uint Top, uint Bottom)?>(TaskCreationOptions.RunContinuationsAsynchronously)
+    {
+        public string? File { get; } = file;
+    }
+    private FrameProbe? _probe;
 
     /// <summary>For the SwapChainPanel (ISwapChainPanelNative.SetSwapChain).</summary>
     public IDXGISwapChain1 SwapChain { get; }
@@ -52,8 +58,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
     public MpvRenderer(IntPtr mpv, int width, int height)
     {
         _mpv = mpv;
-        _wantWidth = Math.Max(16, width);
-        _wantHeight = Math.Max(16, height);
+        _wanted = new(Math.Clamp(width, 16, 8192), Math.Clamp(height, 16, 8192), 1, 1);
         FeatureLevel[] levels = [FeatureLevel.Level_11_1, FeatureLevel.Level_11_0, FeatureLevel.Level_10_1, FeatureLevel.Level_10_0];
         var flags = DeviceCreationFlags.BgraSupport;
         if (D3D11.D3D11CreateDevice(null, DriverType.Hardware, flags, levels, out var device, out _, out var context).Failure)
@@ -71,11 +76,11 @@ internal sealed unsafe class MpvRenderer : IDisposable
         using var factory = adapter.GetParent<IDXGIFactory2>();
         SwapChain = factory.CreateSwapChainForComposition(_device, new SwapChainDescription1
         {
-            Width = (uint)_wantWidth,
-            Height = (uint)_wantHeight,
+            Width = (uint)_wanted.Width,
+            Height = (uint)_wanted.Height,
             Format = Format.B8G8R8A8_UNorm,
             SampleDescription = new SampleDescription(1, 0),
-            BufferUsage = Usage.RenderTargetOutput,
+            BufferUsage = Usage.RenderTargetOutput | Usage.ShaderInput,
             BufferCount = 2,
             Scaling = Scaling.Stretch,
             SwapEffect = SwapEffect.FlipSequential,
@@ -90,21 +95,27 @@ internal sealed unsafe class MpvRenderer : IDisposable
     /// <summary>The panel's size in physical pixels; applied before the next frame.</summary>
     public void Resize(int width, int height, float scaleX = 1, float scaleY = 1)
     {
-        Volatile.Write(ref _scaleX, scaleX > 0 ? scaleX : 1);
-        Volatile.Write(ref _scaleY, scaleY > 0 ? scaleY : 1);
-        Volatile.Write(ref _wantWidth, Math.Clamp(width, 16, 8192));
-        Volatile.Write(ref _wantHeight, Math.Clamp(height, 16, 8192));
-        _wake.Set();
+        var size = new PanelSize(Math.Clamp(width, 16, 8192), Math.Clamp(height, 16, 8192),
+            scaleX > 0 ? scaleX : 1, scaleY > 0 ? scaleY : 1);
+        lock (_wake)
+        {
+            if (_stop || size == _wanted) return;
+            Volatile.Write(ref _wanted, size);
+            _wake.Set();
+        }
     }
 
-    /// <summary>The colour near the top and the bottom of the last frame (0xAARRGGBB), read back from the texture.</summary>
+    /// <summary>Read before Present rotates the buffers. A newer request supersedes a pending one.</summary>
     public Task<(uint Top, uint Bottom)?> Probe(string? saveBmp = null)
     {
-        _probeFile = saveBmp;
-        var probe = new TaskCompletionSource<(uint, uint)?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        Volatile.Write(ref _probe, probe);
-        _wake.Set();
-        return probe.Task;
+        lock (_wake)
+        {
+            if (_stop || Ready.IsFaulted) return Task.FromResult<(uint, uint)?>(null);
+            var probe = new FrameProbe(saveBmp);
+            Interlocked.Exchange(ref _probe, probe)?.TrySetResult(null);
+            _wake.Set();
+            return probe.Task;
+        }
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
@@ -126,32 +137,45 @@ internal sealed unsafe class MpvRenderer : IDisposable
             MpvTrace.Write($"renderer failed: {e.Message}");
             StopGl();
             _ready.TrySetException(e);
+            Interlocked.Exchange(ref _probe, null)?.TrySetResult(null);
             return;
         }
-        bool first = true;
+        bool first = true, reported = false;
         while (!_stop)
         {
             _wake.WaitOne(500);
             if (_stop) break;
+            var probe = Interlocked.Exchange(ref _probe, null);
             try
             {
                 bool resized = EnsureSize();
                 var flags = MpvNative.RenderContextUpdate(_render);
-                if ((flags & MpvNative.RenderUpdateFrame) != 0 || resized || first)
+                if ((flags & MpvNative.RenderUpdateFrame) != 0 || resized || first || probe != null)
                 {
-                    first = false;
-                    Draw();
-                }
-                if (Interlocked.Exchange(ref _probe, null) is { } probe)
-                {
-                    try { probe.TrySetResult(ReadBack()); }
-                    catch { probe.TrySetResult(null); throw; }
+                    Draw(probe);
+                    first = reported = false;
                 }
             }
             catch (Exception e)
             {
-                MpvTrace.Write($"render: {e.GetType().Name} 0x{e.HResult:X8} {e.Message}");
-                Interlocked.Exchange(ref _probe, null)?.TrySetResult(null);
+                probe?.TrySetResult(null);
+                if (probe != null)
+                {
+                    MpvTrace.Write($"readback failed: {e.GetType().Name} 0x{e.HResult:X8}");
+                    continue;
+                }
+                if (reported) continue;
+                MpvTrace.Write($"render path={_path}: {e.GetType().Name} 0x{e.HResult:X8}");
+                if (_path == "direct")
+                {
+                    // Retry this frame once on a private surface, including while paused.
+                    _path = "copy";
+                    _applied = null;
+                    _wake.Set();
+                    continue;
+                }
+                reported = true;
+                RenderFailed?.Invoke(e.HResult);
             }
         }
         StopGl();
@@ -186,9 +210,20 @@ internal sealed unsafe class MpvRenderer : IDisposable
         }
         if (_glContext == IntPtr.Zero) throw new InvalidOperationException($"eglCreateContext 0x{AngleNative.GetError():X}");
         MpvTrace.Write("egl context");
+        // ANGLE and DXGI share one D3D11 immediate context. Submit commands in
+        // order without waiting for the GPU to finish the frame on the CPU.
+        var requested = Environment.GetEnvironmentVariable("VIORA_MPV_PRESENT");
+        if (requested != "finish")
+            _submit = (delegate* unmanaged[Stdcall]<void>)AngleNative.GetProcAddress("glFlush");
+        if (_submit == null)
+        {
+            _submit = (delegate* unmanaged[Stdcall]<void>)AngleNative.GetProcAddress("glFinish");
+            if (_submit == null) throw new InvalidOperationException("ANGLE has no GL submission function");
+            _path = "finish";
+        }
+        else if (requested != "copy") _path = "direct";
         EnsureSize();
-        MpvTrace.Write($"pbuffer {_width}x{_height}");
-        _glFinish = (delegate* unmanaged[Stdcall]<void>)AngleNative.GetProcAddress("glFinish");
+        MpvTrace.Write($"pbuffer {_applied!.Width}x{_applied.Height} path={_path}");
 
         var init = new MpvNative.OpenGlInitParams
         {
@@ -217,55 +252,82 @@ internal sealed unsafe class MpvRenderer : IDisposable
             (IntPtr)(delegate* unmanaged[Cdecl]<IntPtr, void>)&OnUpdate, GCHandle.ToIntPtr(_self));
     }
 
-    /// <summary>A new texture, pbuffer and swap-chain size when the panel changed size.</summary>
-    private bool EnsureSize()
+    private void ReleaseSurface()
     {
-        int w = Volatile.Read(ref _wantWidth), h = Volatile.Read(ref _wantHeight);
-        if (w == _width && h == _height && _back is not null) return false;
+        if (_surface != IntPtr.Zero)
+        {
+            if (!AngleNative.MakeCurrent(_display, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero) ||
+                !AngleNative.DestroySurface(_display, _surface))
+                throw new InvalidOperationException($"egl release surface 0x{AngleNative.GetError():X}");
+            _surface = IntPtr.Zero;
+        }
+        if (_backView != null) _context.OMSetRenderTargets(0, [], null);
+        _backView?.Dispose();
+        _backView = null;
         _back?.Dispose();
         _back = null;
-        AngleNative.MakeCurrent(_display, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
-        if (_surface != IntPtr.Zero) AngleNative.DestroySurface(_display, _surface);
-        _surface = IntPtr.Zero;
         _target?.Dispose();
-        _target = _device.CreateTexture2D(new Texture2DDescription
+        _target = null;
+    }
+
+    private bool Attach(ID3D11Texture2D texture, int w, int h)
+    {
+        int* attribs = stackalloc int[] { AngleNative.Width, w, AngleNative.Height, h, AngleNative.None };
+        _surface = AngleNative.CreatePbufferFromClientBuffer(_display, AngleNative.D3DTextureAngle, texture.NativePointer, _config, attribs);
+        if (_surface == IntPtr.Zero) return false;
+        if (AngleNative.MakeCurrent(_display, _surface, _surface, _glContext)) return true;
+        AngleNative.DestroySurface(_display, _surface);
+        _surface = IntPtr.Zero;
+        return false;
+    }
+
+    private bool EnsureSize()
+    {
+        var size = Volatile.Read(ref _wanted);
+        if (size == _applied) return false;
+        var (w, h, sx, sy) = size;
+        if (_applied?.Width != w || _applied.Height != h)
         {
-            Width = (uint)w,
-            Height = (uint)h,
-            MipLevels = 1,
-            ArraySize = 1,
-            Format = Format.B8G8R8A8_UNorm,
-            SampleDescription = new SampleDescription(1, 0),
-            Usage = ResourceUsage.Default,
-            BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource,
-        });
-        int* surfaceAttribs = stackalloc int[] { AngleNative.Width, w, AngleNative.Height, h, AngleNative.None };
-        _surface = AngleNative.CreatePbufferFromClientBuffer(_display, AngleNative.D3DTextureAngle, _target.NativePointer, _config, surfaceAttribs);
-        if (_surface == IntPtr.Zero) throw new InvalidOperationException($"eglCreatePbufferFromClientBuffer 0x{AngleNative.GetError():X}");
-        if (!AngleNative.MakeCurrent(_display, _surface, _surface, _glContext))
-            throw new InvalidOperationException($"eglMakeCurrent 0x{AngleNative.GetError():X}");
-        SwapChain.ResizeBuffers(2, (uint)w, (uint)h, Format.B8G8R8A8_UNorm, SwapChainFlags.None).CheckError();
-        // The buffers are in physical pixels; the panel lays out in its own units.
+            _applied = null;
+            ReleaseSurface();
+            SwapChain.ResizeBuffers(2, (uint)w, (uint)h, Format.B8G8R8A8_UNorm, SwapChainFlags.None).CheckError();
+            _back = SwapChain.GetBuffer<ID3D11Texture2D>(0);
+            if (_path == "direct")
+            {
+                if (Attach(_back, w, h)) _backView = _device.CreateRenderTargetView(_back);
+                else
+                {
+                    MpvTrace.Write($"ANGLE rejected swap buffer 0x{AngleNative.GetError():X}; using texture copy");
+                    _path = "copy";
+                }
+            }
+            if (_path != "direct")
+            {
+                _target = _device.CreateTexture2D(new Texture2DDescription
+                {
+                    Width = (uint)w, Height = (uint)h, MipLevels = 1, ArraySize = 1,
+                    Format = Format.B8G8R8A8_UNorm, SampleDescription = new SampleDescription(1, 0),
+                    Usage = ResourceUsage.Default, BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource,
+                });
+                if (!Attach(_target, w, h)) throw new InvalidOperationException($"egl texture 0x{AngleNative.GetError():X}");
+            }
+        }
         using (var scaled = SwapChain.QueryInterfaceOrNull<IDXGISwapChain2>())
         {
             if (scaled is not null)
-                scaled.MatrixTransform = System.Numerics.Matrix3x2.CreateScale(1 / Volatile.Read(ref _scaleX), 1 / Volatile.Read(ref _scaleY));
+                scaled.MatrixTransform = System.Numerics.Matrix3x2.CreateScale(1 / sx, 1 / sy);
         }
-        _width = w;
-        _height = h;
-        // D3D11 keeps logical buffer 0 valid until ResizeBuffers. Avoid a
-        // GetBuffer, COM wrapper and Release on every single presentation.
-        _back = SwapChain.GetBuffer<ID3D11Texture2D>(0);
+        _applied = size;
         _sampleStart = Stopwatch.GetTimestamp();
         _frames = 0;
-        _renderTicks = _finishTicks = _presentTicks = 0;
+        _renderTicks = _submitTicks = _presentTicks = 0;
         Volatile.Write(ref _timing, null);
         return true;
     }
 
-    private void Draw()
+    private void Draw(FrameProbe? probe)
     {
-        var fbo = new MpvNative.OpenGlFbo { Fbo = 0, W = _width, H = _height };
+        var fbo = new MpvNative.OpenGlFbo { Fbo = 0, W = _applied!.Width, H = _applied.Height };
         int flip = FlipY ? 1 : 0;
         var parameters = stackalloc MpvNative.RenderParam[]
         {
@@ -277,41 +339,50 @@ internal sealed unsafe class MpvRenderer : IDisposable
         var result = MpvNative.RenderContextRender(_render, parameters);
         if (result < 0) throw new InvalidOperationException(MpvNative.Error(result));
         var rendered = Stopwatch.GetTimestamp();
-        if (_glFinish != null) _glFinish();
-        var finished = Stopwatch.GetTimestamp();
-        _context.CopyResource(_back!, _target!);
+        _submit();
+        if (_target is not null) _context.CopyResource(_back!, _target);
+        var submitted = Stopwatch.GetTimestamp();
+        var sample = probe != null ? ReadBack(probe.File, fbo.W, fbo.H) : null;
         SwapChain.Present(1, PresentFlags.None).CheckError();
+        // DXGI unbinds buffer 0 after a flip. Restore the view expected by
+        // ANGLE's cached framebuffer state, including on paused redraws.
+        if (_backView != null) _context.OMSetRenderTargets(_backView, null);
         MpvNative.RenderContextReportSwap(_render);
+        if (probe != null)
+        {
+            probe.TrySetResult(sample);
+            return; // Diagnostic readback forces a stall. Exclude it from normal timings.
+        }
         // Wall time includes mpv pacing and vsync. These aren't GPU execution
         // times or source fps. Publish once per interval, off the UI thread.
         var now = Stopwatch.GetTimestamp();
         _renderTicks += rendered - start;
-        _finishTicks += finished - rendered;
-        _presentTicks += now - finished;
+        _submitTicks += submitted - rendered;
+        _presentTicks += now - submitted;
         _frames++;
         if (now - _sampleStart < Stopwatch.Frequency * 2) return;
         var ms = 1000.0 / Stopwatch.Frequency / _frames;
-        Volatile.Write(ref _timing, $"{_renderTicks * ms:0.0} / {_finishTicks * ms:0.0} / {_presentTicks * ms:0.0} ms");
+        Volatile.Write(ref _timing, $"{_renderTicks * ms:0.0} / {_submitTicks * ms:0.0} / {_presentTicks * ms:0.0} ms");
         _sampleStart = now;
         _frames = 0;
-        _renderTicks = _finishTicks = _presentTicks = 0;
+        _renderTicks = _submitTicks = _presentTicks = 0;
     }
 
-    private (uint, uint)? ReadBack()
+    private (uint, uint)? ReadBack(string? file, int w, int h)
     {
-        if (_target is null) return null;
-        var desc = _target.Description;
+        var desc = _back!.Description;
+        desc.MiscFlags = ResourceOptionFlags.None;
         desc.Usage = ResourceUsage.Staging;
         desc.BindFlags = BindFlags.None;
         desc.CPUAccessFlags = CpuAccessFlags.Read;
         using var staging = _device.CreateTexture2D(desc);
-        _context.CopyResource(staging, _target);
+        _context.CopyResource(staging, _back);
         var map = _context.Map(staging, 0, MapMode.Read);
         try
         {
-            uint At(int y) => *(uint*)((byte*)map.DataPointer + (long)y * map.RowPitch + (_width / 2) * 4);
-            if (Interlocked.Exchange(ref _probeFile, null) is { } file) SaveBmp(file, (byte*)map.DataPointer, (int)map.RowPitch);
-            return (At(Math.Min(_height - 1, _height / 8)), At(_height - 1 - _height / 8));
+            uint At(int y) => *(uint*)((byte*)map.DataPointer + (long)y * map.RowPitch + (w / 2) * 4);
+            if (file != null) SaveBmp(file, (byte*)map.DataPointer, (int)map.RowPitch, w, h);
+            return (At(h / 8), At(h - 1 - h / 8));
         }
         finally
         {
@@ -320,9 +391,9 @@ internal sealed unsafe class MpvRenderer : IDisposable
     }
 
     /// <summary>The frame as a top-down 32-bit BMP (debug shots: shows what the texture really holds).</summary>
-    private void SaveBmp(string path, byte* data, int pitch)
+    private static void SaveBmp(string path, byte* data, int pitch, int w, int h)
     {
-        int w = _width, h = _height, row = w * 4;
+        int row = w * 4;
         using var f = System.IO.File.Create(path);
         using var b = new System.IO.BinaryWriter(f);
         b.Write((ushort)0x4D42); b.Write(54 + row * h); b.Write(0); b.Write(54);
@@ -347,6 +418,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
             AngleNative.Terminate(_display);
         }
         if (_eglDevice != IntPtr.Zero) AngleNative.ReleaseDeviceANGLE(_eglDevice);
+        _backView?.Dispose();
         _back?.Dispose();
         _target?.Dispose();
     }
@@ -354,9 +426,12 @@ internal sealed unsafe class MpvRenderer : IDisposable
     /// <summary>Frees mpv's renderer (must happen before mpv itself is destroyed).</summary>
     public void Dispose()
     {
-        if (_stop) return;
-        _stop = true;
-        _wake.Set();
+        lock (_wake)
+        {
+            if (_stop) return;
+            _stop = true;
+            _wake.Set();
+        }
         // The page closes us off the UI thread. A slow driver must never
         // leave a render callback using a freed GCHandle or an invalid device.
         if (Thread.CurrentThread != _thread) _thread.Join();

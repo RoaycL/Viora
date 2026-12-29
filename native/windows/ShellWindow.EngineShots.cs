@@ -406,7 +406,7 @@ internal sealed partial class ShellWindow
                                 mpv.ShotShowChrome();
                                 await Shot("5b-player", 1, mpv);
                                 Note($"player state: {mpv.ShotState}");
-                                foreach (var view in new[] { "more", "subtitles", "sources", "info", "seek", "slider", "subtitle-position" })
+                                foreach (var view in new[] { "more", "picture", "subtitles", "sources", "info", "seek", "slider", "subtitle-position" })
                                 {
                                     mpv.ShotOpen(view);
                                     await Shot($"5b-player-{view}", 2, mpv);
@@ -421,6 +421,8 @@ internal sealed partial class ShellWindow
                                     await Task.Delay(500);
                                     mpv.ShotOpen("subtitles");
                                     await Shot("5b-player-narrow-subtitles", 1, mpv);
+                                    mpv.ShotOpen("sources");
+                                    await Shot("5b-player-narrow-sources", 1, mpv);
                                     mpv.ShotOpen("info");
                                     await Shot("5b-player-narrow-info", 1, mpv);
                                 }

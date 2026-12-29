@@ -1,6 +1,8 @@
 //! Emby / Jellyfin client. Same requests and identity rules as the stable
 //! app (lib/data/emby/emby_client.dart, lib/data/net/request_composer.dart);
 //! paging completeness comes from `viora_core::catalog`.
+mod trailers;
+
 use crate::previews::{self, Bif, Previews, Tiles};
 use crate::segments::{ServerChapter, ServerMarkers, ServerMediaSegment};
 use std::collections::HashSet;

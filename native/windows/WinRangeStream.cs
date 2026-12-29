@@ -1,4 +1,4 @@
-#if DEBUG
+#if DEBUG || VIORA_ENGINE
 using System;
 using System.IO;
 using System.Runtime.InteropServices.WindowsRuntime;

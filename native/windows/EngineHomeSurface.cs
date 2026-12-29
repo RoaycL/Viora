@@ -12,6 +12,7 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
 using Viora.WinUI.Mpv;
 using Windows.Foundation;
+using PlaybackRequest = uniffi.viora_engine.PlaybackRequest;
 using VirtualKey = Windows.System.VirtualKey;
 
 namespace Viora.WinUI;
@@ -28,6 +29,7 @@ internal sealed record HomeFeature(string Key, string Title, string Badge, strin
     public Action? Play { get; init; }
     public Func<Task<MediaArt?>>? Backdrop { get; init; }
     public Func<Task<DecodedArt?>>? Logo { get; init; }
+    public (string Server, string Item)? TrailerMovie { get; init; }
 }
 
 /// <summary>
@@ -47,11 +49,16 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     private readonly string[] _order;
     private readonly Dictionary<string, Grid> _places = [];
     private readonly Dictionary<string, string> _filled = [];
+    internal IReadOnlyDictionary<string, string> Quality { private get; set; } = new Dictionary<string, string>();
+    private Border? _heroQuality;
     private readonly string _wide;
     private IReadOnlyList<HomeFeature> _features = [];
     private bool _reserved, _featured;
     private double _width, _height;
     private readonly Grid _hero = new();
+    private readonly Border _video = new() { IsHitTestVisible = false };
+    private HomeTrailerPlayer? _trailer;
+    internal Func<string, string, Task<PlaybackRequest?>>? TrailerRequest { private get; set; }
     private readonly Button _heroHit;
     private readonly StackPanel _info = new() { HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Bottom, IsHitTestVisible = false };
     private DecodedArt? _logoArt;
@@ -87,6 +94,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         Column.Children.Add(End());
         Under(Glow(.75, .30, .72, 0xFF3A4766));
         Under(Glow(.18, .85, .75, 0xFF1A2233));
+        OverBackdrop(_video);
         _heroHit = Bare("");
         _heroHit.HorizontalAlignment = HorizontalAlignment.Stretch;
         _heroHit.VerticalAlignment = VerticalAlignment.Stretch;
@@ -100,12 +108,22 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         _hero.Children.Add(_info);
         _hero.Children.Add(_play);
         _hero.Children.Add(_dots);
-        _hero.PointerEntered += (_, _) => { _hovered = true; Arm(); };
-        _hero.PointerExited += (_, _) => { _hovered = false; Arm(); };
+        _hero.PointerEntered += (_, e) =>
+        {
+            _hovered = true;
+            Arm();
+            if (!e.IsGenerated && !_preview && _shown is { } feature) _ = CueTrailer(feature);
+        };
+        _hero.PointerExited += (_, _) => { _hovered = false; StopTrailer(); Arm(); };
         foreach (var target in new[] { _heroHit, _play })
         {
-            target.GotFocus += (_, _) => { if (_preview) BackToFeatures(); Arm(); };
-            target.LostFocus += (_, _) => Arm();
+            target.GotFocus += (_, _) =>
+            {
+                if (_preview) BackToFeatures();
+                Arm();
+                if (target.FocusState == FocusState.Keyboard && _wanted is { } feature) _ = CueTrailer(feature);
+            };
+            target.LostFocus += (_, _) => { StopTrailer(); Arm(); };
         }
 
         var queue = DispatcherQueue;
@@ -142,6 +160,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
 
     private void PauseFeature()
     {
+        StopTrailer();
         _rotate.Stop();
         _settle.Stop();
         _rest.Stop();
@@ -296,11 +315,74 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         if (_filled.GetValueOrDefault(id) != drawn)
         {
             var line = Cards(id, row);
+            if (TrailerRequest is not null && line.Scroll is { } rowScroll)
+                rowScroll.ViewChanged += (_, _) => StopTrailer();
+            for (var i = 0; i < line.Stops.Count; i++)
+            {
+                var (key, target) = line.Stops[i];
+                if (Quality.TryGetValue(key, out var label)) CardQuality(target, label);
+                if (TrailerRequest is null || row.Cards[i].Feature is not { TrailerMovie: not null } feature) continue;
+                target.GotFocus += (_, _) =>
+                {
+                    if (target.FocusState is FocusState.Keyboard or FocusState.Pointer) _ = CueTrailer(feature);
+                };
+                target.LostFocus += (_, _) => StopTrailer();
+                // The play shortcut floats over the poster; both belong to one hover target.
+                if (target.Parent is FrameworkElement frame)
+                {
+                    // Returning to a poster that still owns pointer focus does not raise GotFocus.
+                    frame.PointerEntered += (_, e) =>
+                    {
+                        if (!e.IsGenerated && target.FocusState == FocusState.Pointer) _ = CueTrailer(feature);
+                    };
+                    frame.PointerExited += (_, _) => { if (target.FocusState == FocusState.Pointer) StopTrailer(); };
+                }
+            }
             _headings[id] = (TextBlock)((StackPanel)line.View).Children[0];
             Fill(id, line, drawn);
         }
         _headings[id].Text = row.Title;
         _counts[id] = $"{row.Title} {row.Cards.Count}";
+    }
+
+    // Patch just the chip. Rebuilding a row here would discard the current
+    // pointer/focus target, reset its images and start another preload.
+    internal void QualityChanged(string key)
+    {
+        var label = Quality.GetValueOrDefault(key);
+        foreach (var row in CardRows)
+            foreach (var (id, target) in row.Stops)
+                if (id == key) CardQuality(target, label);
+        if (_shown?.Key == key && _heroQuality is { } badge) SetQuality(badge, label);
+    }
+
+    private static void CardQuality(Control target, string? label)
+    {
+        if (target is not Button { Content: Grid picture }) return;
+        var badge = picture.Children.OfType<Border>().FirstOrDefault(b => b.Tag is "HomeQuality");
+        if (badge is null)
+        {
+            if (label is null) return;
+            badge = QualityBadge();
+            badge.HorizontalAlignment = HorizontalAlignment.Left;
+            badge.VerticalAlignment = VerticalAlignment.Top;
+            badge.Margin = new Thickness(12, 12, 0, 0);
+            picture.Children.Add(badge);
+        }
+        SetQuality(badge, label);
+    }
+
+    private static Border QualityBadge() => new()
+    {
+        Tag = "HomeQuality", IsHitTestVisible = false, Child = PlayerUi.Text(16, bold: true),
+        Background = PlayerUi.Brush(0xCC101216), CornerRadius = new CornerRadius(6),
+        Padding = new Thickness(10, 4, 10, 4), VerticalAlignment = VerticalAlignment.Center,
+    };
+
+    private static void SetQuality(Border badge, string? label)
+    {
+        ((TextBlock)badge.Child).Text = label ?? "";
+        badge.Visibility = label is null ? Visibility.Collapsed : Visibility.Visible;
     }
 
     /// <summary>A row on its way: the places of its cards, breathing.</summary>
@@ -432,10 +514,15 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     /// <summary>For the CI pictures: which title is up and how many take turns.</summary>
     public string Describe => $"{_features.Count} at the top, showing {_index + 1}{(_preview ? " (a card's)" : "")}, play {_play.Visibility == Visibility.Visible}, logo {_info.Children.OfType<Image>().Any()}; rows {string.Join(", ", _order.Where(_counts.ContainsKey).Select(id => _counts[id]))}";
 
-    protected override void Scrolled() => Arm();
+    protected override void Scrolled()
+    {
+        StopTrailer();
+        Arm();
+    }
 
     protected override void Used(MediaCard card)
     {
+        StopTrailer();
         _rest.Stop();
         _resting = card.Rest;
         if (_resting is not null) _rest.Start();
@@ -444,6 +531,24 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         ShowDots();
         Want(feature);
         Feature();
+    }
+
+    // Only focus or direct hover arms a preview. Neither rotation nor a late image may arm one.
+    private async Task CueTrailer(HomeFeature feature)
+    {
+        if (_trailer is not null || TrailerRequest is not { } resolve || feature.TrailerMovie is not { } movie ||
+            _covered || !IsLoaded || Visibility != Visibility.Visible || Scroll.VerticalOffset >= _places[Top].Height) return;
+        var trailer = _trailer = new HomeTrailerPlayer(_video);
+        await trailer.Play(() => ReferenceEquals(_shown, feature) && ReferenceEquals(_wanted, feature) &&
+            XamlRoot is { IsHostVisible: true } ? resolve(movie.Server, movie.Item) : Task.FromResult<PlaybackRequest?>(null));
+        if (ReferenceEquals(trailer, _trailer)) _trailer = null;
+    }
+
+    internal void StopTrailer()
+    {
+        var trailer = _trailer;
+        _trailer = null;
+        trailer?.Dispose();
     }
 
     protected override void Fit(double width, double height)
@@ -466,6 +571,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     {
         if (_covered == covered) return;
         _covered = covered;
+        if (covered) StopTrailer();
         Arm();
     }
 
@@ -497,6 +603,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     private void Want(HomeFeature feature)
     {
         if (ReferenceEquals(feature, _wanted)) return;
+        StopTrailer();
         if (_shown is null)
         {
             _ = Present(feature);
@@ -512,6 +619,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     /// <summary>Switch title and backdrop together. A slow image can fill its own place later.</summary>
     private async Task Present(HomeFeature feature)
     {
+        if (!ReferenceEquals(feature, _wanted)) StopTrailer();
         _settle.Stop();
         if (!IsLoaded || Visibility != Visibility.Visible)
         {
@@ -569,13 +677,15 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         var kind = PlayerUi.Text(20, color: 0xB8FFFFFF);
         kind.Text = f.Kind;
         kind.CharacterSpacing = 100;
+        var quality = _heroQuality = QualityBadge();
+        SetQuality(quality, Quality.GetValueOrDefault(f.Key));
         _info.Children.Add(new StackPanel
         {
             Orientation = Orientation.Horizontal, Spacing = 12,
             Children =
             {
                 new Border { Background = PlayerUi.Brush(0x24FFFFFF), CornerRadius = new CornerRadius(6), Padding = new Thickness(12, 4, 12, 4), Child = badge },
-                kind,
+                quality, kind,
             },
         });
 

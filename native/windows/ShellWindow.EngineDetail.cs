@@ -441,6 +441,7 @@ internal sealed partial class ShellWindow
                 if (!visible.Add(key) || _asked.ContainsKey(key)) return;
                 // A → B → A can have two requests for the same copy in flight.
                 var ticket = _asked[key] = new object();
+                var homeOwner = _shell._homeKept;
                 bool Current() => _open && ReferenceEquals(ticket, _asked.GetValueOrDefault(key));
                 _ = Run(async () =>
                 {
@@ -451,6 +452,7 @@ internal sealed partial class ShellWindow
                         var fresh = item.Kind == ItemKind.Movie && server != _home?.ServerId ? await Engine.Item(server, item.Id) : item;
                         if (!Current()) return;
                         found = await Engine.SourcesOf(server, fresh);
+                        if (Current()) _shell.HomeQuality(homeOwner, server, fresh, found.Select(o => o.Source));
                     }
                     finally
                     {

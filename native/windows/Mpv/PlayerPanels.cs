@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -12,16 +13,12 @@ using Windows.System;
 
 namespace Viora.WinUI.Mpv;
 
-/// <summary>
-/// The two panels that take the button row's place (stable SourcesPanel and EpisodesPanel): a
-/// line with the groups or seasons, then cards side by side. ← → pick a card, ↑ ↓ change the
-/// group, Enter plays it.
-/// </summary>
+/// <summary>Arrows along the card list move the selection. The other axis changes groups.</summary>
 internal abstract class PlayerPanel : Grid
 {
-    private readonly StackPanel _head = new() { Orientation = Orientation.Horizontal };
-    private readonly StackPanel _cards = new() { Orientation = Orientation.Horizontal, Spacing = 20 };
-    private readonly ScrollViewer _scroll;
+    protected readonly StackPanel Header = new() { Orientation = Orientation.Horizontal };
+    private readonly StackPanel _cards = new();
+    protected readonly ScrollViewer CardList;
     private readonly List<(FrameworkElement View, Action<bool> Paint, Action Pick)> _items = [];
     private int _selected = -1;
     private Windows.Foundation.Point? _lastPointer;
@@ -36,54 +33,64 @@ internal abstract class PlayerPanel : Grid
         VerticalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
     };
 
-    protected PlayerPanel(double height, double cardsHeight)
+    private bool Vertical => _cards.Orientation == Orientation.Vertical;
+
+    protected PlayerPanel(Orientation direction)
     {
-        Height = height;
-        var header = Horizontal(_head);
-        header.VerticalAlignment = VerticalAlignment.Top;
-        Children.Add(header);
-        _scroll = Horizontal(_cards);
-        _scroll.Height = cardsHeight;
-        _scroll.VerticalAlignment = VerticalAlignment.Bottom;
-        _scroll.Loaded += (_, _) => CenterSelection();
-        Children.Add(_scroll);
-        // The page's click-to-pause must not see clicks between the cards.
+        _cards.Orientation = direction;
+        _cards.Spacing = Vertical ? 10 : 20;
+        CardList = Vertical ? new ScrollViewer
+        {
+            Content = _cards, IsTabStop = false, VerticalScrollMode = ScrollMode.Enabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollMode = ScrollMode.Disabled,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+        } : Horizontal(_cards);
+        CardList.Loaded += (_, _) => CenterSelection();
         Tapped += (_, e) => e.Handled = true;
+        DoubleTapped += (_, e) => e.Handled = true;
     }
 
-    protected void Head(string title, IEnumerable<(string Label, bool Selected, Action Pick)> groups, string? note = null, bool failed = false)
+    protected PlayerPanel(double height, double cardsHeight) : this(Orientation.Horizontal)
     {
-        _head.Children.Clear();
+        Height = height;
+        var header = Horizontal(Header);
+        header.VerticalAlignment = VerticalAlignment.Top;
+        Children.Add(header);
+        CardList.Height = cardsHeight;
+        CardList.VerticalAlignment = VerticalAlignment.Bottom;
+        Children.Add(CardList);
+    }
+
+    protected void Head(string title, IEnumerable<(string Label, bool Selected, Action Pick)> groups)
+    {
+        Header.Children.Clear();
         var text = PlayerUi.Text(22, bold: true);
         text.Text = title;
-        _head.Children.Add(text);
+        Header.Children.Add(text);
         foreach (var (label, selected, pick) in groups)
         {
             var button = PlayerUi.TextButton(PlayerUi.ButtonLabel(label), pick, selected);
             if (selected) button.Loaded += static (sender, _) =>
                 ((Button)sender).StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
-            _head.Children.Add(button);
+            Header.Children.Add(button);
         }
-        if (note is null) return;
-        var small = PlayerUi.Text(18, color: failed ? 0xFFFF6B6B : PlayerUi.TextTertiary);
-        small.Text = note;
-        small.Margin = new Thickness(20, 0, 0, 0);
-        _head.Children.Add(small);
     }
 
     protected void Cards(IReadOnlyList<(FrameworkElement View, Action<bool> Paint, Action Pick)> cards, int entry, bool appended = false)
     {
-        // Other servers only append sources to this group. Keep the user's card and scroll position.
-        var keep = appended && _selected >= 0 && _selected < cards.Count;
-        if (!keep) _selected = entry >= 0 && entry < cards.Count ? entry : -1;
-        _hover = false;
-        _cards.Children.Clear();
-        _items.Clear();
-        _items.AddRange(cards);
-        for (int i = 0; i < cards.Count; i++)
+        // Late results append only. Do not recreate earlier cards or lose their scroll position.
+        var keep = appended && _items.Count > 0;
+        if (!keep)
         {
-            var index = i;
-            var (view, paint, pick) = cards[i];
+            _selected = entry >= 0 && entry < cards.Count ? entry : -1;
+            _hover = false;
+            _cards.Children.Clear();
+            _items.Clear();
+        }
+        foreach (var (view, paint, pick) in cards)
+        {
+            var index = _items.Count;
+            _items.Add((view, paint, pick));
             paint(index == _selected);
             // Scrolling with the keyboard can move cards under a stationary pointer.
             view.PointerMoved += (_, e) =>
@@ -98,23 +105,28 @@ internal abstract class PlayerPanel : Grid
             {
                 if (!_hover || _selected != index) return;
                 _hover = false;
-                paint(false); // Remember the card for the next arrow key.
+                if (!Vertical) paint(false); // A source stays selected for Enter.
             };
             view.Tapped += (_, e) => { e.Handled = true; pick(); };
             _cards.Children.Add(view);
         }
-        if (!keep && _scroll.IsLoaded) CenterSelection();
+        if (!keep && CardList.IsLoaded) CenterSelection();
     }
 
     // The initial season may already have been replaced by the time Loaded runs.
     // Don't keep a reference to the first set of cards or its episode artwork.
     private void CenterSelection()
     {
-        _scroll.UpdateLayout();
+        CardList.UpdateLayout();
         if (_selected < 0 || _selected >= _items.Count) return;
+        if (Vertical)
+        {
+            _items[_selected].View.StartBringIntoView(new BringIntoViewOptions { VerticalAlignmentRatio = 0.5, AnimationDesired = false });
+            return;
+        }
         var width = _items[_selected].View.Width;
-        var offset = _selected * (width + _cards.Spacing) - (_scroll.ViewportWidth - width) / 2;
-        _scroll.ChangeView(Math.Max(0, offset), null, null, true);
+        var offset = _selected * (width + _cards.Spacing) - (CardList.ViewportWidth - width) / 2;
+        CardList.ChangeView(Math.Max(0, offset), null, null, true);
     }
 
     private void Select(int index, bool hover = false)
@@ -124,7 +136,9 @@ internal abstract class PlayerPanel : Grid
         _selected = index;
         _hover = hover;
         _items[index].Paint(true);
-        if (!hover) _items[index].View.StartBringIntoView(new BringIntoViewOptions { HorizontalAlignmentRatio = 0.5 });
+        if (!hover) _items[index].View.StartBringIntoView(Vertical
+            ? new BringIntoViewOptions { VerticalAlignmentRatio = 0.5 }
+            : new BringIntoViewOptions { HorizontalAlignmentRatio = 0.5 });
     }
 
     /// <summary>The next group (season, resolution) in this direction.</summary>
@@ -132,17 +146,16 @@ internal abstract class PlayerPanel : Grid
 
     public bool Key(VirtualKey key, bool repeat)
     {
-        switch (key)
+        if (key == VirtualKey.Enter)
         {
-            case VirtualKey.Left: if (_selected >= 0) Select(Math.Max(0, _selected - 1)); return true;
-            case VirtualKey.Right: if (_selected >= 0) Select(Math.Min(_items.Count - 1, _selected + 1)); return true;
-            case VirtualKey.Up: NextGroup(-1); return true;
-            case VirtualKey.Down: NextGroup(1); return true;
-            case VirtualKey.Enter:
-                if (!repeat && _selected >= 0) _items[_selected].Pick();
-                return true; // Even an empty or loading panel owns Enter.
-            default: return false;
+            if (!repeat && _selected >= 0) _items[_selected].Pick();
+            return true; // Even an empty or loading panel owns Enter.
         }
+        if (key is not (VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down)) return false;
+        var way = key is VirtualKey.Left or VirtualKey.Up ? -1 : 1;
+        if (Vertical != (key is VirtualKey.Up or VirtualKey.Down)) NextGroup(way);
+        else if (_selected >= 0) Select(Math.Clamp(_selected + way, 0, _items.Count - 1));
+        return true;
     }
 }
 
@@ -154,31 +167,78 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
     private readonly long _position;
     private readonly long? _runtime;
     private readonly Action<PlayerSource> _pick;
-    private IReadOnlyList<PlayerSource> _options;
-    private string? _group;
-    private string? _note;
-    private bool _failed;
+    private readonly TextBlock _summary = PlayerUi.Text(18, color: PlayerUi.TextSecondary);
+    private readonly CancellationTokenSource _closed = new();
+    private readonly List<PlayerSource> _options;
+    private string? _group, _note;
 
     public PlayerSourcesPanel(string versionKey, IReadOnlyList<PlayerSource> known, Task<IReadOnlyList<PlayerSource>>? more,
-        long position, long? runtime, Action<PlayerSource> pick) : base(270, 180)
+        long position, long? runtime, Action close, Action<PlayerSource> pick) : base(Orientation.Vertical)
     {
-        (_versionKey, _options, _pick) = (versionKey, known, pick);
+        (_versionKey, _pick) = (versionKey, pick);
         (_position, _runtime) = (position, runtime);
-        if (more is { IsCompleted: false }) _note = "正在查找各服务器上的资源…";
-        if (more is null || !more.IsCompleted) Show();
+        _options = known.DistinctBy(o => o.VersionKey).ToList();
+        HorizontalAlignment = HorizontalAlignment.Right;
+        VerticalAlignment = VerticalAlignment.Bottom;
+        Margin = new Thickness(0, 140, PlayerUi.SafeH, 220);
+        Width = 580;
+        MaxHeight = 900;
+
+        var title = PlayerUi.Text(27, bold: true);
+        title.Text = "片源与画质";
+        var dismiss = new PlayerUi.IconButton(PlayerIcons.Close, "关闭片源面板", close, 24, 46).View;
+        dismiss.HorizontalAlignment = HorizontalAlignment.Right;
+        var heading = new Grid { Children = { title, dismiss } };
+        Header.Spacing = 10;
+        var head = new StackPanel { Spacing = 8, Children = { heading, _summary, Header } };
+        var body = new Grid { RowSpacing = 16 };
+        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        body.RowDefinitions.Add(new RowDefinition());
+        body.Children.Add(head);
+        Grid.SetRow(CardList, 1);
+        body.Children.Add(CardList);
+        // One tinted surface, even when there are many versions of this title.
+        var surface = new Border
+        {
+            CornerRadius = new CornerRadius(24), Background = PlayerUi.Brush(0x9910141C),
+            Padding = new Thickness(22, 14, 22, 20), Child = body,
+        };
+        Children.Add(PlayerUi.Glass(24, new Thickness(0), surface));
+        Unloaded += (_, _) => Detach();
+        // Render the known versions first even when the shared search has already finished.
+        // An immediately completed Add still appends only the remote versions.
+        if (more is { IsCompleted: false }) _note = "正在查找其他片源…";
+        Show();
         if (more is not null) _ = Add(more);
+    }
+
+    // Detach this panel only. Playback recovery and the next opening can still use the search.
+    public void Detach()
+    {
+        if (_closed.IsCancellationRequested) return;
+        _closed.Cancel();
+        _closed.Dispose();
     }
 
     private async Task Add(Task<IReadOnlyList<PlayerSource>> more)
     {
         var before = _options.Count;
-        try
+        IReadOnlyList<PlayerSource> found;
+        try { found = await more.WaitAsync(_closed.Token); }
+        catch (OperationCanceledException) when (_closed.IsCancellationRequested) { return; }
+        catch (Exception e) when (e is not OutOfMemoryException)
         {
-            _options = [.. _options, .. await more];
-            _note = null;
+            if (_closed.IsCancellationRequested) return;
+            MpvTrace.Write($"sources: search failed ({e.GetType().Name}, 0x{e.HResult:X8})");
+            _note = "其他片源查找失败，请重新打开重试";
+            Show(before);
+            return;
         }
-        catch (Exception e) when (e is not OutOfMemoryException) { (_note, _failed) = ("查找资源失败", true); }
-        Show(appended: true);
+        if (_closed.IsCancellationRequested) return;
+        _note = null;
+        var seen = _options.Select(o => o.VersionKey).ToHashSet();
+        _options.AddRange(found.Where(o => seen.Add(o.VersionKey)));
+        Show(before);
         MpvTrace.Write($"sources: {before} here, {_options.Count - before} more");
     }
 
@@ -186,62 +246,96 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
 
     private string[] Shown() => Groups.Where(g => _options.Any(o => PlayerRules.ResolutionGroup(o.Source) == g)).ToArray();
 
-    private void Show(bool appended = false)
+    private void Show(int before = 0)
     {
         var groups = Shown();
         var current = _options.FirstOrDefault(Current);
-        var group = _group ??= current is null ? groups.FirstOrDefault() : PlayerRules.ResolutionGroup(current.Source);
-        Head("播放资源", groups.Select(g => (g, g == group, (Action)(() => { _group = g; Show(); }))), _note, _failed);
-        var options = _options.Where(o => PlayerRules.ResolutionGroup(o.Source) == group).ToList();
-        Cards(options.Select(o => Card(o, Current(o))).ToList(), Math.Max(0, options.FindIndex(Current)), appended);
+        _group ??= current is null ? groups.FirstOrDefault() : PlayerRules.ResolutionGroup(current.Source);
+        _summary.Text = _note ?? (_options.Count == 0 ? "暂无可用片源" :
+            $"{_options.Count} 个版本 · {_options.Select(o => o.ServerId).Distinct().Count()} 台服务器");
+        Header.Children.Clear();
+        foreach (var group in groups)
+        {
+            var count = _options.Count(o => PlayerRules.ResolutionGroup(o.Source) == group);
+            var label = PlayerUi.Text(20, bold: true);
+            label.Text = $"{group} · {count}";
+            var button = PlayerUi.TextButton(label, () => ChangeGroup(group), group == _group);
+            button.Margin = new Thickness(0);
+            button.Padding = new Thickness(16, 8, 16, 8);
+            Header.Children.Add(button);
+        }
+        var options = _options.Skip(before).Where(o => PlayerRules.ResolutionGroup(o.Source) == _group).ToList();
+        Cards(options.Select(o => Card(o, Current(o))).ToList(), Math.Max(0, options.FindIndex(Current)), appended: before > 0);
+    }
+
+    private void ChangeGroup(string group)
+    {
+        if (group == _group) return;
+        _group = group;
+        Show();
     }
 
     protected override void NextGroup(int way)
     {
         var groups = Shown();
-        if (groups.Length < 2) return;
-        var current = _group ?? (_options.FirstOrDefault(Current) is { } c ? PlayerRules.ResolutionGroup(c.Source) : groups[0]);
-        _group = groups[Math.Clamp(Array.IndexOf(groups, current) + way, 0, groups.Length - 1)];
-        Show();
+        if (groups.Length > 1) ChangeGroup(groups[Math.Clamp(Array.IndexOf(groups, _group) + way, 0, groups.Length - 1)]);
     }
 
     private (FrameworkElement, Action<bool>, Action) Card(PlayerSource option, bool current)
     {
         var s = option.Source;
-        var badges = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10.5, VerticalAlignment = VerticalAlignment.Center };
-        if (PlayerRules.Resolution(s) is var r and not "未知") badges.Children.Add(PlayerUi.Badge(r, 0xFFFFFFFF));
-        var range = PlayerRules.Range(s);
-        badges.Children.Add(PlayerUi.RangeBadge(range));
-        var top = new Grid { Height = 30 };
-        top.Children.Add(badges);
+        var video = PlayerRules.Video(s);
+        var resolution = PlayerRules.Resolution(s);
+        var range = video is null ? "" : PlayerRules.Range(s);
         var restart = !current && !VioraEngineMethods.CompatibleResume(_position, _runtime, option.RuntimeMs);
-        var state = PlayerUi.Text(18, bold: true, color: current ? 0xFFA3F3D1 : restart ? 0xFFFFD08C : 0xB3FFFFFF);
-        state.Text = current ? "当前播放" : restart ? "从头播放" : option.RuntimeMs is > 0 and var ms ? PlayerRules.Clock(ms / 1000d) : "";
-        state.HorizontalAlignment = HorizontalAlignment.Right;
+        var state = PlayerUi.Text(18, bold: true, color: current ? 0xFFA3F3D1 : PlayerUi.Warn);
+        state.Text = current ? "当前播放" : restart ? "无法续播 · 从头播放" : "";
+        var server = PlayerUi.Text(23, bold: true);
+        server.Text = string.IsNullOrWhiteSpace(option.ServerName) ? option.Kind.ToString() : option.ServerName;
+        var top = new Grid { ColumnSpacing = 12 };
+        top.ColumnDefinitions.Add(new ColumnDefinition());
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        top.Children.Add(server);
+        Grid.SetColumn(state, 1);
         top.Children.Add(state);
 
-        StackPanel Fact(string icon, string text)
+        var badges = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+        if (resolution != "未知") badges.Children.Add(PlayerUi.Badge(resolution, 0xFFFFFFFF));
+        if (range.Length > 0) badges.Children.Add(PlayerUi.RangeBadge(range));
+        if (video is { Width: > 0, Height: > 0 })
         {
-            var words = PlayerUi.Text(20, color: 0xB3FFFFFF);
-            words.Text = text;
-            return new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children = { PlayerIcons.Create(icon, 20, PlayerUi.Brush(0xB3FFFFFF)), words } };
+            var pixels = PlayerUi.Text(18, color: PlayerUi.TextSecondary);
+            pixels.Text = $"{video.Width} × {video.Height}";
+            badges.Children.Add(pixels);
         }
-        var facts = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 20 };
-        facts.Children.Add(Fact(PlayerIcons.SdStorageOutlined, s.Size is { } size ? $"{size / 1073741824.0:0.00} GB" : "—"));
-        facts.Children.Add(Fact(PlayerIcons.Speed, s.Bitrate is { } rate ? $"{rate / 1_000_000.0:0.00} Mbps" : "—"));
-        var server = PlayerUi.Text(22, bold: true);
-        server.Text = option.ServerName;
-        var content = new StackPanel { Spacing = 13, Children = { top, server, facts } };
-        var padding = new Thickness(22, 18, 22, 16);
-        var card = current ? PlayerUi.Glass(18, padding, content) : new Border
+
+        var facts = PlayerUi.Text(20, color: 0xE6FFFFFF, tabular: true);
+        facts.Text = string.Join("   ·   ", new[]
         {
-            Child = content, Padding = padding, CornerRadius = new CornerRadius(18), Background = PlayerUi.Brush(0xB81C1E25),
+            s.Bitrate is > 0 and var rate ? PlayerRules.Bitrate(rate) : "",
+            s.Size is > 0 and var size ? PlayerRules.Size(size) : "",
+            option.RuntimeMs is > 0 and var ms ? PlayerRules.Clock(ms / 1000d) : "",
+        }.Where(t => t.Length > 0));
+        var specs = PlayerUi.Text(18, color: PlayerUi.TextSecondary);
+        specs.Text = string.Join(" · ", new[] { s.Container.Split(',')[0].ToUpperInvariant(), PlayerRules.Specs(s) }
+            .Where(t => t.Length > 0));
+        var content = new StackPanel { Spacing = 7, Children = { top } };
+        if (badges.Children.Count > 0) content.Children.Add(badges);
+        if (facts.Text.Length > 0) content.Children.Add(facts);
+        if (specs.Text.Length > 0) content.Children.Add(specs);
+        var card = new Border
+        {
+            Child = content, Padding = new Thickness(18, 14, 18, 14), CornerRadius = new CornerRadius(16),
+            BorderThickness = new Thickness(2), Margin = new Thickness(0, 0, 8, 0),
         };
-        card.Width = 360;
-        card.Height = 160;
-        card.BorderThickness = new Thickness(2);
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(card, $"{PlayerRules.Resolution(s)} {range} {option.ServerName} {state.Text}");
-        return (card, on => card.BorderBrush = PlayerUi.Brush(on ? 0xE6FFFFFFu : current ? 0x80A3F3D1u : 0x33FFFFFFu), () => _pick(option));
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(card,
+            $"{server.Text} {resolution} {range} {facts.Text} {specs.Text} {state.Text}");
+        void Paint(bool on)
+        {
+            card.BorderBrush = PlayerUi.Brush(on ? 0xE6FFFFFFu : current ? 0x80A3F3D1u : 0x14FFFFFFu);
+            card.Background = PlayerUi.Brush(current ? 0x3335A982u : on ? 0x2BFFFFFFu : 0x0FFFFFFFu);
+        }
+        return (card, Paint, () => _pick(option));
     }
 }
 

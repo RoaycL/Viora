@@ -153,16 +153,24 @@ internal static class PlayerUi
         return p.X >= 0 && p.Y >= 0 && p.X <= element.ActualWidth && p.Y <= element.ActualHeight;
     }
 
-    /// <summary>「4K」「选集」「倍速」: text on nothing, dark on white under the pointer; a chosen one keeps a faint fill.</summary>
+    /// <summary>Separate translucent buttons keep the picture between them clear for subtitles.</summary>
     public static Button TextButton(TextBlock label, Action click, bool selected = false)
     {
-        var button = Bare(label.Text, 10, selected ? 0x33FFFFFFu : 0);
-        button.Margin = new Thickness(8, 0, 0, 0);
-        button.Padding = new Thickness(22, 12, 22, 12);
+        var button = Bare(label.Text, 18, 0);
+        button.Margin = new Thickness(12, 0, 0, 0);
+        button.Padding = new Thickness(21, 10, 21, 10);
+        button.BorderThickness = new Thickness(1);
+        SelectTextButton(button, selected);
         button.Content = label;
         button.Click += (_, _) => click();
-        Hover(button, 1.04, on => label.Foreground = Brush(on ? Ink : 0xFFFFFFFF));
+        Hover(button, 1.035, on => label.Foreground = Brush(on ? Ink : 0xFFFFFFFF));
         return button;
+    }
+
+    public static void SelectTextButton(Button button, bool selected)
+    {
+        button.Background = Brush(selected ? 0x40FFFFFFu : 0x5010141Cu);
+        button.BorderBrush = Brush(selected ? 0xB3FFFFFFu : 0x33FFFFFFu);
     }
 
     public static TextBlock ButtonLabel(string text)

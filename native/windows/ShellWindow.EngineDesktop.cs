@@ -56,7 +56,11 @@ internal sealed partial class ShellWindow
         _system.ColorValuesChanged += ColorsChanged;
         Activated += (_, e) =>
         {
-            if (e.WindowActivationState == WindowActivationState.Deactivated) _mpvPage?.Report();
+            if (e.WindowActivationState == WindowActivationState.Deactivated)
+            {
+                _engineHome?.StopTrailer();
+                _mpvPage?.Report();
+            }
         };
         AppWindow.Closing += (_, e) =>
         {

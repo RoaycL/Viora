@@ -538,7 +538,8 @@ internal sealed partial class MpvPlayerPage : Grid
         _nextButton.View.Visibility = _episodesButton.Visibility = IsEpisode ? Visibility.Visible : Visibility.Collapsed;
         _nextButton.View.IsEnabled = false;
         if (_context is not { } context) return;
-        _qualityText.Text = PlayerRules.Resolution(context.Source);
+        var resolution = PlayerRules.Resolution(context.Source);
+        _qualityText.Text = resolution == "未知" ? "片源" : resolution;
         _mark = _engine.Mark(context.ServerId, context.Item);
         _ = LoadDanmaku(context, context.Danmaku, announce: false);
         if (IsEpisode) _ = FindNeighbours(context);
@@ -586,14 +587,23 @@ internal sealed partial class MpvPlayerPage : Grid
         {
             var renderer = _renderer = new MpvRenderer(mpv.Handle, Math.Max(16, (int)(_video.ActualWidth * _video.CompositionScaleX)),
                 Math.Max(16, (int)(_video.ActualHeight * _video.CompositionScaleY)));
+            renderer.RenderFailed += hr => DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_closed || !ReferenceEquals(renderer, _renderer)) return;
+                AppLog.Write($"operation=playback stage=render path={renderer.PathName} outcome=failed hresult=0x{hr:X8}");
+                mpv.Paused = true;
+                Fail($"视频画面输出失败（0x{hr:X8}），请重新打开播放器。");
+            });
             SetSwapChain(_video, renderer.SwapChain.NativePointer);
             ResizeVideo();
             Hook(mpv);
+            RestorePicture(mpv);
             mpv.Set("hwdec", _prefs.HardwareDecoding ? "auto-safe" : "no");
             mpv.Set("audio-delay", Number(_prefs.AudioDelayMs / 1000.0));
             ApplyVolume();
             StyleSubtitles();
             await renderer.Ready;
+            AppLog.Write($"operation=playback stage=render path={renderer.PathName} device={renderer.Device} outcome=ready");
         }
         catch
         {
@@ -641,7 +651,7 @@ internal sealed partial class MpvPlayerPage : Grid
             if (_openingMedia is null) LoadedMedia(mpv);
             else _candidateLoaded = true;
         });
-        mpv.TracksChanged += () => Ui(PickSubtitle);
+        mpv.TracksChanged += () => Ui(() => { PickSubtitle(); PlaceSubtitles(); });
         mpv.EndFile += (reason, error) => Ui(() => OnEnd(reason, error));
         mpv.Finished += () => Ui(() =>
         {
@@ -1129,7 +1139,7 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private void PlaceRightOverlays()
     {
-        var show = SkipShown && !_mini && _adjuster is null;
+        var show = SkipShown && !_mini && _adjuster is null && _panel is not PlayerSourcesPanel;
         _skipHost.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
         var bar = _osdShown ? _bar.ActualHeight + _bar.Margin.Bottom + 16 : 0;
         var bottom = !_osdShown ? 110 : Math.Max(bar, _panel is null ? 250 : 420);
@@ -1409,7 +1419,11 @@ internal sealed partial class MpvPlayerPage : Grid
         var place = Math.Min(_liftPreview ?? _prefs.SubtitlePosition, 100 - Math.Max(0, BarFraction * 100 - margin));
         // A second subtitle goes under the first one, which moves up by a line.
         mpv.Set("secondary-sub-pos", Number(place));
-        mpv.Set("sub-pos", Number(mpv.SecondSubtitle is null ? place : place - 5 * _prefs.SubtitleScale));
+        var second = mpv.SecondSubtitle is not null;
+        var scale = _prefs.SubtitleScale;
+        mpv.Set("sub-pos", Number(second ? place - 5 * scale : place));
+        var lines = second ? 2 : long.TryParse(mpv.Get("sid"), out _) ? 1 : 0;
+        _danmaku.AvailableHeight = PlayerRules.CommentHeight(BarFraction, place, scale, lines);
     }
 
     private int? _liftPreview;
@@ -1451,8 +1465,8 @@ internal sealed partial class MpvPlayerPage : Grid
         {
             ("播放内核", "mpv"),
             ("解码器", DecoderStatus()),
-            ("渲染设备", _renderer?.Device),
-            ("绘制/同步/呈现", _renderer?.Timing),
+            ("渲染设备", _renderer is { } r ? $"{r.Device} · {r.PathName switch { "direct" => "直绘", "finish" => "兼容复制", _ => "纹理复制" }}" : null),
+            ("绘制/提交/呈现", _renderer?.Timing),
             ("丢帧", mpv.Get("frame-drop-count") is { } dropped ? $"{dropped} 帧" : null),
             ("分辨率", mpv.Get("video-params/w") is { } w && mpv.Get("video-params/h") is { } h ? $"{w} × {h}" : null),
             ("片源帧率", mpv.GetDouble("container-fps") is { } fps ? $"{fps:0.000} fps" : null),
@@ -1501,6 +1515,7 @@ internal sealed partial class MpvPlayerPage : Grid
     {
         if (_mini) return;
         var show = _info.Visibility != Visibility.Visible;
+        if (show && _panel is PlayerSourcesPanel) ClosePanel();
         if (show) { PlaceRightOverlays(); ShowInfo(); }
         _info.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -1587,6 +1602,7 @@ internal sealed partial class MpvPlayerPage : Grid
         switch (what)
         {
             case "more": OpenMoreMenu(RectOf(_moreButton.View), keyboard: true); break;
+            case "picture": OpenMenu("画面增强", PictureItems, RectOf(_moreButton.View), keyboard: true); break;
             case "subtitles": OpenSubtitleMenu(); break;
             case "sources": OpenSources(); break;
             case "info": ToggleInfo(); _seekBar.ShotHover(0.4); break;

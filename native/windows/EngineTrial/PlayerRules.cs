@@ -20,6 +20,15 @@ internal sealed record SkipAction(SkipSegment Segment, bool NextEpisode, bool Au
 
 internal static class PlayerRules
 {
+    // The controls and both subtitle lines share the bottom of the picture.
+    // Reserve their union, including the text above the highest baseline.
+    public static double CommentHeight(double controls, double baseline, double scale, int lines)
+    {
+        var bottom = 1 - controls;
+        if (lines > 0) bottom = Math.Min(bottom, baseline / 100 - 0.05 * lines * scale - 0.025);
+        return Math.Clamp(bottom, 0, 1);
+    }
+
     /// <summary>The day a title came out, else its year's first; what says neither goes last.</summary>
     public static long Released(MediaItem item) => item.PremiereMs
         ?? (item.Year is > 0 and < 10_000 and { } year ? new DateTimeOffset(year, 1, 1, 0, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds() : long.MinValue);

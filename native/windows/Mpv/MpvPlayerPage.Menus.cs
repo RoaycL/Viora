@@ -11,7 +11,7 @@ using Windows.Foundation;
 
 namespace Viora.WinUI.Mpv;
 
-/// <summary>The stable player's menus (player_page.dart): 弹幕, 音轨, 字幕, 倍速 and 更多, the slider panel and the two bottom panels.</summary>
+/// <summary>Playback menus, sliders, source drawer and episode strip.</summary>
 internal sealed partial class MpvPlayerPage
 {
     private static string Mark(bool on) => on ? "  ✓" : "";
@@ -19,6 +19,7 @@ internal sealed partial class MpvPlayerPage
     private void OpenMenu(string title, Func<IReadOnlyList<PlayerMenuItem>> items, Rect at, bool keyboard = false)
     {
         if (_closed || _mini || !IsLoaded) return;
+        if (_panel is PlayerSourcesPanel) ClosePanel();
         ShowOsd();
         // Leave space for the current HDR brightness, track label and submenu arrow.
         _menu.Open(title, items, at, keyboard, width: 400);
@@ -56,6 +57,7 @@ internal sealed partial class MpvPlayerPage
         items.Add(PlayerMenuItem.Sub($"睡眠定时 · {PlayerSleep.Label}", PlayerIcons.BedtimeOutlined, "睡眠定时", SleepItems));
         items.Add(PlayerMenuItem.Sub($"画面比例 · {Fits[_fit]}", PlayerIcons.AspectRatio, "画面比例",
             () => Fits.Select((label, i) => new PlayerMenuItem(label + Mark(i == _fit), PlayerIcons.AspectRatio, () => SetFit(i))).ToList()));
+        items.Add(PlayerMenuItem.Sub("画面增强", PlayerIcons.AutoAwesome, "画面增强", PictureItems));
         if (IsEpisode) items.Add(new("上一集", PlayerIcons.SkipPrevious, () => PlayNeighbour(-1)) { ClosesAll = true });
         if (_context is { } title && _durationS > 0)
             items.Add(PlayerMenuItem.Sub("片头片尾标记" + (_mark.IsEmpty ? "" : " · 已标记"), PlayerIcons.BookmarkAddOutlined,
@@ -68,6 +70,50 @@ internal sealed partial class MpvPlayerPage
 
     private static readonly string[] Fits = ["适应", "填满", "拉伸"];
     private int _fit;
+
+    // Keep GPU-intensive filters opt-in on this device. Restore the bundled
+    // player's own defaults instead of assuming which profile it was built with.
+    private readonly (string Option, string Filter, string Title, string Detail)[] _filters =
+    [
+        ("scale", "ewa_lanczossharp", "高质量放大", "放大时锐化细节，可能增加显卡负载"),
+        ("tone-mapping", "mobius", "HDR 转 SDR · Möbius", "保留中间亮度的对比度，压缩高光"),
+    ];
+    private readonly Dictionary<string, string> _originalFilters = [];
+
+    private void RestorePicture(MpvPlayer mpv)
+    {
+        _originalFilters.Clear();
+        foreach (var (option, filter, _, _) in _filters)
+        {
+            if (mpv.Get(option) is not { Length: > 0 } original) continue;
+            _originalFilters[option] = original;
+            if (_engine.Local("mpv_" + option) && !mpv.Set(option, filter))
+                MpvTrace.Write($"operation=picture option={option} outcome=rejected");
+        }
+    }
+
+    private IReadOnlyList<PlayerMenuItem> PictureItems()
+    {
+        var items = new List<PlayerMenuItem>();
+        foreach (var (option, filter, title, detail) in _filters)
+        {
+            if (!_originalFilters.TryGetValue(option, out var original) || _mpv is not { } mpv) continue;
+            var on = mpv.Get(option) == filter;
+            items.Add(new(title + Mark(on), PlayerIcons.Tune, () =>
+            {
+                if (!ReferenceEquals(mpv, _mpv)) return;
+                if (!mpv.Set(option, on ? original : filter))
+                {
+                    Toast($"播放器不支持切换「{title}」");
+                    return;
+                }
+                try { _engine.SetLocal("mpv_" + option, !on); }
+                catch (EngineException e) { Toast("本次已切换，保存失败：" + EngineTrialSession.Describe(e)); }
+            }) { Detail = detail });
+        }
+        if (items.Count == 0) items.Add(new("当前播放器不支持画面增强", PlayerIcons.InfoOutlined));
+        return items;
+    }
 
     /// <summary>Whole picture with bars; filled and cropped; stretched.</summary>
     private void SetFit(int fit)
@@ -518,37 +564,59 @@ internal sealed partial class MpvPlayerPage
         PlaceRightOverlays();
     }
 
-    // ---- 播放资源 / 选集, in the button row's place ----
+    // ---- Playback sources float above the controls. Episodes replace the button row. ----
 
     private void OpenPanel(PlayerPanel panel)
     {
+        ClosePanel();
         _panel = panel;
-        _panelHost.Child = panel;
-        _panelHost.Visibility = Visibility.Visible;
-        _row.Visibility = Visibility.Collapsed;
-        _shadeStop.Offset = 0.4;
+        if (panel is PlayerSourcesPanel)
+        {
+            _info.Visibility = Visibility.Collapsed;
+            _osd.Children.Add(panel);
+            _seekBar.InfoPanel = panel;
+            PlayerUi.SelectTextButton(_qualityButton, true);
+        }
+        else
+        {
+            _panelHost.Child = panel;
+            _panelHost.Visibility = Visibility.Visible;
+            _row.Visibility = Visibility.Collapsed;
+            _shadeStop.Offset = 0.4;
+        }
         ShowOsd();
         AfterOsd();
     }
 
     private void ClosePanel()
     {
-        if (_panel is null) return;
+        if (_panel is not { } panel) return;
         _panel = null;
-        _panelHost.Child = null;
-        _panelHost.Visibility = Visibility.Collapsed;
-        _row.Visibility = Visibility.Visible;
-        _shadeStop.Offset = 0.62;
+        if (panel is PlayerSourcesPanel sources)
+        {
+            sources.Detach();
+            _osd.Children.Remove(sources);
+            _seekBar.InfoPanel = _info;
+            PlayerUi.SelectTextButton(_qualityButton, false);
+        }
+        else
+        {
+            _panelHost.Child = null;
+            _panelHost.Visibility = Visibility.Collapsed;
+            _row.Visibility = Visibility.Visible;
+            _shadeStop.Offset = 0.62;
+        }
         KeepOsd();
         AfterOsd();
     }
 
     private void OpenSources()
     {
+        if (_panel is PlayerSourcesPanel) { ClosePanel(); return; }
         if (_context is not { } context || _stream is not { } stream || _switching) return;
         // Asked once per title: other servers may need signing in and an index update.
-        if (_elsewhere is null || _elsewhere.IsFaulted) _elsewhere = _engine.SourcesEverywhere(context.Item);
-        OpenPanel(new PlayerSourcesPanel(context.VersionKey, context.Sources, _elsewhere, RecoveryPosition(stream), Runtime(context), option =>
+        if (_elsewhere is null || _elsewhere.IsFaulted || _elsewhere.IsCanceled) _elsewhere = _engine.SourcesEverywhere(context.Item);
+        OpenPanel(new PlayerSourcesPanel(context.VersionKey, context.Sources, _elsewhere, RecoveryPosition(stream), Runtime(context), ClosePanel, option =>
         {
             ClosePanel();
             if (!ReferenceEquals(_context, context) || _switching ||
