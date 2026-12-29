@@ -153,6 +153,7 @@ internal sealed partial class ShellWindow
         // was replaced before Loaded (and therefore never receives Unloaded).
         internal void Leave()
         {
+            LeaveUpdate();
             StopWatchingWebDav();
             _stopReceiver?.Invoke();
             Flush();
@@ -299,6 +300,7 @@ internal sealed partial class ShellWindow
                 Flush();
                 var previous = _category;
                 if (previous == Sync) StopWatchingWebDav();
+                if (previous == About) LeaveUpdate();
                 _category = index;
                 _paintTabs[previous]();
                 _paintTabs[index]();

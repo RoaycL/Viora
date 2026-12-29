@@ -562,8 +562,29 @@ try
         trial.UpdateManifest = address + "/latest-new.json";
         var update = await trial.CheckUpdate();
         Check(update is { Label: var label } && label.Contains("0.3.0"), "update: newer installer found");
-        var setup = await trial.DownloadUpdate(update!, Path.Combine(dir.FullName, "update"), (_, _) => { });
+        var updateDir = Path.Combine(dir.FullName, "update");
+        (long Received, long? Total) progress = default;
+        var setup = await trial.DownloadUpdate(update!, updateDir, (received, total) => progress = (received, total));
+        Check(progress == (5L, 5L), "even a sub-150ms update reports the final bytes and HTTP content length");
         Check(File.ReadAllText(setup) == "SETUP", "installer downloaded and its SHA-256 checked");
+        foreach (var (badPackage, message) in new[]
+        {
+            (update! with { Sha256 = new string('0', 64) }, "安装包校验失败"),
+            (update! with { Size = 4 }, "安装包大小"),
+            (update! with { Size = 6 }, "安装包大小"),
+        })
+        {
+            try
+            {
+                await trial.DownloadUpdate(badPackage, updateDir, (_, _) => { });
+                Check(false, "a corrupted package cannot proceed to installation");
+            }
+            catch (EngineException.InvalidResponse e)
+            {
+                Check(EngineTrialSession.Describe(e).Contains(message) && File.ReadAllText(setup) == "SETUP",
+                    $"update: explain failed verification (size={badPackage.Size}) and preserve the verified installer");
+            }
+        }
 
         Check(await info.Address(playback.Url, playback.Headers) == playback.Url, "a URL with its token plays as is");
         var withHeader = playback with { Url = address + "/emby/Videos/m1/stream.mp4", Headers = new Dictionary<string, string> { ["X-Emby-Token"] = "tok-1" } };

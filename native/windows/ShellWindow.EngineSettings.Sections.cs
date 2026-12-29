@@ -550,9 +550,6 @@ internal sealed partial class ShellWindow
 
         // ---- 关于与更新 ----
 
-        private string? _updateSays;
-        private bool _updateFailed, _checking;
-
         private void Fact(string label, string value, double gap = 12)
         {
             var row = new Grid();
@@ -573,16 +570,7 @@ internal sealed partial class ShellWindow
             Fact("更新来源", manifest.Length > 0
                 ? (Uri.TryCreate(manifest, UriKind.Absolute, out var from) ? from.Host : "请检查自定义地址")
                 : EngineTrialSession.OfficialBuild ? "GitHub · RoaycL/Viora" : "预览版未配置更新地址");
-            var check = Pill(_checking ? "检查中…" : "检查更新", PlayerIcons.Refresh, _checking ? null : CheckNow);
-            var says = Words(_updateSays ?? (Engine.HasUpdateSource ? "" : "请先在「接口与网络 → 应用更新」里填写 latest.json 地址"), 20, _updateFailed ? Bad : PlayerUi.TextSecondary, wrap: true);
-            says.VerticalAlignment = VerticalAlignment.Center;
-            var line = new Grid { ColumnSpacing = 24 };
-            line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            line.ColumnDefinitions.Add(new ColumnDefinition());
-            SetColumn(says, 1);
-            line.Children.Add(check);
-            line.Children.Add(says);
-            Put("check", line, 20, check);
+            UpdateRow();
             Toggle("启动时自动检查更新", Engine.Local(AutoUpdate, true), v => Engine.SetLocal(AutoUpdate, v), gap: 20);
             Toggle("检查测试版", Engine.UpdateBeta, v => Engine.UpdateBeta = v, "打开：测试版和正式版都检查，有更新的就提示；关闭：只检查正式版（测试版可能不稳定）");
             Entry("导出日志", "将本次运行的最近记录保存为文本文件", null, () => Do(ExportLog), action: "导出", icon: PlayerIcons.SaveAlt);
@@ -607,39 +595,6 @@ internal sealed partial class ShellWindow
             credit.Children.Add(thanks);
             Put("tmdb", new Border { CornerRadius = new CornerRadius(14), Background = PlayerUi.Brush(0x08FFFFFF), Padding = new Thickness(24), Child = credit }, 40);
         }
-
-        private void CheckNow() => Do(async () =>
-        {
-            (_checking, _updateFailed, _updateSays) = (true, false, "正在检查…");
-            Draw();
-            try
-            {
-                var info = await Engine.CheckUpdate();
-                _updateSays = info is null ? "已是最新版本" : $"发现新版本 {info.Label}";
-                if (info is not null && shell.Showing(this) && await Ask($"发现新版本 {info.Label}", string.IsNullOrWhiteSpace(info.Notes) ? "（没有更新说明）" : info.Notes, "下载并安装", PlayerIcons.Download))
-                {
-                    var queue = DispatcherQueue;
-                    var path = await Engine.DownloadUpdate(info, Path.Combine(Path.GetTempPath(), "Viora", "update"), (received, total) => queue.TryEnqueue(() =>
-                    {
-                        var next = total is > 0 and var all ? $"正在下载 {info.Label}… {received * 100 / all}%" : $"正在下载 {info.Label}… {received / 1_048_576} MB";
-                        if (next == _updateSays) return;
-                        _updateSays = next;
-                        if (_category == About && shell.Showing(this)) Draw();
-                    }));
-                    using var installer = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path)
-                    {
-                        UseShellExecute = false,
-                        Arguments = "/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS",
-                    }) ?? throw new InvalidOperationException("未能启动更新安装包，请重试");
-                    shell.Quit();
-                }
-            }
-            catch (Exception e) when (e is not OutOfMemoryException)
-            {
-                (_updateFailed, _updateSays) = (true, e is InvalidOperationException ? e.Message : EngineTrialSession.Describe(e));
-            }
-            finally { _checking = false; }
-        });
 
         private async Task ExportLog()
         {

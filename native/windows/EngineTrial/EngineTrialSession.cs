@@ -1264,6 +1264,11 @@ internal sealed partial class EngineTrialSession : IDisposable
         EngineException.Timeout => "连接超时，检查地址和网络",
         EngineException.Transport e => $"连不上服务器：{e.Message}",
         EngineException.ItemUnavailable e => $"找不到这个条目：{e.Message}",
+        EngineException.InvalidResponse e when e.Message.Contains("安装包校验失败", StringComparison.Ordinal) =>
+            "安装包校验失败，已停止安装。请重新下载。",
+        EngineException.InvalidResponse e when e.Message.Contains("更新包大小不符", StringComparison.Ordinal)
+            || e.Message.Contains("更新包超出声明大小", StringComparison.Ordinal) =>
+            "安装包大小与更新说明不符，已停止安装。请重新下载。",
         EngineException.InvalidResponse e when e.Message.Contains("reason=body_too_large", StringComparison.Ordinal) && e.Message.Contains("danmaku", StringComparison.OrdinalIgnoreCase) =>
             "弹幕源返回的数据超过 64 MiB，请换一个弹幕源或减少服务端合并的平台",
         EngineException.InvalidResponse e when e.Message.Contains("reason=catalog_too_large", StringComparison.Ordinal) =>

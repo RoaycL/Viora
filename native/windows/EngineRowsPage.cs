@@ -727,6 +727,14 @@ internal abstract class EngineRowsPage : Grid
         return button;
     }
 
+    protected static void PillLabel(Button button, string text)
+    {
+        var label = (TextBlock)((StackPanel)((Border)button.Content).Child).Children[^1];
+        if (label.Text == text) return;
+        label.Text = text;
+        AutomationProperties.SetName(button, text);
+    }
+
     /// <summary>The stable round button, 68 across.</summary>
     protected static Button Round(string name, string icon, Action run)
     {

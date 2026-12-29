@@ -310,14 +310,14 @@ internal abstract class EngineListPage : EngineRowsPage
         {
             if (_saving || _form is not { } mine) return;
             _saving = true;
-            Label(yes!, "保存中…");
+            PillLabel(yes!, "保存中…");
             var done = false;
             try { done = await save(); }
             catch (Exception e) when (e is not OutOfMemoryException) { Say(EngineTrial.EngineTrialSession.Describe(e)); }
             finally
             {
                 _saving = false;
-                Label(yes!, saveLabel);
+                PillLabel(yes!, saveLabel);
             }
             if (done && ReferenceEquals(_form, mine)) CloseForm();
         }
@@ -328,14 +328,12 @@ internal abstract class EngineListPage : EngineRowsPage
         {
             if (e.Key == VirtualKey.Enter && box is TextBox or PasswordBox) { e.Handled = true; Save(); }
         };
-
-        static void Label(Button button, string text) => ((TextBlock)((StackPanel)((Border)button.Content).Child).Children[1]).Text = text;
     }
 
     /// <summary>A short line at the bottom of the window.</summary>
     protected virtual void Say(string text) { }
 
-    protected void ShowForm(string? title, string? about, IReadOnlyList<FormRow> rows, IReadOnlyList<Button> buttons, double width, Action? closed, Thickness padding)
+    protected void ShowForm(string? title, string? about, IReadOnlyList<FormRow> rows, IReadOnlyList<Button> buttons, double width, Action? closed, Thickness padding, FrameworkElement? footer = null)
     {
         CloseForm();
         var back = XamlRoot is { } root ? FocusManager.GetFocusedElement(root) as Control : null;
@@ -359,8 +357,9 @@ internal abstract class EngineListPage : EngineRowsPage
         {
             var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 32, 0, 0) };
             foreach (var b in buttons) line.Children.Add(b);
-            SetRow(line, 2);
-            inside.Children.Add(line);
+            var bottom = footer is null ? line : new StackPanel { Children = { footer, line } };
+            SetRow(bottom, 2);
+            inside.Children.Add(bottom);
             stops.Add(buttons);
         }
         var panel = new Border

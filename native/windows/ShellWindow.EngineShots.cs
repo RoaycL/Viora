@@ -526,6 +526,44 @@ internal sealed partial class ShellWindow
                             }
                         }
                     }
+                    // Drive real progress controls without launching an installer. A progress
+                    // tick must not unload the logo, replace the button, or steal focus.
+                    if (testInput)
+                    {
+                        var logo = Find<Image>(settings, i => i.Source is BitmapImage b && b.UriSource?.ToString().EndsWith("tmdb_logo.png", StringComparison.OrdinalIgnoreCase) == true)
+                            ?? throw new InvalidOperationException("Missing TMDB credit");
+                        var source = logo.Source;
+                        var check = Find<Button>(settings, b => AutomationProperties.GetName(b) == "检查更新")
+                            ?? throw new InvalidOperationException("Missing update action");
+                        var unloaded = 0;
+                        void UnloadedLogo(object sender, RoutedEventArgs args) => unloaded++;
+                        logo.Unloaded += UnloadedLogo;
+                        var info = new UpdateInfo(new AppVersion(1, 0, 0, 0, null), "test", false, "", "", null, null, null, false);
+                        try
+                        {
+                            var active = _installer = new InstallerDownload(info);
+                            PaintDownload();
+                            var bar = Find<ProgressBar>(settings, b => AutomationProperties.GetName(b) == "更新下载进度")
+                                ?? throw new InvalidOperationException("Missing update progress bar");
+                            if (!bar.IsIndeterminate) throw new InvalidOperationException("Unknown download length shown as zero");
+                            for (var i = 1; i <= 86; i++) ReportDownload(active, i * 1048576L, 100 * 1048576L);
+                            ReportDownload(active, 1, 100);
+                            await Shot("9-settings-progress", 1);
+                            if (bar.Value != 86 || bar.IsIndeterminate || !bar.IsLoaded || unloaded != 0 || !ReferenceEquals(source, logo.Source)
+                                || !check.IsLoaded || AutomationProperties.GetName(check) != "查看进度")
+                                throw new InvalidOperationException("Update progress regressed or rebuilt About");
+                            _installer = null;
+                            PaintDownload();
+                            ReportDownload(active, 100, 100);
+                            if (bar.Visibility != Visibility.Collapsed) throw new InvalidOperationException("Late update callback restored progress");
+                        }
+                        finally
+                        {
+                            logo.Unloaded -= UnloadedLogo;
+                            _installer = null;
+                            PaintDownload();
+                        }
+                    }
                     CheckFocus("关于与更新");
                     settings.Navigate(Windows.System.VirtualKey.Down);
                     CheckFocus("检查更新");
